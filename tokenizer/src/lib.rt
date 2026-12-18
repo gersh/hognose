@@ -1,0 +1,553 @@
+//! An HTML5 tokenizer, after the WHATWG state machine:
+//! https://html.spec.whatwg.org/multipage/parsing.html#tokenization
+//!
+//! The input is bytes, and the machine runs on bytes. Non-ASCII bytes take the "anything else" branch of
+//! every state, which is what the spec does for every non-ASCII code point in the states implemented here.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// U+FFFD REPLACEMENT CHARACTER, in UTF-8.
+const REPLACEMENT: [u8; 3] = [0xEF, 0xBF, 0xBD];
+
+/// The most times one byte may be dispatched again without being consumed ("reconsume").
+/// No chain in the spec is longer than this; the bound only makes termination evident.
+const MAX_RECONSUME: usize = 8;
+
+#[derive(Drop)]
+pub struct Attr {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub enum Token {
+    StartTag(Vec<u8>, Vec<Attr>, bool),
+    EndTag(Vec<u8>),
+    Comment(Vec<u8>),
+    Character(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum ErrorCode {
+    UnexpectedNullCharacter,
+    UnexpectedQuestionMarkInsteadOfTagName,
+    EofBeforeTagName,
+    InvalidFirstCharacterOfTagName,
+    MissingEndTagName,
+    EofInTag,
+    UnexpectedSolidusInTag,
+    UnexpectedEqualsSignBeforeAttributeName,
+    UnexpectedCharacterInAttributeName,
+    MissingAttributeValue,
+    UnexpectedCharacterInUnquotedAttributeValue,
+    MissingWhitespaceBetweenAttributes,
+    DuplicateAttribute,
+    EndTagWithAttributes,
+    EndTagWithTrailingSolidus,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct ParseError {
+    pub code: ErrorCode,
+    /// The byte offset in the preprocessed input where it was found.
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum State {
+    Data,
+    TagOpen,
+    EndTagOpen,
+    TagName,
+    BogusComment,
+    SelfClosingStartTag,
+    BeforeAttributeName,
+    AttributeName,
+    AfterAttributeName,
+    BeforeAttributeValue,
+    AttributeValueDoubleQuoted,
+    AttributeValueSingleQuoted,
+    AttributeValueUnquoted,
+    AfterAttributeValueQuoted,
+}
+
+#[derive(Drop)]
+pub struct Output {
+    pub tokens: Vec<Token>,
+    pub errors: Vec<ParseError>,
+}
+
+#[derive(Drop)]
+struct Tokenizer {
+    state: State,
+    tokens: Vec<Token>,
+    errors: Vec<ParseError>,
+    /// Character data not yet emitted, so adjacent characters make one token.
+    text: Vec<u8>,
+    /// The tag being built.
+    tag_name: Vec<u8>,
+    tag_is_end: bool,
+    self_closing: bool,
+    attrs: Vec<Attr>,
+    /// The attribute being built, if `in_attr`; dropped at the end if it is a duplicate.
+    attr_name: Vec<u8>,
+    attr_value: Vec<u8>,
+    in_attr: bool,
+    attr_is_duplicate: bool,
+    /// The comment being built.
+    comment: Vec<u8>,
+    /// Where the byte being processed is, for errors.
+    offset: usize,
+    done: bool,
+}
+
+fn is_whitespace(c: u8) -> bool
+    ensures { result ≡ specs.is_whitespace c }
+{
+    c == b'\t' || c == b'\n' || c == 0x0c || c == b' '
+}
+
+fn is_upper(c: u8) -> bool
+    ensures { result ≡ specs.is_upper c }
+{
+    c >= b'A' && c <= b'Z'
+}
+
+fn is_alpha(c: u8) -> bool
+    ensures { result ≡ specs.is_alpha c }
+{
+    is_upper(c) || (c >= b'a' && c <= b'z')
+}
+
+fn lower(c: u8) -> u8
+    ensures { result ≡ specs.lower c }
+{
+    if is_upper(c) { c + 32 } else { c }
+}
+
+fn push_replacement(to: &mut Vec<u8>) {
+    to.push(REPLACEMENT[0]);
+    to.push(REPLACEMENT[1]);
+    to.push(REPLACEMENT[2]);
+}
+
+impl Tokenizer {
+    fn new(state: State) -> Tokenizer {
+        Tokenizer {
+            state,
+            tokens: Vec::new(),
+            errors: Vec::new(),
+            text: Vec::new(),
+            tag_name: Vec::new(),
+            tag_is_end: false,
+            self_closing: false,
+            attrs: Vec::new(),
+            attr_name: Vec::new(),
+            attr_value: Vec::new(),
+            in_attr: false,
+            attr_is_duplicate: false,
+            comment: Vec::new(),
+            offset: 0,
+            done: false,
+        }
+    }
+
+    fn error(&mut self, code: ErrorCode) {
+        self.errors.push(ParseError { code, offset: self.offset });
+    }
+
+    fn flush_text(&mut self) {
+        if self.text.len() > 0 {
+            let text = std::mem::replace(&mut self.text, Vec::new());
+            self.tokens.push(Token::Character(text));
+        }
+    }
+
+    fn emit_char(&mut self, c: u8) {
+        self.text.push(c);
+    }
+
+    fn new_tag(&mut self, is_end: bool) {
+        self.tag_name = Vec::new();
+        self.tag_is_end = is_end;
+        self.self_closing = false;
+        self.attrs = Vec::new();
+        self.in_attr = false;
+        self.attr_is_duplicate = false;
+    }
+
+    /// Ends the attribute being built, keeping it unless its name came earlier in the tag.
+    fn finish_attr(&mut self) {
+        if self.in_attr {
+            let name = std::mem::replace(&mut self.attr_name, Vec::new());
+            let value = std::mem::replace(&mut self.attr_value, Vec::new());
+            if !self.attr_is_duplicate {
+                self.attrs.push(Attr { name, value });
+            }
+            self.in_attr = false;
+            self.attr_is_duplicate = false;
+        }
+    }
+
+    fn start_attr(&mut self) {
+        self.finish_attr();
+        self.in_attr = true;
+        self.attr_is_duplicate = false;
+    }
+
+    /// When the attribute's name is complete: a later attribute with an earlier name is dropped.
+    fn check_duplicate(&mut self) {
+        let mut i = 0;
+        while i < self.attrs.len() {
+            if self.attrs[i].name.as_slice() == self.attr_name.as_slice() {
+                self.error(ErrorCode::DuplicateAttribute);
+                self.attr_is_duplicate = true;
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn emit_tag(&mut self) {
+        self.finish_attr();
+        self.flush_text();
+        let name = std::mem::replace(&mut self.tag_name, Vec::new());
+        let attrs = std::mem::replace(&mut self.attrs, Vec::new());
+        if self.tag_is_end {
+            if attrs.len() > 0 {
+                self.error(ErrorCode::EndTagWithAttributes);
+            }
+            if self.self_closing {
+                self.error(ErrorCode::EndTagWithTrailingSolidus);
+            }
+            self.tokens.push(Token::EndTag(name));
+        } else {
+            self.tokens.push(Token::StartTag(name, attrs, self.self_closing));
+        }
+    }
+
+    fn emit_comment(&mut self) {
+        self.flush_text();
+        let data = std::mem::replace(&mut self.comment, Vec::new());
+        self.tokens.push(Token::Comment(data));
+    }
+
+    fn emit_eof(&mut self) {
+        self.flush_text();
+        self.done = true;
+    }
+
+    // ---- The states. Each returns whether it consumed `c`; false means "reconsume".
+
+    fn data(&mut self, c: u8) -> bool {
+        match c {
+            b'<' => self.state = State::TagOpen,
+            0 => {
+                self.error(ErrorCode::UnexpectedNullCharacter);
+                self.emit_char(0);
+            }
+            _ => self.emit_char(c),
+        }
+        true
+    }
+
+    fn tag_open(&mut self, c: u8) -> bool {
+        if c == b'/' {
+            self.state = State::EndTagOpen;
+            true
+        } else if is_alpha(c) {
+            self.new_tag(false);
+            self.state = State::TagName;
+            false
+        } else if c == b'?' {
+            self.error(ErrorCode::UnexpectedQuestionMarkInsteadOfTagName);
+            self.comment = Vec::new();
+            self.state = State::BogusComment;
+            false
+        } else {
+            self.error(ErrorCode::InvalidFirstCharacterOfTagName);
+            self.emit_char(b'<');
+            self.state = State::Data;
+            false
+        }
+    }
+
+    fn end_tag_open(&mut self, c: u8) -> bool {
+        if is_alpha(c) {
+            self.new_tag(true);
+            self.state = State::TagName;
+            false
+        } else if c == b'>' {
+            self.error(ErrorCode::MissingEndTagName);
+            self.state = State::Data;
+            true
+        } else {
+            self.error(ErrorCode::InvalidFirstCharacterOfTagName);
+            self.comment = Vec::new();
+            self.state = State::BogusComment;
+            false
+        }
+    }
+
+    fn tag_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            self.state = State::BeforeAttributeName;
+        } else if c == b'/' {
+            self.state = State::SelfClosingStartTag;
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_tag();
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.tag_name);
+        } else {
+            self.tag_name.push(lower(c));
+        }
+        true
+    }
+
+    fn bogus_comment(&mut self, c: u8) -> bool {
+        if c == b'>' {
+            self.state = State::Data;
+            self.emit_comment();
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.comment);
+        } else {
+            self.comment.push(c);
+        }
+        true
+    }
+
+    fn self_closing_start_tag(&mut self, c: u8) -> bool {
+        if c == b'>' {
+            self.self_closing = true;
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else {
+            self.error(ErrorCode::UnexpectedSolidusInTag);
+            self.state = State::BeforeAttributeName;
+            false
+        }
+    }
+
+    fn before_attribute_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            true
+        } else if c == b'/' || c == b'>' {
+            self.state = State::AfterAttributeName;
+            false
+        } else if c == b'=' {
+            self.error(ErrorCode::UnexpectedEqualsSignBeforeAttributeName);
+            self.start_attr();
+            self.attr_name.push(b'=');
+            self.state = State::AttributeName;
+            true
+        } else {
+            self.start_attr();
+            self.state = State::AttributeName;
+            false
+        }
+    }
+
+    fn attribute_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) || c == b'/' || c == b'>' {
+            self.check_duplicate();
+            self.state = State::AfterAttributeName;
+            false
+        } else if c == b'=' {
+            self.check_duplicate();
+            self.state = State::BeforeAttributeValue;
+            true
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.attr_name);
+            true
+        } else {
+            if c == b'"' || c == b'\'' || c == b'<' {
+                self.error(ErrorCode::UnexpectedCharacterInAttributeName);
+            }
+            self.attr_name.push(lower(c));
+            true
+        }
+    }
+
+    fn after_attribute_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            true
+        } else if c == b'/' {
+            self.state = State::SelfClosingStartTag;
+            true
+        } else if c == b'=' {
+            self.state = State::BeforeAttributeValue;
+            true
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else {
+            self.start_attr();
+            self.state = State::AttributeName;
+            false
+        }
+    }
+
+    fn before_attribute_value(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            true
+        } else if c == b'"' {
+            self.state = State::AttributeValueDoubleQuoted;
+            true
+        } else if c == b'\'' {
+            self.state = State::AttributeValueSingleQuoted;
+            true
+        } else if c == b'>' {
+            self.error(ErrorCode::MissingAttributeValue);
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else {
+            self.state = State::AttributeValueUnquoted;
+            false
+        }
+    }
+
+    fn attribute_value_quoted(&mut self, c: u8, quote: u8) -> bool {
+        if c == quote {
+            self.state = State::AfterAttributeValueQuoted;
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.attr_value);
+        } else {
+            self.attr_value.push(c);
+        }
+        true
+    }
+
+    fn attribute_value_unquoted(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            self.state = State::BeforeAttributeName;
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_tag();
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.attr_value);
+        } else {
+            if c == b'"' || c == b'\'' || c == b'<' || c == b'=' || c == b'`' {
+                self.error(ErrorCode::UnexpectedCharacterInUnquotedAttributeValue);
+            }
+            self.attr_value.push(c);
+        }
+        true
+    }
+
+    fn after_attribute_value_quoted(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            self.state = State::BeforeAttributeName;
+            true
+        } else if c == b'/' {
+            self.state = State::SelfClosingStartTag;
+            true
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else {
+            self.error(ErrorCode::MissingWhitespaceBetweenAttributes);
+            self.state = State::BeforeAttributeName;
+            false
+        }
+    }
+
+    /// Processes one byte in the current state.
+    fn step(&mut self, c: u8) -> bool {
+        match self.state {
+            State::Data => return self.data(c),
+            State::TagOpen => return self.tag_open(c),
+            State::EndTagOpen => return self.end_tag_open(c),
+            State::TagName => return self.tag_name(c),
+            State::BogusComment => return self.bogus_comment(c),
+            State::SelfClosingStartTag => return self.self_closing_start_tag(c),
+            State::BeforeAttributeName => return self.before_attribute_name(c),
+            State::AttributeName => return self.attribute_name(c),
+            State::AfterAttributeName => return self.after_attribute_name(c),
+            State::BeforeAttributeValue => return self.before_attribute_value(c),
+            State::AttributeValueDoubleQuoted => return self.attribute_value_quoted(c, b'"'),
+            State::AttributeValueSingleQuoted => return self.attribute_value_quoted(c, b'\''),
+            State::AttributeValueUnquoted => return self.attribute_value_unquoted(c),
+            State::AfterAttributeValueQuoted => return self.after_attribute_value_quoted(c),
+        }
+    }
+
+    /// Processes the end of the input in the current state. Returns whether it emitted EOF.
+    fn step_eof(&mut self) -> bool {
+        match self.state {
+            State::Data => {}
+            State::TagOpen => {
+                self.error(ErrorCode::EofBeforeTagName);
+                self.emit_char(b'<');
+            }
+            State::EndTagOpen => {
+                self.error(ErrorCode::EofBeforeTagName);
+                self.emit_char(b'<');
+                self.emit_char(b'/');
+            }
+            State::BogusComment => self.emit_comment(),
+            State::TagName
+            | State::SelfClosingStartTag
+            | State::BeforeAttributeName
+            | State::AttributeName
+            | State::AfterAttributeName
+            | State::BeforeAttributeValue
+            | State::AttributeValueDoubleQuoted
+            | State::AttributeValueSingleQuoted
+            | State::AttributeValueUnquoted
+            | State::AfterAttributeValueQuoted => self.error(ErrorCode::EofInTag),
+        }
+        self.emit_eof();
+        true
+    }
+}
+
+/// Tokenizes `input`, which has already been preprocessed (see `normalize_newlines`), from `initial`.
+pub fn tokenize(input: &[u8], initial: State) -> Output {
+    let mut t = Tokenizer::new(initial);
+    let mut pos: usize = 0;
+    let mut spins: usize = 0;
+    while pos < input.len() {
+        t.offset = pos;
+        let consumed = t.step(input[pos]);
+        if !consumed && spins < MAX_RECONSUME {
+            spins += 1;
+        } else {
+            pos += 1;
+            spins = 0;
+        }
+    }
+    t.offset = pos;
+    let _ = t.step_eof();
+    let Tokenizer { tokens, errors, .. } = t;
+    Output { tokens, errors }
+}
+
+/// The spec's input preprocessing: each CR LF pair, and each lone CR, becomes LF.
+pub fn normalize_newlines(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        let c = input[i];
+        if c == b'\r' {
+            out.push(b'\n');
+            if i + 1 < input.len() && input[i + 1] == b'\n' {
+                i += 1;
+            }
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
