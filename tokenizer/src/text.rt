@@ -1,0 +1,256 @@
+//! The text states: RCDATA, RAWTEXT, script data with its escapes, PLAINTEXT and CDATA sections
+//! (spec §13.2.5.2–5, 9–31, 69–71).
+
+use crate::{ErrorCode, State, TextKind, Tokenizer, is_alpha, is_upper, is_whitespace, lower, push_replacement};
+
+/// The state that a kind of text returns to.
+fn text_state(kind: TextKind) -> State {
+    match kind {
+        TextKind::Rcdata => State::Rcdata,
+        TextKind::Rawtext => State::Rawtext,
+        TextKind::ScriptData => State::ScriptData,
+        TextKind::ScriptDataEscaped => State::ScriptDataEscaped,
+    }
+}
+
+impl Tokenizer {
+    /// The current end tag is appropriate: its name is that of the last start tag, if any.
+    fn is_appropriate_end_tag(&self) -> bool {
+        self.last_start_tag.len() > 0 && self.tag_name.as_slice() == self.last_start_tag.as_slice()
+    }
+
+    fn emit_replacement(&mut self) {
+        push_replacement(&mut self.text);
+    }
+
+    /// RCDATA, RAWTEXT and script data, which differ only in where `<` leads.
+    pub(crate) fn text(&mut self, c: u8, less_than: State) -> bool {
+        if c == b'<' {
+            self.state = less_than;
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            self.emit_replacement();
+        } else {
+            self.emit_char(c);
+        }
+        true
+    }
+
+    pub(crate) fn plaintext(&mut self, c: u8) -> bool {
+        if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            self.emit_replacement();
+        } else {
+            self.emit_char(c);
+        }
+        true
+    }
+
+    /// RCDATA and RAWTEXT less-than sign.
+    pub(crate) fn text_less_than_sign(&mut self, c: u8, kind: TextKind) -> bool {
+        if c == b'/' {
+            self.temp = Vec::new();
+            self.state = State::TextEndTagOpen(kind);
+            true
+        } else {
+            self.emit_char(b'<');
+            self.state = text_state(kind);
+            false
+        }
+    }
+
+    pub(crate) fn script_data_less_than_sign(&mut self, c: u8) -> bool {
+        if c == b'/' {
+            self.temp = Vec::new();
+            self.state = State::TextEndTagOpen(TextKind::ScriptData);
+        } else if c == b'!' {
+            self.state = State::ScriptDataEscapeStart;
+            self.emit_char(b'<');
+            self.emit_char(b'!');
+        } else {
+            self.emit_char(b'<');
+            self.state = State::ScriptData;
+            return false;
+        }
+        true
+    }
+
+    /// The end tag open state of each kind of text.
+    pub(crate) fn text_end_tag_open(&mut self, c: u8, kind: TextKind) -> bool {
+        if is_alpha(c) {
+            self.new_tag(true);
+            self.state = State::TextEndTagName(kind);
+        } else {
+            self.emit_char(b'<');
+            self.emit_char(b'/');
+            self.state = text_state(kind);
+        }
+        false
+    }
+
+    /// Gives up on an end tag in text: emits `</` and the temporary buffer as characters.
+    pub(crate) fn abandon_end_tag(&mut self, kind: TextKind) {
+        self.emit_char(b'<');
+        self.emit_char(b'/');
+        let temp = std::mem::replace(&mut self.temp, Vec::new());
+        self.text.extend_from_slice(temp.as_slice());
+        self.state = text_state(kind);
+    }
+
+    /// The end tag name state of each kind of text.
+    pub(crate) fn text_end_tag_name(&mut self, c: u8, kind: TextKind) -> bool {
+        if is_whitespace(c) && self.is_appropriate_end_tag() {
+            self.state = State::BeforeAttributeName;
+            true
+        } else if c == b'/' && self.is_appropriate_end_tag() {
+            self.state = State::SelfClosingStartTag;
+            true
+        } else if c == b'>' && self.is_appropriate_end_tag() {
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else if is_alpha(c) {
+            self.tag_name.push(lower(c));
+            self.temp.push(c);
+            true
+        } else {
+            self.abandon_end_tag(kind);
+            false
+        }
+    }
+
+    pub(crate) fn script_data_escape_start(&mut self, c: u8, dash: bool) -> bool {
+        if c == b'-' {
+            self.state = if dash { State::ScriptDataEscapedDashDash } else { State::ScriptDataEscapeStartDash };
+            self.emit_char(b'-');
+            true
+        } else {
+            self.state = State::ScriptData;
+            false
+        }
+    }
+
+    /// Script data escaped (`dashes` = 0), escaped dash (1) and escaped dash dash (2).
+    pub(crate) fn script_data_escaped(&mut self, c: u8, dashes: u8) -> bool {
+        if c == b'-' {
+            self.state = if dashes == 0 { State::ScriptDataEscapedDash } else { State::ScriptDataEscapedDashDash };
+            self.emit_char(b'-');
+        } else if c == b'<' {
+            self.state = State::ScriptDataEscapedLessThanSign;
+        } else if c == b'>' && dashes == 2 {
+            self.state = State::ScriptData;
+            self.emit_char(b'>');
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            self.state = State::ScriptDataEscaped;
+            self.emit_replacement();
+        } else {
+            self.state = State::ScriptDataEscaped;
+            self.emit_char(c);
+        }
+        true
+    }
+
+    pub(crate) fn script_data_escaped_less_than_sign(&mut self, c: u8) -> bool {
+        if c == b'/' {
+            self.temp = Vec::new();
+            self.state = State::TextEndTagOpen(TextKind::ScriptDataEscaped);
+            true
+        } else if is_alpha(c) {
+            self.temp = Vec::new();
+            self.emit_char(b'<');
+            self.state = State::ScriptDataDoubleEscapeStart;
+            false
+        } else {
+            self.emit_char(b'<');
+            self.state = State::ScriptDataEscaped;
+            false
+        }
+    }
+
+    /// Script data double escape start (`end` false) and double escape end (`end` true).
+    pub(crate) fn script_data_double_escape_boundary(&mut self, c: u8, end: bool) -> bool {
+        if is_whitespace(c) || c == b'/' || c == b'>' {
+            let is_script = self.temp.as_slice() == b"script";
+            self.state = if is_script != end { State::ScriptDataDoubleEscaped } else { State::ScriptDataEscaped };
+            self.emit_char(c);
+            true
+        } else if is_alpha(c) {
+            self.temp.push(lower(c));
+            self.emit_char(c);
+            true
+        } else {
+            self.state = if end { State::ScriptDataDoubleEscaped } else { State::ScriptDataEscaped };
+            false
+        }
+    }
+
+    /// Script data double escaped (`dashes` = 0), double escaped dash (1) and dash dash (2).
+    pub(crate) fn script_data_double_escaped(&mut self, c: u8, dashes: u8) -> bool {
+        if c == b'-' {
+            self.state = if dashes == 0 { State::ScriptDataDoubleEscapedDash } else { State::ScriptDataDoubleEscapedDashDash };
+            self.emit_char(b'-');
+        } else if c == b'<' {
+            self.state = State::ScriptDataDoubleEscapedLessThanSign;
+            self.emit_char(b'<');
+        } else if c == b'>' && dashes == 2 {
+            self.state = State::ScriptData;
+            self.emit_char(b'>');
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            self.state = State::ScriptDataDoubleEscaped;
+            self.emit_replacement();
+        } else {
+            self.state = State::ScriptDataDoubleEscaped;
+            self.emit_char(c);
+        }
+        true
+    }
+
+    pub(crate) fn script_data_double_escaped_less_than_sign(&mut self, c: u8) -> bool {
+        if c == b'/' {
+            self.temp = Vec::new();
+            self.state = State::ScriptDataDoubleEscapeEnd;
+            self.emit_char(b'/');
+            true
+        } else {
+            self.state = State::ScriptDataDoubleEscaped;
+            false
+        }
+    }
+
+    pub(crate) fn cdata_section(&mut self, c: u8) -> bool {
+        if c == b']' {
+            self.state = State::CdataSectionBracket;
+        } else {
+            self.emit_char(c);
+        }
+        true
+    }
+
+    pub(crate) fn cdata_section_bracket(&mut self, c: u8) -> bool {
+        if c == b']' {
+            self.state = State::CdataSectionEnd;
+            true
+        } else {
+            self.emit_char(b']');
+            self.state = State::CdataSection;
+            false
+        }
+    }
+
+    pub(crate) fn cdata_section_end(&mut self, c: u8) -> bool {
+        if c == b']' {
+            self.emit_char(b']');
+            true
+        } else if c == b'>' {
+            self.state = State::Data;
+            true
+        } else {
+            self.emit_char(b']');
+            self.emit_char(b']');
+            self.state = State::CdataSection;
+            false
+        }
+    }
+}

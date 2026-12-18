@@ -12,6 +12,7 @@ mod doctype;
 mod pi;
 mod render;
 mod tags;
+mod text;
 
 pub use render::render;
 
@@ -81,6 +82,8 @@ pub enum ErrorCode {
     InvalidFirstCharacterOfProcessingInstructionTarget,
     InvalidProcessingInstructionTarget,
     DisallowedProcessingInstructionTarget,
+    EofInScriptHtmlCommentLikeText,
+    EofInCdata,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -93,6 +96,32 @@ pub struct ParseError {
 #[derive(Clone, Copy, Drop)]
 pub enum State {
     Data,
+    Rcdata,
+    Rawtext,
+    ScriptData,
+    Plaintext,
+    RcdataLessThanSign,
+    RawtextLessThanSign,
+    ScriptDataLessThanSign,
+    /// The end tag open state of RCDATA, RAWTEXT, script data or script data escaped.
+    TextEndTagOpen(TextKind),
+    /// The end tag name state of RCDATA, RAWTEXT, script data or script data escaped.
+    TextEndTagName(TextKind),
+    ScriptDataEscapeStart,
+    ScriptDataEscapeStartDash,
+    ScriptDataEscaped,
+    ScriptDataEscapedDash,
+    ScriptDataEscapedDashDash,
+    ScriptDataEscapedLessThanSign,
+    ScriptDataDoubleEscapeStart,
+    ScriptDataDoubleEscaped,
+    ScriptDataDoubleEscapedDash,
+    ScriptDataDoubleEscapedDashDash,
+    ScriptDataDoubleEscapedLessThanSign,
+    ScriptDataDoubleEscapeEnd,
+    CdataSection,
+    CdataSectionBracket,
+    CdataSectionEnd,
     TagOpen,
     EndTagOpen,
     TagName,
@@ -138,6 +167,15 @@ pub enum State {
     AfterProcessingInstructionTarget,
     ProcessingInstructionData,
     ProcessingInstructionQuestionable,
+}
+
+/// The kinds of text whose end tags are recognized only if appropriate.
+#[derive(Clone, Copy, Drop)]
+pub enum TextKind {
+    Rcdata,
+    Rawtext,
+    ScriptData,
+    ScriptDataEscaped,
 }
 
 /// Which identifier of a DOCTYPE.
@@ -388,6 +426,30 @@ impl Tokenizer {
     fn step_byte(&mut self, c: u8) -> bool {
         match self.state {
             State::Data => return self.data(c),
+            State::Rcdata => return self.text(c, State::RcdataLessThanSign),
+            State::Rawtext => return self.text(c, State::RawtextLessThanSign),
+            State::ScriptData => return self.text(c, State::ScriptDataLessThanSign),
+            State::Plaintext => return self.plaintext(c),
+            State::RcdataLessThanSign => return self.text_less_than_sign(c, TextKind::Rcdata),
+            State::RawtextLessThanSign => return self.text_less_than_sign(c, TextKind::Rawtext),
+            State::ScriptDataLessThanSign => return self.script_data_less_than_sign(c),
+            State::TextEndTagOpen(kind) => return self.text_end_tag_open(c, kind),
+            State::TextEndTagName(kind) => return self.text_end_tag_name(c, kind),
+            State::ScriptDataEscapeStart => return self.script_data_escape_start(c, false),
+            State::ScriptDataEscapeStartDash => return self.script_data_escape_start(c, true),
+            State::ScriptDataEscaped => return self.script_data_escaped(c, 0),
+            State::ScriptDataEscapedDash => return self.script_data_escaped(c, 1),
+            State::ScriptDataEscapedDashDash => return self.script_data_escaped(c, 2),
+            State::ScriptDataEscapedLessThanSign => return self.script_data_escaped_less_than_sign(c),
+            State::ScriptDataDoubleEscapeStart => return self.script_data_double_escape_boundary(c, false),
+            State::ScriptDataDoubleEscaped => return self.script_data_double_escaped(c, 0),
+            State::ScriptDataDoubleEscapedDash => return self.script_data_double_escaped(c, 1),
+            State::ScriptDataDoubleEscapedDashDash => return self.script_data_double_escaped(c, 2),
+            State::ScriptDataDoubleEscapedLessThanSign => return self.script_data_double_escaped_less_than_sign(c),
+            State::ScriptDataDoubleEscapeEnd => return self.script_data_double_escape_boundary(c, true),
+            State::CdataSection => return self.cdata_section(c),
+            State::CdataSectionBracket => return self.cdata_section_bracket(c),
+            State::CdataSectionEnd => return self.cdata_section_end(c),
             State::TagOpen => return self.tag_open(c),
             State::EndTagOpen => return self.end_tag_open(c),
             State::TagName => return self.tag_name(c),
@@ -436,10 +498,59 @@ impl Tokenizer {
         }
     }
 
+    /// At the end of a kind of text: only escaped script data is in error.
+    fn eof_in_text(&mut self, kind: TextKind) {
+        match kind {
+            TextKind::ScriptDataEscaped => self.error(ErrorCode::EofInScriptHtmlCommentLikeText),
+            _ => {}
+        }
+    }
+
     /// Processes the end of the input in the current state. Returns whether it emitted EOF.
     fn step_eof(&mut self) -> bool {
         match self.state {
-            State::Data => {}
+            State::Data
+            | State::Rcdata
+            | State::Rawtext
+            | State::ScriptData
+            | State::Plaintext
+            | State::ScriptDataEscapeStart
+            | State::ScriptDataEscapeStartDash => {}
+            State::RcdataLessThanSign | State::RawtextLessThanSign | State::ScriptDataLessThanSign => {
+                self.emit_char(b'<');
+            }
+            State::TextEndTagOpen(kind) => {
+                self.emit_char(b'<');
+                self.emit_char(b'/');
+                self.eof_in_text(kind);
+            }
+            State::TextEndTagName(kind) => {
+                self.abandon_end_tag(kind);
+                self.eof_in_text(kind);
+            }
+            State::ScriptDataEscaped
+            | State::ScriptDataEscapedDash
+            | State::ScriptDataEscapedDashDash
+            | State::ScriptDataDoubleEscapeStart
+            | State::ScriptDataDoubleEscaped
+            | State::ScriptDataDoubleEscapedDash
+            | State::ScriptDataDoubleEscapedDashDash
+            | State::ScriptDataDoubleEscapedLessThanSign
+            | State::ScriptDataDoubleEscapeEnd => self.error(ErrorCode::EofInScriptHtmlCommentLikeText),
+            State::ScriptDataEscapedLessThanSign => {
+                self.emit_char(b'<');
+                self.error(ErrorCode::EofInScriptHtmlCommentLikeText);
+            }
+            State::CdataSection => self.error(ErrorCode::EofInCdata),
+            State::CdataSectionBracket => {
+                self.emit_char(b']');
+                self.error(ErrorCode::EofInCdata);
+            }
+            State::CdataSectionEnd => {
+                self.emit_char(b']');
+                self.emit_char(b']');
+                self.error(ErrorCode::EofInCdata);
+            }
             State::TagOpen => {
                 self.error(ErrorCode::EofBeforeTagName);
                 self.emit_char(b'<');
