@@ -1,7 +1,7 @@
 # Rattle notes (Phase 0)
 
-Source: `github.com/anthropics/rattle`, commit `3237c1496` ("Initial release"), cloned to
-`/home/user/rattle`. Rattle lives in `rattle/`, AnTT (the proof assistant) in `antt/`, and the x86/Linux
+Source: `github.com/anthropics/rattle`, commit `3237c1496` ("Initial release"), cloned beside this repo, as
+`../rattle`. Rattle lives in `rattle/`, AnTT (the proof assistant) in `antt/`, and the x86/Linux
 model in `x86-model/`.
 
 **Status:** The toolchain is built and `tests/programs/cat` is proved and run. A probe crate of my own,
@@ -199,7 +199,7 @@ bazel build //pkg:name                          # verdict
   Bazelisk lives at `/root/bin/bazel`.
 - **`echo hello | bazel run //tests/programs/cat`:** proved and printed `hello`. It took 7m20s cold;
   most of that is checking `core`/`os`/`alloc`/`std` once.
-- **This repo (`/home/user/html5-rattle`):** a Bazel module with
+- **This repo:** a Bazel module with
   `local_path_override(path = "../rattle/rattle")`.
   - Don't copy Rattle's `--@rules_rust…channel` flag into `.bazelrc`; it fails, because `@rules_rust`
     isn't visible from an outside module.
