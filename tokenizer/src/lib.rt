@@ -7,8 +7,10 @@
 #![targets("x86_64-linux")]
 #![total]
 
+mod charref;
 mod comments;
 mod doctype;
+mod entities;
 mod pi;
 mod render;
 mod tags;
@@ -84,6 +86,16 @@ pub enum ErrorCode {
     DisallowedProcessingInstructionTarget,
     EofInScriptHtmlCommentLikeText,
     EofInCdata,
+    MissingSemicolonAfterCharacterReference,
+    UnknownNamedCharacterReference,
+    AbsenceOfDigitsInNumericCharacterReference,
+    NullCharacterReference,
+    CharacterReferenceOutsideUnicodeRange,
+    SurrogateCharacterReference,
+    NoncharacterCharacterReference,
+    ControlCharacterReference,
+    ControlCharacterInInputStream,
+    NoncharacterInInputStream,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -167,6 +179,14 @@ pub enum State {
     AfterProcessingInstructionTarget,
     ProcessingInstructionData,
     ProcessingInstructionQuestionable,
+    CharacterReference,
+    NamedCharacterReference,
+    AmbiguousAmpersand,
+    NumericCharacterReference,
+    HexadecimalCharacterReferenceStart,
+    HexadecimalCharacterReference,
+    DecimalCharacterReference,
+    NumericCharacterReferenceEnd,
 }
 
 /// The kinds of text whose end tags are recognized only if appropriate.
@@ -220,6 +240,10 @@ struct Tokenizer {
     force_quirks: bool,
     /// The spec's temporary buffer.
     temp: Vec<u8>,
+    /// Where a character reference returns to.
+    return_state: State,
+    /// The character reference code of a numeric reference.
+    char_ref_code: u32,
     /// The data of the processing instruction being built; its target is `temp`.
     pi_data: Vec<u8>,
     /// Where the byte being processed is, for errors.
@@ -303,6 +327,8 @@ impl Tokenizer {
             force_quirks: false,
             temp: Vec::new(),
             pi_data: Vec::new(),
+            return_state: State::Data,
+            char_ref_code: 0,
             offset: 0,
             done: false,
             last_start_tag,
@@ -417,6 +443,7 @@ impl Tokenizer {
         match self.state {
             State::MarkupDeclarationOpen => return self.markup_declaration_open(input, pos),
             State::AfterDoctypeName => return self.after_doctype_name(input, pos),
+            State::NamedCharacterReference => return self.named_character_reference(input, pos),
             _ => {}
         }
         if self.step_byte(input[pos]) { 1 } else { 0 }
@@ -495,6 +522,17 @@ impl Tokenizer {
             State::AfterProcessingInstructionTarget => return self.after_processing_instruction_target(c),
             State::ProcessingInstructionData => return self.processing_instruction_data(c),
             State::ProcessingInstructionQuestionable => return self.processing_instruction_questionable(c),
+            State::CharacterReference => return self.character_reference(c),
+            State::NamedCharacterReference => return true,
+            State::AmbiguousAmpersand => return self.ambiguous_ampersand(c),
+            State::NumericCharacterReference => return self.numeric_character_reference(c),
+            State::HexadecimalCharacterReferenceStart => return self.hexadecimal_character_reference_start(c),
+            State::HexadecimalCharacterReference => return self.hexadecimal_character_reference(c),
+            State::DecimalCharacterReference => return self.decimal_character_reference(c),
+            State::NumericCharacterReferenceEnd => {
+                self.numeric_character_reference_end();
+                return false;
+            }
         }
     }
 
@@ -506,8 +544,9 @@ impl Tokenizer {
         }
     }
 
-    /// Processes the end of the input in the current state. Returns whether it emitted EOF.
-    fn step_eof(&mut self) -> bool {
+    /// Processes the end of the input in the current state, and emits EOF.
+    fn step_eof(&mut self) {
+        self.eof_in_reference();
         match self.state {
             State::Data
             | State::Rcdata
@@ -618,9 +657,16 @@ impl Tokenizer {
             | State::AfterProcessingInstructionTarget
             | State::ProcessingInstructionData
             | State::ProcessingInstructionQuestionable => self.error(ErrorCode::EofInProcessingInstruction),
+            State::CharacterReference
+            | State::NamedCharacterReference
+            | State::AmbiguousAmpersand
+            | State::NumericCharacterReference
+            | State::HexadecimalCharacterReferenceStart
+            | State::HexadecimalCharacterReference
+            | State::DecimalCharacterReference
+            | State::NumericCharacterReferenceEnd => {}
         }
         self.emit_eof();
-        true
     }
 }
 
@@ -644,9 +690,46 @@ pub fn tokenize(input: &[u8], initial: State, last_start_tag: Vec<u8>) -> Output
         }
     }
     t.offset = pos;
-    let _ = t.step_eof();
-    let Tokenizer { tokens, errors, .. } = t;
+    t.step_eof();
+    let Tokenizer { tokens, mut errors, .. } = t;
+    input_stream_errors(input, &mut errors);
     Output { tokens, errors }
+}
+
+/// Whether a byte is a control character other than ASCII whitespace or NUL (CR is gone by now).
+fn is_ascii_control(b: u8) -> bool {
+    (b < 0x20 && b != 0x00 && b != 0x09 && b != 0x0A && b != 0x0C && b != 0x0D) || b == 0x7F
+}
+
+/// The errors the spec raises for characters in the input stream: control-character-in-input-stream
+/// and noncharacter-in-input-stream, found by matching UTF-8 byte patterns. Each character is consumed
+/// exactly once by the tokenizer, so these are independent of the state machine.
+fn input_stream_errors(input: &[u8], errors: &mut Vec<ParseError>) {
+    let mut i: usize = 0;
+    while i < input.len() {
+        let b = input[i];
+        let left = input.len() - i;
+        if is_ascii_control(b) {
+            errors.push(ParseError { code: ErrorCode::ControlCharacterInInputStream, offset: i });
+        } else if b == 0xC2 && left >= 2 && input[i + 1] >= 0x80 && input[i + 1] <= 0x9F {
+            // U+0080 to U+009F.
+            errors.push(ParseError { code: ErrorCode::ControlCharacterInInputStream, offset: i });
+        } else if b == 0xEF && left >= 3 {
+            let b1 = input[i + 1];
+            let b2 = input[i + 2];
+            // U+FDD0 to U+FDEF, U+FFFE and U+FFFF.
+            if (b1 == 0xB7 && b2 >= 0x90 && b2 <= 0xAF) || (b1 == 0xBF && (b2 == 0xBE || b2 == 0xBF)) {
+                errors.push(ParseError { code: ErrorCode::NoncharacterInInputStream, offset: i });
+            }
+        } else if b >= 0xF0 && b <= 0xF4 && left >= 4 {
+            // U+xFFFE and U+xFFFF in the supplementary planes.
+            let b3 = input[i + 3];
+            if input[i + 1] % 16 == 15 && input[i + 2] == 0xBF && (b3 == 0xBE || b3 == 0xBF) {
+                errors.push(ParseError { code: ErrorCode::NoncharacterInInputStream, offset: i });
+            }
+        }
+        i += 1;
+    }
 }
 
 /// The spec's input preprocessing: each CR LF pair, and each lone CR, becomes LF.

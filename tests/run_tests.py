@@ -85,11 +85,12 @@ def parse_output(out, preprocessed):
 
 
 def position(preprocessed, offset):
-    """The 1-based line and column, in code points, of a byte offset."""
+    """The 1-based line and column of a byte offset, counting columns in UTF-16 code units as
+    html5lib-tests does (a character outside the BMP counts twice)."""
     before = preprocessed[:offset]
     line = before.count(b"\n") + 1
     start = before.rfind(b"\n") + 1
-    col = len(before[start:].decode("utf-8", errors="replace")) + 1
+    col = len(before[start:].decode("utf-8", errors="replace").encode("utf-16-le")) // 2 + 1
     return line, col
 
 

@@ -1,0 +1,310 @@
+//! The character reference states (spec §13.2.5.77–84).
+
+use crate::entities::names_starting_with;
+use crate::{ErrorCode, State, Tokenizer, is_alpha, matches_at};
+
+/// The largest code point.
+const MAX_CODE_POINT: u32 = 0x10FFFF;
+
+fn is_digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+fn is_alphanumeric(c: u8) -> bool {
+    is_alpha(c) || is_digit(c)
+}
+
+fn hex_value(c: u8) -> Option<u32> {
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u32)
+    } else if c >= b'A' && c <= b'F' {
+        Some((c - b'A' + 10) as u32)
+    } else if c >= b'a' && c <= b'f' {
+        Some((c - b'a' + 10) as u32)
+    } else {
+        None
+    }
+}
+
+/// `code * base + digit`, or `code` once it is past the largest code point, so that it never overflows.
+fn accumulate(code: u32, base: u32, digit: u32) -> u32
+    requires { base ≤ 16 }
+    requires { digit < 16 }
+{
+    if code > MAX_CODE_POINT { code } else { code * base + digit }
+}
+
+/// The code points that a numeric reference to a C1 control stands for (the spec's table).
+fn remap_c1(code: u32) -> u32 {
+    match code {
+        0x80 => 0x20AC,
+        0x82 => 0x201A,
+        0x83 => 0x0192,
+        0x84 => 0x201E,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02C6,
+        0x89 => 0x2030,
+        0x8A => 0x0160,
+        0x8B => 0x2039,
+        0x8C => 0x0152,
+        0x8E => 0x017D,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201C,
+        0x94 => 0x201D,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02DC,
+        0x99 => 0x2122,
+        0x9A => 0x0161,
+        0x9B => 0x203A,
+        0x9C => 0x0153,
+        0x9E => 0x017E,
+        0x9F => 0x0178,
+        _ => code,
+    }
+}
+
+/// Appends the UTF-8 encoding of a code point.
+fn push_utf8(out: &mut Vec<u8>, code: u32)
+    requires { code ≤ 1114111 }
+{
+    if code < 0x80 {
+        out.push(code as u8);
+    } else if code < 0x800 {
+        out.push((0xC0 + code / 64) as u8);
+        out.push((0x80 + code % 64) as u8);
+    } else if code < 0x10000 {
+        out.push((0xE0 + code / 4096) as u8);
+        out.push((0x80 + code / 64 % 64) as u8);
+        out.push((0x80 + code % 64) as u8);
+    } else {
+        out.push((0xF0 + code / 262144) as u8);
+        out.push((0x80 + code / 4096 % 64) as u8);
+        out.push((0x80 + code / 64 % 64) as u8);
+        out.push((0x80 + code % 64) as u8);
+    }
+}
+
+impl Tokenizer {
+    /// Whether the reference is "consumed as part of an attribute".
+    fn in_attribute(&self) -> bool {
+        match self.return_state {
+            State::AttributeValueDoubleQuoted
+            | State::AttributeValueSingleQuoted
+            | State::AttributeValueUnquoted => true,
+            _ => false,
+        }
+    }
+
+    /// "Flush code points consumed as a character reference", and switch to the return state.
+    pub(crate) fn flush_reference(&mut self) {
+        let temp = std::mem::replace(&mut self.temp, Vec::new());
+        if self.in_attribute() {
+            self.attr_value.extend_from_slice(temp.as_slice());
+        } else {
+            self.text.extend_from_slice(temp.as_slice());
+        }
+        self.state = self.return_state;
+    }
+
+    /// At `&`, in a state that `return_state` is.
+    pub(crate) fn begin_reference(&mut self, return_state: State) {
+        self.return_state = return_state;
+        self.state = State::CharacterReference;
+    }
+
+    pub(crate) fn character_reference(&mut self, c: u8) -> bool {
+        self.temp = Vec::new();
+        self.temp.push(b'&');
+        if is_alphanumeric(c) {
+            self.state = State::NamedCharacterReference;
+            false
+        } else if c == b'#' {
+            self.temp.push(b'#');
+            self.state = State::NumericCharacterReference;
+            true
+        } else {
+            self.flush_reference();
+            false
+        }
+    }
+
+    /// Consumes the longest name in the table at `pos`, and returns how many bytes that was.
+    pub(crate) fn named_character_reference(&mut self, input: &[u8], pos: usize) -> usize
+        requires { pos < length input.now }
+        ensures { result ≤ length input.now - pos }
+    {
+        let table = names_starting_with(input[pos]);
+        let mut i: usize = 0;
+        let mut best: usize = 0;
+        let mut value_at: usize = 0;
+        let mut value_len: usize = 0;
+        'records: while i < table.len() {
+            let n = table[i] as usize;
+            if table.len() - i < n + 2 {
+                break;
+            }
+            let v = table[i + 1 + n] as usize;
+            if table.len() - i - n - 2 < v {
+                break;
+            }
+            if n > best && matches_at(input, pos, &table[i + 1..i + 1 + n], false) {
+                best = n;
+                value_at = i + 2 + n;
+                value_len = v;
+            }
+            i = i + 2 + n + v;
+        }
+        if best == 0 {
+            self.flush_reference();
+            self.state = State::AmbiguousAmpersand;
+            return 0;
+        }
+        self.temp.extend_from_slice(&input[pos..pos + best]);
+        let ends_with_semicolon = input[pos + best - 1] == b';';
+        let next = pos + best;
+        let continues = next < input.len() && (input[next] == b'=' || is_alphanumeric(input[next]));
+        if self.in_attribute() && !ends_with_semicolon && continues {
+            self.flush_reference();
+            return best;
+        }
+        if !ends_with_semicolon {
+            // At the byte after the name, where html5lib-tests puts it.
+            self.offset = next;
+            self.error(ErrorCode::MissingSemicolonAfterCharacterReference);
+        }
+        self.temp = Vec::new();
+        self.temp.extend_from_slice(&table[value_at..value_at + value_len]);
+        self.flush_reference();
+        best
+    }
+
+    pub(crate) fn ambiguous_ampersand(&mut self, c: u8) -> bool {
+        if is_alphanumeric(c) {
+            if self.in_attribute() {
+                self.attr_value.push(c);
+            } else {
+                self.emit_char(c);
+            }
+            true
+        } else {
+            if c == b';' {
+                self.error(ErrorCode::UnknownNamedCharacterReference);
+            }
+            self.state = self.return_state;
+            false
+        }
+    }
+
+    pub(crate) fn numeric_character_reference(&mut self, c: u8) -> bool {
+        self.char_ref_code = 0;
+        if c == b'x' || c == b'X' {
+            self.temp.push(c);
+            self.state = State::HexadecimalCharacterReferenceStart;
+            true
+        } else if is_digit(c) {
+            self.state = State::DecimalCharacterReference;
+            false
+        } else {
+            self.error(ErrorCode::AbsenceOfDigitsInNumericCharacterReference);
+            self.flush_reference();
+            false
+        }
+    }
+
+    pub(crate) fn hexadecimal_character_reference_start(&mut self, c: u8) -> bool {
+        match hex_value(c) {
+            Some(_) => self.state = State::HexadecimalCharacterReference,
+            None => {
+                self.error(ErrorCode::AbsenceOfDigitsInNumericCharacterReference);
+                self.flush_reference();
+            }
+        }
+        false
+    }
+
+    pub(crate) fn hexadecimal_character_reference(&mut self, c: u8) -> bool {
+        if c == b';' {
+            self.state = State::NumericCharacterReferenceEnd;
+            return true;
+        }
+        match hex_value(c) {
+            Some(digit) if digit < 16 => {
+                self.char_ref_code = accumulate(self.char_ref_code, 16, digit);
+                true
+            }
+            _ => {
+                self.error(ErrorCode::MissingSemicolonAfterCharacterReference);
+                self.state = State::NumericCharacterReferenceEnd;
+                false
+            }
+        }
+    }
+
+    pub(crate) fn decimal_character_reference(&mut self, c: u8) -> bool {
+        if c >= b'0' && c <= b'9' {
+            self.char_ref_code = accumulate(self.char_ref_code, 10, (c - b'0') as u32);
+            true
+        } else if c == b';' {
+            self.state = State::NumericCharacterReferenceEnd;
+            true
+        } else {
+            self.error(ErrorCode::MissingSemicolonAfterCharacterReference);
+            self.state = State::NumericCharacterReferenceEnd;
+            false
+        }
+    }
+
+    /// The numeric character reference end state, which consumes nothing.
+    pub(crate) fn numeric_character_reference_end(&mut self) {
+        let mut code = self.char_ref_code;
+        if code == 0 {
+            self.error(ErrorCode::NullCharacterReference);
+            code = 0xFFFD;
+        } else if code > MAX_CODE_POINT {
+            self.error(ErrorCode::CharacterReferenceOutsideUnicodeRange);
+            code = 0xFFFD;
+        } else if code >= 0xD800 && code <= 0xDFFF {
+            self.error(ErrorCode::SurrogateCharacterReference);
+            code = 0xFFFD;
+        } else if (code >= 0xFDD0 && code <= 0xFDEF) || code % 0x10000 == 0xFFFE || code % 0x10000 == 0xFFFF {
+            self.error(ErrorCode::NoncharacterCharacterReference);
+        } else if code == 0x0D || ((code < 0x20 || (code >= 0x7F && code <= 0x9F)) && code != 0x09 && code != 0x0A && code != 0x0C) {
+            self.error(ErrorCode::ControlCharacterReference);
+            code = remap_c1(code);
+        }
+        let mut temp = Vec::new();
+        if code <= MAX_CODE_POINT {
+            push_utf8(&mut temp, code);
+        }
+        self.temp = temp;
+        self.flush_reference();
+    }
+
+    /// The end of the input in a character reference state: finishes the reference and switches to the
+    /// return state, which is never a character reference state, where the end is then processed.
+    pub(crate) fn eof_in_reference(&mut self) {
+        match self.state {
+            State::CharacterReference | State::NamedCharacterReference => {
+                self.temp = Vec::new();
+                self.temp.push(b'&');
+                self.flush_reference();
+            }
+            State::AmbiguousAmpersand => self.state = self.return_state,
+            State::NumericCharacterReference | State::HexadecimalCharacterReferenceStart => {
+                self.error(ErrorCode::AbsenceOfDigitsInNumericCharacterReference);
+                self.flush_reference();
+            }
+            State::HexadecimalCharacterReference | State::DecimalCharacterReference => {
+                self.error(ErrorCode::MissingSemicolonAfterCharacterReference);
+                self.numeric_character_reference_end();
+            }
+            State::NumericCharacterReferenceEnd => self.numeric_character_reference_end(),
+            _ => {}
+        }
+    }
+}
