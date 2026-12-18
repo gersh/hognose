@@ -4,9 +4,9 @@ Source: `github.com/anthropics/rattle`, commit `3237c1496` ("Initial release"), 
 `/home/user/rattle`. Rattle lives in `rattle/`, AnTT (the proof assistant) in `antt/`, and the x86/Linux
 model in `x86-model/`.
 
-**Status: written from reading only.** No Rattle code has been compiled or verified in this session yet.
-The toolchain could not be built (see "Build status" at the end). Treat every syntax example below as
-"as documented", not "as checked by me".
+**Status:** The toolchain is built and `tests/programs/cat` is proved and run. A probe crate of my own,
+`probe/`, also proves, and planted bugs are refused (section 10). Everything else here comes from the
+docs, unless the text marks it as checked.
 
 Primary sources: `skills/rattle/SKILL.md`, `skills/antt/SKILL.md`, `rattle/docs/GUIDE.md`,
 `rattle/docs/REFERENCE.md`, `rattle/docs/THREAT_MODEL.md`, `skills/rattle/references/{errors,large}.md`,
@@ -186,18 +186,31 @@ bazel run //pkg:name.dev -- --only PREFIX       # incremental goals
 bazel build //pkg:name                          # verdict
 ```
 
-## 10. Build status in this session
+## 10. Build status in this session (checked)
 
-Blocked; nothing has been built yet. Toolchain bootstrap needs network hosts that this environment
-refuses:
-
-| Host | What needs it |
-|---|---|
-| `static.rust-lang.org` | Rust nightly-2026-08-15 + musl target (rustup and `rules_rust`) |
-| `index.crates.io`, `static.crates.io` | AnTT's cargo deps |
-| `releases.bazel.build` (+ Bazelisk binary from GitHub releases) | Bazel 9.3.1 |
-| `bcr.bazel.build`, GitHub release assets | Bazel modules (rules_cc, rules_rust, skylib, …) |
-
-`git clone` from github.com works, which is how the repo and html5lib-tests can be fetched.
-
-The machine is also under spec: 4 cores and 15 GiB RAM, no swap, versus 12 cores and 32 GiB documented.
+- **Bootstrap:** `./bootstrap.sh` succeeded in about **4h20m** on 4 cores, 15 GiB RAM, no swap. Peak use
+  was ≈4 GiB. Stage 0 (AnTT, cargo) took 15 min. Stage 1 (the AnTT-hosted compiler, 76 crates) took
+  ≈3h10m. Stages 2–5 took ≈55 min. Stages 4 and 5 matched byte for byte. The result is
+  `rattle/build/rattle` (112 MB).
+- **Network:** I added these hosts to the environment: `static.rust-lang.org`, `bcr.bazel.build`,
+  `releases.bazel.build`, `objects.githubusercontent.com` and `release-assets.githubusercontent.com`,
+  and turned on package registries. **Workaround:** this session's `NO_PROXY` lists `index.crates.io`
+  (bypass the proxy), which fails DNS, so builds run with it removed from `NO_PROXY`/`no_proxy`.
+  Bazelisk lives at `/root/bin/bazel`.
+- **`echo hello | bazel run //tests/programs/cat`:** proved and printed `hello`. It took 7m20s cold;
+  most of that is checking `core`/`os`/`alloc`/`std` once.
+- **This repo (`/home/user/html5-rattle`):** a Bazel module with
+  `local_path_override(path = "../rattle/rattle")`.
+  - Don't copy Rattle's `--@rules_rust…channel` flag into `.bazelrc`; it fails, because `@rules_rust`
+    isn't visible from an outside module.
+  - `bazel build //probe:probe` took ≈7 min cold (it re-checks std in this workspace), then **≈3 s per
+    incremental rebuild**.
+- **The probe** (`#![total]`) has two parts:
+  - a spec'd `lower(b: u8)`, which `auto` proved with no answers;
+  - a `while` loop with an invariant and measure, also proved with no answers.
+- **Planted bugs:**
+  - `b + 31` was refused with a concrete counterexample: `b = 66` gave `97`, where the spec says `98`.
+  - Replacing `i += 1` with `i += 0` was refused at `loop-i-preserved` and `loop-i-smaller` (the
+    termination measure).
+- **Error output is excellent.** It prints the goal, every known fact, counterexample values, and a
+  ready-to-paste answer skeleton.
