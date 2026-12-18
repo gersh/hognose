@@ -74,6 +74,8 @@ def parse_output(out, preprocessed):
         elif kind == "D":
             tokens.append(["DOCTYPE", optional(fields[0]), optional(fields[1]), optional(fields[2]),
                            fields[3] == "0"])
+        elif kind == "P":
+            tokens.append(["ProcessingInstruction", text(fields[0]), text(fields[1])])
         elif kind == "!":
             line_no, col = position(preprocessed, int(fields[1]))
             errors.append({"code": fields[0], "line": line_no, "col": col})

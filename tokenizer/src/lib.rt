@@ -7,7 +7,11 @@
 #![targets("x86_64-linux")]
 #![total]
 
+mod comments;
+mod doctype;
+mod pi;
 mod render;
+mod tags;
 
 pub use render::render;
 
@@ -32,6 +36,8 @@ pub enum Token {
     Character(Vec<u8>),
     /// Name, public identifier, system identifier, force-quirks.
     Doctype(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, bool),
+    /// Target and data.
+    ProcessingInstruction(Vec<u8>, Vec<u8>),
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -51,6 +57,30 @@ pub enum ErrorCode {
     DuplicateAttribute,
     EndTagWithAttributes,
     EndTagWithTrailingSolidus,
+    CdataInHtmlContent,
+    IncorrectlyOpenedComment,
+    AbruptClosingOfEmptyComment,
+    EofInComment,
+    NestedComment,
+    IncorrectlyClosedComment,
+    EofInDoctype,
+    MissingWhitespaceBeforeDoctypeName,
+    MissingDoctypeName,
+    InvalidCharacterSequenceAfterDoctypeName,
+    MissingWhitespaceAfterDoctypePublicKeyword,
+    MissingWhitespaceAfterDoctypeSystemKeyword,
+    MissingDoctypePublicIdentifier,
+    MissingDoctypeSystemIdentifier,
+    MissingQuoteBeforeDoctypePublicIdentifier,
+    MissingQuoteBeforeDoctypeSystemIdentifier,
+    AbruptDoctypePublicIdentifier,
+    AbruptDoctypeSystemIdentifier,
+    MissingWhitespaceBetweenDoctypePublicAndSystemIdentifiers,
+    UnexpectedCharacterAfterDoctypeSystemIdentifier,
+    EofInProcessingInstruction,
+    InvalidFirstCharacterOfProcessingInstructionTarget,
+    InvalidProcessingInstructionTarget,
+    DisallowedProcessingInstructionTarget,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -76,6 +106,45 @@ pub enum State {
     AttributeValueSingleQuoted,
     AttributeValueUnquoted,
     AfterAttributeValueQuoted,
+    MarkupDeclarationOpen,
+    CommentStart,
+    CommentStartDash,
+    Comment,
+    CommentLessThanSign,
+    CommentLessThanSignBang,
+    CommentLessThanSignBangDash,
+    CommentLessThanSignBangDashDash,
+    CommentEndDash,
+    CommentEnd,
+    CommentEndBang,
+    Doctype,
+    BeforeDoctypeName,
+    DoctypeName,
+    AfterDoctypeName,
+    AfterDoctypePublicKeyword,
+    BeforeDoctypePublicId,
+    DoctypePublicIdDoubleQuoted,
+    DoctypePublicIdSingleQuoted,
+    AfterDoctypePublicId,
+    BetweenDoctypePublicAndSystemIds,
+    AfterDoctypeSystemKeyword,
+    BeforeDoctypeSystemId,
+    DoctypeSystemIdDoubleQuoted,
+    DoctypeSystemIdSingleQuoted,
+    AfterDoctypeSystemId,
+    BogusDoctype,
+    ProcessingInstructionOpen,
+    ProcessingInstructionTarget,
+    AfterProcessingInstructionTarget,
+    ProcessingInstructionData,
+    ProcessingInstructionQuestionable,
+}
+
+/// Which identifier of a DOCTYPE.
+#[derive(Clone, Copy, Drop)]
+pub enum DoctypeId {
+    Public,
+    System,
 }
 
 #[derive(Drop)]
@@ -103,6 +172,18 @@ struct Tokenizer {
     attr_is_duplicate: bool,
     /// The comment being built.
     comment: Vec<u8>,
+    /// The DOCTYPE being built; each part may be missing.
+    doctype_name: Vec<u8>,
+    has_doctype_name: bool,
+    public_id: Vec<u8>,
+    has_public_id: bool,
+    system_id: Vec<u8>,
+    has_system_id: bool,
+    force_quirks: bool,
+    /// The spec's temporary buffer.
+    temp: Vec<u8>,
+    /// The data of the processing instruction being built; its target is `temp`.
+    pi_data: Vec<u8>,
     /// Where the byte being processed is, for errors.
     offset: usize,
     done: bool,
@@ -134,6 +215,25 @@ fn lower(c: u8) -> u8
     if is_upper(c) { c + 32 } else { c }
 }
 
+/// Whether `word` comes at `pos` in `input`. With `fold_case`, `word` is lowercase and the input is
+/// compared after ASCII lowercasing.
+fn matches_at(input: &[u8], pos: usize, word: &[u8], fold_case: bool) -> bool
+    ensures { result ≡ true → pos + length word.now ≤ length input.now }
+{
+    if pos > input.len() || input.len() - pos < word.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < word.len() {
+        let c = if fold_case { lower(input[pos + i]) } else { input[pos + i] };
+        if c != word[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn push_replacement(to: &mut Vec<u8>) {
     to.push(REPLACEMENT[0]);
     to.push(REPLACEMENT[1]);
@@ -156,6 +256,15 @@ impl Tokenizer {
             in_attr: false,
             attr_is_duplicate: false,
             comment: Vec::new(),
+            doctype_name: Vec::new(),
+            has_doctype_name: false,
+            public_id: Vec::new(),
+            has_public_id: false,
+            system_id: Vec::new(),
+            has_system_id: false,
+            force_quirks: false,
+            temp: Vec::new(),
+            pi_data: Vec::new(),
             offset: 0,
             done: false,
             last_start_tag,
@@ -243,237 +352,40 @@ impl Tokenizer {
         self.tokens.push(Token::Comment(data));
     }
 
+    fn emit_doctype(&mut self) {
+        self.flush_text();
+        let name = std::mem::replace(&mut self.doctype_name, Vec::new());
+        let public_id = std::mem::replace(&mut self.public_id, Vec::new());
+        let system_id = std::mem::replace(&mut self.system_id, Vec::new());
+        self.tokens.push(Token::Doctype(
+            if self.has_doctype_name { Some(name) } else { None },
+            if self.has_public_id { Some(public_id) } else { None },
+            if self.has_system_id { Some(system_id) } else { None },
+            self.force_quirks,
+        ));
+    }
+
     fn emit_eof(&mut self) {
         self.flush_text();
         self.done = true;
     }
 
-    // ---- The states. Each returns whether it consumed `c`; false means "reconsume".
-
-    fn data(&mut self, c: u8) -> bool {
-        match c {
-            b'<' => self.state = State::TagOpen,
-            0 => {
-                self.error(ErrorCode::UnexpectedNullCharacter);
-                self.emit_char(0);
-            }
-            _ => self.emit_char(c),
+    /// Processes the input at `pos` in the current state, and returns how many bytes it consumed: 0 means
+    /// that the byte is to be processed again, in the new state ("reconsume").
+    fn step(&mut self, input: &[u8], pos: usize) -> usize
+        requires { pos < length input.now }
+        ensures { result ≤ length input.now - pos }
+    {
+        match self.state {
+            State::MarkupDeclarationOpen => return self.markup_declaration_open(input, pos),
+            State::AfterDoctypeName => return self.after_doctype_name(input, pos),
+            _ => {}
         }
-        true
+        if self.step_byte(input[pos]) { 1 } else { 0 }
     }
 
-    fn tag_open(&mut self, c: u8) -> bool {
-        if c == b'/' {
-            self.state = State::EndTagOpen;
-            true
-        } else if is_alpha(c) {
-            self.new_tag(false);
-            self.state = State::TagName;
-            false
-        } else if c == b'?' {
-            self.error(ErrorCode::UnexpectedQuestionMarkInsteadOfTagName);
-            self.comment = Vec::new();
-            self.state = State::BogusComment;
-            false
-        } else {
-            self.error(ErrorCode::InvalidFirstCharacterOfTagName);
-            self.emit_char(b'<');
-            self.state = State::Data;
-            false
-        }
-    }
-
-    fn end_tag_open(&mut self, c: u8) -> bool {
-        if is_alpha(c) {
-            self.new_tag(true);
-            self.state = State::TagName;
-            false
-        } else if c == b'>' {
-            self.error(ErrorCode::MissingEndTagName);
-            self.state = State::Data;
-            true
-        } else {
-            self.error(ErrorCode::InvalidFirstCharacterOfTagName);
-            self.comment = Vec::new();
-            self.state = State::BogusComment;
-            false
-        }
-    }
-
-    fn tag_name(&mut self, c: u8) -> bool {
-        if is_whitespace(c) {
-            self.state = State::BeforeAttributeName;
-        } else if c == b'/' {
-            self.state = State::SelfClosingStartTag;
-        } else if c == b'>' {
-            self.state = State::Data;
-            self.emit_tag();
-        } else if c == 0 {
-            self.error(ErrorCode::UnexpectedNullCharacter);
-            push_replacement(&mut self.tag_name);
-        } else {
-            self.tag_name.push(lower(c));
-        }
-        true
-    }
-
-    fn bogus_comment(&mut self, c: u8) -> bool {
-        if c == b'>' {
-            self.state = State::Data;
-            self.emit_comment();
-        } else if c == 0 {
-            self.error(ErrorCode::UnexpectedNullCharacter);
-            push_replacement(&mut self.comment);
-        } else {
-            self.comment.push(c);
-        }
-        true
-    }
-
-    fn self_closing_start_tag(&mut self, c: u8) -> bool {
-        if c == b'>' {
-            self.self_closing = true;
-            self.state = State::Data;
-            self.emit_tag();
-            true
-        } else {
-            self.error(ErrorCode::UnexpectedSolidusInTag);
-            self.state = State::BeforeAttributeName;
-            false
-        }
-    }
-
-    fn before_attribute_name(&mut self, c: u8) -> bool {
-        if is_whitespace(c) {
-            true
-        } else if c == b'/' || c == b'>' {
-            self.state = State::AfterAttributeName;
-            false
-        } else if c == b'=' {
-            self.error(ErrorCode::UnexpectedEqualsSignBeforeAttributeName);
-            self.start_attr();
-            self.attr_name.push(b'=');
-            self.state = State::AttributeName;
-            true
-        } else {
-            self.start_attr();
-            self.state = State::AttributeName;
-            false
-        }
-    }
-
-    fn attribute_name(&mut self, c: u8) -> bool {
-        if is_whitespace(c) || c == b'/' || c == b'>' {
-            self.check_duplicate();
-            self.state = State::AfterAttributeName;
-            false
-        } else if c == b'=' {
-            self.check_duplicate();
-            self.state = State::BeforeAttributeValue;
-            true
-        } else if c == 0 {
-            self.error(ErrorCode::UnexpectedNullCharacter);
-            push_replacement(&mut self.attr_name);
-            true
-        } else {
-            if c == b'"' || c == b'\'' || c == b'<' {
-                self.error(ErrorCode::UnexpectedCharacterInAttributeName);
-            }
-            self.attr_name.push(lower(c));
-            true
-        }
-    }
-
-    fn after_attribute_name(&mut self, c: u8) -> bool {
-        if is_whitespace(c) {
-            true
-        } else if c == b'/' {
-            self.state = State::SelfClosingStartTag;
-            true
-        } else if c == b'=' {
-            self.state = State::BeforeAttributeValue;
-            true
-        } else if c == b'>' {
-            self.state = State::Data;
-            self.emit_tag();
-            true
-        } else {
-            self.start_attr();
-            self.state = State::AttributeName;
-            false
-        }
-    }
-
-    fn before_attribute_value(&mut self, c: u8) -> bool {
-        if is_whitespace(c) {
-            true
-        } else if c == b'"' {
-            self.state = State::AttributeValueDoubleQuoted;
-            true
-        } else if c == b'\'' {
-            self.state = State::AttributeValueSingleQuoted;
-            true
-        } else if c == b'>' {
-            self.error(ErrorCode::MissingAttributeValue);
-            self.state = State::Data;
-            self.emit_tag();
-            true
-        } else {
-            self.state = State::AttributeValueUnquoted;
-            false
-        }
-    }
-
-    fn attribute_value_quoted(&mut self, c: u8, quote: u8) -> bool {
-        if c == quote {
-            self.state = State::AfterAttributeValueQuoted;
-        } else if c == 0 {
-            self.error(ErrorCode::UnexpectedNullCharacter);
-            push_replacement(&mut self.attr_value);
-        } else {
-            self.attr_value.push(c);
-        }
-        true
-    }
-
-    fn attribute_value_unquoted(&mut self, c: u8) -> bool {
-        if is_whitespace(c) {
-            self.state = State::BeforeAttributeName;
-        } else if c == b'>' {
-            self.state = State::Data;
-            self.emit_tag();
-        } else if c == 0 {
-            self.error(ErrorCode::UnexpectedNullCharacter);
-            push_replacement(&mut self.attr_value);
-        } else {
-            if c == b'"' || c == b'\'' || c == b'<' || c == b'=' || c == b'`' {
-                self.error(ErrorCode::UnexpectedCharacterInUnquotedAttributeValue);
-            }
-            self.attr_value.push(c);
-        }
-        true
-    }
-
-    fn after_attribute_value_quoted(&mut self, c: u8) -> bool {
-        if is_whitespace(c) {
-            self.state = State::BeforeAttributeName;
-            true
-        } else if c == b'/' {
-            self.state = State::SelfClosingStartTag;
-            true
-        } else if c == b'>' {
-            self.state = State::Data;
-            self.emit_tag();
-            true
-        } else {
-            self.error(ErrorCode::MissingWhitespaceBetweenAttributes);
-            self.state = State::BeforeAttributeName;
-            false
-        }
-    }
-
-    /// Processes one byte in the current state.
-    fn step(&mut self, c: u8) -> bool {
+    /// Processes one byte in a state that needs no lookahead. Returns whether it consumed it.
+    fn step_byte(&mut self, c: u8) -> bool {
         match self.state {
             State::Data => return self.data(c),
             State::TagOpen => return self.tag_open(c),
@@ -489,6 +401,38 @@ impl Tokenizer {
             State::AttributeValueSingleQuoted => return self.attribute_value_quoted(c, b'\''),
             State::AttributeValueUnquoted => return self.attribute_value_unquoted(c),
             State::AfterAttributeValueQuoted => return self.after_attribute_value_quoted(c),
+            State::MarkupDeclarationOpen => return true,
+            State::CommentStart => return self.comment_start(c),
+            State::CommentStartDash => return self.comment_start_dash(c),
+            State::Comment => return self.comment(c),
+            State::CommentLessThanSign => return self.comment_less_than_sign(c),
+            State::CommentLessThanSignBang => return self.comment_less_than_sign_bang(c),
+            State::CommentLessThanSignBangDash => return self.comment_less_than_sign_bang_dash(c),
+            State::CommentLessThanSignBangDashDash => return self.comment_less_than_sign_bang_dash_dash(c),
+            State::CommentEndDash => return self.comment_end_dash(c),
+            State::CommentEnd => return self.comment_end(c),
+            State::CommentEndBang => return self.comment_end_bang(c),
+            State::Doctype => return self.doctype(c),
+            State::BeforeDoctypeName => return self.before_doctype_name(c),
+            State::DoctypeName => return self.doctype_name(c),
+            State::AfterDoctypeName => return true,
+            State::AfterDoctypePublicKeyword => return self.after_doctype_keyword(c, DoctypeId::Public),
+            State::BeforeDoctypePublicId => return self.before_doctype_id(c, DoctypeId::Public),
+            State::DoctypePublicIdDoubleQuoted => return self.doctype_id(c, DoctypeId::Public, b'"'),
+            State::DoctypePublicIdSingleQuoted => return self.doctype_id(c, DoctypeId::Public, b'\''),
+            State::AfterDoctypePublicId => return self.after_doctype_public_id(c, false),
+            State::BetweenDoctypePublicAndSystemIds => return self.after_doctype_public_id(c, true),
+            State::AfterDoctypeSystemKeyword => return self.after_doctype_keyword(c, DoctypeId::System),
+            State::BeforeDoctypeSystemId => return self.before_doctype_id(c, DoctypeId::System),
+            State::DoctypeSystemIdDoubleQuoted => return self.doctype_id(c, DoctypeId::System, b'"'),
+            State::DoctypeSystemIdSingleQuoted => return self.doctype_id(c, DoctypeId::System, b'\''),
+            State::AfterDoctypeSystemId => return self.after_doctype_system_id(c),
+            State::BogusDoctype => return self.bogus_doctype(c),
+            State::ProcessingInstructionOpen => return self.processing_instruction_open(c),
+            State::ProcessingInstructionTarget => return self.processing_instruction_target(c),
+            State::AfterProcessingInstructionTarget => return self.after_processing_instruction_target(c),
+            State::ProcessingInstructionData => return self.processing_instruction_data(c),
+            State::ProcessingInstructionQuestionable => return self.processing_instruction_questionable(c),
         }
     }
 
@@ -516,6 +460,53 @@ impl Tokenizer {
             | State::AttributeValueSingleQuoted
             | State::AttributeValueUnquoted
             | State::AfterAttributeValueQuoted => self.error(ErrorCode::EofInTag),
+            State::MarkupDeclarationOpen => {
+                self.error(ErrorCode::IncorrectlyOpenedComment);
+                self.comment = Vec::new();
+                self.emit_comment();
+            }
+            State::CommentStart
+            | State::CommentStartDash
+            | State::Comment
+            | State::CommentLessThanSign
+            | State::CommentLessThanSignBang
+            | State::CommentLessThanSignBangDash
+            | State::CommentLessThanSignBangDashDash
+            | State::CommentEndDash
+            | State::CommentEnd
+            | State::CommentEndBang => {
+                self.error(ErrorCode::EofInComment);
+                self.emit_comment();
+            }
+            State::Doctype | State::BeforeDoctypeName => {
+                self.error(ErrorCode::EofInDoctype);
+                self.new_doctype();
+                self.force_quirks = true;
+                self.emit_doctype();
+            }
+            State::DoctypeName
+            | State::AfterDoctypeName
+            | State::AfterDoctypePublicKeyword
+            | State::BeforeDoctypePublicId
+            | State::DoctypePublicIdDoubleQuoted
+            | State::DoctypePublicIdSingleQuoted
+            | State::AfterDoctypePublicId
+            | State::BetweenDoctypePublicAndSystemIds
+            | State::AfterDoctypeSystemKeyword
+            | State::BeforeDoctypeSystemId
+            | State::DoctypeSystemIdDoubleQuoted
+            | State::DoctypeSystemIdSingleQuoted
+            | State::AfterDoctypeSystemId => {
+                self.error(ErrorCode::EofInDoctype);
+                self.force_quirks = true;
+                self.emit_doctype();
+            }
+            State::BogusDoctype => self.emit_doctype(),
+            State::ProcessingInstructionOpen
+            | State::ProcessingInstructionTarget
+            | State::AfterProcessingInstructionTarget
+            | State::ProcessingInstructionData
+            | State::ProcessingInstructionQuestionable => self.error(ErrorCode::EofInProcessingInstruction),
         }
         self.emit_eof();
         true
@@ -530,11 +521,14 @@ pub fn tokenize(input: &[u8], initial: State, last_start_tag: Vec<u8>) -> Output
     let mut spins: usize = 0;
     while pos < input.len() {
         t.offset = pos;
-        let consumed = t.step(input[pos]);
-        if !consumed && spins < MAX_RECONSUME {
+        let consumed = t.step(input, pos);
+        if consumed == 0 && spins < MAX_RECONSUME {
             spins += 1;
-        } else {
+        } else if consumed == 0 {
             pos += 1;
+            spins = 0;
+        } else {
+            pos += consumed;
             spins = 0;
         }
     }

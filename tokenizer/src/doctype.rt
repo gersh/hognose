@@ -1,0 +1,245 @@
+//! The DOCTYPE states.
+
+use crate::{DoctypeId, ErrorCode, State, Tokenizer, is_whitespace, lower, matches_at, push_replacement};
+
+impl Tokenizer {
+    pub(crate) fn new_doctype(&mut self) {
+        self.doctype_name = Vec::new();
+        self.has_doctype_name = false;
+        self.public_id = Vec::new();
+        self.has_public_id = false;
+        self.system_id = Vec::new();
+        self.has_system_id = false;
+        self.force_quirks = false;
+    }
+
+    /// Ends the DOCTYPE token with force-quirks on, as a parse error does.
+    fn emit_quirky_doctype(&mut self) {
+        self.force_quirks = true;
+        self.state = State::Data;
+        self.emit_doctype();
+    }
+
+    pub(crate) fn doctype(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            self.state = State::BeforeDoctypeName;
+            true
+        } else if c == b'>' {
+            self.state = State::BeforeDoctypeName;
+            false
+        } else {
+            self.error(ErrorCode::MissingWhitespaceBeforeDoctypeName);
+            self.state = State::BeforeDoctypeName;
+            false
+        }
+    }
+
+    pub(crate) fn before_doctype_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            return true;
+        }
+        self.new_doctype();
+        if c == b'>' {
+            self.error(ErrorCode::MissingDoctypeName);
+            self.emit_quirky_doctype();
+            return true;
+        }
+        self.has_doctype_name = true;
+        if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.doctype_name);
+        } else {
+            self.doctype_name.push(lower(c));
+        }
+        self.state = State::DoctypeName;
+        true
+    }
+
+    pub(crate) fn doctype_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            self.state = State::AfterDoctypeName;
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_doctype();
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.doctype_name);
+        } else {
+            self.doctype_name.push(lower(c));
+        }
+        true
+    }
+
+    /// Looks ahead for `PUBLIC` or `SYSTEM`, and returns how many bytes it consumed.
+    pub(crate) fn after_doctype_name(&mut self, input: &[u8], pos: usize) -> usize
+        requires { pos < length input.now }
+        ensures { result ≤ length input.now - pos }
+    {
+        let c = input[pos];
+        if is_whitespace(c) {
+            1
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_doctype();
+            1
+        } else if matches_at(input, pos, b"public", true) {
+            self.state = State::AfterDoctypePublicKeyword;
+            6
+        } else if matches_at(input, pos, b"system", true) {
+            self.state = State::AfterDoctypeSystemKeyword;
+            6
+        } else {
+            self.error(ErrorCode::InvalidCharacterSequenceAfterDoctypeName);
+            self.force_quirks = true;
+            self.state = State::BogusDoctype;
+            0
+        }
+    }
+
+    /// Starts an identifier, empty so far, quoted by `c`.
+    fn open_id(&mut self, id: DoctypeId, c: u8) {
+        match id {
+            DoctypeId::Public => {
+                self.public_id = Vec::new();
+                self.has_public_id = true;
+                self.state = if c == b'"' { State::DoctypePublicIdDoubleQuoted } else { State::DoctypePublicIdSingleQuoted };
+            }
+            DoctypeId::System => {
+                self.system_id = Vec::new();
+                self.has_system_id = true;
+                self.state = if c == b'"' { State::DoctypeSystemIdDoubleQuoted } else { State::DoctypeSystemIdSingleQuoted };
+            }
+        }
+    }
+
+    /// The missing-quote error for an identifier.
+    fn missing_quote(&mut self, id: DoctypeId) {
+        match id {
+            DoctypeId::Public => self.error(ErrorCode::MissingQuoteBeforeDoctypePublicIdentifier),
+            DoctypeId::System => self.error(ErrorCode::MissingQuoteBeforeDoctypeSystemIdentifier),
+        }
+        self.force_quirks = true;
+        self.state = State::BogusDoctype;
+    }
+
+    /// After the keyword PUBLIC or SYSTEM.
+    pub(crate) fn after_doctype_keyword(&mut self, c: u8, id: DoctypeId) -> bool {
+        if is_whitespace(c) {
+            self.state = match id {
+                DoctypeId::Public => State::BeforeDoctypePublicId,
+                DoctypeId::System => State::BeforeDoctypeSystemId,
+            };
+            true
+        } else if c == b'"' || c == b'\'' {
+            match id {
+                DoctypeId::Public => self.error(ErrorCode::MissingWhitespaceAfterDoctypePublicKeyword),
+                DoctypeId::System => self.error(ErrorCode::MissingWhitespaceAfterDoctypeSystemKeyword),
+            }
+            self.open_id(id, c);
+            true
+        } else if c == b'>' {
+            match id {
+                DoctypeId::Public => self.error(ErrorCode::MissingDoctypePublicIdentifier),
+                DoctypeId::System => self.error(ErrorCode::MissingDoctypeSystemIdentifier),
+            }
+            self.emit_quirky_doctype();
+            true
+        } else {
+            self.missing_quote(id);
+            false
+        }
+    }
+
+    /// Before a public or system identifier.
+    pub(crate) fn before_doctype_id(&mut self, c: u8, id: DoctypeId) -> bool {
+        if is_whitespace(c) {
+            true
+        } else if c == b'"' || c == b'\'' {
+            self.open_id(id, c);
+            true
+        } else if c == b'>' {
+            match id {
+                DoctypeId::Public => self.error(ErrorCode::MissingDoctypePublicIdentifier),
+                DoctypeId::System => self.error(ErrorCode::MissingDoctypeSystemIdentifier),
+            }
+            self.emit_quirky_doctype();
+            true
+        } else {
+            self.missing_quote(id);
+            false
+        }
+    }
+
+    /// Inside a quoted public or system identifier.
+    pub(crate) fn doctype_id(&mut self, c: u8, id: DoctypeId, quote: u8) -> bool {
+        if c == quote {
+            self.state = match id {
+                DoctypeId::Public => State::AfterDoctypePublicId,
+                DoctypeId::System => State::AfterDoctypeSystemId,
+            };
+        } else if c == b'>' {
+            match id {
+                DoctypeId::Public => self.error(ErrorCode::AbruptDoctypePublicIdentifier),
+                DoctypeId::System => self.error(ErrorCode::AbruptDoctypeSystemIdentifier),
+            }
+            self.emit_quirky_doctype();
+        } else {
+            let to = match id {
+                DoctypeId::Public => &mut self.public_id,
+                DoctypeId::System => &mut self.system_id,
+            };
+            if c == 0 {
+                push_replacement(to);
+                self.error(ErrorCode::UnexpectedNullCharacter);
+            } else {
+                to.push(c);
+            }
+        }
+        true
+    }
+
+    /// After the public identifier, and between it and the system identifier (`between`).
+    pub(crate) fn after_doctype_public_id(&mut self, c: u8, between: bool) -> bool {
+        if is_whitespace(c) {
+            self.state = State::BetweenDoctypePublicAndSystemIds;
+            true
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_doctype();
+            true
+        } else if c == b'"' || c == b'\'' {
+            if !between {
+                self.error(ErrorCode::MissingWhitespaceBetweenDoctypePublicAndSystemIdentifiers);
+            }
+            self.open_id(DoctypeId::System, c);
+            true
+        } else {
+            self.missing_quote(DoctypeId::System);
+            false
+        }
+    }
+
+    pub(crate) fn after_doctype_system_id(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            true
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_doctype();
+            true
+        } else {
+            self.error(ErrorCode::UnexpectedCharacterAfterDoctypeSystemIdentifier);
+            self.state = State::BogusDoctype;
+            false
+        }
+    }
+
+    pub(crate) fn bogus_doctype(&mut self, c: u8) -> bool {
+        if c == b'>' {
+            self.state = State::Data;
+            self.emit_doctype();
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+        }
+        true
+    }
+}

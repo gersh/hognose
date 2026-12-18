@@ -1,0 +1,230 @@
+//! The tag states: tag open through self-closing start tag, and bogus comment.
+
+use crate::{ErrorCode, State, Tokenizer, is_alpha, is_whitespace, lower, push_replacement};
+
+impl Tokenizer {
+    pub(crate) fn data(&mut self, c: u8) -> bool {
+        match c {
+            b'<' => self.state = State::TagOpen,
+            0 => {
+                self.error(ErrorCode::UnexpectedNullCharacter);
+                self.emit_char(0);
+            }
+            _ => self.emit_char(c),
+        }
+        true
+    }
+
+    pub(crate) fn tag_open(&mut self, c: u8) -> bool {
+        if c == b'!' {
+            self.state = State::MarkupDeclarationOpen;
+            true
+        } else if c == b'/' {
+            self.state = State::EndTagOpen;
+            true
+        } else if is_alpha(c) {
+            self.new_tag(false);
+            self.state = State::TagName;
+            false
+        } else if c == b'?' {
+            self.temp = Vec::new();
+            self.state = State::ProcessingInstructionOpen;
+            true
+        } else {
+            self.error(ErrorCode::InvalidFirstCharacterOfTagName);
+            self.emit_char(b'<');
+            self.state = State::Data;
+            false
+        }
+    }
+
+    pub(crate) fn end_tag_open(&mut self, c: u8) -> bool {
+        if is_alpha(c) {
+            self.new_tag(true);
+            self.state = State::TagName;
+            false
+        } else if c == b'>' {
+            self.error(ErrorCode::MissingEndTagName);
+            self.state = State::Data;
+            true
+        } else {
+            self.error(ErrorCode::InvalidFirstCharacterOfTagName);
+            self.comment = Vec::new();
+            self.state = State::BogusComment;
+            false
+        }
+    }
+
+    pub(crate) fn tag_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            self.state = State::BeforeAttributeName;
+        } else if c == b'/' {
+            self.state = State::SelfClosingStartTag;
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_tag();
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.tag_name);
+        } else {
+            self.tag_name.push(lower(c));
+        }
+        true
+    }
+
+    pub(crate) fn bogus_comment(&mut self, c: u8) -> bool {
+        if c == b'>' {
+            self.state = State::Data;
+            self.emit_comment();
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.comment);
+        } else {
+            self.comment.push(c);
+        }
+        true
+    }
+
+    pub(crate) fn self_closing_start_tag(&mut self, c: u8) -> bool {
+        if c == b'>' {
+            self.self_closing = true;
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else {
+            self.error(ErrorCode::UnexpectedSolidusInTag);
+            self.state = State::BeforeAttributeName;
+            false
+        }
+    }
+
+    pub(crate) fn before_attribute_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            true
+        } else if c == b'/' || c == b'>' {
+            self.state = State::AfterAttributeName;
+            false
+        } else if c == b'=' {
+            self.error(ErrorCode::UnexpectedEqualsSignBeforeAttributeName);
+            self.start_attr();
+            self.attr_name.push(b'=');
+            self.state = State::AttributeName;
+            true
+        } else {
+            self.start_attr();
+            self.state = State::AttributeName;
+            false
+        }
+    }
+
+    pub(crate) fn attribute_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) || c == b'/' || c == b'>' {
+            self.check_duplicate();
+            self.state = State::AfterAttributeName;
+            false
+        } else if c == b'=' {
+            self.check_duplicate();
+            self.state = State::BeforeAttributeValue;
+            true
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.attr_name);
+            true
+        } else {
+            if c == b'"' || c == b'\'' || c == b'<' {
+                self.error(ErrorCode::UnexpectedCharacterInAttributeName);
+            }
+            self.attr_name.push(lower(c));
+            true
+        }
+    }
+
+    pub(crate) fn after_attribute_name(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            true
+        } else if c == b'/' {
+            self.state = State::SelfClosingStartTag;
+            true
+        } else if c == b'=' {
+            self.state = State::BeforeAttributeValue;
+            true
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else {
+            self.start_attr();
+            self.state = State::AttributeName;
+            false
+        }
+    }
+
+    pub(crate) fn before_attribute_value(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            true
+        } else if c == b'"' {
+            self.state = State::AttributeValueDoubleQuoted;
+            true
+        } else if c == b'\'' {
+            self.state = State::AttributeValueSingleQuoted;
+            true
+        } else if c == b'>' {
+            self.error(ErrorCode::MissingAttributeValue);
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else {
+            self.state = State::AttributeValueUnquoted;
+            false
+        }
+    }
+
+    pub(crate) fn attribute_value_quoted(&mut self, c: u8, quote: u8) -> bool {
+        if c == quote {
+            self.state = State::AfterAttributeValueQuoted;
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.attr_value);
+        } else {
+            self.attr_value.push(c);
+        }
+        true
+    }
+
+    pub(crate) fn attribute_value_unquoted(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            self.state = State::BeforeAttributeName;
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_tag();
+        } else if c == 0 {
+            self.error(ErrorCode::UnexpectedNullCharacter);
+            push_replacement(&mut self.attr_value);
+        } else {
+            if c == b'"' || c == b'\'' || c == b'<' || c == b'=' || c == b'`' {
+                self.error(ErrorCode::UnexpectedCharacterInUnquotedAttributeValue);
+            }
+            self.attr_value.push(c);
+        }
+        true
+    }
+
+    pub(crate) fn after_attribute_value_quoted(&mut self, c: u8) -> bool {
+        if is_whitespace(c) {
+            self.state = State::BeforeAttributeName;
+            true
+        } else if c == b'/' {
+            self.state = State::SelfClosingStartTag;
+            true
+        } else if c == b'>' {
+            self.state = State::Data;
+            self.emit_tag();
+            true
+        } else {
+            self.error(ErrorCode::MissingWhitespaceBetweenAttributes);
+            self.state = State::BeforeAttributeName;
+            false
+        }
+    }
+
+}
