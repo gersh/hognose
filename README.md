@@ -182,6 +182,11 @@ the same number of start tags, end tags and attributes on the real page.
 | `tools/` | The entity-table generator |
 | `RATTLE_NOTES.md`, `PROGRESS.md`, `RESULTS.md`, `WRITEUP.md` | Notes on learning Rattle, the build log, test results, and what writing the proofs was like |
 
+## License
+
+Apache-2.0; see [LICENSE](LICENSE). The vendored `cli` crate is also Apache-2.0, and the
+named-reference data is CC BY 4.0 (below).
+
 ## Credits
 
 - The named-reference data comes from the WHATWG HTML Living Standard, © WHATWG (Apple, Google, Mozilla,
