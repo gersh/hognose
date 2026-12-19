@@ -1,0 +1,55 @@
+# check=skip=FromPlatformFlagConstDisallowed
+# hognose in a container: builds Rattle's compiler, then the browser, then keeps only the browser.
+#
+#     docker build --platform linux/amd64 -t hognose .
+#     docker run --rm -it hognose https://news.ycombinator.com/
+#
+# Rattle needs x86-64 Linux with AVX2, and building its compiler needs 32 GiB of memory and takes
+# hours; see "Docker" in README.md, which covers Macs.
+
+FROM --platform=linux/amd64 ubuntu:24.04 AS build
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential ca-certificates curl git python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Bazelisk as `bazel`: it fetches the Bazel version each repository pins.
+RUN curl -fsSL -o /usr/local/bin/bazel \
+      https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64 \
+ && chmod +x /usr/local/bin/bazel
+
+# rustup, with no toolchain: AnTT's rust-toolchain.toml names the one it needs.
+ENV PATH=/root/.cargo/bin:$PATH
+RUN curl -fsSL -o /tmp/rustup-init \
+      https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init \
+ && chmod +x /tmp/rustup-init \
+ && /tmp/rustup-init -y --profile minimal --default-toolchain none \
+ && rm /tmp/rustup-init
+
+# Rattle, at the commit this project uses, and its compiler (the slow step).
+ARG RATTLE_COMMIT=3237c1496
+WORKDIR /src
+RUN git clone https://github.com/anthropics/rattle rattle && git -C rattle checkout "$RATTLE_COMMIT"
+RUN cd rattle/antt && rustup target add x86_64-unknown-linux-musl
+# Only build/rattle is needed afterwards; the bootstrap stages are about 7 GB.
+RUN cd rattle/rattle && ./bootstrap.sh \
+ && mv build/rattle /tmp/rattle && rm -rf build && mkdir build && mv /tmp/rattle build/rattle
+
+# hognose beside it, so that ../rattle/rattle is Rattle's Bazel module. The first build checks
+# Rattle's standard library and every proof in this project.
+COPY . /src/hognose
+WORKDIR /src/hognose
+# Bazel's cache is dropped in the same step, so the layer stays small.
+RUN bazel build //browse && cp bazel-bin/browse/browse /browse \
+ && bazel shutdown && rm -rf /root/.cache/bazel
+
+# The browser is one static binary; curl is for the https helper.
+FROM --platform=linux/amd64 ubuntu:24.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /browse /usr/local/bin/browse
+COPY tools/https-helper.sh /usr/local/bin/https-helper.sh
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+ENV TERM=xterm-256color
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

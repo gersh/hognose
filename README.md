@@ -66,8 +66,8 @@ trusted base (see [Assumptions](#assumptions)).
 ## Try it
 
 **You need x86-64 Linux.** Rattle only targets x86-64 Linux, and its compiler needs AVX2. It
-won't build on macOS, Apple Silicon included. On a Mac, use an x86-64 Linux cloud VM or another
-Linux machine.
+won't build on macOS directly. On a Mac, use [Docker](#docker) or an x86-64 Linux machine (a
+cloud VM is fine).
 
 Building Rattle's compiler (once) needs 32 GiB of memory, about 10 GB of disk, gcc, Bash 4.4 or
 later, GNU coreutils, and network access. Afterwards 16 GiB is enough.
@@ -148,6 +148,40 @@ tools/https-helper.sh "$XDG_RUNTIME_DIR/hognose" &
 ```bash
 HOGNOSE_HELPER="$XDG_RUNTIME_DIR/hognose" bazel-bin/browse/browse https://news.ycombinator.com/
 ```
+
+### Docker
+
+The [Dockerfile](Dockerfile) does all of the above in a container: Ubuntu 24.04, Bazelisk, rustup,
+Rattle at 3237c1496 and its compiler, then `bazel build //browse`. It keeps only the browser and
+curl, for the https helper, which the container starts for you:
+
+```bash
+docker build --platform linux/amd64 -t hognose .
+```
+
+```bash
+docker run --rm -it hognose https://news.ycombinator.com/
+```
+
+With `-it` you get the pager. Add `--dump` to print the page instead.
+
+The build still compiles Rattle, so it needs what step 3 needs: **32 GiB of memory for the
+container** and hours of time. In Docker Desktop, the memory limit is under Settings, Resources.
+
+**On a Mac:**
+- **Intel:** it runs natively.
+- **Apple Silicon:** the image is x86-64, so Docker emulates it. Turn on "Use Rosetta for x86_64/amd64
+  emulation" in Docker Desktop's settings; the other emulator (QEMU) is far slower. Rattle's
+  compiler needs AVX2, and I haven't been able to test whether Rosetta provides it. If the build
+  stops with an illegal-instruction error, that's why, and a Linux cloud VM is the way out.
+  Expect it to take much longer than on a native machine.
+
+What has been tested, on x86-64 Linux:
+- every step before `./bootstrap.sh`;
+- the `bazel build //browse` step, with a compiler built outside the container;
+- the image fetching an https page.
+
+The full build (with a 32 GiB bootstrap) has not been run in a container yet.
 
 ## What's next
 
