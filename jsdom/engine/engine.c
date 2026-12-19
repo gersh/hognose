@@ -3,7 +3,8 @@
  *     engine URL NODE:FILE...
  *
  * Runs the DOM prelude (dom.js, compiled in as bytecode), then each script FILE in order (NODE is
- * its script element, or -1), then fires DOMContentLoaded and load, then runs the timers. Every DOM operation is one
+ * its script element, or -1), then fires DOMContentLoaded and load, then lives: it runs timers and
+ * handles the browser's events, waiting for the browser in between. Every DOM operation is one
  * call of the imported function `dom.call`, answered by the browser (jsdom/src/lib.rt), which
  * owns the document. The engine holds no part of the document itself: a node is a number.
  *
@@ -21,6 +22,8 @@ int64_t dom_call(int32_t op, int32_t a, int32_t b, int32_t c, const char *ptr, i
 
 /* Operation 0 copies the result of the last call (a string or a list) into memory. */
 #define TAKE 0
+/* Operation 36 waits for the browser: see main. */
+#define WAIT 36
 
 extern const uint8_t qjsc_dom[];
 extern const uint32_t qjsc_dom_size;
@@ -239,6 +242,43 @@ static void hook(JSContext *ctx, const char *name, JSValueConst arg)
     JS_FreeValue(ctx, g);
 }
 
+/* Calls globalThis[name](arg) and returns its result (undefined if there is no such function). */
+static JSValue global_call(JSContext *ctx, const char *name, JSValue arg)
+{
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue f = JS_GetPropertyStr(ctx, g, name);
+    JSValue r = JS_UNDEFINED;
+    if (JS_IsFunction(ctx, f)) {
+        r = JS_Call(ctx, f, g, 1, &arg);
+        if (JS_IsException(r)) {
+            report(ctx);
+            r = JS_UNDEFINED;
+        }
+    }
+    JS_FreeValue(ctx, arg);
+    JS_FreeValue(ctx, f);
+    JS_FreeValue(ctx, g);
+    return r;
+}
+
+static int global_bool(JSContext *ctx, const char *name)
+{
+    JSValue r = global_call(ctx, name, JS_UNDEFINED);
+    int b = JS_ToBool(ctx, r);
+    JS_FreeValue(ctx, r);
+    return b;
+}
+
+static int32_t global_int(JSContext *ctx, const char *name)
+{
+    JSValue r = global_call(ctx, name, JS_UNDEFINED);
+    int32_t x = -1;
+    if (JS_IsNumber(r))
+        JS_ToInt32(ctx, &x, r);
+    JS_FreeValue(ctx, r);
+    return x;
+}
+
 int main(int argc, char **argv)
 {
     JSRuntime *rt = JS_NewRuntime();
@@ -297,24 +337,25 @@ int main(int argc, char **argv)
     }
     hook(ctx, "__loaded", JS_UNDEFINED);
     drain(rt);
-    /* Each step runs one timer; promise jobs run between them. */
+    /* The page's life: run every timer that is due, one at a time, with promise jobs between
+     * them; then tell the browser when the next one is due and wait. The browser answers with
+     * the time (milliseconds since the page started), or -1 to end the page; then come the
+     * events that happened meanwhile (clicks, typing, responses), one at a time. */
     for (;;) {
-        JSValue gl = JS_GetGlobalObject(ctx);
-        JSValue f = JS_GetPropertyStr(ctx, gl, "__timer");
-        int more = 0;
-        if (JS_IsFunction(ctx, f)) {
-            r = JS_Call(ctx, f, gl, 0, NULL);
-            if (JS_IsException(r))
-                report(ctx);
-            else
-                more = JS_ToBool(ctx, r);
-            JS_FreeValue(ctx, r);
-        }
-        JS_FreeValue(ctx, f);
-        JS_FreeValue(ctx, gl);
-        drain(rt);
-        if (!more)
+        int64_t t;
+        int32_t due;
+        while (global_bool(ctx, "__timer"))
+            drain(rt);
+        due = global_int(ctx, "__due");
+        fflush(stdout);
+        fflush(stderr);
+        t = dom_call(WAIT, due, 0, 0, "", 0);
+        if (t < 0)
             break;
+        global_call(ctx, "__wake", JS_NewFloat64(ctx, (double)t));
+        drain(rt);
+        while (global_bool(ctx, "__event"))
+            drain(rt);
     }
     fflush(stdout);
     fflush(stderr);

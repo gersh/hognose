@@ -20,7 +20,8 @@
     REMOVE = 19, CLONE = 20, INNER_HTML = 21, OUTER_HTML = 22, SET_INNER_HTML = 23, QUERY = 24,
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
-    CREATE_DOCTYPE = 34, NS_URI = 35;
+    CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
+    CONTROL = 41, LAST = 42;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -569,6 +570,17 @@
     if (typeof o === 'boolean' || o === undefined || o === null) return { capture: !!o, once: false, passive: false };
     return { capture: !!o.capture, once: !!o.once, passive: !!o.passive, signal: o.signal };
   }
+  // Tells the browser that an element has a click listener, so the pager can number it.
+  const marked = new Set();
+  function markClickable(t) {
+    const n = id(t);
+    if (n > 0 && !marked.has(n) && typeOf(n) === 1) { marked.add(n); dom(CLICKABLE, n); }
+  }
+  // Adds a listener without telling the browser (the handler properties' own listener).
+  function addListener(t, type, callback) {
+    const s = state(t);
+    (s.listeners || (s.listeners = [])).push({ type, callback, capture: false, once: false, passive: false, removed: false });
+  }
   class EventTarget {
     constructor() { state(this).listeners = []; }
     addEventListener(type, callback, options) {
@@ -581,6 +593,7 @@
       if (ls.some((l) => l.type === type && l.callback === callback && l.capture === o.capture && !l.removed)) return;
       const l = { type, callback, capture: o.capture, once: o.once, passive: o.passive, removed: false };
       ls.push(l);
+      if (type === 'click') markClickable(this);
       if (o.signal) o.signal.addEventListener('abort', () => this.removeEventListener(type, callback, o.capture));
     }
     removeEventListener(type, callback, options) {
@@ -659,7 +672,7 @@
     let h = s.handlers[type];
     if (h) return h;
     h = s.handlers[type] = { value: null, attr: undefined };
-    t.addEventListener(type, function (e) {
+    addListener(t, type, function (e) {
       let f = h.value;
       const n = id(t);
       if (f === null && n >= 0 && typeOf(n) === 1) {
@@ -682,7 +695,7 @@
     for (const type of types) {
       Object.defineProperty(proto, 'on' + type.toLowerCase(), {
         get() { const h = handlerFor(this, type).value; return h; },
-        set(v) { handlerFor(this, type).value = typeof v === 'function' || (v && typeof v === 'object') ? v : null; },
+        set(v) { handlerFor(this, type).value = typeof v === 'function' || (v && typeof v === 'object') ? v : null; if (type === 'click' && v) markClickable(this); },
         configurable: true, enumerable: true,
       });
     }
@@ -1744,7 +1757,7 @@
     text: { get() { return this.textContent.replace(/[\t\n\f\r ]+/g, ' ').trim(); }, set(v) { this.textContent = v; }, configurable: true },
     value: { get() { const v = this.getAttribute('value'); return v === null ? this.text : v; }, set(v) { this.setAttribute('value', v); }, configurable: true },
     label: { get() { const v = this.getAttribute('label'); return v === null ? this.text : v; }, set(v) { this.setAttribute('label', v); }, configurable: true },
-    selected: { get() { const s = state(this); return s.selected === undefined ? this.hasAttribute('selected') : s.selected; }, set(v) { state(this).selected = !!v; }, configurable: true },
+    selected: { get() { const s = state(this); return s.selected === undefined ? this.hasAttribute('selected') : s.selected; }, set(v) { state(this).selected = !!v; const sel = this.closest('select'); if (sel) reportControl(sel); }, configurable: true },
     index: { get() { const s = this.closest('select'); return s ? Array.prototype.indexOf.call(s.options, this) : 0; }, configurable: true },
   });
   Object.defineProperties(classes.HTMLSelectElement.prototype, {
@@ -1770,7 +1783,7 @@
     Object.defineProperties(classes[name].prototype, {
       value: {
         get() { const s = state(this); if (s.value !== undefined) return s.value; return name === 'HTMLTextAreaElement' ? this.textContent : (this.getAttribute('value') ?? (this.type === 'checkbox' || this.type === 'radio' ? 'on' : '')); },
-        set(v) { state(this).value = v === null ? '' : String(v); },
+        set(v) { state(this).value = v === null ? '' : String(v); reportControl(this); },
         configurable: true,
       },
       defaultValue: {
@@ -1778,7 +1791,6 @@
         set(v) { if (name === 'HTMLTextAreaElement') this.textContent = v; else this.setAttribute('value', v); },
         configurable: true,
       },
-      form: { get() { return this.closest('form'); }, configurable: true },
       select: { value() {}, configurable: true },
       setSelectionRange: { value() {}, configurable: true },
       checkValidity: { value() { return true; }, configurable: true },
@@ -1798,7 +1810,15 @@
     },
     checked: {
       get() { const s = state(this); return s.checked === undefined ? this.hasAttribute('checked') : s.checked; },
-      set(v) { state(this).checked = !!v; },
+      set(v) {
+        state(this).checked = !!v;
+        // A radio button checked unchecks the others of its group.
+        if (v && this.type === 'radio' && this.name) {
+          const scope = this.form || document;
+          for (const r of scope.querySelectorAll('input[type=radio i]')) if (r !== this && r.name === this.name && state(r).checked !== false && r.checked) { state(r).checked = false; reportControl(r); }
+        }
+        reportControl(this);
+      },
       configurable: true,
     },
   });
@@ -1806,11 +1826,28 @@
   Object.defineProperties(classes.HTMLFormElement.prototype, {
     elements: { get() { const n = id(this); return cachedCollection(this, 'elements', () => descendants(n, 'input,select,textarea,button,fieldset,output,object')); }, configurable: true },
     length: { get() { return this.elements.length; }, configurable: true },
-    submit: { value() {}, configurable: true },
-    requestSubmit: { value() { const e = new Event('submit', { bubbles: true, cancelable: true }); dispatch(this, e); }, configurable: true },
-    reset: { value() {}, configurable: true },
+    submit: { value() { submitForm(this, null, false); }, configurable: true },
+    requestSubmit: { value(submitter) { submitForm(this, submitter || null, true); }, configurable: true },
+    reset: { value() {
+      if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }))) return;
+      for (const c of this.elements) {
+        const s = state(c);
+        if (c instanceof HTMLInputElement || c instanceof HTMLTextAreaElement) { s.value = undefined; s.checked = undefined; reportControl(c); }
+        if (c instanceof HTMLSelectElement) { for (const o of c.options) state(o).selected = undefined; reportControl(c); }
+      }
+    }, configurable: true },
+    action: { get() { const a = this.getAttribute('action'); return a ? resolveURL(a, document.baseURI || pageURL) || '' : document.URL; }, set(v) { this.setAttribute('action', v); }, configurable: true },
+    method: { get() { return (this.getAttribute('method') || '').toLowerCase() === 'post' ? 'post' : 'get'; }, set(v) { this.setAttribute('method', v); }, configurable: true },
     checkValidity: { value() { return true; }, configurable: true },
   });
+  // A control's form: its form attribute's, or its nearest form ancestor.
+  for (const name of ['HTMLButtonElement', 'HTMLSelectElement', 'HTMLFieldSetElement', 'HTMLOutputElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLObjectElement']) {
+    if (!classes[name]) continue;
+    Object.defineProperty(classes[name].prototype, 'form', {
+      get() { const f = this.getAttribute('form'); if (f !== null) { const e = document.getElementById(f); return e instanceof HTMLFormElement ? e : null; } return this.closest('form'); },
+      configurable: true,
+    });
+  }
   Object.defineProperty(classes.HTMLButtonElement.prototype, 'type', {
     get() { const t = (this.getAttribute('type') || '').toLowerCase(); return t === 'reset' || t === 'button' ? t : 'submit'; },
     set(v) { this.setAttribute('type', v); }, configurable: true,
@@ -2309,32 +2346,32 @@
   const now = () => Date.now() - t0;
   const performance = { now, timeOrigin: t0, mark() {}, measure() {}, getEntriesByName() { return []; }, getEntriesByType() { return []; } };
 
-  // Timers: run after the load event, in order of when they are due, on a virtual clock that
-  // jumps to each timer. W5 will run them from the pager's loop instead.
+  // Timers, on the browser's clock: `clock` is the time since the page started, in milliseconds,
+  // as the browser last said. Each step of the engine's loop runs the timer due first, if it is
+  // due; when none is, the engine tells the browser when the next one is and waits.
   const timers = new Map();
-  let timerSeq = 0, clock = 0, timerRuns = 0;
-  const MAX_TIMER_RUNS = 10000, MAX_CLOCK = 60000;
+  let timerSeq = 0, clock = 0;
   function setTimer(f, ms, args, repeat) {
     const i = ++timerSeq;
     ms = Math.max(0, +ms || 0);
     timers.set(i, { f, at: clock + ms, ms, args, repeat, seq: i });
     return i;
   }
-  // Runs the timer that is due first. Returns whether there may be more to run; the engine runs
-  // promise jobs between timers.
-  function runTimer() {
-    if (!timers.size || timerRuns >= MAX_TIMER_RUNS) return false;
+  function nextTimer() {
     let next = null, key = 0;
     for (const [k, t] of timers) if (!next || t.at < next.at || (t.at === next.at && t.seq < next.seq)) { next = t; key = k; }
-    if (next.at > MAX_CLOCK) return false;
-    clock = Math.max(clock, next.at);
+    return [next, key];
+  }
+  function runTimer() {
+    const [next, key] = nextTimer();
+    if (!next || next.at > clock) return false;
     if (next.repeat) { next.at = clock + Math.max(next.ms, 1); next.seq = ++timerSeq; } else timers.delete(key);
-    timerRuns++;
     try {
       if (typeof next.f === 'function') next.f(...next.args); else (0, eval)(String(next.f));
     } catch (e) { reportError(e); }
     return true;
   }
+  const dueTime = () => { const [next] = nextTimer(); return next ? Math.min(Math.ceil(next.at), 0x7fffffff) : -1; };
 
   const storage = () => {
     const m = new Map();
@@ -2370,11 +2407,14 @@
     get origin() { return parts.protocol in SPECIAL && parts.protocol !== 'file:' ? parts.protocol + '//' + this.host : 'null'; },
     assign(v) { navigateTo(v); },
     replace(v) { navigateTo(v); },
-    reload() {},
+    reload() { navigateTo(pageURL); },
     toString() { return pageURL; },
   };
-  let navigation = null;
-  function navigateTo(v) { navigation = resolveURL(String(v), pageURL); }
+  // Going to another page: the browser does it once the scripts wait.
+  function navigateTo(v, method = 'GET', type = '', body = '') {
+    const u = resolveURL(String(v), document.baseURI || pageURL);
+    if (u !== null) dom(NAVIGATE, 0, 0, -1, method + '\0' + u + '\0' + type + '\0' + body);
+  }
 
   function format(x, depth = 0) {
     if (typeof x === 'string') return depth ? JSON.stringify(x) : x;
@@ -2492,15 +2532,143 @@
       dispatch(this.signal, new Event('abort'));
     }
   }
-  const noNetwork = () => Promise.reject(new TypeError('This browser has no network access for scripts yet'));
+  // The network: a request goes to the browser, which sends it when the scripts wait, if it is to
+  // the page's own origin, and queues the response as an event.
+  const pending = new Map();
+  function request(method, url, type, body, done) {
+    const u = resolveURL(String(url), document.baseURI || pageURL);
+    if (u === null) return false;
+    const n = dom(FETCH, 0, 0, -1, method + '\0' + u + '\0' + type + '\0' + body);
+    if (n < 0) return false;
+    pending.set(n, done);
+    return true;
+  }
+  function respond(n, text) {
+    const done = pending.get(n);
+    if (!done) return;
+    pending.delete(n);
+    const a = text.indexOf('\0'), b = text.indexOf('\0', a + 1), c = text.indexOf('\0', b + 1);
+    done(+text.slice(0, a), text.slice(a + 1, b), text.slice(b + 1, c), text.slice(c + 1));
+  }
+  class Headers {
+    constructor(init) {
+      state(this).map = new Map();
+      if (init instanceof Headers) init.forEach((v, k) => this.append(k, v));
+      else if (Array.isArray(init)) for (const [k, v] of init) this.append(k, v);
+      else if (init && typeof init === 'object') for (const k of Object.keys(init)) this.append(k, init[k]);
+    }
+    append(k, v) { const m = state(this).map; k = String(k).toLowerCase(); m.set(k, m.has(k) ? m.get(k) + ', ' + v : String(v)); }
+    set(k, v) { state(this).map.set(String(k).toLowerCase(), String(v)); }
+    get(k) { const v = state(this).map.get(String(k).toLowerCase()); return v === undefined ? null : v; }
+    has(k) { return state(this).map.has(String(k).toLowerCase()); }
+    delete(k) { state(this).map.delete(String(k).toLowerCase()); }
+    forEach(f, self) { for (const [k, v] of state(this).map) f.call(self, v, k, this); }
+    *entries() { yield* state(this).map.entries(); }
+    *keys() { yield* state(this).map.keys(); }
+    *values() { yield* state(this).map.values(); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  class FormData {
+    constructor(form) {
+      state(this).list = form instanceof HTMLFormElement ? formEntries(form, null) : [];
+    }
+    append(k, v) { state(this).list.push([String(k), String(v)]); }
+    set(k, v) { this.delete(k); this.append(k, v); }
+    get(k) { const e = state(this).list.find((x) => x[0] === String(k)); return e ? e[1] : null; }
+    getAll(k) { return state(this).list.filter((x) => x[0] === String(k)).map((x) => x[1]); }
+    has(k) { return state(this).list.some((x) => x[0] === String(k)); }
+    delete(k) { state(this).list = state(this).list.filter((x) => x[0] !== String(k)); }
+    forEach(f, self) { for (const [k, v] of state(this).list) f.call(self, v, k, this); }
+    *entries() { yield* state(this).list.map((x) => [x[0], x[1]]); }
+    *keys() { for (const x of state(this).list) yield x[0]; }
+    *values() { for (const x of state(this).list) yield x[1]; }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  const urlencode = (list) => list.map(([k, v]) => encodeForm(k) + '=' + encodeForm(v)).join('&');
+  const encodeForm = (s) => encodeURIComponent(String(s).replace(/\r?\n|\r/g, '\r\n')).replace(/%20/g, '+').replace(/[!'()~]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  // A request body, and its content type.
+  function bodyOf(body) {
+    if (body === undefined || body === null) return ['', ''];
+    if (body instanceof URLSearchParams) return [body.toString(), 'application/x-www-form-urlencoded;charset=UTF-8'];
+    if (body instanceof FormData) return [urlencode(state(body).list), 'application/x-www-form-urlencoded;charset=UTF-8'];
+    return [String(body), 'text/plain;charset=UTF-8'];
+  }
+  class Response {
+    constructor(body = '', init = {}) {
+      Object.assign(state(this), { body: body === null ? '' : String(body), status: init.status === undefined ? 200 : init.status,
+        statusText: init.statusText || '', headers: new Headers(init.headers), url: init.url || '', used: false });
+    }
+    get status() { return state(this).status; }
+    get ok() { const s = state(this).status; return s >= 200 && s < 300; }
+    get statusText() { return state(this).statusText; }
+    get headers() { return state(this).headers; }
+    get url() { return state(this).url; }
+    get redirected() { return false; }
+    get type() { return 'basic'; }
+    get bodyUsed() { return state(this).used; }
+    text() { const s = state(this); if (s.used) return Promise.reject(new TypeError('Body already used')); s.used = true; return Promise.resolve(s.body); }
+    json() { return this.text().then((t) => JSON.parse(t)); }
+    arrayBuffer() { return this.text().then((t) => new TextEncoder().encode(t).buffer); }
+    clone() { const s = state(this); return new Response(s.body, { status: s.status, statusText: s.statusText, headers: s.headers, url: s.url }); }
+  }
+  function fetch(input, init = {}) {
+    init = init || {};
+    const url = input && typeof input === 'object' && 'url' in input ? input.url : input;
+    const method = String(init.method || (input && input.method) || 'GET').toUpperCase();
+    const headers = new Headers(init.headers);
+    const [body, type] = bodyOf(init.body);
+    const signal = init.signal;
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+      let over = false;
+      const ok = request(method, url, headers.get('content-type') || type, method === 'GET' || method === 'HEAD' ? '' : body, (status, ct, u, text) => {
+        if (over) return;
+        over = true;
+        if (!status) reject(new TypeError('Failed to fetch'));
+        else resolve(new Response(text, { status, headers: ct ? { 'content-type': ct } : {}, url: u }));
+      });
+      if (!ok) { reject(new TypeError('Failed to fetch')); return; }
+      if (signal) signal.addEventListener('abort', () => { if (!over) { over = true; reject(new DOMException('Aborted', 'AbortError')); } });
+    });
+  }
   class XMLHttpRequest extends EventTarget {
-    constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ''; this.response = ''; }
-    open() { this.readyState = 1; }
-    setRequestHeader() {}
-    send() { setTimer(() => { this.readyState = 4; dispatch(this, new ProgressEvent('error')); if (this.onerror) this.onerror(new ProgressEvent('error')); }, 0, [], false); }
-    abort() {}
-    getAllResponseHeaders() { return ''; }
-    getResponseHeader() { return null; }
+    constructor() {
+      super();
+      Object.assign(this, { readyState: 0, status: 0, statusText: '', responseText: '', response: '', responseURL: '', responseType: '', timeout: 0, withCredentials: false });
+      state(this).headers = new Headers();
+    }
+    open(method, url) {
+      Object.assign(state(this), { method: String(method).toUpperCase(), url: String(url), type: '', sent: 0 });
+      state(this).headers = new Headers();
+      this.readyState = 1; this.status = 0; this.responseText = ''; this.response = '';
+      this.fire('readystatechange');
+    }
+    setRequestHeader(k, v) { state(this).headers.append(k, v); }
+    fire(type) {
+      const e = type === 'readystatechange' ? new Event(type) : new ProgressEvent(type);
+      dispatch(this, e);
+      const f = this['on' + type];
+      if (typeof f === 'function') { try { f.call(this, e); } catch (err) { reportError(err); } }
+    }
+    send(b) {
+      const s = state(this);
+      const [body, type] = bodyOf(b);
+      const sent = ++s.sent;
+      this.fire('loadstart');
+      const ok = request(s.method, s.url, s.headers.get('content-type') || type, s.method === 'GET' || s.method === 'HEAD' ? '' : body, (status, ct, u, text) => {
+        if (s.sent !== sent) return;
+        s.ct = ct;
+        this.readyState = 4;
+        if (!status) { this.fire('readystatechange'); this.fire('error'); this.fire('loadend'); return; }
+        this.status = status; this.statusText = status === 200 ? 'OK' : ''; this.responseURL = u; this.responseText = text;
+        if (this.responseType === 'json') { try { this.response = JSON.parse(text); } catch (e) { this.response = null; } } else this.response = text;
+        this.fire('readystatechange'); this.fire('load'); this.fire('loadend');
+      });
+      if (!ok) setTimer(() => { if (s.sent !== sent) return; this.readyState = 4; this.fire('readystatechange'); this.fire('error'); this.fire('loadend'); }, 0, [], false);
+    }
+    abort() { const s = state(this); s.sent++; if (this.readyState !== 0 && this.readyState !== 4) { this.readyState = 4; this.fire('abort'); } this.readyState = 0; }
+    getAllResponseHeaders() { const ct = state(this).ct; return ct ? 'content-type: ' + ct + '\r\n' : ''; }
+    getResponseHeader(k) { return String(k).toLowerCase() === 'content-type' ? state(this).ct || null : null; }
   }
   XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
   class IntersectionObserver { constructor() {} observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
@@ -2520,8 +2688,8 @@
   const win = {
     window: global, self: global, globalThis: global, top: global, parent: global, frames: global,
     document, location, console, performance, customElements,
-    navigator: { userAgent: 'Mozilla/5.0 (hognose; text) hognose/0.4', language: 'en-US', languages: ['en-US', 'en'],
-      platform: '', vendor: '', cookieEnabled: true, onLine: false, hardwareConcurrency: 1, maxTouchPoints: 0,
+    navigator: { userAgent: 'Mozilla/5.0 (hognose; text) hognose/0.5', language: 'en-US', languages: ['en-US', 'en'],
+      platform: '', vendor: '', cookieEnabled: true, onLine: true, hardwareConcurrency: 1, maxTouchPoints: 0,
       webdriver: false, doNotTrack: '1', userAgentData: undefined, sendBeacon: () => false, clipboard: undefined,
       serviceWorker: undefined, mediaDevices: undefined, permissions: undefined },
     screen: { width: 640, height: 400, availWidth: 640, availHeight: 400, colorDepth: 8, pixelDepth: 8 },
@@ -2549,7 +2717,7 @@
     structuredClone: (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x))),
     reportError,
     atob, btoa,
-    fetch: noNetwork,
+    fetch, Headers, Response, FormData,
     alert: (m) => print(1, '[alert] ' + (m === undefined ? '' : String(m))),
     confirm: (m) => { print(1, '[confirm] ' + String(m)); return false; },
     prompt: (m) => { print(1, '[prompt] ' + String(m)); return null; },
@@ -2583,6 +2751,110 @@
   // Elements with an id are window properties, as in every browser: looked up when asked.
   // (QuickJS has no hook for unknown globals, so this covers the common `if (window.foo)` form only.)
 
+  // ---- Clicks, typing and forms -----------------------------------------------------------
+
+  // What the pager shows for a form control, when the script has changed it.
+  function reportControl(c) {
+    const n = id(c);
+    if (n < 0) return;
+    if (c instanceof HTMLInputElement && (c.type === 'checkbox' || c.type === 'radio')) dom(CONTROL, n, c.checked ? 2 : 1, -1, '');
+    else if (c instanceof HTMLSelectElement) { const o = c.options[c.selectedIndex]; dom(CONTROL, n, 0, -1, o ? o.text : ''); }
+    else if (c instanceof HTMLInputElement && c.type === 'password') dom(CONTROL, n, 0, -1, '*'.repeat(c.value.length));
+    else if (c instanceof HTMLInputElement || c instanceof HTMLTextAreaElement) dom(CONTROL, n, 0, -1, c.value);
+  }
+  const isSubmit = (e) => (e instanceof HTMLButtonElement && e.type === 'submit') || (e instanceof HTMLInputElement && (e.type === 'submit' || e.type === 'image'));
+  // The pager's click: the event, then what the element does if no listener cancels it.
+  function activate(el) {
+    if (!el || !(el instanceof Element) || el.disabled) return;
+    const input = el instanceof HTMLInputElement ? el : null;
+    let undo = null;
+    if (input && input.type === 'checkbox') { const was = input.checked; input.checked = !was; undo = () => { input.checked = was; }; }
+    else if (input && input.type === 'radio' && !input.checked) {
+      const group = input.name ? Array.from((input.form || document).querySelectorAll('input[type=radio i]')).filter((r) => r.name === input.name) : [input];
+      const was = group.find((r) => r.checked) || null;
+      input.checked = true;
+      undo = () => { input.checked = false; if (was) was.checked = true; };
+    }
+    activeElement = el;
+    const e = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, detail: 1 });
+    state(e).isTrusted = true;
+    const ok = dispatch(el, e);
+    if (!ok) { if (undo) undo(); return; }
+    if (undo) {
+      dispatch(input, new Event('input', { bubbles: true }));
+      dispatch(input, new Event('change', { bubbles: true }));
+      return;
+    }
+    // The nearest link, or a submit or reset button, or the label's control.
+    for (let t = el; t && t instanceof Element; t = t.parentElement) {
+      if ((t instanceof HTMLAnchorElement || t instanceof HTMLAreaElement) && t.hasAttribute('href')) { navigateTo(t.href); return; }
+      if (isSubmit(t)) { if (t.form) submitForm(t.form, t, true); return; }
+      if (t instanceof HTMLButtonElement && t.type === 'reset' || t instanceof HTMLInputElement && t.type === 'reset') { if (t.form) t.form.reset(); return; }
+      if (t instanceof classes.HTMLLabelElement) {
+        const c = t.htmlFor ? document.getElementById(t.htmlFor) : t.querySelector('input,select,textarea,button');
+        if (c && c !== el) activate(c);
+        return;
+      }
+    }
+  }
+  // Text the pager typed into a control: a new value, then input and change. For a select it
+  // picks the option with that text or value, or that number (from 1).
+  function typeInto(el, text) {
+    if (!el || el.disabled || el.readOnly) return;
+    activeElement = el;
+    if (el instanceof HTMLSelectElement) {
+      const os = Array.from(el.options);
+      let i = os.findIndex((o) => o.text === text || o.value === text);
+      if (i < 0) i = os.findIndex((o) => o.text.toLowerCase().startsWith(text.toLowerCase()));
+      if (i < 0 && /^\d+$/.test(text)) i = +text - 1;
+      if (i < 0 || i >= os.length) return;
+      el.selectedIndex = i;
+    } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      el.value = text;
+      dispatch(el, new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+    } else return;
+    dispatch(el, new Event('change', { bubbles: true }));
+    // The pager's line ends in Enter, which submits a form that has one text field and no
+    // submit button (implicit submission). With a button, the pager clicks it instead.
+    if (el instanceof HTMLInputElement && el.form && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'hidden'].includes(el.type)) {
+      const all = Array.from(el.form.elements);
+      const fields = all.filter((c) => c instanceof HTMLInputElement && !['hidden', 'checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file'].includes(c.type));
+      if (!all.some(isSubmit) && fields.length === 1) submitForm(el.form, null, true);
+    }
+  }
+  // A form's entries (§4.10.21.4), as [name, value] pairs.
+  function formEntries(form, submitter) {
+    const list = [];
+    for (const c of form.elements) {
+      const name = c.getAttribute('name');
+      if (!name || c.disabled || c.closest('datalist')) continue;
+      if (c instanceof HTMLButtonElement || (c instanceof HTMLInputElement && ['submit', 'image', 'reset', 'button'].includes(c.type))) {
+        if (c === submitter && isSubmit(c)) list.push([name, c.value]);
+        continue;
+      }
+      if (c instanceof HTMLInputElement) {
+        if ((c.type === 'checkbox' || c.type === 'radio') && !c.checked) continue;
+        if (c.type === 'file') continue;
+        list.push([name, c.value]);
+      } else if (c instanceof HTMLSelectElement) {
+        for (const o of c.options) if (o.selected || (!c.multiple && o.index === c.selectedIndex)) { list.push([name, o.value]); if (!c.multiple) break; }
+      } else if (c instanceof HTMLTextAreaElement) list.push([name, c.value]);
+    }
+    return list;
+  }
+  function submitForm(form, submitter, events) {
+    if (events && !dispatch(form, Object.assign(new Event('submit', { bubbles: true, cancelable: true }), {}))) return;
+    const list = formEntries(form, submitter);
+    const pick = (attr) => (submitter && submitter.hasAttribute('form' + attr) ? submitter.getAttribute('form' + attr) : form.getAttribute(attr));
+    const action = resolveURL(pick('action') || pageURL, document.baseURI || pageURL);
+    if (action === null) return;
+    const method = (pick('method') || 'get').toLowerCase();
+    if (method === 'dialog') return;
+    const query = urlencode(list);
+    if (method === 'post') navigateTo(action, 'POST', 'application/x-www-form-urlencoded', query);
+    else navigateTo(action.replace(/[?#].*$/, '') + '?' + query);
+  }
+
   // ---- The page's life --------------------------------------------------------------------
 
   global.__before_script = (i) => {
@@ -2609,5 +2881,20 @@
     }
   };
   global.__timer = runTimer;
-  global.__navigation = () => navigation;
+  global.__due = dueTime;
+  global.__wake = (t) => { if (t > clock) clock = t; };
+  // Handles the next event from the browser; returns whether there was one.
+  global.__event = () => {
+    const r = dom(EVENT);
+    if (!(r > 0)) return false;
+    const kind = r % 16, x = Math.floor(r / 16);
+    const text = kind === 1 ? '' : doms(LAST);
+    try {
+      if (kind === 1) activate(wrap(x));
+      else if (kind === 2) typeInto(wrap(x), text);
+      else if (kind === 3) respond(x, text);
+    } catch (e) { reportError(e); }
+    return true;
+  };
+
 })(globalThis);

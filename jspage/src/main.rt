@@ -1,8 +1,16 @@
-//! `jspage [--fuel N] [--url URL] [--root DIR] [--tree] ENGINE.wasm PAGE.html` parses PAGE, runs its scripts
-//! in ENGINE (`jsdom/engine/engine.wasm`, QuickJS-ng with the DOM) on the verified interpreter,
-//! then prints what the scripts printed and the document as they left it: as markup, or with
-//! `--tree` in html5lib-tests' tree format. A script's `src` is read as a file, relative to
-//! PAGE's folder, or to DIR if it starts with `/`. The page's URL is URL (`file:///` plus PAGE's name by default).
+//! `jspage [--fuel N] [--url URL] [--root DIR] [--tree] [--do ACTIONS] ENGINE.wasm PAGE.html` parses
+//! PAGE, runs its scripts in ENGINE (`jsdom/engine/engine.wasm`, QuickJS-ng with the DOM) on the
+//! verified interpreter, then prints what the scripts printed and the document as they left it:
+//! as markup, or with `--tree` in html5lib-tests' tree format. A script's `src` is read as a file,
+//! relative to PAGE's folder, or to DIR if it starts with `/`. The page's URL is URL (`file:///`
+//! plus PAGE's name by default).
+//!
+//! The clock is virtual. After the load events, the ACTIONS file's lines happen, in order:
+//! `click SELECTOR`, `type SELECTOR TEXT` (the selector is one word), `wait MS` (the timers due
+//! meanwhile run), and `show` (prints the document as it is). Then the timers run for up to a
+//! minute more. Requests the scripts make to the page's own origin are answered from files (PAGE's
+//! folder for a `file:` page, DIR otherwise); each is printed as `request: METHOD URL`, and each
+//! page the scripts go to as `navigate: METHOD URL`.
 //!
 //! The exit status is 0, or 125 if the engine trapped or ran out of fuel (reported on standard
 //! error), or 126 if something couldn't be read.
@@ -25,6 +33,7 @@ fn main() -> u8 {
     let mut tree = false;
     let mut root: Vec<u8> = b"./".to_vec();
     let mut paths: Vec<Vec<u8>> = Vec::new();
+    let mut actions: Option<Vec<u8>> = None;
     let mut budget: usize = 64;
     while budget > 0 {
         budget -= 1;
@@ -46,12 +55,16 @@ fn main() -> u8 {
             }
         } else if a == b"--tree" {
             tree = true;
+        } else if a == b"--do" {
+            if let Some(d) = arguments.next_bytes() {
+                actions = Some(d.to_vec());
+            }
         } else {
             paths.push(a.to_vec());
         }
     }
     if paths.len() != 2 {
-        complain(b"jspage: usage: jspage [--fuel N] [--url URL] [--root DIR] [--tree] ENGINE.wasm PAGE.html");
+        complain(b"jspage: usage: jspage [--fuel N] [--url URL] [--root DIR] [--tree] [--do ACTIONS] ENGINE.wasm PAGE.html");
         return 126;
     }
     let Some(engine) = read(paths[0].as_slice()) else {
@@ -93,18 +106,74 @@ fn main() -> u8 {
             None => sources.push((s.node, s.text.clone())),
         }
     }
-    let out = jsdom::run_scripts(engine.as_slice(), &mut page, page_url.as_slice(), sources, fuel, 1_767_225_600_000_000_000);
-    let _ = std::io::stdout().write_all(out.stdout.as_slice());
-    let _ = std::io::stderr().write_all(out.stderr.as_slice());
-    let doc = if tree {
-        html::serialize::test_tree(&page.dom, 0)
-    } else {
-        let mut m = jsdom::markup::serialize(&page.dom, 0, false);
-        m.push(b'\n');
-        m
+    let script = match &actions {
+        Some(path) => match read(path.as_slice()) {
+            Some(b) => b,
+            None => {
+                complain(b"jspage: can't read the actions");
+                return 126
+            }
+        },
+        None => Vec::new(),
     };
-    let _ = std::io::stdout().write_all(doc.as_slice());
-    let r = out.ran;
+    let files = if page_url.len() >= 7 && &page_url[..7] == b"file://" { folder.clone() } else { root.clone() };
+    let mut s = jsdom::open(engine.as_slice(), page, page_url.as_slice(), sources, 1_767_225_600_000_000_000);
+    let mut left = jsdom::settle(&mut s, 0, fuel);
+    left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
+    for line in lines(script.as_slice()).as_slice() {
+        let (word, rest) = word_of(line.as_slice());
+        if word == b"click" || word == b"type" {
+            let (selector, text) = if word == b"click" { (rest, &b""[..]) } else { word_of(rest) };
+            let found = match jsdom::query(&s.page.dom, 0, selector, false) {
+                Some(list) => if list.len() > 0 { Some(list[0]) } else { None },
+                None => None,
+            };
+            match found {
+                Some(n) => {
+                    let kind = if word == b"click" { jsdom::CLICK } else { jsdom::INPUT };
+                    jsdom::push_event(&mut s.page, kind, n, text.to_vec());
+                    let now = s.clock;
+                    left = jsdom::settle(&mut s, now, left);
+                }
+                None => {
+                    let mut m = b"jspage: nothing matches ".to_vec();
+                    m.extend_from_slice(selector);
+                    complain(m.as_slice());
+                }
+            }
+        } else if word == b"wait" {
+            let end = s.clock.saturating_add(number(rest));
+            let mut k: usize = 0;
+            while k < jsdom::MAX_WAITS && s.how == jsdom::WAITING && s.due != jsdom::NO_DUE && s.due <= end && left > 0 {
+                k += 1;
+                let due = s.due;
+                left = jsdom::settle(&mut s, due, left);
+                left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
+            }
+            left = jsdom::settle(&mut s, end, left);
+        } else if word == b"show" {
+            print_output(&mut s);
+            let _ = std::io::stdout().write_all(document(&s.page.dom, tree).as_slice());
+        } else if word.len() > 0 && word[0] != b'#' {
+            let mut m = b"jspage: unknown action ".to_vec();
+            m.extend_from_slice(word);
+            complain(m.as_slice());
+        }
+        left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
+    }
+    // The rest of the timers, for up to a minute.
+    let end = s.clock.saturating_add(jsdom::MAX_CLOCK);
+    let mut k: usize = 0;
+    while k < jsdom::MAX_WAITS && s.how == jsdom::WAITING && s.due != jsdom::NO_DUE && s.due <= end && left > 0 {
+        k += 1;
+        let due = s.due;
+        left = jsdom::settle(&mut s, due, left);
+        left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
+    }
+    jsdom::close(&mut s, left);
+    print_output(&mut s);
+    let _ = std::io::stdout().write_all(document(&s.page.dom, tree).as_slice());
+    let r = if s.how == jsdom::BUSY { wasi::ran(OUT_OF_FUEL, 0, b"") } else { s.ran };
     if r.how == EXITED {
         return 0;
     }
@@ -186,4 +255,162 @@ fn number(a: &[u8]) -> u64 {
         }
     }
     v
+}
+
+#[partial]
+#[unconfined]
+fn print_output(s: &mut jsdom::Session) {
+    let (out, err) = jsdom::take_output(s);
+    let _ = std::io::stdout().write_all(out.as_slice());
+    let _ = std::io::stderr().write_all(err.as_slice());
+}
+
+#[total]
+fn document(dom: &html::Dom, tree: bool) -> Vec<u8> {
+    if tree {
+        html::serialize::test_tree(dom, 0)
+    } else {
+        let mut m = jsdom::markup::serialize(dom, 0, false);
+        m.push(b'\n');
+        m
+    }
+}
+
+/// The lines of `text`.
+#[total]
+fn lines(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    for &c in text {
+        if c == b'\n' {
+            out.push(core::mem::replace(&mut line, Vec::new()));
+        } else if c != b'\r' {
+            line.push(c);
+        }
+    }
+    if line.len() > 0 {
+        out.push(line);
+    }
+    out
+}
+
+/// The first word of `line`, and the rest after the spaces that follow it.
+#[total]
+fn word_of(line: &[u8]) -> (&[u8], &[u8]) {
+    let mut a: usize = 0;
+    while a < line.len() && line[a] == b' ' {
+        a += 1;
+    }
+    let mut b = a;
+    while b < line.len() && line[b] != b' ' {
+        b += 1;
+    }
+    let mut c = b;
+    while c < line.len() && line[c] == b' ' {
+        c += 1;
+    }
+    if a <= b && b <= c && c <= line.len() { (&line[a..b], &line[c..]) } else { (&[], &[]) }
+}
+
+/// The origin part of `url`: up to the `/` after its host (`file://` for a file).
+#[total]
+fn origin_end(url: &[u8]) -> usize {
+    let mut slashes: usize = 0;
+    let mut k: usize = 0;
+    while k < url.len() {
+        if url[k] == b'/' {
+            slashes += 1;
+            if slashes == 3 {
+                return k;
+            }
+        }
+        k += 1;
+    }
+    url.len()
+}
+
+#[total]
+fn content_type(path: &[u8]) -> &'static [u8] {
+    if path.ends_with(b".json") {
+        b"application/json"
+    } else if path.ends_with(b".html") {
+        b"text/html"
+    } else if path.ends_with(b".js") {
+        b"text/javascript"
+    } else if path.ends_with(b".txt") {
+        b"text/plain"
+    } else {
+        b"application/octet-stream"
+    }
+}
+
+/// Answers the requests the scripts made, from files under `files`, and prints them and where the
+/// scripts asked to go. Returns the fuel not spent.
+#[partial]
+#[unconfined]
+fn serve(s: &mut jsdom::Session, page_url: &[u8], files: &[u8], fuel: u64) -> u64 {
+    let mut left = fuel;
+    let o = origin_end(page_url);
+    let origin = if o <= page_url.len() { &page_url[..o] } else { page_url };
+    let mut rounds: usize = 0;
+    while rounds < 64 {
+        rounds += 1;
+        print_output(s);
+        if let Some(n) = core::mem::take(&mut s.page.navigation) {
+            let mut m = b"navigate: ".to_vec();
+            m.extend_from_slice(n.method.as_slice());
+            m.push(b' ');
+            m.extend_from_slice(n.url.as_slice());
+            if n.body.len() > 0 {
+                m.push(b' ');
+                m.extend_from_slice(n.body.as_slice());
+            }
+            m.push(b'\n');
+            let _ = std::io::stdout().write_all(m.as_slice());
+        }
+        let requests = core::mem::take(&mut s.page.requests);
+        if requests.len() == 0 {
+            break;
+        }
+        for r in requests {
+            let mut m = b"request: ".to_vec();
+            m.extend_from_slice(r.method.as_slice());
+            m.push(b' ');
+            m.extend_from_slice(r.url.as_slice());
+            if r.body.len() > 0 {
+                m.push(b' ');
+                m.extend_from_slice(r.body.as_slice());
+            }
+            m.push(b'\n');
+            let _ = std::io::stdout().write_all(m.as_slice());
+            let same = r.url.len() > origin.len() && r.url.starts_with(origin) && r.url[origin.len()] == b'/';
+            let mut text: Vec<u8> = Vec::new();
+            if !same {
+                text.extend_from_slice(b"0\0\0");
+            } else {
+                let path = without_query(&r.url[origin.len() + 1..]);
+                let mut file = files.to_vec();
+                file.extend_from_slice(path);
+                match read(file.as_slice()) {
+                    Some(body) => {
+                        text.extend_from_slice(b"200\0");
+                        text.extend_from_slice(content_type(path));
+                        text.push(0);
+                        text.extend_from_slice(r.url.as_slice());
+                        text.push(0);
+                        text.extend_from_slice(body.as_slice());
+                    }
+                    None => {
+                        text.extend_from_slice(b"404\0text/plain\0");
+                        text.extend_from_slice(r.url.as_slice());
+                        text.extend_from_slice(b"\0not found");
+                    }
+                }
+            }
+            jsdom::push_event(&mut s.page, jsdom::RESPONSE, r.id, text);
+        }
+        let now = s.clock;
+        left = jsdom::settle(s, now, left);
+    }
+    left
 }

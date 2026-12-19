@@ -62,6 +62,28 @@ pub const PARSE_FRAGMENT: u64 = 32;
 pub const PARSE_URL: u64 = 33;
 pub const CREATE_DOCTYPE: u64 = 34;
 pub const NS_URI: u64 = 35;
+/// The live page's operations (W5). `WAIT` is answered by the run loop, not by `call`: the engine
+/// has nothing to do until `a` milliseconds after the page started (-1: until an event), and the
+/// run pauses there until the embedder answers with the time, or -1 to end the page.
+pub const WAIT: u64 = 36;
+/// The next event, as `kind + 16 * x` (0: none), with its text for `TAKE`.
+pub const EVENT: u64 = 37;
+/// A request, `METHOD NUL URL NUL CONTENT-TYPE NUL BODY`; answers its number.
+pub const FETCH: u64 = 38;
+/// Go to another page, in the same form as `FETCH`.
+pub const NAVIGATE: u64 = 39;
+/// Node `a` has a click listener.
+pub const CLICKABLE: u64 = 40;
+/// Form control `a` shows `s` and, for `b` 1 or 2, is unchecked or checked.
+pub const CONTROL: u64 = 41;
+/// The length of the last answer, for `TAKE` to copy again (an event's text, say).
+pub const LAST: u64 = 42;
+
+/// Event kinds: a click on node `x`, text typed into control `x`, and the response to request
+/// `x` (its text is `STATUS NUL CONTENT-TYPE NUL URL NUL BODY`).
+pub const CLICK: u64 = 1;
+pub const INPUT: u64 = 2;
+pub const RESPONSE: u64 = 3;
 
 /// -1 as an i64: no such node, or no answer.
 pub const NO: u64 = 0xffff_ffff_ffff_ffff;
@@ -74,6 +96,37 @@ pub const NOT_FOUND: u64 = 0xffff_ffff_ffff_fff8;
 pub const MAX_NODES: usize = 1 << 22;
 /// The longest string a script may send in one call.
 pub const MAX_STRING: u64 = 1 << 26;
+/// The most events waiting, requests waiting, click listeners and form controls kept.
+pub const MAX_EVENTS: usize = 1024;
+pub const MAX_REQUESTS: usize = 64;
+pub const MAX_MARKS: usize = 65536;
+
+/// Something that happened to the page, waiting for the engine to ask.
+#[derive(Clone, Drop)]
+pub struct Event {
+    pub kind: u64,
+    pub x: usize,
+    pub text: Vec<u8>,
+}
+
+/// A request a script made, or a page to go to.
+#[derive(Clone, Drop)]
+pub struct Request {
+    pub id: usize,
+    pub method: Vec<u8>,
+    pub url: Vec<u8>,
+    pub content_type: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+/// A form control's state as the script has it: the text it shows, and for a checkbox or radio
+/// button, `checked` 1 (off) or 2 (on); 0 otherwise.
+#[derive(Clone, Drop)]
+pub struct Control {
+    pub node: usize,
+    pub value: Vec<u8>,
+    pub checked: u8,
+}
 
 /// The page as scripts see it.
 #[derive(Drop)]
@@ -81,10 +134,49 @@ pub struct Page {
     pub dom: Dom,
     /// The answer that `TAKE` copies out.
     pub out: Vec<u8>,
+    /// Events for the engine, oldest first.
+    pub events: Vec<Event>,
+    /// Requests the scripts made, for the embedder to send.
+    pub requests: Vec<Request>,
+    pub requests_made: usize,
+    /// Where the scripts asked to go.
+    pub navigation: Option<Request>,
+    /// Nodes with click listeners.
+    pub clickable: Vec<usize>,
+    pub controls: Vec<Control>,
+    /// Whether the document (or a control) changed since the embedder last cleared this.
+    pub changed: bool,
 }
 
 pub fn new_page(dom: Dom) -> Page {
-    Page { dom, out: Vec::new() }
+    Page {
+        dom,
+        out: Vec::new(),
+        events: Vec::new(),
+        requests: Vec::new(),
+        requests_made: 0,
+        navigation: None,
+        clickable: Vec::new(),
+        controls: Vec::new(),
+        changed: false,
+    }
+}
+
+/// Queues an event; says whether there was room.
+pub fn push_event(p: &mut Page, kind: u64, x: usize, text: Vec<u8>) -> bool {
+    if p.events.len() >= MAX_EVENTS {
+        return false;
+    }
+    p.events.push(Event { kind, x, text });
+    true
+}
+
+/// A request from its `METHOD NUL URL NUL CONTENT-TYPE NUL BODY` form.
+fn request_of(id: usize, s: &[u8]) -> Request {
+    let (method, rest) = split(s);
+    let (url, rest) = split(rest);
+    let (content_type, body) = split(rest);
+    Request { id, method: method.to_vec(), url: url.to_vec(), content_type: content_type.to_vec(), body: body.to_vec() }
 }
 
 fn arg(args: &[u64], i: usize) -> u64
@@ -213,7 +305,9 @@ fn text_content(dom: &Dom, n: usize) -> Vec<u8> {
 
 /// The elements under `root` that selector list `sel` matches, in tree order (only the first
 /// unless `all`); `None` if `sel` doesn't parse.
-fn query(dom: &Dom, root: usize, sel: &[u8], all: bool) -> Option<Vec<usize>> {
+/// The elements under `root` that match the selector list `sel` (all of them, or the first),
+/// in tree order; `None` if `sel` doesn't parse.
+pub fn query(dom: &Dom, root: usize, sel: &[u8], all: bool) -> Option<Vec<usize>> {
     let list = selector::parse_text(sel)?;
     let top = edit::root_of(dom, root);
     let whole = selector::tree(dom, top);
@@ -328,6 +422,62 @@ pub fn call(p: &mut Page, args: &[u64], mem: &mut Vec<u8>) -> u64 {
     let Some(s) = bytes(mem, ptr, len) else {
         return NO
     };
+    if op == LAST {
+        return p.out.len() as u64;
+    }
+    if op == EVENT {
+        if p.events.len() == 0 {
+            return 0;
+        }
+        let e = p.events.remove(0);
+        p.out = e.text;
+        let x = if e.x < 0x0800_0000 { e.x as u64 } else { 0 };
+        return e.kind % 16 + 16 * x;
+    }
+    if op == FETCH {
+        if p.requests.len() >= MAX_REQUESTS || p.requests_made >= 0x7fff_ffff {
+            return NO;
+        }
+        p.requests_made += 1;
+        let r = request_of(p.requests_made, s.as_slice());
+        p.requests.push(r);
+        return p.requests_made as u64;
+    }
+    if op == NAVIGATE {
+        p.navigation = Some(request_of(0, s.as_slice()));
+        return 0;
+    }
+    if op == CLICKABLE {
+        let Some(n) = a else { return NO };
+        if p.clickable.len() >= MAX_MARKS {
+            return NO;
+        }
+        p.clickable.push(n);
+        return 0;
+    }
+    if op == CONTROL {
+        let Some(n) = a else { return NO };
+        let checked = arg(args, 2) % 3;
+        p.changed = true;
+        let count = p.controls.len();
+        let mut i: usize = 0;
+        while i < count && i < p.controls.len() {
+            if p.controls[i].node == n {
+                p.controls[i].value = s;
+                p.controls[i].checked = checked as u8;
+                return 0;
+            }
+            i += 1;
+        }
+        if p.controls.len() >= MAX_MARKS {
+            return NO;
+        }
+        p.controls.push(Control { node: n, value: s, checked: checked as u8 });
+        return 0;
+    }
+    if op == SET_DATA || op == SET_ATTR || op == REMOVE_ATTR || op == INSERT || op == REMOVE {
+        p.changed = true;
+    }
     let dom = &mut p.dom;
     if op == TYPE {
         return match a {
@@ -614,78 +764,256 @@ pub const IMPORTS: [Import; 1] = [Import {
     id: wasi::EXTRA,
 }];
 
-/// Runs the engine `b` (its `_start`) with `w` for its world and `p` for its page, for at most
-/// `fuel` instructions.
-pub fn run(b: &[u8], w: &mut Wasi, p: &mut Page, fuel: u64) -> Ran {
+/// A running engine: its store and thread, kept between steps so that a page stays alive.
+#[derive(Drop)]
+pub struct Live {
+    store: runtime::Store,
+    thread: exec::Thread,
+    memory: usize,
+    pub w: Wasi,
+    /// Whether the thread is stopped in `WAIT`, which `resume` answers.
+    waiting: bool,
+    params: usize,
+    /// How it ended, once it has.
+    pub ended: Option<Ran>,
+}
+
+/// How a step stopped. `how` is `WAITING`, `BUSY` (out of the fuel given; it can go on), or how
+/// the engine ended (`EXITED`, `TRAPPED`, `FAILED`). For `WAITING`, `due` is when the engine next
+/// has a timer to run, in milliseconds since the page started, or `NO_DUE`.
+#[derive(Clone, Copy, Drop)]
+pub struct Step {
+    pub how: u8,
+    pub due: u64,
+    pub ran: Ran,
+    /// The fuel not spent.
+    pub left: u64,
+}
+
+pub const WAITING: u8 = 10;
+pub const BUSY: u8 = 11;
+pub const NO_DUE: u64 = 0xffff_ffff_ffff_ffff;
+
+fn stop(how: u8, code: u32, what: &'static [u8], left: u64) -> Step {
+    Step { how, due: NO_DUE, ran: wasi::ran(how, code, what), left }
+}
+
+/// Instantiates the engine `b`, with `w` for its world, ready to run its `_start`.
+pub fn start(b: &[u8], w: Wasi) -> Result<Live, Ran> {
     let m = match decode(b) {
         Ok(m) => m,
-        Err(e) => return wasi::ran(FAILED, 0, e.what),
+        Err(e) => return Err(wasi::ran(FAILED, 0, e.what)),
     };
     let mut store = runtime::new_store();
     let imports = match wasi::link_with(&mut store, b, &m, &IMPORTS) {
         Ok(i) => i,
-        Err(what) => return wasi::ran(FAILED, 0, what),
+        Err(what) => return Err(wasi::ran(FAILED, 0, what)),
     };
     let started = match runtime::instantiate(&mut store, b, &m, &imports) {
         Ok(s) => s,
-        Err(f) => return wasi::ran(if f.trapped { TRAPPED } else { FAILED }, 0, f.what),
+        Err(f) => return Err(wasi::ran(if f.trapped { TRAPPED } else { FAILED }, 0, f.what)),
     };
-    let Some(start) = runtime::export(&store, started.instance, b"_start", KIND_FUNC) else {
-        return wasi::ran(FAILED, 0, b"no _start")
+    let Some(entry) = runtime::export(&store, started.instance, b"_start", KIND_FUNC) else {
+        return Err(wasi::ran(FAILED, 0, b"no _start"))
     };
     let memory = match runtime::export(&store, started.instance, b"memory", KIND_MEMORY) {
         Some(a) => a as usize,
         None => NONE as usize,
     };
     let mut thread = exec::new_thread();
-    if !exec::start(&store, &mut thread, start, &[]) {
-        return wasi::ran(FAILED, 0, b"_start takes arguments");
+    if !exec::start(&store, &mut thread, entry, &[]) {
+        return Err(wasi::ran(FAILED, 0, b"_start takes arguments"));
+    }
+    Ok(Live { store, thread, memory, w, waiting: false, params: 0, ended: None })
+}
+
+/// Runs `live` on page `p` for at most `fuel` instructions, until it waits, ends, or runs out.
+/// If it was waiting, `answer` is what `WAIT` returns: the time in milliseconds since the page
+/// started, or `NO` to end the page.
+pub fn resume(live: &mut Live, p: &mut Page, answer: u64, fuel: u64) -> Step {
+    if let Some(r) = live.ended {
+        return Step { how: r.how, due: NO_DUE, ran: r, left: fuel };
+    }
+    if live.waiting {
+        live.waiting = false;
+        if !exec::finish_host(&mut live.thread, live.params, &[answer]) {
+            let r = wasi::ran(TRAPPED, 0, b"bad host call");
+            live.ended = Some(r);
+            return stop(TRAPPED, 0, b"bad host call", fuel);
+        }
     }
     let mut left = fuel;
     while left > 0 {
-        let r = exec::run(&mut store, &mut thread, left);
+        let r = exec::run(&mut live.store, &mut live.thread, left);
         // Each host call costs one unit too, so that the loop ends.
         left = if r.left < left { r.left } else { left - 1 };
         if r.how == RETURNED {
-            return wasi::ran(EXITED, 0, b"");
+            live.ended = Some(wasi::ran(EXITED, 0, b""));
+            return stop(EXITED, 0, b"", left);
         } else if r.how == exec::OUT_OF_FUEL {
             continue;
         } else if r.how != HOST_CALL {
-            return wasi::ran(TRAPPED, 0, r.what);
+            live.ended = Some(wasi::ran(TRAPPED, 0, r.what));
+            return stop(TRAPPED, 0, r.what, left);
         }
         let f = r.func as usize;
-        if f >= store.funcs.len() {
-            return wasi::ran(TRAPPED, 0, b"bad host call");
+        if f >= live.store.funcs.len() {
+            live.ended = Some(wasi::ran(TRAPPED, 0, b"bad host call"));
+            return stop(TRAPPED, 0, b"bad host call", left);
         }
-        let id = store.funcs[f].host;
-        let params = store.funcs[f].params;
-        let results = store.funcs[f].results;
-        let sp = thread.sp;
-        if params > sp || sp > thread.stack.len() {
-            return wasi::ran(TRAPPED, 0, b"bad host call");
+        let id = live.store.funcs[f].host;
+        let params = live.store.funcs[f].params;
+        let results = live.store.funcs[f].results;
+        let sp = live.thread.sp;
+        if params > sp || sp > live.thread.stack.len() {
+            live.ended = Some(wasi::ran(TRAPPED, 0, b"bad host call"));
+            return stop(TRAPPED, 0, b"bad host call", left);
         }
-        let args = thread.stack[sp - params..sp].to_vec();
+        let args = live.thread.stack[sp - params..sp].to_vec();
+        if id >= wasi::EXTRA && results == 1 && arg(args.as_slice(), 0) == WAIT {
+            live.waiting = true;
+            live.params = params;
+            let d = arg(args.as_slice(), 1);
+            let due = if d < 0x8000_0000 { d } else { NO_DUE };
+            return Step { how: WAITING, due, ran: wasi::ran(WAITING, 0, b""), left };
+        }
         let mut empty: Vec<u8> = Vec::new();
-        let result = if memory < store.state.mems.len() {
+        let memory = live.memory;
+        let result = if memory < live.store.state.mems.len() {
             if id >= wasi::EXTRA {
-                call(p, &args, &mut store.state.mems[memory].bytes)
+                call(p, &args, &mut live.store.state.mems[memory].bytes)
             } else {
-                wasi::call(w, id, &args, &mut store.state.mems[memory].bytes)
+                wasi::call(&mut live.w, id, &args, &mut live.store.state.mems[memory].bytes)
             }
         } else if id >= wasi::EXTRA {
             call(p, &args, &mut empty)
         } else {
-            wasi::call(w, id, &args, &mut empty)
+            wasi::call(&mut live.w, id, &args, &mut empty)
         };
-        if let Some(code) = w.exit {
-            return wasi::ran(EXITED, code, b"");
+        if let Some(code) = live.w.exit {
+            live.ended = Some(wasi::ran(EXITED, code, b""));
+            return stop(EXITED, code, b"", left);
         }
-        let ok = if results == 0 { exec::finish_host(&mut thread, params, &[]) } else { exec::finish_host(&mut thread, params, &[result]) };
+        let ok = if results == 0 { exec::finish_host(&mut live.thread, params, &[]) } else { exec::finish_host(&mut live.thread, params, &[result]) };
         if !ok {
-            return wasi::ran(TRAPPED, 0, b"bad host call");
+            live.ended = Some(wasi::ran(TRAPPED, 0, b"bad host call"));
+            return stop(TRAPPED, 0, b"bad host call", left);
         }
     }
-    wasi::ran(OUT_OF_FUEL, 0, b"")
+    stop(BUSY, 0, b"", 0)
+}
+
+/// How far the clock of a page that is run to its end may go: 60 seconds after it started.
+pub const MAX_CLOCK: u64 = 60_000;
+/// The most times such a page may wait.
+pub const MAX_WAITS: usize = 100_000;
+
+/// A live page: the engine, the page, and the clock (milliseconds since the page started).
+#[derive(Drop)]
+pub struct Session {
+    pub live: Option<Live>,
+    pub page: Page,
+    pub clock: u64,
+    start_ns: u64,
+    /// How the last step stopped (`BUSY` before the first), and when the next timer is due.
+    pub how: u8,
+    pub due: u64,
+    pub ran: Ran,
+}
+
+/// The most steps one `settle` takes: each runs the timers due and the events queued.
+pub const MAX_STEPS: usize = 10_000;
+
+/// The engine's world for `sources` (each a script element and its code), on a page at `url`.
+fn world(url: &[u8], sources: Vec<(usize, Vec<u8>)>, now: u64) -> Wasi {
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    args.push(b"engine".to_vec());
+    args.push(url.to_vec());
+    let mut files: Vec<wasi::File> = Vec::new();
+    for (node, code) in sources {
+        let mut path = b"s".to_vec();
+        push_decimal(&mut path, files.len());
+        path.extend_from_slice(b".js");
+        let mut a: Vec<u8> = Vec::new();
+        if node < 0x8000_0000 {
+            push_decimal(&mut a, node);
+        } else {
+            a.extend_from_slice(b"-1");
+        }
+        a.extend_from_slice(b":/");
+        a.extend_from_slice(path.as_slice());
+        args.push(a);
+        files.push(wasi::File { path, bytes: code });
+    }
+    wasi::new(args, Vec::new(), files, Vec::new(), now, 1)
+}
+
+/// Starts the scripts `sources` of `page` at `url` in `engine`; nothing runs until `settle`.
+/// The clock starts at `now`, in nanoseconds since 1970.
+pub fn open(engine: &[u8], page: Page, url: &[u8], sources: Vec<(usize, Vec<u8>)>, now: u64) -> Session {
+    match start(engine, world(url, sources, now)) {
+        Ok(l) => Session { live: Some(l), page, clock: 0, start_ns: now, how: BUSY, due: NO_DUE, ran: wasi::ran(BUSY, 0, b"") },
+        Err(r) => Session { live: None, page, clock: 0, start_ns: now, how: r.how, due: NO_DUE, ran: r },
+    }
+}
+
+/// Whether the session's engine has ended.
+pub fn ended(s: &Session) -> bool {
+    s.how != WAITING && s.how != BUSY
+}
+
+/// Moves the clock to `t` (if that is later), then runs the engine, for at most `fuel`
+/// instructions, until it waits with no timer due by then, or ends, or runs out of the fuel
+/// (`how` is `BUSY`; the next `settle` goes on). The first runs the scripts and the load
+/// events. Returns the fuel not spent.
+pub fn settle(s: &mut Session, t: u64, fuel: u64) -> u64 {
+    if t > s.clock {
+        s.clock = t;
+    }
+    let mut left = fuel;
+    let Some(live) = &mut s.live else {
+        return left
+    };
+    let mut steps: usize = 0;
+    while steps < MAX_STEPS {
+        steps += 1;
+        if s.how != WAITING && s.how != BUSY {
+            return left;
+        }
+        let at = s.start_ns.saturating_add(s.clock.saturating_mul(1_000_000));
+        if at > live.w.now {
+            live.w.now = at;
+        }
+        let step = resume(live, &mut s.page, s.clock, left);
+        left = step.left;
+        s.how = step.how;
+        s.due = step.due;
+        s.ran = step.ran;
+        if step.how != WAITING || step.due == NO_DUE || step.due > s.clock {
+            return left;
+        }
+    }
+    left
+}
+
+/// Ends the session's engine (its `WAIT` answers -1), for at most `fuel` instructions.
+pub fn close(s: &mut Session, fuel: u64) {
+    let Some(live) = &mut s.live else {
+        return
+    };
+    if s.how == WAITING {
+        let step = resume(live, &mut s.page, NO, fuel);
+        s.how = step.how;
+        s.ran = step.ran;
+    }
+}
+
+/// What the scripts printed since the last call: standard output, then standard error.
+pub fn take_output(s: &mut Session) -> (Vec<u8>, Vec<u8>) {
+    match &mut s.live {
+        Some(l) => (core::mem::take(&mut l.w.stdout), core::mem::take(&mut l.w.stderr)),
+        None => (Vec::new(), Vec::new()),
+    }
 }
 
 /// A script of the page: its element, and its `src` if it has one, or its text.
@@ -782,28 +1110,20 @@ fn push_decimal(out: &mut Vec<u8>, n: usize) {
 /// `url`, then the load events and the timers, for at most `fuel` instructions in all. The clock
 /// starts at `now` (nanoseconds since 1970).
 pub fn run_scripts(engine: &[u8], p: &mut Page, url: &[u8], sources: Vec<(usize, Vec<u8>)>, fuel: u64, now: u64) -> Outcome {
-    let mut args: Vec<Vec<u8>> = Vec::new();
-    args.push(b"engine".to_vec());
-    args.push(url.to_vec());
-    let mut files: Vec<wasi::File> = Vec::new();
-    for (node, code) in sources {
-        let mut path = b"s".to_vec();
-        push_decimal(&mut path, files.len());
-        path.extend_from_slice(b".js");
-        let mut a: Vec<u8> = Vec::new();
-        if node < 0x8000_0000 {
-            push_decimal(&mut a, node);
-        } else {
-            a.extend_from_slice(b"-1");
-        }
-        a.extend_from_slice(b":/");
-        a.extend_from_slice(path.as_slice());
-        args.push(a);
-        files.push(wasi::File { path, bytes: code });
+    let page = core::mem::replace(p, new_page(html::Dom::new()));
+    let mut s = open(engine, page, url, sources, now);
+    let mut left = settle(&mut s, 0, fuel);
+    let mut k: usize = 0;
+    while k < MAX_WAITS && s.how == WAITING && s.due != NO_DUE && s.due <= MAX_CLOCK && left > 0 {
+        k += 1;
+        let due = s.due;
+        left = settle(&mut s, due, left);
     }
-    let mut w = wasi::new(args, Vec::new(), files, Vec::new(), now, 1);
-    let ran = run(engine, &mut w, p, fuel);
-    let stdout = core::mem::take(&mut w.stdout);
-    let stderr = core::mem::take(&mut w.stderr);
+    if s.how == WAITING {
+        close(&mut s, left);
+    }
+    let (stdout, stderr) = take_output(&mut s);
+    let ran = if s.how == BUSY { wasi::ran(OUT_OF_FUEL, 0, b"") } else { s.ran };
+    *p = s.page;
     Outcome { ran, stdout, stderr }
 }
