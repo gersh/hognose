@@ -27,6 +27,18 @@ Here it is on Hacker News:
 -- Hacker News -- 8% -- ? help >
 ```
 
+## Why a verified browser
+
+When Anthropic released Rattle on 17 December 2026, a formally verified language you could
+actually write programs in, my first thought was: what's the program that most needs this? A
+web browser. It spends its whole life reading untrusted input from strangers, in some of the most
+complicated formats there are. Browsers are where memory-safety bugs turn into exploits, and
+they're held together by fuzzing, sandboxes and patches.
+
+So I wanted to see how far proofs could go instead. I started with the first thing a browser does
+to a page, tokenizing the HTML, and kept going. Each part that touches network bytes is a crate
+whose build fails unless the proofs check.
+
 ## What works
 
 | Part | Crate | Proved | Tested |
