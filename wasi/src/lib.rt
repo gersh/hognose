@@ -1,0 +1,787 @@
+//! The WASI calls (snapshot preview 1) that a C program built for `wasm32-wasip1` needs, such as
+//! QuickJS-ng, over an in-memory world: arguments, environment variables, a read-only file
+//! system, standard input as bytes, and standard output and error collected as bytes. There is no
+//! way out of it: no host files, no sockets, nothing written anywhere but `stdout` and `stderr`.
+//!
+//! The clock is virtual: it starts where the embedder says and moves on 1 µs for each reading,
+//! and a sleep (`poll_oneoff` on a clock) moves it to the time asked for at once. `random_get` is
+//! a seeded xorshift generator, good for `Math.random` and not for secrets. Both make runs
+//! repeatable.
+//!
+//! `run` instantiates a module against these calls, runs its `_start` and answers its calls until
+//! it exits, traps, or uses up its fuel.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use wasm::decode;
+use wasm::exec::{self, HOST_CALL, RETURNED};
+use wasm::module::{I32, I64, KIND_FUNC, KIND_MEMORY, Module};
+use wasm::runtime::{self, Extern, NONE, Store};
+
+pub const SUCCESS: u64 = 0;
+pub const BADF: u64 = 8;
+pub const EXIST: u64 = 20;
+pub const FAULT: u64 = 21;
+pub const INVAL: u64 = 28;
+pub const ISDIR: u64 = 31;
+pub const NOENT: u64 = 44;
+pub const NOSYS: u64 = 52;
+pub const NOTDIR: u64 = 54;
+pub const ROFS: u64 = 69;
+pub const SPIPE: u64 = 70;
+
+const CHARACTER_DEVICE: u8 = 2;
+const DIRECTORY: u8 = 3;
+const REGULAR_FILE: u8 = 4;
+
+/// The calls, by the host number each is registered with, and their types: `i` for i32 and `I`
+/// for i64; the result is always one i32 (an errno) except for `proc_exit`'s.
+const CALLS: [&'static [u8]; 25] = [
+    b"args_get", b"args_sizes_get", b"environ_get", b"environ_sizes_get", b"clock_time_get",
+    b"fd_close", b"fd_fdstat_get", b"fd_fdstat_set_flags", b"fd_filestat_get", b"fd_prestat_get",
+    b"fd_prestat_dir_name", b"fd_read", b"fd_readdir", b"fd_seek", b"fd_write",
+    b"path_create_directory", b"path_filestat_get", b"path_filestat_set_times", b"path_open",
+    b"path_remove_directory", b"path_rename", b"path_unlink_file", b"poll_oneoff", b"proc_exit",
+    b"random_get",
+];
+const TYPES: [&'static [u8]; 25] = [
+    b"ii", b"ii", b"ii", b"ii", b"iIi",
+    b"i", b"ii", b"ii", b"ii", b"ii",
+    b"iii", b"iiii", b"iiiIi", b"iIii", b"iiii",
+    b"iii", b"iiiii", b"iiiiIIi", b"iiiiiIIii",
+    b"iii", b"iiiiii", b"iii", b"iiii", b"i",
+    b"ii",
+];
+const PROC_EXIT: u32 = 23;
+
+#[derive(Clone, Drop)]
+pub struct File {
+    /// Its path from the root, without a leading `/`: `lib/a.js`.
+    pub path: Vec<u8>,
+    pub bytes: Vec<u8>,
+}
+
+const FREE: u8 = 0;
+const STDIO: u8 = 1;
+const DIR: u8 = 2;
+const OPEN_FILE: u8 = 3;
+
+#[derive(Clone, Copy, Drop)]
+struct Fd {
+    kind: u8,
+    file: usize,
+    offset: u64,
+}
+
+#[derive(Drop)]
+pub struct Wasi {
+    pub args: Vec<Vec<u8>>,
+    pub env: Vec<Vec<u8>>,
+    pub files: Vec<File>,
+    fds: Vec<Fd>,
+    pub stdin: Vec<u8>,
+    stdin_at: usize,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// The virtual time, in nanoseconds since 1970.
+    pub now: u64,
+    rng: u64,
+    /// Set by `proc_exit`.
+    pub exit: Option<u32>,
+    /// The most bytes `stdout` and `stderr` may hold together; past it, writes fail.
+    pub max_output: usize,
+}
+
+#[total]
+pub fn new(args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, files: Vec<File>, stdin: Vec<u8>, now: u64, seed: u64) -> Wasi {
+    let mut fds: Vec<Fd> = Vec::new();
+    fds.push(Fd { kind: STDIO, file: 0, offset: 0 });
+    fds.push(Fd { kind: STDIO, file: 1, offset: 0 });
+    fds.push(Fd { kind: STDIO, file: 2, offset: 0 });
+    // The root, preopened as `/`.
+    fds.push(Fd { kind: DIR, file: 0, offset: 0 });
+    Wasi {
+        args,
+        env,
+        files,
+        fds,
+        stdin,
+        stdin_at: 0,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        now,
+        rng: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
+        exit: None,
+        max_output: 64 << 20,
+    }
+}
+
+// Linear memory, read and written with every access checked.
+
+#[total]
+fn get(mem: &Vec<u8>, at: u64, n: u64) -> Option<u64> {
+    let len = mem.len() as u64;
+    if n > 8 || at > len || n > len - at {
+        return None;
+    }
+    let mut v: u64 = 0;
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        let i = (at + k) as usize;
+        if i < mem.len() {
+            v = (v % 0x100_0000_0000_0000) * 256 + mem[i] as u64;
+        }
+    }
+    Some(v)
+}
+
+#[total]
+fn put(mem: &mut Vec<u8>, at: u64, n: u64, v: u64) -> bool {
+    let len = mem.len() as u64;
+    if n > 8 || at > len || n > len - at {
+        return false;
+    }
+    let mut k: u64 = 0;
+    let mut x = v;
+    while k < n {
+        let i = (at + k) as usize;
+        if i < mem.len() {
+            mem[i] = (x % 256) as u8;
+        }
+        x = x / 256;
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn put_bytes(mem: &mut Vec<u8>, at: u64, bytes: &[u8]) -> bool {
+    let len = mem.len() as u64;
+    let n = bytes.len() as u64;
+    if at > len || n > len - at {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < bytes.len() {
+        let i = at as usize + k;
+        if i < mem.len() {
+            mem[i] = bytes[k];
+        }
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn get_bytes(mem: &Vec<u8>, at: u64, n: u64) -> Option<Vec<u8>> {
+    let len = mem.len() as u64;
+    if at > len || n > len - at || n > 4096 {
+        return None;
+    }
+    let a = at as usize;
+    let e = (at + n) as usize;
+    if a > e || e > mem.len() {
+        return None;
+    }
+    Some(mem[a..e].to_vec())
+}
+
+#[total]
+fn arg(args: &[u64], i: usize) -> u64
+    ensures { result < 4294967296 }
+{
+    if i < args.len() { args[i] % 0x1_0000_0000 } else { 0 }
+}
+
+#[total]
+fn arg64(args: &[u64], i: usize) -> u64 {
+    if i < args.len() { args[i] } else { 0 }
+}
+
+/// A path as the program gives it, made relative to the root: no leading `/` or `./`, and no
+/// trailing `/`. `..` isn't allowed: None.
+#[total]
+fn normal(p: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < p.len() {
+        // One component, from i to the next `/`.
+        let mut j = i;
+        while j < p.len() && p[j] != b'/' {
+            j += 1;
+        }
+        let c = &p[i..j];
+        if c == b".." {
+            return None;
+        }
+        if c.len() > 0 && c != b"." {
+            if out.len() > 0 {
+                out.push(b'/');
+            }
+            out.extend_from_slice(c);
+        }
+        i = j + 1;
+    }
+    Some(out)
+}
+
+/// What a path names: a file's index, the root or another directory (`NONE`), or nothing.
+#[derive(Clone, Copy, Drop)]
+struct Found {
+    file: usize,
+    dir: bool,
+}
+
+#[total]
+fn lookup(w: &Wasi, path: &[u8]) -> Option<Found> {
+    if path.len() == 0 {
+        return Some(Found { file: 0, dir: true });
+    }
+    let mut k: usize = 0;
+    while k < w.files.len() {
+        let f = w.files[k].path.as_slice();
+        if f == path {
+            return Some(Found { file: k, dir: false });
+        }
+        // A directory is a prefix of some file's path, ending at a `/`.
+        if f.len() > path.len() && &f[..path.len()] == path && f[path.len()] == b'/' {
+            return Some(Found { file: 0, dir: true });
+        }
+        k += 1;
+    }
+    None
+}
+
+#[total]
+fn path_arg(w: &Wasi, args: &[u64], fd: usize, p: usize, mem: &Vec<u8>) -> Result<Vec<u8>, u64> {
+    if p > 8 {
+        return Err(INVAL);
+    }
+    if fd >= w.fds.len() || w.fds[fd].kind != DIR {
+        return Err(BADF);
+    }
+    let Some(raw) = get_bytes(mem, arg(args, p), arg(args, p + 1)) else {
+        return Err(FAULT)
+    };
+    match normal(&raw) {
+        Some(n) => Ok(n),
+        None => Err(NOENT),
+    }
+}
+
+/// Writes a list of strings as `args_get` and `environ_get` do: the pointers at `list`, the
+/// strings, each ending in 0, at `buf`.
+#[total]
+fn strings_get(items: &Vec<Vec<u8>>, list: u64, buf: u64, mem: &mut Vec<u8>) -> u64 {
+    if list > 0xffff_ffff || buf > 0xffff_ffff {
+        return FAULT;
+    }
+    let mut at = buf;
+    let mut k: usize = 0;
+    while k < items.len() {
+        if !put(mem, list + 4 * (k as u64 % 0x1000_0000), 4, at % 0x1_0000_0000) {
+            return FAULT;
+        }
+        if !put_bytes(mem, at, &items[k]) || !put(mem, at + items[k].len() as u64 % 0x1_0000_0000, 1, 0) {
+            return FAULT;
+        }
+        at = at % 0x1_0000_0000 + items[k].len() as u64 % 0x1_0000_0000 + 1;
+        k += 1;
+    }
+    SUCCESS
+}
+
+#[total]
+fn strings_sizes(items: &Vec<Vec<u8>>, count: u64, size: u64, mem: &mut Vec<u8>) -> u64 {
+    let mut total: u64 = 0;
+    let mut k: usize = 0;
+    while k < items.len() {
+        total = total % 0x1_0000_0000 + items[k].len() as u64 % 0x1_0000_0000 + 1;
+        k += 1;
+    }
+    if !put(mem, count, 4, items.len() as u64 % 0x1_0000_0000) || !put(mem, size, 4, total % 0x1_0000_0000) {
+        return FAULT;
+    }
+    SUCCESS
+}
+
+#[total]
+fn next_random(w: &mut Wasi) -> u64 {
+    let mut x = w.rng;
+    x = x ^ ((x % 0x8_0000_0000_0000) << 13);
+    x = x ^ (x >> 7);
+    x = x ^ ((x % 0x80_0000_0000_0000) << 17);
+    w.rng = x;
+    x
+}
+
+#[total]
+fn tick(w: &mut Wasi) -> u64 {
+    if w.now < 0xffff_ffff_ffff_0000 {
+        w.now += 1000;
+    }
+    w.now
+}
+
+#[total]
+fn filestat(w: &Wasi, found: Found, at: u64, mem: &mut Vec<u8>) -> u64 {
+    if at > 0xffff_ffff {
+        return FAULT;
+    }
+    let (ty, size) = if found.dir {
+        (DIRECTORY, 0)
+    } else if found.file < w.files.len() {
+        (REGULAR_FILE, w.files[found.file].bytes.len() as u64)
+    } else {
+        (REGULAR_FILE, 0)
+    };
+    let ok = put(mem, at, 8, 1)
+        && put(mem, at + 8, 8, found.file as u64 % 0x1_0000_0000 + 1)
+        && put(mem, at + 16, 8, ty as u64)
+        && put(mem, at + 24, 8, 1)
+        && put(mem, at + 32, 8, size)
+        && put(mem, at + 40, 8, 0)
+        && put(mem, at + 48, 8, 0)
+        && put(mem, at + 56, 8, 0);
+    if ok { SUCCESS } else { FAULT }
+}
+
+/// `fd_read` and `fd_write`: the buffers of a list of `iovec`s.
+#[total]
+fn transfer(w: &mut Wasi, fd: usize, iovs: u64, n: u64, done: u64, writing: bool, mem: &mut Vec<u8>) -> u64 {
+    if fd >= w.fds.len() {
+        return BADF;
+    }
+    if iovs > 0xffff_ffff {
+        return FAULT;
+    }
+    let d = w.fds[fd];
+    if writing && !(d.kind == STDIO && d.file > 0) {
+        return BADF;
+    }
+    if !writing && !(d.kind == OPEN_FILE || (d.kind == STDIO && d.file == 0)) {
+        return BADF;
+    }
+    let mut total: u64 = 0;
+    let mut offset = d.offset;
+    let mut k: u64 = 0;
+    while k < n && k < 1024 {
+        let Some(buf) = get(mem, iovs + 8 * k, 4) else {
+            return FAULT
+        };
+        let Some(len) = get(mem, iovs + 8 * k + 4, 4) else {
+            return FAULT
+        };
+        let size = mem.len() as u64;
+        if buf > size || len > size - buf {
+            return FAULT;
+        }
+        if writing {
+            let out_len = w.stdout.len() + w.stderr.len();
+            if out_len > w.max_output || len > (w.max_output - out_len) as u64 {
+                return 29;
+            }
+            let (a, e) = (buf as usize, (buf + len) as usize);
+            if a <= e && e <= mem.len() {
+                if d.file == 1 {
+                    w.stdout.extend_from_slice(&mem[a..e]);
+                } else {
+                    w.stderr.extend_from_slice(&mem[a..e]);
+                }
+            }
+            total = total % 0x1_0000_0000_0000 + len % 0x1_0000_0000;
+        } else {
+            // From standard input or a file.
+            let source: &Vec<u8> = if d.kind == STDIO {
+                &w.stdin
+            } else if d.file < w.files.len() {
+                &w.files[d.file].bytes
+            } else {
+                return BADF;
+            };
+            let from = if d.kind == STDIO { w.stdin_at as u64 } else { offset };
+            let have = source.len() as u64;
+            let take = if from >= have { 0 } else if have - from < len { have - from } else { len };
+            let mut j: u64 = 0;
+            while j < take {
+                let s = (from + j) as usize;
+                let t = (buf + j) as usize;
+                if s < source.len() && t < mem.len() {
+                    mem[t] = source[s];
+                }
+                j += 1;
+            }
+            if d.kind == STDIO {
+                w.stdin_at = (from + take) as usize;
+            } else {
+                offset = from + take;
+            }
+            total = total % 0x1_0000_0000_0000 + take % 0x1_0000_0000;
+            if take < len {
+                break;
+            }
+        }
+        k += 1;
+    }
+    if d.kind == OPEN_FILE && fd < w.fds.len() {
+        w.fds[fd].offset = offset;
+    }
+    if !put(mem, done, 4, total % 0x1_0000_0000) {
+        return FAULT;
+    }
+    SUCCESS
+}
+
+/// `poll_oneoff`: a clock subscription is answered at once, after moving the clock to its time;
+/// a read or write subscription is always ready.
+#[total]
+fn poll(w: &mut Wasi, subs: u64, events: u64, n: u64, count: u64, mem: &mut Vec<u8>) -> u64 {
+    if subs > 0xffff_ffff || events > 0xffff_ffff {
+        return FAULT;
+    }
+    let mut k: u64 = 0;
+    let mut done: u64 = 0;
+    while k < n && k < 1024 {
+        let s = subs + 48 * k;
+        let Some(userdata) = get(mem, s, 8) else {
+            return FAULT
+        };
+        let Some(tag) = get(mem, s + 8, 1) else {
+            return FAULT
+        };
+        if tag == 0 {
+            let Some(timeout) = get(mem, s + 24, 8) else {
+                return FAULT
+            };
+            let Some(flags) = get(mem, s + 40, 2) else {
+                return FAULT
+            };
+            let until = if flags % 2 == 1 {
+                timeout
+            } else if timeout < 0xffff_ffff_0000_0000 - w.now % 0xffff_ffff_0000_0000 {
+                w.now % 0xffff_ffff_0000_0000 + timeout
+            } else {
+                0xffff_ffff_0000_0000
+            };
+            if until > w.now {
+                w.now = until;
+            }
+        }
+        let e = events + 32 * done;
+        let ok = put(mem, e, 8, userdata) && put(mem, e + 8, 2, 0) && put(mem, e + 10, 1, tag % 256)
+            && put(mem, e + 16, 8, 0) && put(mem, e + 24, 2, 0);
+        if !ok {
+            return FAULT;
+        }
+        done += 1;
+        k += 1;
+    }
+    if !put(mem, count, 4, done) {
+        return FAULT;
+    }
+    SUCCESS
+}
+
+/// Answers call `id` (an index into `CALLS`) with the arguments `args`, on memory `mem`.
+#[total]
+pub fn call(w: &mut Wasi, id: u32, args: &[u64], mem: &mut Vec<u8>) -> u64 {
+    let fd = arg(args, 0) as usize;
+    if id == 0 {
+        strings_get(&w.args, arg(args, 0), arg(args, 1), mem)
+    } else if id == 1 {
+        strings_sizes(&w.args, arg(args, 0), arg(args, 1), mem)
+    } else if id == 2 {
+        strings_get(&w.env, arg(args, 0), arg(args, 1), mem)
+    } else if id == 3 {
+        strings_sizes(&w.env, arg(args, 0), arg(args, 1), mem)
+    } else if id == 4 {
+        let t = tick(w);
+        if put(mem, arg(args, 2), 8, t) { SUCCESS } else { FAULT }
+    } else if id == 5 {
+        // fd_close: the standard streams and the root stay open.
+        if fd < 4 || fd >= w.fds.len() || w.fds[fd].kind == FREE {
+            return BADF;
+        }
+        w.fds[fd] = Fd { kind: FREE, file: 0, offset: 0 };
+        SUCCESS
+    } else if id == 6 {
+        if fd >= w.fds.len() || w.fds[fd].kind == FREE {
+            return BADF;
+        }
+        let d = w.fds[fd];
+        let ty = if d.kind == STDIO { CHARACTER_DEVICE } else if d.kind == DIR { DIRECTORY } else { REGULAR_FILE };
+        let at = arg(args, 1);
+        let ok = put(mem, at, 1, ty as u64) && put(mem, at + 2, 2, 0) && put(mem, at + 8, 8, 0xffff_ffff)
+            && put(mem, at + 16, 8, 0xffff_ffff);
+        if ok { SUCCESS } else { FAULT }
+    } else if id == 7 {
+        if fd >= w.fds.len() || w.fds[fd].kind == FREE { BADF } else { SUCCESS }
+    } else if id == 8 {
+        if fd >= w.fds.len() || w.fds[fd].kind == FREE {
+            return BADF;
+        }
+        let d = w.fds[fd];
+        if d.kind == STDIO {
+            let at = arg(args, 1);
+            let ok = put(mem, at, 8, 0) && put(mem, at + 8, 8, 0) && put(mem, at + 16, 8, CHARACTER_DEVICE as u64)
+                && put(mem, at + 24, 8, 1) && put(mem, at + 32, 8, 0) && put(mem, at + 40, 8, 0)
+                && put(mem, at + 48, 8, 0) && put(mem, at + 56, 8, 0);
+            return if ok { SUCCESS } else { FAULT };
+        }
+        filestat(w, Found { file: d.file, dir: d.kind == DIR }, arg(args, 1), mem)
+    } else if id == 9 {
+        if fd != 3 {
+            return BADF;
+        }
+        let at = arg(args, 1);
+        if put(mem, at, 1, 0) && put(mem, at + 4, 4, 1) { SUCCESS } else { FAULT }
+    } else if id == 10 {
+        if fd != 3 {
+            return BADF;
+        }
+        if arg(args, 2) < 1 {
+            return INVAL;
+        }
+        if put_bytes(mem, arg(args, 1), b"/") { SUCCESS } else { FAULT }
+    } else if id == 11 {
+        transfer(w, fd, arg(args, 1), arg(args, 2), arg(args, 3), false, mem)
+    } else if id == 12 {
+        // fd_readdir: directories list nothing.
+        if fd >= w.fds.len() || w.fds[fd].kind != DIR {
+            return BADF;
+        }
+        if put(mem, arg(args, 4), 4, 0) { SUCCESS } else { FAULT }
+    } else if id == 13 {
+        if fd >= w.fds.len() || w.fds[fd].kind == FREE {
+            return BADF;
+        }
+        let d = w.fds[fd];
+        if d.kind != OPEN_FILE || d.file >= w.files.len() {
+            return SPIPE;
+        }
+        let size = w.files[d.file].bytes.len() as u64;
+        let delta = arg64(args, 1);
+        let whence = arg(args, 2);
+        let from = if whence == 0 { 0 } else if whence == 1 { d.offset } else if whence == 2 { size } else { return INVAL };
+        // The offset is a signed 64-bit number.
+        let to = if delta >= 0x8000_0000_0000_0000 {
+            let back = 0 - (delta as i128 - 0x1_0000_0000_0000_0000);
+            if back > from as i128 {
+                return INVAL;
+            }
+            (from as i128 - back) as u64
+        } else if delta > 0xffff_ffff_ffff - from % 0xffff_ffff_ffff {
+            return INVAL;
+        } else {
+            from % 0xffff_ffff_ffff + delta
+        };
+        if fd < w.fds.len() {
+            w.fds[fd].offset = to;
+        }
+        if put(mem, arg(args, 3), 8, to) { SUCCESS } else { FAULT }
+    } else if id == 14 {
+        transfer(w, fd, arg(args, 1), arg(args, 2), arg(args, 3), true, mem)
+    } else if id == 15 || id == 17 || id == 19 || id == 20 || id == 21 {
+        ROFS
+    } else if id == 16 {
+        let path = match path_arg(w, args, fd, 2, mem) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        match lookup(w, &path) {
+            Some(found) => filestat(w, found, arg(args, 4), mem),
+            None => NOENT,
+        }
+    } else if id == 18 {
+        let path = match path_arg(w, args, fd, 2, mem) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let oflags = arg(args, 4);
+        let found = lookup(w, &path);
+        // Creating or truncating would write.
+        if oflags % 16 >= 8 || (oflags % 2 == 1 && found.is_none()) {
+            return ROFS;
+        }
+        if oflags % 8 >= 4 && oflags % 2 == 1 {
+            return EXIST;
+        }
+        let Some(f) = found else {
+            return NOENT
+        };
+        if oflags % 4 >= 2 && !f.dir {
+            return NOTDIR;
+        }
+        let new = Fd { kind: if f.dir { DIR } else { OPEN_FILE }, file: f.file, offset: 0 };
+        let mut slot = 4;
+        while slot < w.fds.len() && w.fds[slot].kind != FREE {
+            slot += 1;
+        }
+        if slot >= 1024 {
+            return 33;
+        }
+        if slot < w.fds.len() {
+            w.fds[slot] = new;
+        } else {
+            w.fds.push(new);
+        }
+        if put(mem, arg(args, 8), 4, slot as u64) { SUCCESS } else { FAULT }
+    } else if id == 22 {
+        poll(w, arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3), mem)
+    } else if id == PROC_EXIT {
+        w.exit = Some((arg(args, 0) % 0x1_0000_0000) as u32);
+        SUCCESS
+    } else if id == 24 {
+        let at = arg(args, 0);
+        let n = arg(args, 1);
+        let size = mem.len() as u64;
+        if at > size || n > size - at {
+            return FAULT;
+        }
+        let mut k: u64 = 0;
+        while k < n {
+            let r = next_random(w);
+            let i = (at + k) as usize;
+            if i < mem.len() {
+                mem[i] = (r % 256) as u8;
+            }
+            k += 1;
+        }
+        SUCCESS
+    } else {
+        NOSYS
+    }
+}
+
+#[total]
+fn type_bytes(t: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < t.len() {
+        out.push(if t[k] == b'I' { I64 } else { I32 });
+        k += 1;
+    }
+    out
+}
+
+/// Registers a host function for each of the module's imports, which must all be WASI calls of
+/// the right types: the imports to instantiate it with.
+#[total]
+pub fn link(store: &mut Store, b: &[u8], m: &Module) -> Result<Vec<Extern>, &'static [u8]> {
+    let mut out: Vec<Extern> = Vec::new();
+    let mut i: usize = 0;
+    while i < m.imports.len() {
+        let im = m.imports[i];
+        if im.kind != KIND_FUNC || im.module.start > im.module.end || im.module.end > b.len()
+            || im.name.start > im.name.end || im.name.end > b.len()
+        {
+            return Err(b"unknown import");
+        }
+        if &b[im.module.start..im.module.end] != b"wasi_snapshot_preview1" {
+            return Err(b"unknown import");
+        }
+        let name = &b[im.name.start..im.name.end];
+        let mut id: usize = 0;
+        while id < CALLS.len() && CALLS[id] != name {
+            id += 1;
+        }
+        if id >= CALLS.len() || id >= TYPES.len() {
+            return Err(b"unknown import");
+        }
+        let params = type_bytes(TYPES[id]);
+        let results = if id as u32 == PROC_EXIT { Vec::new() } else { vec![I32] };
+        // The module's own type for the import must be this one, or instantiation refuses it.
+        let f = runtime::add_host(store, params, results, id as u32);
+        out.push(Extern { kind: KIND_FUNC, addr: f });
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub const EXITED: u8 = 0;
+pub const TRAPPED: u8 = 1;
+pub const OUT_OF_FUEL: u8 = 2;
+/// The module didn't decode, link or instantiate, or had no `_start`.
+pub const FAILED: u8 = 3;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Ran {
+    pub how: u8,
+    pub code: u32,
+    pub what: &'static [u8],
+}
+
+#[total]
+fn ran(how: u8, code: u32, what: &'static [u8]) -> Ran {
+    Ran { how, code, what }
+}
+
+/// Runs the command module `b` (its `_start`) with `w` for its world, for at most `fuel`
+/// instructions.
+#[total]
+pub fn run(b: &[u8], w: &mut Wasi, fuel: u64) -> Ran {
+    let m = match decode(b) {
+        Ok(m) => m,
+        Err(e) => return ran(FAILED, 0, e.what),
+    };
+    let mut store = runtime::new_store();
+    let imports = match link(&mut store, b, &m) {
+        Ok(i) => i,
+        Err(what) => return ran(FAILED, 0, what),
+    };
+    let started = match runtime::instantiate(&mut store, b, &m, &imports) {
+        Ok(s) => s,
+        Err(f) => return ran(if f.trapped { TRAPPED } else { FAILED }, 0, f.what),
+    };
+    let Some(start) = runtime::export(&store, started.instance, b"_start", KIND_FUNC) else {
+        return ran(FAILED, 0, b"no _start")
+    };
+    let memory = match runtime::export(&store, started.instance, b"memory", KIND_MEMORY) {
+        Some(a) => a as usize,
+        None => NONE as usize,
+    };
+    let mut thread = exec::new_thread();
+    if !exec::start(&store, &mut thread, start, &[]) {
+        return ran(FAILED, 0, b"_start takes arguments");
+    }
+    let mut left = fuel;
+    while left > 0 {
+        let r = exec::run(&mut store, &mut thread, left);
+        // Each host call costs one unit too, so that the loop ends.
+        left = if r.left < left { r.left } else { left - 1 };
+        if r.how == RETURNED {
+            return ran(EXITED, 0, b"");
+        } else if r.how == exec::OUT_OF_FUEL {
+            continue;
+        } else if r.how != HOST_CALL {
+            return ran(TRAPPED, 0, r.what);
+        }
+        let f = r.func as usize;
+        if f >= store.funcs.len() {
+            return ran(TRAPPED, 0, b"bad host call");
+        }
+        let id = store.funcs[f].host;
+        let params = store.funcs[f].params;
+        let sp = thread.sp;
+        if params > sp || sp > thread.stack.len() {
+            return ran(TRAPPED, 0, b"bad host call");
+        }
+        let args = thread.stack[sp - params..sp].to_vec();
+        let mut empty: Vec<u8> = Vec::new();
+        let result = if memory < store.state.mems.len() {
+            call(w, id, &args, &mut store.state.mems[memory].bytes)
+        } else {
+            call(w, id, &args, &mut empty)
+        };
+        if let Some(code) = w.exit {
+            return ran(EXITED, code, b"");
+        }
+        let ok = if id == PROC_EXIT { exec::finish_host(&mut thread, params, &[]) } else { exec::finish_host(&mut thread, params, &[result]) };
+        if !ok {
+            return ran(TRAPPED, 0, b"bad host call");
+        }
+    }
+    ran(OUT_OF_FUEL, 0, b"")
+}

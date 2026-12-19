@@ -1,0 +1,135 @@
+//! `jsrun [--fuel N] [--seed N] [--time SECONDS] [--stdin] PROGRAM.wasm [FILE...] [-- ARG...]` runs a WebAssembly command
+//! module (QuickJS-ng's `qjs`, say) on the verified interpreter, with the WASI calls of the
+//! `wasi` crate. Each FILE is read now and put in the program's read-only file system under its
+//! name (without its directories); the program gets the arguments `PROGRAM ARG...`, an empty
+//! environment, and an empty standard input, or with `--stdin` this command's (read to its end
+//! first). What it writes to its standard output and
+//! error is written here when it stops. The program's clock starts at SECONDS since 1970
+//! (2026-01-01 by default) and `random_get` is seeded with N, so runs repeat exactly.
+//!
+//! The exit status is the program's own, or 125 if it trapped or ran out of fuel (which is
+//! reported on standard error), or 126 if it couldn't start.
+//!
+//! Only this file reads and writes; the run itself is the `wasi` crate's, which is proved total.
+
+#![never_panics]
+
+use std::ffi::RefOsStr;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::RefPath;
+use wasi::{EXITED, File, OUT_OF_FUEL, TRAPPED};
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    let _path = arguments.next_bytes();
+    let mut fuel: u64 = 100_000_000_000;
+    let mut seed: u64 = 1;
+    // The virtual clock's start: 2026-01-01, unless `--time SECONDS` says otherwise.
+    let mut seconds: u64 = 1_767_225_600;
+    let mut program: Option<Vec<u8>> = None;
+    let mut name: Vec<u8> = b"program".to_vec();
+    let mut files: Vec<File> = Vec::new();
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    let mut passing = false;
+    let mut read_stdin = false;
+    let mut budget: usize = 4096;
+    while budget > 0 {
+        budget -= 1;
+        let Some(a) = arguments.next_bytes() else {
+            break
+        };
+        if passing {
+            args.push(a.to_vec());
+        } else if a == b"--" {
+            passing = true;
+        } else if a == b"--fuel" {
+            if let Some(n) = arguments.next_bytes() {
+                fuel = number(n);
+            }
+        } else if a == b"--stdin" {
+            read_stdin = true;
+        } else if a == b"--time" {
+            if let Some(n) = arguments.next_bytes() {
+                seconds = number(n) % 10_000_000_000;
+            }
+        } else if a == b"--seed" {
+            if let Some(n) = arguments.next_bytes() {
+                seed = number(n);
+            }
+        } else {
+            let Ok(bytes) = fs::read(RefPath::new(RefOsStr::from_bytes(a))) else {
+                complain(b"jsrun: can't read a file named on the command line");
+                return 126
+            };
+            if program.is_none() {
+                program = Some(bytes);
+                name = base_name(a);
+            } else {
+                files.push(File { path: base_name(a), bytes });
+            }
+        }
+    }
+    let Some(program) = program else {
+        complain(b"jsrun: usage: jsrun [--fuel N] [--seed N] [--time SECONDS] [--stdin] PROGRAM.wasm [FILE...] [-- ARG...]");
+        return 126
+    };
+    let mut stdin: Vec<u8> = Vec::new();
+    if read_stdin {
+        let _ = std::io::stdin().read_to_end(&mut stdin);
+    }
+    let now = seconds * 1_000_000_000;
+    let mut all = vec![name];
+    all.extend(args);
+    let mut w = wasi::new(all, Vec::new(), files, stdin, now, seed);
+    let r = wasi::run(program.as_slice(), &mut w, fuel);
+    let _ = std::io::stdout().write_all(w.stdout.as_slice());
+    let _ = std::io::stderr().write_all(w.stderr.as_slice());
+    if r.how == EXITED {
+        return if r.code > 255 { 255 } else { r.code as u8 };
+    }
+    let mut m = if r.how == TRAPPED {
+        b"jsrun: the program trapped: ".to_vec()
+    } else if r.how == OUT_OF_FUEL {
+        b"jsrun: the program ran out of fuel".to_vec()
+    } else {
+        b"jsrun: the program couldn't start: ".to_vec()
+    };
+    m.extend_from_slice(r.what);
+    complain(m.as_slice());
+    if r.how == TRAPPED || r.how == OUT_OF_FUEL { 125 } else { 126 }
+}
+
+#[partial]
+#[unconfined]
+fn complain(message: &[u8]) {
+    let mut line = message.to_vec();
+    line.push(b'\n');
+    let _ = std::io::stderr().write_all(line.as_slice());
+}
+
+#[total]
+fn base_name(path: &[u8]) -> Vec<u8> {
+    let mut start: usize = 0;
+    let mut k: usize = 0;
+    while k < path.len() {
+        if path[k] == b'/' {
+            start = k + 1;
+        }
+        k += 1;
+    }
+    if start < path.len() { path[start..].to_vec() } else { Vec::new() }
+}
+
+#[total]
+fn number(a: &[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for &c in a {
+        if c >= b'0' && c <= b'9' && v < 100_000_000_000_000 {
+            v = v * 10 + (c - b'0') as u64;
+        }
+    }
+    v
+}
