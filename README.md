@@ -100,7 +100,8 @@ help.
 
 - **JavaScript, inside a verified WebAssembly sandbox.** A Wasm interpreter written in Rattle,
   proved memory-safe, would run an existing JS engine compiled to Wasm. A bug in the engine then
-  stays inside the sandbox. DOM bindings come after that.
+  stays inside the sandbox. DOM bindings come after that. The plan is in
+  [JS_PLAN.md](JS_PLAN.md).
 - **Images**, with decoders proved not to crash, drawn as terminal graphics.
 - **Forms**: today, inputs are shown but can't be filled in.
 - **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings
