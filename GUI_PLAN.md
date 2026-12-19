@@ -91,3 +91,27 @@ written in Rattle and proved. Phases end with a check-in, as before.
 - 9 planted bugs (5 in `font`, 4 in `raster`), all refused.
 - The DejaVu fonts are bundled in `third_party/dejavu` with their license.
 - Not done: hinting, GPOS kerning, variable fonts, CFF (planned for G5).
+
+**G2, pixel layout (done).**
+- `visual`: the cascade and computed values of the box properties the `css` crate leaves out
+  (colors, `font-size` and `font-family`, `line-height`, margins, padding, borders, sizes and
+  their limits, `box-sizing`, `border-spacing`, `vertical-align`), their shorthands, the
+  CSS-wide keywords, and HTML's presentational attributes. Total.
+- `boxes`: layout in 1/64 pixels in passes over a box tree (intrinsic widths up, used widths
+  down, lines and heights up with margin collapsing, then places), and a display list painted on
+  a `raster::Canvas`. Block and inline formatting with the fonts' metrics, line breaking,
+  `text-align`, `line-height`, `vertical-align`, inline-blocks, images, lists, tables (colspan,
+  captions, spacing, row groups), borders with Chromium's inset/outset shading, backgrounds,
+  `display: none`, scrolling. Total.
+- Against Chromium (`getBoundingClientRect` of every element, within 1 px): 6 hand-written pages
+  at 800 and 360 px, 12/12; 600 random documents, 575/600 pages and 41,837/42,836 elements.
+- Property tests, no browser: 2,100 random, fitting and extreme documents; boxes start inside
+  their parents, stack, stay on the page, and in fitting documents nest and don't overflow it;
+  extreme lengths, depth and widths finish in range. 0 failures.
+- Screenshot goldens of the hand-written pages; 99.9% of pixels match Chromium's screenshots
+  within a tolerance (the rest is anti-aliasing, hinting and italics).
+- 5 planted bugs (2 in `visual`, 3 in `boxes`), all refused.
+- Changes made on the way: text widths sum unrounded advances (Chromium does; rounding each
+  glyph made long monospace lines overflow), and `paint` keeps a glyph cache per face.
+- Not done: floats, positioning, `overflow`, italic faces, justification, row spans, fixed
+  table layout. Not yet in a window: that is G3.

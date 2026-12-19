@@ -1,0 +1,264 @@
+//! Painting: a laid-out document as a display list (rectangles, runs of text, images) in the
+//! order CSS paints them, and the list drawn on a canvas.
+
+use crate::block::{add, clamp, get, sub};
+use crate::text::{Advances, FACES, face, size_of, width};
+use crate::{Box, Doc, FragKind, Kind, Layout, face_of, style_of, visual_of};
+use font::{Cache, Font};
+use html::Tag;
+use raster::text::text;
+use raster::{Canvas, Rect};
+use visual::{Border, BorderStyle};
+
+/// Something to draw, in 1/64 pixels on the page.
+#[derive(Clone, Drop)]
+pub enum Item {
+    Fill { x: i64, y: i64, w: i64, h: i64, argb: u32 },
+    /// A run of text: its pen's start and its baseline.
+    Text { x: i64, y: i64, face: usize, size: i64, argb: u32, text: Vec<u8> },
+    /// An image's content box.
+    Picture { node: usize, x: i64, y: i64, w: i64, h: i64 },
+}
+
+fn body_of(d: &Doc, root: usize) -> Option<usize> {
+    for &c in d.dom.children(root) {
+        if d.dom.is_html(c, Tag::Body) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// The canvas's color: the root element's background, else the body's, else white.
+pub fn canvas_color(d: &Doc, root: usize) -> u32 {
+    let r = visual_of(d, root).background;
+    if r >> 24 != 0 {
+        return r;
+    }
+    if let Some(b) = body_of(d, root) {
+        let c = visual_of(d, b).background;
+        if c >> 24 != 0 {
+            return c;
+        }
+    }
+    0xffffffff
+}
+
+fn fill(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32) {
+    if w > 0 && h > 0 && argb >> 24 != 0 {
+        out.push(Item::Fill { x, y, w, h, argb });
+    }
+}
+
+/// Chromium's shading of inset and outset borders (`Color::Dark` and `Color::Light`): with `v`
+/// the brightest channel as a fraction, the dark side scales the color by `(v - 0.33) / v` and
+/// the light side by `min(1, v + 0.33) / v`. Black shades to #545454 and #a8a8a8.
+fn shade(c: u32, light: bool) -> u32 {
+    let r = ((c >> 16) & 255) as i64;
+    let g = ((c >> 8) & 255) as i64;
+    let b = (c & 255) as i64;
+    let v = r.max(g).max(b);
+    if v == 0 {
+        return (c & 0xff000000) | if light { 0xa8a8a8 } else { 0x545454 };
+    }
+    (c & 0xff000000) | (channel(r, v, light) << 16) | (channel(g, v, light) << 8) | channel(b, v, light)
+}
+
+/// One channel `x` of a color whose brightest channel is `v` (1 to 255), shaded.
+fn channel(x: i64, v: i64, light: bool) -> u32 {
+    let x = x.max(0).min(255);
+    let v = v.max(1).min(255);
+    let out = if light {
+        x * (100 * v + 8415).min(25500) * 25599 / (2_550_000 * v)
+    } else {
+        x * (100 * v - 8415).max(0).min(25500) * 25599 / (2_550_000 * v)
+    };
+    out.max(0).min(255) as u32
+}
+
+fn side_color(b: &Border, shadowed: bool) -> u32 {
+    match b.style {
+        BorderStyle::Inset | BorderStyle::Groove => shade(b.color, shadowed),
+        BorderStyle::Outset | BorderStyle::Ridge => shade(b.color, !shadowed),
+        _ => b.color,
+    }
+}
+
+/// A box's background and borders.
+fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool) {
+    let v = visual_of(d, b.node);
+    // A table's captions sit above its border.
+    let (y, h) = if b.kind == Kind::Table { (add(b.y, b.shift), sub(b.h, b.shift).max(0)) } else { (b.y, b.h) };
+    if !skip_background {
+        fill(out, b.x, y, b.w, h, v.background);
+    }
+    let [t, r, bo, l] = b.border;
+    let inner = sub(h, add(t, bo));
+    fill(out, b.x, y, b.w, t, side_color(&v.border_top, false));
+    fill(out, b.x, sub(add(y, h), bo), b.w, bo, side_color(&v.border_bottom, true));
+    fill(out, b.x, add(y, t), l, inner, side_color(&v.border_left, false));
+    fill(out, sub(add(b.x, b.w), r), add(y, t), r, inner, side_color(&v.border_right, true));
+}
+
+/// What a box's inline content draws: its inline elements' backgrounds and borders, its words
+/// and their decorations, and a list item's marker.
+fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut Advances) {
+    let Some(b) = get(l.boxes.as_slice(), i) else {
+        return
+    };
+    if let Some(m) = &b.marker {
+        let v = visual_of(d, b.node);
+        let f = face_of(d, b.node);
+        let w = width(d.fonts, adv, f, v.font_size, m.as_slice());
+        let base = match b.first_baseline {
+            Some(y) => add(b.y, y),
+            None => add(add(b.y, b.content_top()), crate::text::metrics(d.fonts, f, v.font_size).0),
+        };
+        let x = sub(add(b.x, b.content_left()), w);
+        out.push(Item::Text { x, y: base, face: f, size: v.font_size, argb: v.color, text: m.clone() });
+    }
+    let Some(k) = b.ifc else {
+        return
+    };
+    if k >= l.ifcs.len() {
+        return;
+    }
+    let ifc = &l.ifcs[k];
+    for s in l.spans.as_slice() {
+        // The spans of this context are the ones whose element is in its pieces.
+        let mut mine = false;
+        for f in ifc.frags.as_slice() {
+            if f.kind == FragKind::Open && f.node == s.node {
+                mine = true;
+                break;
+            }
+        }
+        if !mine {
+            continue;
+        }
+        let v = visual_of(d, s.node);
+        fill(out, s.x, s.y, s.w, s.h, v.background);
+        fill(out, s.x, s.y, s.w, v.border_top.width, v.border_top.color);
+        fill(out, s.x, sub(add(s.y, s.h), v.border_bottom.width), s.w, v.border_bottom.width, v.border_bottom.color);
+        if s.first {
+            fill(out, s.x, s.y, v.border_left.width, s.h, v.border_left.color);
+        }
+        if s.last {
+            fill(out, sub(add(s.x, s.w), v.border_right.width), s.y, v.border_right.width, s.h, v.border_right.color);
+        }
+    }
+    for f in ifc.frags.as_slice() {
+        if !f.shown || !(f.kind == FragKind::Word || f.kind == FragKind::Space) {
+            continue;
+        }
+        let x = add(b.x, f.x);
+        let y = add(b.y, f.baseline);
+        if f.kind == FragKind::Word {
+            out.push(Item::Text { x, y, face: f.face, size: f.size, argb: f.color, text: f.text.clone() });
+        }
+        let s = style_of(d, f.node);
+        let size = clamp(f.size).max(0);
+        let thick = (size / 16 / 64 * 64).max(64);
+        if s.underline {
+            fill(out, x, add(y, thick), f.width, thick, f.color);
+        }
+        if s.strike {
+            fill(out, x, sub(y, size / 10 * 3), f.width, thick, f.color);
+        }
+    }
+}
+
+/// The display list: each box's background and borders, then its content, in tree order.
+pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let mut adv = Advances::new();
+    let body = body_of(d, root);
+    let propagated = visual_of(d, root).background >> 24 == 0;
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(0);
+    let mut budget = l.boxes.len().saturating_add(1);
+    while budget > 0 {
+        budget -= 1;
+        let Some(i) = stack.pop() else {
+            break
+        };
+        let Some(b) = get(l.boxes.as_slice(), i) else {
+            continue
+        };
+        if b.kind != Kind::Root && b.kind != Kind::Anonymous && b.kind != Kind::Row {
+            let skip = b.node == root || (propagated && Some(b.node) == body);
+            decorate(d, &mut out, b, skip);
+        }
+        if b.kind == Kind::Image {
+            out.push(Item::Picture {
+                node: b.node,
+                x: add(b.x, b.content_left()),
+                y: add(b.y, b.content_top()),
+                w: b.content_width(),
+                h: sub(b.h, b.vertical_extra()).max(0),
+            });
+        }
+        inline_content(d, l, &mut out, i, &mut adv);
+        let mut k = b.children.len();
+        while k > 0 {
+            k -= 1;
+            if k < b.children.len() {
+                stack.push(b.children[k]);
+            }
+        }
+    }
+    out
+}
+
+/// 1/64 pixels to whole pixels, rounded.
+pub fn round_px(v: i64) -> i64 {
+    let v = clamp(v);
+    if v >= 0 { add(v, 32) / 64 } else { 0 - (sub(31, v) / 64) }
+}
+
+/// An image to draw: the element, its pixels' width and height, and its RGBA bytes.
+#[derive(Clone, Drop)]
+pub struct Bitmap {
+    pub node: usize,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Draws the display list on `c`, the page scrolled down `scroll` pixels. `caches` keeps drawn
+/// glyphs, one cache per face (a cache serves one font); it grows to `FACES` as needed.
+pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Cache>, images: &[Bitmap], scroll: i64) {
+    let dy = clamp(scroll).saturating_mul(64);
+    while caches.len() < FACES {
+        caches.push(Cache::new());
+    }
+    for item in items {
+        match item {
+            Item::Fill { x, y, w, h, argb } => {
+                let x0 = round_px(*x);
+                let y0 = round_px(sub(*y, dy));
+                let x1 = round_px(add(*x, *w));
+                let y1 = round_px(sub(add(*y, *h), dy));
+                c.fill(Rect { x: x0, y: y0, w: sub(x1, x0), h: sub(y1, y0) }, *argb);
+            }
+            Item::Text { x, y, face: f, size, argb, text: s } => {
+                if let Some(font) = face(fonts, *f) {
+                    if *f < caches.len() {
+                        text(c, font, &mut caches[*f], s.as_slice(), *x, round_px(sub(*y, dy)), size_of(*size), *argb);
+                    }
+                }
+            }
+            Item::Picture { node, x, y, w, h } => {
+                for b in images {
+                    if b.node == *node {
+                        let x0 = round_px(*x);
+                        let y0 = round_px(sub(*y, dy));
+                        let r = Rect { x: x0, y: y0, w: sub(round_px(add(*x, *w)), x0), h: sub(round_px(sub(add(*y, *h), dy)), y0) };
+                        c.image(b.rgba.as_slice(), b.width, b.height, r);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}

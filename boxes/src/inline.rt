@@ -1,0 +1,437 @@
+//! Inline layout: pieces broken into lines, lines aligned, and each line as tall as what is on
+//! it (CSS 2.1 §10.8), and the boxes of inline elements on each line.
+
+use crate::block::{add, clamp, get, or_zero, sub};
+use crate::build::px;
+use crate::text::metrics;
+use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, Line, Span, face_of, style_of, visual_of};
+use css::cascade::{Align, WhiteSpace};
+use visual::{LineHeight, VAlign, Visual};
+
+/// `v` rounded down to whole pixels.
+fn floor_px(v: i64) -> i64 {
+    let v = clamp(v);
+    if v >= 0 { v / 64 * 64 } else { sub(0, sub(63, v) / 64 * 64) }
+}
+
+/// How far an inline box reaches above and below its baseline: its font's ascent and descent,
+/// and the leading of its `line-height`, split with the extra pixel below.
+pub fn extent(v: &Visual, ascent: i64, descent: i64, gap: i64) -> (i64, i64) {
+    let size = v.font_size.max(0).min(1 << 30);
+    let lh = match v.line_height {
+        LineHeight::Normal => add(add(ascent, descent), gap),
+        LineHeight::Number(m) => clamp(size.saturating_mul(m.max(0).min(1_000_000_000_000)) / 1_000_000),
+        LineHeight::Px(p) => clamp(p),
+    };
+    let lead = sub(lh, add(ascent, descent));
+    let half = floor_px(if lead >= 0 { lead / 2 } else { 0 - (sub(1, lead) / 2) });
+    (add(ascent, half), sub(lh, add(ascent, half)))
+}
+
+fn frag_extent(d: &Doc, f: &Frag) -> (i64, i64) {
+    let v = visual_of(d, f.node);
+    let (a, ds, gap) = metrics(d.fonts, f.face, f.size);
+    let (up, down) = extent(&v, a, ds, gap);
+    (sub(up, f.shift), add(down, f.shift))
+}
+
+fn collapsible(d: &Doc, f: &Frag) -> bool {
+    if f.kind != FragKind::Space {
+        return false;
+    }
+    let ws = style_of(d, f.node).white_space;
+    !(ws == WhiteSpace::Pre || ws == WhiteSpace::PreWrap)
+}
+
+/// The ranges of pieces on each line, filling lines `avail` wide in turn.
+fn break_lines(d: &Doc, frags: &[Frag], avail: i64) -> Vec<(usize, usize)> {
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start: usize = 0;
+    let mut used: i64 = 0;
+    let mut has = false;
+    let mut unit_start: usize = 0;
+    let mut unit: i64 = 0;
+    let mut solid: i64 = 0;
+    let mut unit_has = false;
+    let mut i: usize = 0;
+    while i < frags.len() {
+        if i < start {
+            i += 1;
+            continue;
+        }
+        let f = &frags[i];
+        if unit == 0 && !unit_has {
+            unit_start = unit_start.max(start);
+        }
+        unit = clamp(unit.saturating_add(f.width));
+        if !collapsible(d, f) && f.kind != FragKind::Break {
+            solid = unit;
+            if f.kind != FragKind::Open && f.kind != FragKind::Close {
+                unit_has = true;
+            }
+        }
+        let last = i + 1 == frags.len();
+        if f.wrap || f.kind == FragKind::Break || last {
+            if has && solid > 0 && used.saturating_add(solid) > avail && unit_start > start {
+                // Elements that close, or open and close empty, where the line wraps stay on it.
+                let at = past_empty(frags, unit_start).min(i);
+                let mut k = unit_start;
+                while k < at {
+                    unit = sub(unit, frags[k].width);
+                    k += 1;
+                }
+                lines.push((start, at));
+                start = at;
+                used = 0;
+                has = false;
+            }
+            used = clamp(used.saturating_add(unit));
+            has = has || unit_has;
+            if f.kind == FragKind::Break {
+                // Elements that close right after the break end on its line.
+                let mut e = i + 1;
+                while e < frags.len() && frags[e].kind == FragKind::Close {
+                    e += 1;
+                }
+                lines.push((start, e));
+                start = e;
+                used = 0;
+                has = false;
+            }
+            unit = 0;
+            solid = 0;
+            unit_has = false;
+            unit_start = (i + 1).max(start);
+        }
+        i += 1;
+    }
+    if start < frags.len() {
+        lines.push((start, frags.len()));
+    }
+    lines
+}
+
+/// Where the pieces from `from` on stop being closing tags or empty elements.
+fn past_empty(frags: &[Frag], from: usize) -> usize {
+    let mut at = from;
+    let mut depth: usize = 0;
+    let mut k = from;
+    while k < frags.len() {
+        if frags[k].kind == FragKind::Open {
+            depth = depth.saturating_add(1);
+        } else if frags[k].kind == FragKind::Close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                at = k + 1;
+            }
+        } else {
+            break;
+        }
+        k += 1;
+    }
+    at
+}
+
+fn margin_box(b: &Box) -> (i64, i64) {
+    (
+        clamp(b.margin[3].saturating_add(b.w).saturating_add(b.margin[1])),
+        clamp(b.margin[0].saturating_add(b.h).saturating_add(b.margin[2])),
+    )
+}
+
+/// Sets the lines of box `owner`'s inline formatting context; returns their height.
+pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize) -> i64 {
+    if owner >= boxes.len() {
+        return 0;
+    }
+    let Some(k) = boxes[owner].ifc else {
+        return 0
+    };
+    if k >= ifcs.len() {
+        return 0;
+    }
+    let avail = boxes[owner].content_width();
+    let left = boxes[owner].content_left();
+    let top0 = boxes[owner].content_top();
+    let node = boxes[owner].node;
+    let v = visual_of(d, node);
+    let align = style_of(d, node).align;
+    let (a, ds, gap) = metrics(d.fonts, face_of(d, node), v.font_size);
+    let strut = extent(&v, a, ds, gap);
+    let x_height = clamp(v.font_size.max(0).saturating_mul(1120) / 2048);
+    let mut frags = ifcs[k].frags.clone();
+    let mut j: usize = 0;
+    while j < frags.len() {
+        if frags[j].kind == FragKind::Atom && frags[j].node < boxes.len() {
+            frags[j].width = margin_box(&boxes[frags[j].node]).0;
+        }
+        j += 1;
+    }
+    let ranges = break_lines(d, frags.as_slice(), avail);
+    let mut out: Vec<Line> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut y = top0;
+    for &(ls, le) in ranges.as_slice() {
+        let le = le.min(frags.len());
+        // White space that collapses at the line's ends isn't drawn.
+        let mut j = ls;
+        while j < le {
+            if collapsible(d, &frags[j]) {
+                frags[j].shown = false;
+            } else if frags[j].kind != FragKind::Open && frags[j].kind != FragKind::Close {
+                break;
+            }
+            j += 1;
+        }
+        let mut j = le;
+        while j > ls {
+            j -= 1;
+            if j >= frags.len() {
+                break;
+            }
+            if collapsible(d, &frags[j]) {
+                frags[j].shown = false;
+            } else if frags[j].kind != FragKind::Open && frags[j].kind != FragKind::Close
+                && frags[j].kind != FragKind::Break
+            {
+                break;
+            }
+        }
+        let mut x: i64 = 0;
+        let mut has = false;
+        let mut j = ls;
+        while j < le {
+            frags[j].x = x;
+            if frags[j].shown {
+                x = clamp(x.saturating_add(frags[j].width));
+            }
+            let kind = frags[j].kind;
+            if (kind == FragKind::Word && frags[j].shown) || kind == FragKind::Atom || kind == FragKind::Break
+                || (kind == FragKind::Space && frags[j].shown)
+            {
+                has = true;
+            }
+            j += 1;
+        }
+        let room = sub(avail, x);
+        let offset = if room <= 0 {
+            0
+        } else {
+            match align {
+                Align::Left => 0,
+                Align::Center => room / 2,
+                Align::Right => room,
+            }
+        };
+        // How far the line reaches above and below its baseline.
+        let mut up: i64 = 0;
+        let mut down: i64 = 0;
+        if has {
+            up = strut.0;
+            down = strut.1;
+        }
+        // Elements opened on earlier lines are on this one too.
+        let mut k: usize = 0;
+        while k < open.len() && has {
+            if open[k] < frags.len() {
+                let (above, below) = frag_extent(d, &frags[open[k]]);
+                up = up.max(above);
+                down = down.max(below);
+            }
+            k += 1;
+        }
+        let mut j = ls;
+        while j < le {
+            let f = &frags[j];
+            if !has {
+                break;
+            }
+            if f.kind == FragKind::Atom {
+                if let Some(b) = get(boxes.as_slice(), f.node) {
+                    let (_, h) = margin_box(b);
+                    let base = match (b.kind, b.last_baseline) {
+                        (Kind::InlineBlock, Some(lb)) => clamp(b.margin[0].saturating_add(lb)),
+                        _ => h,
+                    };
+                    let (above, below) = match visual_of(d, b.node).valign {
+                        VAlign::Middle => {
+                            let above = add(h, x_height) / 2;
+                            (above, sub(h, above))
+                        }
+                        VAlign::Top | VAlign::Bottom => (0, 0),
+                        VAlign::TextTop => (a, sub(h, a)),
+                        VAlign::TextBottom => (sub(h, ds), ds),
+                        _ => (sub(base, f.shift), add(sub(h, base), f.shift)),
+                    };
+                    up = up.max(above);
+                    down = down.max(below);
+                }
+            } else {
+                let (above, below) = frag_extent(d, f);
+                up = up.max(above);
+                down = down.max(below);
+            }
+            j += 1;
+        }
+        // Atoms aligned to the line's top or bottom make it taller if they must.
+        let mut j = ls;
+        while j < le {
+            if has && frags[j].kind == FragKind::Atom {
+                if let Some(b) = get(boxes.as_slice(), frags[j].node) {
+                    let va = visual_of(d, b.node).valign;
+                    let (_, h) = margin_box(b);
+                    if (va == VAlign::Top || va == VAlign::Bottom) && h > add(up, down) {
+                        if va == VAlign::Top {
+                            down = sub(h, up);
+                        } else {
+                            up = sub(h, down);
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+        let baseline = clamp(y.saturating_add(up));
+        let height = clamp(up.saturating_add(down));
+        let mut j = ls;
+        while j < le {
+            frags[j].x = clamp(frags[j].x.saturating_add(left).saturating_add(offset));
+            frags[j].baseline = clamp(baseline.saturating_add(frags[j].shift));
+            if frags[j].kind == FragKind::Atom && frags[j].node < boxes.len() {
+                let fx = frags[j].x;
+                let shift = frags[j].shift;
+                let b = &mut boxes[frags[j].node];
+                let (_, h) = margin_box(b);
+                let base = match (b.kind, b.last_baseline) {
+                    (Kind::InlineBlock, Some(lb)) => clamp(b.margin[0].saturating_add(lb)),
+                    _ => h,
+                };
+                let top = match visual_of(d, b.node).valign {
+                    VAlign::Middle => sub(baseline, add(h, x_height) / 2),
+                    VAlign::Top => y,
+                    VAlign::Bottom => sub(add(y, height), h),
+                    VAlign::TextTop => sub(baseline, a),
+                    VAlign::TextBottom => sub(add(baseline, ds), h),
+                    _ => sub(add(baseline, shift), base),
+                };
+                b.x = clamp(fx.saturating_add(b.margin[3]));
+                b.y = clamp(top.saturating_add(b.margin[0]));
+            }
+            j += 1;
+        }
+        let mut j = ls;
+        while j < le {
+            if frags[j].kind == FragKind::Open {
+                open.push(j);
+            } else if frags[j].kind == FragKind::Close {
+                open.pop();
+            }
+            j += 1;
+        }
+        out.push(Line { start: ls, end: le, top: y, height, baseline });
+        y = clamp(y.saturating_add(height));
+    }
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    for l in out.as_slice() {
+        if l.height > 0 {
+            if first.is_none() {
+                first = Some(l.baseline);
+            }
+            last = Some(l.baseline);
+        }
+    }
+    if owner < boxes.len() {
+        boxes[owner].first_baseline = first;
+        boxes[owner].last_baseline = last;
+    }
+    if k < ifcs.len() {
+        ifcs[k].frags = frags;
+        ifcs[k].lines = out;
+    }
+    sub(y, top0)
+}
+
+/// The border box of inline element `node` on a line, from `start` to `end` across, on the
+/// page.
+fn span(d: &Doc, node: usize, face: usize, size: i64, baseline: i64, start: i64, end: i64, ends: (bool, bool)) -> Span {
+    let v = visual_of(d, node);
+    let (a, ds, _) = metrics(d.fonts, face, size);
+    let top = clamp(a.saturating_add(px(v.padding.top)).saturating_add(v.border_top.width));
+    let bottom = clamp(ds.saturating_add(px(v.padding.bottom)).saturating_add(v.border_bottom.width));
+    Span { node, x: start, y: sub(baseline, top), w: sub(end, start).max(0), h: add(top, bottom), first: ends.0, last: ends.1 }
+}
+
+/// The boxes of the inline elements on every line, on the page.
+pub fn spans(d: &Doc, boxes: &[Box], ifcs: &[Ifc]) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    for ifc in ifcs {
+        let Some(o) = get(boxes, ifc.owner) else {
+            continue
+        };
+        let (ox, oy) = (o.x, o.y);
+        // Elements open: the element, where its box starts on this line, its face and size,
+        // its baseline shift, and whether it started on this line.
+        let mut open: Vec<(usize, i64, usize, i64, i64, bool)> = Vec::new();
+        for l in ifc.lines.as_slice() {
+            let mut line_start: Option<i64> = None;
+            let mut line_end: i64 = 0;
+            let end = l.end.min(ifc.frags.len());
+            let mut j = l.start;
+            while j < end {
+                let f = &ifc.frags[j];
+                if line_start.is_none() {
+                    line_start = Some(f.x);
+                }
+                if f.shown {
+                    line_end = line_end.max(clamp(f.x.saturating_add(f.width)));
+                }
+                j += 1;
+            }
+            let ls = line_start.unwrap_or(0);
+            let mut k: usize = 0;
+            while k < open.len() {
+                open[k].1 = ls;
+                open[k].5 = false;
+                k += 1;
+            }
+            let mut j = l.start;
+            let mut shown_end = i64::MIN;
+            while j < end {
+                let f = &ifc.frags[j];
+                if f.shown && f.kind != FragKind::Break {
+                    shown_end = clamp(f.x.saturating_add(f.width));
+                }
+                if f.kind == FragKind::Open {
+                    let ml = or_zero(visual_of(d, f.node).margin.left, 0);
+                    open.push((f.node, clamp(f.x.saturating_add(ml)), f.face, f.size, f.shift, true));
+                } else if f.kind == FragKind::Break && d.dom.element(f.node).is_some() {
+                    // A <br> gets an empty box where the line ends, as browsers report it.
+                    let base = clamp(oy.saturating_add(l.baseline).saturating_add(f.shift));
+                    let x = add(ox, if shown_end > i64::MIN { shown_end } else { f.x });
+                    if l.height > 0 {
+                        out.push(span(d, f.node, f.face, f.size, base, x, x, (true, true)));
+                    }
+                } else if f.kind == FragKind::Close {
+                    if let Some((n, start, face, size, shift, first)) = open.pop() {
+                        let mr = or_zero(visual_of(d, n).margin.right, 0);
+                        let right = sub(add(f.x, f.width), mr);
+                        let base = clamp(oy.saturating_add(l.baseline).saturating_add(shift));
+                        if l.height > 0 {
+                            out.push(span(d, n, face, size, base, add(ox, start), add(ox, right), (first, true)));
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if l.height > 0 {
+                for &(n, start, face, size, shift, first) in open.as_slice() {
+                    let base = clamp(oy.saturating_add(l.baseline).saturating_add(shift));
+                    let (x0, x1) = (clamp(ox.saturating_add(start)), clamp(ox.saturating_add(line_end)));
+                    out.push(span(d, n, face, size, base, x0, x1, (first, false)));
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,659 @@
+//! The box tree: which elements make which boxes, and the pieces of each inline formatting
+//! context.
+
+use crate::text::{Advances, width};
+use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, face_of, new_box, style_of, visual_of};
+use css::cascade::{Display, ListStyle, Transform, WhiteSpace};
+use html::{Data, Ns, Tag};
+use visual::Len;
+
+/// How a node takes part in layout.
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Level {
+    Hidden,
+    Text,
+    Inline,
+    Block,
+    Table,
+    /// An inline-block, or an element drawn without its content (a form control, an iframe).
+    Atom,
+    Empty,
+    Image,
+    BlockImage,
+    Break,
+}
+
+fn is_text(d: &Doc, n: usize) -> bool {
+    match d.dom.node(n) {
+        Some(node) => match &node.data {
+            Data::Text(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn text_of<'a>(d: &Doc<'a>, n: usize) -> &'a [u8] {
+    match d.dom.node(n) {
+        Some(node) => match &node.data {
+            Data::Text(t) => t.as_slice(),
+            _ => &[],
+        },
+        None => &[],
+    }
+}
+
+fn flag(v: &[bool], n: usize) -> bool {
+    n < v.len() && v[n]
+}
+
+fn block_display(s: Display) -> bool {
+    match s {
+        Display::Inline | Display::InlineBlock | Display::Contents | Display::None => false,
+        _ => true,
+    }
+}
+
+/// Elements drawn as a box without their content.
+fn empty_element(d: &Doc, n: usize) -> bool {
+    match d.dom.element(n) {
+        Some(e) => {
+            e.ns == Ns::Svg
+                || (e.ns == Ns::Html
+                    && (e.tag == Tag::Select
+                        || e.tag == Tag::Textarea
+                        || e.tag == Tag::Input
+                        || e.tag == Tag::Iframe
+                        || e.tag == Tag::Video
+                        || e.tag == Tag::Audio
+                        || e.tag == Tag::Canvas
+                        || e.tag == Tag::Object
+                        || e.tag == Tag::Embed))
+        }
+        None => false,
+    }
+}
+
+fn level(d: &Doc, blocky: &[bool], n: usize) -> Level {
+    let Some(e) = d.dom.element(n) else {
+        return if is_text(d, n) { Level::Text } else { Level::Hidden }
+    };
+    let s = style_of(d, n);
+    if s.display == Display::None {
+        return Level::Hidden;
+    }
+    if e.ns == Ns::Html && e.tag == Tag::Img {
+        return if block_display(s.display) { Level::BlockImage } else { Level::Image };
+    }
+    if e.ns == Ns::Html && e.tag == Tag::Br {
+        return Level::Break;
+    }
+    if empty_element(d, n) {
+        return Level::Empty;
+    }
+    match s.display {
+        Display::Inline | Display::Contents => {
+            if flag(blocky, n) { Level::Block } else { Level::Inline }
+        }
+        Display::InlineBlock => Level::Atom,
+        Display::Table => Level::Table,
+        Display::TableColumn | Display::TableColumnGroup => Level::Hidden,
+        _ => Level::Block,
+    }
+}
+
+fn block_level(l: Level) -> bool {
+    l == Level::Block || l == Level::Table || l == Level::BlockImage
+}
+
+/// The nodes under `root` in tree order.
+pub fn preorder(d: &Doc, root: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    stack.push(root);
+    let mut budget = d.dom.len().saturating_add(1);
+    while budget > 0 {
+        budget -= 1;
+        let Some(n) = stack.pop() else {
+            break
+        };
+        out.push(n);
+        let kids = d.dom.children(n);
+        let mut i = kids.len();
+        while i > 0 {
+            i -= 1;
+            if i < kids.len() {
+                stack.push(kids[i]);
+            }
+        }
+    }
+    out
+}
+
+/// Which inline elements hold a block: they are laid out as blocks.
+fn blocky(d: &Doc, order: &[usize]) -> Vec<bool> {
+    let mut b: Vec<bool> = Vec::new();
+    let n = d.dom.len();
+    let mut i: usize = 0;
+    while i < n {
+        b.push(false);
+        i += 1;
+    }
+    let mut k = order.len();
+    while k > 0 {
+        k -= 1;
+        if k >= order.len() {
+            break;
+        }
+        let n = order[k];
+        let mut has = false;
+        for &c in d.dom.children(n) {
+            if d.dom.element(c).is_some() {
+                let s = style_of(d, c);
+                if s.display != Display::None && (block_display(s.display) || flag(b.as_slice(), c)) {
+                    has = true;
+                }
+            }
+        }
+        if n < b.len() {
+            b[n] = has;
+        }
+    }
+    b
+}
+
+fn push_box(boxes: &mut Vec<Box>, kind: Kind, node: usize, parent: usize) -> usize {
+    let at = boxes.len();
+    boxes.push(new_box(kind, node, parent));
+    if parent < boxes.len() {
+        boxes[parent].children.push(at);
+    }
+    at
+}
+
+/// Work left: a box, and the element and range of its children that make its content.
+#[derive(Clone, Copy, Drop)]
+struct Work {
+    b: usize,
+    node: usize,
+    from: usize,
+    to: usize,
+}
+
+/// The state of building.
+struct Builder<'a, 'b> {
+    d: &'b Doc<'a>,
+    blocky: Vec<bool>,
+    boxes: Vec<Box>,
+    ifcs: Vec<Ifc>,
+    work: Vec<Work>,
+}
+
+pub fn build(d: &Doc, root: usize, adv: &mut Advances) -> (Vec<Box>, Vec<Ifc>) {
+    let order = preorder(d, root);
+    let mut st = Builder { d, blocky: blocky(d, order.as_slice()), boxes: Vec::new(), ifcs: Vec::new(), work: Vec::new() };
+    st.boxes.push(new_box(Kind::Root, root, 0));
+    if style_of(d, root).display == Display::None || d.dom.element(root).is_none() {
+        return (st.boxes, st.ifcs);
+    }
+    let b = push_box(&mut st.boxes, Kind::Block, root, 0);
+    st.work.push(Work { b, node: root, from: 0, to: d.dom.children(root).len() });
+    let mut budget = d.dom.len().saturating_mul(4).saturating_add(16);
+    while budget > 0 {
+        budget -= 1;
+        let Some(w) = st.work.pop() else {
+            break
+        };
+        content(&mut st, adv, w);
+    }
+    (st.boxes, st.ifcs)
+}
+
+fn child(d: &Doc, node: usize, i: usize) -> usize {
+    let kids = d.dom.children(node);
+    if i < kids.len() { kids[i] } else { usize::MAX }
+}
+
+/// Whether children `from..to` of `node` show anything on a line.
+fn has_inline_content(st: &Builder, node: usize, from: usize, to: usize) -> bool {
+    let mut i = from;
+    while i < to {
+        let c = child(st.d, node, i);
+        let l = level(st.d, st.blocky.as_slice(), c);
+        if l == Level::Text {
+            let ws = style_of(st.d, c).white_space;
+            let keep = ws == WhiteSpace::Pre || ws == WhiteSpace::PreWrap;
+            for &b in text_of(st.d, c) {
+                if keep || !(b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 12) {
+                    return true;
+                }
+            }
+        } else if l != Level::Hidden {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn content(st: &mut Builder, adv: &mut Advances, w: Work) {
+    let to = w.to.min(st.d.dom.children(w.node).len());
+    let mut any_block = false;
+    let mut i = w.from;
+    while i < to {
+        if block_level(level(st.d, st.blocky.as_slice(), child(st.d, w.node, i))) {
+            any_block = true;
+        }
+        i += 1;
+    }
+    if !any_block {
+        let ifc = flatten(st, adv, w.b, w.node, w.from, to);
+        if w.b < st.boxes.len() {
+            st.boxes[w.b].ifc = Some(st.ifcs.len());
+        }
+        st.ifcs.push(ifc);
+        return;
+    }
+    let mut run: Option<usize> = None;
+    let mut i = w.from;
+    while i < to {
+        let c = child(st.d, w.node, i);
+        let l = level(st.d, st.blocky.as_slice(), c);
+        if block_level(l) {
+            if let Some(s) = run {
+                anonymous(st, w.b, w.node, s, i);
+                run = None;
+            }
+            block_box(st, w.b, c, l);
+        } else if l != Level::Hidden && run.is_none() {
+            run = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(s) = run {
+        anonymous(st, w.b, w.node, s, to);
+    }
+}
+
+fn anonymous(st: &mut Builder, parent: usize, node: usize, from: usize, to: usize) {
+    if has_inline_content(st, node, from, to) {
+        let a = push_box(&mut st.boxes, Kind::Anonymous, node, parent);
+        st.work.push(Work { b: a, node, from, to });
+    }
+}
+
+fn block_box(st: &mut Builder, parent: usize, c: usize, l: Level) {
+    if l == Level::BlockImage {
+        push_box(&mut st.boxes, Kind::Image, c, parent);
+        return;
+    }
+    if l == Level::Table {
+        table(st, parent, c);
+        return;
+    }
+    let b = push_box(&mut st.boxes, Kind::Block, c, parent);
+    let s = style_of(st.d, c);
+    if s.display == Display::ListItem && b < st.boxes.len() {
+        if let Some(m) = marker(st.d, c, s.list_style) {
+            st.boxes[b].marker = Some(m);
+        }
+    }
+    st.work.push(Work { b, node: c, from: 0, to: st.d.dom.children(c).len() });
+}
+
+fn table(st: &mut Builder, parent: usize, t: usize) {
+    let tb = push_box(&mut st.boxes, Kind::Table, t, parent);
+    let d = st.d;
+    for &c in d.dom.children(t) {
+        let s = style_of(d, c);
+        if d.dom.element(c).is_none() || s.display == Display::None {
+            continue;
+        }
+        match s.display {
+            Display::TableCaption => {
+                let b = push_box(&mut st.boxes, Kind::Block, c, tb);
+                st.work.push(Work { b, node: c, from: 0, to: d.dom.children(c).len() });
+            }
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
+                for &r in d.dom.children(c) {
+                    if d.dom.element(r).is_some() && style_of(d, r).display == Display::TableRow {
+                        row(st, tb, r, Some(c));
+                    }
+                }
+            }
+            Display::TableRow => row(st, tb, c, None),
+            _ => {}
+        }
+    }
+}
+
+fn row(st: &mut Builder, table: usize, r: usize, group: Option<usize>) {
+    let rb = push_box(&mut st.boxes, Kind::Row, r, table);
+    if rb < st.boxes.len() {
+        st.boxes[rb].group = group;
+    }
+    let d = st.d;
+    for &c in d.dom.children(r) {
+        if d.dom.element(c).is_some() && style_of(d, c).display == Display::TableCell {
+            let cb = push_box(&mut st.boxes, Kind::Cell, c, rb);
+            let span = match d.dom.attribute(c, b"colspan") {
+                Some(v) => small_number(v).max(1).min(1000),
+                None => 1,
+            };
+            if cb < st.boxes.len() {
+                st.boxes[cb].span = span;
+            }
+            st.work.push(Work { b: cb, node: c, from: 0, to: d.dom.children(c).len() });
+        }
+    }
+}
+
+/// The leading digits of `v`, at most 1 000 000.
+pub fn small_number(v: &[u8]) -> usize {
+    let mut n: usize = 0;
+    let mut started = false;
+    for &b in v {
+        if b >= b'0' && b <= b'9' {
+            n = n.min(1_000_000).saturating_mul(10).saturating_add((b - b'0') as usize).min(1_000_000);
+            started = true;
+        } else if started || !(b == b' ' || b == b'\t' || b == b'\n') {
+            break;
+        }
+    }
+    n
+}
+
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut v = n.min(1_000_000_000);
+    let mut k: usize = 0;
+    while k < 12 {
+        digits.push(b'0' + (v % 10) as u8);
+        v /= 10;
+        k += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        if i < digits.len() {
+            out.push(digits[i]);
+        }
+    }
+}
+
+fn push_roman(out: &mut Vec<u8>, n: usize, upper: bool) {
+    let table: [(usize, &[u8]); 13] = [
+        (1000, b"m"), (900, b"cm"), (500, b"d"), (400, b"cd"), (100, b"c"), (90, b"xc"), (50, b"l"),
+        (40, b"xl"), (10, b"x"), (9, b"ix"), (5, b"v"), (4, b"iv"), (1, b"i"),
+    ];
+    let mut v = n.min(3999);
+    for &(value, s) in table.as_slice() {
+        let mut k: usize = 0;
+        while v >= value && k < 4 {
+            for &c in s {
+                out.push(if upper { c.to_ascii_uppercase() } else { c });
+            }
+            v -= value;
+            k += 1;
+        }
+    }
+}
+
+fn push_alpha(out: &mut Vec<u8>, n: usize, upper: bool) {
+    let mut letters: Vec<u8> = Vec::new();
+    let mut v = n.min(1_000_000_000);
+    let mut k: usize = 0;
+    while v > 0 && k < 8 {
+        let r = (v - 1) % 26;
+        letters.push(if upper { b'A' } else { b'a' } + r as u8);
+        v = (v - 1) / 26;
+        k += 1;
+    }
+    let mut i = letters.len();
+    while i > 0 {
+        i -= 1;
+        if i < letters.len() {
+            out.push(letters[i]);
+        }
+    }
+}
+
+/// A list item's marker, with the space after it.
+fn marker(d: &Doc, li: usize, style: ListStyle) -> Option<Vec<u8>> {
+    let mut m: Vec<u8> = Vec::new();
+    match style {
+        ListStyle::None => return None,
+        ListStyle::Disc => m.extend_from_slice("\u{2022} ".as_bytes()),
+        ListStyle::Circle => m.extend_from_slice("\u{25e6} ".as_bytes()),
+        ListStyle::Square => m.extend_from_slice("\u{25aa} ".as_bytes()),
+        _ => {
+            // The item's number: the list's start, counting the items before it, from the last
+            // with a value.
+            let parent = d.dom.parent(li).unwrap_or(0);
+            let mut n: usize = match d.dom.attribute(parent, b"start") {
+                Some(v) => small_number(v),
+                None => 1,
+            };
+            for &c in d.dom.children(parent) {
+                if d.dom.element(c).is_some() && style_of(d, c).display == Display::ListItem {
+                    if let Some(v) = d.dom.attribute(c, b"value") {
+                        n = small_number(v);
+                    }
+                    if c == li {
+                        break;
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+            match style {
+                ListStyle::LowerAlpha | ListStyle::UpperAlpha => {
+                    if n == 0 { push_number(&mut m, n) } else { push_alpha(&mut m, n, style == ListStyle::UpperAlpha) }
+                }
+                ListStyle::LowerRoman | ListStyle::UpperRoman => {
+                    if n == 0 || n >= 4000 {
+                        push_number(&mut m, n)
+                    } else {
+                        push_roman(&mut m, n, style == ListStyle::UpperRoman)
+                    }
+                }
+                _ => push_number(&mut m, n),
+            }
+            m.extend_from_slice(b". ");
+        }
+    }
+    Some(m)
+}
+
+/// A length on an inline element's side, in 1/64 pixels; percentages count as 0 here.
+pub fn px(l: Len) -> i64 {
+    match l {
+        Len::Px(v) => v,
+        _ => 0,
+    }
+}
+
+/// The state of one inline formatting context while its pieces are made.
+struct Pieces {
+    frags: Vec<Frag>,
+    /// The baseline shift of the inline elements open.
+    shift: i64,
+    /// Whether the last piece ends in white space that collapses with the next.
+    space: bool,
+}
+
+fn piece(kind: FragKind, node: usize, text: Vec<u8>, width: i64, face: usize, size: i64, color: u32) -> Frag {
+    Frag { kind, node, text, width, face, size, color, wrap: false, x: 0, baseline: 0, shown: true, shift: 0 }
+}
+
+fn wraps(ws: WhiteSpace) -> bool {
+    ws == WhiteSpace::Normal || ws == WhiteSpace::PreWrap || ws == WhiteSpace::PreLine
+}
+
+/// The pieces of children `from..to` of `node`, the content of box `owner`.
+fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from: usize, to: usize) -> Ifc {
+    let d = st.d;
+    let mut p = Pieces { frags: Vec::new(), shift: 0, space: true };
+    let owner_wraps = wraps(style_of(d, node).white_space);
+    // Elements open, with the next child to visit and the end of their children.
+    let mut stack: Vec<(usize, usize, usize, bool, i64)> = Vec::new();
+    stack.push((node, from, to, false, 0));
+    let mut budget = d.dom.len().saturating_mul(2).saturating_add(8);
+    while budget > 0 {
+        budget -= 1;
+        let k = stack.len();
+        if k == 0 {
+            break;
+        }
+        let (n, i, end, close, shift) = stack[k - 1];
+        p.shift = shift;
+        if i >= end {
+            stack.pop();
+            if close {
+                let v = visual_of(d, n);
+                let w = px(v.margin.right).saturating_add(v.border_right.width).saturating_add(px(v.padding.right));
+                let mut f = piece(FragKind::Close, n, Vec::new(), w, face_of(d, n), v.font_size, v.color);
+                f.shift = shift;
+                p.frags.push(f);
+            }
+            continue;
+        }
+        stack[k - 1].1 = i + 1;
+        let c = child(d, n, i);
+        let l = level(d, st.blocky.as_slice(), c);
+        match l {
+            Level::Text => text_pieces(d, adv, &mut p, c),
+            Level::Inline => {
+                let v = visual_of(d, c);
+                let w = px(v.margin.left).saturating_add(v.border_left.width).saturating_add(px(v.padding.left));
+                let inner = shift.saturating_add(baseline_shift(d, c, n)).max(-(1 << 30)).min(1 << 30);
+                let mut f = piece(FragKind::Open, c, Vec::new(), w, face_of(d, c), v.font_size, v.color);
+                f.shift = inner;
+                p.frags.push(f);
+                stack.push((c, 0, d.dom.children(c).len(), true, inner));
+            }
+            Level::Break => {
+                let v = visual_of(d, c);
+                let mut f = piece(FragKind::Break, c, Vec::new(), 0, face_of(d, c), v.font_size, v.color);
+                f.shift = shift;
+                p.frags.push(f);
+                p.space = true;
+            }
+            Level::Hidden => {}
+            _ => {
+                let kind = if l == Level::Image || l == Level::BlockImage { Kind::Image } else { Kind::InlineBlock };
+                let b = push_box(&mut st.boxes, kind, c, owner);
+                if b < st.boxes.len() {
+                    st.boxes[b].atom = true;
+                }
+                if l == Level::Atom || l == Level::Block || l == Level::Table {
+                    st.work.push(Work { b, node: c, from: 0, to: d.dom.children(c).len() });
+                }
+                if owner_wraps {
+                    // A line may break before an atom, outside the inline elements it starts.
+                    let mut j = p.frags.len();
+                    while j > 0 && j <= p.frags.len() && p.frags[j - 1].kind == FragKind::Open {
+                        j -= 1;
+                    }
+                    if j > 0 && j <= p.frags.len() {
+                        p.frags[j - 1].wrap = true;
+                    }
+                }
+                let v = visual_of(d, c);
+                let mut f = piece(FragKind::Atom, b, Vec::new(), 0, face_of(d, c), v.font_size, v.color);
+                f.wrap = owner_wraps;
+                f.shift = shift.saturating_add(baseline_shift(d, c, n)).max(-(1 << 30)).min(1 << 30);
+                p.frags.push(f);
+                p.space = false;
+            }
+        }
+    }
+    Ifc { owner, frags: p.frags, lines: Vec::new() }
+}
+
+fn transformed(t: Transform, word: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
+    for &b in word {
+        out.push(match t {
+            Transform::Uppercase => b.to_ascii_uppercase(),
+            Transform::Lowercase => b.to_ascii_lowercase(),
+            Transform::Capitalize => {
+                if first { b.to_ascii_uppercase() } else { b }
+            }
+            Transform::None => b,
+        });
+        first = false;
+    }
+    out
+}
+
+/// How far `vertical-align: sub` or `super` moves element `e`'s baseline down from its
+/// parent's.
+fn baseline_shift(d: &Doc, e: usize, parent: usize) -> i64 {
+    let size = visual_of(d, parent).font_size.max(0).min(1 << 30);
+    match visual_of(d, e).valign {
+        visual::VAlign::Sub => size / 5 + 64,
+        visual::VAlign::Super => 0 - (size / 3 + 64),
+        _ => 0,
+    }
+}
+
+fn push_piece(p: &mut Pieces, mut f: Frag) {
+    f.shift = p.shift;
+    p.frags.push(f);
+}
+
+/// The pieces of text node `t`, its white space collapsed as its style says.
+fn text_pieces(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize) {
+    let s = style_of(d, t);
+    let v = visual_of(d, t);
+    let face = face_of(d, t);
+    let size = v.font_size;
+    let keep = s.white_space == WhiteSpace::Pre || s.white_space == WhiteSpace::PreWrap;
+    let lines = keep || s.white_space == WhiteSpace::PreLine;
+    let wrap = wraps(s.white_space);
+    let space_width = width(d.fonts, adv, face, size, b" ");
+    let mut word: Vec<u8> = Vec::new();
+    let text = text_of(d, t);
+    let mut i: usize = 0;
+    while i <= text.len() {
+        let b = if i < text.len() { text[i] } else { 0 };
+        i += 1;
+        let end = i > text.len();
+        let white = b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 12;
+        if !end && !white {
+            if word.len() < 4096 {
+                word.push(b);
+            }
+            continue;
+        }
+        if word.len() > 0 {
+            let w = transformed(s.transform, word.as_slice());
+            let wd = width(d.fonts, adv, face, size, w.as_slice());
+            push_piece(p, piece(FragKind::Word, t, w, wd, face, size, v.color));
+            word = Vec::new();
+            p.space = false;
+        }
+        if end {
+            break;
+        }
+        if b == b'\n' && lines {
+            push_piece(p, piece(FragKind::Break, t, Vec::new(), 0, face, size, v.color));
+            p.space = true;
+        } else if b == b'\r' && lines {
+        } else if keep {
+            let w = if b == b'\t' { space_width.saturating_mul(8) } else { space_width };
+            let mut f = piece(FragKind::Space, t, b" ".to_vec(), w, face, size, v.color);
+            f.wrap = wrap;
+            push_piece(p, f);
+        } else if !p.space {
+            let mut f = piece(FragKind::Space, t, b" ".to_vec(), space_width, face, size, v.color);
+            f.wrap = wrap;
+            push_piece(p, f);
+            p.space = true;
+        }
+    }
+}

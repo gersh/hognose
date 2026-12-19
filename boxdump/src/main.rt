@@ -1,0 +1,320 @@
+//! `boxdump < INPUT`, for the layout tests: lays out a page and prints its boxes, or draws it
+//! as a binary PPM (`P6`). The input is a command line, then sections, each a line naming it
+//! and its length in bytes, then that many bytes:
+//! - `boxes W H` prints `page W H` with the page's size, then for each element in tree order its
+//!   index, its name, its border box's left, top, width and height in 1/64 pixels (or `-` if it
+//!   has no box), and its parent's index (-1 for the root). An inline element's box is the union
+//!   of its boxes on each line, as `getBoundingClientRect` unites them: an empty box counts only
+//!   while every one so far is empty. `paint W H SCROLL` draws the viewport, scrolled down
+//!   SCROLL pixels.
+//! - `font N`: a font, for the faces in order: DejaVu Sans, Sans Bold, Serif, Serif Bold, Sans
+//!   Mono, Sans Mono Bold;
+//! - `image N SRC`: the image for `img` elements whose `src` is SRC;
+//! - `html N`: the page.
+
+#![never_panics]
+
+use boxes::paint::{Bitmap, display_list, paint};
+use boxes::{Doc, Kind, Layout, Picture, layout};
+use font::{Cache, Font};
+use html::{Dom, Tag};
+use raster::Canvas;
+
+ghost { from Rattle.cli.specs.Filter use Exits, OnCourse };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+
+fn main() -> u8
+    always io { Own (OnCourse specs.Anything) io.log }
+    ensures io { Exits (λ input output. (result ≡ 0) × specs.Anything input output) (all_calls io.log) result }
+{
+    let Some(input) = cli::read_input() else {
+        return cli::CALL_FAILED
+    };
+    cli::write_output(&run(&input))
+}
+
+/// The words of a line and their values as numbers (0 if not one).
+#[total]
+fn words(line: &[u8]) -> (Vec<Vec<u8>>, Vec<i64>) {
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    let mut numbers: Vec<i64> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i <= line.len() {
+        let end = i == line.len();
+        let b = if end { b' ' } else { line[i] };
+        i += 1;
+        if b == b' ' {
+            if word.len() > 0 {
+                let mut n: i64 = 0;
+                for &c in word.as_slice() {
+                    if c >= b'0' && c <= b'9' {
+                        n = n.saturating_mul(10).saturating_add((c - b'0') as i64).min(1_000_000_000);
+                    }
+                }
+                numbers.push(n);
+                words.push(word);
+                word = Vec::new();
+            }
+        } else if word.len() < 4096 {
+            word.push(b);
+        }
+    }
+    (words, numbers)
+}
+
+/// The line at `at`, and where the next starts.
+#[total]
+fn line_at(input: &[u8], at: usize) -> (Vec<u8>, usize) {
+    let mut line: Vec<u8> = Vec::new();
+    let mut i = at;
+    while i < input.len() && input[i] != b'\n' {
+        if line.len() < 65536 {
+            line.push(input[i]);
+        }
+        i += 1;
+    }
+    (line, i.saturating_add(1))
+}
+
+#[total]
+fn number(v: &[i64], i: usize) -> i64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+#[total]
+fn decimal(out: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(b'-');
+    }
+    let mut m = if v < 0 { 0i64.saturating_sub(v) } else { v };
+    let mut digits: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < 19 {
+        digits.push(b'0' + (m % 10).max(0).min(9) as u8);
+        m /= 10;
+        k += 1;
+        if m == 0 {
+            break;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        if i < digits.len() {
+            out.push(digits[i]);
+        }
+    }
+}
+
+/// The document's `html` element.
+#[total]
+fn root_of(dom: &Dom) -> Option<usize> {
+    for &c in dom.children(0) {
+        if dom.is_html(c, Tag::Html) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+#[total]
+fn run(input: &[u8]) -> Vec<u8> {
+    let (command, mut at) = line_at(input, 0);
+    let (cmd, args) = words(command.as_slice());
+    let mut fonts: Vec<Font> = Vec::new();
+    let mut images: Vec<(Vec<u8>, image::Image)> = Vec::new();
+    let mut page: Vec<u8> = Vec::new();
+    let mut budget: usize = 64;
+    while budget > 0 && at < input.len() {
+        budget -= 1;
+        let (header, next) = line_at(input, at);
+        let (w, n) = words(header.as_slice());
+        let len = number(n.as_slice(), 1).max(0).min(1_000_000_000) as usize;
+        let end = next.saturating_add(len).min(input.len());
+        let data: &[u8] = if next <= end { &input[next..end] } else { &[] };
+        let name: &[u8] = if w.len() > 0 { w[0].as_slice() } else { b"" };
+        if name == b"font" {
+            if let Ok(f) = font::parse(data.to_vec()) {
+                fonts.push(f);
+            }
+        } else if name == b"image" && w.len() > 2 {
+            if let Ok(img) = image::decode(data) {
+                images.push((w[2].clone(), img));
+            }
+        } else if name == b"html" {
+            page = data.to_vec();
+        }
+        at = end;
+    }
+    let parsed = html::parse(page.as_slice());
+    let dom = parsed.dom;
+    let Some(root) = root_of(&dom) else {
+        return b"no root\n".to_vec()
+    };
+    let width = number(args.as_slice(), 1).max(1).min(16384);
+    let height = number(args.as_slice(), 2).max(1).min(16384);
+    let sheets = css::cascade::style_elements(&dom, root);
+    let styles = css::cascade::compute(&dom, root, sheets.as_slice());
+    let visuals = visual::compute(&dom, root, sheets.as_slice(), width, height);
+    let mut pictures: Vec<Picture> = Vec::new();
+    let mut bitmaps: Vec<Bitmap> = Vec::new();
+    let total = dom.len();
+    let mut n: usize = 0;
+    while n < total {
+        if dom.is_html(n, Tag::Img) {
+            if let Some(src) = dom.attribute(n, b"src") {
+                for (s, img) in images.as_slice() {
+                    if s.as_slice() == src {
+                        pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64 });
+                        bitmaps.push(Bitmap { node: n, width: img.width, height: img.height, rgba: img.rgba.clone() });
+                        break;
+                    }
+                }
+            }
+        }
+        n += 1;
+    }
+    let d = Doc {
+        dom: &dom,
+        styles: styles.as_slice(),
+        visuals: visuals.as_slice(),
+        fonts: fonts.as_slice(),
+        pictures: pictures.as_slice(),
+        width,
+        height,
+    };
+    let l = layout(&d, root);
+    let mode: &[u8] = if cmd.len() > 0 { cmd[0].as_slice() } else { b"" };
+    if mode == b"paint" {
+        let scroll = number(args.as_slice(), 3);
+        let items = display_list(&d, &l, root);
+        let Some(mut c) = Canvas::new(width.max(1).min(16384) as usize, height.max(1).min(16384) as usize, l.canvas & 0xffffff) else {
+            return b"no canvas\n".to_vec()
+        };
+        let mut caches: Vec<Cache> = Vec::new();
+        paint(items.as_slice(), &mut c, fonts.as_slice(), &mut caches, bitmaps.as_slice(), scroll);
+        return ppm(&c);
+    }
+    dump(&dom, &l)
+}
+
+#[total]
+fn ppm(c: &Canvas) -> Vec<u8> {
+    let mut out: Vec<u8> = b"P6\n".to_vec();
+    decimal(&mut out, c.width().min(1_048_576) as i64);
+    out.push(b' ');
+    decimal(&mut out, c.height().min(1_048_576) as i64);
+    out.extend_from_slice(b"\n255\n");
+    for &p in c.pixels() {
+        out.push((p >> 16 & 255) as u8);
+        out.push((p >> 8 & 255) as u8);
+        out.push((p & 255) as u8);
+    }
+    out
+}
+
+/// Each element's box, in tree order.
+#[total]
+fn dump(dom: &Dom, l: &Layout) -> Vec<u8> {
+    let mut rects: Vec<Option<(i64, i64, i64, i64)>> = Vec::new();
+    let total = dom.len();
+    let mut i: usize = 0;
+    while i < total {
+        rects.push(None);
+        i += 1;
+    }
+    for b in l.boxes.as_slice() {
+        if b.kind != Kind::Root && b.kind != Kind::Anonymous && b.node < rects.len() && rects[b.node].is_none() {
+            rects[b.node] = Some((b.x, b.y, b.w, b.h));
+        }
+    }
+    for s in l.spans.as_slice() {
+        if s.node < rects.len() {
+            // Like getBoundingClientRect (gfx::RectF::Union): an empty rect so far is replaced,
+            // and an empty fragment is otherwise left out.
+            let empty = s.w <= 0 || s.h <= 0;
+            rects[s.node] = Some(match rects[s.node] {
+                Some((_, _, w, h)) if w <= 0 || h <= 0 => (s.x, s.y, s.w, s.h),
+                Some((x, y, w, h)) if empty => (x, y, w, h),
+                Some((x, y, w, h)) => {
+                    let x0 = x.min(s.x);
+                    let y0 = y.min(s.y);
+                    let x1 = x.saturating_add(w).max(s.x.saturating_add(s.w));
+                    let y1 = y.saturating_add(h).max(s.y.saturating_add(s.h));
+                    (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+                }
+                None => (s.x, s.y, s.w, s.h),
+            });
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"page ");
+    decimal(&mut out, l.width);
+    out.push(b' ');
+    decimal(&mut out, l.height);
+    out.push(b'\n');
+    let order = preorder(dom);
+    // Each node's element number, for the parent column.
+    let mut index: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < total {
+        index.push(-1);
+        i += 1;
+    }
+    let mut k: i64 = 0;
+    for &n in order.as_slice() {
+        let Some(e) = dom.element(n) else {
+            continue
+        };
+        if n < index.len() {
+            index[n] = k;
+        }
+        let parent = match dom.parent(n) {
+            Some(p) if p < index.len() => index[p],
+            _ => -1,
+        };
+        decimal(&mut out, k);
+        out.push(b' ');
+        out.extend_from_slice(e.name.as_slice());
+        match if n < rects.len() { rects[n] } else { None } {
+            Some((x, y, w, h)) => {
+                for v in [x, y, w, h] {
+                    out.push(b' ');
+                    decimal(&mut out, v);
+                }
+            }
+            None => out.extend_from_slice(b" -"),
+        }
+        out.push(b' ');
+        decimal(&mut out, parent);
+        out.push(b'\n');
+        k = k.saturating_add(1);
+    }
+    out
+}
+
+#[total]
+fn preorder(dom: &Dom) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(0);
+    let mut budget = dom.len().saturating_add(1);
+    while budget > 0 {
+        budget -= 1;
+        let Some(n) = stack.pop() else {
+            break
+        };
+        out.push(n);
+        let kids = dom.children(n);
+        let mut i = kids.len();
+        while i > 0 {
+            i -= 1;
+            if i < kids.len() {
+                stack.push(kids[i]);
+            }
+        }
+    }
+    out
+}
+

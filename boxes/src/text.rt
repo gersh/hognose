@@ -1,0 +1,119 @@
+//! Font metrics for layout: a face's ascent and descent at a size, and the width of a run of
+//! text, measured exactly as `raster::text` advances its pen when it draws the run.
+
+use font::Font;
+use font::glyf::outline;
+use crate::block::clamp;
+use font::scan::{MAX_SIZE, scale};
+use raster::text::next_char;
+
+/// The faces: DejaVu Sans, Sans Bold, Serif, Serif Bold, Sans Mono and Sans Mono Bold.
+pub const FACES: usize = 6;
+
+/// The font for face `face`: the first font if that face is missing.
+pub fn face(fonts: &[Font], face: usize) -> Option<&Font> {
+    if face < fonts.len() {
+        Some(&fonts[face])
+    } else if fonts.len() > 0 {
+        Some(&fonts[0])
+    } else {
+        None
+    }
+}
+
+/// A size in 1/64 pixels as the rasterizer takes it.
+pub fn size_of(size: i64) -> u32 {
+    size.max(0).min(MAX_SIZE as i64) as u32
+}
+
+/// Font units at `size` (1/64 pixels per em) rounded to whole pixels, in 1/64 pixels.
+fn whole(font: &Font, units: i64, size: i64) -> i64 {
+    let upem = (font.units_per_em as i64).max(16);
+    let size = size.max(0).min(MAX_SIZE as i64);
+    let v = units.max(-65536).min(65536).saturating_mul(size);
+    let d = upem * 64;
+    let px = if v >= 0 { (v + d / 2) / d } else { 0 - ((0 - v + d / 2 - 1) / d) };
+    px * 64
+}
+
+/// The ascent, descent and line gap of `face` at `size`, each rounded to whole pixels (as
+/// Chromium rounds them), in 1/64 pixels.
+pub fn metrics(fonts: &[Font], face_id: usize, size: i64) -> (i64, i64, i64) {
+    match face(fonts, face_id) {
+        Some(f) => (
+            whole(f, f.ascender as i64, size),
+            whole(f, 0 - (f.descender as i64), size).max(0),
+            whole(f, f.line_gap as i64, size).max(0),
+        ),
+        None => {
+            let s = size.max(0).min(MAX_SIZE as i64);
+            (s * 4 / 5 / 64 * 64, s / 5 / 64 * 64, 0)
+        }
+    }
+}
+
+/// Glyph advances by face, glyph and size: a direct-mapped cache in front of the outlines'
+/// phantom points.
+#[derive(Drop)]
+pub struct Advances {
+    keys: Vec<u64>,
+    values: Vec<i64>,
+}
+
+const SLOTS: usize = 4096;
+
+impl Advances {
+    pub fn new() -> Advances {
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        let mut i: usize = 0;
+        while i < SLOTS {
+            keys.push(0);
+            values.push(0);
+            i += 1;
+        }
+        Advances { keys, values }
+    }
+
+    /// Glyph `g`'s advance in 26.6 at `size`, as the rasterizer gives it.
+    pub fn advance(&mut self, font: &Font, face_id: usize, g: usize, size: u32) -> i64 {
+        let key = ((face_id.min(255) as u64) << 48) | ((g.min(65535) as u64) << 24) | (size.min(MAX_SIZE) as u64);
+        let key = key.wrapping_add(1);
+        let slot = (key.wrapping_mul(0x9e3779b97f4a7c15) >> 52) as usize;
+        if slot < self.keys.len() && slot < self.values.len() && self.keys[slot] == key {
+            return self.values[slot];
+        }
+        let o = outline(font, g, scale(font, size));
+        let a = o.pp2.wrapping_sub(o.pp1).max(-(1 << 30)).min(1 << 30);
+        if slot < self.keys.len() && slot < self.values.len() {
+            self.keys[slot] = key;
+            self.values[slot] = a;
+        }
+        a
+    }
+}
+
+/// The width of `s` in `face` at `size`, in 1/64 pixels: its advances and kerning summed in font
+/// units and scaled once, as browsers sum unrounded advances. (`raster::text` rounds each advance,
+/// so its pen can drift from this by a fraction of a pixel over a long word.)
+pub fn width(fonts: &[Font], _adv: &mut Advances, face_id: usize, size: i64, s: &[u8]) -> i64 {
+    let Some(font) = face(fonts, face_id) else {
+        return 0
+    };
+    let size = size_of(size) as i64;
+    let upem = (font.units_per_em as i64).max(16);
+    let mut units: i64 = 0;
+    let mut previous: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let (cp, next) = next_char(s, i);
+        i = next.max(i + 1);
+        let g = font.glyph(cp);
+        if let Some(p) = previous {
+            units = units.saturating_add(font.kerning(p, g) as i64);
+        }
+        previous = Some(g);
+        units = units.saturating_add(font.metrics(g).0 as i64).max(-(1 << 40)).min(1 << 40);
+    }
+    clamp(units.saturating_mul(size) / upem)
+}

@@ -1,0 +1,576 @@
+//! Block layout: content widths, used widths and horizontal places, heights with collapsing
+//! margins, and the boxes' places on the page.
+
+use crate::build::px;
+use crate::{Box, Doc, FragKind, Ifc, Kind, visual_of};
+use visual::{Len, Visual};
+
+/// Lengths beyond this many 1/64 pixels (2^36, about a billion pixels) are cut to it.
+pub const FAR: i64 = 1 << 36;
+
+pub fn clamp(v: i64) -> i64 {
+    v.max(-FAR).min(FAR)
+}
+
+/// `a + b` and `a - b`, saturating, then cut to `FAR`.
+pub fn add(a: i64, b: i64) -> i64 {
+    clamp(a.saturating_add(b))
+}
+
+pub fn sub(a: i64, b: i64) -> i64 {
+    clamp(a.saturating_sub(b))
+}
+
+/// `l` resolved against `base`; `auto` and `none` as `none`.
+pub fn resolve(l: Len, base: i64) -> Option<i64> {
+    match l {
+        Len::Px(v) => Some(clamp(v)),
+        Len::Pct(p) => Some(clamp(clamp(base).saturating_mul(p.max(-1_000_000_000_000).min(1_000_000_000_000)) / 100_000_000)),
+        _ => None,
+    }
+}
+
+pub fn or_zero(l: Len, base: i64) -> i64 {
+    resolve(l, base).unwrap_or(0)
+}
+
+pub fn get(boxes: &[Box], i: usize) -> Option<&Box> {
+    if i < boxes.len() { Some(&boxes[i]) } else { None }
+}
+
+/// Whether a box's margins, borders and padding come from its element.
+fn styled(k: Kind) -> bool {
+    !(k == Kind::Root || k == Kind::Anonymous || k == Kind::Row)
+}
+
+/// The horizontal margins, borders and padding of an element in pixels, percentages as 0.
+fn horizontal_px(v: &Visual, k: Kind) -> i64 {
+    if !styled(k) {
+        return 0;
+    }
+    let m = if k == Kind::Cell { 0 } else { px(v.margin.left).saturating_add(px(v.margin.right)) };
+    clamp(
+        m.saturating_add(v.border_left.width)
+            .saturating_add(v.border_right.width)
+            .saturating_add(px(v.padding.left))
+            .saturating_add(px(v.padding.right)),
+    )
+}
+
+/// The intrinsic size of image `node`, in 1/64 pixels.
+fn picture(d: &Doc, node: usize) -> Option<(i64, i64)> {
+    for p in d.pictures {
+        if p.node == node {
+            return Some((clamp(p.width.max(0).saturating_mul(64)), clamp(p.height.max(0).saturating_mul(64))));
+        }
+    }
+    None
+}
+
+/// An image's content width and height, for a containing block `cw` wide.
+pub fn image_size(d: &Doc, node: usize, cw: i64) -> (i64, i64) {
+    let v = visual_of(d, node);
+    let pic = picture(d, node);
+    let w = resolve(v.width, cw);
+    let h = match v.height {
+        Len::Px(x) => Some(clamp(x)),
+        _ => None,
+    };
+    let extra_w = add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)));
+    let extra_h = add(add(v.border_top.width, v.border_bottom.width), add(px(v.padding.top), px(v.padding.bottom)));
+    let w = match w {
+        Some(x) => Some(if v.border_box { sub(x, extra_w).max(0) } else { x }),
+        None => None,
+    };
+    let h = match h {
+        Some(x) => Some(if v.border_box { sub(x, extra_h).max(0) } else { x }),
+        None => None,
+    };
+    let (iw, ih) = pic.unwrap_or((0, 0));
+    let (w, h) = match (w, h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, if iw > 0 { clamp(w.saturating_mul(ih) / iw) } else { ih }),
+        (None, Some(h)) => (if ih > 0 { clamp(h.saturating_mul(iw) / ih) } else { iw }, h),
+        (None, None) => (iw, ih),
+    };
+    let w = clamp_size(w, or_zero(v.min_width, cw), resolve(v.max_width, cw));
+    let h = clamp_size(h, px(v.min_height), match v.max_height {
+        Len::Px(x) => Some(x),
+        _ => None,
+    });
+    (w.max(0), h.max(0))
+}
+
+fn clamp_size(v: i64, min: i64, max: Option<i64>) -> i64 {
+    let v = match max {
+        Some(m) => v.min(m),
+        None => v,
+    };
+    v.max(min)
+}
+
+/// The narrowest and widest a line's content can be set: the widest word, and the widest line
+/// between forced breaks.
+fn ifc_intrinsic(boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
+    let mut min: i64 = 0;
+    let mut max: i64 = 0;
+    let mut unit: i64 = 0;
+    let mut line: i64 = 0;
+    let mut trailing: i64 = 0;
+    for f in ifc.frags.as_slice() {
+        let (a, b) = match f.kind {
+            FragKind::Atom => match get(boxes, f.node) {
+                Some(x) => (x.min_content, x.max_content),
+                None => (0, 0),
+            },
+            _ => (f.width, f.width),
+        };
+        let extra = match get(boxes, f.node) {
+            Some(x) => {
+                if f.kind == FragKind::Atom {
+                    clamp(x.margin[1].saturating_add(x.margin[3]).saturating_add(x.horizontal_extra()))
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        let a = clamp(a.saturating_add(extra));
+        let b = clamp(b.saturating_add(extra));
+        if f.kind == FragKind::Space {
+            line = clamp(line.saturating_add(b));
+            trailing = clamp(trailing.saturating_add(b));
+            if !f.wrap {
+                unit = clamp(unit.saturating_add(a));
+            }
+        } else if f.kind == FragKind::Break {
+            max = max.max(sub(line, trailing));
+            min = min.max(unit);
+            line = 0;
+            unit = 0;
+            trailing = 0;
+        } else {
+            unit = clamp(unit.saturating_add(a));
+            line = clamp(line.saturating_add(b));
+            trailing = 0;
+        }
+        if f.wrap {
+            min = min.max(unit);
+            unit = 0;
+        }
+    }
+    (min.max(unit), max.max(sub(line, trailing)))
+}
+
+/// The intrinsic widths of every box, from the bottom up: what each box's content needs at
+/// least and wants at most.
+pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
+    let mut i = boxes.len();
+    while i > 0 {
+        i -= 1;
+        if i >= boxes.len() {
+            break;
+        }
+        let k = boxes[i].kind;
+        let node = boxes[i].node;
+        let v = visual_of(d, node);
+        let (mut min, mut max) = if k == Kind::Image {
+            let (w, _) = image_size(d, node, 0);
+            (w, w)
+        } else if k == Kind::Table {
+            crate::table::intrinsic(d, boxes, i)
+        } else if let Some(f) = boxes[i].ifc {
+            if f < ifcs.len() { ifc_intrinsic(boxes.as_slice(), &ifcs[f]) } else { (0, 0) }
+        } else {
+            let mut min: i64 = 0;
+            let mut max: i64 = 0;
+            for &c in boxes[i].children.as_slice() {
+                if let Some(b) = get(boxes.as_slice(), c) {
+                    let extra = horizontal_px(&visual_of(d, b.node), b.kind);
+                    min = min.max(clamp(b.min_content.saturating_add(extra)));
+                    max = max.max(clamp(b.max_content.saturating_add(extra)));
+                }
+            }
+            (min, max.max(min))
+        };
+        if styled(k) && k != Kind::Image && k != Kind::Table {
+            if let Len::Px(w) = v.width {
+                let extra = if v.border_box { sub(horizontal_px(&v, k), add(px(v.margin.left), px(v.margin.right))) } else { 0 };
+                let w = sub(w, extra).max(0);
+                min = w;
+                max = w;
+            }
+            if let Len::Px(m) = v.max_width {
+                min = min.min(m);
+                max = max.min(m);
+            }
+            if let Len::Px(m) = v.min_width {
+                min = min.max(m);
+                max = max.max(m);
+            }
+        }
+        if i < boxes.len() {
+            boxes[i].min_content = clamp(min);
+            boxes[i].max_content = clamp(max.max(min));
+        }
+    }
+}
+
+/// A block's used width and margins in a containing block `cw` wide (CSS 2.1 §10.3.3): its
+/// content width, left margin and right margin.
+fn block_width(v: &Visual, cw: i64, extra: i64, width: Option<i64>) -> (i64, i64, i64) {
+    let ml = resolve(v.margin.left, cw);
+    let mr = resolve(v.margin.right, cw);
+    match width {
+        None => {
+            let l = ml.unwrap_or(0);
+            let r = mr.unwrap_or(0);
+            (sub(sub(cw, l), add(r, extra)).max(0), l, r)
+        }
+        Some(w) => {
+            let rest = sub(cw, add(w, extra));
+            match (ml, mr) {
+                (None, None) => {
+                    let l = (rest / 2).max(0);
+                    (w, l, sub(rest, l))
+                }
+                (None, Some(r)) => (w, sub(rest, r), r),
+                (Some(l), _) => (w, l, sub(rest, l)),
+            }
+        }
+    }
+}
+
+/// `width`, as a content width.
+fn specified_width(v: &Visual, cw: i64, extra: i64) -> Option<i64> {
+    let w = resolve(v.width, cw)?;
+    Some(if v.border_box { sub(w, extra).max(0) } else { w.max(0) })
+}
+
+fn limits(v: &Visual, cw: i64, extra: i64) -> (i64, Option<i64>) {
+    let min = or_zero(v.min_width, cw);
+    let min = if v.border_box { sub(min, extra).max(0) } else { min };
+    let max = match resolve(v.max_width, cw) {
+        Some(x) => Some(if v.border_box { sub(x, extra).max(0) } else { x }),
+        None => None,
+    };
+    (min, max)
+}
+
+/// Sets a styled box's borders, padding and vertical margins for a containing block `cw` wide.
+fn edges(b: &mut Box, v: &Visual, cw: i64) {
+    b.border = [v.border_top.width, v.border_right.width, v.border_bottom.width, v.border_left.width];
+    b.padding = [
+        or_zero(v.padding.top, cw).max(0),
+        or_zero(v.padding.right, cw).max(0),
+        or_zero(v.padding.bottom, cw).max(0),
+        or_zero(v.padding.left, cw).max(0),
+    ];
+    if b.kind != Kind::Cell {
+        b.margin[0] = or_zero(v.margin.top, cw);
+        b.margin[2] = or_zero(v.margin.bottom, cw);
+    }
+}
+
+/// Used widths and horizontal places, from the top down.
+pub fn widths(d: &Doc, boxes: &mut Vec<Box>, _ifcs: &[Ifc]) {
+    if boxes.len() == 0 {
+        return;
+    }
+    let vw = clamp(d.width.max(0).saturating_mul(64));
+    let vh = clamp(d.height.max(0).saturating_mul(64));
+    boxes[0].w = vw;
+    boxes[0].fixed_height = Some(vh);
+    let n = boxes.len();
+    let mut i: usize = 1;
+    while i < n {
+        if i >= boxes.len() {
+            break;
+        }
+        let p = boxes[i].parent;
+        let caption = boxes[i].kind != Kind::Row && get(boxes.as_slice(), p).map(|b| b.kind) == Some(Kind::Table);
+        let (cw, cl, parent_height) = match get(boxes.as_slice(), p) {
+            // A caption is as wide as its table's border box.
+            Some(b) if caption => (b.w, 0, None),
+            Some(b) => (b.content_width(), b.content_left(), b.fixed_height),
+            None => (0, 0, None),
+        };
+        let k = boxes[i].kind;
+        let node = boxes[i].node;
+        let v = visual_of(d, node);
+        if styled(k) {
+            edges(&mut boxes[i], &v, cw);
+        }
+        let extra = boxes[i].horizontal_extra();
+        if k == Kind::Image {
+            let (w, h) = image_size(d, node, cw);
+            boxes[i].w = clamp(w.saturating_add(extra));
+            boxes[i].fixed_height = Some(h);
+            if boxes[i].atom {
+                boxes[i].margin[3] = or_zero(v.margin.left, cw);
+                boxes[i].margin[1] = or_zero(v.margin.right, cw);
+            } else {
+                // A block-level image's auto margins centre it, as a block's do.
+                let (_, ml, mr) = block_width(&v, cw, extra, Some(w));
+                boxes[i].margin[3] = ml;
+                boxes[i].margin[1] = mr;
+            }
+            boxes[i].x = clamp(cl.saturating_add(boxes[i].margin[3]));
+        } else if k == Kind::InlineBlock {
+            let ml = or_zero(v.margin.left, cw);
+            let mr = or_zero(v.margin.right, cw);
+            let avail = sub(cw, add(add(ml, mr), extra)).max(0);
+            let b = &boxes[i];
+            let w = match specified_width(&v, cw, extra) {
+                Some(w) => w,
+                None => avail.max(b.min_content).min(b.max_content),
+            };
+            let (min, max) = limits(&v, cw, extra);
+            let w = clamp_size(w, min, max);
+            boxes[i].margin[3] = ml;
+            boxes[i].margin[1] = mr;
+            boxes[i].w = clamp(w.saturating_add(extra));
+        } else if k == Kind::Block || k == Kind::Anonymous || k == Kind::Table {
+            let v = if k == Kind::Anonymous {
+                visual::initial()
+            } else if k == Kind::Table {
+                // A table's width is its border box's.
+                let mut t = v;
+                t.border_box = true;
+                t
+            } else {
+                v
+            };
+            let mut width = specified_width(&v, cw, extra);
+            if k == Kind::Table {
+                let b = &boxes[i];
+                let ml = or_zero(v.margin.left, cw);
+                let mr = or_zero(v.margin.right, cw);
+                let avail = sub(cw, add(add(ml, mr), extra)).max(0);
+                width = Some(match width {
+                    Some(w) => w.max(b.min_content),
+                    None => avail.max(b.min_content).min(b.max_content),
+                });
+            }
+            let (min, max) = limits(&v, cw, extra);
+            let mut used = block_width(&v, cw, extra, width);
+            if let Some(m) = max {
+                if used.0 > m {
+                    used = block_width(&v, cw, extra, Some(m));
+                }
+            }
+            if used.0 < min {
+                used = block_width(&v, cw, extra, Some(min));
+            }
+            boxes[i].margin[3] = used.1;
+            boxes[i].margin[1] = used.2;
+            boxes[i].w = clamp(used.0.saturating_add(extra));
+            boxes[i].x = clamp(cl.saturating_add(used.1));
+        }
+        // A height that resolves: a length, or a percentage of a parent's that does.
+        if styled(k) && k != Kind::Image && k != Kind::Cell {
+            let vextra = boxes[i].vertical_extra();
+            let h = match v.height {
+                Len::Px(h) => Some(h),
+                Len::Pct(_) => match parent_height {
+                    Some(ph) => resolve(v.height, ph),
+                    None => None,
+                },
+                _ => None,
+            };
+            boxes[i].fixed_height = match h {
+                Some(h) => Some(if v.border_box { sub(h, vextra).max(0) } else { h.max(0) }),
+                None => None,
+            };
+        }
+        if k == Kind::Table {
+            crate::table::columns(d, boxes, i);
+        }
+        i += 1;
+    }
+}
+
+fn combine(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
+    (a.0.max(b.0), a.1.min(b.1))
+}
+
+fn pair(m: i64) -> (i64, i64) {
+    (m.max(0), m.min(0))
+}
+
+fn sum(p: (i64, i64)) -> i64 {
+    clamp(p.0.saturating_add(p.1))
+}
+
+/// Whether a box's margins can collapse with its children's: it is a block in normal flow
+/// that doesn't start a new formatting context.
+fn collapses(boxes: &[Box], i: usize) -> bool {
+    match get(boxes, i) {
+        Some(b) => b.kind == Kind::Block && b.parent != 0,
+        None => false,
+    }
+}
+
+/// Lays out the blocks in box `i` one below the other, collapsing margins (CSS 2.1 §8.3.1);
+/// returns the content height.
+fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return 0
+    };
+    let kids = b.children.clone();
+    let open_top = collapses(boxes.as_slice(), i) && b.border[0] == 0 && b.padding[0] == 0;
+    let open_bottom =
+        collapses(boxes.as_slice(), i) && b.border[2] == 0 && b.padding[2] == 0 && b.fixed_height.is_none();
+    let content_top = b.content_top();
+    let mut own_top = pair(b.margin[0]);
+    let own_bottom = pair(b.margin[2]);
+    let mut y = content_top;
+    let mut pending: (i64, i64) = (0, 0);
+    let mut seen = false;
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    for &c in kids.as_slice() {
+        if c >= boxes.len() {
+            continue;
+        }
+        let (h, top, bottom, through, fb, lb) = {
+            let x = &boxes[c];
+            (x.h, x.top, x.bottom, x.through, x.first_baseline, x.last_baseline)
+        };
+        if through {
+            if !seen && open_top {
+                own_top = combine(own_top, combine(pending, top));
+                pending = (0, 0);
+                boxes[c].y = y;
+            } else {
+                pending = combine(pending, top);
+                boxes[c].y = clamp(y.saturating_add(sum(pending)));
+            }
+            continue;
+        }
+        if !seen && open_top {
+            own_top = combine(own_top, combine(pending, top));
+        } else {
+            y = clamp(y.saturating_add(sum(combine(pending, top))));
+        }
+        boxes[c].y = y;
+        if first.is_none() {
+            first = fb.map(|v| clamp(v.saturating_add(y)));
+        }
+        if let Some(v) = lb {
+            last = Some(clamp(v.saturating_add(y)));
+        }
+        y = clamp(y.saturating_add(h));
+        pending = bottom;
+        seen = true;
+    }
+    let mut height = sub(y, content_top);
+    if !(open_bottom && seen) {
+        if !(open_top && !seen) {
+            height = clamp(height.saturating_add(sum(pending)));
+            pending = (0, 0);
+        }
+    }
+    if i >= boxes.len() {
+        return height;
+    }
+    let b = &mut boxes[i];
+    b.top = own_top;
+    b.bottom = combine(own_bottom, pending);
+    b.through = open_top && open_bottom && !seen && height == 0;
+    if b.through {
+        b.top = combine(b.top, b.bottom);
+        b.bottom = b.top;
+    }
+    b.first_baseline = first;
+    b.last_baseline = last;
+    height
+}
+
+/// Heights, from the bottom up: each box's lines or blocks, then its own height.
+pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
+    let mut i = boxes.len();
+    while i > 1 {
+        i -= 1;
+        if i >= boxes.len() {
+            break;
+        }
+        let k = boxes[i].kind;
+        let v = visual_of(d, boxes[i].node);
+        let content = if k == Kind::Image {
+            boxes[i].fixed_height.unwrap_or(0)
+        } else if k == Kind::Table {
+            crate::table::heights(d, boxes, ifcs, i)
+        } else if k == Kind::Row {
+            0
+        } else if boxes[i].ifc.is_some() {
+            let h = crate::inline::lines(d, boxes, ifcs, i);
+            if i >= boxes.len() {
+                break;
+            }
+            let b = &mut boxes[i];
+            b.top = pair(b.margin[0]);
+            b.bottom = pair(b.margin[2]);
+            b.through = (k == Kind::Block || k == Kind::Anonymous) && h == 0 && b.vertical_extra() == 0
+                && b.fixed_height.is_none();
+            if b.through {
+                b.top = combine(b.top, b.bottom);
+                b.bottom = b.top;
+            }
+            h
+        } else {
+            stack(boxes, i)
+        };
+        if k == Kind::Row || i >= boxes.len() {
+            continue;
+        }
+        let b = &mut boxes[i];
+        let vextra = b.vertical_extra();
+        let mut h = if k == Kind::Image { content } else { b.fixed_height.unwrap_or(content) };
+        if styled(k) && k != Kind::Image {
+            if let Len::Px(m) = v.max_height {
+                h = h.min(if v.border_box { sub(m, vextra).max(0) } else { m });
+            }
+            if let Len::Px(m) = v.min_height {
+                h = h.max(if v.border_box { sub(m, vextra).max(0) } else { m });
+            }
+        }
+        if h != content && b.through {
+            // An empty box that has a height is not collapsed through.
+            b.through = false;
+            b.bottom = pair(b.margin[2]);
+            b.top = pair(b.margin[0]);
+        }
+        if k == Kind::Image || k == Kind::InlineBlock || k == Kind::Table || k == Kind::Cell {
+            b.through = false;
+            b.top = pair(b.margin[0]);
+            b.bottom = pair(b.margin[2]);
+        }
+        b.h = clamp(h.max(0).saturating_add(vextra));
+    }
+    // The root element in the viewport: its margins don't collapse.
+    if boxes.len() > 1 {
+        let (mt, h, mb) = (boxes[1].margin[0], boxes[1].h, boxes[1].margin[2]);
+        boxes[1].y = mt;
+        let vh = boxes[0].fixed_height.unwrap_or(0);
+        boxes[0].h = clamp(mt.saturating_add(h).saturating_add(mb)).max(vh);
+    }
+}
+
+/// Moves every box from its parent's border box onto the page.
+pub fn place(boxes: &mut Vec<Box>) {
+    let n = boxes.len();
+    let mut i: usize = 1;
+    while i < n {
+        if i >= boxes.len() {
+            break;
+        }
+        let p = boxes[i].parent;
+        if p < i {
+            let (px, py) = (boxes[p].x, boxes[p].y);
+            boxes[i].x = clamp(boxes[i].x.saturating_add(px));
+            boxes[i].y = clamp(boxes[i].y.saturating_add(py));
+        }
+        i += 1;
+    }
+}

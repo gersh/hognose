@@ -1,0 +1,234 @@
+//! HTML's presentational attributes (HTML §15 "Rendering"): `width`, `bgcolor`, `border`,
+//! `cellpadding` and the rest, as declarations under the author's.
+
+use crate::*;
+
+/// HTML's dimension value (§2.3.4.4): digits, perhaps a fraction, perhaps `%`, after leading
+/// whitespace; anything after them is ignored.
+fn dimension(v: &[u8]) -> Option<Spec> {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut percent = false;
+    for &c in v {
+        if digits.len() == 0 && (c == b' ' || c == b'\t' || c == b'\n') {
+            continue;
+        }
+        if (c >= b'0' && c <= b'9') || c == b'.' {
+            if digits.len() < 32 {
+                digits.push(c);
+            }
+            continue;
+        }
+        percent = c == b'%';
+        break;
+    }
+    if digits.len() == 0 {
+        return None;
+    }
+    let n = number(digits.as_slice())?;
+    if percent { Some(Spec::Percent(n)) } else { Some(Spec::Length(n, Unit::Px)) }
+}
+
+fn byte_at(v: &[u8], i: usize) -> u8 {
+    if i < v.len() { v[i] } else { b'0' }
+}
+
+/// HTML's legacy color value (§2.3.6): a name, `#rgb`, or anything else read as hex digits.
+fn legacy_color(v: &[u8]) -> Option<u32> {
+    let mut s: Vec<u8> = Vec::new();
+    for &c in v {
+        if c != b' ' && c != b'\t' && c != b'\n' && c != b'\r' && s.len() < 256 {
+            s.push(c);
+        }
+    }
+    let low = lower(s.as_slice());
+    if s.len() == 0 || low.as_slice() == b"transparent" {
+        return None;
+    }
+    if let Some(c) = colors::named(low.as_slice()) {
+        return Some(c);
+    }
+    let hash = s.len() > 0 && s[0] == b'#';
+    // The digits, every byte that isn't one read as 0.
+    let mut d: Vec<u8> = Vec::new();
+    let mut first = true;
+    for &c in s.as_slice() {
+        if first && hash {
+            first = false;
+            continue;
+        }
+        first = false;
+        if d.len() >= 128 {
+            break;
+        }
+        let ok = (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+        d.push(if ok { c } else { b'0' });
+    }
+    if d.len() == 3 {
+        if let Some(c) = hex_color(d.as_slice()) {
+            return Some(c);
+        }
+    }
+    // Three equal parts, padded with zeros.
+    let n = (d.len() + 2) / 3;
+    let n = n.max(1).min(64);
+    // Of each part, its last eight digits at most, then without the leading zeros all three have,
+    // keeping two.
+    let m = n.min(8);
+    let off = n - m;
+    let mut z: usize = 0;
+    while z < 6 && z + 2 < m {
+        let a = byte_at(d.as_slice(), off + z);
+        let b = byte_at(d.as_slice(), n + off + z);
+        let c = byte_at(d.as_slice(), 2 * n + off + z);
+        if a != b'0' || b != b'0' || c != b'0' {
+            break;
+        }
+        z += 1;
+    }
+    let mut hex: Vec<u8> = Vec::new();
+    for k in [0usize, 1, 2] {
+        let at = k.min(2) * n + off + z;
+        if m >= 2 {
+            hex.push(byte_at(d.as_slice(), at));
+            hex.push(byte_at(d.as_slice(), at + 1));
+        } else {
+            hex.push(b'0');
+            hex.push(byte_at(d.as_slice(), at));
+        }
+    }
+    hex_color(hex.as_slice())
+}
+
+/// The nearest ancestor table of `e`.
+fn table_of(dom: &Dom, e: usize) -> Option<usize> {
+    let mut n = dom.parent(e);
+    let mut steps: usize = 0;
+    while steps < 1024 {
+        let Some(p) = n else {
+            return None
+        };
+        if dom.is_html(p, Tag::Table) {
+            return Some(p);
+        }
+        n = dom.parent(p);
+        steps += 1;
+    }
+    None
+}
+
+/// The same value for the four sides of property `base`.
+fn sides(out: &mut Vec<(usize, Spec)>, base: usize, s: Spec) {
+    let base = base.min(PROPS);
+    out.push((base, s));
+    out.push((base + 1, s));
+    out.push((base + 2, s));
+    out.push((base + 3, s));
+}
+
+/// The presentational attributes of `e` (HTML §15), as declarations.
+pub fn hints(dom: &Dom, e: usize) -> Vec<(usize, Spec)> {
+    let mut out: Vec<(usize, Spec)> = Vec::new();
+    let is = |t: Tag| dom.is_html(e, t);
+    if let Some(v) = dom.attribute(e, b"bgcolor") {
+        if let Some(c) = legacy_color(v) {
+            out.push((BACKGROUND, Spec::Color(c)));
+        }
+    }
+    if is(Tag::Body) {
+        if let Some(c) = dom.attribute(e, b"text").and_then(legacy_color) {
+            out.push((COLOR, Spec::Color(c)));
+        }
+    }
+    if is(Tag::Font) {
+        if let Some(c) = dom.attribute(e, b"color").and_then(legacy_color) {
+            out.push((COLOR, Spec::Color(c)));
+        }
+        if let Some(f) = dom.attribute(e, b"face") {
+            if let Some(s) = family(tokenize(f).as_slice()) {
+                out.push((FONT_FAMILY, s));
+            }
+        }
+        if let Some(sz) = dom.attribute(e, b"size") {
+            let t = sz.trim_ascii();
+            let relative = t.first() == Some(&b'+') || t.first() == Some(&b'-');
+            if let Some(n) = number(t) {
+                // `n` is signed: `+2` and `-1` are relative to 3.
+                let n = n.max(-1_000_000_000).min(1_000_000_000) / MICRO;
+                let level = (if relative { 3 + n } else { n }).max(1).min(7);
+                let k: i64 = match level {
+                    1 => 625_000,
+                    2 => 812_500,
+                    3 => MICRO,
+                    4 => 1_125_000,
+                    5 => 1_500_000,
+                    6 => 2_000_000,
+                    _ => 3_000_000,
+                };
+                out.push((FONT_SIZE, Spec::Number(k)));
+            }
+        }
+    }
+    let sized = is(Tag::Img) || is(Tag::Table) || is(Tag::Td) || is(Tag::Th) || is(Tag::Iframe) || is(Tag::Col)
+        || is(Tag::Hr) || dom.is_html(e, Tag::Embed) || dom.is_html(e, Tag::Object) || dom.is_html(e, Tag::Video)
+        || dom.is_html(e, Tag::Canvas);
+    if sized {
+        if let Some(d) = dom.attribute(e, b"width").and_then(dimension) {
+            out.push((WIDTH, d));
+        }
+        if !is(Tag::Hr) {
+            if let Some(d) = dom.attribute(e, b"height").and_then(dimension) {
+                out.push((HEIGHT, d));
+            }
+        }
+    }
+    if is(Tag::Td) || is(Tag::Th) || dom.is_html(e, Tag::Tr) {
+        if let Some(v) = dom.attribute(e, b"valign") {
+            if let Some(a) = valign(lower(v).as_slice()) {
+                out.push((VERTICAL_ALIGN, Spec::VAlign(a)));
+            }
+        }
+    }
+    if is(Tag::Table) {
+        if let Some(d) = dom.attribute(e, b"cellspacing").and_then(dimension) {
+            if let Spec::Length(_, _) = d {
+                out.push((SPACING, d));
+            }
+        }
+        if let Some(b) = dom.attribute(e, b"border") {
+            let w = match dimension(b) {
+                Some(Spec::Length(v, _)) => v,
+                _ => MICRO,
+            };
+            sides(&mut out, BORDER_WIDTH, Spec::Length(w, Unit::Px));
+            sides(&mut out, BORDER_STYLE, Spec::Border(if w > 0 { BorderStyle::Outset } else { BorderStyle::None }));
+        }
+    }
+    if is(Tag::Td) || is(Tag::Th) {
+        if let Some(t) = table_of(dom, e) {
+            if let Some(d) = dom.attribute(t, b"cellpadding").and_then(dimension) {
+                if let Spec::Length(_, _) = d {
+                    sides(&mut out, PADDING, d);
+                }
+            }
+            if let Some(b) = dom.attribute(t, b"border") {
+                let on = match dimension(b) {
+                    Some(Spec::Length(v, _)) => v > 0,
+                    _ => true,
+                };
+                if on {
+                    sides(&mut out, BORDER_WIDTH, Spec::Length(MICRO, Unit::Px));
+                    sides(&mut out, BORDER_STYLE, Spec::Border(BorderStyle::Inset));
+                }
+            }
+        }
+    }
+    if is(Tag::Img) {
+        if let Some(b) = dom.attribute(e, b"border").and_then(dimension) {
+            if let Spec::Length(w, _) = b {
+                sides(&mut out, BORDER_WIDTH, Spec::Length(w, Unit::Px));
+                sides(&mut out, BORDER_STYLE, Spec::Border(BorderStyle::Solid));
+            }
+        }
+    }
+    out
+}

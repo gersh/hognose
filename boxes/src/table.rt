@@ -1,0 +1,336 @@
+//! Tables in the separated borders model, with automatic layout: each column as wide as its
+//! cells want within the table's width, each row as tall as its tallest cell.
+
+use crate::block::{add, clamp, get, sub};
+use crate::build::px;
+use crate::{Box, Doc, Ifc, Kind, visual_of};
+use visual::VAlign;
+
+/// Columns past this many are dropped.
+const MAX_COLUMNS: usize = 1000;
+
+fn rows(boxes: &[Box], t: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    if let Some(b) = get(boxes, t) {
+        for &c in b.children.as_slice() {
+            if let Some(r) = get(boxes, c) {
+                if r.kind == Kind::Row {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn spacing(d: &Doc, boxes: &[Box], t: usize) -> i64 {
+    match get(boxes, t) {
+        Some(b) => clamp(visual_of(d, b.node).spacing.max(0)),
+        None => 0,
+    }
+}
+
+/// A cell's horizontal borders and padding in pixels.
+fn cell_extra(d: &Doc, node: usize) -> i64 {
+    let v = visual_of(d, node);
+    clamp(
+        v.border_left.width
+            .saturating_add(v.border_right.width)
+            .saturating_add(px(v.padding.left))
+            .saturating_add(px(v.padding.right)),
+    )
+}
+
+/// Numbers the cells' columns; returns the column count and each column's narrowest and widest.
+fn column_widths(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (Vec<i64>, Vec<i64>) {
+    let rs = rows(boxes.as_slice(), t);
+    let mut n: usize = 0;
+    for &r in rs.as_slice() {
+        let cells = match get(boxes.as_slice(), r) {
+            Some(b) => b.children.clone(),
+            None => Vec::new(),
+        };
+        let mut col: usize = 0;
+        for &c in cells.as_slice() {
+            if c < boxes.len() {
+                boxes[c].column = col.min(MAX_COLUMNS);
+                col = col.saturating_add(boxes[c].span.max(1)).min(MAX_COLUMNS);
+            }
+        }
+        n = n.max(col);
+    }
+    let mut min: Vec<i64> = Vec::new();
+    let mut max: Vec<i64> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        min.push(0);
+        max.push(0);
+        k += 1;
+    }
+    // Cells of one column first, then the spanning cells widen the columns they span evenly.
+    let mut pass: usize = 0;
+    while pass < 2 {
+        for &r in rs.as_slice() {
+            let Some(rb) = get(boxes.as_slice(), r) else {
+                continue
+            };
+            for &c in rb.children.as_slice() {
+                let Some(cb) = get(boxes.as_slice(), c) else {
+                    continue
+                };
+                let extra = cell_extra(d, cb.node);
+                let a = clamp(cb.min_content.saturating_add(extra));
+                let b = clamp(cb.max_content.saturating_add(extra));
+                let from = cb.column.min(n);
+                let to = cb.column.saturating_add(cb.span.max(1)).min(n);
+                if to <= from {
+                    continue;
+                }
+                if pass == 0 && to - from == 1 {
+                    if from < min.len() && from < max.len() {
+                        min[from] = min[from].max(a);
+                        max[from] = max[from].max(b);
+                    }
+                } else if pass == 1 && to - from > 1 {
+                    let sp = spacing(d, boxes.as_slice(), t);
+                    let count = (to - from).min(MAX_COLUMNS) as i64;
+                    let gaps = clamp(sp.saturating_mul(count - 1));
+                    let mut have_min: i64 = gaps;
+                    let mut have_max: i64 = gaps;
+                    let mut j = from;
+                    while j < to && j < min.len() && j < max.len() {
+                        have_min = add(have_min, min[j]);
+                        have_max = add(have_max, max[j]);
+                        j += 1;
+                    }
+                    // What the cell needs beyond the columns goes to them in proportion to how
+                    // wide they want to be, evenly if none wants any width.
+                    let more_min = sub(a, have_min).max(0);
+                    let more_max = sub(b, have_max).max(0);
+                    let base = sub(have_max, gaps).max(0);
+                    let mut given_a: i64 = 0;
+                    let mut given_b: i64 = 0;
+                    let mut j = from;
+                    while j < to && j < min.len() && j < max.len() {
+                        let want = max[j];
+                        let mut sa = if base > 0 { clamp(more_min.saturating_mul(want) / base) } else { more_min / count.max(1) };
+                        let mut sb = if base > 0 { clamp(more_max.saturating_mul(want) / base) } else { more_max / count.max(1) };
+                        // The last column takes what rounding left over.
+                        if j + 1 == to {
+                            sa = sub(more_min, given_a).max(0);
+                            sb = sub(more_max, given_b).max(0);
+                        }
+                        given_a = add(given_a, sa);
+                        given_b = add(given_b, sb);
+                        min[j] = add(min[j], sa);
+                        max[j] = add(max[j], sb);
+                        j += 1;
+                    }
+                }
+            }
+        }
+        pass += 1;
+    }
+    let mut j: usize = 0;
+    while j < n && j < max.len() && j < min.len() {
+        max[j] = max[j].max(min[j]);
+        j += 1;
+    }
+    (min, max)
+}
+
+fn total(v: &[i64]) -> i64 {
+    let mut s: i64 = 0;
+    for &x in v {
+        s = clamp(s.saturating_add(x));
+    }
+    s
+}
+
+/// The table's narrowest and widest content widths: its columns and the spacing around them.
+pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (i64, i64) {
+    let (min, max) = column_widths(d, boxes, t);
+    let n = min.len().min(MAX_COLUMNS) as i64;
+    let gaps = if n > 0 { clamp(spacing(d, boxes.as_slice(), t).saturating_mul(n + 1)) } else { 0 };
+    (clamp(total(min.as_slice()).saturating_add(gaps)), clamp(total(max.as_slice()).saturating_add(gaps)))
+}
+
+/// The columns' widths in a table of the width it has, and the rows' and cells' places across.
+pub fn columns(d: &Doc, boxes: &mut Vec<Box>, t: usize) {
+    let (min, max) = column_widths(d, boxes, t);
+    let n = min.len();
+    if t >= boxes.len() {
+        return;
+    }
+    let sp = spacing(d, boxes.as_slice(), t);
+    let content = boxes[t].content_width();
+    let left = boxes[t].content_left();
+    let avail = sub(content, sp.saturating_mul(n.min(MAX_COLUMNS) as i64 + 1)).max(0);
+    let (lo, hi) = (total(min.as_slice()), total(max.as_slice()));
+    let mut w: Vec<i64> = Vec::new();
+    let mut j: usize = 0;
+    while j < n && j < min.len() && j < max.len() {
+        let x = if avail >= hi {
+            if hi > 0 {
+                add(max[j], clamp(sub(avail, hi).saturating_mul(max[j]) / hi))
+            } else {
+                avail / (n as i64).max(1)
+            }
+        } else if avail > lo && hi > lo {
+            add(min[j], clamp(sub(max[j], min[j]).saturating_mul(sub(avail, lo)) / sub(hi, lo).max(1)))
+        } else {
+            min[j]
+        };
+        w.push(x);
+        j += 1;
+    }
+    // What rounding left goes to the last column.
+    if avail >= lo {
+        let used = total(w.as_slice());
+        let k = w.len();
+        if k > 0 {
+            w[k - 1] = add(w[k - 1], sub(avail, used)).max(0);
+        }
+    }
+    let mut xs: Vec<i64> = Vec::new();
+    let mut x = sp;
+    for &c in w.as_slice() {
+        xs.push(x);
+        x = clamp(x.saturating_add(c).saturating_add(sp));
+    }
+    for &r in rows(boxes.as_slice(), t).as_slice() {
+        if r >= boxes.len() {
+            continue;
+        }
+        boxes[r].x = add(left, sp);
+        boxes[r].w = sub(content, sp.saturating_mul(2)).max(0);
+        let cells = boxes[r].children.clone();
+        for &c in cells.as_slice() {
+            if c >= boxes.len() {
+                continue;
+            }
+            let from = boxes[c].column;
+            let to = from.saturating_add(boxes[c].span.max(1)).min(n);
+            let mut cw: i64 = 0;
+            let mut k = from;
+            while k < to && k < w.len() {
+                cw = clamp(cw.saturating_add(w[k]));
+                if k > from {
+                    cw = clamp(cw.saturating_add(sp));
+                }
+                k += 1;
+            }
+            boxes[c].x = sub(if from < xs.len() { xs[from] } else { x }, sp);
+            boxes[c].w = cw;
+        }
+    }
+}
+
+/// Moves a cell's content down by `dy`.
+fn shift_content(boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, c: usize, dy: i64) {
+    if c >= boxes.len() || dy == 0 {
+        return;
+    }
+    let kids = boxes[c].children.clone();
+    for &k in kids.as_slice() {
+        if k < boxes.len() {
+            boxes[k].y = clamp(boxes[k].y.saturating_add(dy));
+        }
+    }
+    if c >= boxes.len() {
+        return;
+    }
+    if let Some(f) = boxes[c].ifc {
+        if f < ifcs.len() {
+            let mut frags = ifcs[f].frags.clone();
+            let mut j: usize = 0;
+            while j < frags.len() {
+                frags[j].baseline = clamp(frags[j].baseline.saturating_add(dy));
+                j += 1;
+            }
+            let mut lines = ifcs[f].lines.clone();
+            let mut j: usize = 0;
+            while j < lines.len() {
+                lines[j].top = clamp(lines[j].top.saturating_add(dy));
+                lines[j].baseline = clamp(lines[j].baseline.saturating_add(dy));
+                j += 1;
+            }
+            ifcs[f].frags = frags;
+            ifcs[f].lines = lines;
+        }
+    }
+    if c >= boxes.len() {
+        return;
+    }
+    let b = &mut boxes[c];
+    b.shift = dy;
+    b.first_baseline = b.first_baseline.map(|v| clamp(v.saturating_add(dy)));
+    b.last_baseline = b.last_baseline.map(|v| clamp(v.saturating_add(dy)));
+}
+
+/// Places the table's captions and rows from the top, each row as tall as its tallest cell;
+/// returns the table's content height.
+pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> i64 {
+    if t >= boxes.len() {
+        return 0;
+    }
+    let sp = spacing(d, boxes.as_slice(), t);
+    let top = boxes[t].content_top();
+    let kids = boxes[t].children.clone();
+    // Captions above the table's border; `shift` keeps how tall they are, for painting.
+    let mut y: i64 = 0;
+    for &c in kids.as_slice() {
+        if c < boxes.len() && boxes[c].kind != Kind::Row {
+            let (mt, h, mb) = (boxes[c].margin[0], boxes[c].h, boxes[c].margin[2]);
+            boxes[c].y = clamp(y.saturating_add(mt));
+            y = clamp(y.saturating_add(mt).saturating_add(h).saturating_add(mb));
+        }
+    }
+    if t < boxes.len() {
+        boxes[t].shift = y;
+    }
+    let mut y = add(top, y);
+    let rs = rows(boxes.as_slice(), t);
+    if rs.len() > 0 {
+        y = clamp(y.saturating_add(sp));
+    }
+    for &r in rs.as_slice() {
+        if r >= boxes.len() {
+            continue;
+        }
+        let cells = boxes[r].children.clone();
+        let mut h: i64 = match visual_of(d, boxes[r].node).height {
+            visual::Len::Px(v) => clamp(v),
+            _ => 0,
+        };
+        for &c in cells.as_slice() {
+            if let Some(cb) = get(boxes.as_slice(), c) {
+                let specified = match visual_of(d, cb.node).height {
+                    visual::Len::Px(v) => clamp(v.saturating_add(cb.vertical_extra())),
+                    _ => 0,
+                };
+                h = h.max(cb.h).max(specified);
+            }
+        }
+        boxes[r].y = y;
+        boxes[r].h = h;
+        for &c in cells.as_slice() {
+            if c >= boxes.len() {
+                continue;
+            }
+            let ch = boxes[c].h;
+            let dy = match visual_of(d, boxes[c].node).valign {
+                VAlign::Middle => sub(h, ch).max(0) / 2,
+                VAlign::Bottom => sub(h, ch).max(0),
+                _ => 0,
+            };
+            shift_content(boxes, ifcs, c, dy);
+            if c < boxes.len() {
+                boxes[c].y = 0;
+                boxes[c].h = h;
+            }
+        }
+        y = clamp(y.saturating_add(h).saturating_add(sp));
+    }
+    sub(y, top)
+}

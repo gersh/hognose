@@ -60,11 +60,13 @@ whose build fails unless the proofs check.
 | Images in the pager with `--ansi`: half-block cells in 24-bit color, sized from `width`/`height` | `layout`, `browse` | total (scaling and drawing) | 16 loopback cases read back cell by cell |
 | Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the GUI, not yet used by the browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
 | Painting: a framebuffer with clipped, alpha-blended fills, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
+| CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
+| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, borders and backgrounds, painted on the canvas (for the GUI, not yet in a window) | `boxes` | total | every element's box against Chromium within 1 px: 6 hand-written pages at two widths 12/12, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 50.
+planted on purpose to check that the proofs bite, and the prover refuses all 55.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
@@ -491,6 +493,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |
 | `font/`, `glyphdump/` | The TrueType reader and rasterizer, and a CLI that prints metrics and glyph bitmaps |
 | `raster/`, `paint/` | The framebuffer and painting, and a CLI that runs a drawing script and prints a PPM |
+| `visual/`, `boxes/`, `boxdump/` | CSS box properties, pixel layout and its display list, and a CLI that prints every element's box or paints the page |
 | `third_party/dejavu/` | The DejaVu fonts, the GUI's defaults (Bitstream Vera license; DejaVu's changes are public domain) |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |

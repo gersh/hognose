@@ -1,0 +1,40 @@
+# `visual`: CSS box properties, in Rattle
+
+The `css` crate cascades what a text browser needs (`display`, weight, alignment, `white-space`
+and the like). This crate cascades the rest of what a graphical browser lays out and paints, and
+computes their values. It is `#![total]`.
+
+```
+compute(dom, root, sheets, viewport_width, viewport_height) -> Vec<Visual>   // one per node
+```
+
+- Properties: `color`, `background-color`, `font-size`, `font-family`, `line-height`, margins,
+  padding, border widths, styles and colors, `width`, `height`, `min-`/`max-`, `box-sizing`,
+  `border-spacing`, `vertical-align`.
+- Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (only its
+  color is used), `font`.
+- Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
+  `in`, `cm`, `mm`, `q`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
+  `transparent`, `currentcolor`); `inherit`, `initial`, `unset`; `!important`; quirks-mode
+  unitless lengths.
+- The user-agent sheet (`ua.rt`), as Chromium's for these properties.
+- HTML's presentational attributes (`hints.rt`): `width`, `height`, `bgcolor`, `<body text>`,
+  `border` (tables, their cells, images), `cellpadding`, `cellspacing`, `valign`, and
+  `<font size color face>`, with HTML's legacy color and dimension parsing.
+
+Computed lengths are in 1/64 pixels, clamped to ±2^36; percentages stay percentages until layout
+knows what they are of. Colors are `0xAARRGGBB`.
+
+## What is proved
+
+Totality: no panic, no overflow, no index out of bounds, and termination, whatever the
+stylesheets and attributes hold. Two planted bugs in `tests/planted_bugs.py` check it: a hex
+color digit left uncapped, so its channel's shift can overflow, and a color channel divided by a
+zero maximum. The build refuses both.
+
+Not proved: that the values are CSS's.
+
+## How it is tested
+
+Through `boxes`: `tests/run_box_tests.py` compares the layout of hand-written and random pages
+with Chromium's, and every box depends on these values (see `boxes/README.md`).

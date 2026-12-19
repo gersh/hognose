@@ -1,0 +1,319 @@
+//! CSS layout in pixels: the box tree of a styled document, laid out at a viewport width.
+//!
+//! `layout` builds boxes from the DOM (`build`): blocks, anonymous blocks around runs of inline
+//! content, inline-blocks and images as atoms on lines, tables of rows and cells, list items with
+//! their markers. Then it lays them out in passes over the boxes, which are numbered so that a
+//! box comes before its descendants: the content widths each box could take, smallest and
+//! largest, from the bottom up (`block::intrinsic`); used widths and horizontal positions from
+//! the top down (`block::widths`, tables in `table`); lines and heights from the bottom up, with
+//! margins collapsing (`block::heights`, lines in `inline`); then the boxes' places on the page.
+//! `paint` turns the result into a display list and draws it on a `raster::Canvas`.
+//!
+//! Lengths are in 1/64 pixels, as Chromium's layout units are. Text is measured with the fonts it
+//! is drawn with, so a line's words are where they are drawn.
+//!
+//! Not done: floats, positioning, `overflow`, `direction`, writing modes, `text-indent`,
+//! `letter-spacing`, hyphenation, row spans, fixed table layout.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod block;
+pub mod build;
+pub mod inline;
+pub mod paint;
+pub mod table;
+pub mod text;
+
+use css::cascade::Style;
+use font::Font;
+use html::Dom;
+use visual::Visual;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Kind {
+    /// The initial containing block: the viewport, holding the root element's box.
+    Root,
+    Block,
+    /// A block around a run of inline content among blocks; styled by its parent's element.
+    Anonymous,
+    InlineBlock,
+    /// A replaced element (`img`), inline or block.
+    Image,
+    Table,
+    Row,
+    Cell,
+}
+
+/// A box. Its rectangle is its border box: relative to its parent's border box until layout
+/// finishes, then on the page.
+#[derive(Clone, Drop)]
+pub struct Box {
+    pub kind: Kind,
+    /// The element that generates the box; an anonymous box's is its parent's.
+    pub node: usize,
+    pub parent: usize,
+    pub children: Vec<usize>,
+    /// The box's inline formatting context, if its content is lines.
+    pub ifc: Option<usize>,
+    /// Whether the box is an atom on a line (an inline-block or inline image).
+    pub atom: bool,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    /// Top, right, bottom, left.
+    pub margin: [i64; 4],
+    pub border: [i64; 4],
+    pub padding: [i64; 4],
+    /// The content widths the box can take: the narrowest without overflowing, and the widest
+    /// it wants.
+    pub min_content: i64,
+    pub max_content: i64,
+    /// A content height the box must take, if its `height` resolves.
+    pub fixed_height: Option<i64>,
+    /// The collapsed margins at the box's top and bottom, as their largest positive and most
+    /// negative parts, and whether the two collapse through it (it is empty).
+    pub top: (i64, i64),
+    pub bottom: (i64, i64),
+    pub through: bool,
+    /// The baselines of its first and last lines, from its border box's top.
+    pub first_baseline: Option<i64>,
+    pub last_baseline: Option<i64>,
+    /// How far a table cell's content is moved down by `vertical-align`.
+    pub shift: i64,
+    /// For a cell: its column and how many it spans. For a table: its column count.
+    pub column: usize,
+    pub span: usize,
+    /// A list item's marker.
+    pub marker: Option<Vec<u8>>,
+    /// A row's row group (`tbody`, `thead`, `tfoot`), which has no box of its own.
+    pub group: Option<usize>,
+}
+
+pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
+    Box {
+        kind,
+        node,
+        parent,
+        children: Vec::new(),
+        ifc: None,
+        atom: false,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        margin: [0, 0, 0, 0],
+        border: [0, 0, 0, 0],
+        padding: [0, 0, 0, 0],
+        min_content: 0,
+        max_content: 0,
+        fixed_height: None,
+        top: (0, 0),
+        bottom: (0, 0),
+        through: false,
+        first_baseline: None,
+        last_baseline: None,
+        shift: 0,
+        column: 0,
+        span: 1,
+        marker: None,
+        group: None,
+    }
+}
+
+impl Box {
+    /// The width of the content box.
+    pub fn content_width(&self) -> i64 {
+        crate::block::sub(self.w, self.horizontal_extra()).max(0)
+    }
+
+    /// Where the content box starts, from the border box.
+    pub fn content_left(&self) -> i64 {
+        self.border[3].saturating_add(self.padding[3])
+    }
+
+    pub fn content_top(&self) -> i64 {
+        self.border[0].saturating_add(self.padding[0])
+    }
+
+    /// Border and padding, left and right; top and bottom.
+    pub fn horizontal_extra(&self) -> i64 {
+        self.border[1].saturating_add(self.border[3]).saturating_add(self.padding[1]).saturating_add(self.padding[3])
+    }
+
+    pub fn vertical_extra(&self) -> i64 {
+        self.border[0].saturating_add(self.border[2]).saturating_add(self.padding[0]).saturating_add(self.padding[2])
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum FragKind {
+    Word,
+    Space,
+    /// An inline box's atom (an inline-block or image): `node` is the box.
+    Atom,
+    /// The start and end of an inline element: `width` is its margin, border and padding there.
+    Open,
+    Close,
+    /// A forced line break.
+    Break,
+}
+
+/// A piece of a line: a word, a space, an atom, or the edge of an inline element.
+#[derive(Clone, Drop)]
+pub struct Frag {
+    pub kind: FragKind,
+    /// The element whose style the piece has, or the atom's box.
+    pub node: usize,
+    pub text: Vec<u8>,
+    pub width: i64,
+    pub face: usize,
+    pub size: i64,
+    pub color: u32,
+    /// Whether a line may break after the piece.
+    pub wrap: bool,
+    /// Where the piece is: its left edge and its baseline, from the owner's border box.
+    pub x: i64,
+    pub baseline: i64,
+    /// Whether it is drawn (a space at the end of a line is not).
+    pub shown: bool,
+    /// How far its baseline is below the line's, from `vertical-align: sub` and `super`.
+    pub shift: i64,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Line {
+    /// The first piece on the line and the end of its pieces.
+    pub start: usize,
+    pub end: usize,
+    /// From the owner's border box.
+    pub top: i64,
+    pub height: i64,
+    pub baseline: i64,
+}
+
+/// An inline formatting context: the pieces of a block's content and the lines they are set in.
+#[derive(Clone, Drop)]
+pub struct Ifc {
+    pub owner: usize,
+    pub frags: Vec<Frag>,
+    pub lines: Vec<Line>,
+}
+
+/// An inline element's border box on one line, on the page.
+#[derive(Clone, Copy, Drop)]
+pub struct Span {
+    pub node: usize,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    /// Whether the element starts and ends on this line, so this piece has its left and
+    /// right borders.
+    pub first: bool,
+    pub last: bool,
+}
+
+/// The intrinsic size of an image, by element.
+#[derive(Clone, Copy, Drop)]
+pub struct Picture {
+    pub node: usize,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// A laid-out document.
+#[derive(Drop)]
+pub struct Layout {
+    pub boxes: Vec<Box>,
+    pub ifcs: Vec<Ifc>,
+    pub spans: Vec<Span>,
+    /// The page's width and height, in 1/64 pixels.
+    pub width: i64,
+    pub height: i64,
+    /// The canvas color: the root's background, or the body's.
+    pub canvas: u32,
+}
+
+/// Everything layout reads.
+#[derive(Clone, Copy)]
+pub struct Doc<'a> {
+    pub dom: &'a Dom,
+    pub styles: &'a [Style],
+    pub visuals: &'a [Visual],
+    pub fonts: &'a [Font],
+    pub pictures: &'a [Picture],
+    /// The viewport, in pixels.
+    pub width: i64,
+    pub height: i64,
+}
+
+pub fn style_of(d: &Doc, n: usize) -> Style {
+    if n < d.styles.len() { d.styles[n] } else { css::cascade::initial() }
+}
+
+pub fn visual_of(d: &Doc, n: usize) -> Visual {
+    if n < d.visuals.len() { d.visuals[n] } else { visual::initial() }
+}
+
+/// The face for an element's text.
+pub fn face_of(d: &Doc, n: usize) -> usize {
+    let v = visual_of(d, n);
+    let s = style_of(d, n);
+    let family = match v.family {
+        visual::Family::Sans => 0,
+        visual::Family::Serif => 2,
+        visual::Family::Mono => 4,
+    };
+    family + if s.bold { 1 } else { 0 }
+}
+
+/// The row groups' boxes: each the union of its rows.
+fn groups(boxes: &[Box], spans: &mut Vec<Span>) {
+    let mut out: Vec<Span> = Vec::new();
+    for b in boxes {
+        let Some(g) = b.group else {
+            continue
+        };
+        let mut found = false;
+        let mut k: usize = 0;
+        while k < out.len() {
+            if out[k].node == g {
+                let s = out[k];
+                let x0 = s.x.min(b.x);
+                let y0 = s.y.min(b.y);
+                let x1 = block::add(s.x, s.w).max(block::add(b.x, b.w));
+                let y1 = block::add(s.y, s.h).max(block::add(b.y, b.h));
+                out[k] = Span { node: g, x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), first: true, last: true };
+                found = true;
+                break;
+            }
+            k += 1;
+        }
+        if !found {
+            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true });
+        }
+    }
+    spans.extend_from_slice(out.as_slice());
+}
+
+/// Lays out the document under `root` (its `html` element) at the viewport `d.width` ×
+/// `d.height` pixels.
+pub fn layout(d: &Doc, root: usize) -> Layout {
+    let mut adv = text::Advances::new();
+    let (mut boxes, mut ifcs) = build::build(d, root, &mut adv);
+    block::intrinsic(d, &mut boxes, &ifcs);
+    block::widths(d, &mut boxes, &ifcs);
+    block::heights(d, &mut boxes, &mut ifcs);
+    block::place(&mut boxes);
+    let mut spans = inline::spans(d, &boxes, &ifcs);
+    groups(&boxes, &mut spans);
+    let width = d.width.max(0).min(1 << 20) * 64;
+    let mut height = d.height.max(0).min(1 << 20) * 64;
+    if boxes.len() > 0 {
+        height = height.max(boxes[0].h);
+    }
+    let canvas = paint::canvas_color(d, root);
+    Layout { boxes, ifcs, spans, width, height, canvas }
+}
