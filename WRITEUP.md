@@ -8,19 +8,20 @@ its examples and the error messages its compiler prints. This is an account of w
 
 | | Lines |
 |---|---:|
-| Tokenizer code (`tokenizer/src`, not counting the generated table) | 2,061 |
+| Tokenizer code (`tokenizer/src`, not counting the generated table or contract lines) | about 2,100 |
 | Generated named-reference table | 57 |
-| Contract lines in the Rattle source (`requires` / `ensures` / `always`) | 23 |
-| Ghost fields (type invariants) | 1 |
-| AnTT definitions used by contracts (`tokenizer/specs`) | 20 |
-| Loop invariants and measures (`tokenizer/proofs/Invariants.antt`) | 44 |
-| Hand-written proofs (`tokenizer/proofs/Names.antt`) | 15 |
+| Contract lines in the Rattle source (`requires` / `ensures` / `always`) | 108 |
+| Ghost fields (type invariants) | 2 |
+| AnTT definitions used by contracts (`tokenizer/specs`), including the 52-line rank table | 86 |
+| Loop invariants and measures (`tokenizer/proofs/Invariants.antt`) | 45 |
+| Hand-written proofs (`tokenizer/proofs/Names.antt`, `Step.antt`) | 26 |
 | CLI (`html5tok/src`, plus 13 lines of AnTT) | 37 |
 
-The line counts leave out blank lines and comments. About a third of the AnTT lines are import headers.
-So there is about **one line of proof or spec for every 20 lines of code**, and nearly all of it is loop
-invariants. There are 7 loops with invariants and **one** hand-written proof, about 8 lines of real
-content. Every other proof obligation in the crate was discharged by Rattle's default tactic.
+The line counts leave out blank lines and comments, and many of the AnTT lines are import headers.
+There is about **one line of contract, spec or proof for every 8 lines of code**. Most of that is the
+termination argument: one contract line on each state function and a table of state ranks. There are 7
+loops with invariants and **two** hand-written proofs, about 12 lines of real content between them. Every
+other proof obligation in the crate was discharged by Rattle's default tactic.
 
 - **Incremental verification** of the whole tokenizer crate takes about 6 s.
 - **A clean build** re-verifies Rattle's `core`, `alloc`, `os` and `std` too, and takes 8 min 49 s.
@@ -53,14 +54,36 @@ That one told me immediately that `is_digit`'s result meant nothing to its calle
 `ensures`. The messages also print the exact boilerplate for answering a goal by hand, so I rarely had to
 guess a generated name.
 
-**Termination was one idea, used once.** The spec's "reconsume" loops back without consuming input. I
-made the main loop allow at most 8 reconsumes of a byte before forcing progress. Its measure is
-`9 × (bytes left) + (8 − spins)`. That single measure covers the whole state machine; no state needed its
-own termination argument.
+**Termination: first a fuel counter, then a real proof.** The spec's state machine often "reconsumes":
+it switches state without consuming the byte. My first version made termination easy by brute force. It
+allowed at most 8 reconsumes of a byte before forcing progress, with the measure
+`9 × (bytes left) + (8 − spins)`. That verified at once, but it proves termination of *my cap*, not of
+the state machine. A fair critic would call it a fuel counter.
+
+The second version removes the cap and proves the real thing:
+
+- **A rank table:** each state gets a rank, 0–4, in a 52-line AnTT table.
+- **One contract line per state function:** "if I reconsume, the new state has lower rank".
+- **The main loop's measure** is `8 × (bytes left) + rank`.
+
+The prover discharged almost all of it automatically, and the failures were informative:
+
+- Three DOCTYPE helpers I'd assumed leave the state alone don't; they switch to a state that never
+  reconsumes.
+- `step` needed a 3-line hand proof that `input[pos]` is the byte its contract talks about.
+- Character references return to a "return state" chosen at run time. That needed a ghost invariant on
+  the tokenizer: the return state never reconsumes.
+
+Writing the ranks out also showed something I hadn't noticed: the attribute name state and the after
+attribute name state reconsume *into each other*. They do it on disjoint bytes, so it is never a loop, but
+no ranking of states alone can show that. The rank has to depend on the byte too. About an hour, start to
+finish.
 
 **Planted bugs were caught where you'd want them.** Each was refused at the right goal:
 
-- removing the reconsume cap failed `loop-pos-smaller`;
+- removing the reconsume cap from the first version failed `loop-pos-smaller`;
+- in the second version, making the comment end state reconsume into itself, a real infinite loop,
+  failed at that line;
 - `i += 0` in a loop failed its measure;
 - pushing `c` instead of `lower(c)` into a tag name failed `push-requires`.
 
@@ -101,8 +124,8 @@ It works, but writing a two-line invariant takes a context switch to a different
 source. The tactic `grind` then closed the goal once I passed it those lemmas, applied to the right
 arguments. Short in the end, but the search took longer than the proof.
 
-**The checker's step limit shapes the code.** AnTT allows 50M steps per declaration. A single big `match`
-over 80 states would exceed it, so the design is one function per state, plus a dispatcher with a `return`
+**The checker's step limit shapes the code.** AnTT allows 50M steps per declaration. A single function
+holding the whole 80-state `match` risked exceeding it, so the design is one function per state, plus a dispatcher with a `return`
 in each arm. This turned out to be a fine way to write a state machine anyway.
 
 **What verification doesn't tell you.** Duplicate attributes were first found by scanning the earlier
@@ -118,8 +141,9 @@ than make the codebase much heavier for one property.
 
 ## Would I do it again?
 
-Yes. The striking thing is the ratio: about 2,000 lines of ordinary-looking state-machine code got memory
-safety, freedom from panics and termination for about 100 lines of proof. Most of the effort went into the
+Yes. The striking thing is the ratio: about 2,100 lines of ordinary-looking state-machine code got memory
+safety, freedom from panics and a real termination proof for about 280 lines of contracts, specs and
+proofs. Nearly all of those are one-line facts, not proofs anyone had to think hard about. Most of the effort went into the
 spec (and the tests), as it would in any language. The proofs mostly asked for the small facts a careful
 reviewer would want written down anyway: what a helper returns, why a loop index stays in range, why a
 loop ends.

@@ -114,3 +114,10 @@ expects of a tokenizer on its own.
   - Sizes: about 2,100 non-blank lines of Rattle in `tokenizer/src` (including the 57-line generated
     table), 122 lines of AnTT (specs, invariants, one proof). A full re-verification of the tokenizer
     crate takes about 6 s.
+- **Pre-launch:** the reconsume cap (decision 4 above) is gone.
+  - Termination is now proved from the state machine: a rank per state (and per byte, for the attribute
+    name state), a contract on each state function that reconsuming lowers the rank, and the measure
+    `8 × (bytes left) + rank`.
+  - It needed a ghost invariant on `Tokenizer` (the character reference return state never reconsumes)
+    and one 3-line hand proof (`proofs/Step.antt`).
+  - Results are unchanged: 99.8%, fuzz clean, linear scaling.

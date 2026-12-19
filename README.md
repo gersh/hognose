@@ -13,6 +13,12 @@ together.
 Read [the verified claims](#what-is-verified) for exactly what that covers, and
 [what isn't verified](#what-is-not-verified) for what it doesn't. Spec conformance is tested, not proved.
 
+**Who wrote it:** Claude, Anthropic's AI model, working as a coding agent. The repository owner set the
+goals and the ground rules: no axioms or trusted shortcuts, and report every assumption. They approved
+each phase. Claude wrote the code, contracts, proofs, harness and documents, learning Rattle from its
+repository, since Rattle was released on 17 December 2026, after Claude's training.
+[WRITEUP.md](WRITEUP.md) is its account of what that was like.
+
 ## Quick start
 
 You need Rattle's compiler, built from source as Rattle's README describes; its bootstrap took about 4.5
@@ -56,12 +62,17 @@ These hold for every input, assuming the [trusted base](#assumptions) is correct
    this through the verified `read_input`/`write_output` of Rattle's own `cli` example crate.
 3. **The tokenizing core always terminates, without panicking.** The `tokenizer` crate is `#![total]`, and
    so is `run`, the function in `html5tok` that does newline normalization, tokenizing and rendering.
-   - Termination rests on one measure on the main loop, `9 × (bytes left) + (8 − reconsumes)`.
-   - A state that "reconsumes" the current byte can do so at most 8 times in a row. No chain in the spec
-     comes near that, and if one ever did, the byte would be consumed anyway: the cost could be a wrong
-     token, never a hang.
+   - The spec's state machine often "reconsumes": it switches state without consuming the current byte.
+     Termination comes from the state machine itself, not from a fuel counter or a cap.
+   - Each state has a **rank** (0–4, defined in `tokenizer/specs/Lib.antt`). Every state function proves
+     in its contract that when it reconsumes a byte, it moves to a state of lower rank for that byte.
+   - One rank depends on the byte as well as the state: the attribute name state and the after attribute
+     name state reconsume into each other, but on disjoint sets of bytes.
+   - The main loop's measure is `8 × (bytes left) + rank`, so for an n-byte input it runs at most
+     8n + 7 times. And since no rank exceeds 4, no byte is dispatched more than 5 times.
    - Lookahead states, such as `<!DOCTYPE` and named character references, are proved to consume at most
      the bytes that are left.
+   - A planted infinite loop (the comment end state reconsuming into itself) is refused at that line.
 4. **Every tag name and attribute name in the output has no ASCII uppercase letter (A–Z).**
    - Names have their own type, `Name`, whose invariant (a ghost field, `NoUpper`) every way of making or
      changing a `Name` has to re-prove.
@@ -115,11 +126,8 @@ Two choices of this project add nothing to that list:
 - No foreign code, so no foreign contracts become axioms.
 - The vendored `cli` crate is Rattle's own verified example, unchanged apart from its `BUILD.bazel`.
 
-Within those assumptions, two things are tested rather than proved:
-
-- That no reachable chain of reconsumes reaches the cap of 8. Exceeding it would give a wrong token, never
-  unsafety or a hang.
-- That the generated entity table is correct.
+Within those assumptions, one input is tested rather than proved: the generated entity table's
+correctness.
 
 ## Test results
 
@@ -173,14 +181,14 @@ the same number of start tags, end tags and attributes on the real page.
 
 | Path | What |
 |---|---|
-| `tokenizer/` | The verified tokenizer library: `src/` holds the code, `specs/` the definitions its contracts use, `proofs/` the loop invariants and one hand proof |
+| `tokenizer/` | The verified tokenizer library: `src/` holds the code, `specs/` the definitions its contracts use, `proofs/` the loop invariants and two short hand proofs |
 | `html5tok/` | The verified CLI |
 | `cli/` | Verified stdin/stdout helpers, vendored from Rattle's `examples/zlib/cli` (Apache-2.0) |
-| `probe/` | The Phase 0 learning crate |
 | `tests/` | The html5lib harness and the stress test |
 | `bench/` | The html5ever comparison |
 | `tools/` | The entity-table generator |
-| `RATTLE_NOTES.md`, `PROGRESS.md`, `RESULTS.md`, `WRITEUP.md` | Notes on learning Rattle, the build log, test results, and what writing the proofs was like |
+| `RESULTS.md`, `WRITEUP.md` | Test results, and what writing the proofs was like |
+| `notes/` | Working notes: learning Rattle (`RATTLE_NOTES.md`), the build log (`PROGRESS.md`), and the first learning crate (`probe/`) |
 
 ## License
 
