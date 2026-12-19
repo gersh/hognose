@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Checks the `raster` crate (through `paint`) against a model of its arithmetic in numpy.
+
+Each case is a random script: a canvas, then fills, clips, scaled images (with random alpha) and
+runs of text, at random places, many partly or wholly off the canvas or the clip, some with
+negative or huge sizes. The model follows the formulas in raster/src/lib.rt; its text uses
+FreeType's bitmaps (freetype-py, unhinted, which the font tests show the crate matches byte for
+byte), fontTools' kerning, and FreeType's scaling of the kerning. Every pixel must match.
+
+    python3 tests/run_raster_tests.py [FONT.ttf] [--cases N] [--seed N] [--binary PATH]
+"""
+import os, random, subprocess, sys
+
+import freetype
+import numpy as np
+from fontTools.ttLib import TTFont
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BINARY = os.path.join(HERE, "..", "bazel-bin", "paint", "paint")
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+WORDS = [w.encode() for w in ["Hognose", "AVAW", "Typography", "wave", "To", "fjord", "Ångström", "naïve", "Ωμέγα", "日本"]]
+WORDS += [b"x\xffy", b"\xe6\x97", b"\xc3"]  # malformed UTF-8: each bad byte or cut sequence is U+FFFD
+FAR = 1 << 40
+
+
+def near(v):
+    return min(max(v, -FAR), FAR)
+
+
+def arg(name, default):
+    if name in sys.argv:
+        return sys.argv[sys.argv.index(name) + 1]
+    return default
+
+
+def mul_fix(a, b):
+    neg = (a < 0) != (b < 0)
+    p = (abs(a) * abs(b) + 0x8000) >> 16
+    return -p if neg else p
+
+
+class Model:
+    def __init__(self, face, tt):
+        self.face, self.tt = face, tt
+        self.cmap = tt.getBestCmap()
+        self.ids = {n: i for i, n in enumerate(tt.getGlyphOrder())}
+        self.order = tt.getGlyphOrder()
+        self.kern = {}
+        if "kern" in tt:
+            for t in tt["kern"].kernTables:
+                if getattr(t, "format", None) == 0 and t.coverage & 1:
+                    self.kern = t.kernTable
+                    break
+        self.upem = tt["head"].unitsPerEm
+        self.canvas = np.zeros((1, 1), np.int64)
+        self.clip = (0, 0, 1, 1)
+
+    def new(self, w, h, rgb):
+        if 0 < w <= 16384 and 0 < h <= 16384 and w * h <= 1 << 24:
+            self.canvas = np.full((h, w), rgb & 0xFFFFFF, np.int64)
+            self.clip = (0, 0, w, h)
+
+    def set_clip(self, x, y, w, h):
+        H, W = self.canvas.shape
+        x, y, w, h = near(x), near(y), max(near(w), 0), max(near(h), 0)
+        x0 = min(max(x, 0), W)
+        y0 = min(max(y, 0), H)
+        self.clip = (x0, y0, min(max(x + w, x0), W), min(max(y + h, y0), H))
+
+    def span(self, x, y, w, h):
+        cx0, cy0, cx1, cy1 = self.clip
+        x, y, w, h = near(x), near(y), max(near(w), 0), max(near(h), 0)
+        x0 = min(max(x, cx0), cx1)
+        y0 = min(max(y, cy0), cy1)
+        return x0, min(max(x + w, x0), cx1), y0, min(max(y + h, y0), cy1)
+
+    @staticmethod
+    def blend(d, rgb, a):
+        out = 0
+        for sh in (16, 8, 0):
+            s, dd = (rgb >> sh) & 255, (d >> sh) & 255
+            out |= ((s * a + dd * (255 - a) + 127) // 255) << sh
+        return out
+
+    def put(self, x, y, rgb, a):
+        if a == 0:
+            return
+        a = min(a, 255)
+        self.canvas[y, x] = rgb & 0xFFFFFF if a == 255 else self.blend(int(self.canvas[y, x]), rgb, a)
+
+    def fill(self, x, y, w, h, argb):
+        x0, x1, y0, y1 = self.span(x, y, w, h)
+        for py in range(y0, y1):
+            for px in range(x0, x1):
+                self.put(px, py, argb, argb >> 24)
+
+    def glyph(self, cov, x, y, argb):
+        bh, bw = cov.shape
+        x0, x1, y0, y1 = self.span(x, y, bw, bh)
+        alpha = min(argb >> 24, 255)
+        for py in range(y0, y1):
+            for px in range(x0, x1):
+                c = int(cov[py - y, px - x])
+                self.put(px, py, argb, (c * alpha + 127) // 255)
+
+    @staticmethod
+    def sample(d, n, size):
+        at = ((2 * d + 1) * size * 256) // (2 * n) - 128
+        at = min(max(at, 0), (size - 1) * 256)
+        a = at >> 8
+        return a, min(a + 1, size - 1), at & 255
+
+    def image(self, rgba, iw, ih, x, y, w, h):
+        if w <= 0 or h <= 0 or w > 1 << 20 or h > 1 << 20:
+            return
+        a = rgba[:, :, 3].astype(np.int64)
+        pre = [(rgba[:, :, k].astype(np.int64) * a + 127) // 255 for k in range(3)] + [a]
+        x0, x1, y0, y1 = self.span(x, y, w, h)
+        for py in range(y0, y1):
+            ya, yb, fy = self.sample(py - y, h, ih)
+            for px in range(x0, x1):
+                xa, xb, fx = self.sample(px - x, w, iw)
+                v = []
+                for p in pre:
+                    top = int(p[ya, xa]) * (256 - fx) + int(p[ya, xb]) * fx
+                    bot = int(p[yb, xa]) * (256 - fx) + int(p[yb, xb]) * fx
+                    v.append((top * (256 - fy) + bot * fy + 32768) >> 16)
+                al = v[3]
+                if al == 0:
+                    continue
+                d = int(self.canvas[py, px])
+                out = 0
+                for k, sh in enumerate((16, 8, 0)):
+                    out |= min(v[k] + (((d >> sh) & 255) * (255 - al) + 127) // 255, 255) << sh
+                self.canvas[py, px] = out
+
+    def text(self, s, x, y, size, argb):
+        scale = ((size << 16) + self.upem // 2) // self.upem
+        pen = x
+        prev = None
+        for ch in s.decode("utf-8", "replace"):
+            name = self.cmap.get(ord(ch))
+            g = self.ids[name] if name else 0
+            if prev is not None:
+                k = self.kern.get((self.order[prev], self.order[g]), 0)
+                pen += mul_fix(k, scale)
+            prev = g
+            shift = pen & 63
+            self.face.set_char_size(size, size, 72, 72)
+            self.face.set_transform(freetype.Matrix(65536, 0, 0, 65536), freetype.Vector(shift, 0))
+            self.face.load_glyph(g, freetype.FT_LOAD_NO_HINTING | freetype.FT_LOAD_RENDER)
+            sl = self.face.glyph
+            b = sl.bitmap
+            cov = np.array(b.buffer, np.uint8).reshape(b.rows, b.pitch)[:, :b.width] if b.rows else np.zeros((0, 0), np.uint8)
+            self.glyph(cov, (pen >> 6) + sl.bitmap_left, y - sl.bitmap_top, argb)
+            pen += sl.advance.x
+        return pen
+
+
+def number(v):
+    return str(v)
+
+
+def case(rng, font_bytes):
+    w, h = rng.randrange(1, 90), rng.randrange(1, 70)
+    script = [f"canvas {w} {h} #{rng.randrange(1 << 24):06x}".encode()]
+    ops = [("canvas", w, h, int(script[0].split(b"#")[1], 16))]
+    script += [f"data {len(font_bytes)}".encode() + b"\n" + font_bytes + b"font"]
+    for _ in range(rng.randrange(1, 12)):
+        k = rng.randrange(6)
+        coord = lambda m: rng.choice([rng.randrange(-20, m + 20), rng.randrange(-1 << 41, 1 << 41), 0])
+        size = lambda m: rng.choice([rng.randrange(-5, m + 10), rng.randrange(0, 1 << 41), 0, 1])
+        color = rng.choice([rng.randrange(1 << 32), rng.randrange(1 << 24) | 0xFF000000, rng.randrange(1 << 24)])
+        if k == 0:
+            r = (coord(w), coord(h), size(w), size(h))
+            script.append(f"fill {r[0]} {r[1]} {r[2]} {r[3]} #{color:08x}".encode())
+            ops.append(("fill",) + r + (color,))
+        elif k == 1:
+            r = (coord(w), coord(h), size(w), size(h))
+            script.append(f"clip {r[0]} {r[1]} {r[2]} {r[3]}".encode())
+            ops.append(("clip",) + r)
+        elif k == 2:
+            script.append(b"unclip")
+            ops.append(("unclip",))
+        elif k == 3:
+            iw, ih = rng.randrange(1, 12), rng.randrange(1, 12)
+            px = np.array([[[rng.randrange(256), rng.randrange(256), rng.randrange(256),
+                             rng.choice([0, 255, rng.randrange(256)])] for _ in range(iw)] for _ in range(ih)], np.uint8)
+            r = (rng.randrange(-10, w), rng.randrange(-10, h), rng.choice([iw, rng.randrange(1, 2 * w + 2)]),
+                 rng.choice([ih, rng.randrange(1, 2 * h + 2)]))
+            raw = px.tobytes()
+            script.append(f"data {len(raw)}".encode() + b"\n" + raw + f"image {r[0]} {r[1]} {r[2]} {r[3]} {iw} {ih}".encode())
+            ops.append(("image", px, iw, ih) + r)
+        else:
+            s = b" ".join(rng.choice(WORDS) for _ in range(rng.randrange(1, 4)))
+            x, y = rng.randrange(-200, w * 64), rng.randrange(-5, h + 20)
+            sz = rng.choice([7, 9.5, 12, 13.25, 16, 24, 40]) * 64
+            sz = int(sz)
+            script.append(f"text {x} {y} {sz} #{color:08x} ".encode() + s)
+            ops.append(("text", x, y, sz, color, s))
+    return b"\n".join(script) + b"\n", ops
+
+
+def run_model(model, ops):
+    for op in ops:
+        k = op[0]
+        if k == "canvas":
+            model.new(*op[1:])
+        elif k == "fill":
+            model.fill(*op[1:])
+        elif k == "clip":
+            model.set_clip(*op[1:])
+        elif k == "unclip":
+            H, W = model.canvas.shape
+            model.clip = (0, 0, W, H)
+        elif k == "image":
+            px, iw, ih, x, y, w, h = op[1:]
+            model.image(px, iw, ih, x, y, w, h)
+        else:
+            x, y, sz, color, s = op[1:]
+            model.text(s, x, y, sz, color)
+    c = model.canvas
+    return np.stack([(c >> 16) & 255, (c >> 8) & 255, c & 255], axis=-1).astype(np.uint8)
+
+
+def parse_ppm(out):
+    parts = out.split(b"\n", 3)
+    w, h = (int(v) for v in parts[1].split())
+    return np.frombuffer(parts[3], np.uint8).reshape(h, w, 3)
+
+
+def main():
+    fonts = [a for a in sys.argv[1:] if a.endswith(".ttf")] or [FONT]
+    binary = arg("--binary", BINARY)
+    cases = int(arg("--cases", "300"))
+    rng = random.Random(int(arg("--seed", "1")))
+    font_bytes = open(fonts[0], "rb").read()
+    face = freetype.Face(fonts[0])
+    tt = TTFont(fonts[0])
+    bad = 0
+    pixels = 0
+    for n in range(cases):
+        script, ops = case(rng, font_bytes)
+        out = subprocess.run([binary], input=script, capture_output=True, timeout=120).stdout
+        ours = parse_ppm(out)
+        want = run_model(Model(face, tt), ops)
+        pixels += want.shape[0] * want.shape[1]
+        if ours.shape != want.shape or not np.array_equal(ours, want):
+            bad += 1
+            if bad <= 5:
+                diff = "shape" if ours.shape != want.shape else f"{int((ours != want).any(axis=-1).sum())} pixels"
+                print(f"FAIL  case {n}: {diff} differ; ops {[o[0] for o in ops]}")
+                open(f"raster_case_{n}.txt", "wb").write(script)
+    print(f"{'ok   ' if bad == 0 else 'FAIL '} {cases} scripts ({pixels} pixels), {cases - bad} identical to the model")
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

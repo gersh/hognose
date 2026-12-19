@@ -1,0 +1,293 @@
+//! A framebuffer and the drawing a browser's painter needs: filled rectangles, glyph coverage and
+//! scaled images, each alpha blended and clipped to a rectangle. Pixels are `0x00RRGGBB`, rows
+//! top to bottom; colors given to draw with are `0xAARRGGBB`.
+//!
+//! Every function is total, and every write is to a pixel inside the canvas: coordinates and
+//! sizes may be anything, including negative or huge (they are clamped to ±2^40 first). That
+//! drawing stays inside the clip is tested, not proved.
+//!
+//! The arithmetic, exactly (the tests model it in numpy):
+//! - blending a channel: `(s × a + d × (255 − a) + 127) / 255`;
+//! - a glyph pixel's alpha: `(coverage × alpha + 127) / 255`;
+//! - an image is premultiplied (`(c × a + 127) / 255`), sampled bilinearly with 8-bit weights at
+//!   the pixel center `((2x + 1) × iw × 256) / (2w) − 128` (in 1/256 pixels, clamped to the
+//!   image), then composited: `p + (d × (255 − a) + 127) / 255`, at most 255.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod text;
+
+/// The largest canvas: 16384 pixels a side, 2^24 pixels in all.
+pub const MAX_SIDE: usize = 16384;
+pub const MAX_PIXELS: usize = 1 << 24;
+/// The largest image drawn, a side, and the largest size it is drawn at.
+pub const MAX_IMAGE: usize = 16384;
+const MAX_DRAWN: i64 = 1 << 20;
+/// Coordinates are clamped to ±2^40 before any arithmetic.
+const FAR: i64 = 1 << 40;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Rect {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+#[derive(Drop)]
+pub struct Canvas {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+    /// The clip: columns `cx0..cx1` and rows `cy0..cy1`, within the canvas.
+    cx0: usize,
+    cy0: usize,
+    cx1: usize,
+    cy1: usize,
+}
+
+fn near(v: i64) -> i64 {
+    if v < -FAR { -FAR } else if v > FAR { FAR } else { v }
+}
+
+/// `v` within `lo..=hi`, as an index.
+fn within(v: i64, lo: usize, hi: usize) -> usize {
+    let lo2 = lo.min(MAX_SIDE) as i64;
+    let hi2 = hi.min(MAX_SIDE) as i64;
+    if v <= lo2 { lo.min(MAX_SIDE) } else if v >= hi2 { hi.min(MAX_SIDE) } else { v as usize }
+}
+
+/// One channel of `s` over `d` at alpha `a`.
+fn mix(s: u32, d: u32, a: u32) -> u32 {
+    let s = s & 255;
+    let d = d & 255;
+    let a = a.min(255);
+    (s * a + d * (255 - a) + 127) / 255
+}
+
+/// `rgb` over the pixel `d` at alpha `a`.
+pub fn blend(d: u32, rgb: u32, a: u32) -> u32 {
+    let r = mix(rgb >> 16, d >> 16, a);
+    let g = mix(rgb >> 8, d >> 8, a);
+    let b = mix(rgb, d, a);
+    (r << 16) | (g << 8) | b
+}
+
+impl Canvas {
+    /// A canvas filled with `rgb`, or None for a size of 0 or past the limits.
+    pub fn new(width: usize, height: usize, rgb: u32) -> Option<Canvas> {
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PIXELS {
+            return None;
+        }
+        let n = width * height;
+        let mut pixels: Vec<u32> = Vec::new();
+        while pixels.len() < n {
+            pixels.push(rgb & 0xffffff);
+        }
+        Some(Canvas { width, height, pixels, cx0: 0, cy0: 0, cx1: width, cy1: height })
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The pixels, `width × height` of them, rows top to bottom.
+    pub fn pixels(&self) -> &[u32] {
+        self.pixels.as_slice()
+    }
+
+    /// The pixel at `(x, y)`, or 0 outside the canvas.
+    pub fn pixel(&self, x: usize, y: usize) -> u32 {
+        if x >= self.width || y >= self.height {
+            return 0;
+        }
+        let i = y.saturating_mul(self.width).saturating_add(x);
+        if i < self.pixels.len() { self.pixels[i] } else { 0 }
+    }
+
+    /// Draws only inside `r` (and the canvas) from now on.
+    pub fn clip(&mut self, r: Rect) {
+        let x = near(r.x);
+        let y = near(r.y);
+        let w = near(r.w).max(0);
+        let h = near(r.h).max(0);
+        self.cx0 = within(x, 0, self.width);
+        self.cy0 = within(y, 0, self.height);
+        self.cx1 = within(x.saturating_add(w), self.cx0, self.width);
+        self.cy1 = within(y.saturating_add(h), self.cy0, self.height);
+    }
+
+    /// Draws anywhere on the canvas again.
+    pub fn unclip(&mut self) {
+        self.cx0 = 0;
+        self.cy0 = 0;
+        self.cx1 = self.width;
+        self.cy1 = self.height;
+    }
+
+    /// The clip, as a rectangle.
+    pub fn clip_rect(&self) -> Rect {
+        let x0 = self.cx0.min(MAX_SIDE) as i64;
+        let y0 = self.cy0.min(MAX_SIDE) as i64;
+        let x1 = self.cx1.min(MAX_SIDE) as i64;
+        let y1 = self.cy1.min(MAX_SIDE) as i64;
+        Rect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
+    }
+
+    /// Columns `x..x + w` within the clip.
+    fn columns(&self, x: i64, w: i64) -> (usize, usize) {
+        let x = near(x);
+        let w = near(w).max(0);
+        let lo = within(x, self.cx0, self.cx1);
+        (lo, within(x.saturating_add(w), lo, self.cx1))
+    }
+
+    /// Rows `y..y + h` within the clip.
+    fn rows(&self, y: i64, h: i64) -> (usize, usize) {
+        let y = near(y);
+        let h = near(h).max(0);
+        let lo = within(y, self.cy0, self.cy1);
+        (lo, within(y.saturating_add(h), lo, self.cy1))
+    }
+
+    /// Puts `rgb` at alpha `a` over pixel `(x, y)`.
+    fn put(&mut self, x: usize, y: usize, rgb: u32, a: u32) {
+        if x >= self.width || a == 0 {
+            return;
+        }
+        let i = y.saturating_mul(self.width).saturating_add(x);
+        if i < self.pixels.len() {
+            self.pixels[i] = if a >= 255 { rgb & 0xffffff } else { blend(self.pixels[i], rgb, a) };
+        }
+    }
+
+    /// Fills `r` with `argb`.
+    pub fn fill(&mut self, r: Rect, argb: u32) {
+        let a = argb >> 24;
+        let (x0, x1) = self.columns(r.x, r.w);
+        let (y0, y1) = self.rows(r.y, r.h);
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                self.put(x, y, argb, a);
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// Draws `argb` through coverage `cov` (`bw × bh` bytes, rows top to bottom), its top left
+    /// pixel at `(x, y)`.
+    pub fn glyph(&mut self, cov: &[u8], bw: usize, bh: usize, x: i64, y: i64, argb: u32) {
+        if bw > MAX_IMAGE || bh > MAX_IMAGE {
+            return;
+        }
+        let alpha = argb >> 24;
+        let (x0, x1) = self.columns(x, bw as i64);
+        let (y0, y1) = self.rows(y, bh as i64);
+        let ox = near(x);
+        let oy = near(y);
+        let mut py = y0;
+        while py < y1 {
+            let gy = (py.min(MAX_SIDE) as i64).saturating_sub(oy).max(0) as usize;
+            let mut px = x0;
+            while px < x1 {
+                let gx = (px.min(MAX_SIDE) as i64).saturating_sub(ox).max(0) as usize;
+                let i = gy.saturating_mul(bw).saturating_add(gx);
+                let c = if gx < bw && i < cov.len() { cov[i] as u32 } else { 0 };
+                self.put(px, py, argb, (c * alpha.min(255) + 127) / 255);
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    /// Draws an image (`iw × ih` pixels, RGBA, rows top to bottom) scaled to fill `r`.
+    pub fn image(&mut self, rgba: &[u8], iw: usize, ih: usize, r: Rect) {
+        if iw == 0 || ih == 0 || iw > MAX_IMAGE || ih > MAX_IMAGE || rgba.len() / 4 / iw < ih {
+            return;
+        }
+        if r.w <= 0 || r.h <= 0 || r.w > MAX_DRAWN || r.h > MAX_DRAWN {
+            return;
+        }
+        let (x0, x1) = self.columns(r.x, r.w);
+        let (y0, y1) = self.rows(r.y, r.h);
+        let ox = near(r.x);
+        let oy = near(r.y);
+        let mut py = y0;
+        while py < y1 {
+            let (ya, yb, fy) = sample((py.min(MAX_SIDE) as i64).saturating_sub(oy).max(0), r.h, ih);
+            let mut px = x0;
+            while px < x1 {
+                let (xa, xb, fx) = sample((px.min(MAX_SIDE) as i64).saturating_sub(ox).max(0), r.w, iw);
+                let p00 = texel(rgba, iw, xa, ya);
+                let p10 = texel(rgba, iw, xb, ya);
+                let p01 = texel(rgba, iw, xa, yb);
+                let p11 = texel(rgba, iw, xb, yb);
+                let a = lerp(p00 >> 24, p10 >> 24, p01 >> 24, p11 >> 24, fx, fy);
+                if a > 0 {
+                    let red = lerp(p00 >> 16, p10 >> 16, p01 >> 16, p11 >> 16, fx, fy);
+                    let green = lerp(p00 >> 8, p10 >> 8, p01 >> 8, p11 >> 8, fx, fy);
+                    let blue = lerp(p00, p10, p01, p11, fx, fy);
+                    let i = py.saturating_mul(self.width).saturating_add(px);
+                    if px < self.width && i < self.pixels.len() {
+                        let d = self.pixels[i];
+                        let out_r = over(red, d >> 16, a);
+                        let out_g = over(green, d >> 8, a);
+                        let out_b = over(blue, d, a);
+                        self.pixels[i] = (out_r << 16) | (out_g << 8) | out_b;
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+}
+
+/// Where pixel `d` of `n` drawn falls in an image `size` pixels across: the two texels either
+/// side of its center and the second one's weight (0 to 255).
+fn sample(d: i64, n: i64, size: usize) -> (usize, usize, u32) {
+    let d = d.max(0).min(MAX_DRAWN);
+    let n = n.max(1).min(MAX_DRAWN);
+    let s = size.min(MAX_IMAGE) as i64;
+    let at = ((2 * d + 1) * s * 256) / (2 * n) - 128;
+    let at = at.max(0).min((s - 1).max(0) * 256);
+    let a = (at >> 8) as usize;
+    let b = (a + 1).min(size.min(MAX_IMAGE).saturating_sub(1));
+    (a, b, (at & 255) as u32)
+}
+
+/// Texel `(x, y)`, premultiplied, as `0xAARRGGBB`.
+fn texel(rgba: &[u8], iw: usize, x: usize, y: usize) -> u32 {
+    let i = y.saturating_mul(iw).saturating_add(x).saturating_mul(4);
+    if i.saturating_add(3) >= rgba.len() {
+        return 0;
+    }
+    let a = rgba[i + 3] as u32;
+    let r = (rgba[i] as u32 * a + 127) / 255;
+    let g = (rgba[i + 1] as u32 * a + 127) / 255;
+    let b = (rgba[i + 2] as u32 * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Bilinear interpolation of four channel values (their low bytes) with weights out of 256.
+fn lerp(p00: u32, p10: u32, p01: u32, p11: u32, fx: u32, fy: u32) -> u32 {
+    let fx = fx.min(255);
+    let fy = fy.min(255);
+    let top = (p00 & 255) * (256 - fx) + (p10 & 255) * fx;
+    let bottom = (p01 & 255) * (256 - fx) + (p11 & 255) * fx;
+    (top * (256 - fy) + bottom * fy + 32768) >> 16
+}
+
+/// A premultiplied channel `p` at alpha `a` over `d`.
+fn over(p: u32, d: u32, a: u32) -> u32 {
+    let a = a.min(255);
+    ((p & 255) + ((d & 255) * (255 - a) + 127) / 255).min(255)
+}

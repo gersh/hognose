@@ -58,11 +58,13 @@ whose build fails unless the proofs check.
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
 | Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does) | `image` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused); 30,000 fuzzed files |
 | Images in the pager with `--ansi`: half-block cells in 24-bit color, sized from `width`/`height` | `layout`, `browse` | total (scaling and drawing) | 16 loopback cases read back cell by cell |
+| Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the GUI, not yet used by the browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
+| Painting: a framebuffer with clipped, alpha-blended fills, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 41.
+planted on purpose to check that the proofs bite, and the prover refuses all 50.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
@@ -487,6 +489,9 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `cli/` | Verified stdin/stdout helpers, vendored from Rattle's `examples/zlib/cli` (Apache-2.0) |
 | `third_party/zlib/` | Rattle's verified zlib, decompression only (Apache-2.0; its `NOTICE` and `licenses/` cover the code it derives from) |
 | `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |
+| `font/`, `glyphdump/` | The TrueType reader and rasterizer, and a CLI that prints metrics and glyph bitmaps |
+| `raster/`, `paint/` | The framebuffer and painting, and a CLI that runs a drawing script and prints a PPM |
+| `third_party/dejavu/` | The DejaVu fonts, the GUI's defaults (Bitstream Vera license; DejaVu's changes are public domain) |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |
 | `tools/` | The entity-table generator |
@@ -496,8 +501,9 @@ So read this as "the same order of magnitude", not as a precise ranking.
 ## License
 
 Apache-2.0; see [LICENSE](LICENSE). The vendored `cli` crate and zlib are also Apache-2.0 (zlib's
-`checksum` crate is also 0BSD and MIT, and its notices are in `third_party/zlib`), and the
-named-reference data is CC BY 4.0 (below).
+`checksum` crate is also 0BSD and MIT, and its notices are in `third_party/zlib`), the
+named-reference data is CC BY 4.0 (below), and the DejaVu fonts in `third_party/dejavu` are under
+the Bitstream Vera license, with DejaVu's changes in the public domain (its `LICENSE`).
 
 ## Credits
 
@@ -505,6 +511,10 @@ named-reference data is CC BY 4.0 (below).
   Microsoft), CC BY 4.0.
 - The `cli` crate and `third_party/zlib` are © 2026 Anthropic PBC, Apache-2.0. See `third_party/zlib/NOTICE`
   for the work they derive from.
+- The DejaVu fonts are © 2003 Bitstream, Inc. (Bitstream Vera), with changes by the DejaVu
+  authors in the public domain. See `third_party/dejavu/LICENSE`.
+- The font tests compare against FreeType (through freetype-py) and fontTools, and run on the
+  fonts installed on the test machine; none are vendored apart from DejaVu.
 - The image tests use test files from libpng, image-png, Pillow and libjpeg-turbo. They aren't
   vendored, and each is under its project's license.
 - The IDNA tables in `web/src/idna_data.rt` are derived from the Unicode Character Database

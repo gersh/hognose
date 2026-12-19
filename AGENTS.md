@@ -79,6 +79,7 @@ ones:
 | JavaScript and the DOM | `run_page_tests.py`, `run_live_tests.py`, `run_wpt_dom.py` |
 | cookies | `run_cookie_tests.py`, `run_cookie_live_tests.py` |
 | images | `run_image_tests.py`, `run_image_fuzz.py`, `run_image_page_tests.py` |
+| fonts and painting | `run_font_tests.py`, `run_font_fuzz.py`, `run_raster_tests.py` |
 | the proofs have teeth | `planted_bugs.py` |
 
 Each script's header says what arguments it takes. Some need a checkout of an outside test

@@ -73,3 +73,21 @@ written in Rattle and proved. Phases end with a check-in, as before.
   - `Referer`, which needs a change to the request builder and the https helper's protocol;
   - `srcset` and `data:` URLs;
   - images that a live page's scripts add after load. Those show their `alt` text.
+
+**G1, fonts and painting (done).**
+- `font`: TrueType `cmap` (formats 0, 4, 6, 12), `hmtx`, `kern` (format 0), `glyf` (simple and
+  composite glyphs, point matching, all transform kinds), a rasterizer and a glyph cache. Total.
+- The rasterizer follows FreeType 2.13's unhinted arithmetic step by step (`FT_MulFix` per
+  component, phantom points, `gray_render_conic`, `gray_render_line`, the sweep, and 4×
+  oversampling for glyphs flagged as overlapping), so the plan's coverage tolerance became 0:
+  - 111 fonts (system fonts and 54 Google Fonts files): 637,460 bitmaps at 10 sizes and 2 pen
+    shifts, all byte for byte identical to FreeType's;
+  - metrics of 182,999 code points and 198,610 kerning pairs, all as fontTools reads them;
+  - CFF and bitmap-only fonts refused as unsupported.
+- 30,000 fuzzed fonts with no crash, no hang and no malformed output.
+- `raster`: a canvas with clipped, alpha-blended fills, glyphs, bilinear-scaled images and UTF-8
+  text with kerning. Total; every write is inside the canvas. 400 random scripts match a numpy
+  model pixel for pixel. Staying inside the clip is tested, not proved.
+- 9 planted bugs (5 in `font`, 4 in `raster`), all refused.
+- The DejaVu fonts are bundled in `third_party/dejavu` with their license.
+- Not done: hinting, GPOS kerning, variable fonts, CFF (planned for G5).

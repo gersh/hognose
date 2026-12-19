@@ -1,0 +1,65 @@
+//! A run of text drawn with a font: UTF-8 decoded (a malformed sequence is U+FFFD), each code
+//! point's glyph drawn at the pen, which then moves by the glyph's advance and by the pair's
+//! kerning. The pen is in 26.6, so glyphs land at fractions of a pixel.
+
+use crate::Canvas;
+use font::{Cache, Font};
+use font::scan::scaled;
+
+/// The code point at `s[i..]` and where the next one starts (past `i`).
+pub fn next_char(s: &[u8], i: usize) -> (u32, usize) {
+    if i >= s.len() {
+        return (0xfffd, i.saturating_add(1));
+    }
+    let b0 = s[i] as u32;
+    let (n, min, first) = if b0 < 0x80 {
+        return (b0, i + 1)
+    } else if b0 & 0xe0 == 0xc0 {
+        (1, 0x80, b0 & 0x1f)
+    } else if b0 & 0xf0 == 0xe0 {
+        (2, 0x800, b0 & 0x0f)
+    } else if b0 & 0xf8 == 0xf0 {
+        (3, 0x10000, b0 & 0x07)
+    } else {
+        return (0xfffd, i + 1)
+    };
+    let mut c = first;
+    let mut k: usize = 1;
+    while k <= n {
+        let at = i.saturating_add(k);
+        if at >= s.len() || s[at] & 0xc0 != 0x80 {
+            return (0xfffd, at);
+        }
+        c = (c << 6) | (s[at] as u32 & 0x3f);
+        k += 1;
+    }
+    if c < min || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) {
+        return (0xfffd, i.saturating_add(n + 1));
+    }
+    (c, i.saturating_add(n + 1))
+}
+
+/// Draws `s` with its pen starting at `x` (26.6) on baseline `y` (pixels), at `size` (1/64
+/// pixels per em), in `argb`. Returns where the pen ends, in 26.6.
+pub fn text(c: &mut Canvas, font: &Font, cache: &mut Cache, s: &[u8], x: i64, y: i64, size: u32, argb: u32) -> i64 {
+    let mut pen = x.max(-(1 << 40)).min(1 << 40);
+    let y = y.max(-(1 << 40)).min(1 << 40);
+    let mut previous: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let (cp, next) = next_char(s, i);
+        i = next.max(i + 1);
+        let g = font.glyph(cp);
+        if let Some(p) = previous {
+            pen = pen.saturating_add(scaled(font, font.kerning(p, g) as i64, size));
+        }
+        previous = Some(g);
+        let shift = (pen & 63) as u32;
+        let b = cache.glyph(font, g, size, shift);
+        let left = pen.wrapping_shr(6).saturating_add(b.left as i64);
+        let top = y.saturating_sub(b.top as i64);
+        c.glyph(b.coverage.as_slice(), b.width, b.height, left, top, argb);
+        pen = pen.saturating_add(b.advance).max(-(1 << 40)).min(1 << 40);
+    }
+    pen
+}
