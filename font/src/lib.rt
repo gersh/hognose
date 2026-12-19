@@ -1,0 +1,407 @@
+//! TrueType fonts: the tables a browser needs to set text, read from untrusted bytes.
+//!
+//! `parse` finds the tables. `glyph` maps a code point to a glyph through `cmap` (formats 0, 4,
+//! 6 and 12), `metrics` gives a glyph's advance and left side bearing (`hmtx`), `kerning` a
+//! pair's adjustment (`kern`, format 0), `glyf::outline` a glyph's outline (simple and composite
+//! glyphs), and `scan::render` its anti-aliased coverage, as FreeType's smooth rasterizer draws
+//! it without hinting; `Cache` keeps drawn glyphs. CFF outlines (`OTTO` fonts) are refused as unsupported.
+//!
+//! Every function is total: a malformed font gives empty outlines, glyph 0 or zero metrics,
+//! never a crash.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod cache;
+pub mod glyf;
+pub mod scan;
+
+pub use glyf::{Outline, outline};
+pub use cache::Cache;
+pub use scan::{Bitmap, render};
+
+/// Why a font can't be used.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Error {
+    /// Not a font, or its tables are out of place.
+    Invalid,
+    /// A font this crate doesn't read: CFF outlines, or a collection.
+    Unsupported,
+}
+
+/// A parsed font: its bytes, and where its tables are.
+#[derive(Drop)]
+pub struct Font {
+    data: Vec<u8>,
+    /// Font units in an em (16 to 16384).
+    pub units_per_em: u32,
+    pub glyphs: usize,
+    /// From `hhea`, in font units: above the baseline, below it (negative), and between lines.
+    pub ascender: i32,
+    pub descender: i32,
+    pub line_gap: i32,
+    long_loca: bool,
+    // Offsets and lengths in the file, all under 2^32.
+    loca: u32,
+    loca_len: u32,
+    glyf: u32,
+    glyf_len: u32,
+    hmtx: u32,
+    hmtx_len: u32,
+    metrics_count: u32,
+    /// The `cmap` subtable used, and its format (0 if there is none).
+    cmap: u32,
+    cmap_format: u32,
+    /// The pairs of the first horizontal format 0 `kern` subtable: where they start, how many.
+    kern_pairs: u32,
+    kern_count: u32,
+}
+
+pub fn byte(d: &[u8], i: usize) -> u32
+    ensures { result < 256 }
+{
+    if i < d.len() { d[i] as u32 } else { 0 }
+}
+
+pub fn u16_at(d: &[u8], i: usize) -> u32
+    ensures { result < 65536 }
+{
+    byte(d, i) * 256 + byte(d, i.saturating_add(1))
+}
+
+pub fn i16_at(d: &[u8], i: usize) -> i32 {
+    let v = u16_at(d, i) as i32;
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+pub fn u32_at(d: &[u8], i: usize) -> u64
+    ensures { result < 4294967296 }
+{
+    (u16_at(d, i) as u64) * 65536 + u16_at(d, i.saturating_add(2)) as u64
+}
+
+/// The table `tag`'s offset and length, if it is there and inside the file.
+fn table(d: &[u8], tag: &[u8]) -> Option<(u32, u32)> {
+    let n = u16_at(d, 4) as usize;
+    let mut i: usize = 0;
+    while i < n {
+        let r = 12 + 16 * i;
+        if byte(d, r) == byte(tag, 0) && byte(d, r + 1) == byte(tag, 1) && byte(d, r + 2) == byte(tag, 2) && byte(d, r + 3) == byte(tag, 3) {
+            let off = u32_at(d, r + 8);
+            let len = u32_at(d, r + 12);
+            if off <= d.len() as u64 && len <= d.len() as u64 - off {
+                return Some((off as u32, len as u32));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reads a font's tables.
+pub fn parse(data: Vec<u8>) -> Result<Font, Error> {
+    let d = data.as_slice();
+    let version = u32_at(d, 0);
+    if version == 0x4f54_544f || version == 0x7474_6366 {
+        // `OTTO` (CFF outlines) or `ttcf` (a collection).
+        return Err(Error::Unsupported);
+    }
+    if version != 0x0001_0000 && version != 0x7472_7565 {
+        return Err(Error::Invalid);
+    }
+    let Some((head, head_len)) = table(d, b"head") else {
+        return Err(Error::Invalid)
+    };
+    let Some((maxp, _)) = table(d, b"maxp") else {
+        return Err(Error::Invalid)
+    };
+    let Some((hhea, hhea_len)) = table(d, b"hhea") else {
+        return Err(Error::Invalid)
+    };
+    let Some((hmtx, hmtx_len)) = table(d, b"hmtx") else {
+        return Err(Error::Invalid)
+    };
+    let Some((loca, loca_len)) = table(d, b"loca") else {
+        return Err(Error::Unsupported)
+    };
+    let Some((glyf, glyf_len)) = table(d, b"glyf") else {
+        return Err(Error::Unsupported)
+    };
+    if head_len < 54 || hhea_len < 36 {
+        return Err(Error::Invalid);
+    }
+    let (head, maxp, hhea) = (head as usize, maxp as usize, hhea as usize);
+    let units_per_em = u16_at(d, head + 18);
+    if units_per_em < 16 || units_per_em > 16384 {
+        return Err(Error::Invalid);
+    }
+    let long_loca = i16_at(d, head + 50) == 1;
+    let glyphs = u16_at(d, maxp + 4) as usize;
+    let metrics_count = u16_at(d, hhea + 34);
+    let (cmap, cmap_format) = choose_cmap(d);
+    let (kern_pairs, kern_count) = kern_table(d);
+    Ok(Font {
+        units_per_em,
+        glyphs,
+        ascender: i16_at(d, hhea + 4),
+        descender: i16_at(d, hhea + 6),
+        line_gap: i16_at(d, hhea + 8),
+        long_loca,
+        loca,
+        loca_len,
+        glyf,
+        glyf_len,
+        hmtx,
+        hmtx_len,
+        metrics_count,
+        cmap,
+        cmap_format,
+        kern_pairs,
+        kern_count,
+        data,
+    })
+}
+
+/// The best Unicode `cmap` subtable: full Unicode (format 12) first, then the BMP (format 4),
+/// then anything else readable. Its offset and format, or format 0 with no table... (0, 0).
+fn choose_cmap(d: &[u8]) -> (u32, u32) {
+    let Some((cmap, len)) = table(d, b"cmap") else {
+        return (0, 0)
+    };
+    let (cmap, len) = (cmap as usize, len as usize);
+    let n = u16_at(d, cmap + 2) as usize;
+    let mut best: u32 = 0;
+    let mut best_format: u32 = 0;
+    let mut best_rank: u32 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let r = cmap + 4 + 8 * i;
+        let platform = u16_at(d, r);
+        let encoding = u16_at(d, r + 2);
+        let off = u32_at(d, r + 4);
+        i += 1;
+        if off >= len as u64 {
+            continue;
+        }
+        let at = cmap + off as usize;
+        let format = u16_at(d, at);
+        let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10));
+        let rank: u32 = if unicode && format == 12 {
+            4
+        } else if unicode && format == 4 {
+            3
+        } else if unicode && (format == 6 || format == 0) {
+            2
+        } else if platform == 1 && encoding == 0 && (format == 0 || format == 6) {
+            1
+        } else {
+            0
+        };
+        if rank > best_rank {
+            best_rank = rank;
+            best = if at < 1 << 32 { at as u32 } else { 0 };
+            best_format = format;
+        }
+    }
+    (best, best_format)
+}
+
+/// The pairs of the font's first horizontal format 0 `kern` subtable: where they start and how
+/// many there are (both 0 if there is none).
+fn kern_table(d: &[u8]) -> (u32, u32) {
+    let Some((kern, len)) = table(d, b"kern") else {
+        return (0, 0)
+    };
+    let (kern, len) = (kern as usize, len as usize);
+    if u16_at(d, kern) != 0 {
+        return (0, 0);
+    }
+    let n = u16_at(d, kern + 2) as usize;
+    let mut at = kern + 4;
+    let end = kern + len;
+    let mut i: usize = 0;
+    while i < n && at < end {
+        let length = u16_at(d, at + 2) as usize;
+        let coverage = u16_at(d, at + 4);
+        // Format 0, horizontal, not minimum values, not cross-stream.
+        if coverage >> 8 == 0 && coverage & 7 == 1 {
+            let pairs = u16_at(d, at + 6) as usize;
+            let start = at + 14;
+            let room = if start < end { (end - start) / 6 } else { 0 };
+            let count = pairs.min(room);
+            if start < 1 << 32 && count < 1 << 32 {
+                return (start as u32, count as u32);
+            }
+            return (0, 0);
+        }
+        if length < 6 {
+            break;
+        }
+        at = at.saturating_add(length);
+        i += 1;
+    }
+    (0, 0)
+}
+
+impl Font {
+    pub fn data(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    /// The glyph for code point `c`, or 0 (the missing glyph).
+    pub fn glyph(&self, c: u32) -> usize {
+        let d = self.data.as_slice();
+        let t = self.cmap as usize;
+        let g = if self.cmap_format == 0 {
+            if t > 0 && c < 256 { byte(d, t + 6 + c as usize) } else { 0 }
+        } else if self.cmap_format == 6 {
+            let first = u16_at(d, t + 6);
+            let count = u16_at(d, t + 8);
+            if c >= first && c - first < count { u16_at(d, t + 10 + 2 * (c - first) as usize) } else { 0 }
+        } else if self.cmap_format == 4 {
+            format4(d, self.cmap, c)
+        } else if self.cmap_format == 12 {
+            format12(d, self.cmap, c)
+        } else {
+            0
+        };
+        let g = g as usize;
+        if g < self.glyphs { g } else { 0 }
+    }
+
+    /// Glyph `g`'s advance width and left side bearing, in font units.
+    pub fn metrics(&self, g: usize) -> (u32, i32) {
+        let d = self.data.as_slice();
+        let n = self.metrics_count as usize;
+        if n == 0 || g > 65535 {
+            return (0, 0);
+        }
+        let h = self.hmtx as usize;
+        let end = h + self.hmtx_len as usize;
+        let (adv_at, lsb_at) = if g < n {
+            (h + 4 * g, h + 4 * g + 2)
+        } else {
+            (h + 4 * (n - 1), h + 4 * n + 2 * (g - n))
+        };
+        let adv = if adv_at + 2 <= end { u16_at(d, adv_at) } else { 0 };
+        let lsb = if lsb_at + 2 <= end { i16_at(d, lsb_at) } else { 0 };
+        (adv, lsb)
+    }
+
+    /// The kerning between glyphs `left` and `right`, in font units.
+    pub fn kerning(&self, left: usize, right: usize) -> i32 {
+        let d = self.data.as_slice();
+        if self.kern_count == 0 || left > 65535 || right > 65535 {
+            return 0;
+        }
+        let key = ((left as u64) << 16) | right as u64;
+        let mut lo: usize = 0;
+        let mut hi: usize = self.kern_count as usize;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = (self.kern_pairs as usize).saturating_add(mid.saturating_mul(6));
+            let k = u32_at(d, at);
+            if k == key {
+                return i16_at(d, at.saturating_add(4));
+            }
+            if k < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        0
+    }
+
+    /// Where glyph `g`'s data is in the file, and where it ends (equal if it has none).
+    pub fn glyph_range(&self, g: usize) -> (usize, usize) {
+        let d = self.data.as_slice();
+        if g >= self.glyphs || g > 65535 {
+            return (0, 0);
+        }
+        let loca = self.loca as usize;
+        let loca_end = loca + self.loca_len as usize;
+        let (a, b) = if self.long_loca {
+            let at = loca + 4 * g;
+            if at + 8 > loca_end {
+                return (0, 0);
+            }
+            (u32_at(d, at) as usize, u32_at(d, at + 4) as usize)
+        } else {
+            let at = loca + 2 * g;
+            if at + 4 > loca_end {
+                return (0, 0);
+            }
+            (u16_at(d, at) as usize * 2, u16_at(d, at + 2) as usize * 2)
+        };
+        if a >= b || b > self.glyf_len as usize {
+            return (0, 0);
+        }
+        (self.glyf as usize + a, self.glyf as usize + b)
+    }
+}
+
+/// `cmap` format 4: segments of the BMP.
+fn format4(d: &[u8], t: u32, c: u32) -> u32 {
+    let t = t as usize;
+    if c > 0xffff {
+        return 0;
+    }
+    let segs = (u16_at(d, t + 6) / 2) as usize;
+    let ends = t + 14;
+    let starts = ends + 2 * segs + 2;
+    let deltas = starts + 2 * segs;
+    let ranges = deltas + 2 * segs;
+    // The first segment whose end is at least `c`.
+    let mut lo: usize = 0;
+    let mut hi: usize = segs;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if u16_at(d, ends + 2 * mid) < c {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= segs {
+        return 0;
+    }
+    let start = u16_at(d, starts + 2 * lo);
+    if start > c {
+        return 0;
+    }
+    let delta = u16_at(d, deltas + 2 * lo);
+    let range_at = ranges + 2 * lo;
+    let range = u16_at(d, range_at) as usize;
+    if range == 0 {
+        return (c + delta) & 0xffff;
+    }
+    let g = u16_at(d, range_at.saturating_add(range).saturating_add(2 * (c - start) as usize));
+    if g == 0 { 0 } else { (g + delta) & 0xffff }
+}
+
+/// `cmap` format 12: groups of code points over all of Unicode.
+fn format12(d: &[u8], t: u32, c: u32) -> u32 {
+    let t = t as usize;
+    let n = u32_at(d, t + 12) as usize;
+    let groups = t + 16;
+    let room = if groups < d.len() { (d.len() - groups) / 12 } else { 0 };
+    let mut lo: usize = 0;
+    let mut hi: usize = n.min(room);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let at = groups + 12 * mid;
+        let start = u32_at(d, at);
+        let end = u32_at(d, at + 4);
+        if (c as u64) < start {
+            hi = mid;
+        } else if (c as u64) > end {
+            lo = mid + 1;
+        } else {
+            let g = u32_at(d, at + 8) + (c as u64 - start);
+            return if g < 65536 { g as u32 } else { 0 };
+        }
+    }
+    0
+}

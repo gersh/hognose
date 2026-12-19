@@ -1,0 +1,417 @@
+//! Rasterizing an outline into anti-aliased coverage, as FreeType's smooth rasterizer (`ftgrays`)
+//! does without hinting:
+//! - the outline is scaled to 26.6 fixed point and its box rounded out to whole pixels;
+//! - curves are cut into 2^k lines by forward differences;
+//! - each line adds to the cells it crosses, in 24.8 fixed point, the area it closes off (a
+//!   cell's `cover` is the height it crosses, its `area` that height times its two x ends);
+//! - a sweep along each row turns them into coverage, with the non-zero winding rule;
+//! - a glyph that says its contours overlap is drawn at 4× and averaged down, as FreeType's
+//!   `ft_smooth_raster_overlap` does.
+
+use crate::{Font, Outline, outline};
+
+/// A glyph's coverage: `width × height` bytes, rows top to bottom, 255 for fully inside. Its top
+/// left pixel is `left` pixels right of the pen and `top` pixels above the baseline.
+#[derive(Drop)]
+pub struct Bitmap {
+    pub width: usize,
+    pub height: usize,
+    pub left: i32,
+    pub top: i32,
+    pub coverage: Vec<u8>,
+    /// How far the pen moves, in 26.6.
+    pub advance: i64,
+}
+
+/// The largest size drawn, in 1/64 pixels per em, and the most pixels a glyph's bitmap has.
+pub const MAX_SIZE: u32 = 1024 * 64;
+pub const MAX_PIXELS: usize = 1 << 22;
+
+pub fn empty() -> Bitmap {
+    Bitmap { width: 0, height: 0, left: 0, top: 0, coverage: Vec::new(), advance: 0 }
+}
+
+/// FreeType's `FT_MulFix`: `a × b / 65536`, rounded half away from zero.
+pub fn mul_fix(a: i64, b: i64) -> i64 {
+    let neg = (a < 0) != (b < 0);
+    let p = a.wrapping_abs().wrapping_mul(b.wrapping_abs()).wrapping_add(0x8000).wrapping_shr(16);
+    if neg { p.wrapping_neg() } else { p }
+}
+
+/// The scale from font units to 26.6 pixels, in 16.16 (FreeType's `FT_DivFix(size, upem)`).
+pub fn scale(font: &Font, size: u32) -> i64 {
+    let upem = font.units_per_em as i64;
+    if upem <= 0 {
+        return 0;
+    }
+    ((size.min(MAX_SIZE) as i64).wrapping_shl(16).wrapping_add(upem / 2)) / upem
+}
+
+/// A length in font units as 26.6 pixels at `size` (1/64 pixels per em).
+pub fn scaled(font: &Font, units: i64, size: u32) -> i64 {
+    mul_fix(units, scale(font, size))
+}
+
+/// Cells: a `cover` and an `area` for each pixel of the bitmap, and one column more, rows from
+/// the bottom up.
+#[derive(Drop)]
+struct Cells {
+    width: usize,
+    height: usize,
+    cover: Vec<i64>,
+    area: Vec<i64>,
+}
+
+/// `v` as a cell index, if it is one: within 0..n.
+fn index(v: i64, n: usize) -> Option<usize> {
+    let m = n.min(1 << 40) as i64;
+    if v >= 0 && v < m { Some(v as usize) } else { None }
+}
+
+/// FreeType's `FT_INTEGRATE`: a step `a` up through cell `(ex, ey)`, at twice the mean x `b`.
+fn integrate(c: &mut Cells, ex: i64, ey: i64, a: i64, b: i64) {
+    let (Some(x), Some(y)) = (index(ex, c.width.saturating_add(1)), index(ey, c.height)) else {
+        return
+    };
+    let i = y.saturating_mul(c.width.saturating_add(1)).saturating_add(x);
+    if i < c.cover.len() && i < c.area.len() {
+        c.cover[i] = c.cover[i].wrapping_add(a);
+        c.area[i] = c.area[i].wrapping_add(a.wrapping_mul(b));
+    }
+}
+
+/// `a / b` rounded down, for `b > 0`.
+fn floor_div(a: i64, b: i64) -> i64 {
+    if b <= 0 || a == i64::MIN {
+        return 0;
+    }
+    let q = a / b;
+    if q.wrapping_mul(b) > a { q.wrapping_sub(1) } else { q }
+}
+
+/// FreeType's `FT_UDIVPREP`: `0xFFFFFFFF / |d|`, for a divide by `d` done as a multiply.
+fn reciprocal(d: i64) -> u64 {
+    let m = d.wrapping_abs();
+    if m <= 0 || m >= 1 << 40 { 0 } else { 0xFFFF_FFFFu64 / (m as u64) }
+}
+
+/// FreeType's `FT_UDIV`: `a / d` as `(a * reciprocal(d)) >> 32`, for `a >= 0`.
+fn udiv(a: i64, r: u64) -> i64 {
+    if a < 0 || a >= 1 << 40 {
+        return 0;
+    }
+    ((a as u64).wrapping_mul(r) >> 32 & 0xFFFF_FFFF) as i64
+}
+
+/// A line from `(x1, y1)` to `(x2, y2)`, in 24.8: FreeType's `gray_render_line` (its 64-bit
+/// version), which walks the cells the line crosses, tracking where it leaves each one by the
+/// sign of a cross product.
+fn line(c: &mut Cells, x1: i64, y1: i64, x2: i64, y2: i64) {
+    let mut ex1 = x1.wrapping_shr(8);
+    let mut ey1 = y1.wrapping_shr(8);
+    let ex2 = x2.wrapping_shr(8);
+    let ey2 = y2.wrapping_shr(8);
+    let mut fx1 = x1 & 255;
+    let mut fy1 = y1 & 255;
+    let dx = x2.wrapping_sub(x1);
+    let dy = y2.wrapping_sub(y1);
+    // At most this many cells: points are within ±2^30, so these do not wrap.
+    let span = ex2.wrapping_sub(ex1).wrapping_abs().wrapping_add(ey2.wrapping_sub(ey1).wrapping_abs());
+    if span < 0 || span >= 1 << 24 {
+        return;
+    }
+    let n = span as usize;
+    if ex1 == ex2 && ey1 == ey2 {
+        // Inside one cell.
+    } else if dy == 0 {
+        // Horizontal: nothing to add.
+        return;
+    } else if dx == 0 {
+        let mut k: usize = 0;
+        if dy > 0 {
+            while ey1 != ey2 && k < n {
+                integrate(c, ex1, ey1, 256i64.wrapping_sub(fy1), fx1.wrapping_mul(2));
+                fy1 = 0;
+                ey1 = ey1.wrapping_add(1);
+                k += 1;
+            }
+        } else {
+            while ey1 != ey2 && k < n {
+                integrate(c, ex1, ey1, 0i64.wrapping_sub(fy1), fx1.wrapping_mul(2));
+                fy1 = 256;
+                ey1 = ey1.wrapping_sub(1);
+                k += 1;
+            }
+        }
+    } else {
+        let mut prod = dx.wrapping_mul(fy1).wrapping_sub(dy.wrapping_mul(fx1));
+        let rx = if ex1 != ex2 { reciprocal(dx) } else { 0 };
+        let ry = if ey1 != ey2 { reciprocal(dy) } else { 0 };
+        let dx256 = dx.wrapping_mul(256);
+        let dy256 = dy.wrapping_mul(256);
+        let mut k: usize = 0;
+        while (ex1 != ex2 || ey1 != ey2) && k < n {
+            let fx2: i64;
+            let fy2: i64;
+            if prod.wrapping_sub(dx256) > 0 && prod <= 0 {
+                // Out the left side.
+                fx2 = 0;
+                fy2 = udiv(0i64.wrapping_sub(prod), rx);
+                prod = prod.wrapping_sub(dy256);
+                integrate(c, ex1, ey1, fy2.wrapping_sub(fy1), fx1.wrapping_add(fx2));
+                fx1 = 256;
+                fy1 = fy2;
+                ex1 = ex1.wrapping_sub(1);
+            } else if prod.wrapping_sub(dx256).wrapping_add(dy256) > 0 && prod.wrapping_sub(dx256) <= 0 {
+                // Out the top.
+                prod = prod.wrapping_sub(dx256);
+                fx2 = udiv(0i64.wrapping_sub(prod), ry);
+                fy2 = 256;
+                integrate(c, ex1, ey1, fy2.wrapping_sub(fy1), fx1.wrapping_add(fx2));
+                fx1 = fx2;
+                fy1 = 0;
+                ey1 = ey1.wrapping_add(1);
+            } else if prod.wrapping_add(dy256) >= 0 && prod.wrapping_sub(dx256).wrapping_add(dy256) <= 0 {
+                // Out the right side.
+                prod = prod.wrapping_add(dy256);
+                fx2 = 256;
+                fy2 = udiv(prod, rx);
+                integrate(c, ex1, ey1, fy2.wrapping_sub(fy1), fx1.wrapping_add(fx2));
+                fx1 = 0;
+                fy1 = fy2;
+                ex1 = ex1.wrapping_add(1);
+            } else {
+                // Out the bottom.
+                fx2 = udiv(prod, ry);
+                fy2 = 0;
+                prod = prod.wrapping_add(dx256);
+                integrate(c, ex1, ey1, fy2.wrapping_sub(fy1), fx1.wrapping_add(fx2));
+                fx1 = fx2;
+                fy1 = 256;
+                ey1 = ey1.wrapping_sub(1);
+            }
+            k += 1;
+        }
+    }
+    let fx2 = x2 & 255;
+    let fy2 = y2 & 255;
+    integrate(c, ex1, ey1, fy2.wrapping_sub(fy1), fx1.wrapping_add(fx2));
+}
+
+/// A quadratic Bézier from `(x0, y0)` through control `(x1, y1)` to `(x2, y2)`, in 24.8, as
+/// FreeType cuts it: into 2^k lines, k the number of times the deviation must be divided by 4
+/// to be at most a quarter pixel, walked by forward differences in 32.32.
+fn conic(c: &mut Cells, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64) {
+    let bx = x1.wrapping_sub(x0);
+    let by = y1.wrapping_sub(y0);
+    let ax = x2.wrapping_sub(x1).wrapping_sub(bx);
+    let ay = y2.wrapping_sub(y1).wrapping_sub(by);
+    let mut dev = ax.wrapping_abs().max(ay.wrapping_abs());
+    if dev <= 64 {
+        line(c, x0, y0, x2, y2);
+        return;
+    }
+    let mut shift: u32 = 0;
+    while shift < 16 {
+        dev = dev.wrapping_shr(2);
+        shift += 1;
+        if dev <= 64 {
+            break;
+        }
+    }
+    let rx = ax.wrapping_shl(33 - 2 * shift);
+    let ry = ay.wrapping_shl(33 - 2 * shift);
+    let mut qx = bx.wrapping_shl(33 - shift).wrapping_add(ax.wrapping_shl(32 - 2 * shift));
+    let mut qy = by.wrapping_shl(33 - shift).wrapping_add(ay.wrapping_shl(32 - 2 * shift));
+    let mut px = x0.wrapping_shl(32);
+    let mut py = y0.wrapping_shl(32);
+    let mut lx = x0;
+    let mut ly = y0;
+    let mut count: u32 = 1u32 << shift;
+    while count > 0 {
+        px = px.wrapping_add(qx);
+        py = py.wrapping_add(qy);
+        qx = qx.wrapping_add(rx);
+        qy = qy.wrapping_add(ry);
+        let nx = px.wrapping_shr(32);
+        let ny = py.wrapping_shr(32);
+        line(c, lx, ly, nx, ny);
+        lx = nx;
+        ly = ny;
+        count -= 1;
+    }
+}
+
+fn get(v: &[i32], i: usize) -> i64 {
+    if i < v.len() { v[i] as i64 } else { 0 }
+}
+
+fn on_curve(v: &[bool], i: usize) -> bool {
+    if i < v.len() { v[i] } else { true }
+}
+
+/// The outline's contours drawn into `c`; points are in 26.6, already moved so the bitmap's
+/// corner is at 0. Off-curve points in a row have their midpoint between them, as in
+/// FreeType's `FT_Outline_Decompose`.
+fn contours(c: &mut Cells, xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize]) {
+    let mut first: usize = 0;
+    for &end in ends {
+        if end <= first || end > xs.len() {
+            first = end.max(first);
+            continue;
+        }
+        let last = end - 1;
+        let (sx, sy, from, to) = if on_curve(on, first) {
+            (get(xs, first), get(ys, first), first + 1, last + 1)
+        } else if on_curve(on, last) {
+            (get(xs, last), get(ys, last), first, last)
+        } else {
+            (get(xs, first).wrapping_add(get(xs, last)) / 2, get(ys, first).wrapping_add(get(ys, last)) / 2, first, last + 1)
+        };
+        // The pen and a pending control point, all in 24.8.
+        let mut px = sx.wrapping_mul(4);
+        let mut py = sy.wrapping_mul(4);
+        let mut control: Option<(i64, i64)> = None;
+        let mut i = from;
+        while i < to {
+            let qx = get(xs, i);
+            let qy = get(ys, i);
+            if on_curve(on, i) {
+                match control {
+                    Some((cx, cy)) => conic(c, px, py, cx.wrapping_mul(4), cy.wrapping_mul(4), qx.wrapping_mul(4), qy.wrapping_mul(4)),
+                    None => line(c, px, py, qx.wrapping_mul(4), qy.wrapping_mul(4)),
+                }
+                control = None;
+                px = qx.wrapping_mul(4);
+                py = qy.wrapping_mul(4);
+            } else {
+                if let Some((cx, cy)) = control {
+                    let mx = cx.wrapping_add(qx) / 2;
+                    let my = cy.wrapping_add(qy) / 2;
+                    conic(c, px, py, cx.wrapping_mul(4), cy.wrapping_mul(4), mx.wrapping_mul(4), my.wrapping_mul(4));
+                    px = mx.wrapping_mul(4);
+                    py = my.wrapping_mul(4);
+                }
+                control = Some((qx, qy));
+            }
+            i += 1;
+        }
+        match control {
+            Some((cx, cy)) => conic(c, px, py, cx.wrapping_mul(4), cy.wrapping_mul(4), sx.wrapping_mul(4), sy.wrapping_mul(4)),
+            None => line(c, px, py, sx.wrapping_mul(4), sy.wrapping_mul(4)),
+        }
+        first = end;
+    }
+}
+
+/// Glyph `glyph` drawn at `size` (1/64 pixels per em), its pen `shift` 64ths of a pixel right of
+/// a whole pixel (0 to 63).
+pub fn render(font: &Font, glyph: usize, size: u32, shift: u32) -> Bitmap {
+    let o = outline(font, glyph, scale(font, size));
+    render_outline(&o, shift)
+}
+
+/// An outline in 26.6 pixels drawn as `render` draws a glyph.
+pub fn render_outline(o: &Outline, shift: u32) -> Bitmap {
+    let mut b = draw(o, shift);
+    b.advance = o.pp2.wrapping_sub(o.pp1);
+    b
+}
+
+fn draw(o: &Outline, shift: u32) -> Bitmap {
+    // The origin at the first phantom point, then the pen's shift.
+    let shift = ((shift & 63) as i64).wrapping_sub(o.pp1.max(-1_073_741_824).min(1_073_741_824));
+    let n = o.xs.len().min(o.ys.len());
+    if n == 0 {
+        return empty();
+    }
+    // The points in 26.6, and their box.
+    let mut xs: Vec<i32> = Vec::new();
+    let mut ys: Vec<i32> = Vec::new();
+    let mut x_min: i64 = i64::MAX;
+    let mut y_min: i64 = i64::MAX;
+    let mut x_max: i64 = i64::MIN;
+    let mut y_max: i64 = i64::MIN;
+    let mut i: usize = 0;
+    while i < n {
+        let x = clamp30((o.xs[i] as i64).wrapping_add(shift));
+        let y = clamp30(o.ys[i] as i64);
+        x_min = x_min.min(x);
+        y_min = y_min.min(y);
+        x_max = x_max.max(x);
+        y_max = y_max.max(y);
+        xs.push(small(x));
+        ys.push(small(y));
+        i += 1;
+    }
+    let left = floor_div(x_min, 64);
+    let bottom = floor_div(y_min, 64);
+    let right = floor_div(x_max.wrapping_add(63), 64);
+    let top = floor_div(y_max.wrapping_add(63), 64);
+    let w = right.wrapping_sub(left);
+    let h = top.wrapping_sub(bottom);
+    if w <= 0 || h <= 0 || w > 1 << 16 || h > 1 << 16 {
+        return empty();
+    }
+    let width = w as usize;
+    let height = h as usize;
+    if width.saturating_mul(height) > MAX_PIXELS {
+        return empty();
+    }
+    // FreeType draws an outline that overlaps at 4× when it can (here: within the pixel limit).
+    let factor: usize = if o.overlap && width.saturating_mul(height) <= MAX_PIXELS / 16 { 4 } else { 1 };
+    let f = factor as i64;
+    // Move the corner to 0 (and inflate).
+    let mut k: usize = 0;
+    while k < xs.len() && k < ys.len() {
+        xs[k] = small((xs[k] as i64).wrapping_sub(left.wrapping_mul(64)).wrapping_mul(f));
+        ys[k] = small((ys[k] as i64).wrapping_sub(bottom.wrapping_mul(64)).wrapping_mul(f));
+        k += 1;
+    }
+    let cw = width * factor;
+    let ch = height * factor;
+    let cells = (cw + 1) * ch;
+    let mut c = Cells { width: cw, height: ch, cover: Vec::zeroed(cells), area: Vec::zeroed(cells) };
+    contours(&mut c, xs.as_slice(), ys.as_slice(), o.on.as_slice(), o.ends.as_slice());
+    // The sweep: a running cover along each row.
+    let mut coverage: Vec<u8> = Vec::zeroed(width * height);
+    let mut ey: usize = 0;
+    while ey < ch {
+        let row = (ch - 1 - ey) / factor;
+        let mut cover: i64 = 0;
+        let mut ex: usize = 0;
+        while ex < cw {
+            let ci = ey * (cw + 1) + ex;
+            let (cv, ar) = if ci < c.cover.len() && ci < c.area.len() { (c.cover[ci], c.area[ci]) } else { (0, 0) };
+            cover = cover.wrapping_add(cv);
+            let area = cover.wrapping_mul(512).wrapping_sub(ar);
+            let mut v = area.wrapping_shr(9);
+            if v < 0 {
+                v = !v;
+            }
+            let value: u32 = if v >= 255 { 255 } else if v >= 0 { v as u32 } else { 0 };
+            let oi = row * width + ex / factor;
+            if oi < coverage.len() {
+                if factor == 1 {
+                    coverage[oi] = value as u8;
+                } else {
+                    // `ft_smooth_overlap_spans`: a sixteenth of each, rounded, adding up to 256
+                    // at most, which is kept as 255.
+                    let sum = coverage[oi] as u32 + (value + 8) / 16;
+                    coverage[oi] = ((sum - (sum >> 8)) & 255) as u8;
+                }
+            }
+            ex += 1;
+        }
+        ey += 1;
+    }
+    Bitmap { width, height, left: small(left), top: small(top), coverage, advance: 0 }
+}
+
+fn clamp30(v: i64) -> i64 {
+    if v < -(1 << 30) { -(1 << 30) } else if v > 1 << 30 { 1 << 30 } else { v }
+}
+
+fn small(v: i64) -> i32 {
+    if v >= -(1 << 30) && v <= 1 << 30 { v as i32 } else { 0 }
+}

@@ -1,0 +1,93 @@
+# `font`: TrueType fonts, in Rattle
+
+The browser's font reader and glyph rasterizer. Untrusted font bytes go in; glyph ids, metrics,
+kerning and anti-aliased glyph bitmaps come out. The crate is `#![total]`: no panic, overflow or
+out-of-bounds index, and every function returns, on any input.
+
+```
+parse(bytes) -> Result<Font, Error>        // Error: Invalid | Unsupported
+font.glyph(code point) -> glyph id          // cmap formats 0, 4, 6 and 12
+font.metrics(glyph) -> (advance, lsb)       // hmtx, in font units
+font.kerning(left, right) -> i32            // kern format 0, in font units
+outline(font, glyph, scale) -> Outline      // glyf: simple and composite glyphs
+render(font, glyph, size, shift) -> Bitmap  // coverage bytes, as FreeType draws it unhinted
+Cache::new().glyph(font, glyph, size, shift) -> &Bitmap
+```
+
+`size` is in 1/64 pixels per em and `shift` moves the pen right by 1/64 pixels (0 to 63), so
+text can be placed at fractions of a pixel.
+
+## What is proved
+
+- Totality, for every input: no panic, no overflow, no index out of bounds, and termination.
+  A malformed font gives glyph 0, zero metrics or an empty outline, never a crash.
+- Limits that keep a hostile font cheap: at most 65,536 points in an outline, 512 components,
+  composites nested 8 deep, and 4,194,304 pixels in a bitmap. A composite glyph that includes
+  itself stops at the component limit.
+
+Five planted bugs check these proofs. The build refuses all five:
+
+- a composite glyph that includes itself, followed forever;
+- a kerning search that can stop narrowing;
+- a component's matrix applied one point past the end;
+- a line's walk from cell to cell with no bound;
+- an overlapping glyph's samples added one pixel past the bitmap.
+
+They are in `tests/planted_bugs.py`.
+
+What isn't proved is that the bitmaps are the right ones. The tests check that, against FreeType.
+
+## What it does
+
+- **Tables.** `head`, `hhea`, `maxp`, `cmap`, `hmtx`, `loca`, `glyf` and `kern`. A font with
+  CFF outlines (`OTTO`), only bitmaps, or a collection (`ttcf`) is refused as unsupported.
+- **cmap.** The best subtable: Unicode format 12, then format 4, then formats 6 and 0, then the
+  Mac Roman one.
+- **kern.** The first horizontal format 0 subtable, searched by binary search. GPOS kerning is
+  not read yet.
+- **Outlines.** Simple glyphs (flags with repeats, coordinate deltas) and composites (offsets,
+  point matching, scale, x and y scale, and 2×2 matrices, `SCALED_COMPONENT_OFFSET` and
+  `USE_MY_METRICS`).
+- **Rendering**, without hinting, by FreeType 2.13's arithmetic, so the bytes match:
+  - points scaled with `FT_MulFix`; each component scaled, then transformed, then moved by its
+    scaled offset, in the order `TT_Process_Composite_Component` uses;
+  - the outline moved so its first phantom point (box left less left side bearing) is the
+    origin; the advance is the difference of the scaled phantom points;
+  - the box floored and ceiled to whole pixels;
+  - conics cut by forward differences (`gray_render_conic`), lines walked through cells
+    (`gray_render_line`, the 64-bit version), and the sweep with the non-zero rule;
+  - a glyph whose flags say its contours overlap drawn at 4× and averaged down, as
+    `ft_smooth_raster_overlap` does (up to 262,144 pixels; a larger one is drawn at 1×).
+- **Cache.** 1,024 slots, direct mapped by glyph, size and shift.
+
+Hinting (the bytecode interpreter), variable fonts (`gvar`), CFF and color glyphs are not done.
+
+## How it is tested
+
+`glyphdump` is a small CLI over the crate. It reads a command line, then the font file, from
+stdin:
+
+```bash
+(echo "render 1024 0 65 66"; cat DejaVuSans.ttf) | bazel-bin/glyphdump/glyphdump
+```
+
+prints, per glyph, `left top width height advance` and then the coverage bytes. `metrics CP...`
+and `kern CP CP...` print what the tables say.
+
+- `tests/run_font_tests.py FONT...` checks metrics and kerning against fontTools and bitmaps
+  against FreeType (freetype-py's build, `FT_LOAD_NO_HINTING`, gray), and that a font without
+  TrueType outlines is refused. Bitmaps are drawn at 10 sizes from 8 to 96 pixels and 2 pen
+  shifts, and must match byte for byte. Each is drawn twice; the second comes from the cache.
+  On 111 TrueType fonts (the system's DejaVu, Liberation, FreeFont, Carlito, Caladea, JetBrains
+  Mono and OpenSymbol, and 54 Google Fonts families' files such as IBM Plex, Crimson Pro and
+  Geist Mono), all pass:
+  - metrics of 182,999 code points;
+  - kerning of 198,610 pairs in the 20 fonts with a `kern` table;
+  - 637,460 bitmaps, every one identical to FreeType's;
+  - the two non-TrueType fonts tried (color emoji bitmaps, and a CFF font) refused.
+- `tests/run_font_fuzz.py FONT...` mutates fonts (cut to printable ASCII, with most mutations in
+  the tables the crate reads) and draws every glyph of each. 30,000 cases: no crash, no hang
+  and no malformed output. Where FreeType also loaded every glyph (11,180 cases), every bitmap
+  matched in 9,742.
+
+Both need `pip install freetype-py fonttools numpy`.

@@ -1,0 +1,352 @@
+//! Glyph outlines from `glyf`: simple glyphs (contours of on- and off-curve points) and composite
+//! ones (other glyphs, moved and transformed), scaled as FreeType scales them.
+
+use crate::{Font, byte, i16_at, u16_at};
+use crate::scan::mul_fix;
+
+/// Contours of points: contour `k` is points `ends[k - 1]..ends[k]` (from 0 for the first).
+/// `on[i]` says whether point `i` is on the curve; two off-curve points in a row have an
+/// implied on-curve point between them.
+#[derive(Clone, Drop)]
+pub struct Outline {
+    pub xs: Vec<i32>,
+    pub ys: Vec<i32>,
+    pub on: Vec<bool>,
+    pub ends: Vec<usize>,
+    /// FreeType's phantom points: where the glyph's origin and advance fall, in the outline's
+    /// units (the left side bearing's start and end, from `hmtx`).
+    pub pp1: i64,
+    pub pp2: i64,
+    /// Whether the glyph says its contours overlap (`OVERLAP_SIMPLE` or `OVERLAP_COMPOUND`).
+    pub overlap: bool,
+}
+
+/// The most points an outline takes, the most glyphs a composite expands to, and how deep
+/// composites nest.
+pub const MAX_POINTS: usize = 65536;
+const MAX_COMPONENTS: usize = 512;
+const MAX_DEPTH: u32 = 8;
+/// Coordinates are kept within ±2^18 font units.
+const LIMIT: i64 = 1 << 18;
+
+fn clamp(v: i64) -> i64 {
+    if v < -LIMIT { -LIMIT } else if v > LIMIT { LIMIT } else { v }
+}
+
+/// What is done to a component once its points are in, as FreeType's
+/// `TT_Process_Composite_Component` does it: its matrix (16.16), if it has one, then its offset.
+#[derive(Clone, Copy, Drop)]
+struct Part {
+    matrix: bool,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    /// Whether `arg1` and `arg2` are an offset in font units (else they are points to match).
+    xy: bool,
+    /// Whether the offset is scaled by the matrix too (`SCALED_COMPONENT_OFFSET`).
+    scaled_offset: bool,
+    /// Whether the glyph's phantom points are this component's (`USE_MY_METRICS` here and on
+    /// every composite above).
+    metrics: bool,
+    arg1: i64,
+    arg2: i64,
+}
+
+fn whole() -> Part {
+    Part { matrix: false, a: 65536, b: 0, c: 0, d: 65536, xy: true, scaled_offset: false, metrics: true, arg1: 0, arg2: 0 }
+}
+
+/// A step of the walk over a glyph and its components: load `glyph`, or (`finish`) apply `part`
+/// to the points from `base` on, where the parent composite's points start at `start`.
+#[derive(Clone, Copy, Drop)]
+struct Step {
+    finish: bool,
+    glyph: usize,
+    depth: u32,
+    start: usize,
+    base: usize,
+    part: Part,
+}
+
+/// Coordinates are kept within ±2^30.
+fn clamp30(v: i64) -> i64 {
+    if v < -(1 << 30) { -(1 << 30) } else if v > 1 << 30 { 1 << 30 } else { v }
+}
+
+fn to_i32(v: i64) -> i32 {
+    let v = clamp30(v);
+    if v >= -(1 << 30) && v <= 1 << 30 { v as i32 } else { 0 }
+}
+
+fn get(v: &[i32], i: usize) -> i64 {
+    if i < v.len() { v[i] as i64 } else { 0 }
+}
+
+/// The square root of `v`, rounded down, for `0 <= v < 2^62`.
+fn isqrt(v: i64) -> i64 {
+    if v <= 0 || v >= 1 << 62 {
+        return 0;
+    }
+    let mut r: i64 = 0;
+    let mut bit: u32 = 31;
+    let mut k: u32 = 0;
+    while k < 32 {
+        let t = r | (1i64 << (bit & 31));
+        if t >= 0 && t <= 1 << 31 && t * t <= v {
+            r = t;
+        }
+        bit = bit.saturating_sub(1);
+        k += 1;
+    }
+    r
+}
+
+pub fn empty() -> Outline {
+    Outline { xs: Vec::new(), ys: Vec::new(), on: Vec::new(), ends: Vec::new(), pp1: 0, pp2: 0, overlap: false }
+}
+
+/// Glyph `glyph`'s outline, its points scaled by `scale` (16.16, FreeType's `FT_MulFix`): in
+/// 26.6 pixels for a scale from `scan::scale`, in font units for 65536. Empty for a glyph with
+/// no outline or a malformed one.
+pub fn outline(font: &Font, glyph: usize, scale: i64) -> Outline {
+    let mut out = empty();
+    let mut stack: Vec<Step> = Vec::new();
+    stack.push(Step { finish: false, glyph, depth: 0, start: 0, base: 0, part: whole() });
+    let mut budget = MAX_COMPONENTS * 2;
+    while budget > 0 {
+        budget -= 1;
+        let Some(step) = stack.pop() else {
+            return out
+        };
+        if step.finish {
+            if !finish(&step, scale, &mut out) {
+                return empty();
+            }
+            continue;
+        }
+        let base = out.xs.len();
+        if step.depth > 0 {
+            stack.push(Step { finish: true, glyph: step.glyph, depth: step.depth, start: step.start, base, part: step.part });
+        }
+        let (start, end) = font.glyph_range(step.glyph);
+        let has_data = end >= start.saturating_add(10);
+        if step.part.metrics {
+            // As `tt_loader_set_pp`: from the box's left edge, less the left side bearing.
+            let x_min = if has_data { i16_at(font.data(), start.saturating_add(2)) as i64 } else { 0 };
+            let (advance, lsb) = font.metrics(step.glyph);
+            let pp1 = x_min - lsb as i64;
+            out.pp1 = mul_fix(pp1, scale);
+            out.pp2 = mul_fix(pp1 + advance as i64, scale);
+        }
+        if !has_data {
+            continue;
+        }
+        let contours = i16_at(font.data(), start);
+        if contours >= 0 {
+            simple(font.data(), start, end, contours as usize, scale, &mut out);
+        } else if step.depth < MAX_DEPTH {
+            components(font.data(), start, end, step.depth, base, step.part.metrics, &mut out, &mut stack);
+        }
+    }
+    // Too many components.
+    empty()
+}
+
+/// Applies a component's part to its points, `step.base` on; false if it names a point that
+/// isn't there.
+fn finish(step: &Step, scale: i64, out: &mut Outline) -> bool {
+    let p = step.part;
+    let base = step.base;
+    let start = step.start;
+    if p.matrix {
+        let mut i = base;
+        while i < out.xs.len() && i < out.ys.len() {
+            let x = get(out.xs.as_slice(), i);
+            let y = get(out.ys.as_slice(), i);
+            out.xs[i] = to_i32(mul_fix(x, p.a).wrapping_add(mul_fix(y, p.c)));
+            out.ys[i] = to_i32(mul_fix(x, p.b).wrapping_add(mul_fix(y, p.d)));
+            i += 1;
+        }
+    }
+    let a1 = p.arg1;
+    let a2 = p.arg2;
+    let (dx, dy) = if p.xy {
+        if a1 == 0 && a2 == 0 {
+            return true;
+        }
+        let (mut x, mut y) = (a1, a2);
+        if p.matrix && p.scaled_offset {
+            x = mul_fix(x, isqrt(p.a.wrapping_mul(p.a).wrapping_add(p.c.wrapping_mul(p.c))));
+            y = mul_fix(y, isqrt(p.d.wrapping_mul(p.d).wrapping_add(p.b.wrapping_mul(p.b))));
+        }
+        (mul_fix(x, scale), mul_fix(y, scale))
+    } else {
+        // Point `arg1` of the components so far meets point `arg2` of this one.
+        if a1 < 0 || a2 < 0 || a1 > 65535 || a2 > 65535 || start > 1_000_000_000_000 || base > 1_000_000_000_000 {
+            return false;
+        }
+        let k = start + (a1 as usize);
+        let l = base + (a2 as usize);
+        if k >= base || l >= out.xs.len() || l >= out.ys.len() {
+            return false;
+        }
+        (get(out.xs.as_slice(), k).wrapping_sub(get(out.xs.as_slice(), l)), get(out.ys.as_slice(), k).wrapping_sub(get(out.ys.as_slice(), l)))
+    };
+    let mut i = base;
+    while i < out.xs.len() && i < out.ys.len() {
+        let x = get(out.xs.as_slice(), i);
+        let y = get(out.ys.as_slice(), i);
+        out.xs[i] = to_i32(x.wrapping_add(dx));
+        out.ys[i] = to_i32(y.wrapping_add(dy));
+        i += 1;
+    }
+    true
+}
+
+/// Adds a simple glyph's contours, scaled.
+fn simple(d: &[u8], start: usize, end: usize, contours: usize, scale: i64, out: &mut Outline) {
+    if start > 1 << 40 || contours > 65535 {
+        return;
+    }
+    let d = &d[..end.min(d.len())];
+    // The contours' last points, which must increase.
+    let mut lasts: Vec<usize> = Vec::new();
+    let mut k: usize = 0;
+    let mut count: usize = 0;
+    while k < contours {
+        let last = u16_at(d, start + 10 + 2 * k) as usize;
+        if last < count {
+            return;
+        }
+        count = last + 1;
+        lasts.push(count);
+        k += 1;
+    }
+    if count == 0 || count > MAX_POINTS - out.xs.len().min(MAX_POINTS) {
+        return;
+    }
+    let instructions = u16_at(d, start + 10 + 2 * contours) as usize;
+    let mut at = start + 12 + 2 * contours + instructions;
+    // Flags, with their repeats.
+    let mut flags: Vec<u8> = Vec::new();
+    while flags.len() < count {
+        if at >= d.len() {
+            return;
+        }
+        let f = d[at];
+        at = at.saturating_add(1);
+        if flags.len() == 0 && f & 0x40 != 0 {
+            out.overlap = true;
+        }
+        flags.push(f);
+        if f & 8 != 0 {
+            let n = byte(d, at);
+            at = at.saturating_add(1);
+            let mut r: u32 = 0;
+            while r < n && flags.len() < count {
+                flags.push(f);
+                r += 1;
+            }
+        }
+    }
+    // The coordinates, as deltas.
+    let mut xs: Vec<i64> = Vec::new();
+    let mut x: i64 = 0;
+    for &f in flags.as_slice() {
+        if f & 2 != 0 {
+            let v = byte(d, at) as i64;
+            at = at.saturating_add(1);
+            x = if f & 16 != 0 { x.wrapping_add(v) } else { x.wrapping_sub(v) };
+        } else if f & 16 == 0 {
+            x = x.wrapping_add(i16_at(d, at) as i64);
+            at = at.saturating_add(2);
+        }
+        x = clamp(x);
+        xs.push(x);
+    }
+    let mut y: i64 = 0;
+    let mut i: usize = 0;
+    let base = out.xs.len();
+    for &f in flags.as_slice() {
+        if f & 4 != 0 {
+            let v = byte(d, at) as i64;
+            at = at.saturating_add(1);
+            y = if f & 32 != 0 { y.wrapping_add(v) } else { y.wrapping_sub(v) };
+        } else if f & 32 == 0 {
+            y = y.wrapping_add(i16_at(d, at) as i64);
+            at = at.saturating_add(2);
+        }
+        y = clamp(y);
+        let px = if i < xs.len() { xs[i] } else { 0 };
+        out.xs.push(to_i32(mul_fix(px, scale)));
+        out.ys.push(to_i32(mul_fix(y, scale)));
+        out.on.push(f & 1 != 0);
+        i = i.saturating_add(1);
+    }
+    for &l in lasts.as_slice() {
+        out.ends.push(base.saturating_add(l));
+    }
+}
+
+/// Puts a composite glyph's components on `stack`, to be loaded in order; its points start at
+/// `base`.
+fn components(d: &[u8], start: usize, end: usize, depth: u32, base: usize, metrics: bool, out: &mut Outline, stack: &mut Vec<Step>) {
+    let mut found: Vec<(usize, Part)> = Vec::new();
+    if end > 1 << 40 || start > end {
+        return;
+    }
+    let mut at = start + 10;
+    let mut more = true;
+    while more && at.saturating_add(4) <= end && found.len() < MAX_COMPONENTS {
+        let flags = u16_at(d, at);
+        let g = u16_at(d, at + 2) as usize;
+        at += 4;
+        let (a1, a2) = if flags & 1 != 0 {
+            let v = (i16_at(d, at), i16_at(d, at + 2), u16_at(d, at) as i32, u16_at(d, at + 2) as i32);
+            at += 4;
+            if flags & 2 != 0 { (v.0, v.1) } else { (v.2, v.3) }
+        } else {
+            let v = (byte(d, at) as i32, byte(d, at + 1) as i32);
+            at += 2;
+            if flags & 2 != 0 { (if v.0 >= 128 { v.0 - 256 } else { v.0 }, if v.1 >= 128 { v.1 - 256 } else { v.1 }) } else { v }
+        };
+        let mut p = whole();
+        // 2.14 values, as 16.16.
+        if flags & 8 != 0 {
+            let s = i16_at(d, at) as i64 * 4;
+            at += 2;
+            p.a = s;
+            p.d = s;
+            p.matrix = true;
+        } else if flags & 0x40 != 0 {
+            p.a = i16_at(d, at) as i64 * 4;
+            p.d = i16_at(d, at + 2) as i64 * 4;
+            at += 4;
+            p.matrix = true;
+        } else if flags & 0x80 != 0 {
+            p.a = i16_at(d, at) as i64 * 4;
+            p.b = i16_at(d, at + 2) as i64 * 4;
+            p.c = i16_at(d, at + 4) as i64 * 4;
+            p.d = i16_at(d, at + 6) as i64 * 4;
+            at += 8;
+            p.matrix = true;
+        }
+        p.xy = flags & 2 != 0;
+        p.scaled_offset = flags & 0x800 != 0;
+        p.metrics = metrics && flags & 0x200 != 0;
+        if depth == 0 && found.len() == 0 && flags & 0x400 != 0 {
+            out.overlap = true;
+        }
+        p.arg1 = a1 as i64;
+        p.arg2 = a2 as i64;
+        found.push((g, p));
+        more = flags & 0x20 != 0;
+    }
+    let mut k = found.len();
+    while k > 0 {
+        k -= 1;
+        let (g, p) = found[k];
+        stack.push(Step { finish: false, glyph: g, depth: depth.saturating_add(1), start: base, base: 0, part: p });
+    }
+}

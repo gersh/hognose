@@ -1,0 +1,153 @@
+//! `glyphdump COMMAND < INPUT`, for the font tests. The input is one line of words, then a font
+//! file's bytes. The first word says what to print:
+//! - `metrics CP...`: the font's units per em, ascender, descender, line gap and glyph count,
+//!   then for each code point, its glyph, advance and left side bearing in font units;
+//! - `kern CP CP ...`: the kerning of each pair of code points, in font units;
+//! - `render SIZE SHIFT CP...` and `glyphs SIZE SHIFT G...`: each code point's (or glyph's)
+//!   bitmap at SIZE 64ths of a pixel per em, the pen SHIFT 64ths right: a line with its left,
+//!   top, width, height and advance (in 64ths), then its coverage bytes.
+//!
+//! A font that can't be read gives `error invalid` or `error unsupported`.
+
+#![never_panics]
+
+use font::{Cache, Error, Font, parse};
+
+ghost { from Rattle.cli.specs.Filter use Exits, OnCourse };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+
+fn main() -> u8
+    always io { Own (OnCourse specs.Anything) io.log }
+    ensures io { Exits (λ input output. (result ≡ 0) × specs.Anything input output) (all_calls io.log) result }
+{
+    let Some(input) = cli::read_input() else {
+        return cli::CALL_FAILED
+    };
+    cli::write_output(&run(&input))
+}
+
+/// The input's first line as words, each a number (or 0) after the first, and where the font
+/// starts.
+#[total]
+fn header(input: &[u8]) -> (Vec<u8>, Vec<u64>, usize) {
+    let mut word: Vec<u8> = Vec::new();
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < input.len() && input[i] != b' ' && input[i] != b'\n' {
+        word.push(input[i]);
+        i += 1;
+    }
+    let mut current: u64 = 0;
+    let mut digits = false;
+    while i < input.len() && input[i] != b'\n' {
+        let c = input[i];
+        if c >= b'0' && c <= b'9' {
+            current = current.saturating_mul(10).saturating_add((c - b'0') as u64);
+            digits = true;
+        } else if digits {
+            numbers.push(current);
+            current = 0;
+            digits = false;
+        }
+        i += 1;
+    }
+    if digits {
+        numbers.push(current);
+    }
+    (word, numbers, i.saturating_add(1))
+}
+
+#[total]
+fn run(input: &[u8]) -> Vec<u8> {
+    let (word, numbers, start) = header(input);
+    let bytes = if start < input.len() { input[start..].to_vec() } else { Vec::new() };
+    let font = match parse(bytes) {
+        Ok(f) => f,
+        Err(Error::Invalid) => return b"error invalid\n".to_vec(),
+        Err(Error::Unsupported) => return b"error unsupported\n".to_vec(),
+    };
+    let mut out = Vec::new();
+    let n = numbers.as_slice();
+    if word.as_slice() == b"metrics" {
+        number(&mut out, font.units_per_em as i64);
+        number(&mut out, font.ascender as i64);
+        number(&mut out, font.descender as i64);
+        number(&mut out, font.line_gap as i64);
+        number(&mut out, font.glyphs.min(1_000_000) as i64);
+        out.push(b'\n');
+        for &cp in n {
+            let g = font.glyph(small(cp));
+            let (adv, lsb) = font.metrics(g);
+            number(&mut out, cp.min(1_000_000_000_000) as i64);
+            number(&mut out, g.min(1_000_000_000_000) as i64);
+            number(&mut out, adv as i64);
+            number(&mut out, lsb as i64);
+            out.push(b'\n');
+        }
+    } else if word.as_slice() == b"kern" {
+        let mut k: usize = 0;
+        while k < n.len().saturating_sub(1) {
+            let a = font.glyph(small(n[k]));
+            let b = font.glyph(small(n[k + 1]));
+            number(&mut out, font.kerning(a, b) as i64);
+            out.push(b'\n');
+            k += 2;
+        }
+    } else if (word.as_slice() == b"render" || word.as_slice() == b"glyphs") && n.len() >= 2 {
+        let size = small(n[0]);
+        let shift = small(n[1]);
+        let by_glyph = word.as_slice() == b"glyphs";
+        let mut cache = Cache::new();
+        for &v in &n[2..] {
+            let g = if by_glyph { v.min(1_000_000) as usize } else { font.glyph(small(v)) };
+            draw(&mut out, &mut cache, &font, g, size, shift);
+        }
+    } else {
+        return b"error usage\n".to_vec();
+    }
+    out
+}
+
+#[total]
+fn draw(out: &mut Vec<u8>, cache: &mut Cache, font: &Font, g: usize, size: u32, shift: u32) {
+    let b = cache.glyph(font, g, size, shift);
+    number(out, b.left as i64);
+    number(out, b.top as i64);
+    number(out, b.width.min(1_000_000_000_000) as i64);
+    number(out, b.height.min(1_000_000_000_000) as i64);
+    number(out, b.advance);
+    out.push(b'\n');
+    out.extend_from_slice(b.coverage.as_slice());
+}
+
+#[total]
+fn small(v: u64) -> u32 {
+    if v < 1 << 31 { v as u32 } else { 0 }
+}
+
+/// `v` in decimal, then a space.
+#[total]
+fn number(out: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(b'-');
+    }
+    let mut m: u64 = if v < 0 { (0 - v.max(-1_000_000_000_000)) as u64 } else { v as u64 };
+    let mut digits: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < 20 {
+        digits.push(b'0' + (m % 10) as u8);
+        m /= 10;
+        k += 1;
+        if m == 0 {
+            break;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        if i < digits.len() {
+            out.push(digits[i]);
+        }
+    }
+    out.push(b' ');
+}

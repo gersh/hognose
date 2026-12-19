@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Checks the `font` crate (through `glyphdump`) against fontTools and FreeType.
+
+For each font given:
+- metrics: every code point in the font's best Unicode cmap gets the same glyph, advance and
+  left side bearing as fontTools reads, and the header values match;
+- kerning: every pair in the font's `kern` table, and as many pairs that aren't, give the same
+  value as fontTools reads;
+- rendering: glyphs (printable ASCII and Latin-1, and a spread of the rest) at several pixel
+  sizes and pen shifts, against FreeType without hinting (`FT_LOAD_NO_HINTING`, gray). Both
+  bitmaps are placed by their own left and top, and compared pixel by pixel. A glyph passes if
+  no pixel differs by more than TOLERANCE levels of 255 (0: the crate follows FreeType's
+  arithmetic, so every byte should match), and the advance matches.
+
+A font without TrueType outlines (CFF, or bitmaps only) must be refused as unsupported.
+FreeType is freetype-py's bundled build (2.13.2 when this was written).
+
+Usage: run_font_tests.py FONT.ttf... [--binary PATH] [--glyphs N] [-v]
+"""
+import os, random, subprocess, sys
+
+import freetype
+import numpy as np
+from fontTools.ttLib import TTFont
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BINARY = os.path.join(HERE, "..", "bazel-bin", "glyphdump", "glyphdump")
+SIZES = [8, 11, 12, 13, 16, 20, 24, 32, 48, 96]
+TOLERANCE = 0
+
+
+def arg(name, default):
+    if name in sys.argv:
+        return sys.argv[sys.argv.index(name) + 1]
+    return default
+
+
+def dump(binary, words, font_bytes):
+    line = " ".join(str(w) for w in words).encode() + b"\n"
+    return subprocess.run([binary], input=line + font_bytes, capture_output=True, timeout=600).stdout
+
+
+def check_metrics(binary, path, data, tt):
+    cmap = tt.getBestCmap() or {}
+    order = tt.getGlyphOrder()
+    ids = {name: i for i, name in enumerate(order)}
+    cps = sorted(cmap)
+    out = dump(binary, ["metrics"] + cps, data).decode().split("\n")
+    head = [int(v) for v in out[0].split()]
+    want = [tt["head"].unitsPerEm, tt["hhea"].ascent, tt["hhea"].descent, tt["hhea"].lineGap, tt["maxp"].numGlyphs]
+    bad = 0
+    if head != want:
+        print(f"FAIL  {path}: header {head}, want {want}")
+        bad += 1
+    hmtx = tt["hmtx"].metrics
+    for cp, line in zip(cps, out[1:]):
+        _, g, adv, lsb = (int(v) for v in line.split())
+        name = cmap[cp]
+        wg = ids[name]
+        wadv, wlsb = hmtx[name]
+        if (g, adv, lsb) != (wg, wadv, wlsb):
+            bad += 1
+            if bad < 10:
+                print(f"FAIL  {path}: U+{cp:04X} gives glyph {g} ({adv}, {lsb}), want {wg} ({wadv}, {wlsb})")
+    # Code points not in the font map to glyph 0.
+    missing = [cp for cp in (0x1, 0xFFFE, 0x10FFFD, 0xE01EF) if cp not in cmap]
+    out2 = dump(binary, ["metrics"] + missing, data).decode().split("\n")[1:]
+    for cp, line in zip(missing, out2):
+        if int(line.split()[1]) != 0:
+            bad += 1
+            print(f"FAIL  {path}: U+{cp:04X} is not in the font but gives glyph {line.split()[1]}")
+    print(f"{'ok   ' if bad == 0 else 'FAIL '} {os.path.basename(path)}: metrics of {len(cps)} code points")
+    return bad == 0
+
+
+def check_kerning(binary, path, data, tt, rng):
+    if "kern" not in tt:
+        return True
+    cmap = tt.getBestCmap() or {}
+    by_name = {}
+    for cp, name in sorted(cmap.items()):
+        by_name.setdefault(name, cp)
+    table = {}
+    for sub in tt["kern"].kernTables:
+        if getattr(sub, "format", None) == 0 and sub.coverage & 1:
+            table = sub.kernTable
+            break
+    pairs = [(by_name[a], by_name[b], v) for (a, b), v in table.items() if a in by_name and b in by_name]
+    cps = list(by_name.values())
+    for _ in range(len(pairs) + 100):
+        a, b = rng.choice(cps), rng.choice(cps)
+        pairs.append((a, b, table.get((cmap[a], cmap[b]), 0)))
+    out = dump(binary, ["kern"] + [x for a, b, _ in pairs for x in (a, b)], data).decode().split()
+    bad = sum(1 for (a, b, v), got in zip(pairs, out) if int(got) != v)
+    if len(out) != len(pairs):
+        bad += 1
+    print(f"{'ok   ' if bad == 0 else 'FAIL '} {os.path.basename(path)}: kerning of {len(pairs)} pairs ({bad} wrong)")
+    return bad == 0
+
+
+def freetype_glyph(face, g, size, shift):
+    face.set_pixel_sizes(size, size)
+    face.set_transform(freetype.Matrix(65536, 0, 0, 65536), freetype.Vector(shift, 0))
+    face.load_glyph(g, freetype.FT_LOAD_NO_HINTING | freetype.FT_LOAD_RENDER)
+    s = face.glyph
+    b = s.bitmap
+    a = np.array(b.buffer, dtype=np.int32).reshape(b.rows, b.pitch)[:, :b.width] if b.rows else np.zeros((0, 0), np.int32)
+    return s.bitmap_left, s.bitmap_top, a, s.advance.x
+
+
+def parse_glyphs(out, count):
+    res = []
+    at = 0
+    for _ in range(count):
+        nl = out.index(b"\n", at)
+        left, top, w, h, adv = (int(v) for v in out[at:nl].split())
+        at = nl + 1
+        a = np.frombuffer(out[at:at + w * h], np.uint8).reshape(h, w).astype(np.int32) if w and h else np.zeros((0, 0), np.int32)
+        at += w * h
+        res.append((left, top, a, adv))
+    return res
+
+
+def compare(ours, theirs):
+    """The largest difference of the two bitmaps, each placed by its left and top."""
+    (l1, t1, a1), (l2, t2, a2) = ours, theirs
+    if a1.size == 0 and a2.size == 0:
+        return 0
+    boxes = [(l, t, a) for l, t, a in ((l1, t1, a1), (l2, t2, a2)) if a.size]
+    left = min(l for l, _, _ in boxes)
+    top = max(t for _, t, _ in boxes)
+    right = max(l + a.shape[1] for l, _, a in boxes)
+    bottom = min(t - a.shape[0] for _, t, a in boxes)
+    canvas = []
+    for l, t, a in ((l1, t1, a1), (l2, t2, a2)):
+        c = np.zeros((top - bottom, right - left), np.int32)
+        if a.size:
+            c[top - t:top - t + a.shape[0], l - left:l - left + a.shape[1]] = a
+        canvas.append(c)
+    return int(np.abs(canvas[0] - canvas[1]).max())
+
+
+def check_rendering(binary, path, data, tt, count, rng, verbose):
+    face = freetype.Face(path)
+    n = tt["maxp"].numGlyphs
+    cmap = tt.getBestCmap() or {}
+    ids = {name: i for i, name in enumerate(tt.getGlyphOrder())}
+    glyphs = sorted({ids[cmap[cp]] for cp in list(range(0x20, 0x7F)) + list(range(0xA0, 0x100)) if cp in cmap})
+    rest = [g for g in range(n) if g not in set(glyphs)]
+    glyphs += rng.sample(rest, min(count, len(rest)))
+    total = exact = within = 0
+    worst = (0, None)
+    diffs = []
+    for size in SIZES:
+        for shift in (0, 21):
+            # Each glyph twice: the second comes from glyphdump's cache, and must be the same.
+            out = dump(binary, ["glyphs", size * 64, shift] + glyphs + glyphs, data)
+            ours = parse_glyphs(out, 2 * len(glyphs))
+            for (l, t, a, adv), (l2, t2, a2, adv2) in zip(ours, ours[len(glyphs):]):
+                if (l, t, adv) != (l2, t2, adv2) or not np.array_equal(a, a2):
+                    print(f"FAIL  {os.path.basename(path)}: a cached glyph differs at {size}px")
+                    return False
+            ours = ours[:len(glyphs)]
+            for g, (l, t, a, adv) in zip(glyphs, ours):
+                fl, ft, fa, fadv = freetype_glyph(face, g, size, shift)
+                d = compare((l, t, a), (fl, ft, fa))
+                total += 1
+                diffs.append(d)
+                exact += d == 0
+                ok = d <= TOLERANCE and adv == fadv
+                within += ok
+                if d > worst[0] or adv != fadv:
+                    worst = max(worst, (d if adv == fadv else 999, (g, size, shift, adv, fadv)))
+                if not ok and verbose:
+                    print(f"      glyph {g} at {size}px shift {shift}: differs by {d}, advance {adv} vs {fadv}")
+    d = np.array(diffs)
+    print(f"{'ok   ' if within == total else 'FAIL '} {os.path.basename(path)}: {total} bitmaps ({len(glyphs)} glyphs x {len(SIZES)} sizes x 2 shifts): "
+          f"{exact} identical, {within} within {TOLERANCE}; 99th percentile of the largest difference {int(np.percentile(d, 99))}, worst {worst}")
+    return within == total
+
+
+def main():
+    paths = [a for a in sys.argv[1:] if a.endswith((".ttf", ".otf"))]
+    binary = arg("--binary", BINARY)
+    count = int(arg("--glyphs", "200"))
+    verbose = "-v" in sys.argv
+    rng = random.Random(1)
+    ok = True
+    for path in paths:
+        data = open(path, "rb").read()
+        tt = TTFont(path)
+        refused = dump(binary, ["metrics"], data).decode()
+        if refused.startswith("error"):
+            # Only a font without TrueType outlines may be refused.
+            fine = "glyf" not in tt and refused.strip() == "error unsupported"
+            print(f"{'ok   ' if fine else 'FAIL '} {os.path.basename(path)}: refused ({refused.strip()}), tables {sorted(t for t in tt.keys() if t != 'GlyphOrder')[:6]}...")
+            ok &= fine
+            continue
+        ok &= check_metrics(binary, path, data, tt)
+        ok &= check_kerning(binary, path, data, tt, rng)
+        ok &= check_rendering(binary, path, data, tt, count, rng, verbose)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
