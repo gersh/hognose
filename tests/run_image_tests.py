@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Decodes image files with `imgdump` and compares each pixel with Pillow's.
 
-Each file passes if both decoders give the same RGBA pixels, or both refuse it. PNG files named
+Each file passes if both decoders give the same RGBA pixels (fully transparent pixels count as
+the same whatever their color), or both refuse it. PNG files named
 `x...` (PngSuite's corrupt files) pass if they are refused. Files in a `crashers` directory (libpng's crash tests) pass if `imgdump` gives any answer without crashing. Pillow's result
 is brought to 8-bit RGBA the way this crate does it: 16-bit samples keep their high byte, and a
 `tRNS` color becomes transparent. Files named in the expected-differences list below are reported
@@ -18,7 +19,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 
 # Files where this crate and Pillow differ on purpose.
-EXPECTED = {}
+EXPECTED = {
+    # A 32x32 screen whose frame is past the pixel limit. Pillow refuses the file as a
+    # decompression bomb; this crate leaves the frame out and shows the empty 32x32 canvas.
+    "decompression_bomb.gif": "a frame past the pixel limit: an empty canvas here, refused by Pillow",
+}
 
 
 def png_depth(path):
@@ -61,6 +66,13 @@ def reference(path):
         return w, h, np.stack([g, g, g, alpha], axis=-1).tobytes()
     rgba = im.convert("RGBA")
     return w, h, rgba.tobytes()
+
+
+def clear_transparent(rgba):
+    """RGBA bytes with fully transparent pixels made (0, 0, 0, 0): their color is never seen."""
+    a = np.frombuffer(rgba, np.uint8).reshape(-1, 4).copy()
+    a[a[:, 3] == 0] = 0
+    return a.tobytes()
 
 
 def ours(binary, path):
@@ -113,9 +125,9 @@ def main():
             ok, note = False, f"we refuse ({why}), Pillow decodes"
         elif got[:2] != want[:2]:
             ok, note = False, f"size {got[:2]} vs {want[:2]}"
-        elif got[2] != want[2]:
-            a = np.frombuffer(got[2], np.uint8).astype(int)
-            b = np.frombuffer(want[2], np.uint8).astype(int)
+        elif clear_transparent(got[2]) != clear_transparent(want[2]):
+            a = np.frombuffer(clear_transparent(got[2]), np.uint8).astype(int)
+            b = np.frombuffer(clear_transparent(want[2]), np.uint8).astype(int)
             if len(a) != len(b):
                 ok, note = False, f"{len(a)} bytes vs {len(b)}"
             else:

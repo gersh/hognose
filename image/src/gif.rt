@@ -1,8 +1,182 @@
-//! Not yet.
+//! GIF (87a and 89a): the first frame, on a canvas of the logical screen's size (transparent where
+//! the frame doesn't cover it), with its local or global color table, interlacing, and the
+//! transparent color from the graphic control extension before it. A file cut short shows as much
+//! as it has. Animation is not played.
 
-use crate::{Error, Image};
+use crate::{Error, Image, at, fits, image, le16, put};
 
-pub fn decode(_bytes: &[u8]) -> Result<Image, Error>
+/// The most codes in the LZW table (12-bit codes).
+const MAX_CODES: usize = 4096;
+
+/// The image data's sub-blocks from `i`, joined; and where they end.
+fn sub_blocks(b: &[u8], from: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut i = from;
+    while i < b.len() {
+        let n = b[i] as usize;
+        i += 1;
+        if n == 0 {
+            break;
+        }
+        let end = if n < b.len() - i { i + n } else { b.len() };
+        out.extend_from_slice(&b[i..end]);
+        i = end;
+    }
+    (out, i)
+}
+
+/// Skips sub-blocks from `i`, and gives where they end.
+fn skip_blocks(b: &[u8], from: usize) -> usize
+    ensures { from ≤ result }
+{
+    let mut i = from;
+    while i < b.len() {
+        let n = b[i] as usize;
+        i += 1;
+        if n == 0 {
+            break;
+        }
+        i = if n < b.len() - i { i + n } else { b.len() };
+    }
+    i
+}
+
+/// Decodes LZW `data` with `min` bits a code into `out`'s color indices, until `out` is full,
+/// the end code, or the data runs out. Gives how many indices it wrote.
+fn lzw(data: &[u8], min: usize, out: &mut [u16]) -> usize {
+    if min < 1 || min > 11 {
+        return 0;
+    }
+    let clear = 1usize << min;
+    if clear > 2048 {
+        return 0;
+    }
+    let end = clear + 1;
+    let mut prefix: Vec<u16> = Vec::zeroed(MAX_CODES);
+    let mut suffix: Vec<u16> = Vec::zeroed(MAX_CODES);
+    let mut first: Vec<u16> = Vec::zeroed(MAX_CODES);
+    let mut stack: Vec<u16> = Vec::zeroed(MAX_CODES);
+    let mut k: usize = 0;
+    while k < clear && k < MAX_CODES {
+        put16(suffix.as_mut_slice(), k, k as u16);
+        put16(first.as_mut_slice(), k, k as u16);
+        k += 1;
+    }
+    let mut size = min + 1;
+    let mut next = end + 1;
+    let mut previous: usize = MAX_CODES;
+    let mut written: usize = 0;
+    let mut bits: u32 = 0;
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while written < out.len() {
+        // Take the next code, the lowest bits first.
+        while count < size && i < data.len() {
+            bits |= (data[i] as u32) << (count as u32 & 31);
+            count += 8;
+            i += 1;
+        }
+        if count < size {
+            break;
+        }
+        let code = (bits & (1u32 << (size as u32 & 31)).wrapping_sub(1)) as usize;
+        bits = if size < 32 { bits >> (size as u32) } else { 0 };
+        count -= size;
+        if code == clear {
+            size = min + 1;
+            next = end + 1;
+            previous = MAX_CODES;
+            continue;
+        }
+        if code == end {
+            break;
+        }
+        if previous >= MAX_CODES {
+            // The first code after a clear is a single color.
+            if code >= clear {
+                break;
+            }
+            put16(out, written, code as u16);
+            written += 1;
+            previous = code;
+            continue;
+        }
+        let known = code < next;
+        if !known && code != next {
+            break;
+        }
+        // The string for `code`, or for the previous code and its first byte again.
+        let start = if known { code } else { previous };
+        let mut depth: usize = 0;
+        if !known {
+            put16(stack.as_mut_slice(), 0, at16(first.as_slice(), previous));
+            depth = 1;
+        }
+        let mut c = start;
+        let mut guard: usize = 0;
+        while guard < MAX_CODES {
+            put16(stack.as_mut_slice(), depth, at16(suffix.as_slice(), c));
+            depth += 1;
+            if c < clear || c >= MAX_CODES {
+                break;
+            }
+            c = if c < prefix.len() { prefix[c] as usize } else { 0 };
+            guard += 1;
+        }
+        // The stack holds the string backwards.
+        while depth > 0 && written < out.len() {
+            depth -= 1;
+            put16(out, written, at16(stack.as_slice(), depth));
+            written += 1;
+        }
+        if next < MAX_CODES {
+            if next < prefix.len() {
+                prefix[next] = previous as u16;
+            }
+            let head = at16(first.as_slice(), previous);
+            let tail = if known { at16(first.as_slice(), code) } else { head };
+            put16(suffix.as_mut_slice(), next, tail);
+            put16(first.as_mut_slice(), next, head);
+            next += 1;
+            if next == (1usize << (size as u32 & 31)) && size < 12 {
+                size += 1;
+            }
+        }
+        previous = code;
+    }
+    written
+}
+
+/// Entry `i` of `b`, or 0 past its end.
+fn at16(b: &[u16], i: usize) -> u16 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+/// Sets entry `i` of `b`, if there is one.
+fn put16(b: &mut [u16], i: usize, v: u16) {
+    if i < b.len() {
+        b[i] = v;
+    }
+}
+
+/// The row of the frame that the `n`th row of interlaced data is.
+fn interlaced_row(n: usize, height: usize) -> usize {
+    let a = height.saturating_add(7) / 8;
+    let b = height.saturating_add(3) / 8;
+    let c = height.saturating_add(1) / 4;
+    if n < a {
+        n * 8
+    } else if n < a + b {
+        (n - a) * 8 + 4
+    } else if n < a + b + c {
+        (n - a - b) * 4 + 2
+    } else {
+        (n - a - b - c).saturating_mul(2).saturating_add(1)
+    }
+}
+
+/// Decodes a GIF file's first frame.
+pub fn decode(bytes: &[u8]) -> Result<Image, Error>
     ensures {
         elim result [
           | Ok im ↦ (0 < im.width) × (0 < im.height) × (im.width * im.height ≤ types.MAX_PIXELS) × (length im.rgba ≡ im.width * im.height * 4)
@@ -10,5 +184,102 @@ pub fn decode(_bytes: &[u8]) -> Result<Image, Error>
         ]
     }
 {
-    Err(Error::Unsupported)
+    if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Err(Error::Unknown);
+    }
+    let mut width = le16(bytes, 6);
+    let mut height = le16(bytes, 8);
+    let flags = at(bytes, 10);
+    let mut i: usize = 13;
+    let mut global: &[u8] = &bytes[0..0];
+    if flags & 0x80 != 0 {
+        let n = 3usize << ((flags & 7) as usize + 1);
+        if n > bytes.len() - i {
+            return Err(Error::Invalid);
+        }
+        global = &bytes[i..i + n];
+        i += n;
+    }
+    let mut transparent: usize = 256;
+    while i < bytes.len() {
+        let kind = bytes[i];
+        i += 1;
+        if kind == 0x21 {
+            let label = at(bytes, i);
+            if label == 0xf9 && at(bytes, i.saturating_add(1)) >= 4 {
+                let packed = at(bytes, i.saturating_add(2));
+                transparent = if packed & 1 == 1 { at(bytes, i.saturating_add(5)) as usize } else { 256 };
+            }
+            i = skip_blocks(bytes, i.saturating_add(1));
+        } else if kind == 0x2c {
+            if bytes.len() - i < 9 {
+                return Err(Error::Invalid);
+            }
+            let left = le16(bytes, i);
+            let top = le16(bytes, i + 2);
+            let w = le16(bytes, i + 4);
+            let h = le16(bytes, i + 6);
+            let packed = bytes[i + 8];
+            i += 9;
+            let mut table = global;
+            if packed & 0x80 != 0 {
+                let n = 3usize << ((packed & 7) as usize + 1);
+                if n > bytes.len() - i {
+                    return Err(Error::Invalid);
+                }
+                table = &bytes[i..i + n];
+                i += n;
+            }
+            if width == 0 || height == 0 {
+                width = left.saturating_add(w);
+                height = top.saturating_add(h);
+            }
+            if !fits(width, height) {
+                return Err(Error::TooLarge);
+            }
+            // A frame of no pixels, or too many, leaves the canvas empty.
+            let frame = if fits(w, h) { w * h } else { 0 };
+            let rows = if frame > 0 { h } else { 0 };
+            let min = at(bytes, i) as usize;
+            let (data, _) = sub_blocks(bytes, i.saturating_add(1));
+            let mut indices: Vec<u16> = Vec::zeroed(frame);
+            let got = lzw(data.as_slice(), min, indices.as_mut_slice());
+            let mut rgba = Vec::zeroed(width * height * 4);
+            let interlace = packed & 0x40 != 0;
+            let mut n: usize = 0;
+            while n < rows {
+                let row = if interlace { interlaced_row(n, h) } else { n };
+                let y = top.saturating_add(row);
+                let mut x: usize = 0;
+                while x < w {
+                    let k = n.saturating_mul(w).saturating_add(x);
+                    let cx = left.saturating_add(x);
+                    if k < got && y < height && cx < width {
+                        let c = at16(indices.as_slice(), k) as usize;
+                        if c != transparent {
+                            let o = y.saturating_mul(width).saturating_add(cx).saturating_mul(4);
+                            let p = c.saturating_mul(3);
+                            let (r, g, b) = if p.saturating_add(2) < table.len() {
+                                (at(table, p), at(table, p.saturating_add(1)), at(table, p.saturating_add(2)))
+                            } else {
+                                (0, 0, 0)
+                            };
+                            put(rgba.as_mut_slice(), o, r);
+                            put(rgba.as_mut_slice(), o.saturating_add(1), g);
+                            put(rgba.as_mut_slice(), o.saturating_add(2), b);
+                            put(rgba.as_mut_slice(), o.saturating_add(3), 255);
+                        }
+                    }
+                    x += 1;
+                }
+                n += 1;
+            }
+            return image(width, height, rgba);
+        } else if kind == 0x3b {
+            break;
+        } else {
+            return Err(Error::Invalid);
+        }
+    }
+    Err(Error::Invalid)
 }
