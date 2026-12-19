@@ -102,6 +102,16 @@ BUGS = [
      "if g.locals < g.params || g.locals > ns || nfp > ns - g.locals {",
      "if g.locals < g.params || nfp > ns - g.locals {",
      "//wasm"),
+    ("a WASI write into the program's memory doesn't check its end",
+     "wasi/src/lib.rt",
+     "    if at > len || n > len - at {\n        return false;\n    }\n    let mut k: usize = 0;\n    while k < bytes.len() {\n        let i = at as usize + k;\n        if i < mem.len() {",
+     "    if at > len || n > len - at {\n        return false;\n    }\n    let mut k: usize = 0;\n    while k < bytes.len() {\n        let i = at as usize + k;\n        if i <= mem.len() {",
+     "//wasi"),
+    ("a WASI path loop may not move past a `/` (it may not end)",
+     "wasi/src/lib.rt",
+     "        i = j + 1;\n    }\n    Some(out)",
+     "        i = j;\n    }\n    Some(out)",
+     "//wasi"),
 ]
 
 

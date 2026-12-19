@@ -52,6 +52,7 @@ whose build fails unless the proofs check.
 | Networking: `http:`, `file:`, and `https:` through a `curl` helper | `net` | never panics | 34 loopback cases |
 | The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
 | WebAssembly 2.0 decoder, validator and interpreter (no SIMD), the sandbox for JavaScript | `wasm` | total; the interpreter always returns within its fuel | spec tests: 3,438/3,438 binary modules, 25,241/25,241 run checks; 83,500 fuzz cases agree with wasm-tools, 7,483 random modules run the same as on wasmtime |
+| WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
@@ -195,9 +196,10 @@ help.
   [JS_PLAN.md](JS_PLAN.md). Done so far:
   - QuickJS-ng builds for Wasm, and the speed is measured (W0);
   - the decoder and validator, [`wasm`](wasm/README.md) (W1);
-  - the interpreter, in the same crate (W2).
+  - the interpreter, in the same crate (W2);
+  - the WASI calls, [`wasi`](wasi/README.md), so QuickJS-ng runs on it: `jsrun` (W3).
 
-  Next are the WASI calls QuickJS needs, and running QuickJS (W3).
+  Next are DOM bindings, so page scripts can see and change the page (W4).
 - **Images**, with decoders proved not to crash, drawn as terminal graphics.
 - **Forms**: today, inputs are shown but can't be filled in.
 - **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings

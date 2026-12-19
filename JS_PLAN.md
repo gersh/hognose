@@ -128,6 +128,30 @@ engine runs inside it.
 - **Not done yet:** a host function can't call back into WebAssembly, and QuickJS can't run until
   W3 gives it its WASI imports.
 
+## W3 results
+
+- **QuickJS-ng runs on the verified interpreter.** `jsrun qjs.wasm hello.js -- hello.js` prints
+  what it should, in 56 ms for startup.
+- **The [`wasi`](wasi/README.md) crate** answers the 25 WASI calls QuickJS imports, over an
+  in-memory world: arguments, a read-only file system, standard input as bytes, collected output,
+  a virtual clock and a seeded random generator. There is no way out of it. It is `#![total]`,
+  with no assumptions; two planted bugs (a write past the program's memory, a path loop that
+  doesn't move on) were refused.
+- **Tests.**
+  - QuickJS-ng's own tests: 101 of 113 pass on `jsrun`, natively and on wasmtime. `jsrun` agrees
+    with wasmtime on 112. The 11 that fail fail the same way under wasmtime (the WebAssembly
+    build has no threads, workers or host files). The odd one out passes on `jsrun` and natively,
+    and fails under wasmtime because its stack is smaller.
+  - test262 (26,267 tests of built-ins and language): 25,195 pass on `jsrun` and 25,183 natively,
+    and 26,255 give the same result on both. The 12 others are one case, `import('')`, where the
+    WebAssembly build itself differs.
+- **Speed.** 5.9–6.5 ns per WebAssembly instruction, close to W2, which comes to 81–173× native
+  QuickJS-ng on real work: worse than W0's ~60× estimate. Startup is 56 ms. A menu script is fine; a heavy app is slow.
+  Tuning the interpreter is the next lever (fusing common instruction pairs, a faster path for
+  locals, dropping checks that validation makes redundant once that can be proved).
+- **Not done yet:** a host function can't call back into WebAssembly, which the DOM bindings of W4
+  will need, and nothing yet ties QuickJS to the browser.
+
 ## Phases
 
 Each phase ends with a check-in, as the browser phases did.
