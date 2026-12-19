@@ -8,8 +8,9 @@
 #     export HOGNOSE_HELPER=DIR        # the directory it prints
 #
 # It makes two named pipes in DIR (by default a private directory under $XDG_RUNTIME_DIR or
-# /tmp). For each request, `browse` writes one URL and a newline to DIR/request, and reads the
-# raw HTTP/1.1 response from DIR/response: curl only makes the TLS connection, and `browse`'s
+# /tmp). For each request, `browse` writes one line to DIR/request: the URL, then, if the request
+# has cookies, a tab and the Cookie header's value. It reads the raw HTTP/1.1 response from
+# DIR/response: curl only makes the TLS connection, and `browse`'s
 # own verified parser reads the status, headers, chunked body and redirects. Serve one browser
 # at a time.
 set -eu
@@ -22,8 +23,16 @@ for p in request response; do
 done
 echo "$dir"
 
+tab=$(printf '\t')
 while :; do
-    IFS= read -r url < "$dir/request" || continue
+    IFS= read -r line < "$dir/request" || continue
+    url=${line%%"$tab"*}
+    cookie=
+    case $line in
+        *"$tab"*) cookie=${line#*"$tab"} ;;
+    esac
+    set --
+    [ -n "$cookie" ] && set -- -H "Cookie: $cookie"
     case $url in
         https://*) ;;
         *) printf 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n' > "$dir/response"; continue ;;
@@ -33,6 +42,6 @@ while :; do
     curl --silent --show-error --include --raw --http1.1 --suppress-connect-headers \
         --max-time 30 --max-filesize 33554432 --proto =https \
         -H 'User-Agent: hognose/0.1' -H 'Accept: text/html, text/plain;q=0.9, */*;q=0.5' \
-        -H 'Accept-Encoding: identity' \
+        -H 'Accept-Encoding: identity' "$@" \
         --url "$url" > "$dir/response" 2>/dev/null || true
 done

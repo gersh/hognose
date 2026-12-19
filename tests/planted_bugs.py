@@ -142,8 +142,32 @@ BUGS = [
      "let x = if e.x < 0x0800_0000 { e.x as u64 } else { 0 };",
      "let x = e.x as u64;",
      "//jsdom"),
+    ("a cookie is sent without matching the request's host",
+     "cookie/src/lib.rt",
+     "    if !domain_match(c.domain.as_slice(), r.host.as_slice(), c.host_only) {\n        return false;\n    }\n    if !path_match(c.path",
+     "    if !path_match(c.path",
+     "//cookie"),
+    ("a Secure cookie is sent over http",
+     "cookie/src/lib.rt",
+     "    if c.secure && !r.secure {\n        return false;\n    }\n    if c.http_only && !r.http {",
+     "    if c.http_only && !r.http {",
+     "//cookie"),
+    ("a SameSite=Strict cookie is sent on a cross-site navigation",
+     "cookie/src/lib.rt",
+     "        if c.same_site == STRICT {",
+     "        if c.same_site == LAX {",
+     "//cookie"),
+    ("a script may set an HttpOnly cookie (store's early check is only a shortcut: this is the guard)",
+     "cookie/src/lib.rt",
+     "(!c.secure || r.secure) && (!c.http_only || r.http)",
+     "(!c.secure || r.secure) && (!c.http_only || true)",
+     "//cookie"),
+    ("the public suffix list's rule table is read one rule past its end",
+     "cookie/src/psl.rt",
+     "    if i >= o.len() / 3 {",
+     "    if i > o.len() / 3 {",
+     "//cookie"),
 ]
-
 
 def main():
     bazel = sys.argv[1] if len(sys.argv) > 1 else "bazel"

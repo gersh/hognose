@@ -40,6 +40,12 @@ bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm URL       # the l
   - `resume` runs it until it waits, ends, or uses up the fuel it was given;
   - a `Session` (`open`, `settle`, `close`) drives a page on a clock, with queues of events for
     the engine and of requests for the browser to send.
+
+  `document.cookie` is op 43 (`COOKIE`). A read returns `cookie::cookie_string` and a write goes
+  to `cookie::store`, both with the page's `cookie_context` (http false, so HttpOnly cookies are
+  neither seen nor set) and the page's `jar`. `browse` moves its jar into the page while scripts
+  run and takes it back afterwards. A page with no context (as in `jspage`) has no cookies, so
+  the old in-memory stand-in is gone.
 - **`src/edit.rt`** holds the DOM's pre-insertion validity checks: no node goes inside itself, no
   text goes directly in a document, there is at most one element and one doctype per document, and
   so on. It also copies subtrees and grafts in the result of another parse.
@@ -128,7 +134,7 @@ Where the remaining failures are:
 ## What's missing
 
 - **Requests go only to the page's own origin.** A request to another one fails, as if no
-  server allowed it by CORS. There are no cookies. `https:` goes through the helper, which only sends
+  server allowed it by CORS. `https:` goes through the helper, which only sends
   `GET`, so a `POST` works over `http:` only. The browser sends requests when the scripts wait,
   one at a time.
 - **Input is coarse**: a click, or a whole value typed into a field, then `input` and `change`.

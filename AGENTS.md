@@ -77,6 +77,7 @@ ones:
 | WebAssembly | `run_wasm_spec.py`, `run_wasm_diff.py`, `run_wasm_fuzz.py`, `run_wasm_tests.py` |
 | WASI and QuickJS | `run_quickjs_tests.py`, `run_test262.py` |
 | JavaScript and the DOM | `run_page_tests.py`, `run_live_tests.py`, `run_wpt_dom.py` |
+| cookies | `run_cookie_tests.py`, `run_cookie_live_tests.py` |
 | the proofs have teeth | `planted_bugs.py` |
 
 Each script's header says what arguments it takes. Some need a checkout of an outside test

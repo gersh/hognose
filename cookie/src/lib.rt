@@ -711,3 +711,183 @@ pub fn store(jar: &mut Jar, header: &[u8], r: &Context) -> bool {
 pub fn clear(jar: &mut Jar) {
     jar.cookies = Vec::new();
 }
+
+// --- A jar as text, for keeping cookies between runs ---
+
+/// Appends `s` with tabs, newlines, carriage returns and backslashes escaped (`\t`, `\n`, `\r`,
+/// `\\`), so it stays one field of one line.
+fn push_field(out: &mut Vec<u8>, s: &[u8]) {
+    for &c in s {
+        if c == b'\t' {
+            out.extend_from_slice(b"\\t");
+        } else if c == b'\n' {
+            out.extend_from_slice(b"\\n");
+        } else if c == b'\r' {
+            out.extend_from_slice(b"\\r");
+        } else if c == b'\\' {
+            out.extend_from_slice(b"\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// A field without its escapes.
+fn unescape(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'\\' && i + 1 < s.len() {
+            let d = s[i + 1];
+            out.push(if d == b't' { b'\t' } else if d == b'n' { b'\n' } else if d == b'r' { b'\r' } else { d });
+            i += 2;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn push_decimal(out: &mut Vec<u8>, v: u64) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = v;
+    let mut k: usize = 0;
+    while k < 20 {
+        digits.push(b'0' + (n % 10) as u8);
+        n = n / 10;
+        k += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        if i < digits.len() {
+            out.push(digits[i]);
+        }
+    }
+}
+
+fn decimal(s: &[u8]) -> Option<u64> {
+    if s.len() == 0 || s.len() > 19 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &c in s {
+        if c < b'0' || c > b'9' || v >= 100_000_000_000_000_000 {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u64;
+    }
+    Some(v)
+}
+
+/// The jar's persistent cookies that haven't expired by `now`, as text: a header line, then a
+/// line for each, of tab-separated fields: domain, host-only (0 or 1), path, secure, HttpOnly,
+/// SameSite (0 to 3), expiry and creation order (seconds since 1970, and a number), name and
+/// value. Session cookies are left out, as a browser forgets them when it ends.
+pub fn to_text(jar: &Jar, now: u64) -> Vec<u8> {
+    let mut out = b"# hognose cookies 1\n".to_vec();
+    for c in jar.cookies.as_slice() {
+        if !c.persistent || c.expiry <= now {
+            continue;
+        }
+        push_field(&mut out, c.domain.as_slice());
+        out.push(b'\t');
+        out.push(if c.host_only { b'1' } else { b'0' });
+        out.push(b'\t');
+        push_field(&mut out, c.path.as_slice());
+        out.push(b'\t');
+        out.push(if c.secure { b'1' } else { b'0' });
+        out.push(b'\t');
+        out.push(if c.http_only { b'1' } else { b'0' });
+        out.push(b'\t');
+        push_decimal(&mut out, (c.same_site % 4) as u64);
+        out.push(b'\t');
+        push_decimal(&mut out, c.expiry);
+        out.push(b'\t');
+        push_decimal(&mut out, c.created);
+        out.push(b'\t');
+        push_field(&mut out, c.name.as_slice());
+        out.push(b'\t');
+        push_field(&mut out, c.value.as_slice());
+        out.push(b'\n');
+    }
+    out
+}
+
+/// The fields of a line, split at tabs.
+fn fields(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for &c in line {
+        if c == b'\t' {
+            out.push(core::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// A cookie from a line of `to_text`, or None if the line isn't one, or the cookie expired.
+fn cookie_of(line: &[u8], now: u64) -> Option<Cookie> {
+    let f = fields(line);
+    if f.len() != 10 {
+        return None;
+    }
+    let domain = unescape(f[0].as_slice());
+    let path = unescape(f[2].as_slice());
+    let name = unescape(f[8].as_slice());
+    let value = unescape(f[9].as_slice());
+    let same_site = decimal(f[5].as_slice())?;
+    let expiry = decimal(f[6].as_slice())?;
+    let created = decimal(f[7].as_slice())?;
+    if domain.len() == 0 || path.len() == 0 || path[0] != b'/' || same_site > 3 || expiry <= now || expiry >= NEVER {
+        return None;
+    }
+    if name.len() > MAX_NAME_VALUE || value.len() > MAX_NAME_VALUE - name.len() || (name.len() == 0 && value.len() == 0) {
+        return None;
+    }
+    Some(Cookie {
+        name,
+        value,
+        domain,
+        path,
+        expiry,
+        persistent: true,
+        host_only: f[1].as_slice() == b"1",
+        secure: f[3].as_slice() == b"1",
+        http_only: f[4].as_slice() == b"1",
+        same_site: same_site as u8,
+        created,
+    })
+}
+
+/// A jar from the text of `to_text`, without the cookies that expired by `now`, the lines that
+/// aren't cookies, and the cookies past `MAX_COOKIES`. These cookies come from the user's own
+/// file, not from a site, so they don't go through `admit`.
+pub fn from_text(text: &[u8], now: u64) -> Jar {
+    let mut jar = new_jar();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= text.len() {
+        if i == text.len() || text[i] == b'\n' {
+            if start < i && text[start] != b'#' && jar.cookies.len() < MAX_COOKIES {
+                if let Some(c) = cookie_of(&text[start..i], now) {
+                    if c.created >= jar.next && c.created < NEVER {
+                        jar.next = c.created + 1;
+                    }
+                    jar.cookies.push(c);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    jar
+}

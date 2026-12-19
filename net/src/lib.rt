@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::RefPath;
 use std::time::Duration;
+use cookie::Jar;
 use web::http::{self, Response, header, is_method, parse_response, port_of, redirect, request_with};
 use web::url::{Url, percent_decode, path_text, serialize};
 
@@ -66,6 +67,31 @@ pub struct Fetched {
     pub body: Vec<u8>,
     /// Whether the body was cut short.
     pub truncated: bool,
+}
+
+/// Who makes a request, for its cookies.
+#[derive(Clone, Drop)]
+pub struct Origin {
+    /// The page that made it, or None for the user (a URL typed, a page reloaded), which counts
+    /// as same-site.
+    pub initiator: Option<Url>,
+    /// Whether it loads a whole page (a link followed, a form sent), not a part of one (a style
+    /// sheet, a script's request).
+    pub top_level: bool,
+}
+
+/// A request made by the user.
+pub fn by_user() -> Origin {
+    Origin { initiator: None, top_level: true }
+}
+
+/// Seconds since 1970, or 0 if the clock can't be read.
+#[unconfined]
+pub fn now_seconds() -> u64 {
+    match std::time::UNIX_EPOCH.try_elapsed() {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
 }
 
 /// A description of a failure, for the user.
@@ -171,7 +197,7 @@ fn read_all<R: Read>(from: &mut R) -> Result<Vec<u8>, Failure> {
 /// Sends a request for an `http:` URL, and reads the response until the server closes.
 #[partial]
 #[unconfined]
-fn exchange_tcp(url: &Url, method: &[u8], content_type: &[u8], body: &[u8]) -> Result<Vec<u8>, Failure> {
+fn exchange_tcp(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &[u8]) -> Result<Vec<u8>, Failure> {
     let Some(host) = &url.host else {
         return Err(Failure::Lookup)
     };
@@ -197,21 +223,31 @@ fn exchange_tcp(url: &Url, method: &[u8], content_type: &[u8], body: &[u8]) -> R
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(request_with(url, method, content_type, body).as_slice()).is_err() {
+    if stream.write_all(request_with(url, method, content_type, body, cookie).as_slice()).is_err() {
         return Err(Failure::Send);
     }
     read_all(&mut stream)
 }
 
-/// Asks the helper in the directory `helper` for an `https:` URL.
+/// Asks the helper in the directory `helper` for an `https:` URL, with `cookie` as its `Cookie`
+/// header if it isn't empty. The line is the URL, then a tab and the cookie (without control
+/// characters, so the line stays one): a serialized URL has no tab.
 #[partial]
 #[unconfined]
-fn exchange_helper(url: &Url, helper: &[u8]) -> Result<Vec<u8>, Failure> {
+fn exchange_helper(url: &Url, helper: &[u8], cookie: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut request_path = helper.to_vec();
     request_path.extend_from_slice(b"/request");
     let mut response_path = helper.to_vec();
     response_path.extend_from_slice(b"/response");
     let mut line = serialize(url, true);
+    if cookie.len() > 0 {
+        line.push(b'\t');
+        for &c in cookie {
+            if c >= 0x20 && c != 0x7f {
+                line.push(c);
+            }
+        }
+    }
     line.push(b'\n');
     {
         let Ok(mut pipe) = OpenOptions::new().write(true).open(RefPath::new(RefOsStr::from_bytes(request_path.as_slice())))
@@ -233,15 +269,20 @@ fn exchange_helper(url: &Url, helper: &[u8]) -> Result<Vec<u8>, Failure> {
 #[partial]
 #[unconfined]
 pub fn fetch(url: &Url, helper: Option<&[u8]>) -> Result<Fetched, Failure> {
-    send(url, b"GET", b"", b"", helper)
+    let mut jar = cookie::new_jar();
+    send(url, b"GET", b"", b"", helper, &mut jar, &by_user())
 }
 
 /// Sends a `method` request for `url`, with `body` of `content_type` (for any method but `GET`
 /// and `HEAD`), following redirects as `fetch` does. A 303, or a 301 or 302 after a `POST`, is
 /// followed with a `GET`, as browsers do. Only `http:` sends a body: the helper only sends `GET`.
+///
+/// Each request, redirects included, carries the cookies of `jar` that may go with it, and each
+/// response's `Set-Cookie` headers go into `jar`. A request is same-site, for `SameSite`, if
+/// `origin` has no initiator or its initiator is same-site with the request's URL.
 #[partial]
 #[unconfined]
-pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], helper: Option<&[u8]>) -> Result<Fetched, Failure> {
+pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], helper: Option<&[u8]>, jar: &mut Jar, origin: &Origin) -> Result<Fetched, Failure> {
     if !is_method(method) {
         return Err(Failure::Method);
     }
@@ -254,8 +295,15 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], helper: 
         if scheme == b"file" {
             return read_file(&current);
         }
+        let same = match &origin.initiator {
+            Some(i) => cookie::same_site(i, &current),
+            None => true,
+        };
+        let safe = method.as_slice() == b"GET" || method.as_slice() == b"HEAD";
+        let r = cookie::context(&current, true, same, origin.top_level && safe, now_seconds());
+        let sending = cookie::cookie_string(jar, &r);
         let raw = if scheme == b"http" {
-            exchange_tcp(&current, method.as_slice(), content_type, body.as_slice())?
+            exchange_tcp(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice())?
         } else if scheme == b"https" {
             let Some(dir) = helper else {
                 return Err(Failure::NoHelper)
@@ -263,7 +311,7 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], helper: 
             if method.as_slice() != b"GET" {
                 return Err(Failure::Method);
             }
-            exchange_helper(&current, dir)?
+            exchange_helper(&current, dir, sending.as_slice())?
         } else {
             return Err(Failure::Scheme(current.scheme.clone()));
         };
@@ -271,6 +319,11 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], helper: 
             Ok(r) => r,
             Err(e) => return Err(Failure::Http(e)),
         };
+        for h in response.headers.as_slice() {
+            if h.name.as_slice() == b"set-cookie" {
+                let _ = cookie::store(jar, h.value.as_slice(), &r);
+            }
+        }
         if let Some(next) = redirect(&response, &current) {
             if redirects >= MAX_REDIRECTS {
                 return Err(Failure::Redirects);

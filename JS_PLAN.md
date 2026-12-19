@@ -195,9 +195,40 @@ engine runs inside it.
 - **Tests.** A loopback site with 8 pages: 16 scripted pager sessions (counters, timers, forms by
   GET and POST, `fetch` and XHR, navigation, a busy script, a broken one) and a pseudo-terminal
   check that a timer redraws the screen while the pager is idle. WPT `dom/nodes`: 7,877 of 10,627 subtests (74.1%), 116 files completely, up from 7,875 and 114.
-- **Not done yet:** cookies, requests to other origins, `POST` over https (the helper only sends
+- **Not done yet:** requests to other origins, `POST` over https (the helper only sends
   `GET`), key events, focus, layout APIs (`getBoundingClientRect` and the like), and showing the
   scripts' console output in the pager.
+
+## Cookies results
+
+Not one of the W phases, but what W5 left for logging in. The new crate is
+[`cookie`](cookie/README.md), and it is `#![total]`.
+
+- **Proved:**
+  - Every cookie written into a `Cookie` header, or returned by `document.cookie`, keeps the
+    sending policy: it domain-matches and path-matches the request, Secure only goes to a secure
+    request, HttpOnly never goes to a script, Strict is never sent cross-site, Lax is sent
+    cross-site only on a top-level safe navigation, and the cookie hasn't expired.
+  - Every cookie stored domain-matches its setter, and a Secure or HttpOnly cookie only comes
+    from where it may.
+  - Five more planted bugs are refused, 32 in all. No assumptions were added.
+  - `matches_at`, `domain_match` and `path_match` are answered with hand proofs in
+    `cookie/proofs/Lib.antt`.
+- **Plumbing.**
+  - `net::send` takes the jar and the request's origin. It sends `Cookie` on every hop of a
+    redirect, and stores every `Set-Cookie`.
+  - The https helper gets the cookie after a tab on its request line.
+  - `document.cookie` is op 43 in `jsdom`.
+  - `browse` keeps one jar per run, and `--cookies FILE` keeps the persistent cookies between
+    runs.
+- **Tests.**
+  - WPT `cookies/`: 751 of 752. 7 are skipped as HTTP framing, and the one failure looks like a
+    wrong expectation (see the crate's README).
+  - The Public Suffix List's tests: 78 of 78. http-state's dates: 70 of 70.
+  - `run_cookie_live_tests.py`: 11 of 11, including a login flow through a POST form and a
+    redirect.
+- **Not done yet:** partitioned cookies, and cookies for requests to other origins (there are
+  none until CORS).
 
 ## Phases
 

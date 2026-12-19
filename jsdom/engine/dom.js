@@ -21,7 +21,7 @@
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
     CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
-    CONTROL = 41, LAST = 42;
+    CONTROL = 41, LAST = 42, COOKIE = 43;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -1904,7 +1904,6 @@
   // ---- Documents ---------------------------------------------------------------------------
 
   let activeElement = null, currentScript = null, readyState = 'loading', running = false, loaded = false;
-  const cookies = new Map();
   class Document extends Node {
     constructor() {
       const n = dom(CREATE_DOCUMENT);
@@ -1962,13 +1961,10 @@
     get location() { return id(this) === 0 ? location : null; }
     get referrer() { return ''; }
     get domain() { try { return new URL(pageURL).hostname; } catch (e) { return ''; } }
-    get cookie() { return [...cookies].map(([k, v]) => k + '=' + v).join('; '); }
-    set cookie(v) {
-      const first = String(v).split(';')[0];
-      const i = first.indexOf('=');
-      const k = (i < 0 ? '' : first.slice(0, i)).trim(), val = (i < 0 ? first : first.slice(i + 1)).trim();
-      if (/;\s*(max-age=(0|-)|expires=Thu, 01 Jan 1970)/i.test(v)) cookies.delete(k); else cookies.set(k, val);
-    }
+    // The browser's cookie jar, as RFC 6265bis has scripts see it: no HttpOnly cookie, only those
+    // of this page's host and path.
+    get cookie() { return id(this) === 0 ? (doms(COOKIE, 0, 0, 0, '') || '') : ''; }
+    set cookie(v) { if (id(this) === 0) dom(COOKIE, 0, 1, 0, String(v)); }
     get hidden() { return false; }
     get visibilityState() { return 'visible'; }
     get images() { return this._coll('images', 'img'); }

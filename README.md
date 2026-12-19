@@ -55,17 +55,21 @@ whose build fails unless the proofs check.
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
 | DOM bindings for page scripts: scripts run in document order, then the load events, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 7,877/10,627 subtests; jQuery and Preact pages build the expected tree |
 | The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 17 scripted sessions against a loopback site |
+| Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 27.
+planted on purpose to check that the proofs bite, and the prover refuses all 32.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
 What's not proved: spec conformance (that's what the tests are for), the `https:` helper (`curl`,
 a separate process whose output the verified parser reads as untrusted bytes), and Rattle's own
-trusted base (see [Assumptions](#assumptions)).
+trusted base (see [Assumptions](#assumptions)). For cookies, the policy is proved but these parts
+are only tested: the public suffix rule and IP hosts, the cookie file (read without the storage
+checks, as the user's own), and which page a request comes from (decided in `browse`). The
+suffix list's data is under MPL-2.0. [cookie/README.md](cookie/README.md) has the details.
 
 ## Try it
 
@@ -215,15 +219,15 @@ help.
   - the WASI calls, [`wasi`](wasi/README.md), so QuickJS-ng runs on it: `jsrun` (W3);
   - DOM bindings, [`jsdom`](jsdom/README.md), so page scripts can see and change the page:
     `browse --js` (W4);
-  - the live page: timers as time passes, clicks, typing, forms, `fetch` and `XMLHttpRequest` (W5).
+  - the live page: timers as time passes, clicks, typing, forms, `fetch` and `XMLHttpRequest` (W5);
+  - cookies, [`cookie`](cookie/README.md), so scripts and forms can log in.
 
-  Next: cookies, so scripts and forms can log in; requests to other sites, with CORS; keyboard
-  events and focus; and a faster interpreter.
+  Next: requests to other sites, with CORS; keyboard events and focus; and a faster interpreter.
 - **Images**, with decoders proved not to crash, drawn as terminal graphics.
 - **Forms without scripts**: with `--js` forms can be filled in and sent; without it they are
   only shown.
 - **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings
-  (Shift_JIS, GBK, UTF-16…), compression, cookies.
+  (Shift_JIS, GBK, UTF-16…), compression.
 
 ## Contributing
 
