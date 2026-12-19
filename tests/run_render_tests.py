@@ -38,7 +38,9 @@ def main():
     for c in cases(args.file):
         while c["expected"] and c["expected"][-1] == "":
             c["expected"].pop()
-        doc = "<!DOCTYPE html>" + "\n".join(c["data"])
+        data = "\n".join(c["data"])
+        # A case that starts with "<!" brings its own doctype, or (with a comment) none: quirks mode.
+        doc = data if data.startswith("<!") else "<!DOCTYPE html>" + data
         out = subprocess.run([args.binary, "--width", c["width"][0]], input=doc.encode(), capture_output=True)
         got = out.stdout.decode().rstrip("\n").split("\n")
         if out.returncode == 0 and got == c["expected"]:

@@ -35,7 +35,9 @@ enclosing table copies a nested one in as finished lines.
   element starts; an element that adds no line of its own gets its parent's. The pager uses this
   for `#fragment` URLs.
 - **Replaced elements and controls.**
-  - Images show as `[alt]`, as `[image]` without `alt`, and as nothing for `alt=""`.
+  - Images show as `[alt]`, as `[image]` without `alt`, and as nothing for `alt=""`. A spacer
+    (no `alt`, `height` of 2 pixels or less) is blank space, a column per 10 pixels of `width`
+    up to 60. Hacker News indents its comments with these.
   - Inputs show as `[value______]`, `[x]`, `(*)` and `[Submit]`. Selects show the selected
     option, as `[two v]`.
   - Buttons show their text, `[Go]`. A textarea shows `[textarea: text]`.
@@ -49,6 +51,11 @@ enclosing table copies a nested one in as finished lines.
   - Columns get each cell's minimum width (its longest word) and share the rest in proportion
     to how much more their natural width needs.
   - Columns are separated by two spaces, with no borders. Empty rows take no lines.
+- **Tables move as one block.** When a table sits in a centered or right-aligned block (in
+  `<center>`, say), all its lines shift by the same amount, so its columns stay lined up.
+- **Quirks mode.** In a document without a doctype, a table doesn't inherit the text style around
+  it (§15.3.6): `font-weight`, `font-style`, `white-space` and `text-align` start over. So the
+  cells of a table in a `<center>` aren't centered, as in a browser.
 - **`display`.** `none` and `contents` work. `inline-block` is laid out as inline.
   `visibility: hidden` text is left out.
 - **Terminal safety.** Page text never reaches the terminal with a control character. C0 controls
