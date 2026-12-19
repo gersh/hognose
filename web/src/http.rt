@@ -1,0 +1,417 @@
+//! HTTP/1.1 messages (RFC 9110, 9112): the request a browser sends, and the parsing of the response
+//! it reads back over a connection that the server closes (`Connection: close`).
+//!
+//! The parser is lenient where browsers are: a line may end in LF alone, a folded header line
+//! continues the one before, and a body may be cut short. It refuses what would make the body's
+//! extent ambiguous: a status line that is not one, or two different `Content-Length`s.
+
+use crate::url::{Url, add, default_port, parse, path_text};
+
+#[derive(Clone, Drop)]
+pub struct Header {
+    /// In ASCII lowercase.
+    pub name: Vec<u8>,
+    /// Without leading or trailing spaces and tabs.
+    pub value: Vec<u8>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Response {
+    pub status: u16,
+    pub reason: Vec<u8>,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+    /// Whether the body ended before its framing said it would.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Error {
+    /// No status line: not HTTP/1.x.
+    NotHttp,
+    /// The headers did not end.
+    Incomplete,
+    /// Two different `Content-Length`s, or one that is not a number.
+    BadLength,
+    /// A chunk size that is not hexadecimal.
+    BadChunk,
+}
+
+/// The `GET` request for `url`: the URL's path and query, and its host and port in `Host`.
+pub fn request(url: &Url) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GET ");
+    let path = path_text(url);
+    if path.len() == 0 {
+        out.push(b'/');
+    } else {
+        out.extend_from_slice(path.as_slice());
+    }
+    if let Some(q) = &url.query {
+        out.push(b'?');
+        out.extend_from_slice(q.as_slice());
+    }
+    out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    if let Some(h) = &url.host {
+        out.extend_from_slice(h.as_slice());
+    }
+    if let Some(port) = url.port {
+        out.push(b':');
+        push_decimal(&mut out, port as usize);
+    }
+    out.extend_from_slice(b"\r\nUser-Agent: hognose/0.1\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.5\r\n");
+    out.extend_from_slice(b"Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    out
+}
+
+/// The port to connect to for `url`.
+pub fn port_of(url: &Url) -> u16 {
+    match url.port {
+        Some(p) => p,
+        None => match default_port(url.scheme.as_slice()) {
+            Some(p) => p,
+            None => 80,
+        },
+    }
+}
+
+fn push_decimal(out: &mut Vec<u8>, n: usize) {
+    let mut digits = Vec::new();
+    let mut m = n;
+    let mut budget: usize = 24;
+    while budget > 0 {
+        budget -= 1;
+        digits.push(b'0' + (m % 10) as u8);
+        m = m / 10;
+        if m == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k -= 1;
+        if k < digits.len() {
+            out.push(digits[k]);
+        }
+    }
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+fn is_space(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+/// `s` without leading or trailing spaces and tabs.
+pub fn trim(s: &[u8]) -> &[u8] {
+    let mut start: usize = 0;
+    while start < s.len() && is_space(s[start]) {
+        start += 1;
+    }
+    let mut end = s.len();
+    while end > start && is_space(s[end - 1]) {
+        end -= 1;
+    }
+    if start <= end && end <= s.len() { &s[start..end] } else { &s[s.len()..] }
+}
+
+/// The end of the line that starts at `i`: the index of its LF, or the length of `s`.
+fn line_end(s: &[u8], i: usize) -> usize
+    ensures { result ≤ length s.now }
+    ensures { i ≤ length s.now → i ≤ result }
+{
+    let mut j = i;
+    while j < s.len() {
+        if s[j] == b'\n' {
+            return j;
+        }
+        j += 1;
+    }
+    s.len()
+}
+
+/// The line from `i` to `end` without a final CR.
+fn line(s: &[u8], i: usize, end: usize) -> &[u8] {
+    if i > end || end > s.len() {
+        return &s[s.len()..];
+    }
+    let l = &s[i..end];
+    if l.len() > 0 && l[l.len() - 1] == b'\r' { &l[..l.len() - 1] } else { l }
+}
+
+/// A decimal number, or `None` if `s` has anything but digits, or is empty or too large.
+pub fn decimal(s: &[u8]) -> Option<usize> {
+    if s.len() == 0 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for &c in s {
+        if c < b'0' || c > b'9' || n > 100000000000 {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as usize;
+    }
+    Some(n)
+}
+
+fn hex_digit(c: u8) -> Option<usize>
+    ensures { (d : ℕ) → result ≡ Some d → d < 16 }
+{
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as usize)
+    } else if c >= b'a' && c <= b'f' {
+        Some((c - b'a') as usize + 10)
+    } else if c >= b'A' && c <= b'F' {
+        Some((c - b'A') as usize + 10)
+    } else {
+        None
+    }
+}
+
+/// The value of the first header named `name` (lowercase).
+pub fn header<'a>(r: &'a Response, name: &[u8]) -> Option<&'a [u8]> {
+    for h in r.headers.as_slice() {
+        if h.name.as_slice() == name {
+            return Some(h.value.as_slice());
+        }
+    }
+    None
+}
+
+/// Whether the comma-separated list `value` ends in `token`, in any case.
+fn last_token_is(value: &[u8], token: &[u8]) -> bool {
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < value.len() {
+        if value[i] == b',' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let last = if start <= value.len() { trim(&value[start..]) } else { &value[value.len()..] };
+    if last.len() != token.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < last.len() && k < token.len() {
+        if lower(last[k]) != token[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The status line, at the start of `s`: the status code and the reason.
+fn status_line(l: &[u8]) -> Option<(u16, Vec<u8>)> {
+    if l.len() < 12 || &l[..7] != b"HTTP/1." || !(l[7] >= b'0' && l[7] <= b'9') || l[8] != b' ' {
+        return None;
+    }
+    let code = decimal(&l[9..12])?;
+    if code < 100 || code > 999 {
+        return None;
+    }
+    if l.len() > 12 && l[12] != b' ' {
+        return None;
+    }
+    let reason = if l.len() > 13 { l[13..].to_vec() } else { Vec::new() };
+    Some((code as u16, reason))
+}
+
+/// Parses a whole response, as read until the server closed the connection. Interim (1xx)
+/// responses before the final one are skipped.
+pub fn parse_response(raw: &[u8]) -> Result<Response, Error> {
+    let mut i: usize = 0;
+    let mut budget: usize = 32;
+    while budget > 0 {
+        budget -= 1;
+        let end = line_end(raw, i);
+        let Some((status, reason)) = status_line(line(raw, i, end)) else {
+            return Err(Error::NotHttp)
+        };
+        // The headers.
+        let mut headers: Vec<Header> = Vec::new();
+        let mut p = if end < raw.len() { end + 1 } else { raw.len() };
+        let mut ended = false;
+        while p < raw.len() {
+            let e = line_end(raw, p);
+            let l = line(raw, p, e);
+            p = e + 1;
+            if l.len() == 0 {
+                ended = true;
+                break;
+            }
+            if is_space(l[0]) {
+                // A folded line continues the header before it.
+                let n = headers.len();
+                if n > 0 {
+                    headers[n - 1].value.push(b' ');
+                    headers[n - 1].value.extend_from_slice(trim(l));
+                }
+                continue;
+            }
+            let mut colon = l.len();
+            let mut k: usize = 0;
+            while k < l.len() {
+                if l[k] == b':' {
+                    colon = k;
+                    break;
+                }
+                k += 1;
+            }
+            if colon >= l.len() {
+                continue;
+            }
+            let mut name = Vec::new();
+            for &c in &l[..colon] {
+                name.push(lower(c));
+            }
+            let name_trimmed = trim(name.as_slice()).to_vec();
+            headers.push(Header { name: name_trimmed, value: trim(&l[colon + 1..]).to_vec() });
+        }
+        if !ended {
+            return Err(Error::Incomplete);
+        }
+        let start = if p <= raw.len() { p } else { raw.len() };
+        if status >= 100 && status < 200 {
+            i = start;
+            continue;
+        }
+        let mut r = Response { status, reason, headers, body: Vec::new(), truncated: false };
+        let rest = &raw[start..];
+        if status == 204 || status == 304 {
+            return Ok(r);
+        }
+        let chunked = match header(&r, b"transfer-encoding") {
+            Some(v) => last_token_is(v, b"chunked"),
+            None => false,
+        };
+        if chunked {
+            let (body, truncated) = dechunk(rest)?;
+            r.body = body;
+            r.truncated = truncated;
+            return Ok(r);
+        }
+        let mut length: Option<usize> = None;
+        for h in r.headers.as_slice() {
+            if h.name.as_slice() == b"content-length" {
+                // A list of equal values counts as one (RFC 9110 §8.6).
+                for part in split_commas(h.value.as_slice()).as_slice() {
+                    let Some(n) = decimal(trim(part.as_slice())) else {
+                        return Err(Error::BadLength)
+                    };
+                    match length {
+                        Some(m) => {
+                            if m != n {
+                                return Err(Error::BadLength);
+                            }
+                        }
+                        None => length = Some(n),
+                    }
+                }
+            }
+        }
+        match length {
+            Some(n) => {
+                if n <= rest.len() {
+                    r.body = rest[..n].to_vec();
+                } else {
+                    r.body = rest.to_vec();
+                    r.truncated = true;
+                }
+            }
+            None => r.body = rest.to_vec(),
+        }
+        return Ok(r);
+    }
+    Err(Error::NotHttp)
+}
+
+fn split_commas(s: &[u8]) -> Vec<Vec<u8>> {
+    let mut parts = Vec::new();
+    let mut cur = Vec::new();
+    for &c in s {
+        if c == b',' {
+            parts.push(core::mem::replace(&mut cur, Vec::new()));
+        } else {
+            cur.push(c);
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
+/// Decodes a chunked body (RFC 9112 §7.1): the data, and whether it ended before its last chunk.
+/// Chunk extensions and trailers are ignored.
+pub fn dechunk(s: &[u8]) -> Result<(Vec<u8>, bool), Error> {
+    let mut out = Vec::new();
+    let mut p: usize = 0;
+    while p < s.len() {
+        let e = line_end(s, p);
+        let l = line(s, p, e);
+        // The size, up to an extension or the end of the line.
+        let mut size: usize = 0;
+        let mut digits: usize = 0;
+        let mut k: usize = 0;
+        while k < l.len() {
+            match hex_digit(l[k]) {
+                Some(d) => {
+                    if size >= 0x100000000000 {
+                        return Err(Error::BadChunk);
+                    }
+                    size = size * 16 + d;
+                    digits += 1;
+                }
+                None => break,
+            }
+            k += 1;
+        }
+        if digits == 0 {
+            return Err(Error::BadChunk);
+        }
+        if e >= s.len() {
+            // The size line did not end.
+            return Ok((out, true));
+        }
+        p = e + 1;
+        if size == 0 {
+            return Ok((out, false));
+        }
+        let avail = if p <= s.len() { s.len() - p } else { 0 };
+        if size > avail {
+            if p <= s.len() {
+                out.extend_from_slice(&s[p..]);
+            }
+            return Ok((out, true));
+        }
+        let stop = p + size;
+        if p <= stop && stop <= s.len() {
+            out.extend_from_slice(&s[p..stop]);
+        }
+        p = stop;
+        // The CRLF after the data.
+        if p < s.len() && s[p] == b'\r' {
+            p += 1;
+        }
+        if p < s.len() && s[p] == b'\n' {
+            p += 1;
+        }
+    }
+    Ok((out, true))
+}
+
+/// Whether the response redirects: a 301, 302, 303, 307 or 308 with a `Location`.
+pub fn redirect(r: &Response, base: &Url) -> Option<Url> {
+    if !(r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) {
+        return None;
+    }
+    let location = header(r, b"location")?;
+    let mut target = parse(location, Some(base))?;
+    // A fragment carries over if the location has none (RFC 9110 §10.2.2).
+    if target.fragment.is_none() {
+        target.fragment = base.fragment.clone();
+    }
+    Some(target)
+}

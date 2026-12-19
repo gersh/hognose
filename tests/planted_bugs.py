@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Plants bugs one at a time and checks that verification refuses each (test code).
 
-Each bug is a one-line edit. The script runs `bazel build //tokenizer`, expects it to fail with an
-unproved goal, and restores the file. Run it from the repository root, on a clean tree.
+Each bug is a one-line edit. The script builds the bug's target (`//tokenizer` unless it says),
+expects the build to fail with an unproved goal, and restores the file. Run it from the repository root, on a clean tree.
 
 Usage: planted_bugs.py [BAZEL]
 """
@@ -27,13 +27,39 @@ BUGS = [
      "tokenizer/src/lib.rt",
      "    while i < word.len() {",
      "    while i <= word.len() {"),
+    ("the URL parser's main loop burns no fuel (it may not end)",
+     "web/src/url.rt",
+     "        fuel -= 1;\n        // `c` is",
+     "        // `c` is",
+     "//web"),
+    ("an HTTP status line of 11 bytes is read as if it had 12",
+     "web/src/http.rt",
+     "if l.len() < 12 || &l[..7]",
+     "if l.len() < 11 || &l[..7]",
+     "//web"),
+    ("finding a line's end never moves on (an infinite loop)",
+     "web/src/http.rt",
+     "            return j;\n        }\n        j += 1;",
+     "            return j;\n        }\n        j += 0;",
+     "//web"),
+    ("a UTF-8 continuation byte is read one past the input",
+     "web/src/encoding.rt",
+     "while k <= need && k < s.len() - i {",
+     "while k <= need && k <= s.len() - i {",
+     "//web"),
+    ("an IPv6 host loses a byte too many from its front (and `[]` panics)",
+     "net/src/lib.rt",
+     "{ &h[1..h.len() - 1] }",
+     "{ &h[2..h.len() - 1] }",
+     "//net"),
 ]
 
 
 def main():
     bazel = sys.argv[1] if len(sys.argv) > 1 else "bazel"
     failures = 0
-    for what, path, old, new in BUGS:
+    for what, path, old, new, *target in BUGS:
+        target = target[0] if target else "//tokenizer"
         file = pathlib.Path(path)
         text = file.read_text()
         if text.count(old) < 1:
@@ -42,7 +68,7 @@ def main():
             continue
         file.write_text(text.replace(old, new, 1))
         try:
-            proc = subprocess.run([bazel, "build", "//tokenizer"], capture_output=True, text=True)
+            proc = subprocess.run([bazel, "build", target], capture_output=True, text=True)
         finally:
             file.write_text(text)
         goals = [line.strip() for line in proc.stderr.splitlines() + proc.stdout.splitlines()

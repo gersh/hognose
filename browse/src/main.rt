@@ -1,0 +1,283 @@
+//! `browse [--width N] [--ansi] [--helper DIR] URL` fetches a page (`http:`, `file:`, or `https:`
+//! through the helper), with its linked style sheets, lays it out in N columns (80 by default),
+//! and prints it, then its links as absolute URLs. An argument that is not a URL is taken as a
+//! path if it starts with `/`, and otherwise as a host name for `http:`. The helper's directory
+//! is `--helper DIR`, or else the environment variable `HOGNOSE_HELPER`.
+//!
+//! The exit status is 0 for a page shown, 1 for a page that could not be fetched, and 2 for bad
+//! arguments.
+
+#![never_panics]
+
+use css::{Sheet, sheet_sources};
+use html::{Dom, Tag, parse};
+use layout::dump::page_text;
+use layout::layout_all;
+use net::{Failure, Fetched, describe, fetch};
+use std::io::Write;
+use tokenizer::normalize_newlines;
+use web::encoding::decode;
+use web::url::{Url, lowercase, serialize};
+
+/// The most style sheets fetched for a page.
+const MAX_SHEETS: usize = 32;
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    let _path = arguments.next_bytes();
+    let mut width: usize = 80;
+    let mut ansi = false;
+    let mut target: Vec<u8> = Vec::new();
+    let mut helper: Option<Vec<u8>> = match std::env::var_bytes(b"HOGNOSE_HELPER") {
+        Some(h) => Some(h.to_vec()),
+        None => None,
+    };
+    let mut budget: usize = 64;
+    while budget > 0 {
+        budget -= 1;
+        let Some(a) = arguments.next_bytes() else {
+            break
+        };
+        if a == b"--width" {
+            if let Some(n) = arguments.next_bytes() {
+                width = number(n);
+            }
+        } else if a == b"--ansi" {
+            ansi = true;
+        } else if a == b"--helper" {
+            if let Some(d) = arguments.next_bytes() {
+                helper = Some(d.to_vec());
+            }
+        } else {
+            target = a.to_vec();
+        }
+    }
+    let Some(start) = start_url(target.as_slice()) else {
+        complain(b"browse: no URL, or not one: browse [--width N] [--ansi] [--helper DIR] URL");
+        return 2
+    };
+    let helper_dir = match &helper {
+        Some(h) => Some(h.as_slice()),
+        None => None,
+    };
+    let fetched = match fetch(&start, helper_dir) {
+        Ok(f) => f,
+        Err(e) => {
+            let mut m = b"browse: ".to_vec();
+            m.extend_from_slice(serialize(&start, false).as_slice());
+            m.extend_from_slice(b": ");
+            m.extend_from_slice(describe(&e).as_slice());
+            complain(m.as_slice());
+            return 1
+        }
+    };
+    if fetched.status >= 400 || fetched.truncated {
+        let mut m = b"browse: ".to_vec();
+        if fetched.truncated {
+            m.extend_from_slice(b"the response was cut short; ");
+        }
+        m.extend_from_slice(b"status ");
+        push_number(&mut m, fetched.status as usize);
+        complain(m.as_slice());
+    }
+    let output = show(&fetched, helper_dir, width, ansi);
+    if std::io::stdout().write_all(output.as_slice()).is_err() {
+        return 1;
+    }
+    0
+}
+
+#[partial]
+#[unconfined]
+fn complain(message: &[u8]) {
+    let mut line = message.to_vec();
+    line.push(b'\n');
+    let _ = std::io::stderr().write_all(line.as_slice());
+}
+
+/// The URL to start from.
+#[total]
+fn start_url(arg: &[u8]) -> Option<Url> {
+    if arg.len() == 0 {
+        return None;
+    }
+    if arg[0] == b'/' {
+        let mut u = b"file://".to_vec();
+        u.extend_from_slice(arg);
+        return web::url::parse(u.as_slice(), None);
+    }
+    if let Some(u) = web::url::parse(arg, None) {
+        return Some(u);
+    }
+    let mut u = b"http://".to_vec();
+    u.extend_from_slice(arg);
+    web::url::parse(u.as_slice(), None)
+}
+
+#[total]
+fn number(a: &[u8]) -> usize {
+    let mut v: usize = 0;
+    for &c in a {
+        if c >= b'0' && c <= b'9' && v < 100000 {
+            v = v * 10 + (c - b'0') as usize;
+        }
+    }
+    v
+}
+
+#[total]
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = Vec::new();
+    let mut m = n;
+    let mut budget: usize = 24;
+    while budget > 0 {
+        budget -= 1;
+        digits.push(b'0' + (m % 10) as u8);
+        m = m / 10;
+        if m == 0 {
+            break;
+        }
+    }
+    while digits.len() > 0 {
+        if let Some(d) = digits.pop() {
+            out.push(d);
+        }
+    }
+}
+
+/// Whether a content type is HTML: `text/html` or `application/xhtml+xml`, or none.
+#[total]
+fn is_html(content_type: &Option<Vec<u8>>) -> bool {
+    let Some(ct) = content_type else {
+        return true
+    };
+    let l = lowercase(ct.as_slice());
+    let s = l.as_slice();
+    (s.len() >= 9 && &s[..9] == b"text/html") || (s.len() >= 21 && &s[..21] == b"application/xhtml+xml")
+}
+
+/// Whether a content type is text that is not HTML, shown as it is.
+#[total]
+fn is_text(content_type: &Option<Vec<u8>>) -> bool {
+    let Some(ct) = content_type else {
+        return false
+    };
+    let l = lowercase(ct.as_slice());
+    let s = l.as_slice();
+    s.len() >= 5 && &s[..5] == b"text/"
+}
+
+/// A plain text document as HTML: in a `<pre>`, with `&` and `<` escaped.
+#[total]
+fn plain_html(text: &[u8]) -> Vec<u8> {
+    let mut out = b"<pre>".to_vec();
+    escape(&mut out, text);
+    out
+}
+
+/// `text` with `&` and `<` escaped for HTML.
+#[total]
+fn escape(out: &mut Vec<u8>, text: &[u8]) {
+    for &c in text {
+        if c == b'&' {
+            out.extend_from_slice(b"&amp;");
+        } else if c == b'<' {
+            out.extend_from_slice(b"&lt;");
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// The document's base URL: the first `<base href>`'s, resolved against `url`, or `url`.
+#[total]
+fn base_url(dom: &Dom, url: &Url) -> Url {
+    let n = dom.len();
+    let mut i: usize = 0;
+    while i < n {
+        if dom.is_html(i, Tag::Base) {
+            if let Some(href) = dom.attribute(i, b"href") {
+                if let Some(b) = web::url::parse(href, Some(url)) {
+                    return b;
+                }
+            }
+        }
+        i += 1;
+    }
+    url.clone()
+}
+
+/// The page, laid out and printed.
+#[partial]
+#[unconfined]
+fn show(fetched: &Fetched, helper: Option<&[u8]>, width: usize, ansi: bool) -> Vec<u8> {
+    let ct = match &fetched.content_type {
+        Some(c) => Some(c.as_slice()),
+        None => None,
+    };
+    let text = decode(fetched.body.as_slice(), ct);
+    let html = is_html(&fetched.content_type);
+    let source = if html {
+        text
+    } else if is_text(&fetched.content_type) {
+        plain_html(text.as_slice())
+    } else {
+        let mut m = b"<p>(Not shown: ".to_vec();
+        if let Some(c) = ct {
+            escape(&mut m, c);
+        }
+        m.extend_from_slice(b")");
+        m
+    };
+    let input = normalize_newlines(source.as_slice());
+    let parsed = parse(input.as_slice());
+    let base = base_url(&parsed.dom, &fetched.url);
+    let mut sheets: Vec<Vec<u8>> = Vec::new();
+    if html {
+        let mut fetches: usize = 0;
+        for s in sheet_sources(&parsed.dom, parsed.root).as_slice() {
+            match s {
+                Sheet::Text(t) => sheets.push(t.clone()),
+                Sheet::Link(href) => {
+                    if fetches < MAX_SHEETS {
+                        fetches += 1;
+                        if let Some(sheet) = fetch_sheet(href.as_slice(), &base, helper) {
+                            sheets.push(sheet);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut page = layout_all(&parsed.dom, parsed.root, sheets.as_slice(), width);
+    let mut absolute = Vec::new();
+    for href in page.links.as_slice() {
+        match web::url::parse(href.as_slice(), Some(&base)) {
+            Some(u) => absolute.push(serialize(&u, false)),
+            None => absolute.push(href.clone()),
+        }
+    }
+    page.links = absolute;
+    page_text(&page, ansi)
+}
+
+/// A linked style sheet's text, or `None` if it could not be fetched.
+#[partial]
+#[unconfined]
+fn fetch_sheet(href: &[u8], base: &Url, helper: Option<&[u8]>) -> Option<Vec<u8>> {
+    let url = web::url::parse(href, Some(base))?;
+    let fetched: Result<Fetched, Failure> = fetch(&url, helper);
+    let Ok(f) = fetched else {
+        return None
+    };
+    if f.status >= 400 {
+        return None;
+    }
+    let ct = match &f.content_type {
+        Some(c) => Some(c.as_slice()),
+        None => None,
+    };
+    Some(decode(f.body.as_slice(), ct))
+}

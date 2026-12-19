@@ -6,8 +6,9 @@ as agreed:
 - **Rendering:** text mode. Block and inline layout, wrapping, headings, lists, `pre`, simple tables,
   numbered links you can follow, `alt` text.
 - **Networking:** a verified HTTP/1.1 client over the standard library's TCP for `http://`, plus
-  `file://`. For `https://`, a `curl` subprocess, labelled as an unverified helper outside the
-  proof boundary.
+  `file://`. For `https://`, `curl`, labelled as an unverified helper outside the proof boundary.
+  (Changed in B4: Rattle can't start a process, so curl runs in a helper beside the browser, not
+  as its subprocess. See below.)
 - **CSS:** parsing, selectors, the cascade and specificity, for the properties a text browser uses
   (`display`, `visibility`, `white-space`, `list-style-type`, …). **No JavaScript**, so `noscript`
   content is shown.
@@ -18,9 +19,9 @@ as agreed:
 |---|---|---|
 | B1 | HTML tree construction (§13.2.6): DOM arena, insertion modes, adoption agency, foster parenting, templates, foreign content, fragments | **done**: 1777/1784 tree-construction tests, crate proved total |
 | B2 | CSS: syntax, selectors, cascade, UA stylesheet, `style` attributes | **done**: crate proved total; selector matching agrees with cssselect on 5590/5590 random cases; 29/29 cascade tests |
-| B3 | Layout to text: wrapping, blocks, lists, tables, links | **done**: crate proved total; 27/27 golden tests; 6000/6000 random documents on every layout property |
-| B4 | Networking: URLs, HTTP/1.1 (chunked, redirects), `file://`, `https://` via `curl` | next |
-| B5 | Terminal UI: pager, follow numbered links, back | |
+| B3 | Layout to text: wrapping, blocks, lists, tables, links | **done**: crate proved total; 27/27 golden tests (30/30 after B4's fixes); 6000/6000 random documents on every layout property |
+| B4 | Networking: URLs, HTTP/1.1 (chunked, redirects), `file://`, `https://` via `curl` | **done**: `web` proved total, `net` and `browse` never panic; 969/987 WPT URL tests; 12,000/12,000 fuzzed responses agree with a model; 34/34 end-to-end HTTP tests |
+| B5 | Terminal UI: pager, follow numbered links, back | next |
 
 ## The proof boundary
 
@@ -30,8 +31,10 @@ as agreed:
 | `html` (tree builder, DOM) | yes | total, as above |
 | `css` (B2) | yes | total |
 | `layout` (B3) | yes | total |
-| HTTP over TCP (B4) | planned: yes, `never_panics` | no panic. I/O can't be total, since a socket can block |
-| `https://` via `curl` (B4) | **no** | it runs as a separate process; its output is just bytes to the verified parser |
+| `web` (B4): URLs, HTTP messages, encodings | yes | total |
+| `net` (B4): `file:`, `http:` over TCP, redirects | yes | `never_panics`: no panic. I/O can't be total, since a socket can block; timeouts and a 32 MiB cap bound it |
+| `browse` (B4) | yes | `never_panics` |
+| `https://` helper: `tools/https-helper.sh` and `curl` (B4) | **no** | a separate process; what it sends back is untrusted bytes to the verified parser |
 | Terminal I/O (B5) | planned: `never_panics` | no panic |
 
 "Total" is about crashes and termination, not about matching the spec. Conformance comes from the
@@ -87,3 +90,34 @@ tests (html5lib-tests for HTML).
   random tests check this.
 - **`htmlrender`**, a proved binary, prints a page at a given width, plain or with ANSI
   attributes, followed by its references. It is the renderer the browser in B5 will use.
+
+## Design decisions in B4
+
+- **The parsers are total, the I/O never panics.** The URL parser, the HTTP response parser and
+  the decoders (`web`) read every untrusted byte, and are proved total. `net` only moves bytes:
+  it resolves, connects, sends, reads with timeouts and a size cap, and loops over redirects. It
+  is proved never to panic. Its functions are `#[partial] #[unconfined]`, as any that use the
+  network must be.
+- **curl beside the browser, not under it.** Rattle's standard library can't start a process.
+  It has no `Command`, and its Linux layer has no `fork`, `clone` or `execve`. So
+  `tools/https-helper.sh` runs on its own and serves requests over two named pipes (see
+  `net/README.md`). It runs curl with `--raw --include` and no `-L`. TLS is all that stays
+  outside the boundary: status, headers, chunking and redirects are parsed by the verified code.
+- **Read until close.** Every request says `Connection: close`, so a response is whole when the
+  connection ends. Framing still matters: chunked bodies are decoded, `Content-Length` cuts the
+  body, and conflicting lengths are an error rather than a guess.
+- **Encoding sniffing, simplified.** BOM, then `charset`, then `<meta>`, then "valid UTF-8 or
+  windows-1252". There are only two decoders. See `web/README.md`.
+- **Style sheets in document order.** `css::sheet_sources` lists `<style>` text and
+  `<link rel=stylesheet>` hrefs in tree order. `browse` fetches the links (at most 32) and passes
+  the sheets to `layout::layout_all`, so a later sheet wins over an earlier one, as in a browser.
+- **`browse`**, a proved binary: `browse [--width N] [--ansi] [--helper DIR] URL` fetches,
+  decodes, parses, fetches style sheets, lays out, and prints the page and its links as absolute
+  URLs, resolved against `<base href>`. Text that is not HTML is shown as preformatted text;
+  other types say what they are. A path starting with `/` means `file:`, and a bare host name
+  means `http:`.
+- **Real pages found layout bugs.** Wikipedia over the helper showed two, now fixed and in the
+  golden tests: a `nowrap` run overflowing the line, and `figure { display: table }` losing its
+  content and wrapping its caption one letter per line.
+- **Test binaries:** `urltest` (the WPT URL cases) and `httpdump` (prints a parsed response), both
+  proved.
