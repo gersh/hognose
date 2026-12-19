@@ -65,13 +65,69 @@ trusted base (see [Assumptions](#assumptions)).
 
 ## Try it
 
-You need Rattle's compiler, built from source as Rattle's README describes (its bootstrap takes
-about 4 hours). Clone it beside this repository at commit `3237c1496`, so that `../rattle/rattle`
-holds its Bazel module. Then:
+**You need x86-64 Linux.** Rattle only targets x86-64 Linux, and its compiler needs AVX2. It
+won't build on macOS, Apple Silicon included. On a Mac, use an x86-64 Linux cloud VM or another
+Linux machine.
+
+Building Rattle's compiler (once) needs 32 GiB of memory, about 10 GB of disk, gcc, Bash 4.4 or
+later, GNU coreutils, and network access. Afterwards 16 GiB is enough.
+
+**1. Install Bazelisk as `bazel`.** Bazelisk fetches the Bazel version each repository pins (both
+pin 9.3.1):
 
 ```bash
-bazel build //browse
+mkdir -p ~/bin
 ```
+
+```bash
+curl -L -o ~/bin/bazel https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+```
+
+```bash
+chmod +x ~/bin/bazel
+```
+
+Then make sure `~/bin` is on your `PATH`.
+
+**2. Install [rustup](https://rustup.rs).** Rattle's bootstrap uses it to build AnTT, Rattle's
+proof checker.
+
+**3. Clone Rattle at the commit this project uses, and build its compiler.** This takes four to six
+hours on 12 cores; see
+[Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-from-source).
+
+```bash
+git clone https://github.com/anthropics/rattle ~/rattle
+```
+
+```bash
+git -C ~/rattle checkout 3237c1496
+```
+
+```bash
+cd ~/rattle/antt && rustup target add x86_64-unknown-linux-musl
+```
+
+```bash
+cd ~/rattle/rattle && ./bootstrap.sh
+```
+
+**4. Clone hognose beside it**, so that `../rattle/rattle` from hognose is Rattle's Bazel module
+(this project's `MODULE.bazel` points there):
+
+```bash
+git clone https://github.com/gersh/hognose ~/hognose
+```
+
+```bash
+cd ~/hognose && bazel build //browse
+```
+
+The first build checks Rattle's standard library and then every proof in this project, so it
+takes a while. Later builds recheck only what changed. If a proof fails, there's no binary.
+
+If Bazel says `The repository's path is "../rattle/rattle" ... does not exist`, Rattle isn't
+cloned beside hognose: check that `~/rattle/rattle` exists.
 
 ```bash
 bazel-bin/browse/browse http://example.com/
