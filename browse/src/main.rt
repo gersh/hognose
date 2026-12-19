@@ -7,6 +7,12 @@
 //! it. The engine is FILE, or else the environment variable `HOGNOSE_ENGINE`'s file. What scripts
 //! print goes to standard error in a dump, and nowhere in the pager.
 //!
+//! In the pager the page stays live. Its links, buttons, fields and elements with click listeners
+//! are numbered: `N` clicks one and `N TEXT` types into one. Between commands the pager polls the
+//! keyboard and runs the page's timers when they are due, a slice of fuel at a time, then lays the
+//! page out again if the scripts changed it. Requests from the scripts go to the page's own origin
+//! only, and a navigation, or a form sent, loads the next page.
+//!
 //! With standard input a terminal, or with `--interactive`, it is a pager (`ui`): it shows a
 //! screen at a time, reads a command line, and follows links, goes back, finds text… With
 //! `--plain` it shows no ANSI attributes. Otherwise, or with `--dump`, it prints the page and then
@@ -267,10 +273,17 @@ fn base_url(dom: &Dom, url: &Url) -> Url {
     url.clone()
 }
 
-/// The page, laid out, with its links made absolute.
+/// A fetched document, parsed: as HTML, as text in a `<pre>`, or a note that it isn't shown.
+#[derive(Drop)]
+struct Parsed {
+    dom: Dom,
+    root: usize,
+    html: bool,
+}
+
 #[partial]
 #[unconfined]
-fn render(fetched: &Fetched, helper: Option<&[u8]>, engine: Option<&[u8]>, log: bool, width: usize, ansi: bool) -> layout::Page {
+fn parse_fetched(fetched: &Fetched) -> Parsed {
     let ct = match &fetched.content_type {
         Some(c) => Some(c.as_slice()),
         None => None,
@@ -291,57 +304,86 @@ fn render(fetched: &Fetched, helper: Option<&[u8]>, engine: Option<&[u8]>, log: 
     };
     let input = normalize_newlines(source.as_slice());
     let parsed = parse(input.as_slice());
-    let root = parsed.root;
-    let mut dom = parsed.dom;
-    let base = base_url(&dom, &fetched.url);
-    if html {
-        if let Some(e) = engine {
-            dom = run_scripts(e, dom, fetched, &base, helper, log);
-        }
-    }
-    let base = base_url(&dom, &fetched.url);
+    Parsed { dom: parsed.dom, root: parsed.root, html }
+}
+
+/// The document's style sheets: its `<style>` elements and its linked sheets, in order.
+#[partial]
+#[unconfined]
+fn sheets_of(dom: &Dom, root: usize, base: &Url, helper: Option<&[u8]>) -> Vec<Vec<u8>> {
     let mut sheets: Vec<Vec<u8>> = Vec::new();
-    if html {
-        let mut fetches: usize = 0;
-        for s in sheet_sources(&dom, root).as_slice() {
-            match s {
-                Sheet::Text(t) => sheets.push(t.clone()),
-                Sheet::Link(href) => {
-                    if fetches < MAX_SHEETS {
-                        fetches += 1;
-                        if let Some(sheet) = fetch_sheet(href.as_slice(), &base, helper) {
-                            sheets.push(sheet);
-                        }
+    let mut fetches: usize = 0;
+    for s in sheet_sources(dom, root).as_slice() {
+        match s {
+            Sheet::Text(t) => sheets.push(t.clone()),
+            Sheet::Link(href) => {
+                if fetches < MAX_SHEETS {
+                    fetches += 1;
+                    if let Some(sheet) = fetch_sheet(href.as_slice(), base, helper) {
+                        sheets.push(sheet);
                     }
                 }
             }
         }
     }
-    let mut page = layout_all(&dom, root, sheets.as_slice(), width);
-    let mut absolute = Vec::new();
+    sheets
+}
+
+/// The page's links, made absolute against `base`.
+#[partial]
+#[unconfined]
+fn absolute(page: &mut layout::Page, base: &Url) {
+    let mut links = Vec::new();
     for href in page.links.as_slice() {
-        match web::url::parse(href.as_slice(), Some(&base)) {
-            Some(u) => absolute.push(serialize(&u, false)),
-            None => absolute.push(href.clone()),
+        if href.len() == 0 {
+            links.push(Vec::new());
+            continue;
+        }
+        match web::url::parse(href.as_slice(), Some(base)) {
+            Some(u) => links.push(serialize(&u, false)),
+            None => links.push(href.clone()),
         }
     }
-    page.links = absolute;
+    page.links = links;
+}
+
+/// The page laid out once its scripts have run to their end (a dump).
+#[partial]
+#[unconfined]
+fn render(fetched: &Fetched, helper: Option<&[u8]>, engine: Option<&[u8]>, log: bool, width: usize, ansi: bool) -> layout::Page {
+    let parsed = parse_fetched(fetched);
+    let root = parsed.root;
+    let mut dom = parsed.dom;
+    if parsed.html {
+        if let Some(e) = engine {
+            dom = run_scripts(e, dom, fetched, helper, log);
+        }
+    }
+    let base = base_url(&dom, &fetched.url);
+    let sheets = if parsed.html { sheets_of(&dom, root, &base, helper) } else { Vec::new() };
+    let mut page = layout_all(&dom, root, sheets.as_slice(), width);
+    absolute(&mut page, &base);
     let _ = ansi;
     page
 }
 
 /// The most scripts fetched for a page.
 const MAX_SCRIPTS: usize = 64;
-/// How many WebAssembly instructions a page's scripts may take in all: about a minute.
+/// How many WebAssembly instructions a page's scripts may take to load: about a minute.
 const SCRIPT_FUEL: u64 = 10_000_000_000;
+/// How many they may take for each thing that happens later (a click, a timer, a response):
+/// about six seconds. A script still busy after that goes on at the next.
+const SLICE_FUEL: u64 = 1_000_000_000;
+/// The most rounds of requests and responses after one thing happens.
+const MAX_ROUNDS: usize = 16;
 
-/// The document after its scripts ran, inline ones and those fetched from their `src`.
+/// The page's scripts, inline ones and those fetched from their `src`.
 #[partial]
 #[unconfined]
-fn run_scripts(engine: &[u8], dom: Dom, fetched: &Fetched, base: &Url, helper: Option<&[u8]>, log: bool) -> Dom {
+fn script_sources(dom: &Dom, base: &Url, helper: Option<&[u8]>) -> Vec<(usize, Vec<u8>)> {
     let mut sources: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut fetches: usize = 0;
-    for s in jsdom::scripts(&dom).as_slice() {
+    for s in jsdom::scripts(dom).as_slice() {
         match &s.src {
             Some(src) => {
                 if fetches < MAX_SCRIPTS {
@@ -354,9 +396,28 @@ fn run_scripts(engine: &[u8], dom: Dom, fetched: &Fetched, base: &Url, helper: O
             None => sources.push((s.node, s.text.clone())),
         }
     }
+    sources
+}
+
+/// Now, in nanoseconds since 1970.
+#[partial]
+#[unconfined]
+fn now_ns() -> u64 {
+    match std::time::UNIX_EPOCH.try_elapsed() {
+        Ok(d) => d.as_secs().saturating_mul(1_000_000_000).saturating_add(d.subsec_nanos() as u64),
+        Err(_) => 0,
+    }
+}
+
+/// The document after its scripts ran to their end, with the timers on a virtual clock (a dump).
+#[partial]
+#[unconfined]
+fn run_scripts(engine: &[u8], dom: Dom, fetched: &Fetched, helper: Option<&[u8]>, log: bool) -> Dom {
+    let base = base_url(&dom, &fetched.url);
+    let sources = script_sources(&dom, &base, helper);
     let mut page = jsdom::new_page(dom);
     let url = serialize(&fetched.url, false);
-    let out = jsdom::run_scripts(engine, &mut page, url.as_slice(), sources, SCRIPT_FUEL, 1_767_225_600_000_000_000);
+    let out = jsdom::run_scripts(engine, &mut page, url.as_slice(), sources, SCRIPT_FUEL, now_ns());
     if log {
         let _ = std::io::stderr().write_all(out.stderr.as_slice());
         let _ = std::io::stderr().write_all(out.stdout.as_slice());
@@ -428,38 +489,6 @@ fn terminal_size() -> (usize, usize) {
     (if rows > 0 { rows } else { 24 }, if cols > 0 { cols } else { 80 })
 }
 
-/// Fetches and lays out `url` for the pager, or says why it could not.
-#[partial]
-#[unconfined]
-fn load(url: &Url, helper: Option<&[u8]>, engine: Option<&[u8]>, width: usize, ansi: bool) -> Result<ui::Page, Vec<u8>> {
-    let fetched = match fetch(url, helper) {
-        Ok(f) => f,
-        Err(e) => return Err(describe(&e)),
-    };
-    let page = render(&fetched, helper, engine, false, width, ansi);
-    let shown = page_text(&page, ansi);
-    let plain = if ansi { page_text(&page, false) } else { shown.clone() };
-    let references = if page.links.len() > 0 { page.lines.len() + 1 } else { page.lines.len() };
-    let mut title = page.title.clone();
-    if fetched.status >= 400 {
-        let mut t = b"[status ".to_vec();
-        push_number(&mut t, fetched.status as usize);
-        t.extend_from_slice(b"] ");
-        t.extend_from_slice(title.as_slice());
-        title = t;
-    }
-    Ok(ui::Page {
-        url: fetched.url.clone(),
-        title,
-        lines: split_lines(shown.as_slice()),
-        plain: split_lines(plain.as_slice()),
-        links: page.links.clone(),
-        references,
-        anchors: page.anchors.clone(),
-        top: 0,
-    })
-}
-
 /// The lines of `text`, without the empty one after a final newline.
 #[total]
 fn split_lines(text: &[u8]) -> Vec<Vec<u8>> {
@@ -521,6 +550,247 @@ fn write_out(bytes: &[u8]) {
     let _ = out.flush();
 }
 
+/// A page in the pager whose scripts still run: its session, and what laying it out again needs.
+#[derive(Drop)]
+struct Doc {
+    session: jsdom::Session,
+    root: usize,
+    sheets: Vec<Vec<u8>>,
+    url: Url,
+    status: u16,
+    started: Option<std::time::Instant>,
+}
+
+/// Milliseconds since the page started.
+#[partial]
+#[unconfined]
+fn elapsed(doc: &Doc) -> u64 {
+    let Some(start) = doc.started else {
+        return 0
+    };
+    let Ok(now) = std::time::Instant::try_now() else {
+        return 0
+    };
+    let d = now.duration_since(start);
+    d.as_secs().saturating_mul(1000).saturating_add(d.subsec_millis() as u64)
+}
+
+/// Whether `a` and `b` have the same origin: scheme, host and port (any two `file:` URLs do).
+#[total]
+fn same_origin(a: &Url, b: &Url) -> bool {
+    if a.scheme != b.scheme {
+        return false;
+    }
+    if a.scheme.as_slice() == b"file" {
+        return true;
+    }
+    a.host == b.host && web::http::port_of(a) == web::http::port_of(b)
+}
+
+/// Sends the requests the page's scripts made (to its own origin only: others fail, as without
+/// CORS) and gives them the responses, then lets the scripts run, for `MAX_ROUNDS` rounds.
+#[partial]
+#[unconfined]
+fn serve(doc: &mut Doc, helper: Option<&[u8]>) {
+    let mut rounds: usize = 0;
+    while rounds < MAX_ROUNDS {
+        rounds += 1;
+        let requests = core::mem::take(&mut doc.session.page.requests);
+        if requests.len() == 0 {
+            break;
+        }
+        for r in requests {
+            let mut text: Vec<u8> = Vec::new();
+            let target = web::url::parse(r.url.as_slice(), None);
+            let fetched = match &target {
+                Some(u) => {
+                    if same_origin(u, &doc.url) {
+                        match net::send(u, r.method.as_slice(), r.content_type.as_slice(), r.body.as_slice(), helper) {
+                            Ok(f) => Some(f),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            match fetched {
+                Some(f) => {
+                    push_number(&mut text, f.status as usize);
+                    text.push(0);
+                    let ct = match &f.content_type {
+                        Some(c) => c.clone(),
+                        None => Vec::new(),
+                    };
+                    text.extend_from_slice(ct.as_slice());
+                    text.push(0);
+                    text.extend_from_slice(serialize(&f.url, false).as_slice());
+                    text.push(0);
+                    let body = decode(f.body.as_slice(), if ct.len() > 0 { Some(ct.as_slice()) } else { None });
+                    text.extend_from_slice(body.as_slice());
+                }
+                None => text.extend_from_slice(b"0\0\0\0"),
+            }
+            jsdom::push_event(&mut doc.session.page, jsdom::RESPONSE, r.id, text);
+        }
+        let t = elapsed(doc);
+        jsdom::settle(&mut doc.session, t, SLICE_FUEL);
+    }
+}
+
+/// Runs the page's scripts up to now: the timers due, and the events queued.
+#[partial]
+#[unconfined]
+fn pump(doc: &mut Doc, helper: Option<&[u8]>) {
+    let t = elapsed(doc);
+    jsdom::settle(&mut doc.session, t, SLICE_FUEL);
+    serve(doc, helper);
+    // What the scripts print goes nowhere in the pager.
+    let _ = jsdom::take_output(&mut doc.session);
+}
+
+/// The live page's layout additions.
+#[total]
+fn live_of(p: &jsdom::Page) -> layout::Live {
+    let mut controls = Vec::new();
+    for c in p.controls.as_slice() {
+        controls.push((c.node, c.value.clone(), c.checked));
+    }
+    layout::Live { clickable: p.clickable.clone(), controls }
+}
+
+/// A laid-out page as the pager shows it.
+#[partial]
+#[unconfined]
+fn to_ui(page: &layout::Page, url: &Url, status: u16, ansi: bool, live: bool) -> ui::Page {
+    let shown = page_text(page, ansi);
+    let plain = if ansi { page_text(page, false) } else { shown.clone() };
+    let references = if page.links.len() > 0 { page.lines.len() + 1 } else { page.lines.len() };
+    let mut title = page.title.clone();
+    if status >= 400 {
+        let mut t = b"[status ".to_vec();
+        push_number(&mut t, status as usize);
+        t.extend_from_slice(b"] ");
+        t.extend_from_slice(title.as_slice());
+        title = t;
+    }
+    ui::Page {
+        url: url.clone(),
+        title,
+        lines: split_lines(shown.as_slice()),
+        plain: split_lines(plain.as_slice()),
+        links: page.links.clone(),
+        references,
+        anchors: page.anchors.clone(),
+        top: 0,
+        live,
+        targets: page.targets.clone(),
+    }
+}
+
+/// The live page laid out as its scripts have left it.
+#[partial]
+#[unconfined]
+fn relayout(doc: &Doc, width: usize, ansi: bool) -> ui::Page {
+    let dom = &doc.session.page.dom;
+    let live = live_of(&doc.session.page);
+    let mut page = layout::layout_live(dom, doc.root, doc.sheets.as_slice(), width, Some(&live));
+    let base = base_url(dom, &doc.url);
+    absolute(&mut page, &base);
+    to_ui(&page, &doc.url, doc.status, ansi, !jsdom::ended(&doc.session))
+}
+
+/// A request to send for a page: its method, and its body's type and bytes.
+#[derive(Clone, Drop)]
+struct Form {
+    method: Vec<u8>,
+    content_type: Vec<u8>,
+    body: Vec<u8>,
+}
+
+/// Fetches `url` (with `form`, for a form's `POST`) and lays it out for the pager, running its
+/// scripts if there is an engine: then the page stays live. Or says why it could not.
+#[partial]
+#[unconfined]
+fn load(url: &Url, form: Option<&Form>, helper: Option<&[u8]>, engine: Option<&[u8]>, width: usize, ansi: bool) -> Result<(ui::Page, Option<Doc>), Vec<u8>> {
+    let got = match form {
+        Some(f) => net::send(url, f.method.as_slice(), f.content_type.as_slice(), f.body.as_slice(), helper),
+        None => fetch(url, helper),
+    };
+    let fetched = match got {
+        Ok(f) => f,
+        Err(e) => return Err(describe(&e)),
+    };
+    let parsed = parse_fetched(&fetched);
+    let root = parsed.root;
+    let Some(e) = engine else {
+        let page = render(&fetched, helper, None, false, width, ansi);
+        return Ok((to_ui(&page, &fetched.url, fetched.status, ansi, false), None))
+    };
+    if !parsed.html {
+        let page = render(&fetched, helper, None, false, width, ansi);
+        return Ok((to_ui(&page, &fetched.url, fetched.status, ansi, false), None));
+    }
+    let base = base_url(&parsed.dom, &fetched.url);
+    let sources = script_sources(&parsed.dom, &base, helper);
+    let address = serialize(&fetched.url, false);
+    let session = jsdom::open(e, jsdom::new_page(parsed.dom), address.as_slice(), sources, now_ns());
+    let mut doc = Doc { session, root, sheets: Vec::new(), url: fetched.url.clone(), status: fetched.status, started: std::time::Instant::try_now().ok() };
+    jsdom::settle(&mut doc.session, 0, SCRIPT_FUEL);
+    serve(&mut doc, helper);
+    let _ = jsdom::take_output(&mut doc.session);
+    let base = base_url(&doc.session.page.dom, &fetched.url);
+    doc.sheets = sheets_of(&doc.session.page.dom, root, &base, helper);
+    doc.session.page.changed = false;
+    let page = relayout(&doc, width, ansi);
+    Ok((page, Some(doc)))
+}
+
+/// Waits for standard input to have something to read, for at most `ms` milliseconds. Says
+/// whether it has.
+#[partial]
+#[unconfined]
+fn input_ready(ms: u64) -> bool {
+    // fd 0, events POLLIN.
+    let mut fds = [0u8, 0, 0, 0, 1, 0, 0, 0];
+    let timeout = if ms > 0x7fff_ffff { 0x7fff_ffff } else { ms as u32 };
+    std::os::linux::poll(&mut fds, 1, timeout) != 0
+}
+
+/// Sleeps for `ms` milliseconds.
+#[partial]
+#[unconfined]
+fn sleep_ms(ms: u64) {
+    let _ = std::thread::try_sleep(std::time::Duration::from_millis(ms));
+}
+
+/// What a step of the pager should do with the page it shows.
+#[derive(Clone, Drop)]
+enum Next {
+    Stay,
+    /// Show a new page: `url`, fetched with `form` if there is one.
+    Go(Url, Option<Form>),
+}
+
+/// After the scripts ran: where they asked to go, if anywhere. A fragment of this same page is a
+/// move within it, which `interactive` does itself.
+#[partial]
+#[unconfined]
+fn navigation(doc: &mut Doc) -> Next {
+    let Some(n) = core::mem::take(&mut doc.session.page.navigation) else {
+        return Next::Stay
+    };
+    let Some(url) = web::url::parse(n.url.as_slice(), Some(&doc.url)) else {
+        return Next::Stay
+    };
+    if n.method.as_slice() == b"GET" {
+        Next::Go(url, None)
+    } else {
+        Next::Go(url, Some(Form { method: n.method.clone(), content_type: n.content_type.clone(), body: n.body.clone() }))
+    }
+}
+
 /// The pager.
 #[partial]
 #[unconfined]
@@ -533,14 +803,71 @@ fn interactive(start: &Url, helper: Option<&[u8]>, engine: Option<&[u8]>, width:
     // Clear between screens only on a terminal: a script reading the output sees plain lines.
     let clear = is_terminal(1);
     let mut session: Session = ui::new_session(rows, cols);
-    match load(start, helper, engine, width, ansi) {
-        Ok(p) => ui::push_arrived(&mut session, p),
+    // The live page behind the page shown, if it is the one most recently loaded.
+    let mut doc: Option<Doc> = None;
+    let mut doc_at: usize = 0;
+    match load(start, None, helper, engine, width, ansi) {
+        Ok((p, d)) => {
+            ui::push_arrived(&mut session, p);
+            doc = d;
+            doc_at = session.at;
+        }
         Err(m) => ui::push(&mut session, ui::message_page(start, m.as_slice())),
     }
     let mut input = std::io::stdin();
     let mut pending = Vec::new();
+    let mut next = Next::Stay;
+    let mut steps: usize = 0;
     loop {
+        steps = steps.saturating_add(1);
+        // Where the scripts asked to go.
+        if let Next::Go(url, form) = core::mem::replace(&mut next, Next::Stay) {
+            let here = session.at < session.pages.len() && ui::same_document(&url, &session.pages[session.at].url);
+            if here && form.is_none() {
+                let mut p = session.pages[session.at].clone();
+                p.url = url;
+                ui::push_arrived(&mut session, p);
+                doc_at = session.at;
+            } else {
+                go(&mut session, &mut doc, &mut doc_at, &url, form.as_ref(), false, helper, engine, width, ansi);
+            }
+        }
+        let live = match &doc {
+            Some(d) => doc_at == session.at && !jsdom::ended(&d.session),
+            None => false,
+        };
+        // The page shown is a live page's only while it is the one most recently loaded.
+        if session.at < session.pages.len() && !live {
+            session.pages[session.at].live = false;
+        }
         write_out(ui::screen(&session, clear).as_slice());
+        // Wait for a command, or for the page's next timer.
+        if live {
+            let mut redraw = false;
+            if let Some(d) = &mut doc {
+                let due = d.session.due;
+                if pending.len() == 0 && d.session.how == jsdom::WAITING && due != jsdom::NO_DUE {
+                    let now = elapsed(d);
+                    let wait = if due > now { due - now } else { 0 };
+                    if !input_ready(wait) {
+                        pump(d, helper);
+                        next = navigation(d);
+                        redraw = true;
+                    }
+                } else if d.session.how == jsdom::BUSY && pending.len() == 0 && !input_ready(0) {
+                    pump(d, helper);
+                    next = navigation(d);
+                    redraw = true;
+                }
+            }
+            if redraw {
+                refresh(&mut session, &mut doc, width, ansi);
+                if !clear {
+                    write_out(b"\n");
+                }
+                continue;
+            }
+        }
         let Some(line) = read_line(&mut input, &mut pending) else {
             break
         };
@@ -550,28 +877,102 @@ fn interactive(start: &Url, helper: Option<&[u8]>, engine: Option<&[u8]>, width:
         match ui::step(&mut session, ui::parse_command(line.as_slice())) {
             Action::Show => {}
             Action::Quit => break,
-            Action::Load(url, replace) => {
-                let mut m = b"loading ".to_vec();
-                m.extend_from_slice(layout::line::sanitize(serialize(&url, false).as_slice()).as_slice());
-                m.extend_from_slice(b" ...\n");
-                write_out(m.as_slice());
-                match load(&url, helper, engine, width, ansi) {
-                    Ok(p) => {
-                        if replace {
-                            ui::replace(&mut session, p);
-                        } else {
-                            ui::push_arrived(&mut session, p);
+            Action::Activate(n) => {
+                if let Some(d) = &mut doc {
+                    jsdom::push_event(&mut d.session.page, jsdom::CLICK, n, Vec::new());
+                    pump(d, helper);
+                    next = navigation(d);
+                }
+                refresh(&mut session, &mut doc, width, ansi);
+            }
+            Action::Type(n, text) => {
+                if let Some(d) = &mut doc {
+                    jsdom::push_event(&mut d.session.page, jsdom::INPUT, n, text);
+                    pump(d, helper);
+                    next = navigation(d);
+                }
+                refresh(&mut session, &mut doc, width, ansi);
+            }
+            Action::Wait(ms) => {
+                // Sleep, running the timers that come due meanwhile.
+                let end = match &doc {
+                    Some(d) => elapsed(d).saturating_add(ms as u64),
+                    None => 0,
+                };
+                if live {
+                    let mut k: usize = 0;
+                    while k < 100_000 {
+                        k += 1;
+                        let Some(d) = &mut doc else { break };
+                        let now = elapsed(d);
+                        if now >= end {
+                            break;
+                        }
+                        let due = d.session.due;
+                        let until = if d.session.how == jsdom::WAITING && due != jsdom::NO_DUE && due < end { due } else { end };
+                        if until > now {
+                            sleep_ms(until - now);
+                        }
+                        pump(d, helper);
+                        let n = navigation(d);
+                        if let Next::Go(_, _) = n {
+                            next = n;
+                            break;
                         }
                     }
-                    Err(e) => {
-                        let mut m = b"could not load: ".to_vec();
-                        m.extend_from_slice(e.as_slice());
-                        session.message = m;
-                    }
+                    refresh(&mut session, &mut doc, width, ansi);
+                } else {
+                    sleep_ms(ms as u64);
                 }
+            }
+            Action::Load(url, replace) => {
+                go(&mut session, &mut doc, &mut doc_at, &url, None, replace, helper, engine, width, ansi);
             }
         }
     }
     write_out(b"\n");
     0
+}
+
+/// Lays out the live page again, if its scripts changed it.
+#[partial]
+#[unconfined]
+fn refresh(session: &mut Session, doc: &mut Option<Doc>, width: usize, ansi: bool) {
+    let Some(d) = doc else {
+        return
+    };
+    if d.session.page.changed || jsdom::ended(&d.session) {
+        d.session.page.changed = false;
+        let p = relayout(d, width, ansi);
+        ui::refresh(session, p);
+    }
+}
+
+/// Loads `url` as the next page (or in place of this one, for `replace`).
+#[partial]
+#[unconfined]
+fn go(session: &mut Session, doc: &mut Option<Doc>, doc_at: &mut usize, url: &Url, form: Option<&Form>, replace: bool, helper: Option<&[u8]>, engine: Option<&[u8]>, width: usize, ansi: bool) {
+    let mut m = b"loading ".to_vec();
+    m.extend_from_slice(layout::line::sanitize(serialize(url, false).as_slice()).as_slice());
+    m.extend_from_slice(b" ...\n");
+    write_out(m.as_slice());
+    match load(url, form, helper, engine, width, ansi) {
+        Ok((p, d)) => {
+            if session.at < session.pages.len() {
+                session.pages[session.at].live = false;
+            }
+            if replace {
+                ui::replace(session, p);
+            } else {
+                ui::push_arrived(session, p);
+            }
+            *doc = d;
+            *doc_at = session.at;
+        }
+        Err(e) => {
+            let mut m = b"could not load: ".to_vec();
+            m.extend_from_slice(e.as_slice());
+            session.message = m;
+        }
+    }
 }

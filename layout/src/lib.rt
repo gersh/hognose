@@ -21,12 +21,15 @@ use html::{Dom, Tag};
 use engine::{Prep, atomic, attr_text, flag, replaced, run_marked, style_of, text_content};
 use line::add;
 
-/// A page laid out: its lines, the targets of its numbered links (link `n` is `links[n - 1]`),
-/// its title, and its anchors: each `id` (and `a name`) with the line its element starts on.
+/// A page laid out: its lines, the targets of its numbered links (link `n` is `links[n - 1]`,
+/// and its element `targets[n - 1]`), its title, and its anchors: each `id` (and `a name`) with
+/// the line its element starts on. On a live page the numbers also go to form controls and to
+/// elements with click listeners, whose `links` entry is empty.
 #[derive(Drop)]
 pub struct Page {
     pub lines: Vec<Line>,
     pub links: Vec<Vec<u8>>,
+    pub targets: Vec<usize>,
     pub title: Vec<u8>,
     pub anchors: Vec<(Vec<u8>, usize)>,
 }
@@ -60,7 +63,24 @@ fn integer(dom: &Dom, n: usize, name: &[u8]) -> Option<usize> {
     if any { Some(v) } else { None }
 }
 
-fn prepare(dom: &Dom, root: usize, styles: Vec<Style>, links: &mut Vec<Vec<u8>>) -> Prep {
+/// What a page's scripts add to its layout: the elements with click listeners, and the form
+/// controls they changed (node, text, and 1 or 2 for an unchecked or checked box).
+#[derive(Clone, Drop)]
+pub struct Live {
+    pub clickable: Vec<usize>,
+    pub controls: Vec<(usize, Vec<u8>, u8)>,
+}
+
+/// Whether element `e` is a form control a live page numbers.
+fn is_control(dom: &Dom, e: usize) -> bool {
+    if dom.is_html(e, Tag::Input) {
+        let kind = lower(engine::attr_text(dom, e, b"type").as_slice());
+        return kind.as_slice() != b"hidden";
+    }
+    dom.is_html(e, Tag::Button) || dom.is_html(e, Tag::Select) || dom.is_html(e, Tag::Textarea)
+}
+
+fn prepare(dom: &Dom, root: usize, styles: Vec<Style>, links: &mut Vec<Vec<u8>>, targets: &mut Vec<usize>, live: Option<&Live>) -> Prep {
     let n = dom.len();
     let mut shown = Vec::new();
     let mut numbers = Vec::new();
@@ -73,7 +93,11 @@ fn prepare(dom: &Dom, root: usize, styles: Vec<Style>, links: &mut Vec<Vec<u8>>)
         i += 1;
     }
     let t = tree(dom, root);
-    let mut prep = Prep { styles, shown, links: numbers, ordinals };
+    let controls = match live {
+        Some(l) => l.controls.clone(),
+        None => Vec::new(),
+    };
+    let mut prep = Prep { styles, shown, links: numbers, ordinals, controls };
     for &e in t.order.as_slice() {
         let parent_ok = match dom.parent(e) {
             Some(p) => e == root || (flag(prep.shown.as_slice(), p) && !atomic(dom, p)),
@@ -129,7 +153,7 @@ fn prepare(dom: &Dom, root: usize, styles: Vec<Style>, links: &mut Vec<Vec<u8>>)
         let own = match dom.node(e) {
             Some(node) => match &node.data {
                 html::Data::Text(text) => visible && !all_space(text.as_slice()),
-                html::Data::Element(_) => match replaced(dom, e) {
+                html::Data::Element(_) => match replaced(dom, prep.controls.as_slice(), e) {
                     Some(w) => visible && w.len() > 0,
                     None => false,
                 },
@@ -148,17 +172,40 @@ fn prepare(dom: &Dom, root: usize, styles: Vec<Style>, links: &mut Vec<Vec<u8>>)
             }
         }
     }
-    // Links that show something, numbered in tree order.
+    // On a live page, what has a click listener.
+    let none: Vec<usize> = Vec::new();
+    let marks = match live {
+        Some(l) => l.clickable.as_slice(),
+        None => none.as_slice(),
+    };
+    let mut clickable: Vec<bool> = Vec::new();
+    let mut q: usize = 0;
+    while q < n {
+        clickable.push(false);
+        q += 1;
+    }
+    for &c in marks {
+        if c < clickable.len() {
+            clickable[c] = true;
+        }
+    }
+    // Links that show something, numbered in tree order; on a live page, controls and what has a
+    // click listener (or an `onclick` attribute) too.
     let count = t.order.len();
     let mut m: usize = 0;
     while m < count && m < t.order.len() {
         let e = t.order[m];
         m += 1;
-        if flag(content.as_slice(), e)
-            && (dom.is_html(e, Tag::A) || dom.is_html(e, Tag::Area))
-            && dom.attribute(e, b"href").is_some()
-        {
-            links.push(attr_text(dom, e, b"href"));
+        if !flag(content.as_slice(), e) {
+            continue;
+        }
+        let link = (dom.is_html(e, Tag::A) || dom.is_html(e, Tag::Area)) && dom.attribute(e, b"href").is_some();
+        let other = live.is_some()
+            && dom.element(e).is_some()
+            && (is_control(dom, e) || flag(clickable.as_slice(), e) || dom.attribute(e, b"onclick").is_some());
+        if link || other {
+            links.push(if link { attr_text(dom, e, b"href") } else { Vec::new() });
+            targets.push(e);
             if e < prep.links.len() {
                 prep.links[e] = links.len();
             }
@@ -248,10 +295,16 @@ pub fn layout(dom: &Dom, root: usize, sheets: &[Vec<u8>], width: usize) -> Page 
 /// Lays out the document under `root` in `width` columns, with `sheets` as all its author style
 /// sheets, in order (as `css::sheet_sources` lists them, once fetched).
 pub fn layout_all(dom: &Dom, root: usize, sheets: &[Vec<u8>], width: usize) -> Page {
+    layout_live(dom, root, sheets, width, None)
+}
+
+/// `layout_all` for a live page: `live` says what its scripts added.
+pub fn layout_live(dom: &Dom, root: usize, sheets: &[Vec<u8>], width: usize, live: Option<&Live>) -> Page {
     let width = if width == 0 { 1 } else if width > MAX_WIDTH { MAX_WIDTH } else { width };
     let styles = compute(dom, root, sheets);
     let mut links = Vec::new();
-    let prep = prepare(dom, root, styles, &mut links);
+    let mut targets = Vec::new();
+    let prep = prepare(dom, root, styles, &mut links, &mut targets, live);
     // Tables, innermost first: a table comes after its ancestors in tree order.
     let mut rendered: Vec<Option<Vec<Line>>> = Vec::new();
     let n = dom.len();
@@ -280,5 +333,5 @@ pub fn layout_all(dom: &Dom, root: usize, sheets: &[Vec<u8>], width: usize) -> P
         lines.pop();
     }
     let anchors = anchors(dom, root, starts.as_slice());
-    Page { lines, links, title: title(dom, root), anchors }
+    Page { lines, links, targets, title: title(dom, root), anchors }
 }

@@ -25,8 +25,12 @@ pub enum Command {
     Top,
     /// The end of the page (`e`).
     End,
-    /// Follow link N (a number).
+    /// Follow link N (a number); on a live page, click it.
     Follow(usize),
+    /// Type TEXT into form control N, on a live page (`N TEXT`).
+    Enter(usize, Vec<u8>),
+    /// Wait MS milliseconds (`w MS`; a second by default), while the page's scripts run.
+    Wait(usize),
     /// The previous page in the history (`u`, `back` or `<`).
     Back,
     /// The next page in the history (`f`, `forward` or `>`).
@@ -92,9 +96,25 @@ pub fn parse_command(line: &[u8]) -> Command {
     if let Some(n) = number(l) {
         return Command::Follow(n);
     }
+    // A number, a space, then text.
+    let mut d: usize = 0;
+    while d < l.len() && l[d] >= b'0' && l[d] <= b'9' {
+        d += 1;
+    }
+    if d > 0 && d < l.len() && is_space(l[d]) {
+        if let Some(n) = number(&l[..d]) {
+            return Command::Enter(n, trim(&l[d..]).to_vec());
+        }
+    }
     if l[0] == b'/' {
         let text = trim(&l[1..]);
         return if text.len() == 0 { Command::FindNext } else { Command::Find(text.to_vec()) };
+    }
+    if l.len() >= 2 && l[0] == b'w' && is_space(l[1]) {
+        return match number(trim(&l[2..])) {
+            Some(ms) => Command::Wait(ms),
+            None => Command::Unknown,
+        };
     }
     if l.len() >= 2 && l[0] == b'g' && is_space(l[1]) {
         return Command::Go(trim(&l[2..]).to_vec());
@@ -115,6 +135,7 @@ pub fn parse_command(line: &[u8]) -> Command {
         b"?" | b"h" | b"help" => Command::Help,
         b"q" | b"quit" | b"exit" => Command::Quit,
         b"g" | b"go" => Command::Go(Vec::new()),
+        b"w" | b"wait" => Command::Wait(1000),
         _ => Command::Unknown,
     }
 }
@@ -136,6 +157,10 @@ pub struct Page {
     pub anchors: Vec<(Vec<u8>, usize)>,
     /// The first line on the screen.
     pub top: usize,
+    /// On a live page (its scripts still run), number N is the element `targets[N - 1]`, which a
+    /// `Follow` clicks; its `links` entry is empty for what is not a link.
+    pub live: bool,
+    pub targets: Vec<usize>,
 }
 
 /// A page that only says something: for a URL that could not be fetched.
@@ -156,6 +181,8 @@ pub fn message_page(url: &Url, message: &[u8]) -> Page {
         references: n,
         anchors: Vec::new(),
         top: 0,
+        live: false,
+        targets: Vec::new(),
     }
 }
 
@@ -218,6 +245,12 @@ pub enum Action {
     Show,
     /// Fetch `Url` and show it as a new page (`replace` false) or in place of this one (a reload).
     Load(Url, bool),
+    /// Click element N of the live page.
+    Activate(usize),
+    /// Type text into element N of the live page.
+    Type(usize, Vec<u8>),
+    /// Wait this many milliseconds.
+    Wait(usize),
     /// Quit.
     Quit,
 }
@@ -275,6 +308,22 @@ pub fn push(s: &mut Session, page: Page) {
     s.at = s.pages.len() - 1;
 }
 
+/// Puts `page` in place of the page shown, as a live page's scripts changed it: the position
+/// stays, but no further than the page's new end.
+pub fn refresh(s: &mut Session, page: Page) {
+    if s.at < s.pages.len() {
+        let h = height(s);
+        let top = s.pages[s.at].top;
+        let mut p = page;
+        let n = p.lines.len();
+        let last = if n > h { n - h } else { 0 };
+        p.top = if top < last { top } else { last };
+        s.pages[s.at] = p;
+    } else {
+        push(s, page);
+    }
+}
+
 /// Puts `page` in place of the page shown (a reload), keeping the position if it still fits.
 pub fn replace(s: &mut Session, page: Page) {
     if s.at < s.pages.len() {
@@ -324,7 +373,7 @@ pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Whether two URLs are the same document: equal but for their fragments.
-fn same_document(a: &Url, b: &Url) -> bool {
+pub fn same_document(a: &Url, b: &Url) -> bool {
     serialize(a, true) == serialize(b, true)
 }
 
@@ -360,6 +409,9 @@ pub fn step(s: &mut Session, c: Command) -> Action {
         Command::End => s.pages[at].top = if n > h { n - h } else { 0 },
         Command::Follow(k) => {
             let links = s.pages[at].links.len();
+            if s.pages[at].live && k > 0 && k <= s.pages[at].targets.len() {
+                return Action::Activate(s.pages[at].targets[k - 1]);
+            }
             if k == 0 || k > links {
                 let mut m = b"(no link ".to_vec();
                 push_number(&mut m, k);
@@ -382,6 +434,19 @@ pub fn step(s: &mut Session, c: Command) -> Action {
                 }
             }
         }
+        Command::Enter(k, text) => {
+            if !s.pages[at].live {
+                say(s, b"(this page's scripts aren't running: typing into it needs --js)");
+            } else if k == 0 || k > s.pages[at].targets.len() {
+                let mut m = b"(no field ".to_vec();
+                push_number(&mut m, k);
+                m.extend_from_slice(b")");
+                say(s, m.as_slice());
+            } else {
+                return Action::Type(s.pages[at].targets[k - 1], text);
+            }
+        }
+        Command::Wait(ms) => return Action::Wait(ms),
         Command::Back => {
             if at > 0 {
                 s.at = at - 1;
@@ -556,7 +621,7 @@ fn fit(s: &[u8], cols: usize) -> Vec<u8> {
     out
 }
 
-const HELP: [&[u8]; 16] = [
+const HELP: [&[u8]; 19] = [
     b"Commands (type one, then Enter):",
     b"",
     b"  Enter     next screen          b       previous screen",
@@ -567,6 +632,9 @@ const HELP: [&[u8]; 16] = [
     b"  /TEXT     find TEXT below      n       find it again",
     b"  r         reload               =       show this page's URL",
     b"  ?         this help            q       quit",
+    b"With --js, numbers also go to buttons and fields: NUMBER clicks one, and",
+    b"NUMBER TEXT types TEXT into field NUMBER (or picks that option); w MS waits.",
+    b"Timers run while the pager waits for a command, and it redraws when they change the page.",
     b"",
     b"https: needs the helper: tools/https-helper.sh, with HOGNOSE_HELPER set.",
     b"",

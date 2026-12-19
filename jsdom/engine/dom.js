@@ -2748,8 +2748,24 @@
   Object.defineProperty(global, 'frames', { get() { const l = frameList(); return Object.assign(l, { window: global }); }, configurable: true });
   Object.defineProperty(global, 'length', { get() { return frameList().length; }, configurable: true });
   for (let i = 0; i < 8; i++) Object.defineProperty(global, i, { get() { return frameList()[i]; }, configurable: true });
-  // Elements with an id are window properties, as in every browser: looked up when asked.
-  // (QuickJS has no hook for unknown globals, so this covers the common `if (window.foo)` form only.)
+  // Elements with an id are window properties, as in every browser (named access). QuickJS has
+  // no hook for unknown globals, so before each script, and when the page loads, each id in the
+  // document that names nothing yet becomes a getter on the window. Ids added later are seen
+  // from the next script on.
+  const named = new Set();
+  function defineNamed() {
+    const list = doml(QUERY, 0, 1, 0, '[id]') || [];
+    for (const n of list) {
+      const name = doms(GET_ATTR, n, 0, 0, 'id');
+      if (!name || named.has(name) || !/^[A-Za-z_$][\w$]*$/.test(name) || name in global) continue;
+      named.add(name);
+      Object.defineProperty(global, name, {
+        get() { return document.getElementById(name); },
+        set(v) { Object.defineProperty(global, name, { value: v, writable: true, configurable: true, enumerable: true }); },
+        configurable: true,
+      });
+    }
+  }
 
   // ---- Clicks, typing and forms -----------------------------------------------------------
 
@@ -2858,6 +2874,7 @@
   // ---- The page's life --------------------------------------------------------------------
 
   global.__before_script = (i) => {
+    defineNamed();
     running = true;
     const s = i >= 0 ? wrap(i) : null;
     currentScript = s && s.nodeType === 1 ? s : null;

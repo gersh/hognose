@@ -175,6 +175,30 @@ engine runs inside it.
   `fetch` and no input. There is no XML parser, Shadow DOM or module scripts. All of that is W5
   or later.
 
+## W5 results
+
+- **The page lives.** The engine no longer exits after the load event. It runs the timers that
+  are due, tells the browser when the next is due, and waits (`WAIT`). The browser answers with
+  the time, and the engine then takes the events that came meanwhile: clicks, typed values, and
+  responses to its requests. A `Session` in `jsdom` drives this on a clock: `jspage --do` uses a
+  virtual one for scripted tests, and `browse --js` uses the real one.
+- **What a user can do:** click links, buttons and anything with a click listener (the default
+  actions too: following links, submitting and resetting forms, checking boxes and radio buttons);
+  type a value into a field or pick an option; wait. Scripts get `fetch`, `XMLHttpRequest`,
+  `FormData`, `location` changes and form submission, GET or POST. The browser sends the
+  requests through `net`, to the page's own origin only.
+- **Proved:** `resume` always returns within the fuel it was given, and `settle` within a bounded
+  number of steps, with every queue bounded. The pager's loop is `#![never_panics]`: it waits on
+  the keyboard and the network, so it isn't total. Three more planted bugs were refused (27 in
+  all). No assumptions were added. One new goal, that `poll`'s buffer is well formed, is answered
+  with a proof in `browse/proofs/Lib.antt`.
+- **Tests.** A loopback site with 8 pages: 16 scripted pager sessions (counters, timers, forms by
+  GET and POST, `fetch` and XHR, navigation, a busy script, a broken one) and a pseudo-terminal
+  check that a timer redraws the screen while the pager is idle. WPT `dom/nodes`: 7,877 of 10,627 subtests (74.1%), 116 files completely, up from 7,875 and 114.
+- **Not done yet:** cookies, requests to other origins, `POST` over https (the helper only sends
+  `GET`), key events, focus, layout APIs (`getBoundingClientRect` and the like), and showing the
+  scripts' console output in the pager.
+
 ## Phases
 
 Each phase ends with a check-in, as the browser phases did.

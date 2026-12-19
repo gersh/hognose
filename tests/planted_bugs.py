@@ -127,6 +127,21 @@ BUGS = [
      "        if at > s.len() {\n            return NO;\n        }\n        let name = s[..at].to_vec();",
      "        if at > s.len() + 1 {\n            return NO;\n        }\n        let name = s[..at].to_vec();",
      "//jsdom"),
+    ("a live page's host call costs no fuel (a script calling the host may never pause)",
+     "jsdom/src/lib.rt",
+     "        left = if r.left < left { r.left } else { left - 1 };\n        if r.how == RETURNED {\n            live.ended",
+     "        left = r.left;\n        if r.how == RETURNED {\n            live.ended",
+     "//jsdom"),
+    ("finding a form control's state reads one past the list",
+     "jsdom/src/lib.rt",
+     "        while i < count && i < p.controls.len() {",
+     "        while i <= count {",
+     "//jsdom"),
+    ("an event's code can overflow when its node number is large",
+     "jsdom/src/lib.rt",
+     "let x = if e.x < 0x0800_0000 { e.x as u64 } else { 0 };",
+     "let x = e.x as u64;",
+     "//jsdom"),
 ]
 
 

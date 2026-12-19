@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::RefPath;
 use std::time::Duration;
-use web::http::{self, Response, header, parse_response, port_of, redirect, request};
+use web::http::{self, Response, header, is_method, parse_response, port_of, redirect, request_with};
 use web::url::{Url, percent_decode, path_text, serialize};
 
 /// The most a response may have, in bytes.
@@ -51,6 +51,8 @@ pub enum Failure {
     Redirects,
     /// A file that could not be read, or a `file:` URL with a host.
     File,
+    /// A method the helper can't send (it only sends `GET`), or that is no method.
+    Method,
 }
 
 /// What a fetch got.
@@ -88,6 +90,7 @@ pub fn describe(f: &Failure) -> Vec<u8> {
         }),
         Failure::Redirects => out.extend_from_slice(b"too many redirects"),
         Failure::File => out.extend_from_slice(b"could not read the file"),
+        Failure::Method => out.extend_from_slice(b"that request can't be sent this way"),
     }
     out
 }
@@ -168,7 +171,7 @@ fn read_all<R: Read>(from: &mut R) -> Result<Vec<u8>, Failure> {
 /// Sends a request for an `http:` URL, and reads the response until the server closes.
 #[partial]
 #[unconfined]
-fn exchange_tcp(url: &Url) -> Result<Vec<u8>, Failure> {
+fn exchange_tcp(url: &Url, method: &[u8], content_type: &[u8], body: &[u8]) -> Result<Vec<u8>, Failure> {
     let Some(host) = &url.host else {
         return Err(Failure::Lookup)
     };
@@ -194,7 +197,7 @@ fn exchange_tcp(url: &Url) -> Result<Vec<u8>, Failure> {
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(request(url).as_slice()).is_err() {
+    if stream.write_all(request_with(url, method, content_type, body).as_slice()).is_err() {
         return Err(Failure::Send);
     }
     read_all(&mut stream)
@@ -230,7 +233,21 @@ fn exchange_helper(url: &Url, helper: &[u8]) -> Result<Vec<u8>, Failure> {
 #[partial]
 #[unconfined]
 pub fn fetch(url: &Url, helper: Option<&[u8]>) -> Result<Fetched, Failure> {
+    send(url, b"GET", b"", b"", helper)
+}
+
+/// Sends a `method` request for `url`, with `body` of `content_type` (for any method but `GET`
+/// and `HEAD`), following redirects as `fetch` does. A 303, or a 301 or 302 after a `POST`, is
+/// followed with a `GET`, as browsers do. Only `http:` sends a body: the helper only sends `GET`.
+#[partial]
+#[unconfined]
+pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], helper: Option<&[u8]>) -> Result<Fetched, Failure> {
+    if !is_method(method) {
+        return Err(Failure::Method);
+    }
     let mut current = url.clone();
+    let mut method = method.to_vec();
+    let mut body = body.to_vec();
     let mut redirects: usize = 0;
     loop {
         let scheme = current.scheme.as_slice();
@@ -238,11 +255,14 @@ pub fn fetch(url: &Url, helper: Option<&[u8]>) -> Result<Fetched, Failure> {
             return read_file(&current);
         }
         let raw = if scheme == b"http" {
-            exchange_tcp(&current)?
+            exchange_tcp(&current, method.as_slice(), content_type, body.as_slice())?
         } else if scheme == b"https" {
             let Some(dir) = helper else {
                 return Err(Failure::NoHelper)
             };
+            if method.as_slice() != b"GET" {
+                return Err(Failure::Method);
+            }
             exchange_helper(&current, dir)?
         } else {
             return Err(Failure::Scheme(current.scheme.clone()));
@@ -257,6 +277,10 @@ pub fn fetch(url: &Url, helper: Option<&[u8]>) -> Result<Fetched, Failure> {
             }
             redirects += 1;
             current = next;
+            if response.status == 303 || ((response.status == 301 || response.status == 302) && method.as_slice() == b"POST") {
+                method = b"GET".to_vec();
+                body = Vec::new();
+            }
             continue;
         }
         let content_type = match header(&response, b"content-type") {

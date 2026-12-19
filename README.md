@@ -53,12 +53,13 @@ whose build fails unless the proofs check.
 | The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
 | WebAssembly 2.0 decoder, validator and interpreter (no SIMD), the sandbox for JavaScript | `wasm` | total; the interpreter always returns within its fuel | spec tests: 3,438/3,438 binary modules, 25,241/25,241 run checks; 83,500 fuzz cases agree with wasm-tools, 7,483 random modules run the same as on wasmtime |
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
-| DOM bindings for page scripts: scripts run in document order, then the load events and timers, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 7,875/10,627 subtests; jQuery and Preact pages build the expected tree |
+| DOM bindings for page scripts: scripts run in document order, then the load events, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 7,877/10,627 subtests; jQuery and Preact pages build the expected tree |
+| The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 17 scripted sessions against a loopback site |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 24.
+planted on purpose to check that the proofs bite, and the prover refuses all 27.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
@@ -156,6 +157,11 @@ Scripts are off by default. With `--js` the browser runs a page's scripts in the
 engine (checked in at `jsdom/engine/engine.wasm`), and then lays out the page as they leave it.
 You can also give the engine's path in `HOGNOSE_ENGINE`.
 
+The page stays live while you read it. Links, buttons, fields and anything with a click listener
+get numbers: type `3` to click number 3, `5 hello` to type "hello" into field 5, and `w 2000` to
+wait two seconds. Timers keep running while the pager waits for you, and it redraws when they
+change the page. Scripts can send requests back to the page's own site.
+
 ```bash
 bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm file://$PWD/jsdom/tests/pages/todo.html
 ```
@@ -208,11 +214,14 @@ help.
   - the interpreter, in the same crate (W2);
   - the WASI calls, [`wasi`](wasi/README.md), so QuickJS-ng runs on it: `jsrun` (W3);
   - DOM bindings, [`jsdom`](jsdom/README.md), so page scripts can see and change the page:
-    `browse --js` (W4).
+    `browse --js` (W4);
+  - the live page: timers as time passes, clicks, typing, forms, `fetch` and `XMLHttpRequest` (W5).
 
-  Next is the live page: timers as time passes, clicks, `fetch` and forms (W5).
+  Next: cookies, so scripts and forms can log in; requests to other sites, with CORS; keyboard
+  events and focus; and a faster interpreter.
 - **Images**, with decoders proved not to crash, drawn as terminal graphics.
-- **Forms**: today, inputs are shown but can't be filled in.
+- **Forms without scripts**: with `--js` forms can be filled in and sent; without it they are
+  only shown.
 - **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings
   (Shift_JIS, GBK, UTF-16…), compression, cookies.
 

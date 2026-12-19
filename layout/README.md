@@ -29,7 +29,9 @@ enclosing table copies a nested one in as finished lines.
   `* o +` for disc, circle and square, and `1.`, `a.`, `A.`, `i.`, `I.` for numbered lists.
   `ol start`, `li value` and `list-style-type` are respected.
 - **Links** show as `text[n]`, numbered in tree order. Links that aren't displayed, or that show
-  nothing (no text but white space, and no image or control with text), get no number.
+  nothing (no text but white space, and no image or control with text), get no number. On a live
+  page, form controls, elements with click listeners and elements with an `onclick` attribute get
+  a number too, with no URL: the browser clicks them, or types into them, in the page's scripts.
   `Page::links[n - 1]` is the target.
 - **Anchors.** `Page::anchors` gives, for each `id` (and each `a name`), the line where its
   element starts; an element that adds no line of its own gets its parent's. The pager uses this

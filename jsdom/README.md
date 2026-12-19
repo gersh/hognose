@@ -1,6 +1,6 @@
 # jsdom: the DOM for page scripts
 
-W4 of [JS_PLAN.md](../JS_PLAN.md). Page scripts run in QuickJS-ng, compiled to WebAssembly, on the
+W4 and W5 of [JS_PLAN.md](../JS_PLAN.md). Page scripts run in QuickJS-ng, compiled to WebAssembly, on the
 verified interpreter ([`wasm`](../wasm/README.md), with [`wasi`](../wasi/README.md)'s calls). This
 crate is the other side of the DOM bindings. The document stays in the browser, as the `html`
 crate's `Dom`. The engine only ever holds node numbers. Each read or change of the page is one
@@ -9,31 +9,48 @@ call of the engine's import `dom.call`, which this crate answers.
 ```
 bazel build -c opt //jspage
 bazel-bin/jspage/jspage jsdom/engine/engine.wasm page.html     # the scripts' output, then the page
-bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm URL
+bazel-bin/jspage/jspage --do actions jsdom/engine/engine.wasm page.html   # clicks, typing, waits
+bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm URL       # the live page in the pager
 ```
 
 ## The pieces
 
 - **`engine/engine.c`** is a small C program over QuickJS-ng. It declares the import, offers it to
   JavaScript as `__dom`, `__doms` (string answers) and `__doml` (lists of nodes), and runs the page.
-  It runs the prelude, then each script in document order, then `DOMContentLoaded` and `load`, then
-  the timers. Promise jobs run after each of these steps.
+  It runs the prelude, then each script in document order, then `DOMContentLoaded` and `load`.
+  Then the page lives. The engine runs the timers that are due, tells the browser when the next
+  one is due, and waits, through the `WAIT` call. The browser answers with the time once something
+  happens, and the engine takes the events that came meanwhile (clicks, typing, responses). Promise
+  jobs run after each of these steps.
 - **`engine/dom.js`** is the prelude, compiled into the engine as bytecode. It gives the numbers
   their DOM shape: `Node`, `Element` and the HTML element classes, `Document`, `Text`, `Comment`,
   `DocumentFragment`, live `NodeList` and `HTMLCollection`, `classList`, `dataset`, `style`, events
   with capture and bubbling, `MutationObserver`, `innerHTML`, `URL` and the rest of what pages
   expect from `window`. Every change to the document goes through it, so it can cache child lists
-  and know when they go stale.
-- **`src/lib.rt`** answers the calls: about 35 operations, such as reading a node's kind, parent,
+  and know when they go stale. For the live page it does what a click does by default: it follows
+  links, submits forms (GET or POST, urlencoded), resets them, and toggles checkboxes and radio
+  buttons. It also does what typing does. It has `fetch` (with `Headers`, `Response` and `FormData`)
+  and `XMLHttpRequest`, and tells the browser which elements have click listeners and what each
+  changed form control shows.
+- **`src/lib.rt`** answers the calls: about 40 operations, such as reading a node's kind, parent,
   children, name, attributes or text, creating nodes, inserting and removing them, cloning,
   serializing, parsing a fragment or a document, running selectors (the `css` crate's matcher), and
-  parsing URLs (the `web` crate's parser).
+  parsing URLs (the `web` crate's parser). It also runs the engine:
+  - `Live` keeps the engine's store and thread between steps;
+  - `resume` runs it until it waits, ends, or uses up the fuel it was given;
+  - a `Session` (`open`, `settle`, `close`) drives a page on a clock, with queues of events for
+    the engine and of requests for the browser to send.
 - **`src/edit.rt`** holds the DOM's pre-insertion validity checks: no node goes inside itself, no
   text goes directly in a document, there is at most one element and one doctype per document, and
   so on. It also copies subtrees and grafts in the result of another parse.
 - **`src/markup.rt`** is HTML fragment serialization (§13.3), for `innerHTML` and `outerHTML`.
-- **`jspage`** is a command that parses a page, runs its scripts, and prints the result.
-  `browse --js` does the same inside the browser and lays out the page as the scripts leave it.
+- **`jspage`** is a command that parses a page, runs its scripts, and prints the result. With
+  `--do` it follows a list of actions, on a virtual clock (`click SELECTOR`, `type SELECTOR TEXT`,
+  `wait MS`, `show`), and answers the scripts' requests from files.
+- **`browse --js`** runs the page in the pager on the real clock. Links, buttons, fields and
+  elements with click listeners get numbers: `N` clicks one, `N TEXT` types into a field, and
+  `w MS` waits. When the scripts change the page, the pager lays it out again. A timer can redraw
+  the screen while the pager waits for a command.
 
 `engine/build.sh` builds `engine.wasm` from a QuickJS-ng checkout and a wasi-libc sysroot, as W0
 describes. The built engine is checked in (1.2 MB), so the browser can run scripts without that
@@ -47,12 +64,19 @@ Every walk of the tree is bounded by the number of nodes, so even a document tha
 being a tree couldn't make the browser loop. A document can have at most 4M nodes, and one string
 sent to the browser at most 64 MB. The loop invariants are in `proofs/Invariants.antt`.
 
-Three planted bugs in `tests/planted_bugs.py` check that the proofs notice:
+The run of a live page is in the proof too. `resume` always returns within its fuel, whatever the
+engine does: each host call costs a unit, so a script that keeps calling the browser still pauses.
+`settle` takes at most `MAX_STEPS` steps, and every queue has a limit (1,024 events, 64 requests).
+
+Six planted bugs in `tests/planted_bugs.py` check that the proofs notice:
 - a serializer loop that pushes a child before the first;
 - a subtree copy with no step budget;
-- an attribute split one byte past its end.
+- an attribute split one byte past its end;
+- a host call that costs no fuel;
+- a lookup of a form control's state that reads one past the list;
+- an event code that can overflow for a large node number.
 
-All three are refused.
+All six are refused.
 
 **Not proved:** that the bindings do what the DOM standard says, or that the document is still a
 tree after a script runs. Every change goes through the standard's own checks, in Rattle (a node
@@ -78,7 +102,7 @@ All four match. `browse --js` lays out the todo and Preact pages as their script
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
 `.svg` and `.xml` ones are skipped, since there is no XML parser):
 
-- **7,875 of 10,627 subtests pass (74.1%)**, and 114 files pass completely.
+- **7,877 of 10,627 subtests pass (74.1%)**, and 116 files pass completely.
 - 231 files report normally. 6 more report a harness timeout, and 1 a harness error.
 - 11 report nothing. Most are crash tests with no subtests, and some need iframes or Shadow DOM.
 - 6 run out of fuel: the `NodeList-static-length-getter-tampered` tests, which loop over a list
@@ -103,10 +127,20 @@ Where the remaining failures are:
 
 ## What's missing
 
-- **Timers** run after the load event on a virtual clock, which jumps to each timer in turn, up to
-  60 virtual seconds or 10,000 callbacks. W5 will run them from the pager's loop as time passes.
-- **No network for scripts**: `fetch` and `XMLHttpRequest` fail (W5).
-- **No input events yet**: nothing clicks or types into the page (W5).
+- **Requests go only to the page's own origin.** A request to another one fails, as if no
+  server allowed it by CORS. There are no cookies. `https:` goes through the helper, which only sends
+  `GET`, so a `POST` works over `http:` only. The browser sends requests when the scripts wait,
+  one at a time.
+- **Input is coarse**: a click, or a whole value typed into a field, then `input` and `change`.
+  There are no key events, no focus moves, and no mouse movement. Enter at the end of `N TEXT`
+  submits a form only when it has one text field and no submit button.
+- **A busy script** runs for a slice of fuel (about six seconds) each time something happens, and
+  goes on at the next. The pager never waits for it longer than that.
+- **Named access** (`myId.onclick = ...` for an element with `id="myId"`): before each script,
+  every id in the document becomes a window property. Ids that appear later are seen only by later
+  scripts.
+- In a dump, and in `jspage`, timers run on a virtual clock that jumps to each timer in turn, up to
+  60 seconds after the last action.
 - **No layout APIs**: `getBoundingClientRect` and friends give zeros, and `getComputedStyle` gives
   the inline style.
 - **No XML parser.** `new Document()`, `createDocument` and `DOMParser` for XML give XML

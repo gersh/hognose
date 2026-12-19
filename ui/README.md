@@ -18,7 +18,9 @@ a terminal's settings (`TCGETS`) but not change them, so it can't turn on raw mo
 | Enter | next screen |
 | `b` / `-` | previous screen |
 | `t` / `e` | top / end of the page |
-| NUMBER | follow link NUMBER |
+| NUMBER | follow link NUMBER. On a live page (`--js`), click it: a link, a button, a field or an element with a click listener |
+| NUMBER TEXT | on a live page, type TEXT into field NUMBER (for a menu, pick the option by its text, value or position) |
+| `w MS` / `w` | on a live page, wait MS milliseconds (1000 for `w`), so the timers can run |
 | `l` | the page's list of links (its numbered references) |
 | `u` / `f` | back / forward in the history (it keeps each page's position) |
 | `g URL` | go to URL. A relative URL is resolved against the page (`g /wiki/X`, `g next.html`). A name with a dot and no scheme is a host, for `http:` (`g example.com`). |
