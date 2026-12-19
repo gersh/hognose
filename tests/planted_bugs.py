@@ -4,7 +4,7 @@
 Each bug is a one-line edit. The script builds the bug's target (`//tokenizer` unless it says),
 expects the build to fail with an unproved goal, and restores the file. Run it from the repository root, on a clean tree.
 
-Usage: planted_bugs.py [BAZEL]
+Usage: planted_bugs.py [BAZEL] [WORD]   (WORD: only the bugs whose description has it)
 """
 import pathlib
 import subprocess
@@ -112,13 +112,31 @@ BUGS = [
      "        i = j + 1;\n    }\n    Some(out)",
      "        i = j;\n    }\n    Some(out)",
      "//wasi"),
+    ("serializing markup pushes a child before the first (the index wraps)",
+     "jsdom/src/markup.rt",
+     "    let mut k = kids.len();\n    while k > 0 {\n        k -= 1;\n        stack.push(Item::Open(kids[k]));",
+     "    let mut k = kids.len();\n    while k >= 0 {\n        k -= 1;\n        stack.push(Item::Open(kids[k]));",
+     "//jsdom"),
+    ("copying a subtree walks without a budget (with a cycle it may not end)",
+     "jsdom/src/edit.rt",
+     "    let mut budget = dom.len();\n    while budget > 0 {\n        budget -= 1;\n        let Some(mut s) = stack.pop()",
+     "    let mut budget = dom.len();\n    while budget > 0 {\n        let Some(mut s) = stack.pop()",
+     "//jsdom"),
+    ("setAttribute splits its bytes one past their end",
+     "jsdom/src/lib.rt",
+     "        if at > s.len() {\n            return NO;\n        }\n        let name = s[..at].to_vec();",
+     "        if at > s.len() + 1 {\n            return NO;\n        }\n        let name = s[..at].to_vec();",
+     "//jsdom"),
 ]
 
 
 def main():
     bazel = sys.argv[1] if len(sys.argv) > 1 else "bazel"
+    only = sys.argv[2] if len(sys.argv) > 2 else ""
     failures = 0
     for what, path, old, new, *target in BUGS:
+        if only not in what and only not in path:
+            continue
         target = target[0] if target else "//tokenizer"
         file = pathlib.Path(path)
         text = file.read_text()

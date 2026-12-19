@@ -1,0 +1,189 @@
+//! `jspage [--fuel N] [--url URL] [--root DIR] [--tree] ENGINE.wasm PAGE.html` parses PAGE, runs its scripts
+//! in ENGINE (`jsdom/engine/engine.wasm`, QuickJS-ng with the DOM) on the verified interpreter,
+//! then prints what the scripts printed and the document as they left it: as markup, or with
+//! `--tree` in html5lib-tests' tree format. A script's `src` is read as a file, relative to
+//! PAGE's folder, or to DIR if it starts with `/`. The page's URL is URL (`file:///` plus PAGE's name by default).
+//!
+//! The exit status is 0, or 125 if the engine trapped or ran out of fuel (reported on standard
+//! error), or 126 if something couldn't be read.
+
+#![never_panics]
+
+use std::ffi::RefOsStr;
+use std::fs;
+use std::io::Write;
+use std::path::RefPath;
+use wasi::{EXITED, OUT_OF_FUEL, TRAPPED};
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    let _path = arguments.next_bytes();
+    let mut fuel: u64 = 20_000_000_000;
+    let mut url: Option<Vec<u8>> = None;
+    let mut tree = false;
+    let mut root: Vec<u8> = b"./".to_vec();
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    let mut budget: usize = 64;
+    while budget > 0 {
+        budget -= 1;
+        let Some(a) = arguments.next_bytes() else {
+            break
+        };
+        if a == b"--fuel" {
+            if let Some(n) = arguments.next_bytes() {
+                fuel = number(n);
+            }
+        } else if a == b"--url" {
+            if let Some(u) = arguments.next_bytes() {
+                url = Some(u.to_vec());
+            }
+        } else if a == b"--root" {
+            if let Some(d) = arguments.next_bytes() {
+                root = d.to_vec();
+                root.push(b'/');
+            }
+        } else if a == b"--tree" {
+            tree = true;
+        } else {
+            paths.push(a.to_vec());
+        }
+    }
+    if paths.len() != 2 {
+        complain(b"jspage: usage: jspage [--fuel N] [--url URL] [--root DIR] [--tree] ENGINE.wasm PAGE.html");
+        return 126;
+    }
+    let Some(engine) = read(paths[0].as_slice()) else {
+        complain(b"jspage: can't read the engine");
+        return 126
+    };
+    let Some(source) = read(paths[1].as_slice()) else {
+        complain(b"jspage: can't read the page");
+        return 126
+    };
+    let page_url = match url {
+        Some(u) => u,
+        None => {
+            let mut u = b"file:///".to_vec();
+            u.extend_from_slice(base_name(paths[1].as_slice()));
+            u
+        }
+    };
+    let input = tokenizer::normalize_newlines(source.as_slice());
+    let parsed = html::parse(input.as_slice());
+    let mut page = jsdom::new_page(parsed.dom);
+    let folder = folder_of(paths[1].as_slice());
+    let mut sources: Vec<(usize, Vec<u8>)> = Vec::new();
+    for s in jsdom::scripts(&page.dom).as_slice() {
+        match &s.src {
+            Some(src) => {
+                let path = without_query(src.as_slice());
+                let mut p = if path.len() > 0 && path[0] == b'/' { root.clone() } else { folder.clone() };
+                p.extend_from_slice(path);
+                match read(p.as_slice()) {
+                    Some(code) => sources.push((s.node, code)),
+                    None => {
+                        let mut m = b"jspage: can't read the script ".to_vec();
+                        m.extend_from_slice(p.as_slice());
+                        complain(m.as_slice());
+                    }
+                }
+            }
+            None => sources.push((s.node, s.text.clone())),
+        }
+    }
+    let out = jsdom::run_scripts(engine.as_slice(), &mut page, page_url.as_slice(), sources, fuel, 1_767_225_600_000_000_000);
+    let _ = std::io::stdout().write_all(out.stdout.as_slice());
+    let _ = std::io::stderr().write_all(out.stderr.as_slice());
+    let doc = if tree {
+        html::serialize::test_tree(&page.dom, 0)
+    } else {
+        let mut m = jsdom::markup::serialize(&page.dom, 0, false);
+        m.push(b'\n');
+        m
+    };
+    let _ = std::io::stdout().write_all(doc.as_slice());
+    let r = out.ran;
+    if r.how == EXITED {
+        return 0;
+    }
+    let mut m = if r.how == TRAPPED {
+        b"jspage: the engine trapped: ".to_vec()
+    } else if r.how == OUT_OF_FUEL {
+        b"jspage: the scripts ran out of fuel".to_vec()
+    } else {
+        b"jspage: the engine couldn't start: ".to_vec()
+    };
+    m.extend_from_slice(r.what);
+    complain(m.as_slice());
+    if r.how == TRAPPED || r.how == OUT_OF_FUEL { 125 } else { 126 }
+}
+
+#[partial]
+#[unconfined]
+fn read(path: &[u8]) -> Option<Vec<u8>> {
+    match fs::read(RefPath::new(RefOsStr::from_bytes(path))) {
+        Ok(b) => Some(b),
+        Err(_) => None,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn complain(message: &[u8]) {
+    let mut line = message.to_vec();
+    line.push(b'\n');
+    let _ = std::io::stderr().write_all(line.as_slice());
+}
+
+/// Where the last `/` of `path` is, plus one (0 if there is none).
+#[total]
+fn after_slash(path: &[u8]) -> usize {
+    let mut start: usize = 0;
+    let mut k: usize = 0;
+    while k < path.len() {
+        if path[k] == b'/' {
+            start = k + 1;
+        }
+        k += 1;
+    }
+    start
+}
+
+#[total]
+fn base_name(path: &[u8]) -> &[u8] {
+    let start = after_slash(path);
+    if start <= path.len() { &path[start..] } else { &[] }
+}
+
+/// The folder of `path`, with its final `/`, or nothing.
+#[total]
+fn folder_of(path: &[u8]) -> Vec<u8> {
+    let start = after_slash(path);
+    if start <= path.len() { path[..start].to_vec() } else { Vec::new() }
+}
+
+/// `src` up to a `?` or `#`.
+#[total]
+fn without_query(src: &[u8]) -> &[u8] {
+    let mut k: usize = 0;
+    while k < src.len() {
+        if src[k] == b'?' || src[k] == b'#' {
+            return &src[..k];
+        }
+        k += 1;
+    }
+    src
+}
+
+#[total]
+fn number(a: &[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for &c in a {
+        if c >= b'0' && c <= b'9' && v < 100_000_000_000_000 {
+            v = v * 10 + (c - b'0') as u64;
+        }
+    }
+    v
+}

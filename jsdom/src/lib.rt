@@ -1,0 +1,795 @@
+//! The DOM for page scripts: the host side of the bindings.
+//!
+//! Scripts run in QuickJS-ng compiled to WebAssembly (`jsdom/engine`), on the verified
+//! interpreter. The engine holds no part of the document: a node is a number, its index in this
+//! crate's `Dom`, and every read or change of the document is one call of the engine's import
+//! `dom.call(op, a, b, c, ptr, len)`, answered by `call` below. Strings go in as `len` bytes at
+//! `ptr` in the engine's memory; strings and lists come back through `TAKE`.
+//!
+//! What is proved: `call` and `run` are total. Whatever numbers and bytes a script's engine sends,
+//! answering them never panics, never reads or writes outside the engine's memory, and ends. Every
+//! change goes through the DOM's own checks (`edit::check`), so a script can only change the page
+//! in the ways the DOM API allows; that the result is still a tree is checked by those tests, not
+//! proved, and nothing in the browser depends on it for safety (every walk of the tree is bounded).
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod edit;
+pub mod markup;
+
+use css::selector;
+use html::{Attribute, Data, Dom, Ns};
+use wasi::{EXITED, FAILED, Import, OUT_OF_FUEL, Ran, TRAPPED, Wasi};
+use wasm::decode;
+use wasm::exec::{self, HOST_CALL, RETURNED};
+use wasm::module::{KIND_FUNC, KIND_MEMORY};
+use wasm::runtime::{self, NONE};
+
+/// The operations, as `op`.
+pub const TAKE: u64 = 0;
+pub const TYPE: u64 = 1;
+pub const PARENT: u64 = 2;
+pub const CHILDREN: u64 = 3;
+pub const NAME: u64 = 4;
+pub const NS: u64 = 5;
+pub const DATA: u64 = 6;
+pub const SET_DATA: u64 = 7;
+pub const ATTR_COUNT: u64 = 8;
+pub const ATTR_NAME: u64 = 9;
+pub const ATTR_VALUE: u64 = 10;
+pub const GET_ATTR: u64 = 11;
+pub const SET_ATTR: u64 = 12;
+pub const REMOVE_ATTR: u64 = 13;
+pub const CREATE_ELEMENT: u64 = 14;
+pub const CREATE_TEXT: u64 = 15;
+pub const CREATE_COMMENT: u64 = 16;
+pub const CREATE_FRAGMENT: u64 = 17;
+pub const INSERT: u64 = 18;
+pub const REMOVE: u64 = 19;
+pub const CLONE: u64 = 20;
+pub const INNER_HTML: u64 = 21;
+pub const OUTER_HTML: u64 = 22;
+pub const QUERY: u64 = 24;
+pub const MATCHES: u64 = 25;
+pub const BY_ID: u64 = 26;
+pub const CONTENT: u64 = 27;
+pub const TEXT_CONTENT: u64 = 28;
+pub const SYSTEM_ID: u64 = 29;
+pub const CREATE_DOCUMENT: u64 = 30;
+pub const PARSE_DOCUMENT: u64 = 31;
+pub const PARSE_FRAGMENT: u64 = 32;
+pub const PARSE_URL: u64 = 33;
+pub const CREATE_DOCTYPE: u64 = 34;
+
+/// -1 as an i64: no such node, or no answer.
+pub const NO: u64 = 0xffff_ffff_ffff_ffff;
+/// -3: a HierarchyRequestError.
+pub const HIERARCHY: u64 = 0xffff_ffff_ffff_fffd;
+/// -8: a NotFoundError.
+pub const NOT_FOUND: u64 = 0xffff_ffff_ffff_fff8;
+
+/// The most nodes a document may have; past it, nothing more is made.
+pub const MAX_NODES: usize = 1 << 22;
+/// The longest string a script may send in one call.
+pub const MAX_STRING: u64 = 1 << 26;
+
+/// The page as scripts see it.
+#[derive(Drop)]
+pub struct Page {
+    pub dom: Dom,
+    /// The answer that `TAKE` copies out.
+    pub out: Vec<u8>,
+}
+
+pub fn new_page(dom: Dom) -> Page {
+    Page { dom, out: Vec::new() }
+}
+
+fn arg(args: &[u64], i: usize) -> u64
+    ensures { result < 4294967296 }
+{
+    if i < args.len() { args[i] % 0x1_0000_0000 } else { 0 }
+}
+
+/// Argument `i` as a node number: an i32 that is not negative.
+fn node(args: &[u64], i: usize) -> Option<usize> {
+    let v = arg(args, i);
+    if v < 0x8000_0000 { Some(v as usize) } else { None }
+}
+
+/// `n` bytes at `at` in `mem`, if they are all there.
+fn bytes(mem: &Vec<u8>, at: u64, n: u64) -> Option<Vec<u8>> {
+    let len = mem.len() as u64;
+    if at > len || n > len - at || n > MAX_STRING {
+        return None;
+    }
+    let a = at as usize;
+    let e = (at + n) as usize;
+    if a > e || e > mem.len() {
+        return None;
+    }
+    Some(mem[a..e].to_vec())
+}
+
+/// Answers with a string: keeps it for `TAKE`, and returns its length.
+fn answer(p: &mut Page, s: &[u8]) -> u64 {
+    p.out = s.to_vec();
+    s.len() as u64
+}
+
+/// Answers with a list of nodes, as little-endian u32s.
+fn answer_list(p: &mut Page, list: &[usize]) -> u64 {
+    let mut out: Vec<u8> = Vec::new();
+    for &x in list {
+        let v = (x % 0x1_0000_0000) as u32;
+        out.push((v % 256) as u8);
+        out.push((v / 256 % 256) as u8);
+        out.push((v / 65536 % 256) as u8);
+        out.push((v / 16777216 % 256) as u8);
+    }
+    p.out = out;
+    list.len() as u64
+}
+
+fn number(n: usize) -> u64 {
+    if n < 0x8000_0000 { n as u64 } else { NO }
+}
+
+fn add(p: &mut Page, d: Data) -> u64 {
+    if p.dom.len() >= MAX_NODES {
+        return NO;
+    }
+    number(p.dom.add(d))
+}
+
+fn ns_of(code: u64) -> Option<Ns> {
+    if code == 0 {
+        Some(Ns::Html)
+    } else if code == 1 {
+        Some(Ns::Svg)
+    } else if code == 2 {
+        Some(Ns::MathMl)
+    } else {
+        None
+    }
+}
+
+/// `s` split at its first NUL byte.
+fn split(s: &[u8]) -> (&[u8], &[u8]) {
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == 0 {
+            return (&s[..i], &s[i + 1..]);
+        }
+        i += 1;
+    }
+    (s, &[])
+}
+
+/// Carriage returns turned into newlines, as the input stream does (§13.2.3.5).
+fn newlines(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == b'\r' {
+            out.push(b'\n');
+            if i + 1 < s.len() && s[i + 1] == b'\n' {
+                i += 1;
+            }
+        } else {
+            out.push(s[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn attrs_mut(dom: &mut Dom, n: usize) -> Option<&mut Vec<Attribute>> {
+    if n < dom.nodes.len() {
+        if let Data::Element(e) = &mut dom.nodes[n].data {
+            return Some(&mut e.attrs);
+        }
+    }
+    None
+}
+
+/// The text of the text nodes under `n`, in tree order.
+fn text_content(dom: &Dom, n: usize) -> Vec<u8> {
+    let t = selector::tree(dom, n);
+    let mut out: Vec<u8> = Vec::new();
+    for &x in t.order.as_slice() {
+        if let Some(node) = dom.node(x) {
+            if let Data::Text(s) = &node.data {
+                out.extend_from_slice(s.as_slice());
+            }
+        }
+    }
+    out
+}
+
+/// The elements under `root` that selector list `sel` matches, in tree order (only the first
+/// unless `all`); `None` if `sel` doesn't parse.
+fn query(dom: &Dom, root: usize, sel: &[u8], all: bool) -> Option<Vec<usize>> {
+    let list = selector::parse_text(sel)?;
+    let top = edit::root_of(dom, root);
+    let whole = selector::tree(dom, top);
+    let mut hit: Vec<bool> = Vec::new();
+    let n = dom.len();
+    let mut i: usize = 0;
+    while i < n {
+        hit.push(false);
+        i += 1;
+    }
+    for s in list.as_slice() {
+        let m = selector::select(dom, &whole, s);
+        let mut k: usize = 0;
+        while k < m.len() && k < hit.len() {
+            if m[k] {
+                hit[k] = true;
+            }
+            k += 1;
+        }
+    }
+    let under = selector::tree(dom, root);
+    let mut out: Vec<usize> = Vec::new();
+    let mut first = true;
+    for &x in under.order.as_slice() {
+        if !first && x < hit.len() && hit[x] && dom.element(x).is_some() {
+            out.push(x);
+            if !all {
+                break;
+            }
+        }
+        first = false;
+    }
+    Some(out)
+}
+
+fn matches(dom: &Dom, n: usize, sel: &[u8]) -> Option<bool> {
+    let list = selector::parse_text(sel)?;
+    let whole = selector::tree(dom, edit::root_of(dom, n));
+    for s in list.as_slice() {
+        let m = selector::select(dom, &whole, s);
+        if n < m.len() && m[n] {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn by_id(dom: &Dom, root: usize, id: &[u8]) -> Option<usize> {
+    if id.len() == 0 {
+        return None;
+    }
+    let t = selector::tree(dom, root);
+    let mut first = true;
+    for &x in t.order.as_slice() {
+        if !first && dom.attribute(x, b"id") == Some(id) {
+            return Some(x);
+        }
+        first = false;
+    }
+    None
+}
+
+/// Parses `s` as the contents of element `context` (a `body` if it isn't one) and brings the
+/// result in as a new fragment.
+fn parse_fragment(dom: &mut Dom, context: Option<usize>, s: &[u8]) -> Option<usize> {
+    let (ns, name) = match context {
+        Some(c) => match dom.element(c) {
+            Some(e) => (e.ns, e.name.clone()),
+            None => (Ns::Html, b"body".to_vec()),
+        },
+        None => (Ns::Html, b"body".to_vec()),
+    };
+    let input = newlines(s);
+    let parsed = html::parse_fragment(input.as_slice(), ns, name.as_slice());
+    edit::graft(dom, &parsed.dom, parsed.root, true)
+}
+
+fn parse_url(s: &[u8], split_at: u64) -> Option<Vec<u8>> {
+    let at = split_at as usize;
+    if split_at < 0x8000_0000 && at < s.len() {
+        let url = &s[..at];
+        let base_text = &s[at + 1..];
+        let base = web::url::parse(base_text, None)?;
+        let u = web::url::parse(url, Some(&base))?;
+        Some(web::url::serialize(&u, false))
+    } else {
+        let u = web::url::parse(s, None)?;
+        Some(web::url::serialize(&u, false))
+    }
+}
+
+/// Answers one `dom.call`, with arguments `args` (op, a, b, c, ptr, len), on the engine's
+/// memory `mem`.
+pub fn call(p: &mut Page, args: &[u64], mem: &mut Vec<u8>) -> u64 {
+    let op = arg(args, 0);
+    let a = node(args, 1);
+    let ptr = arg(args, 4);
+    let len = arg(args, 5);
+    if op == TAKE {
+        let n = if len < p.out.len() as u64 { len as usize } else { p.out.len() };
+        let at = ptr as usize;
+        if ptr > mem.len() as u64 || n > mem.len() - at {
+            return NO;
+        }
+        let mut i: usize = 0;
+        while i < n && i < p.out.len() && at + i < mem.len() {
+            mem[at + i] = p.out[i];
+            i += 1;
+        }
+        return n as u64;
+    }
+    let Some(s) = bytes(mem, ptr, len) else {
+        return NO
+    };
+    let dom = &mut p.dom;
+    if op == TYPE {
+        return match a {
+            Some(n) => {
+                let k = edit::kind(dom, n);
+                if k == 0 { NO } else { k }
+            }
+            None => NO,
+        };
+    }
+    if op == PARENT {
+        return match a {
+            Some(n) => match dom.parent(n) {
+                Some(q) => number(q),
+                None => NO,
+            },
+            None => NO,
+        };
+    }
+    if op == CHILDREN {
+        let kids = match a {
+            Some(n) => dom.children(n).to_vec(),
+            None => Vec::new(),
+        };
+        return answer_list(p, kids.as_slice());
+    }
+    // The operations that take no node.
+    if op == CREATE_ELEMENT {
+        let Some(ns) = ns_of(arg(args, 1)) else { return NO };
+        if dom.len() >= MAX_NODES {
+            return NO;
+        }
+        return number(edit::create_element(dom, ns, s.as_slice()));
+    }
+    if op == CREATE_TEXT {
+        return add(p, Data::Text(s));
+    }
+    if op == CREATE_COMMENT {
+        return add(p, Data::Comment(s));
+    }
+    if op == CREATE_FRAGMENT {
+        return add(p, Data::Fragment);
+    }
+    if op == CREATE_DOCUMENT {
+        return add(p, Data::Document);
+    }
+    if op == CREATE_DOCTYPE {
+        let (name, rest) = split(s.as_slice());
+        let (public, system) = split(rest);
+        let d = Data::Doctype(name.to_vec(), public.to_vec(), system.to_vec(), true);
+        return add(p, d);
+    }
+    if op == PARSE_DOCUMENT {
+        if dom.len() >= MAX_NODES {
+            return NO;
+        }
+        let input = newlines(s.as_slice());
+        let parsed = html::parse(input.as_slice());
+        return match edit::graft(dom, &parsed.dom, 0, false) {
+            Some(d) => number(d),
+            None => NO,
+        };
+    }
+    if op == PARSE_URL {
+        return match parse_url(s.as_slice(), arg(args, 3)) {
+            Some(u) => answer(p, u.as_slice()),
+            None => NO,
+        };
+    }
+    let Some(n) = a else {
+        return NO
+    };
+    if op == NAME {
+        let name = match dom.node(n) {
+            Some(node) => match &node.data {
+                Data::Element(e) => Some(e.name.clone()),
+                Data::Doctype(name, _, _, _) => Some(name.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        return match name {
+            Some(x) => answer(p, x.as_slice()),
+            None => NO,
+        };
+    }
+    if op == NS {
+        return match dom.ns(n) {
+            Some(Ns::Html) => 0,
+            Some(Ns::Svg) => 1,
+            Some(Ns::MathMl) => 2,
+            None => NO,
+        };
+    }
+    if op == DATA || op == SYSTEM_ID {
+        let d = match dom.node(n) {
+            Some(node) => match &node.data {
+                Data::Text(t) => if op == DATA { Some(t.clone()) } else { None },
+                Data::Comment(t) => if op == DATA { Some(t.clone()) } else { None },
+                Data::Doctype(_, public, system, _) => Some(if op == DATA { public.clone() } else { system.clone() }),
+                _ => None,
+            },
+            None => None,
+        };
+        return match d {
+            Some(x) => answer(p, x.as_slice()),
+            None => NO,
+        };
+    }
+    if op == SET_DATA {
+        if n < dom.nodes.len() {
+            match &mut dom.nodes[n].data {
+                Data::Text(t) => *t = s,
+                Data::Comment(t) => *t = s,
+                _ => return NO,
+            }
+            return 0;
+        }
+        return NO;
+    }
+    if op == ATTR_COUNT {
+        return match dom.element(n) {
+            Some(e) => e.attrs.len() as u64,
+            None => NO,
+        };
+    }
+    if op == ATTR_NAME || op == ATTR_VALUE {
+        let i = arg(args, 2) as usize;
+        let v = match dom.element(n) {
+            Some(e) => {
+                if i < e.attrs.len() {
+                    let at = &e.attrs[i];
+                    if op == ATTR_NAME {
+                        let mut name = at.name.clone();
+                        let mut k: usize = 0;
+                        while k < name.len() {
+                            if name[k] == b' ' {
+                                name[k] = b':';
+                            }
+                            k += 1;
+                        }
+                        Some(name)
+                    } else {
+                        Some(at.value.clone())
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        return match v {
+            Some(x) => answer(p, x.as_slice()),
+            None => NO,
+        };
+    }
+    if op == GET_ATTR {
+        let v = match dom.attribute(n, s.as_slice()) {
+            Some(x) => Some(x.to_vec()),
+            None => None,
+        };
+        return match v {
+            Some(x) => answer(p, x.as_slice()),
+            None => NO,
+        };
+    }
+    if op == SET_ATTR {
+        let at = arg(args, 3) as usize;
+        if at > s.len() {
+            return NO;
+        }
+        let name = s[..at].to_vec();
+        let value = s[at..].to_vec();
+        let Some(attrs) = attrs_mut(dom, n) else { return NO };
+        let mut k: usize = 0;
+        while k < attrs.len() {
+            if attrs[k].name.as_slice() == name.as_slice() {
+                attrs[k].value = value;
+                return 0;
+            }
+            k += 1;
+        }
+        attrs.push(Attribute { name, value });
+        return 0;
+    }
+    if op == REMOVE_ATTR {
+        let Some(attrs) = attrs_mut(dom, n) else { return NO };
+        let mut k: usize = 0;
+        while k < attrs.len() {
+            if attrs[k].name.as_slice() == s.as_slice() {
+                attrs.remove(k);
+                return 1;
+            }
+            k += 1;
+        }
+        return 0;
+    }
+    if op == INSERT {
+        let Some(child) = node(args, 2) else { return NO };
+        let before = node(args, 3);
+        return match edit::insert(dom, n, child, before) {
+            Ok(()) => 0,
+            Err(e) => if e == edit::NOT_FOUND { NOT_FOUND } else { HIERARCHY },
+        };
+    }
+    if op == REMOVE {
+        dom.detach(n);
+        return 0;
+    }
+    if op == CLONE {
+        if dom.len() >= MAX_NODES {
+            return NO;
+        }
+        return match edit::clone(dom, n, arg(args, 2) != 0) {
+            Some(c) => number(c),
+            None => NO,
+        };
+    }
+    if op == INNER_HTML || op == OUTER_HTML {
+        let m = markup::serialize(dom, n, op == OUTER_HTML);
+        return answer(p, m.as_slice());
+    }
+    if op == QUERY {
+        return match query(dom, n, s.as_slice(), arg(args, 2) != 0) {
+            Some(list) => answer_list(p, list.as_slice()),
+            None => NO,
+        };
+    }
+    if op == MATCHES {
+        return match matches(dom, n, s.as_slice()) {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => NO,
+        };
+    }
+    if op == BY_ID {
+        return match by_id(dom, n, s.as_slice()) {
+            Some(x) => number(x),
+            None => NO,
+        };
+    }
+    if op == CONTENT {
+        return match dom.element(n) {
+            Some(e) => match e.contents {
+                Some(c) => number(c),
+                None => NO,
+            },
+            None => NO,
+        };
+    }
+    if op == TEXT_CONTENT {
+        let t = text_content(dom, n);
+        return answer(p, t.as_slice());
+    }
+    if op == PARSE_FRAGMENT {
+        if dom.len() >= MAX_NODES {
+            return NO;
+        }
+        return match parse_fragment(dom, Some(n), s.as_slice()) {
+            Some(f) => number(f),
+            None => NO,
+        };
+    }
+    NO
+}
+
+/// The engine's import, beside the WASI calls.
+pub const IMPORTS: [Import; 1] = [Import {
+    module: b"dom",
+    name: b"call",
+    params: b"iiiiii",
+    results: b"I",
+    id: wasi::EXTRA,
+}];
+
+/// Runs the engine `b` (its `_start`) with `w` for its world and `p` for its page, for at most
+/// `fuel` instructions.
+pub fn run(b: &[u8], w: &mut Wasi, p: &mut Page, fuel: u64) -> Ran {
+    let m = match decode(b) {
+        Ok(m) => m,
+        Err(e) => return wasi::ran(FAILED, 0, e.what),
+    };
+    let mut store = runtime::new_store();
+    let imports = match wasi::link_with(&mut store, b, &m, &IMPORTS) {
+        Ok(i) => i,
+        Err(what) => return wasi::ran(FAILED, 0, what),
+    };
+    let started = match runtime::instantiate(&mut store, b, &m, &imports) {
+        Ok(s) => s,
+        Err(f) => return wasi::ran(if f.trapped { TRAPPED } else { FAILED }, 0, f.what),
+    };
+    let Some(start) = runtime::export(&store, started.instance, b"_start", KIND_FUNC) else {
+        return wasi::ran(FAILED, 0, b"no _start")
+    };
+    let memory = match runtime::export(&store, started.instance, b"memory", KIND_MEMORY) {
+        Some(a) => a as usize,
+        None => NONE as usize,
+    };
+    let mut thread = exec::new_thread();
+    if !exec::start(&store, &mut thread, start, &[]) {
+        return wasi::ran(FAILED, 0, b"_start takes arguments");
+    }
+    let mut left = fuel;
+    while left > 0 {
+        let r = exec::run(&mut store, &mut thread, left);
+        // Each host call costs one unit too, so that the loop ends.
+        left = if r.left < left { r.left } else { left - 1 };
+        if r.how == RETURNED {
+            return wasi::ran(EXITED, 0, b"");
+        } else if r.how == exec::OUT_OF_FUEL {
+            continue;
+        } else if r.how != HOST_CALL {
+            return wasi::ran(TRAPPED, 0, r.what);
+        }
+        let f = r.func as usize;
+        if f >= store.funcs.len() {
+            return wasi::ran(TRAPPED, 0, b"bad host call");
+        }
+        let id = store.funcs[f].host;
+        let params = store.funcs[f].params;
+        let results = store.funcs[f].results;
+        let sp = thread.sp;
+        if params > sp || sp > thread.stack.len() {
+            return wasi::ran(TRAPPED, 0, b"bad host call");
+        }
+        let args = thread.stack[sp - params..sp].to_vec();
+        let mut empty: Vec<u8> = Vec::new();
+        let result = if memory < store.state.mems.len() {
+            if id >= wasi::EXTRA {
+                call(p, &args, &mut store.state.mems[memory].bytes)
+            } else {
+                wasi::call(w, id, &args, &mut store.state.mems[memory].bytes)
+            }
+        } else if id >= wasi::EXTRA {
+            call(p, &args, &mut empty)
+        } else {
+            wasi::call(w, id, &args, &mut empty)
+        };
+        if let Some(code) = w.exit {
+            return wasi::ran(EXITED, code, b"");
+        }
+        let ok = if results == 0 { exec::finish_host(&mut thread, params, &[]) } else { exec::finish_host(&mut thread, params, &[result]) };
+        if !ok {
+            return wasi::ran(TRAPPED, 0, b"bad host call");
+        }
+    }
+    wasi::ran(OUT_OF_FUEL, 0, b"")
+}
+
+/// A script of the page: its element, and its `src` if it has one, or its text.
+#[derive(Clone, Drop)]
+pub struct Script {
+    pub node: usize,
+    pub src: Option<Vec<u8>>,
+    pub text: Vec<u8>,
+}
+
+fn trim_spaces(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut b = s.len();
+    while a < b && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\n' || s[a] == 0x0c || s[a] == b'\r') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\n' || s[b - 1] == 0x0c || s[b - 1] == b'\r') {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+fn lowercase(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        out.push(if c >= b'A' && c <= b'Z' { c + 32 } else { c });
+    }
+    out
+}
+
+/// Whether a script's `type` attribute names classic JavaScript (§4.12.1.1): missing, empty, or
+/// a JavaScript MIME type.
+fn classic(t: Option<&[u8]>) -> bool {
+    let Some(raw) = t else { return true };
+    let v = lowercase(trim_spaces(raw));
+    let ok: [&[u8]; 16] = [
+        b"", b"text/javascript", b"application/javascript", b"application/ecmascript",
+        b"application/x-ecmascript", b"application/x-javascript", b"text/ecmascript",
+        b"text/javascript1.0", b"text/javascript1.1", b"text/javascript1.2", b"text/javascript1.3",
+        b"text/javascript1.4", b"text/javascript1.5", b"text/jscript", b"text/livescript",
+        b"text/x-ecmascript",
+    ];
+    for &x in ok.as_slice() {
+        if v.as_slice() == x {
+            return true;
+        }
+    }
+    false
+}
+
+/// The page's classic scripts, in document order. (Module scripts aren't run yet.)
+pub fn scripts(dom: &Dom) -> Vec<Script> {
+    let t = selector::tree(dom, 0);
+    let mut out: Vec<Script> = Vec::new();
+    for &n in t.order.as_slice() {
+        if !dom.is_html(n, html::Tag::Script) || !classic(dom.attribute(n, b"type")) {
+            continue;
+        }
+        let src = match dom.attribute(n, b"src") {
+            Some(s) => Some(s.to_vec()),
+            None => None,
+        };
+        out.push(Script { node: n, src, text: text_content(dom, n) });
+    }
+    out
+}
+
+/// What running a page's scripts gave.
+#[derive(Drop)]
+pub struct Outcome {
+    pub ran: Ran,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+fn push_decimal(out: &mut Vec<u8>, n: usize) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut x = n;
+    loop {
+        digits.push(b'0' + (x % 10) as u8);
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+/// Runs `sources` (each a script element and its code) in order in `engine`, on page `p` at
+/// `url`, then the load events and the timers, for at most `fuel` instructions in all. The clock
+/// starts at `now` (nanoseconds since 1970).
+pub fn run_scripts(engine: &[u8], p: &mut Page, url: &[u8], sources: Vec<(usize, Vec<u8>)>, fuel: u64, now: u64) -> Outcome {
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    args.push(b"engine".to_vec());
+    args.push(url.to_vec());
+    let mut files: Vec<wasi::File> = Vec::new();
+    for (node, code) in sources {
+        let mut path = b"s".to_vec();
+        push_decimal(&mut path, files.len());
+        path.extend_from_slice(b".js");
+        let mut a: Vec<u8> = Vec::new();
+        if node < 0x8000_0000 {
+            push_decimal(&mut a, node);
+        } else {
+            a.extend_from_slice(b"-1");
+        }
+        a.extend_from_slice(b":/");
+        a.extend_from_slice(path.as_slice());
+        args.push(a);
+        files.push(wasi::File { path, bytes: code });
+    }
+    let mut w = wasi::new(args, Vec::new(), files, Vec::new(), now, 1);
+    let ran = run(engine, &mut w, p, fuel);
+    let stdout = core::mem::take(&mut w.stdout);
+    let stderr = core::mem::take(&mut w.stderr);
+    Outcome { ran, stdout, stderr }
+}

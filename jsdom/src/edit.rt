@@ -1,0 +1,337 @@
+//! Changing the document the ways the DOM allows: inserting with the DOM's validity checks,
+//! copying subtrees (`cloneNode`), and bringing in the nodes of another parse (`innerHTML`,
+//! `DOMParser`).
+
+use html::{Data, Dom, Element, Ns, Tag};
+
+pub const ELEMENT: u64 = 1;
+pub const TEXT: u64 = 3;
+pub const COMMENT: u64 = 8;
+pub const DOCUMENT: u64 = 9;
+pub const DOCTYPE: u64 = 10;
+pub const FRAGMENT: u64 = 11;
+
+/// Node `n`'s `nodeType`, or 0 if there is no such node.
+pub fn kind(dom: &Dom, n: usize) -> u64 {
+    match dom.node(n) {
+        Some(node) => match &node.data {
+            Data::Element(_) => ELEMENT,
+            Data::Text(_) => TEXT,
+            Data::Comment(_) => COMMENT,
+            Data::Document => DOCUMENT,
+            Data::Doctype(_, _, _, _) => DOCTYPE,
+            Data::Fragment => FRAGMENT,
+        },
+        None => 0,
+    }
+}
+
+/// Whether `a` is `n` or one of its ancestors. The walk up stops after as many steps as there are
+/// nodes.
+pub fn inclusive_ancestor(dom: &Dom, a: usize, n: usize) -> bool {
+    let mut x = n;
+    let mut budget = dom.len();
+    loop {
+        if x == a {
+            return true;
+        }
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        match dom.parent(x) {
+            Some(p) => x = p,
+            None => return false,
+        }
+    }
+}
+
+/// The root of `n`'s tree.
+pub fn root_of(dom: &Dom, n: usize) -> usize {
+    let mut x = n;
+    let mut budget = dom.len();
+    while budget > 0 {
+        budget -= 1;
+        match dom.parent(x) {
+            Some(p) => x = p,
+            None => return x,
+        }
+    }
+    x
+}
+
+fn count_kind(dom: &Dom, kids: &[usize], k: u64) -> usize {
+    let mut c: usize = 0;
+    for &x in kids {
+        if kind(dom, x) == k && c < usize::MAX {
+            c += 1;
+        }
+    }
+    c
+}
+
+/// Whether a doctype comes after `child` among `parent`'s children.
+fn doctype_after(dom: &Dom, parent: usize, child: usize) -> bool {
+    let mut seen = false;
+    for &x in dom.children(parent) {
+        if seen && kind(dom, x) == DOCTYPE {
+            return true;
+        }
+        if x == child {
+            seen = true;
+        }
+    }
+    false
+}
+
+/// Whether an element comes before `child` among `parent`'s children.
+fn element_before(dom: &Dom, parent: usize, child: usize) -> bool {
+    for &x in dom.children(parent) {
+        if x == child {
+            return false;
+        }
+        if kind(dom, x) == ELEMENT {
+            return true;
+        }
+    }
+    false
+}
+
+/// Why `node` may not go into `parent` before `child`, as the DOM's "ensure pre-insert
+/// validity" says: `Err(HIERARCHY)` or `Err(NOT_FOUND)`.
+pub const HIERARCHY: u8 = 3;
+pub const NOT_FOUND: u8 = 8;
+
+pub fn check(dom: &Dom, parent: usize, node: usize, child: Option<usize>) -> Result<(), u8> {
+    let pk = kind(dom, parent);
+    if pk != DOCUMENT && pk != FRAGMENT && pk != ELEMENT {
+        return Err(HIERARCHY);
+    }
+    let nk = kind(dom, node);
+    if nk == 0 || inclusive_ancestor(dom, node, parent) {
+        return Err(HIERARCHY);
+    }
+    if let Some(c) = child {
+        if dom.parent(c) != Some(parent) {
+            return Err(NOT_FOUND);
+        }
+    }
+    if nk == DOCUMENT || (nk == TEXT && pk == DOCUMENT) || (nk == DOCTYPE && pk != DOCUMENT) {
+        return Err(HIERARCHY);
+    }
+    if pk != DOCUMENT {
+        return Ok(());
+    }
+    let kids = dom.children(parent);
+    let has_element = count_kind(dom, kids, ELEMENT) > 0;
+    let child_is_doctype = match child {
+        Some(c) => kind(dom, c) == DOCTYPE,
+        None => false,
+    };
+    let doctype_follows = match child {
+        Some(c) => doctype_after(dom, parent, c),
+        None => false,
+    };
+    if nk == FRAGMENT {
+        let fk = dom.children(node);
+        let elements = count_kind(dom, fk, ELEMENT);
+        if elements > 1 || count_kind(dom, fk, TEXT) > 0 {
+            return Err(HIERARCHY);
+        }
+        if elements == 1 && (has_element || child_is_doctype || doctype_follows) {
+            return Err(HIERARCHY);
+        }
+    } else if nk == ELEMENT {
+        if has_element || child_is_doctype || doctype_follows {
+            return Err(HIERARCHY);
+        }
+    } else if nk == DOCTYPE {
+        if count_kind(dom, kids, DOCTYPE) > 0 {
+            return Err(HIERARCHY);
+        }
+        let blocked = match child {
+            Some(c) => element_before(dom, parent, c),
+            None => has_element,
+        };
+        if blocked {
+            return Err(HIERARCHY);
+        }
+    }
+    Ok(())
+}
+
+/// The sibling after `n`.
+pub fn next_sibling(dom: &Dom, n: usize) -> Option<usize> {
+    let p = dom.parent(n)?;
+    let kids = dom.children(p);
+    let mut i: usize = 0;
+    while i < kids.len() {
+        if kids[i] == n {
+            return if i + 1 < kids.len() { Some(kids[i + 1]) } else { None };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The DOM's "pre-insert": checks, then puts `node` (or a fragment's children) into `parent`
+/// before `child`, or last.
+pub fn insert(dom: &mut Dom, parent: usize, node: usize, child: Option<usize>) -> Result<(), u8> {
+    check(dom, parent, node, child)?;
+    let before = if child == Some(node) { next_sibling(dom, node) } else { child };
+    if kind(dom, node) == FRAGMENT {
+        let kids = dom.children(node).to_vec();
+        for k in kids {
+            dom.insert_before(parent, k, before);
+        }
+    } else {
+        dom.insert_before(parent, node, before);
+    }
+    Ok(())
+}
+
+fn copy_data(d: &Data) -> Data {
+    match d {
+        Data::Document => Data::Document,
+        Data::Fragment => Data::Fragment,
+        Data::Doctype(a, b, c, given) => Data::Doctype(a.clone(), b.clone(), c.clone(), *given),
+        Data::Element(e) => Data::Element(Element {
+            ns: e.ns,
+            tag: e.tag,
+            name: e.name.clone(),
+            attrs: e.attrs.as_slice().to_vec(),
+            contents: None,
+            html_point: e.html_point,
+        }),
+        Data::Text(t) => Data::Text(t.clone()),
+        Data::Comment(t) => Data::Comment(t.clone()),
+    }
+}
+
+/// One node to copy: which, and where it goes in the copy.
+#[derive(Clone, Copy, Drop)]
+struct Step {
+    from: usize,
+    /// The step whose copy is its parent (or whose template it is the contents of).
+    parent: Option<usize>,
+    /// Whether it is the contents of its parent's template rather than a child.
+    contents: bool,
+    /// Whether it is a template whose contents aren't copied, so get an empty fragment.
+    empty_contents: bool,
+}
+
+/// The nodes of the subtree at `root` (only `root` unless `deep`), parents first.
+fn plan(dom: &Dom, root: usize, deep: bool) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    let mut stack: Vec<Step> = Vec::new();
+    stack.push(Step { from: root, parent: None, contents: false, empty_contents: false });
+    let mut budget = dom.len();
+    while budget > 0 {
+        budget -= 1;
+        let Some(mut s) = stack.pop() else {
+            break
+        };
+        let at = steps.len();
+        let contents = match dom.element(s.from) {
+            Some(e) => e.contents,
+            None => None,
+        };
+        s.empty_contents = contents.is_some() && !deep;
+        steps.push(s);
+        if !deep {
+            break;
+        }
+        if let Some(c) = contents {
+            stack.push(Step { from: c, parent: Some(at), contents: true, empty_contents: false });
+        }
+        let kids = dom.children(s.from);
+        let mut k = kids.len();
+        while k > 0 {
+            k -= 1;
+            stack.push(Step { from: kids[k], parent: Some(at), contents: false, empty_contents: false });
+        }
+    }
+    steps
+}
+
+/// Adds copies of `datas` to `dom` in the shape `steps` gives. Returns the copy of the first.
+fn build(dom: &mut Dom, steps: &[Step], datas: Vec<Data>) -> Option<usize> {
+    let mut made: Vec<usize> = Vec::new();
+    for d in datas {
+        let id = dom.add(d);
+        let i = made.len();
+        made.push(id);
+        if i < steps.len() {
+            let s = steps[i];
+            if s.empty_contents {
+                let f = dom.add(Data::Fragment);
+                set_contents(dom, id, f);
+            }
+            if let Some(p) = s.parent {
+                if p < made.len() {
+                    if s.contents {
+                        set_contents(dom, made[p], id);
+                    } else {
+                        dom.append(made[p], id);
+                    }
+                }
+            }
+        }
+    }
+    if made.len() > 0 { Some(made[0]) } else { None }
+}
+
+fn set_contents(dom: &mut Dom, n: usize, fragment: usize) {
+    if n < dom.nodes.len() {
+        if let Data::Element(e) = &mut dom.nodes[n].data {
+            e.contents = Some(fragment);
+        }
+    }
+}
+
+/// A copy of node `n` (with its subtree if `deep`), with no parent.
+pub fn clone(dom: &mut Dom, n: usize, deep: bool) -> Option<usize> {
+    if n >= dom.len() {
+        return None;
+    }
+    let steps = plan(dom, n, deep);
+    let mut datas: Vec<Data> = Vec::new();
+    for s in steps.as_slice() {
+        if let Some(node) = dom.node(s.from) {
+            datas.push(copy_data(&node.data));
+        }
+    }
+    if datas.len() != steps.len() {
+        return None;
+    }
+    build(dom, steps.as_slice(), datas)
+}
+
+/// Copies `root` and its subtree from `other` into `dom`. With `as_fragment`, `root` itself
+/// becomes a fragment: the copied nodes are its children.
+pub fn graft(dom: &mut Dom, other: &Dom, root: usize, as_fragment: bool) -> Option<usize> {
+    let steps = plan(other, root, true);
+    let mut datas: Vec<Data> = Vec::new();
+    let mut first = true;
+    for s in steps.as_slice() {
+        if let Some(node) = other.node(s.from) {
+            if first && as_fragment {
+                datas.push(Data::Fragment);
+            } else {
+                datas.push(copy_data(&node.data));
+            }
+        }
+        first = false;
+    }
+    if datas.len() != steps.len() {
+        return None;
+    }
+    build(dom, steps.as_slice(), datas)
+}
+
+/// A new element in `ns` named `name`; a template gets its contents fragment.
+pub fn create_element(dom: &mut Dom, ns: Ns, name: &[u8]) -> usize {
+    let tag = html::tags::tag_of(name);
+    let contents = if ns == Ns::Html && tag == Tag::Template { Some(dom.add(Data::Fragment)) } else { None };
+    dom.add(Data::Element(Element { ns, tag, name: name.to_vec(), attrs: Vec::new(), contents, html_point: false }))
+}

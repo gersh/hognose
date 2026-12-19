@@ -1,0 +1,159 @@
+//! Serializing HTML fragments (§13.3 of the HTML standard): `innerHTML` and `outerHTML`.
+
+use html::{Data, Dom, Ns};
+
+#[derive(Clone, Copy, Drop)]
+enum Item {
+    Open(usize),
+    Close(usize),
+}
+
+const VOID: [&[u8]; 18] = [
+    b"area", b"base", b"basefont", b"bgsound", b"br", b"col", b"embed", b"frame", b"hr", b"img",
+    b"input", b"keygen", b"link", b"meta", b"param", b"source", b"track", b"wbr",
+];
+
+/// Elements whose text is written as it is.
+const RAW: [&[u8]; 8] = [
+    b"style", b"script", b"xmp", b"iframe", b"noembed", b"noframes", b"plaintext", b"noscript",
+];
+
+fn listed(list: &[&[u8]], name: &[u8]) -> bool {
+    for &x in list {
+        if x == name {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether node `n` is an HTML element named one of `list`.
+fn html_named(dom: &Dom, n: usize, list: &[&[u8]]) -> bool {
+    match dom.element(n) {
+        Some(e) => e.ns == Ns::Html && listed(list, e.name.as_slice()),
+        None => false,
+    }
+}
+
+/// `text` escaped, as text (`attribute` false) or as an attribute value.
+fn escape(out: &mut Vec<u8>, text: &[u8], attribute: bool) {
+    let mut i: usize = 0;
+    while i < text.len() {
+        let c = text[i];
+        if c == b'&' {
+            out.extend_from_slice(b"&amp;");
+        } else if c == 0xc2 && i + 1 < text.len() && text[i + 1] == 0xa0 {
+            out.extend_from_slice(b"&nbsp;");
+            i += 1;
+        } else if c == b'<' {
+            out.extend_from_slice(b"&lt;");
+        } else if c == b'>' {
+            out.extend_from_slice(b"&gt;");
+        } else if c == b'"' && attribute {
+            out.extend_from_slice(b"&quot;");
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+}
+
+/// An attribute's name as markup: foreign attributes are stored as `prefix local`.
+fn attribute_name(out: &mut Vec<u8>, name: &[u8]) {
+    for &c in name {
+        out.push(if c == b' ' { b':' } else { c });
+    }
+}
+
+/// The nodes whose markup is the contents of `n`: a template's contents' children, or its own.
+fn inside(dom: &Dom, n: usize) -> &[usize] {
+    if let Some(e) = dom.element(n) {
+        if let Some(c) = e.contents {
+            return dom.children(c);
+        }
+    }
+    dom.children(n)
+}
+
+fn push_reversed(stack: &mut Vec<Item>, kids: &[usize]) {
+    let mut k = kids.len();
+    while k > 0 {
+        k -= 1;
+        stack.push(Item::Open(kids[k]));
+    }
+}
+
+/// The markup of `n`'s contents, or with `outer` of `n` itself. A walk of more steps than the
+/// document could need stops, so a node can't be written twice even if the arena weren't a tree.
+pub fn serialize(dom: &Dom, n: usize, outer: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut stack: Vec<Item> = Vec::new();
+    if outer {
+        stack.push(Item::Open(n));
+    } else {
+        push_reversed(&mut stack, inside(dom, n));
+    }
+    let size = dom.len();
+    let mut budget = if size < usize::MAX / 4 { size * 2 + 2 } else { usize::MAX };
+    while budget > 0 {
+        budget -= 1;
+        let Some(item) = stack.pop() else {
+            break
+        };
+        match item {
+            Item::Close(x) => {
+                if let Some(e) = dom.element(x) {
+                    out.extend_from_slice(b"</");
+                    out.extend_from_slice(e.name.as_slice());
+                    out.push(b'>');
+                }
+            }
+            Item::Open(x) => {
+                let Some(node) = dom.node(x) else { continue };
+                match &node.data {
+                    Data::Element(e) => {
+                        out.push(b'<');
+                        out.extend_from_slice(e.name.as_slice());
+                        for a in e.attrs.as_slice() {
+                            out.push(b' ');
+                            attribute_name(&mut out, a.name.as_slice());
+                            out.extend_from_slice(b"=\"");
+                            escape(&mut out, a.value.as_slice(), true);
+                            out.push(b'"');
+                        }
+                        out.push(b'>');
+                        if !(e.ns == Ns::Html && listed(&VOID, e.name.as_slice())) {
+                            stack.push(Item::Close(x));
+                            push_reversed(&mut stack, inside(dom, x));
+                        }
+                    }
+                    Data::Text(t) => {
+                        let raw = match node.parent {
+                            Some(p) => html_named(dom, p, &RAW),
+                            None => false,
+                        };
+                        if raw {
+                            out.extend_from_slice(t.as_slice());
+                        } else {
+                            escape(&mut out, t.as_slice(), false);
+                        }
+                    }
+                    Data::Comment(t) => {
+                        out.extend_from_slice(b"<!--");
+                        out.extend_from_slice(t.as_slice());
+                        out.extend_from_slice(b"-->");
+                    }
+                    Data::Doctype(name, _, _, _) => {
+                        out.extend_from_slice(b"<!DOCTYPE ");
+                        out.extend_from_slice(name.as_slice());
+                        out.push(b'>');
+                    }
+                    Data::Document | Data::Fragment => {
+                        push_reversed(&mut stack, node.children.as_slice());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
