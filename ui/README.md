@@ -29,7 +29,10 @@ a terminal's settings (`TCGETS`) but not change them, so it can't turn on raw mo
 | `q` | quit (so does the end of input) |
 
 The history keeps 100 pages. Following a link drops the pages ahead of this one, as in a browser.
-A link to the same page (differing only by fragment) doesn't load. A page that fails to load
+A URL with a `#fragment` opens at the element with that `id` (or the `a` with that `name`), the
+first non-blank line at or after it; if there is none, the page opens at its top and the status
+line says so. A link to the same page (differing only by fragment) doesn't load: it's a history
+step to the same page at another position, so `u` goes back to where you were. A page that fails to load
 leaves the current page on screen, with the reason in the status line. Only a failed first page
 is shown as an error page.
 
@@ -50,18 +53,18 @@ attributes `layout::dump` writes. The tests check this.
 
 | What | Result |
 |---|---|
-| `tests/run_ui_tests.py`: scripted sessions against a loopback site, and one in a pseudo-terminal | **28/28** |
+| `tests/run_ui_tests.py`: scripted sessions against a loopback site, and one in a pseudo-terminal | **32/32** |
 | random sessions: random commands and bytes, screen sizes 0–60 × 0–300 | 400/400 clean exits |
 
 The pseudo-terminal check runs `browse` at 10 × 50. It checks that the screen is cleared, that
 every row fits, that the only escapes are the ones listed above, and that `q` exits 0.
 
-Two planted bugs were refused by the prover: following link N + 1 of N, and a find loop that
-doesn't advance.
+Three planted bugs were refused by the prover: following link N + 1 of N, a find loop that
+doesn't advance, and opening at a `#fragment` with a blank-line skip that can run past the last
+line.
 
 ## Limits
 
 - Line mode: every command needs Enter, and there is no line editing beyond the terminal's own.
-- Following a link with a fragment goes to the top of its page, not to the fragment.
 - The screen size is read once, at the start.
 - No forms: inputs are shown but can't be filled in or submitted.

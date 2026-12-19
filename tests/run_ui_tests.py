@@ -9,11 +9,13 @@ import http.server, os, pty, re, select, struct, subprocess, sys, threading, tim
 
 SITE = {
     "/index.html": b"<title>Home</title><h1>Home</h1><p>Go to <a href='a.html'>A</a>, <a href='b.html#x'>B</a>"
-                   b" or <a href='#top'>top</a>.<p>" + b" ".join(b"filler%d" % i for i in range(120)) +
-                   b"<p>The END marker.",
+                   b" or <a href='#end'>end</a><a href='e.html'> </a><a href='e.html'><img alt=''></a>."
+                   b" <a href='#nowhere'>nowhere</a>.<p>" + b" ".join(b"filler%d" % i for i in range(120)) +
+                   b"<p id=end>The END marker.",
     "/a.html": b"<title>Page A</title><p>This is A. <a href='/b.html'>to B</a> <a href='missing.html'>broken</a>"
                b" <a href='http://127.0.0.1:1/'>refused</a>",
-    "/b.html": b"<title>Page B</title><p>This is B.",
+    "/b.html": b"<title>Page B</title><p>This is B.<p>" + b" ".join(b"bfill%d" % i for i in range(80)) +
+              b"<h2 id=x>Section X</h2><p>" + b" ".join(b"after%d" % i for i in range(80)),
     "/ctl.html": b"<title>Bad\x1b]0;x\x07 title</title><p>text\x1b[31m red?",
 }
 
@@ -42,15 +44,22 @@ def session(binary, port, commands, start="/index.html"):
 def cases(port):
     u = f"http://127.0.0.1:{port}"
     return [
-        ("first screen and title", ["q"], lambda o: statuses(o)[0][0] == "Home" and "Go to A[1], B[2] or top[3]." in o),
+        ("first screen and title", ["q"], lambda o: statuses(o)[0][0] == "Home" and "Go to A[1], B[2] or end[3] . nowhere[4]." in o),
+        ("empty links get no number", ["l", "q"], lambda o: f"   4. {u}/index.html#nowhere" in o and "e.html" not in o),
         ("Enter pages down, to the end", [""] * 12 + ["q"], lambda o: "The END marker." in o and statuses(o)[-1][1] == "end"
             and any("end of page" in s[0] for s in statuses(o))),
         ("b at the top says so", ["b", "q"], lambda o: "(top of page)" in statuses(o)[1][0]),
         ("e then t", ["e", "t", "q"], lambda o: statuses(o)[1][1] == "end" and statuses(o)[2][1] != "end" and "Home" in o.split("-- Home")[-2]),
         ("follow a link, back, forward", ["1", "u", "f", "q"],
             lambda o: [s[0] for s in statuses(o)] == ["Home", "Page A", "Home", "Page A"]),
-        ("a fragment link loads its page", ["2", "q"], lambda o: statuses(o)[1][0] == "Page B"),
-        ("a link to the same page does not load", ["3", "q"], lambda o: "same page" in statuses(o)[1][0] and "loading" not in o),
+        ("a fragment link opens its page at the fragment", ["2", "q"],
+            lambda o: statuses(o)[1][0] == "Page B" and o.split("#x ...\n")[1].startswith("Section X")),
+        ("a same-page fragment jumps without loading", ["3", "q"],
+            lambda o: statuses(o)[1][0] == "Home" and "The END marker." in o.split("-- Home")[1] and "loading" not in o),
+        ("back after a same-page jump returns to the top", ["3", "u", "q"],
+            lambda o: statuses(o)[2][1] == statuses(o)[0][1] and "Go to A" in o.split("-- Home")[2]),
+        ("a missing fragment shows the top and says so", ["4", "q"], lambda o: "no such #fragment" in statuses(o)[1][0]),
+        ("a fragment in the first URL", [], lambda o: o.lstrip().startswith("Section X"), "/b.html#x"),
         ("following drops the forward history", ["1", "u", "2", "f", "q"],
             lambda o: [s[0] for s in statuses(o)][-1] == "(no later page)"),
         ("no link 0 or 99", ["0", "99", "q"], lambda o: "(no link 0)" in o and "(no link 99)" in o),
@@ -103,7 +112,7 @@ def pty_check(binary, port):
     text = re.sub(rb"\x1b\[[0-9;]*[mHJ]", b"", first).decode("utf-8", "replace")
     rows = text.split("\r\n")
     escapes = set(re.findall(rb"\x1b\[[0-9;]*[A-Za-z]", first))
-    allowed = {b"\x1b[H", b"\x1b[2J", b"\x1b[0m", b"\x1b[0;1m", b"\x1b[0;4;36m"}
+    allowed = {b"\x1b[H", b"\x1b[2J", b"\x1b[0m", b"\x1b[0;1m", b"\x1b[0;4m", b"\x1b[0;4;36m"}
     return (first.startswith(b"\x1b[H\x1b[2J") and len(rows) == 10 and all(len(r) <= 50 for r in rows)
             and escapes <= allowed and os.WEXITSTATUS(status) == 0)
 

@@ -7,8 +7,8 @@ For random nested blocks, lists, inline elements, links and tables:
   - width: no line is wider than the width asked for (documents whose tables cannot fit are
     exempt: a cell is never narrower than its longest word);
   - links: the link numbers in the text are 1, 2, ... in order (with tables, in some order),
-    one per link, and the
-    references list has one entry per link;
+    one per link that shows a word (links with only <br> get no number), and the references
+    list has one entry per such link;
   - controls: with control characters mixed into the text, none reaches the output.
 
   tests/run_layout_props.py [--runs N] [--seed S] [--binary PATH]
@@ -51,8 +51,13 @@ class Gen:
                 tag = self.rng.choice(["b", "i", "em", "span", "code"])
                 out.append(f"<{tag}>{self.inline(depth + 1)}</{tag}>")
             elif r < 0.9:
-                self.links += 1
-                out.append(f'<a href="/l{self.links}">{self.inline(depth + 1)}</a>')
+                inner = self.inline(depth + 1)
+                # A link is numbered only if it shows something: a word before any nested link
+                # (which the parser makes a separate, sibling link).
+                head = re.sub(r"<[^>]*>|&#x?[0-9a-fA-F]+;", "", inner.split("<a ")[0])
+                if any(c in LETTERS for c in head):
+                    self.links += 1
+                out.append(f'<a href="/l{self.links}">{inner}</a>')
             else:
                 out.append("<br>")
         sep = lambda: self.rng.choice([" ", "  ", "\n", " \t "])

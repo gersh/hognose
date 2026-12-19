@@ -28,8 +28,12 @@ enclosing table copies a nested one in as finished lines.
 - **Lists.** Markers hang: continuation lines align with the item's text. The markers are
   `* o +` for disc, circle and square, and `1.`, `a.`, `A.`, `i.`, `I.` for numbered lists.
   `ol start`, `li value` and `list-style-type` are respected.
-- **Links** show as `text[n]`, numbered in tree order (links that aren't displayed are skipped).
+- **Links** show as `text[n]`, numbered in tree order. Links that aren't displayed, or that show
+  nothing (no text but white space, and no image or control with text), get no number.
   `Page::links[n - 1]` is the target.
+- **Anchors.** `Page::anchors` gives, for each `id` (and each `a name`), the line where its
+  element starts; an element that adds no line of its own gets its parent's. The pager uses this
+  for `#fragment` URLs.
 - **Replaced elements and controls.**
   - Images show as `[alt]`, as `[image]` without `alt`, and as nothing for `alt=""`.
   - Inputs show as `[value______]`, `[x]`, `(*)` and `[Submit]`. Selects show the selected
@@ -112,4 +116,4 @@ Two planted bugs were refused by the prover:
 - `visibility: hidden` content is dropped, not left as blank space.
 - Generated content, counters and `::marker` styling are not supported.
 - `caption-side` is ignored: captions are always on top.
-- A link whose text is all hidden (by `display: none` inside it) keeps its number, with no text.
+- A list item that shows nothing (say, one holding only an empty link) still gets its marker.

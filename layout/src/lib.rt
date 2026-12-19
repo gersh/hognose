@@ -18,16 +18,17 @@ pub use line::{BOLD, ITALIC, LINK, Line, STRIKE, Span, UNDERLINE};
 use css::{Display, Style, compute, style_elements};
 use css::selector::tree;
 use html::{Dom, Tag};
-use engine::{Prep, atomic, attr_text, flag, run, style_of, text_content};
+use engine::{Prep, atomic, attr_text, flag, replaced, run_marked, style_of, text_content};
 use line::add;
 
 /// A page laid out: its lines, the targets of its numbered links (link `n` is `links[n - 1]`),
-/// and its title.
+/// its title, and its anchors: each `id` (and `a name`) with the line its element starts on.
 #[derive(Drop)]
 pub struct Page {
     pub lines: Vec<Line>,
     pub links: Vec<Vec<u8>>,
     pub title: Vec<u8>,
+    pub anchors: Vec<(Vec<u8>, usize)>,
 }
 
 /// The widest layout: wider requests are laid out at this width.
@@ -86,13 +87,6 @@ fn prepare(dom: &Dom, root: usize, styles: Vec<Style>, links: &mut Vec<Vec<u8>>)
         if !visible {
             continue;
         }
-        // Links, numbered in tree order.
-        if (dom.is_html(e, Tag::A) || dom.is_html(e, Tag::Area)) && dom.attribute(e, b"href").is_some() {
-            links.push(attr_text(dom, e, b"href"));
-            if e < prep.links.len() {
-                prep.links[e] = links.len();
-            }
-        }
         // List items, numbered among their siblings.
         let mut counter: usize = match integer(dom, e, b"start") {
             Some(v) => {
@@ -112,7 +106,122 @@ fn prepare(dom: &Dom, root: usize, styles: Vec<Style>, links: &mut Vec<Vec<u8>>)
             }
         }
     }
+    // What shows something: visible text that is not all white space, or a replaced element
+    // that shows as text. Children come after their parents in tree order, so going backwards
+    // sees a node's descendants before it.
+    let mut content: Vec<bool> = Vec::new();
+    let mut j: usize = 0;
+    while j < n {
+        content.push(false);
+        j += 1;
+    }
+    let mut k = t.order.len();
+    while k > 0 {
+        k -= 1;
+        if k >= t.order.len() {
+            break;
+        }
+        let e = t.order[k];
+        if !flag(prep.shown.as_slice(), e) || e >= content.len() {
+            continue;
+        }
+        let visible = style_of(&prep, e).visible;
+        let own = match dom.node(e) {
+            Some(node) => match &node.data {
+                html::Data::Text(text) => visible && !all_space(text.as_slice()),
+                html::Data::Element(_) => match replaced(dom, e) {
+                    Some(w) => visible && w.len() > 0,
+                    None => false,
+                },
+                _ => false,
+            },
+            None => false,
+        };
+        if own {
+            content[e] = true;
+        }
+        if content[e] {
+            if let Some(p) = dom.parent(e) {
+                if p < content.len() {
+                    content[p] = true;
+                }
+            }
+        }
+    }
+    // Links that show something, numbered in tree order.
+    let count = t.order.len();
+    let mut m: usize = 0;
+    while m < count && m < t.order.len() {
+        let e = t.order[m];
+        m += 1;
+        if flag(content.as_slice(), e)
+            && (dom.is_html(e, Tag::A) || dom.is_html(e, Tag::Area))
+            && dom.attribute(e, b"href").is_some()
+        {
+            links.push(attr_text(dom, e, b"href"));
+            if e < prep.links.len() {
+                prep.links[e] = links.len();
+            }
+        }
+    }
     prep
+}
+
+fn all_space(s: &[u8]) -> bool {
+    for &c in s {
+        if !(c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Each element's anchor names (its `id`, and an `a`'s `name`), with its line: the line its
+/// element starts on, or else its nearest ancestor's (for an element inside a table, say).
+fn anchors(dom: &Dom, root: usize, starts: &[(usize, usize)]) -> Vec<(Vec<u8>, usize)> {
+    let n = dom.len();
+    let mut line_of: Vec<Option<usize>> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        line_of.push(None);
+        i += 1;
+    }
+    for &(e, l) in starts {
+        if e < line_of.len() && line_of[e].is_none() {
+            line_of[e] = Some(l);
+        }
+    }
+    let mut out = Vec::new();
+    let t = tree(dom, root);
+    for &e in t.order.as_slice() {
+        if e >= line_of.len() {
+            continue;
+        }
+        if line_of[e].is_none() {
+            if let Some(p) = dom.parent(e) {
+                if p < line_of.len() {
+                    line_of[e] = line_of[p];
+                }
+            }
+        }
+        let line = match line_of[e] {
+            Some(l) => l,
+            None => 0,
+        };
+        if let Some(id) = dom.attribute(e, b"id") {
+            if id.len() > 0 {
+                out.push((id.to_vec(), line));
+            }
+        }
+        if dom.is_html(e, Tag::A) {
+            if let Some(name) = dom.attribute(e, b"name") {
+                if name.len() > 0 {
+                    out.push((name.to_vec(), line));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The text of the document's first `title` element.
@@ -165,10 +274,11 @@ pub fn layout_all(dom: &Dom, root: usize, sheets: &[Vec<u8>], width: usize) -> P
             }
         }
     }
-    let mut lines = run(dom, &prep, rendered.as_slice(), root, width, true);
+    let (mut lines, starts) = run_marked(dom, &prep, rendered.as_slice(), root, width, true, true);
     // No blank lines at the end.
     while lines.len() > 0 && lines[lines.len() - 1].width == 0 {
         lines.pop();
     }
-    Page { lines, links, title: title(dom, root) }
+    let anchors = anchors(dom, root, starts.as_slice());
+    Page { lines, links, title: title(dom, root), anchors }
 }
