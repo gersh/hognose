@@ -255,6 +255,8 @@ struct Tokenizer {
     done: bool,
     /// The name of the last start tag emitted, for "appropriate end tag token".
     last_start_tag: Vec<u8>,
+    /// Whether the tree builder's adjusted current node is foreign, so `<![CDATA[` opens a section.
+    foreign: bool,
     /// A character reference returns to a state that never reconsumes, which termination relies on.
     ghost return_is_low: { specs.Low return_state },
 }
@@ -339,6 +341,7 @@ impl Tokenizer {
             offset: 0,
             done: false,
             last_start_tag,
+            foreign: false,
         }
     }
 
@@ -698,6 +701,61 @@ impl Tokenizer {
 
 /// Tokenizes `input`, which has already been preprocessed (see `normalize_newlines`), from `initial`.
 /// `last_start_tag` stands for the last start tag emitted before `input`, as html5lib's tests give it.
+/// The text state a tree builder asks for after a start tag (§13.2.6.2, §13.2.6.4.7).
+#[derive(Clone, Copy, Drop)]
+pub enum Switch {
+    Stay,
+    Rcdata,
+    Rawtext,
+    ScriptData,
+    Plaintext,
+}
+
+/// What consumes tokens as they come: the tree builder.
+pub trait Sink {
+    /// Takes one token, and says which text state the tokenizer goes to next.
+    fn process(&mut self, token: Token) -> Switch;
+    /// Whether there is an adjusted current node that is not in the HTML namespace.
+    fn foreign(&self) -> bool;
+}
+
+/// Hands the tokens it has so far to `sink`, and applies what it asks for. Every state it can switch to
+/// has rank 0, so the termination measure only falls.
+fn drain<S: Sink>(t: &mut Tokenizer, sink: &mut S)
+    ensures { (t.new.state ≡ t.old.state) ⊎ specs.Low t.new.state }
+{
+    let tokens = core::mem::replace(&mut t.tokens, Vec::new());
+    for token in tokens {
+        match sink.process(token) {
+            Switch::Stay => {}
+            Switch::Rcdata => t.state = State::Rcdata,
+            Switch::Rawtext => t.state = State::Rawtext,
+            Switch::ScriptData => t.state = State::ScriptData,
+            Switch::Plaintext => t.state = State::Plaintext,
+        }
+    }
+    t.foreign = sink.foreign();
+}
+
+/// Tokenizes `input` from the data state, handing each token to `sink` as soon as it is made, so the
+/// sink can switch the tokenizer's state. Returns the parse errors.
+pub fn tokenize_into<S: Sink>(input: &[u8], sink: &mut S) -> Vec<ParseError> {
+    let mut t = Tokenizer::new(State::Data, Vec::new());
+    let mut pos: usize = 0;
+    while pos < input.len() {
+        t.offset = pos;
+        pos += t.step(input, pos);
+        drain(&mut t, sink);
+    }
+    t.offset = pos;
+    t.step_eof();
+    drain(&mut t, sink);
+    let Tokenizer { tokens, mut errors, .. } = t;
+    let _ = tokens;
+    input_stream_errors(input, &mut errors);
+    errors
+}
+
 pub fn tokenize(input: &[u8], initial: State, last_start_tag: Vec<u8>) -> Output {
     let mut t = Tokenizer::new(initial, last_start_tag);
     let mut pos: usize = 0;
