@@ -1,0 +1,182 @@
+//! Cookie dates (RFC 6265bis 5.1.1): the lenient algorithm browsers use for `Expires`, which takes
+//! the first token that looks like a time, a day of the month, a month and a year, in any order,
+//! and ignores the rest.
+
+/// A byte that separates date tokens.
+fn is_delimiter(c: u8) -> bool {
+    c == 0x09 || (c >= 0x20 && c <= 0x2f) || (c >= 0x3b && c <= 0x40) || (c >= 0x5b && c <= 0x60) || (c >= 0x7b && c <= 0x7e)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+/// The digits of `t` from `at`, at most `most` of them: their value and how many there were.
+fn digits(t: &[u8], at: usize, most: usize) -> (u64, usize)
+    ensures { result.1 ≤ most }
+{
+    let mut v: u64 = 0;
+    let mut n: usize = 0;
+    if at > t.len() {
+        return (0, 0);
+    }
+    while n < most && at + n < t.len() {
+        let c = t[at + n];
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        if v < 1000000 {
+            v = v * 10 + (c - b'0') as u64;
+        }
+        n += 1;
+    }
+    (v, n)
+}
+
+/// Whether `t` ends at `at`, or goes on with a byte that is not a digit.
+fn ends_or_non_digit(t: &[u8], at: usize) -> bool {
+    at >= t.len() || !is_digit(t[at])
+}
+
+/// `t` as a time, `1*2DIGIT ":" 1*2DIGIT ":" 1*2DIGIT [ non-digit *OCTET ]`.
+fn time(t: &[u8]) -> Option<(u64, u64, u64)> {
+    let (h, a) = digits(t, 0, 2);
+    if a == 0 || a >= t.len() || t[a] != b':' {
+        return None;
+    }
+    let (m, b) = digits(t, a + 1, 2);
+    let at = a + 1 + b;
+    if b == 0 || at >= t.len() || t[at] != b':' {
+        return None;
+    }
+    let (s, c) = digits(t, at + 1, 2);
+    if c == 0 || !ends_or_non_digit(t, at + 1 + c) {
+        return None;
+    }
+    Some((h, m, s))
+}
+
+/// `t` as `least` to `most` digits and then nothing, or a byte that is not a digit.
+fn number(t: &[u8], least: usize, most: usize) -> Option<u64> {
+    let (v, n) = digits(t, 0, most);
+    if n < least || !ends_or_non_digit(t, n) {
+        return None;
+    }
+    Some(v)
+}
+
+/// `t` as a month: its first three bytes name one, in any case. 1 to 12.
+fn month(t: &[u8]) -> Option<u64> {
+    if t.len() < 3 {
+        return None;
+    }
+    let a = t[0] | 0x20;
+    let b = t[1] | 0x20;
+    let c = t[2] | 0x20;
+    let names: &[u8] = b"janfebmaraprmayjunjulaugsepoctnovdec";
+    let mut k: usize = 0;
+    while k < 12 {
+        if names[k * 3] == a && names[k * 3 + 1] == b && names[k * 3 + 2] == c {
+            return Some(k as u64 + 1);
+        }
+        k += 1;
+    }
+    None
+}
+
+fn is_leap(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(m: u64, y: u64) -> u64 {
+    if m == 2 {
+        if is_leap(y) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// Seconds since 1970 for a date and time in UTC, with `year` at least 1601: 0 before 1970.
+pub fn seconds(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> u64 {
+    if year < 1601 || year > 9999 || month < 1 || month > 12 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+        return 0;
+    }
+    // Days since 1 March of year 0, counting from March so that a leap day ends the year.
+    let y = if month <= 2 { year - 1 } else { year };
+    let mp = (month + 9) % 12;
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * mp + 2) / 5 + day;
+    // 1 January 1970 is day 719469 of that count (days are 1-based here).
+    if days < 719469 {
+        return 0;
+    }
+    (days - 719469) * 86400 + hour * 3600 + minute * 60 + second
+}
+
+/// A cookie date, as seconds since 1970 (0 for any time before), or None if it is not one.
+pub fn parse(s: &[u8]) -> Option<u64> {
+    let mut found_time = false;
+    let mut found_day = false;
+    let mut found_month = false;
+    let mut found_year = false;
+    let (mut hour, mut minute, mut second, mut day, mut mon, mut year) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        if is_delimiter(s[i]) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < s.len() && !is_delimiter(s[j]) {
+            j += 1;
+        }
+        let t = &s[i..j];
+        i = j;
+        if !found_time {
+            if let Some((h, m, sec)) = time(t) {
+                found_time = true;
+                hour = h;
+                minute = m;
+                second = sec;
+                continue;
+            }
+        }
+        if !found_day {
+            if let Some(d) = number(t, 1, 2) {
+                found_day = true;
+                day = d;
+                continue;
+            }
+        }
+        if !found_month {
+            if let Some(m) = month(t) {
+                found_month = true;
+                mon = m;
+                continue;
+            }
+        }
+        if !found_year {
+            if let Some(y) = number(t, 2, 4) {
+                found_year = true;
+                year = y;
+                continue;
+            }
+        }
+    }
+    if year >= 70 && year <= 99 {
+        year += 1900;
+    } else if year <= 69 {
+        year += 2000;
+    }
+    if !found_time || !found_day || !found_month || !found_year {
+        return None;
+    }
+    if day < 1 || day > 31 || year < 1601 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    if day > days_in_month(mon, year) {
+        return None;
+    }
+    Some(seconds(year, mon, day, hour, minute, second))
+}

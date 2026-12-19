@@ -1,0 +1,202 @@
+//! `cookiejar < commands` drives a cookie jar, for the cookie tests. Each line is a command, and
+//! text arguments are in hex, so that any byte can be tested:
+//!
+//! - `time SECONDS`: sets the clock, in seconds since 1970 (decimal).
+//! - `clear`: empties the jar.
+//! - `set URL HEADER`: stores the cookie of a `Set-Cookie` header's value from a response for URL.
+//! - `script URL TEXT`: what a script on a page at URL does with `document.cookie = TEXT`.
+//! - `get URL HOW`: prints the `Cookie` header for a request for URL, in hex. HOW is `same` for a
+//!   same-site request, `nav` for a cross-site top-level `GET`, or `cross` for another cross-site
+//!   request.
+//! - `doc URL`: prints `document.cookie` for a page at URL, in hex.
+//! - `date TEXT`: prints a cookie date as seconds since 1970, or `invalid`.
+//! - `psl HOST`: prints the host's registrable domain in hex (after the URL Standard's domain to
+//!   ASCII), or `null`.
+//!
+//! An empty result prints `-`.
+
+#![never_panics]
+
+use cookie::{Jar, context, cookie_string, date, new_jar, psl, store};
+use web::url::parse;
+
+ghost { from Rattle.cli.specs.Filter use Exits, OnCourse };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+
+fn main() -> u8
+    always io { Own (OnCourse specs.Anything) io.log }
+    ensures io { Exits (λ input output. (result ≡ 0) × specs.Anything input output) (all_calls io.log) result }
+{
+    let Some(input) = cli::read_input() else {
+        return cli::CALL_FAILED
+    };
+    cli::write_output(&run(&input))
+}
+
+#[total]
+fn unhex(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() && s.len() - i >= 2 {
+        out.push(nibble(s[i]) * 16 + nibble(s[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+#[total]
+fn nibble(c: u8) -> u8
+    ensures { result < 16 }
+{
+    if c >= b'0' && c <= b'9' { c - b'0' } else if c >= b'a' && c <= b'f' { c - b'a' + 10 } else { 0 }
+}
+
+#[total]
+fn hex(out: &mut Vec<u8>, s: &[u8]) {
+    if s.len() == 0 {
+        out.push(b'-');
+        return;
+    }
+    let digits: &[u8] = b"0123456789abcdef";
+    for &c in s {
+        let hi = (c / 16) as usize;
+        let lo = (c % 16) as usize;
+        if hi < digits.len() && lo < digits.len() {
+            out.push(digits[hi]);
+            out.push(digits[lo]);
+        }
+    }
+}
+
+#[total]
+fn decimal_out(out: &mut Vec<u8>, v: u64) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = v;
+    let mut k: usize = 0;
+    while k < 20 {
+        digits.push(b'0' + (n % 10) as u8);
+        n = n / 10;
+        k += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        if i < digits.len() {
+            out.push(digits[i]);
+        }
+    }
+}
+
+#[total]
+fn decimal_in(s: &[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for &c in s {
+        if c >= b'0' && c <= b'9' && v < 100_000_000_000_000 {
+            v = v * 10 + (c - b'0') as u64;
+        }
+    }
+    v
+}
+
+/// The words of a line, split at spaces.
+#[total]
+fn words(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for &c in line {
+        if c == b' ' {
+            out.push(core::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Word `i` of `w`, or an empty one.
+#[total]
+fn word(w: &[Vec<u8>], i: usize) -> &[u8] {
+    if i < w.len() { w[i].as_slice() } else { b"" }
+}
+
+#[total]
+fn command(jar: &mut Jar, now: &mut u64, line: &[u8], out: &mut Vec<u8>) {
+    let w = words(line);
+    let verb = word(&w, 0);
+    if verb == b"time" {
+        *now = decimal_in(word(&w, 1));
+        return;
+    }
+    if verb == b"clear" {
+        cookie::clear(jar);
+        return;
+    }
+    if verb == b"date" {
+        match date::parse(unhex(word(&w, 1)).as_slice()) {
+            Some(t) => decimal_out(out, t),
+            None => out.extend_from_slice(b"invalid"),
+        }
+        out.push(b'\n');
+        return;
+    }
+    if verb == b"psl" {
+        match web::idna::domain_to_ascii(unhex(word(&w, 1)).as_slice()) {
+            Some(h) => match psl::registrable_start(h.as_slice()) {
+                Some(s) => {
+                    if s <= h.len() {
+                        hex(out, &h[s..]);
+                    }
+                }
+                None => out.extend_from_slice(b"null"),
+            },
+            None => out.extend_from_slice(b"null"),
+        }
+        out.push(b'\n');
+        return;
+    }
+    let Some(url) = parse(unhex(word(&w, 1)).as_slice(), None) else {
+        if verb == b"get" || verb == b"doc" {
+            out.extend_from_slice(b"badurl\n");
+        }
+        return;
+    };
+    if verb == b"set" {
+        let r = context(&url, true, true, true, *now);
+        let _ = store(jar, unhex(word(&w, 2)).as_slice(), &r);
+    } else if verb == b"script" {
+        let r = context(&url, false, true, true, *now);
+        let _ = store(jar, unhex(word(&w, 2)).as_slice(), &r);
+    } else if verb == b"get" {
+        let how = word(&w, 2);
+        let r = context(&url, true, how == b"same", how == b"same" || how == b"nav", *now);
+        hex(out, cookie_string(jar, &r).as_slice());
+        out.push(b'\n');
+    } else if verb == b"doc" {
+        let r = context(&url, false, true, true, *now);
+        hex(out, cookie_string(jar, &r).as_slice());
+        out.push(b'\n');
+    }
+}
+
+#[total]
+fn run(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut jar = new_jar();
+    let mut now: u64 = 1_800_000_000;
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < input.len() {
+        if input[i] == b'\n' {
+            if start <= i {
+                command(&mut jar, &mut now, &input[start..i], &mut out);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out
+}

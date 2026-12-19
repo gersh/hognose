@@ -1,0 +1,152 @@
+//! The Public Suffix List: which part of a host name is a suffix under which anyone may register a
+//! name (`com`, `co.uk`, `github.io`). A cookie may not be set for one, or `Domain=co.uk` would
+//! reach every site under it. The algorithm is the list's own (publicsuffix.org/list): the
+//! prevailing rule is an exception rule if one matches, or else the matching rule with the most
+//! labels, or else `*`. Hosts are lowercase ASCII, with Punycode labels, as URL parsing leaves
+//! them.
+
+use crate::psl_data::{chunk, offsets};
+
+/// Rule `i`, without its newline: empty for no rule.
+fn rule(i: usize) -> &'static [u8] {
+    let o = offsets();
+    if i >= o.len() / 3 {
+        return &o[..0];
+    }
+    let k = i * 3;
+    let t = chunk(o[k] as usize);
+    let s = (o[k + 1] as usize) * 256 + (o[k + 2] as usize);
+    if s >= t.len() {
+        return &t[t.len()..];
+    }
+    let mut j = s;
+    while j < t.len() && t[j] != b'\n' {
+        j += 1;
+    }
+    &t[s..j]
+}
+
+/// Compares `a` with `b` bytewise: 0 for less, 1 for equal, 2 for greater.
+fn compare(a: &[u8], b: &[u8]) -> u8 {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] < b[i] {
+            return 0;
+        }
+        if a[i] > b[i] {
+            return 2;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        0
+    } else if a.len() > b.len() {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether `r` is one of the rules.
+pub fn is_rule(r: &[u8]) -> bool {
+    let mut lo: usize = 0;
+    let mut hi: usize = offsets().len() / 3;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = compare(r, rule(mid));
+        if c == 1 {
+            return true;
+        }
+        if c == 0 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    false
+}
+
+/// `prefix` followed by `s`.
+fn joined(prefix: &[u8], s: &[u8]) -> Vec<u8> {
+    let mut v = prefix.to_vec();
+    v.extend_from_slice(s);
+    v
+}
+
+/// Where the label after the one starting at `p` starts, or `h.len()` if it is the last.
+fn next_label(h: &[u8], p: usize) -> usize
+    ensures { result ≤ length h.now }
+    ensures { p < length h.now → p < result }
+{
+    if p >= h.len() {
+        return h.len();
+    }
+    let mut j = p;
+    while j < h.len() && h[j] != b'.' {
+        j += 1;
+    }
+    if j < h.len() { j + 1 } else { h.len() }
+}
+
+/// The length in bytes of `h`'s public suffix, which ends `h`. 0 for an empty host.
+pub fn suffix_len(h: &[u8]) -> usize {
+    if h.len() == 0 {
+        return 0;
+    }
+    // An exception rule prevails: the suffix is the rule without its first label.
+    let mut p: usize = 0;
+    while p < h.len() {
+        let q = next_label(h, p);
+        if is_rule(joined(b"!", &h[p..]).as_slice()) {
+            return h.len() - q;
+        }
+        p = q;
+    }
+    // Otherwise, the matching rule with the most labels: the first match from the longest suffix.
+    let mut p: usize = 0;
+    let mut last: usize = 0;
+    while p < h.len() {
+        let q = next_label(h, p);
+        if is_rule(&h[p..]) {
+            return h.len() - p;
+        }
+        if q < h.len() && is_rule(joined(b"*.", &h[q..]).as_slice()) {
+            return h.len() - p;
+        }
+        last = p;
+        p = q;
+    }
+    // Otherwise `*`: the last label.
+    h.len() - last
+}
+
+/// Whether `h` is a public suffix itself.
+pub fn is_public_suffix(h: &[u8]) -> bool {
+    h.len() > 0 && suffix_len(h) >= h.len()
+}
+
+/// Where `h`'s registrable domain starts: the public suffix and one label more (`example.co.uk`
+/// for `www.example.co.uk`). None if `h` is empty, has an empty label, or is a public suffix.
+pub fn registrable_start(h: &[u8]) -> Option<usize> {
+    if h.len() == 0 || h[0] == b'.' || h[h.len() - 1] == b'.' {
+        return None;
+    }
+    let mut i: usize = 1;
+    while i < h.len() {
+        if h[i] == b'.' && h[i - 1] == b'.' {
+            return None;
+        }
+        i += 1;
+    }
+    let n = suffix_len(h);
+    if n >= h.len() {
+        return None;
+    }
+    // The byte before the suffix is the dot that ends the registrable label.
+    let dot = h.len() - n - 1;
+    let mut s = dot;
+    while s > 0 && h[s - 1] != b'.' {
+        s -= 1;
+    }
+    Some(s)
+}

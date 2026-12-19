@@ -1,0 +1,713 @@
+//! Cookies, as RFC 6265bis says browsers handle them: parsing `Set-Cookie`, the storage model,
+//! and the `Cookie` header (or `document.cookie`) for a request.
+//!
+//! **Proved**, besides totality: the one function that writes a cookie into a `Cookie` header,
+//! `push_cookie`, requires that the request's host domain-matches the cookie's domain, that its
+//! path path-matches the cookie's path, that a `Secure` cookie only goes over a secure channel, an
+//! `HttpOnly` one only into an HTTP request (never to a script), a `SameSite=Strict` one never into
+//! a cross-site request, a `Lax` one only into a top-level navigation with a safe method, and that
+//! the cookie hasn't expired. The domain and path rules are stated in `specs/Lib.antt` as the RFC
+//! words them, and the matching code is proved to meet them. Likewise `admit`, the only way into a
+//! jar from a response or a script, requires that the setting host domain-matches the cookie's
+//! domain, and that a `Secure` or `HttpOnly` cookie came over a channel allowed to set it.
+//!
+//! What is tested, not proved: the parsing, the dates, the Public Suffix List, the order of the
+//! header, and the rest of the storage model (WPT's cookie tests and the list's own tests).
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod date;
+pub mod psl;
+mod psl_data;
+
+use web::idna::domain_to_ascii;
+use web::url::{Url, path_text};
+
+/// The most cookies a jar keeps; past it, the oldest goes.
+pub const MAX_COOKIES: usize = 3000;
+/// The most cookies for one domain; past it, that domain's oldest goes.
+pub const MAX_PER_DOMAIN: usize = 180;
+/// The longest a name and value may be together, in bytes.
+pub const MAX_NAME_VALUE: usize = 4096;
+/// The longest an attribute's value may be; a longer attribute is ignored.
+pub const MAX_ATTRIBUTE: usize = 1024;
+/// The longest a cookie may live: 400 days.
+pub const MAX_AGE: u64 = 400 * 24 * 3600;
+/// The expiry of a cookie that doesn't expire (a session cookie, until the browser ends).
+pub const NEVER: u64 = u64::MAX;
+
+/// `SameSite` values. `DEFAULT` is a cookie without the attribute, which is enforced as `LAX`.
+pub const NO_RESTRICTION: u8 = 0;
+pub const LAX: u8 = 1;
+pub const STRICT: u8 = 2;
+pub const DEFAULT: u8 = 3;
+
+#[derive(Clone, Drop)]
+pub struct Cookie {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+    /// Lowercase ASCII, as hosts are after URL parsing.
+    pub domain: Vec<u8>,
+    pub path: Vec<u8>,
+    /// Seconds since 1970 when it expires, or `NEVER`.
+    pub expiry: u64,
+    /// Whether it had `Expires` or `Max-Age`, so outlives the browser.
+    pub persistent: bool,
+    /// Whether it only goes to the host that set it (no `Domain` attribute).
+    pub host_only: bool,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: u8,
+    /// Its place in the order cookies were first made, which orders the `Cookie` header.
+    pub created: u64,
+}
+
+/// A jar of cookies.
+#[derive(Clone, Drop)]
+pub struct Jar {
+    pub cookies: Vec<Cookie>,
+    /// The next `created` number.
+    pub next: u64,
+}
+
+pub fn new_jar() -> Jar {
+    Jar { cookies: Vec::new(), next: 0 }
+}
+
+/// A request, or a script, that sets or reads cookies.
+#[derive(Clone, Drop)]
+pub struct Context {
+    /// The URL's host, as the URL parser leaves it.
+    pub host: Vec<u8>,
+    /// The URL's path, percent-encoded, starting with `/`.
+    pub path: Vec<u8>,
+    /// Whether the channel is secure (`https:`).
+    pub secure: bool,
+    /// Whether this is an HTTP request (true) or a script's `document.cookie` (false).
+    pub http: bool,
+    /// Whether the request is same-site: its site is the site of the page that made it.
+    pub same_site: bool,
+    /// Whether it is a top-level navigation with a safe method (`GET` or `HEAD`).
+    pub top_level_safe: bool,
+    /// Seconds since 1970.
+    pub now: u64,
+}
+
+/// The context of a request for `url`, or of a script on a page at `url` (with `http` false).
+pub fn context(url: &Url, http: bool, same_site: bool, top_level_safe: bool, now: u64) -> Context {
+    let host = match &url.host {
+        Some(h) => h.clone(),
+        None => Vec::new(),
+    };
+    let mut path = path_text(url);
+    if path.len() == 0 {
+        path.push(b'/');
+    }
+    let s = url.scheme.as_slice();
+    Context { host, path, secure: s == b"https" || s == b"wss", http, same_site, top_level_safe, now }
+}
+
+/// The site of a host, for `SameSite`: its registrable domain, or the host itself when it has none
+/// (an IP address, or a public suffix).
+pub fn site(host: &[u8]) -> &[u8] {
+    match psl::registrable_start(host) {
+        Some(s) => {
+            if s < host.len() { &host[s..] } else { host }
+        }
+        None => host,
+    }
+}
+
+/// Whether `a` and `b` are same-site: the same scheme and the same site.
+pub fn same_site(a: &Url, b: &Url) -> bool {
+    if a.scheme.as_slice() != b.scheme.as_slice() {
+        return false;
+    }
+    match (&a.host, &b.host) {
+        (Some(x), Some(y)) => site(x.as_slice()) == site(y.as_slice()),
+        _ => false,
+    }
+}
+
+// --- The policy, with its contracts ---
+
+/// Whether `d` appears in `h` from index `k` on.
+fn matches_at(d: &[u8], h: &[u8], k: usize) -> bool
+    ensures fits { result ≡ true → k + length d.now ≤ length h.now }
+    ensures matched { result ≡ true → specs.MatchAt d.now h.now k }
+{
+    if k > h.len() || d.len() > h.len() - k {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < d.len() {
+        if h[k + i] != d[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `h` is an IP address: bracketed (IPv6), or only digits and dots (IPv4, as the URL
+/// parser serializes it; a domain made only of those would have been parsed as IPv4).
+fn is_ip(h: &[u8]) -> bool {
+    if h.len() > 0 && h[0] == b'[' {
+        return true;
+    }
+    for &c in h {
+        if c != b'.' && (c < b'0' || c > b'9') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether host `h` domain-matches domain `d`: only by being `d` if `host_only`.
+pub fn domain_match(d: &[u8], h: &[u8], host_only: bool) -> bool
+    ensures { result ≡ true → specs.DomainMatch d.now h.now host_only }
+{
+    if d.len() == 0 || d.len() > h.len() {
+        return false;
+    }
+    let k = h.len() - d.len();
+    if !matches_at(d, h, k) {
+        return false;
+    }
+    if k == 0 {
+        return true;
+    }
+    if host_only || h[k - 1] != b'.' {
+        return false;
+    }
+    !is_ip(h)
+}
+
+/// Whether request path `r` path-matches cookie path `p`.
+pub fn path_match(p: &[u8], r: &[u8]) -> bool
+    ensures { result ≡ true → specs.PathMatch p.now r.now }
+{
+    if p.len() > r.len() || !matches_at(p, r, 0) {
+        return false;
+    }
+    if p.len() == r.len() {
+        return true;
+    }
+    if p.len() > 0 && p[p.len() - 1] == b'/' {
+        return true;
+    }
+    r[p.len()] == b'/'
+}
+
+/// Whether cookie `c` goes with request `r`.
+fn sendable(c: &Cookie, r: &Context) -> bool
+    ensures { result ≡ true → specs.DomainMatch c.now.domain r.now.host c.now.host_only }
+    ensures { result ≡ true → specs.PathMatch c.now.path r.now.path }
+    ensures { result ≡ true → c.now.secure ≡ true → r.now.secure ≡ true }
+    ensures { result ≡ true → c.now.http_only ≡ true → r.now.http ≡ true }
+    ensures { result ≡ true → r.now.same_site ≡ false → c.now.same_site ≢ 2 }
+    ensures { result ≡ true → r.now.same_site ≡ false → (c.now.same_site ≡ 0) ⊎ (r.now.top_level_safe ≡ true) }
+    ensures { result ≡ true → r.now.now < c.now.expiry }
+{
+    if !domain_match(c.domain.as_slice(), r.host.as_slice(), c.host_only) {
+        return false;
+    }
+    if !path_match(c.path.as_slice(), r.path.as_slice()) {
+        return false;
+    }
+    if c.secure && !r.secure {
+        return false;
+    }
+    if c.http_only && !r.http {
+        return false;
+    }
+    if !r.same_site {
+        if c.same_site == STRICT {
+            return false;
+        }
+        if c.same_site != NO_RESTRICTION && !r.top_level_safe {
+            return false;
+        }
+    }
+    r.now < c.expiry
+}
+
+/// Writes `c` into a `Cookie` header: `name=value`, or the value alone for an empty name. The
+/// only way a cookie gets into one, so the policy is its contract.
+fn push_cookie(out: &mut Vec<u8>, c: &Cookie, r: &Context)
+    requires { specs.DomainMatch c.now.domain r.now.host c.now.host_only }
+    requires { specs.PathMatch c.now.path r.now.path }
+    requires { c.now.secure ≡ true → r.now.secure ≡ true }
+    requires { c.now.http_only ≡ true → r.now.http ≡ true }
+    requires { r.now.same_site ≡ false → c.now.same_site ≢ 2 }
+    requires { r.now.same_site ≡ false → (c.now.same_site ≡ 0) ⊎ (r.now.top_level_safe ≡ true) }
+    requires { r.now.now < c.now.expiry }
+{
+    if out.len() > 0 {
+        out.extend_from_slice(b"; ");
+    }
+    if c.name.len() > 0 {
+        out.extend_from_slice(c.name.as_slice());
+        out.push(b'=');
+    }
+    out.extend_from_slice(c.value.as_slice());
+}
+
+/// Whether `a` goes before `b` in a `Cookie` header: a longer path first, then the older.
+fn before(a: &Cookie, b: &Cookie) -> bool {
+    a.path.len() > b.path.len() || (a.path.len() == b.path.len() && a.created < b.created)
+}
+
+/// The `Cookie` header's value for request `r`, or `document.cookie` for a script (with `r.http`
+/// false). Empty if no cookie goes.
+pub fn cookie_string(jar: &Jar, r: &Context) -> Vec<u8> {
+    let n = jar.cookies.len();
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        if sendable(&jar.cookies[i], r) {
+            chosen.push(i);
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    let mut round: usize = 0;
+    while round < n {
+        if chosen.len() == 0 {
+            break;
+        }
+        let mut best: usize = 0;
+        let mut k: usize = 1;
+        while k < chosen.len() {
+            let a = chosen[k];
+            let b = chosen[best];
+            if a < n && b < n && before(&jar.cookies[a], &jar.cookies[b]) {
+                best = k;
+            }
+            k += 1;
+        }
+        let at = chosen.remove(best);
+        if at < n {
+            let c = &jar.cookies[at];
+            if sendable(c, r) {
+                push_cookie(&mut out, c, r);
+            }
+        }
+        round += 1;
+    }
+    out
+}
+
+/// Whether `c` may be stored from `r`.
+fn admissible(c: &Cookie, r: &Context) -> bool
+    ensures { result ≡ true → specs.DomainMatch c.now.domain r.now.host c.now.host_only }
+    ensures { result ≡ true → c.now.secure ≡ true → r.now.secure ≡ true }
+    ensures { result ≡ true → c.now.http_only ≡ true → r.now.http ≡ true }
+{
+    domain_match(c.domain.as_slice(), r.host.as_slice(), c.host_only) && (!c.secure || r.secure) && (!c.http_only || r.http)
+}
+
+/// Puts `c` in the jar. The only way in from a response or a script, so the storage policy is its
+/// contract.
+fn admit(jar: &mut Jar, c: Cookie, r: &Context)
+    requires { specs.DomainMatch c.domain r.now.host c.host_only }
+    requires { c.secure ≡ true → r.now.secure ≡ true }
+    requires { c.http_only ≡ true → r.now.http ≡ true }
+{
+    jar.cookies.push(c);
+}
+
+// --- Parsing (RFC 6265bis 5.6) ---
+
+/// The attributes of a `Set-Cookie` that the storage model uses.
+#[derive(Drop)]
+struct Parsed {
+    name: Vec<u8>,
+    value: Vec<u8>,
+    /// The expiry from the last valid `Max-Age`, and from the last valid `Expires`.
+    max_age: Option<u64>,
+    expires: Option<u64>,
+    /// Without a leading dot, lowercased.
+    domain: Option<Vec<u8>>,
+    path: Option<Vec<u8>>,
+    secure: bool,
+    http_only: bool,
+    same_site: u8,
+}
+
+/// A control character, other than a tab.
+fn is_ctl(c: u8) -> bool {
+    c <= 0x08 || (c >= 0x0a && c <= 0x1f) || c == 0x7f
+}
+
+fn is_wsp(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+/// `s` without spaces and tabs at either end.
+fn trim(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    while a < s.len() && is_wsp(s[a]) {
+        a += 1;
+    }
+    let mut b = s.len();
+    while b > a && is_wsp(s[b - 1]) {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+/// Where `b` next appears in `s` at or after `from`, or `s.len()`.
+fn find(s: &[u8], from: usize, b: u8) -> usize
+    ensures { result ≤ length s.now }
+    ensures { from ≤ length s.now → from ≤ result }
+{
+    let mut i = from;
+    if i > s.len() {
+        return s.len();
+    }
+    while i < s.len() && s[i] != b {
+        i += 1;
+    }
+    i
+}
+
+/// Whether `a` is `lower` in any ASCII case; `lower` is lowercase.
+fn is_named(a: &[u8], lower: &[u8]) -> bool {
+    if a.len() != lower.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        let c = a[i];
+        let l = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+        if l != lower[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `a` starts with `lower` in any ASCII case.
+fn starts_named(a: &[u8], lower: &[u8]) -> bool {
+    a.len() >= lower.len() && is_named(&a[..lower.len()], lower)
+}
+
+/// `a + b`, or `NEVER - 1` if that is more.
+fn add_capped(a: u64, b: u64) -> u64 {
+    if a >= NEVER - 1 || b >= NEVER - 1 - a { NEVER - 1 } else { a + b }
+}
+
+/// The default path for a request path (RFC 6265bis 5.1.4): up to its last `/`, or `/`.
+pub fn default_path(path: &[u8]) -> Vec<u8> {
+    if path.len() == 0 || path[0] != b'/' {
+        return b"/".to_vec();
+    }
+    let mut last: usize = 0;
+    let mut i: usize = 0;
+    while i < path.len() {
+        if path[i] == b'/' {
+            last = i;
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return b"/".to_vec();
+    }
+    path[..last].to_vec()
+}
+
+/// A `Max-Age` value: an optional `-` and digits. None if it is not one.
+fn max_age(v: &[u8], now: u64) -> Option<u64> {
+    if v.len() == 0 {
+        return None;
+    }
+    let negative = v[0] == b'-';
+    let from: usize = if negative { 1 } else { 0 };
+    if from >= v.len() {
+        return None;
+    }
+    let mut n: u64 = 0;
+    let mut i = from;
+    while i < v.len() {
+        let c = v[i];
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        if n < MAX_AGE {
+            n = n * 10 + (c - b'0') as u64;
+        }
+        i += 1;
+    }
+    if negative || n == 0 {
+        return Some(0);
+    }
+    Some(add_capped(now, if n < MAX_AGE { n } else { MAX_AGE }))
+}
+
+/// Reads one attribute, `av`, into `p`.
+fn attribute(p: &mut Parsed, av: &[u8], r: &Context) {
+    let eq = find(av, 0, b'=');
+    let name = trim(&av[..eq]);
+    let value: &[u8] = if eq < av.len() { trim(&av[eq + 1..]) } else { &av[av.len()..] };
+    if value.len() > MAX_ATTRIBUTE {
+        return;
+    }
+    if is_named(name, b"expires") {
+        if let Some(t) = date::parse(value) {
+            let limit = add_capped(r.now, MAX_AGE);
+            p.expires = Some(if t > limit { limit } else { t });
+        }
+    } else if is_named(name, b"max-age") {
+        if let Some(t) = max_age(value, r.now) {
+            p.max_age = Some(t);
+        }
+    } else if is_named(name, b"domain") {
+        if value.len() > 0 {
+            let d: &[u8] = if value[0] == b'.' { &value[1..] } else { value };
+            p.domain = Some(d.to_vec());
+        }
+    } else if is_named(name, b"path") {
+        if value.len() == 0 || value[0] != b'/' {
+            p.path = Some(default_path(r.path.as_slice()));
+        } else {
+            p.path = Some(value.to_vec());
+        }
+    } else if is_named(name, b"secure") {
+        p.secure = true;
+    } else if is_named(name, b"httponly") {
+        p.http_only = true;
+    } else if is_named(name, b"samesite") {
+        p.same_site = if is_named(value, b"none") {
+            NO_RESTRICTION
+        } else if is_named(value, b"lax") {
+            LAX
+        } else if is_named(value, b"strict") {
+            STRICT
+        } else {
+            DEFAULT
+        };
+    }
+}
+
+/// Parses a `Set-Cookie` header's value, or a string given to `document.cookie`.
+fn parse(header: &[u8], r: &Context) -> Option<Parsed> {
+    for &c in header {
+        if is_ctl(c) {
+            return None;
+        }
+    }
+    let semi = find(header, 0, b';');
+    let pair = &header[..semi];
+    let eq = find(pair, 0, b'=');
+    let name: &[u8] = if eq < pair.len() { trim(&pair[..eq]) } else { &pair[..0] };
+    let value: &[u8] = if eq < pair.len() { trim(&pair[eq + 1..]) } else { trim(pair) };
+    if name.len() > MAX_NAME_VALUE || value.len() > MAX_NAME_VALUE - name.len() {
+        return None;
+    }
+    if name.len() == 0 && value.len() == 0 {
+        return None;
+    }
+    let mut p = Parsed {
+        name: name.to_vec(),
+        value: value.to_vec(),
+        max_age: None,
+        expires: None,
+        domain: None,
+        path: None,
+        secure: false,
+        http_only: false,
+        same_site: DEFAULT,
+    };
+    let mut i = semi;
+    while i < header.len() {
+        let end = find(header, i + 1, b';');
+        attribute(&mut p, &header[i + 1..end], r);
+        i = end;
+    }
+    Some(p)
+}
+
+// --- The storage model (RFC 6265bis 5.7) ---
+
+/// Whether `a` and `b` hold the same bytes.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && matches_at(a, b, 0)
+}
+
+/// Removes the oldest cookie, of `domain` if it is given.
+fn remove_oldest(jar: &mut Jar, domain: Option<&[u8]>) {
+    let n = jar.cookies.len();
+    let mut best = n;
+    let mut i: usize = 0;
+    while i < n {
+        let c = &jar.cookies[i];
+        let ok = match domain {
+            Some(d) => same(c.domain.as_slice(), d),
+            None => true,
+        };
+        if ok && (best >= n || c.created < jar.cookies[best].created) {
+            best = i;
+        }
+        i += 1;
+    }
+    if best < jar.cookies.len() {
+        let _gone = jar.cookies.remove(best);
+    }
+}
+
+/// Removes the cookies that expired by `now`.
+fn remove_expired(jar: &mut Jar, now: u64) {
+    let old = core::mem::take(&mut jar.cookies);
+    for c in old {
+        if c.expiry > now {
+            jar.cookies.push(c);
+        }
+    }
+}
+
+/// Whether the name of a cookie (or its value, for an empty name) has the prefix `p`, in any case.
+fn has_prefix(name: &[u8], value: &[u8], p: &[u8]) -> bool {
+    if name.len() > 0 { starts_named(name, p) } else { starts_named(value, p) }
+}
+
+/// Stores the cookie of a `Set-Cookie` header's value (or a script's string, with `r.http` false)
+/// set from `r`. A cookie that expired deletes the one it replaces. Whether the jar changed.
+pub fn store(jar: &mut Jar, header: &[u8], r: &Context) -> bool {
+    let Some(p) = parse(header, r) else {
+        return false
+    };
+    let persistent = p.max_age.is_some() || p.expires.is_some();
+    let expiry = match p.max_age {
+        Some(t) => t,
+        None => match p.expires {
+            Some(t) => t,
+            None => NEVER,
+        },
+    };
+    let mut host_only = true;
+    let mut domain = r.host.clone();
+    if let Some(d) = &p.domain {
+        let Some(a) = domain_to_ascii(d.as_slice()) else {
+            return false
+        };
+        if psl::is_public_suffix(a.as_slice()) {
+            // A public suffix may only set a host-only cookie, for itself.
+            if !same(a.as_slice(), r.host.as_slice()) {
+                return false;
+            }
+        } else {
+            if !domain_match(a.as_slice(), r.host.as_slice(), false) {
+                return false;
+            }
+            host_only = false;
+            domain = a;
+        }
+    }
+    let path = match p.path {
+        Some(v) => v,
+        None => default_path(r.path.as_slice()),
+    };
+    if p.secure && !r.secure {
+        return false;
+    }
+    if p.http_only && !r.http {
+        return false;
+    }
+    if p.same_site == NO_RESTRICTION && !p.secure {
+        return false;
+    }
+    let name = p.name.as_slice();
+    let value = p.value.as_slice();
+    if name.len() == 0 && (starts_named(value, b"__secure-") || starts_named(value, b"__host-")) {
+        return false;
+    }
+    if has_prefix(name, value, b"__secure-") && !p.secure {
+        return false;
+    }
+    if has_prefix(name, value, b"__host-") && (!p.secure || !host_only || path.as_slice() != b"/") {
+        return false;
+    }
+    if has_prefix(name, value, b"__http-") && (!p.secure || !p.http_only) {
+        return false;
+    }
+    if has_prefix(name, value, b"__host-http-") && (!p.secure || !p.http_only || !host_only || path.as_slice() != b"/") {
+        return false;
+    }
+    // An insecure origin may not overwrite, or shadow, a Secure cookie.
+    if !r.secure {
+        for c in jar.cookies.as_slice() {
+            if c.secure
+                && same(c.name.as_slice(), name)
+                && (domain_match(c.domain.as_slice(), domain.as_slice(), false) || domain_match(domain.as_slice(), c.domain.as_slice(), false))
+                && path_match(c.path.as_slice(), path.as_slice())
+            {
+                return false;
+            }
+        }
+    }
+    // A cookie with the same name, domain, host-only flag and path is replaced.
+    let mut created = jar.next;
+    let n = jar.cookies.len();
+    let mut found = n;
+    let mut k: usize = 0;
+    while k < n {
+        let c = &jar.cookies[k];
+        if c.host_only == host_only && same(c.name.as_slice(), name) && same(c.domain.as_slice(), domain.as_slice()) && same(c.path.as_slice(), path.as_slice()) {
+            found = k;
+            break;
+        }
+        k += 1;
+    }
+    if found < jar.cookies.len() {
+        if jar.cookies[found].http_only && !r.http {
+            return false;
+        }
+        created = jar.cookies[found].created;
+        let _old = jar.cookies.remove(found);
+    } else if jar.next < NEVER {
+        jar.next += 1;
+    }
+    if expiry <= r.now {
+        return true;
+    }
+    let c = Cookie {
+        name: p.name.clone(),
+        value: p.value.clone(),
+        domain,
+        path,
+        expiry,
+        persistent,
+        host_only,
+        secure: p.secure,
+        http_only: p.http_only,
+        same_site: p.same_site,
+        created,
+    };
+    if !admissible(&c, r) {
+        return false;
+    }
+    let d = c.domain.clone();
+    admit(jar, c, r);
+    remove_expired(jar, r.now);
+    let mut count: usize = 0;
+    for c in jar.cookies.as_slice() {
+        if same(c.domain.as_slice(), d.as_slice()) && count <= MAX_PER_DOMAIN {
+            count += 1;
+        }
+    }
+    if count > MAX_PER_DOMAIN {
+        remove_oldest(jar, Some(d.as_slice()));
+    }
+    if jar.cookies.len() > MAX_COOKIES {
+        remove_oldest(jar, None);
+    }
+    true
+}
+
+/// Removes every cookie.
+pub fn clear(jar: &mut Jar) {
+    jar.cookies = Vec::new();
+}
