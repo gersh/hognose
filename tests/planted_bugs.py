@@ -72,6 +72,21 @@ BUGS = [
      "            return;\n        }\n        i += 1;\n    }\n    say(s, b\"(not found",
      "            return;\n        }\n        i += 0;\n    }\n    say(s, b\"(not found",
      "//ui"),
+    ("the Wasm validator pops past the top control frame",
+     "wasm/src/code.rt",
+     "    let h = v.heights[n - 1];\n    if v.stack.len() <= h {",
+     "    let h = v.heights[n];\n    if v.stack.len() <= h {",
+     "//wasm"),
+    ("a Wasm branch may name a label one past the outermost frame",
+     "wasm/src/code.rt",
+     "    if d >= n {\n        return None;\n    }\n    let f = n - 1 - d;",
+     "    if d > n {\n        return None;\n    }\n    let f = n - 1 - d;",
+     "//wasm"),
+    ("the Wasm instruction loop may not move forward (it may not end)",
+     "wasm/src/code.rt",
+     "        p = step(at, next)?;\n    }\n    Err(malformed(b\"unexpected end\", p))",
+     "        p = next;\n    }\n    Err(malformed(b\"unexpected end\", p))",
+     "//wasm"),
 ]
 
 

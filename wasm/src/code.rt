@@ -1,0 +1,1014 @@
+//! Instructions: decoding a function body or a constant expression, and validating it as it is
+//! decoded, by the algorithm in the appendix of the WebAssembly specification.
+//!
+//! Decoding always runs to the end, even after a validation error, so that a malformed module is
+//! called malformed. Validation stops at its first error, which is kept in `bad`.
+
+use crate::module::{self, EXTERNREF, F32, F64, FUNCREF, I32, I64, Local, Module};
+use crate::read::{self, Error, byte, invalid, malformed, note, skip, step, unsupported};
+
+pub const FUNC: u8 = 0;
+pub const CONST: u8 = 1;
+
+/// A type that the stack's type isn't known at, after an unconditional branch.
+const UNKNOWN: u8 = 0;
+
+/// A block type: none, one value type, or a function type's index.
+#[derive(Clone, Copy, Drop)]
+struct Bt {
+    kind: u8,
+    val: u8,
+    idx: u32,
+}
+
+/// The validator's state: the operand stack's types, and the control frames.
+#[derive(Drop)]
+struct V {
+    stack: Vec<u8>,
+    // For each frame: the opcode that opened it (0 for the function), the stack's height at its
+    // start, whether the rest of it is unreachable, and its type.
+    ops: Vec<u8>,
+    heights: Vec<usize>,
+    unreach: Vec<bool>,
+    bts: Vec<Bt>,
+}
+
+#[total]
+fn frames(v: &V) -> usize
+    ensures { result ≤ length v.now.ops }
+    ensures { result ≤ length v.now.heights }
+    ensures { result ≤ length v.now.unreach }
+    ensures { result ≤ length v.now.bts }
+{
+    let n = v.ops.len();
+    if n != v.heights.len() || n != v.unreach.len() || n != v.bts.len() {
+        return 0;
+    }
+    n
+}
+
+#[total]
+fn push(v: &mut V, t: u8) {
+    v.stack.push(t);
+}
+
+/// The type on top of the stack, popped; `None` if the frame has none to give.
+#[total]
+fn pop(v: &mut V) -> Option<u8> {
+    let n = frames(v);
+    if n == 0 {
+        return None;
+    }
+    let h = v.heights[n - 1];
+    if v.stack.len() <= h {
+        if v.stack.len() == h && v.unreach[n - 1] {
+            return Some(UNKNOWN);
+        }
+        return None;
+    }
+    v.stack.pop()
+}
+
+#[total]
+fn matches(actual: u8, expected: u8) -> bool {
+    actual == expected || actual == UNKNOWN || expected == UNKNOWN
+}
+
+#[total]
+fn expect(v: &mut V, t: u8) -> bool {
+    match pop(v) {
+        Some(a) => matches(a, t),
+        None => false,
+    }
+}
+
+/// Pops `ts`, the last first.
+#[total]
+fn pops(v: &mut V, ts: &Vec<u8>) -> bool {
+    let mut k = ts.len();
+    while k > 0 {
+        k -= 1;
+        if !expect(v, ts[k]) {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn pushes(v: &mut V, ts: &Vec<u8>) {
+    let n = ts.len();
+    let mut k: usize = 0;
+    while k < n && k < ts.len() {
+        v.stack.push(ts[k]);
+        k += 1;
+    }
+}
+
+/// Pops `ts` and gives the types that were there, in order.
+#[total]
+fn pop_vals(v: &mut V, ts: &Vec<u8>) -> Option<Vec<u8>> {
+    let mut got: Vec<u8> = Vec::new();
+    let mut k = ts.len();
+    while k > 0 {
+        k -= 1;
+        let a = pop(v)?;
+        if !matches(a, ts[k]) {
+            return None;
+        }
+        got.push(a);
+    }
+    got.reverse();
+    Some(got)
+}
+
+#[total]
+fn set_unreachable(v: &mut V) {
+    let n = frames(v);
+    if n == 0 {
+        return;
+    }
+    let h = v.heights[n - 1];
+    v.stack.truncate(h);
+    v.unreach[n - 1] = true;
+}
+
+#[total]
+fn push_frame(v: &mut V, op: u8, bt: Bt) {
+    v.ops.push(op);
+    v.heights.push(v.stack.len());
+    v.unreach.push(false);
+    v.bts.push(bt);
+}
+
+#[total]
+fn bt_params(m: &Module, bt: Bt) -> Vec<u8> {
+    let i = bt.idx as usize;
+    if bt.kind == 2 && i < m.types.len() {
+        return m.types[i].params.clone();
+    }
+    Vec::new()
+}
+
+#[total]
+fn bt_results(m: &Module, bt: Bt) -> Vec<u8> {
+    let i = bt.idx as usize;
+    if bt.kind == 2 && i < m.types.len() {
+        return m.types[i].results.clone();
+    }
+    let mut r: Vec<u8> = Vec::new();
+    if bt.kind == 1 {
+        r.push(bt.val);
+    }
+    r
+}
+
+/// The types a branch to label `depth` carries; `None` for no such label.
+#[total]
+fn label_types(m: &Module, cx: &Context, v: &V, depth: u32) -> Option<Vec<u8>> {
+    let n = frames(v);
+    let d = depth as usize;
+    if d >= n {
+        return None;
+    }
+    let f = n - 1 - d;
+    if f == 0 {
+        return Some(cx.results.clone());
+    }
+    if v.ops[f] == 0x03 {
+        Some(bt_params(m, v.bts[f]))
+    } else {
+        Some(bt_results(m, v.bts[f]))
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Block {
+    bt: Bt,
+    next: usize,
+}
+
+#[total]
+fn block_type(b: &[u8], pos: usize, m: &Module, bad: &mut Option<Error>) -> Result<Block, Error> {
+    let first = byte(b, pos)?;
+    if first.value == 0x40 {
+        return Ok(Block { bt: Bt { kind: 0, val: 0, idx: 0 }, next: first.next });
+    }
+    if first.value >= 0x40 && first.value < 0x80 {
+        let t = module::valtype(b, pos)?;
+        return Ok(Block { bt: Bt { kind: 1, val: t.value, idx: 0 }, next: t.next });
+    }
+    let x = read::s33(b, pos)?;
+    if x.value >= 0x1_0000_0000 {
+        return Err(malformed(b"malformed value type", pos));
+    }
+    let idx = x.value as u32;
+    if idx as usize >= m.types.len() {
+        note(bad, invalid(b"unknown type", pos));
+    }
+    Ok(Block { bt: Bt { kind: 2, val: 0, idx }, next: x.next })
+}
+
+/// The type of local `x`: the function's parameters, then its locals.
+#[total]
+fn local_type(params: &Vec<u8>, locals: &Vec<Local>, x: u32) -> Option<u8> {
+    let i = x as u64;
+    let np = params.len() as u64;
+    if i < np {
+        let j = x as usize;
+        if j < params.len() {
+            return Some(params[j]);
+        }
+        return None;
+    }
+    let mut rest = i - np;
+    let mut g: usize = 0;
+    while g < locals.len() {
+        let c = locals[g].count as u64;
+        if rest < c {
+            return Some(locals[g].ty);
+        }
+        rest = rest - c;
+        g += 1;
+    }
+    None
+}
+
+/// A numeric instruction's operand types (`a`, then `b` if there are two) and result.
+#[derive(Clone, Copy, Drop)]
+struct Sig {
+    n: u8,
+    a: u8,
+    b: u8,
+    r: u8,
+}
+
+#[total]
+fn sig(n: u8, a: u8, b: u8, r: u8) -> Sig {
+    Sig { n, a, b, r }
+}
+
+/// The signature of numeric opcode `op` (0x45 to 0xc4); `n` is 0 for none.
+#[total]
+fn numeric(op: u8) -> Sig {
+    if op == 0x45 {
+        sig(1, I32, 0, I32)
+    } else if op >= 0x46 && op <= 0x4f {
+        sig(2, I32, I32, I32)
+    } else if op == 0x50 {
+        sig(1, I64, 0, I32)
+    } else if op >= 0x51 && op <= 0x5a {
+        sig(2, I64, I64, I32)
+    } else if op >= 0x5b && op <= 0x60 {
+        sig(2, F32, F32, I32)
+    } else if op >= 0x61 && op <= 0x66 {
+        sig(2, F64, F64, I32)
+    } else if op >= 0x67 && op <= 0x69 {
+        sig(1, I32, 0, I32)
+    } else if op >= 0x6a && op <= 0x78 {
+        sig(2, I32, I32, I32)
+    } else if op >= 0x79 && op <= 0x7b {
+        sig(1, I64, 0, I64)
+    } else if op >= 0x7c && op <= 0x8a {
+        sig(2, I64, I64, I64)
+    } else if op >= 0x8b && op <= 0x91 {
+        sig(1, F32, 0, F32)
+    } else if op >= 0x92 && op <= 0x98 {
+        sig(2, F32, F32, F32)
+    } else if op >= 0x99 && op <= 0x9f {
+        sig(1, F64, 0, F64)
+    } else if op >= 0xa0 && op <= 0xa6 {
+        sig(2, F64, F64, F64)
+    } else if op == 0xa7 {
+        sig(1, I64, 0, I32)
+    } else if op == 0xa8 || op == 0xa9 {
+        sig(1, F32, 0, I32)
+    } else if op == 0xaa || op == 0xab {
+        sig(1, F64, 0, I32)
+    } else if op == 0xac || op == 0xad {
+        sig(1, I32, 0, I64)
+    } else if op == 0xae || op == 0xaf {
+        sig(1, F32, 0, I64)
+    } else if op == 0xb0 || op == 0xb1 {
+        sig(1, F64, 0, I64)
+    } else if op == 0xb2 || op == 0xb3 {
+        sig(1, I32, 0, F32)
+    } else if op == 0xb4 || op == 0xb5 {
+        sig(1, I64, 0, F32)
+    } else if op == 0xb6 {
+        sig(1, F64, 0, F32)
+    } else if op == 0xb7 || op == 0xb8 {
+        sig(1, I32, 0, F64)
+    } else if op == 0xb9 || op == 0xba {
+        sig(1, I64, 0, F64)
+    } else if op == 0xbb {
+        sig(1, F32, 0, F64)
+    } else if op == 0xbc {
+        sig(1, F32, 0, I32)
+    } else if op == 0xbd {
+        sig(1, F64, 0, I64)
+    } else if op == 0xbe {
+        sig(1, I32, 0, F32)
+    } else if op == 0xbf {
+        sig(1, I64, 0, F64)
+    } else if op == 0xc0 || op == 0xc1 {
+        sig(1, I32, 0, I32)
+    } else if op >= 0xc2 && op <= 0xc4 {
+        sig(1, I64, 0, I64)
+    } else {
+        sig(0, 0, 0, 0)
+    }
+}
+
+/// The saturating truncations, 0xfc 0 to 7.
+#[total]
+fn saturating(sub: u32) -> Sig {
+    let from = if sub % 4 < 2 { F32 } else { F64 };
+    let to = if sub < 4 { I32 } else { I64 };
+    sig(1, from, 0, to)
+}
+
+/// A load's or store's type and its natural alignment (as a power of two), for 0x28 to 0x3e.
+#[derive(Clone, Copy, Drop)]
+struct Access {
+    ty: u8,
+    align: u32,
+}
+
+#[total]
+fn access(op: u8) -> Access {
+    let (ty, align) = if op == 0x28 {
+        (I32, 2)
+    } else if op == 0x29 {
+        (I64, 3)
+    } else if op == 0x2a {
+        (F32, 2)
+    } else if op == 0x2b {
+        (F64, 3)
+    } else if op == 0x2c || op == 0x2d {
+        (I32, 0)
+    } else if op == 0x2e || op == 0x2f {
+        (I32, 1)
+    } else if op == 0x30 || op == 0x31 {
+        (I64, 0)
+    } else if op == 0x32 || op == 0x33 {
+        (I64, 1)
+    } else if op == 0x34 || op == 0x35 {
+        (I64, 2)
+    } else if op == 0x36 {
+        (I32, 2)
+    } else if op == 0x37 {
+        (I64, 3)
+    } else if op == 0x38 {
+        (F32, 2)
+    } else if op == 0x39 {
+        (F64, 3)
+    } else if op == 0x3a {
+        (I32, 0)
+    } else if op == 0x3b {
+        (I32, 1)
+    } else if op == 0x3c {
+        (I64, 0)
+    } else if op == 0x3d {
+        (I64, 1)
+    } else {
+        (I64, 2)
+    };
+    Access { ty, align }
+}
+
+#[total]
+fn is_ref(t: u8) -> bool {
+    t == FUNCREF || t == EXTERNREF
+}
+
+/// A byte that must be zero, as in `memory.size`.
+#[total]
+fn zero(b: &[u8], pos: usize) -> Result<usize, Error> {
+    let z = byte(b, pos)?;
+    if z.value != 0 {
+        return Err(malformed(b"zero byte expected", pos));
+    }
+    Ok(z.next)
+}
+
+/// What a body or expression is checked against.
+#[derive(Drop)]
+struct Context {
+    mode: u8,
+    params: Vec<u8>,
+    results: Vec<u8>,
+    /// The globals a constant expression may read: the first this many.
+    visible: usize,
+}
+
+/// A constant expression of type `ty` at `pos`; gives where it ends, after its `end`. The
+/// functions it names with `ref.func` become ones a function body may name.
+#[total]
+pub fn expr(b: &[u8], pos: usize, m: &mut Module, ty: u8, visible: usize, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let mut results: Vec<u8> = Vec::new();
+    results.push(ty);
+    let cx = Context { mode: CONST, params: Vec::new(), results, visible };
+    let mut named: Vec<u32> = Vec::new();
+    let locals: Vec<Local> = Vec::new();
+    let end = run(b, pos, m, &cx, &locals, &mut named, bad)?;
+    let mut k: usize = 0;
+    while k < named.len() {
+        let f = named[k] as usize;
+        if f < m.refs.len() {
+            m.refs[f] = true;
+        }
+        k += 1;
+    }
+    Ok(end)
+}
+
+/// Function `f`'s body at `pos`, to the end of `b`; gives where it ends, after its `end`.
+#[total]
+pub fn function(b: &[u8], pos: usize, m: &Module, f: usize, locals: &Vec<Local>, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let mut params: Vec<u8> = Vec::new();
+    let mut results: Vec<u8> = Vec::new();
+    if f < m.funcs.len() {
+        let t = m.funcs[f] as usize;
+        if t < m.types.len() {
+            params = m.types[t].params.clone();
+            results = m.types[t].results.clone();
+        }
+    }
+    let cx = Context { mode: FUNC, params, results, visible: 0 };
+    let mut named: Vec<u32> = Vec::new();
+    run(b, pos, m, &cx, locals, &mut named, bad)
+}
+
+/// Decodes and validates instructions from `pos` to the `end` that closes the outermost frame.
+#[total]
+fn run(b: &[u8], pos: usize, m: &Module, cx: &Context, locals: &Vec<Local>, named: &mut Vec<u32>, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let mut v = V { stack: Vec::new(), ops: Vec::new(), heights: Vec::new(), unreach: Vec::new(), bts: Vec::new() };
+    // The outermost frame's type is the function's: a block type whose results are `cx.results`.
+    v.ops.push(0);
+    v.heights.push(0);
+    v.unreach.push(false);
+    v.bts.push(Bt { kind: 0, val: 0, idx: 0 });
+    let mut p = pos;
+    while p < b.len() {
+        let at = p;
+        let next = instruction(b, p, m, cx, locals, &mut v, named, bad)?;
+        if frames(&v) == 0 {
+            return Ok(next);
+        }
+        p = step(at, next)?;
+    }
+    Err(malformed(b"unexpected end", p))
+}
+
+/// The results of frame `f`: the function's for the outermost.
+#[total]
+fn frame_results(m: &Module, cx: &Context, v: &V, f: usize) -> Vec<u8> {
+    if f == 0 || f >= v.bts.len() {
+        return cx.results.clone();
+    }
+    bt_results(m, v.bts[f])
+}
+
+#[total]
+fn frame_params(m: &Module, v: &V, f: usize) -> Vec<u8> {
+    if f == 0 || f >= v.bts.len() {
+        return Vec::new();
+    }
+    bt_params(m, v.bts[f])
+}
+
+/// One instruction at `pos`; gives the position after it. Each check that fails is noted in
+/// `bad`, and once one has, the rest are skipped, since the stack's types no longer mean
+/// anything.
+#[total]
+fn instruction(b: &[u8], pos: usize, m: &Module, cx: &Context, locals: &Vec<Local>, v: &mut V, named: &mut Vec<u32>, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let o = byte(b, pos)?;
+    let op = o.value;
+    let mut p = o.next;
+    let live = bad.is_none();
+    let mut ok = true;
+    let mut what: &'static [u8] = b"type mismatch";
+    let constant = op == 0x0b || (op >= 0x41 && op <= 0x44) || op == 0x23 || op == 0xd0 || op == 0xd2;
+    if cx.mode == CONST && !constant && live {
+        note(bad, invalid(b"constant expression required", pos));
+    }
+    let live = bad.is_none();
+    if op == 0x00 {
+        set_unreachable(v);
+    } else if op == 0x01 {
+    } else if op == 0x02 || op == 0x03 || op == 0x04 {
+        let bl = block_type(b, p, m, bad)?;
+        p = bl.next;
+        let live = bad.is_none();
+        let params = bt_params(m, bl.bt);
+        if live {
+            if op == 0x04 && !expect(v, I32) {
+                ok = false;
+            }
+            if !pops(v, &params) {
+                ok = false;
+            }
+        }
+        push_frame(v, op, bl.bt);
+        if live {
+            pushes(v, &params);
+        }
+    } else if op == 0x05 || op == 0x0b {
+        let n = frames(v);
+        if n == 0 {
+            return Err(malformed(b"unexpected end", pos));
+        }
+        let f = n - 1;
+        let opened = v.ops[f];
+        let h = v.heights[f];
+        if op == 0x05 && opened != 0x04 {
+            return Err(malformed(b"END opcode expected", pos));
+        }
+        let results = frame_results(m, cx, v, f);
+        let params = frame_params(m, v, f);
+        if live {
+            if !pops(v, &results) || v.stack.len() != h {
+                ok = false;
+            }
+            if op == 0x0b && opened == 0x04 && params != results {
+                ok = false;
+            }
+        }
+        v.stack.truncate(h);
+        if op == 0x05 {
+            if f < v.ops.len() && f < v.unreach.len() {
+                v.ops[f] = 0x05;
+                v.unreach[f] = false;
+            }
+            if live {
+                pushes(v, &params);
+            }
+        } else {
+            v.ops.pop();
+            v.heights.pop();
+            v.unreach.pop();
+            v.bts.pop();
+            if live && f > 0 {
+                pushes(v, &results);
+            }
+        }
+    } else if op == 0x0c || op == 0x0d {
+        let l = read::u32(b, p)?;
+        p = l.next;
+        if live {
+            if op == 0x0d && !expect(v, I32) {
+                ok = false;
+            }
+            match label_types(m, cx, v, l.value) {
+                None => {
+                    ok = false;
+                    what = b"unknown label";
+                }
+                Some(ts) => {
+                    if !pops(v, &ts) {
+                        ok = false;
+                    }
+                    if op == 0x0d {
+                        pushes(v, &ts);
+                    } else {
+                        set_unreachable(v);
+                    }
+                }
+            }
+        }
+    } else if op == 0x0e {
+        let count = read::u32(b, p)?;
+        p = count.next;
+        let mut labels: Vec<u32> = Vec::new();
+        let mut k: u32 = 0;
+        while k < count.value {
+            let l = read::u32(b, p)?;
+            labels.push(l.value);
+            p = l.next;
+            k += 1;
+        }
+        let d = read::u32(b, p)?;
+        p = d.next;
+        if live {
+            ok = br_table(m, cx, v, &labels, d.value);
+            if !ok {
+                what = b"type mismatch or unknown label";
+            }
+        }
+    } else if op == 0x0f {
+        if live {
+            let results = cx.results.clone();
+            if !pops(v, &results) {
+                ok = false;
+            }
+            set_unreachable(v);
+        }
+    } else if op == 0x10 {
+        let x = read::u32(b, p)?;
+        p = x.next;
+        if live {
+            let f = x.value as usize;
+            if f >= m.funcs.len() {
+                ok = false;
+                what = b"unknown function";
+            } else {
+                let t = m.funcs[f] as usize;
+                ok = call(m, v, t);
+            }
+        }
+    } else if op == 0x11 {
+        let x = read::u32(b, p)?;
+        let t = read::u32(b, x.next)?;
+        p = t.next;
+        if live {
+            let ti = t.value as usize;
+            if ti >= m.tables.len() {
+                ok = false;
+                what = b"unknown table";
+            } else if m.tables[ti].elem != FUNCREF {
+                ok = false;
+            } else if x.value as usize >= m.types.len() {
+                ok = false;
+                what = b"unknown type";
+            } else {
+                ok = expect(v, I32) && call(m, v, x.value as usize);
+            }
+        }
+    } else if op == 0x1a {
+        if live && pop(v).is_none() {
+            ok = false;
+        }
+    } else if op == 0x1b {
+        if live {
+            ok = select(v);
+        }
+    } else if op == 0x1c {
+        let count = read::u32(b, p)?;
+        p = count.next;
+        let mut ts: Vec<u8> = Vec::new();
+        let mut k: u32 = 0;
+        while k < count.value {
+            let t = module::valtype(b, p)?;
+            ts.push(t.value);
+            p = t.next;
+            k += 1;
+        }
+        if live {
+            if ts.len() != 1 {
+                ok = false;
+                what = b"invalid result arity";
+            } else {
+                let t = ts[0];
+                ok = expect(v, I32) && expect(v, t) && expect(v, t);
+                push(v, t);
+            }
+        }
+    } else if op >= 0x20 && op <= 0x22 {
+        let x = read::u32(b, p)?;
+        p = x.next;
+        if live {
+            match local_type(&cx.params, locals, x.value) {
+                None => {
+                    ok = false;
+                    what = b"unknown local";
+                }
+                Some(t) => {
+                    if op == 0x20 {
+                        push(v, t);
+                    } else {
+                        ok = expect(v, t);
+                        if op == 0x22 {
+                            push(v, t);
+                        }
+                    }
+                }
+            }
+        }
+    } else if op == 0x23 || op == 0x24 {
+        let x = read::u32(b, p)?;
+        p = x.next;
+        if live {
+            let g = x.value as usize;
+            if g >= m.globals.len() || (cx.mode == CONST && g >= cx.visible) {
+                ok = false;
+                what = b"unknown global";
+            } else {
+                let t = m.globals[g].ty;
+                if op == 0x23 {
+                    if cx.mode == CONST && m.globals[g].mutable {
+                        ok = false;
+                        what = b"constant expression required";
+                    }
+                    push(v, t);
+                } else if !m.globals[g].mutable {
+                    ok = false;
+                    what = b"global is immutable";
+                } else {
+                    ok = expect(v, t);
+                }
+            }
+        }
+    } else if op == 0x25 || op == 0x26 {
+        let x = read::u32(b, p)?;
+        p = x.next;
+        if live {
+            let ti = x.value as usize;
+            if ti >= m.tables.len() {
+                ok = false;
+                what = b"unknown table";
+            } else {
+                let t = m.tables[ti].elem;
+                if op == 0x25 {
+                    ok = expect(v, I32);
+                    push(v, t);
+                } else {
+                    ok = expect(v, t) && expect(v, I32);
+                }
+            }
+        }
+    } else if op >= 0x28 && op <= 0x3e {
+        let align = read::u32(b, p)?;
+        if align.value >= 32 {
+            return Err(malformed(b"malformed memop flags", p));
+        }
+        let offset = read::u32(b, align.next)?;
+        p = offset.next;
+        if live {
+            let a = access(op);
+            if m.memories.len() == 0 {
+                ok = false;
+                what = b"unknown memory";
+            } else if align.value > a.align {
+                ok = false;
+                what = b"alignment must not be larger than natural";
+            } else if op <= 0x35 {
+                ok = expect(v, I32);
+                push(v, a.ty);
+            } else {
+                ok = expect(v, a.ty) && expect(v, I32);
+            }
+        }
+    } else if op == 0x3f || op == 0x40 {
+        p = zero(b, p)?;
+        if live {
+            if m.memories.len() == 0 {
+                ok = false;
+                what = b"unknown memory";
+            } else {
+                if op == 0x40 {
+                    ok = expect(v, I32);
+                }
+                push(v, I32);
+            }
+        }
+    } else if op == 0x41 {
+        p = read::s32(b, p)?.next;
+        if live {
+            push(v, I32);
+        }
+    } else if op == 0x42 {
+        p = read::s64(b, p)?.next;
+        if live {
+            push(v, I64);
+        }
+    } else if op == 0x43 {
+        p = skip(b, p, 4)?;
+        if live {
+            push(v, F32);
+        }
+    } else if op == 0x44 {
+        p = skip(b, p, 8)?;
+        if live {
+            push(v, F64);
+        }
+    } else if op >= 0x45 && op <= 0xc4 {
+        if live {
+            ok = apply(v, numeric(op));
+        }
+    } else if op == 0xd0 {
+        let t = module::reftype(b, p)?;
+        p = t.next;
+        if live {
+            push(v, t.value);
+        }
+    } else if op == 0xd1 {
+        if live {
+            match pop(v) {
+                Some(t) => {
+                    if t != UNKNOWN && !is_ref(t) {
+                        ok = false;
+                    }
+                }
+                None => ok = false,
+            }
+            push(v, I32);
+        }
+    } else if op == 0xd2 {
+        let x = read::u32(b, p)?;
+        p = x.next;
+        if live {
+            let f = x.value as usize;
+            if f >= m.funcs.len() {
+                ok = false;
+                what = b"unknown function";
+            } else if cx.mode == FUNC && (f >= m.refs.len() || !m.refs[f]) {
+                ok = false;
+                what = b"undeclared function reference";
+            } else {
+                named.push(x.value);
+                push(v, FUNCREF);
+            }
+        }
+    } else if op == 0xfc {
+        let sub = read::u32(b, p)?;
+        p = sub.next;
+        let s = sub.value;
+        if s <= 7 {
+            if live {
+                ok = apply(v, saturating(s));
+            }
+        } else if s == 8 || s == 9 {
+            let x = read::u32(b, p)?;
+            p = x.next;
+            if s == 8 {
+                p = zero(b, p)?;
+            }
+            let Some(count) = m.data_count else {
+                return Err(malformed(b"data count section required", pos));
+            };
+            if live {
+                if x.value >= count {
+                    ok = false;
+                    what = b"unknown data segment";
+                } else if s == 8 && m.memories.len() == 0 {
+                    ok = false;
+                    what = b"unknown memory";
+                } else if s == 8 {
+                    ok = expect(v, I32) && expect(v, I32) && expect(v, I32);
+                }
+            }
+        } else if s == 10 || s == 11 {
+            p = zero(b, p)?;
+            if s == 10 {
+                p = zero(b, p)?;
+            }
+            if live {
+                if m.memories.len() == 0 {
+                    ok = false;
+                    what = b"unknown memory";
+                } else {
+                    ok = expect(v, I32) && expect(v, I32) && expect(v, I32);
+                }
+            }
+        } else if s == 12 || s == 14 {
+            let x = read::u32(b, p)?;
+            let y = read::u32(b, x.next)?;
+            p = y.next;
+            if live {
+                ok = table_pair(m, v, s, x.value, y.value);
+                if !ok {
+                    what = b"type mismatch, unknown table or unknown elem segment";
+                }
+            }
+        } else if s == 13 {
+            let x = read::u32(b, p)?;
+            p = x.next;
+            if live && x.value as usize >= m.elems.len() {
+                ok = false;
+                what = b"unknown elem segment";
+            }
+        } else if s >= 15 && s <= 17 {
+            let x = read::u32(b, p)?;
+            p = x.next;
+            if live {
+                let ti = x.value as usize;
+                if ti >= m.tables.len() {
+                    ok = false;
+                    what = b"unknown table";
+                } else {
+                    let t = m.tables[ti].elem;
+                    if s == 15 {
+                        ok = expect(v, I32) && expect(v, t);
+                        push(v, I32);
+                    } else if s == 16 {
+                        push(v, I32);
+                    } else {
+                        ok = expect(v, I32) && expect(v, t) && expect(v, I32);
+                    }
+                }
+            }
+        } else {
+            return Err(malformed(b"illegal opcode", pos));
+        }
+    } else if op == 0xfd {
+        return Err(unsupported(b"SIMD is not supported", pos));
+    } else {
+        return Err(malformed(b"illegal opcode", pos));
+    }
+    if live && !ok {
+        note(bad, invalid(what, pos));
+    }
+    Ok(p)
+}
+
+#[total]
+fn apply(v: &mut V, s: Sig) -> bool {
+    if s.n == 0 {
+        return false;
+    }
+    let mut ok = true;
+    if s.n == 2 && !expect(v, s.b) {
+        ok = false;
+    }
+    if !expect(v, s.a) {
+        ok = false;
+    }
+    push(v, s.r);
+    ok
+}
+
+#[total]
+fn call(m: &Module, v: &mut V, t: usize) -> bool {
+    if t >= m.types.len() {
+        return false;
+    }
+    let params = m.types[t].params.clone();
+    let results = m.types[t].results.clone();
+    let ok = pops(v, &params);
+    pushes(v, &results);
+    ok
+}
+
+#[total]
+fn select(v: &mut V) -> bool {
+    if !expect(v, I32) {
+        return false;
+    }
+    let Some(t1) = pop(v) else {
+        return false;
+    };
+    let Some(t2) = pop(v) else {
+        return false;
+    };
+    if is_ref(t1) || is_ref(t2) {
+        return false;
+    }
+    if t1 != t2 && t1 != UNKNOWN && t2 != UNKNOWN {
+        return false;
+    }
+    push(v, if t1 == UNKNOWN { t2 } else { t1 });
+    true
+}
+
+#[total]
+fn br_table(m: &Module, cx: &Context, v: &mut V, labels: &Vec<u32>, default: u32) -> bool {
+    if !expect(v, I32) {
+        return false;
+    }
+    let Some(dts) = label_types(m, cx, v, default) else {
+        return false;
+    };
+    let arity = dts.len();
+    let mut k: usize = 0;
+    while k < labels.len() {
+        let Some(ts) = label_types(m, cx, v, labels[k]) else {
+            return false;
+        };
+        if ts.len() != arity {
+            return false;
+        }
+        let Some(got) = pop_vals(v, &ts) else {
+            return false;
+        };
+        pushes(v, &got);
+        k += 1;
+    }
+    if !pops(v, &dts) {
+        return false;
+    }
+    set_unreachable(v);
+    true
+}
+
+/// `table.init` (12: segment `x` into table `y`) or `table.copy` (14: table `y` into `x`).
+#[total]
+fn table_pair(m: &Module, v: &mut V, s: u32, x: u32, y: u32) -> bool {
+    let (from, into) = if s == 12 {
+        let e = x as usize;
+        if e >= m.elems.len() {
+            return false;
+        }
+        (m.elems[e].ty, y as usize)
+    } else {
+        let src = y as usize;
+        if src >= m.tables.len() {
+            return false;
+        }
+        (m.tables[src].elem, x as usize)
+    };
+    if into >= m.tables.len() || m.tables[into].elem != from {
+        return false;
+    }
+    expect(v, I32) && expect(v, I32) && expect(v, I32)
+}

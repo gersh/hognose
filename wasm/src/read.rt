@@ -1,0 +1,267 @@
+//! Reading the binary format: bytes, LEB128 integers and names.
+//!
+//! Every reader takes the bytes and a position, and gives what it read and the position after
+//! it, or an error saying the bytes are malformed.
+
+/// Why a module was refused, and where.
+#[derive(Clone, Copy, Drop)]
+pub struct Error {
+    /// MALFORMED: the bytes aren't the binary format. INVALID: they are, but the module isn't
+    /// valid. UNSUPPORTED: the module uses what this crate leaves out (SIMD).
+    pub kind: u8,
+    pub what: &'static [u8],
+    pub at: usize,
+}
+
+pub const MALFORMED: u8 = 0;
+pub const INVALID: u8 = 1;
+pub const UNSUPPORTED: u8 = 2;
+
+#[total]
+pub fn malformed(what: &'static [u8], at: usize) -> Error {
+    Error { kind: MALFORMED, what, at }
+}
+
+#[total]
+pub fn invalid(what: &'static [u8], at: usize) -> Error {
+    Error { kind: INVALID, what, at }
+}
+
+#[total]
+pub fn unsupported(what: &'static [u8], at: usize) -> Error {
+    Error { kind: UNSUPPORTED, what, at }
+}
+
+/// Keeps the first validation error, so decoding can go on: a module that is both malformed and
+/// invalid is malformed, wherever its errors are.
+#[total]
+pub fn note(bad: &mut Option<Error>, e: Error) {
+    if bad.is_none() {
+        *bad = Some(e);
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Byte {
+    pub value: u8,
+    pub next: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct U32 {
+    pub value: u32,
+    pub next: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct U64 {
+    pub value: u64,
+    pub next: usize,
+}
+
+/// Bytes `start..end` of the module.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Spanned {
+    pub span: Span,
+    pub next: usize,
+}
+
+/// `next`, if it's past `pos`: how every loop that reads knows it moves forward.
+#[total]
+pub fn step(pos: usize, next: usize) -> Result<usize, Error>
+    ensures { (r : ℕ) → result ≡ Ok r → pos < r }
+{
+    if next <= pos {
+        return Err(malformed(b"unexpected end", pos));
+    }
+    Ok(next)
+}
+
+#[total]
+pub fn byte(b: &[u8], pos: usize) -> Result<Byte, Error> {
+    if pos >= b.len() {
+        return Err(malformed(b"unexpected end", pos));
+    }
+    Ok(Byte { value: b[pos], next: pos + 1 })
+}
+
+/// An unsigned LEB128 number of at most `bits` bits (32 or 64).
+#[total]
+fn unsigned(b: &[u8], pos: usize, bits: u64) -> Result<U64, Error> {
+    let mut value: u64 = 0;
+    let mut shift: u64 = 0;
+    let mut i = pos;
+    while shift < 64 {
+        if i >= b.len() {
+            return Err(malformed(b"unexpected end", i));
+        }
+        let c = b[i];
+        i += 1;
+        let low = (c % 128) as u64;
+        if shift + 7 > bits && shift < bits {
+            // The last byte: its unused bits must be zero, and it can't go on.
+            if c >= 128 {
+                return Err(malformed(b"integer representation too long", i));
+            }
+            let room = bits - shift;
+            if room < 7 && low >= (1 << room) {
+                return Err(malformed(b"integer too large", i));
+            }
+        }
+        value = value | (low << shift);
+        if c < 128 {
+            return Ok(U64 { value, next: i });
+        }
+        shift += 7;
+    }
+    Err(malformed(b"integer representation too long", i))
+}
+
+/// A signed LEB128 number of at most `bits` bits (32, 33 or 64), its two's complement bits in the
+/// low `bits` of the value.
+#[total]
+fn signed(b: &[u8], pos: usize, bits: u64) -> Result<U64, Error> {
+    let mut value: u64 = 0;
+    let mut shift: u64 = 0;
+    let mut i = pos;
+    while shift < 64 {
+        if i >= b.len() {
+            return Err(malformed(b"unexpected end", i));
+        }
+        let c = b[i];
+        i += 1;
+        let low = (c % 128) as u64;
+        if shift + 7 >= bits && shift < bits {
+            // The last byte: its unused bits must all copy the sign bit.
+            if c >= 128 {
+                return Err(malformed(b"integer representation too long", i));
+            }
+            let room = bits - shift;
+            if room >= 1 && room < 7 {
+                let top = low >> (room - 1);
+                if top != 0 && top != (1 << (8 - room)) - 1 {
+                    return Err(malformed(b"integer too large", i));
+                }
+            }
+        }
+        value = value | (low << shift);
+        shift += 7;
+        if c < 128 {
+            if c >= 64 && shift < 64 {
+                value = value | (0xffff_ffff_ffff_ffff << shift);
+            }
+            if bits == 32 {
+                value = value % 0x1_0000_0000;
+            } else if bits == 33 {
+                value = value % 0x2_0000_0000;
+            }
+            return Ok(U64 { value, next: i });
+        }
+    }
+    Err(malformed(b"integer representation too long", i))
+}
+
+#[total]
+pub fn u32(b: &[u8], pos: usize) -> Result<U32, Error> {
+    let r = unsigned(b, pos, 32)?;
+    if r.value > 0xffff_ffff {
+        return Err(malformed(b"integer too large", pos));
+    }
+    Ok(U32 { value: r.value as u32, next: r.next })
+}
+
+/// An i32, its bits as a u32.
+#[total]
+pub fn s32(b: &[u8], pos: usize) -> Result<U32, Error> {
+    let r = signed(b, pos, 32)?;
+    if r.value > 0xffff_ffff {
+        return Err(malformed(b"integer too large", pos));
+    }
+    Ok(U32 { value: r.value as u32, next: r.next })
+}
+
+/// An s33, as a block type's index: its bits in the low 33 bits.
+#[total]
+pub fn s33(b: &[u8], pos: usize) -> Result<U64, Error> {
+    signed(b, pos, 33)
+}
+
+/// An i64, its bits as a u64.
+#[total]
+pub fn s64(b: &[u8], pos: usize) -> Result<U64, Error> {
+    signed(b, pos, 64)
+}
+
+/// `n` bytes, skipped.
+#[total]
+pub fn skip(b: &[u8], pos: usize, n: usize) -> Result<usize, Error>
+    ensures { (r : ℕ) → result ≡ Ok r → r ≤ length b.now }
+{
+    if pos > b.len() || n > b.len() - pos {
+        return Err(malformed(b"unexpected end", pos));
+    }
+    Ok(pos + n)
+}
+
+/// A vector's bytes: a u32 length and that many bytes.
+#[total]
+pub fn bytes(b: &[u8], pos: usize) -> Result<Spanned, Error> {
+    let n = u32(b, pos)?;
+    let end = skip(b, n.next, n.value as usize)?;
+    Ok(Spanned { span: Span { start: n.next, end }, next: end })
+}
+
+/// A name: bytes that must be UTF-8.
+#[total]
+pub fn name(b: &[u8], pos: usize) -> Result<Spanned, Error> {
+    let r = bytes(b, pos)?;
+    if r.span.start > r.span.end || r.span.end > b.len() || !utf8(&b[r.span.start..r.span.end]) {
+        return Err(malformed(b"malformed UTF-8 encoding", pos));
+    }
+    Ok(r)
+}
+
+/// Whether `s` is UTF-8: no overlong forms, no surrogates, nothing past U+10FFFF.
+#[total]
+pub fn utf8(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        let n: usize = if c < 0x80 {
+            1
+        } else if c >= 0xc2 && c <= 0xdf {
+            2
+        } else if c >= 0xe0 && c <= 0xef {
+            3
+        } else if c >= 0xf0 && c <= 0xf4 {
+            4
+        } else {
+            return false;
+        };
+        if n > s.len() - i {
+            return false;
+        }
+        let mut k: usize = 1;
+        while k < n {
+            let d = s[i + k];
+            if d < 0x80 || d > 0xbf {
+                return false;
+            }
+            k += 1;
+        }
+        if n >= 3 {
+            let d = s[i + 1];
+            if (c == 0xe0 && d < 0xa0) || (c == 0xed && d > 0x9f) || (c == 0xf0 && d < 0x90) || (c == 0xf4 && d > 0x8f) {
+                return false;
+            }
+        }
+        i += n;
+    }
+    true
+}

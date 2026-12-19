@@ -83,6 +83,24 @@ engine runs inside it.
   guess. A page's menu or content script runs in well under a second; heavy apps will be slow, as
   the plan expected. Startup is cheap enough to run QuickJS fresh on each page.
 
+## W1 results
+
+- **The [`wasm`](wasm/README.md) crate decodes and validates WebAssembly 2.0 without SIMD.**
+  - It is `#![total]`, with no assumptions.
+  - It passes every binary module in the spec tests at `wg-2.0`: 1,242 valid, 719 malformed and
+    1,477 invalid.
+  - In 83,500 fuzz cases (mutated spec modules, QuickJS, and random `wasm-tools smith` modules),
+    it agrees with `wasm-tools validate --features=wasm2,-simd`.
+  - QuickJS-ng's module validates in 26 ms.
+- **What W2 gets from it.** A `Module` with:
+  - every section decoded;
+  - the function bodies and constant expressions as byte ranges;
+  - each function's locals, grouped.
+
+  The interpreter can lean on validation: once a body has validated, its stack heights and types
+  are known. The proof that W2's stack accesses are in bounds still has to be written there,
+  though, because the validator's verdict isn't yet stated as a theorem that W2 can use.
+
 ## Phases
 
 Each phase ends with a check-in, as the browser phases did.

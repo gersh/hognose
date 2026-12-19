@@ -51,11 +51,12 @@ whose build fails unless the proofs check.
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan, UTF-8, windows-1252) | `web` | total | 12,000 fuzzed responses against a Python model |
 | Networking: `http:`, `file:`, and `https:` through a `curl` helper | `net` | never panics | 34 loopback cases |
 | The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
+| WebAssembly 2.0 decoder and validator (no SIMD), the first step toward JavaScript | `wasm` | total | spec tests: 3,438/3,438 binary modules; 83,500 fuzz cases agree with wasm-tools |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 13.
+planted on purpose to check that the proofs bite, and the prover refuses all 16.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
@@ -191,7 +192,11 @@ help.
 - **JavaScript, inside a verified WebAssembly sandbox.** A Wasm interpreter written in Rattle,
   proved memory-safe, would run an existing JS engine compiled to Wasm. A bug in the engine then
   stays inside the sandbox. DOM bindings come after that. The plan is in
-  [JS_PLAN.md](JS_PLAN.md).
+  [JS_PLAN.md](JS_PLAN.md). Done so far:
+  - QuickJS-ng builds for Wasm, and the speed is measured (W0);
+  - the decoder and validator, [`wasm`](wasm/README.md) (W1).
+
+  Next is the interpreter (W2).
 - **Images**, with decoders proved not to crash, drawn as terminal graphics.
 - **Forms**: today, inputs are shown but can't be filled in.
 - **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings

@@ -1,0 +1,735 @@
+//! A module, as the decoder leaves it, and the decoder: every section of the binary format, with
+//! each section validated as it is read, since what a section needs is in the sections before it.
+
+use crate::code;
+use crate::read::{self, Error, Span, byte, invalid, malformed, note, skip, step, unsupported};
+
+pub const I32: u8 = 0x7f;
+pub const I64: u8 = 0x7e;
+pub const F32: u8 = 0x7d;
+pub const F64: u8 = 0x7c;
+pub const V128: u8 = 0x7b;
+pub const FUNCREF: u8 = 0x70;
+pub const EXTERNREF: u8 = 0x6f;
+
+pub const KIND_FUNC: u8 = 0;
+pub const KIND_TABLE: u8 = 1;
+pub const KIND_MEMORY: u8 = 2;
+pub const KIND_GLOBAL: u8 = 3;
+
+pub const ACTIVE: u8 = 0;
+pub const PASSIVE: u8 = 1;
+pub const DECLARATIVE: u8 = 2;
+
+const PAGES: u32 = 65536;
+
+#[derive(Clone, Drop)]
+pub struct FuncType {
+    pub params: Vec<u8>,
+    pub results: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Limits {
+    pub min: u32,
+    pub max: u32,
+    pub has_max: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Table {
+    pub elem: u8,
+    pub limits: Limits,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Global {
+    pub ty: u8,
+    pub mutable: bool,
+    /// The initializer, ending with its `end`; empty for an import.
+    pub init: Span,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Import {
+    pub module: Span,
+    pub name: Span,
+    pub kind: u8,
+    /// Its index among the functions, tables, memories or globals.
+    pub index: u32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Export {
+    pub name: Span,
+    pub kind: u8,
+    pub index: u32,
+}
+
+#[derive(Clone, Drop)]
+pub struct Elem {
+    pub mode: u8,
+    pub table: u32,
+    pub offset: Span,
+    pub ty: u8,
+    /// The items as function indices, or else as constant expressions.
+    pub funcs: Vec<u32>,
+    pub exprs: Vec<Span>,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Data {
+    pub mode: u8,
+    pub memory: u32,
+    pub offset: Span,
+    pub bytes: Span,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Local {
+    pub count: u32,
+    pub ty: u8,
+}
+
+#[derive(Clone, Drop)]
+pub struct Code {
+    pub locals: Vec<Local>,
+    /// The instructions, ending with the function's `end`.
+    pub body: Span,
+}
+
+/// A decoded module. Spans are into the bytes it was decoded from.
+#[derive(Drop)]
+pub struct Module {
+    pub types: Vec<FuncType>,
+    pub imports: Vec<Import>,
+    /// Every function's type index: the imported ones first.
+    pub funcs: Vec<u32>,
+    pub tables: Vec<Table>,
+    pub memories: Vec<Limits>,
+    pub globals: Vec<Global>,
+    pub imported_funcs: usize,
+    pub imported_globals: usize,
+    pub exports: Vec<Export>,
+    pub start: Option<u32>,
+    pub elems: Vec<Elem>,
+    pub data_count: Option<u32>,
+    pub codes: Vec<Code>,
+    pub datas: Vec<Data>,
+    /// The functions that `ref.func` may name in a function body: those named outside one.
+    pub refs: Vec<bool>,
+}
+
+#[total]
+fn empty() -> Module {
+    Module {
+        types: Vec::new(),
+        imports: Vec::new(),
+        funcs: Vec::new(),
+        tables: Vec::new(),
+        memories: Vec::new(),
+        globals: Vec::new(),
+        imported_funcs: 0,
+        imported_globals: 0,
+        exports: Vec::new(),
+        start: None,
+        elems: Vec::new(),
+        data_count: None,
+        codes: Vec::new(),
+        datas: Vec::new(),
+        refs: Vec::new(),
+    }
+}
+
+/// The module in `b`, if it is well-formed and valid.
+#[total]
+pub fn decode(b: &[u8]) -> Result<Module, Error> {
+    if b.len() < 4 || b[0] != 0 || b[1] != 0x61 || b[2] != 0x73 || b[3] != 0x6d {
+        return Err(malformed(b"magic header not detected", 0));
+    }
+    if b.len() < 8 || b[4] != 1 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+        return Err(malformed(b"unknown binary version", 4));
+    }
+    let mut m = empty();
+    let mut bad: Option<Error> = None;
+    let mut last: u8 = 0;
+    let mut code_seen = false;
+    let mut data_seen = false;
+    let mut pos: usize = 8;
+    while pos < b.len() {
+        let at = pos;
+        let id = byte(b, pos)?;
+        let size = read::u32(b, id.next)?;
+        let start = size.next;
+        let end = skip(b, start, size.value as usize)?;
+        if id.value != 0 {
+            let r = rank(id.value);
+            if r == 0 {
+                return Err(malformed(b"malformed section id", at));
+            }
+            if r <= last {
+                return Err(malformed(b"unexpected content after last section", at));
+            }
+            last = r;
+        }
+        let s = &b[..end];
+        let next = if id.value == 0 {
+            custom(s, start)?
+        } else if id.value == 1 {
+            types(s, start, &mut m)?
+        } else if id.value == 2 {
+            imports(s, start, &mut m, &mut bad)?
+        } else if id.value == 3 {
+            functions(s, start, &mut m, &mut bad)?
+        } else if id.value == 4 {
+            tables(s, start, &mut m, &mut bad)?
+        } else if id.value == 5 {
+            memories(s, start, &mut m, &mut bad)?
+        } else if id.value == 6 {
+            globals(s, start, &mut m, &mut bad)?
+        } else if id.value == 7 {
+            exports(s, start, &mut m, &mut bad)?
+        } else if id.value == 8 {
+            start_function(s, start, &mut m, &mut bad)?
+        } else if id.value == 9 {
+            elems(s, start, &mut m, &mut bad)?
+        } else if id.value == 12 {
+            let n = read::u32(s, start)?;
+            m.data_count = Some(n.value);
+            n.next
+        } else if id.value == 10 {
+            code_seen = true;
+            codes(s, start, &mut m, &mut bad)?
+        } else {
+            data_seen = true;
+            datas(s, start, &mut m, &mut bad)?
+        };
+        if next != end {
+            return Err(malformed(b"section size mismatch", next));
+        }
+        pos = step(at, end)?;
+    }
+    if m.funcs.len() > m.imported_funcs && !code_seen {
+        return Err(malformed(b"function and code section have inconsistent lengths", pos));
+    }
+    if let Some(n) = m.data_count {
+        if n != 0 && !data_seen {
+            return Err(malformed(b"data count and data section have inconsistent lengths", pos));
+        }
+    }
+    if let Some(e) = bad {
+        return Err(e);
+    }
+    Ok(m)
+}
+
+/// Where a section goes in the order; 0 for no section.
+#[total]
+fn rank(id: u8) -> u8 {
+    if id >= 1 && id <= 9 {
+        id
+    } else if id == 12 {
+        10
+    } else if id == 10 {
+        11
+    } else if id == 11 {
+        12
+    } else {
+        0
+    }
+}
+
+#[total]
+fn custom(b: &[u8], pos: usize) -> Result<usize, Error> {
+    let _ = read::name(b, pos)?;
+    Ok(b.len())
+}
+
+#[total]
+pub fn valtype(b: &[u8], pos: usize) -> Result<read::Byte, Error> {
+    let t = byte(b, pos)?;
+    if t.value == V128 {
+        return Err(unsupported(b"SIMD (v128) is not supported", pos));
+    }
+    if t.value != I32 && t.value != I64 && t.value != F32 && t.value != F64 && t.value != FUNCREF && t.value != EXTERNREF {
+        return Err(malformed(b"malformed value type", pos));
+    }
+    Ok(t)
+}
+
+#[total]
+pub fn reftype(b: &[u8], pos: usize) -> Result<read::Byte, Error> {
+    let t = byte(b, pos)?;
+    if t.value != FUNCREF && t.value != EXTERNREF {
+        return Err(malformed(b"malformed reference type", pos));
+    }
+    Ok(t)
+}
+
+#[derive(Clone, Drop)]
+struct Types {
+    types: Vec<u8>,
+    next: usize,
+}
+
+#[total]
+fn valtypes(b: &[u8], pos: usize) -> Result<Types, Error> {
+    let n = read::u32(b, pos)?;
+    let mut types: Vec<u8> = Vec::new();
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let t = valtype(b, p)?;
+        types.push(t.value);
+        p = t.next;
+        k += 1;
+    }
+    Ok(Types { types, next: p })
+}
+
+#[total]
+fn types(b: &[u8], pos: usize, m: &mut Module) -> Result<usize, Error> {
+    let n = read::u32(b, pos)?;
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let form = byte(b, p)?;
+        if form.value != 0x60 {
+            return Err(malformed(b"integer representation too long", p));
+        }
+        let params = valtypes(b, form.next)?;
+        let results = valtypes(b, params.next)?;
+        m.types.push(FuncType { params: params.types, results: results.types });
+        p = results.next;
+        k += 1;
+    }
+    Ok(p)
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Limited {
+    limits: Limits,
+    next: usize,
+}
+
+#[total]
+fn limits(b: &[u8], pos: usize) -> Result<Limited, Error> {
+    let flag = byte(b, pos)?;
+    if flag.value > 1 {
+        return Err(malformed(b"integer too large", pos));
+    }
+    let min = read::u32(b, flag.next)?;
+    if flag.value == 0 {
+        return Ok(Limited { limits: Limits { min: min.value, max: 0, has_max: false }, next: min.next });
+    }
+    let max = read::u32(b, min.next)?;
+    Ok(Limited { limits: Limits { min: min.value, max: max.value, has_max: true }, next: max.next })
+}
+
+#[total]
+fn table_limits(l: Limits, at: usize, bad: &mut Option<Error>) {
+    if l.has_max && l.min > l.max {
+        note(bad, invalid(b"size minimum must not be greater than maximum", at));
+    }
+}
+
+#[total]
+fn memory_limits(l: Limits, at: usize, bad: &mut Option<Error>) {
+    if l.min > PAGES || (l.has_max && l.max > PAGES) {
+        note(bad, invalid(b"memory size must be at most 65536 pages (4GiB)", at));
+    }
+    if l.has_max && l.min > l.max {
+        note(bad, invalid(b"size minimum must not be greater than maximum", at));
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct GlobalType {
+    ty: u8,
+    mutable: bool,
+    next: usize,
+}
+
+#[total]
+fn global_type(b: &[u8], pos: usize) -> Result<GlobalType, Error> {
+    let t = valtype(b, pos)?;
+    let mutability = byte(b, t.next)?;
+    if mutability.value > 1 {
+        return Err(malformed(b"malformed mutability", t.next));
+    }
+    Ok(GlobalType { ty: t.value, mutable: mutability.value == 1, next: mutability.next })
+}
+
+#[total]
+fn index(n: usize) -> u32 {
+    if n > 0xffff_ffff { 0xffff_ffff } else { n as u32 }
+}
+
+#[total]
+fn imports(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let n = read::u32(b, pos)?;
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let module = read::name(b, p)?;
+        let name = read::name(b, module.next)?;
+        let kind = byte(b, name.next)?;
+        let at = kind.next;
+        if kind.value == KIND_FUNC {
+            let t = read::u32(b, at)?;
+            if t.value as usize >= m.types.len() {
+                note(bad, invalid(b"unknown type", at));
+            }
+            m.imports.push(Import { module: module.span, name: name.span, kind: KIND_FUNC, index: index(m.funcs.len()) });
+            m.funcs.push(t.value);
+            m.imported_funcs = m.funcs.len();
+            p = t.next;
+        } else if kind.value == KIND_TABLE {
+            let t = reftype(b, at)?;
+            let l = limits(b, t.next)?;
+            table_limits(l.limits, at, bad);
+            m.imports.push(Import { module: module.span, name: name.span, kind: KIND_TABLE, index: index(m.tables.len()) });
+            m.tables.push(Table { elem: t.value, limits: l.limits });
+            p = l.next;
+        } else if kind.value == KIND_MEMORY {
+            let l = limits(b, at)?;
+            memory_limits(l.limits, at, bad);
+            if m.memories.len() >= 1 {
+                note(bad, invalid(b"multiple memories", at));
+            }
+            m.imports.push(Import { module: module.span, name: name.span, kind: KIND_MEMORY, index: index(m.memories.len()) });
+            m.memories.push(l.limits);
+            p = l.next;
+        } else if kind.value == KIND_GLOBAL {
+            let g = global_type(b, at)?;
+            m.imports.push(Import { module: module.span, name: name.span, kind: KIND_GLOBAL, index: index(m.globals.len()) });
+            m.globals.push(Global { ty: g.ty, mutable: g.mutable, init: Span { start: at, end: at } });
+            m.imported_globals = m.globals.len();
+            p = g.next;
+        } else {
+            return Err(malformed(b"malformed import kind", name.next));
+        }
+        k += 1;
+    }
+    Ok(p)
+}
+
+#[total]
+fn functions(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let n = read::u32(b, pos)?;
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let t = read::u32(b, p)?;
+        if t.value as usize >= m.types.len() {
+            note(bad, invalid(b"unknown type", p));
+        }
+        m.funcs.push(t.value);
+        p = t.next;
+        k += 1;
+    }
+    Ok(p)
+}
+
+#[total]
+fn tables(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let n = read::u32(b, pos)?;
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let t = reftype(b, p)?;
+        let l = limits(b, t.next)?;
+        table_limits(l.limits, p, bad);
+        m.tables.push(Table { elem: t.value, limits: l.limits });
+        p = l.next;
+        k += 1;
+    }
+    Ok(p)
+}
+
+#[total]
+fn memories(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let n = read::u32(b, pos)?;
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let l = limits(b, p)?;
+        memory_limits(l.limits, p, bad);
+        if m.memories.len() >= 1 {
+            note(bad, invalid(b"multiple memories", p));
+        }
+        m.memories.push(l.limits);
+        p = l.next;
+        k += 1;
+    }
+    Ok(p)
+}
+
+/// Makes `refs` as long as the functions are, so any function index can be marked.
+#[total]
+fn size_refs(m: &mut Module) {
+    let n = m.funcs.len();
+    m.refs.resize(n, false);
+}
+
+#[total]
+fn globals(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    size_refs(m);
+    let n = read::u32(b, pos)?;
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let g = global_type(b, p)?;
+        let visible = m.imported_globals;
+        let end = code::expr(b, g.next, m, g.ty, visible, bad)?;
+        m.globals.push(Global { ty: g.ty, mutable: g.mutable, init: Span { start: g.next, end } });
+        p = end;
+        k += 1;
+    }
+    Ok(p)
+}
+
+#[total]
+fn same_bytes(b: &[u8], x: Span, y: Span) -> bool {
+    if x.start > x.end || x.end > b.len() || y.start > y.end || y.end > b.len() {
+        return false;
+    }
+    &b[x.start..x.end] == &b[y.start..y.end]
+}
+
+#[total]
+fn duplicate(b: &[u8], exports: &Vec<Export>, name: Span) -> bool {
+    let mut j: usize = 0;
+    while j < exports.len() {
+        if same_bytes(b, exports[j].name, name) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+#[total]
+fn exports(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    size_refs(m);
+    let n = read::u32(b, pos)?;
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let name = read::name(b, p)?;
+        let kind = byte(b, name.next)?;
+        if kind.value > KIND_GLOBAL {
+            return Err(malformed(b"malformed export kind", name.next));
+        }
+        let x = read::u32(b, kind.next)?;
+        let i = x.value as usize;
+        if kind.value == KIND_FUNC {
+            if i >= m.funcs.len() {
+                note(bad, invalid(b"unknown function", kind.next));
+            } else if i < m.refs.len() {
+                m.refs[i] = true;
+            }
+        } else if kind.value == KIND_TABLE && i >= m.tables.len() {
+            note(bad, invalid(b"unknown table", kind.next));
+        } else if kind.value == KIND_MEMORY && i >= m.memories.len() {
+            note(bad, invalid(b"unknown memory", kind.next));
+        } else if kind.value == KIND_GLOBAL && i >= m.globals.len() {
+            note(bad, invalid(b"unknown global", kind.next));
+        }
+        if duplicate(b, &m.exports, name.span) {
+            note(bad, invalid(b"duplicate export name", p));
+        }
+        m.exports.push(Export { name: name.span, kind: kind.value, index: x.value });
+        p = x.next;
+        k += 1;
+    }
+    Ok(p)
+}
+
+#[total]
+fn start_function(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let x = read::u32(b, pos)?;
+    let f = x.value as usize;
+    if f >= m.funcs.len() {
+        note(bad, invalid(b"unknown function", pos));
+    } else {
+        let t = m.funcs[f] as usize;
+        if t < m.types.len() && (m.types[t].params.len() != 0 || m.types[t].results.len() != 0) {
+            note(bad, invalid(b"start function", pos));
+        }
+    }
+    m.start = Some(x.value);
+    Ok(x.next)
+}
+
+#[total]
+fn elems(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    size_refs(m);
+    let n = read::u32(b, pos)?;
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let e = elem(b, p, m, bad)?;
+        p = e;
+        k += 1;
+    }
+    Ok(p)
+}
+
+#[total]
+fn elem(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let flags = read::u32(b, pos)?;
+    if flags.value > 7 {
+        return Err(malformed(b"malformed elements segment kind", pos));
+    }
+    let f = flags.value;
+    let mut p = flags.next;
+    let mut mode = ACTIVE;
+    let mut table: u32 = 0;
+    let mut offset = Span { start: p, end: p };
+    if f % 2 == 1 {
+        mode = if f % 4 >= 2 { DECLARATIVE } else { PASSIVE };
+    } else {
+        if f % 4 >= 2 {
+            let t = read::u32(b, p)?;
+            table = t.value;
+            p = t.next;
+        }
+        let visible = m.imported_globals;
+        let end = code::expr(b, p, m, I32, visible, bad)?;
+        offset = Span { start: p, end };
+        p = end;
+    }
+    let exprs = f >= 4;
+    let mut ty = FUNCREF;
+    if f != 0 && f != 4 {
+        if exprs {
+            let t = reftype(b, p)?;
+            ty = t.value;
+            p = t.next;
+        } else {
+            let kind = byte(b, p)?;
+            if kind.value != 0 {
+                return Err(malformed(b"malformed element kind", p));
+            }
+            p = kind.next;
+        }
+    }
+    let count = read::u32(b, p)?;
+    p = count.next;
+    let mut funcs: Vec<u32> = Vec::new();
+    let mut items: Vec<Span> = Vec::new();
+    let mut k: u32 = 0;
+    while k < count.value {
+        if exprs {
+            let visible = m.imported_globals;
+            let end = code::expr(b, p, m, ty, visible, bad)?;
+            items.push(Span { start: p, end });
+            p = end;
+        } else {
+            let x = read::u32(b, p)?;
+            let i = x.value as usize;
+            if i >= m.funcs.len() {
+                note(bad, invalid(b"unknown function", p));
+            } else if i < m.refs.len() {
+                m.refs[i] = true;
+            }
+            funcs.push(x.value);
+            p = x.next;
+        }
+        k += 1;
+    }
+    if mode == ACTIVE {
+        let t = table as usize;
+        if t >= m.tables.len() {
+            note(bad, invalid(b"unknown table", pos));
+        } else if m.tables[t].elem != ty {
+            note(bad, invalid(b"type mismatch", pos));
+        }
+    }
+    m.elems.push(Elem { mode, table, offset, ty, funcs, exprs: items });
+    Ok(p)
+}
+
+#[total]
+fn codes(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    size_refs(m);
+    let n = read::u32(b, pos)?;
+    let defined = if m.funcs.len() >= m.imported_funcs { m.funcs.len() - m.imported_funcs } else { 0 };
+    if n.value as usize != defined {
+        return Err(malformed(b"function and code section have inconsistent lengths", pos));
+    }
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let size = read::u32(b, p)?;
+        let end = skip(b, size.next, size.value as usize)?;
+        let body = &b[..end];
+        let groups = read::u32(body, size.next)?;
+        let mut q = groups.next;
+        let mut locals: Vec<Local> = Vec::new();
+        let mut total: u64 = 0;
+        let mut g: u32 = 0;
+        while g < groups.value {
+            let c = read::u32(body, q)?;
+            let t = valtype(body, c.next)?;
+            total = total + c.value as u64;
+            if total > 0xffff_ffff {
+                return Err(malformed(b"too many locals", q));
+            }
+            locals.push(Local { count: c.value, ty: t.value });
+            q = t.next;
+            g += 1;
+        }
+        let f = m.imported_funcs + k as usize;
+        let done = code::function(body, q, m, f, &locals, bad)?;
+        if done != end {
+            return Err(malformed(b"section size mismatch", done));
+        }
+        m.codes.push(Code { locals, body: Span { start: q, end } });
+        p = end;
+        k += 1;
+    }
+    Ok(p)
+}
+
+#[total]
+fn datas(b: &[u8], pos: usize, m: &mut Module, bad: &mut Option<Error>) -> Result<usize, Error> {
+    let n = read::u32(b, pos)?;
+    if let Some(c) = m.data_count {
+        if c != n.value {
+            return Err(malformed(b"data count and data section have inconsistent lengths", pos));
+        }
+    }
+    let mut p = n.next;
+    let mut k: u32 = 0;
+    while k < n.value {
+        let flags = read::u32(b, p)?;
+        if flags.value > 2 {
+            return Err(malformed(b"malformed data segment kind", p));
+        }
+        let mut q = flags.next;
+        let mut memory: u32 = 0;
+        let mut offset = Span { start: q, end: q };
+        let mode = if flags.value == 1 { PASSIVE } else { ACTIVE };
+        if mode == ACTIVE {
+            if flags.value == 2 {
+                let x = read::u32(b, q)?;
+                memory = x.value;
+                q = x.next;
+            }
+            let visible = m.imported_globals;
+            let end = code::expr(b, q, m, I32, visible, bad)?;
+            offset = Span { start: q, end };
+            q = end;
+            if memory as usize >= m.memories.len() {
+                note(bad, invalid(b"unknown memory", p));
+            }
+        }
+        let bytes = read::bytes(b, q)?;
+        m.datas.push(Data { mode, memory, offset, bytes: bytes.span });
+        p = bytes.next;
+        k += 1;
+    }
+    Ok(p)
+}
