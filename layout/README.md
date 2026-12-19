@@ -1,6 +1,7 @@
 # `layout`: an HTML page as terminal text, in Rattle
 
-`layout(dom, root, sheets, width)` lays out a parsed, styled document as lines of text, like lynx
+`layout(dom, root, sheets, width)` (or `layout_all`, given every author sheet in document order, as
+the browser fetches them) lays out a parsed, styled document as lines of text, like lynx
 or w3m. Each line carries its attribute spans (bold, italic, underline, strike, link). The result
 also has the numbered links and the page title. `dump::page_text` writes a page as plain text or
 with ANSI attributes, followed by a references list.
@@ -22,7 +23,8 @@ enclosing table copies a nested one in as finished lines.
   - Spaces collapse across element boundaries.
   - A word longer than the line is broken between code points (except in `pre`/`nowrap`, where
     it overflows).
-  - `&nbsp;` joins words. `text-transform` and `text-align` (left, center, right) are applied.
+  - `&nbsp;` and `nowrap` join words: a run that cannot break moves to the next line whole.
+    `text-transform` and `text-align` (left, center, right) are applied.
 - **Lists.** Markers hang: continuation lines align with the item's text. The markers are
   `* o +` for disc, circle and square, and `1.`, `a.`, `A.`, `i.`, `I.` for numbered lists.
   `ol start`, `li value` and `list-style-type` are respected.
@@ -37,7 +39,9 @@ enclosing table copies a nested one in as finished lines.
   - Inline SVG is not shown.
 - **Tables.**
   - Rows come from `tr` or `display: table-row`, including those inside row groups. Cells come
-    from `td`/`th` or `table-cell`. `colspan` is supported, and the caption is centred.
+    from `td`/`th` or `table-cell`. `colspan` is supported, and the caption is centred. In a table
+    made by CSS (`display: table` on a `figure`, say), each other child element is a row and
+    cell of its own, and a caption is at least as wide as its text needs, up to the width.
   - Columns get each cell's minimum width (its longest word) and share the rest in proportion
     to how much more their natural width needs.
   - Columns are separated by two spaces, with no borders. Empty rows take no lines.
@@ -51,7 +55,7 @@ enclosing table copies a nested one in as finished lines.
 
 | What | Result |
 |---|---|
-| `tests/run_render_tests.py`: 27 golden cases (`tests/render/render.txt`) | **27/27** |
+| `tests/run_render_tests.py`: 30 golden cases (`tests/render/render.txt`) | **30/30** |
 | `tests/run_layout_props.py`: random documents, 3 seeds × 2,000 | **6000/6000** on every property |
 | tag-soup fuzzing, random `display`/`white-space` styles, widths 0 to 5000 | 10,000 runs, all clean |
 
@@ -75,6 +79,10 @@ Timings:
 | a 2000 × 8 table | 0.10 s |
 | 20,000 links | 0.16 s |
 | 3,000 nested `div`s | 0.03 s |
+
+Three of the golden cases came from Wikipedia in B4. Its CSS made two bugs show: a `nowrap`
+run overflowed the line, and a `figure` with `display: table` lost its image and had its caption
+laid out one letter per line.
 
 Two planted bugs were refused by the prover:
 
@@ -103,3 +111,5 @@ Two planted bugs were refused by the prover:
 - `rowspan` is ignored. Cells are top-aligned.
 - `visibility: hidden` content is dropped, not left as blank space.
 - Generated content, counters and `::marker` styling are not supported.
+- `caption-side` is ignored: captions are always on top.
+- A link whose text is all hidden (by `display: none` inside it) keeps its number, with no text.
