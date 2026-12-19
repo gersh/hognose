@@ -1,0 +1,383 @@
+//! PNG (ISO/IEC 15948, the W3C's PNG specification): every color type and bit depth, Adam7
+//! interlacing, `PLTE` and `tRNS`. Chunks' CRCs are checked. 16-bit samples keep their high byte;
+//! gamma, color profiles and animation (`acTL`) are ignored, so an APNG shows its default image.
+
+use crate::{Error, Image, at, be32, fits, image, put};
+
+/// The signature that starts every PNG file.
+const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// The CRC-32 table (the polynomial 0xEDB88320).
+fn crc_table() -> Vec<u32> {
+    let mut t = Vec::new();
+    let mut n: u32 = 0;
+    while n < 256 {
+        let mut c = n;
+        let mut k: u32 = 0;
+        while k < 8 {
+            c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        t.push(c);
+        n += 1;
+    }
+    t
+}
+
+/// The CRC-32 of `b[from..to]`.
+fn crc(table: &[u32], b: &[u8], from: usize, to: usize) -> u32 {
+    let mut c: u32 = 0xffff_ffff;
+    let end = if to < b.len() { to } else { b.len() };
+    let mut i = from;
+    while i < end {
+        let k = ((c ^ (b[i] as u32)) & 0xff) as usize;
+        let t = if k < table.len() { table[k] } else { 0 };
+        c = t ^ (c >> 8);
+        i += 1;
+    }
+    c ^ 0xffff_ffff
+}
+
+/// What `IHDR` says, and the chunks the pixels need.
+#[derive(Drop)]
+struct Header {
+    width: usize,
+    height: usize,
+    depth: usize,
+    color: u8,
+    interlaced: bool,
+    palette: Vec<u8>,
+    alpha: Vec<u8>,
+    data: Vec<u8>,
+}
+
+/// Samples per pixel for a color type, or 0 for none.
+fn channels(color: u8) -> usize {
+    match color {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => 0,
+    }
+}
+
+/// Whether `depth` is allowed for `color`.
+fn depth_ok(color: u8, depth: usize) -> bool {
+    match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        _ => false,
+    }
+}
+
+/// Reads the chunks.
+fn chunks(bytes: &[u8]) -> Result<Header, Error> {
+    if !bytes.starts_with(SIGNATURE) {
+        return Err(Error::Unknown);
+    }
+    let table = crc_table();
+    let mut h = Header {
+        width: 0,
+        height: 0,
+        depth: 0,
+        color: 0,
+        interlaced: false,
+        palette: Vec::new(),
+        alpha: Vec::new(),
+        data: Vec::new(),
+    };
+    let mut seen_header = false;
+    // Whether IDAT chunks have begun, and whether another chunk has come after them: the IDAT
+    // chunks must be consecutive.
+    let mut in_data = false;
+    let mut after_data = false;
+    let mut i: usize = 8;
+    while i < bytes.len() {
+        if bytes.len() - i < 12 {
+            return Err(Error::Invalid);
+        }
+        let len = be32(bytes, i) as usize;
+        if len > bytes.len() - i - 12 {
+            return Err(Error::Invalid);
+        }
+        let start = i + 8;
+        let end = start + len;
+        if crc(table.as_slice(), bytes, i + 4, end) != be32(bytes, end) {
+            return Err(Error::Invalid);
+        }
+        let kind = &bytes[i + 4..i + 8];
+        let body = &bytes[start..end];
+        if kind == b"IHDR" {
+            if seen_header || len != 13 {
+                return Err(Error::Invalid);
+            }
+            seen_header = true;
+            h.width = be32(body, 0) as usize;
+            h.height = be32(body, 4) as usize;
+            h.depth = at(body, 8) as usize;
+            h.color = at(body, 9);
+            if at(body, 10) != 0 || at(body, 11) != 0 || at(body, 12) > 1 {
+                return Err(Error::Invalid);
+            }
+            h.interlaced = at(body, 12) == 1;
+            if !depth_ok(h.color, h.depth) {
+                return Err(Error::Invalid);
+            }
+            if !fits(h.width, h.height) {
+                return Err(Error::TooLarge);
+            }
+        } else if !seen_header {
+            return Err(Error::Invalid);
+        } else if kind == b"PLTE" {
+            if len % 3 != 0 || len > 768 {
+                return Err(Error::Invalid);
+            }
+            h.palette = body.to_vec();
+        } else if kind == b"tRNS" {
+            h.alpha = body.to_vec();
+        } else if kind == b"IDAT" {
+            if after_data {
+                return Err(Error::Invalid);
+            }
+            in_data = true;
+            h.data.extend_from_slice(body);
+        } else if kind == b"IEND" {
+            break;
+        } else if at(kind, 0) & 0x20 == 0 {
+            // An unknown critical chunk: the image can't be decoded without it.
+            return Err(Error::Unsupported);
+        }
+        if in_data && kind != b"IDAT" {
+            after_data = true;
+        }
+        i = end + 4;
+    }
+    if !seen_header || (h.color == 3 && h.palette.len() == 0) {
+        return Err(Error::Invalid);
+    }
+    Ok(h)
+}
+
+/// Bytes in one filtered row of `width` pixels (not counting the filter byte).
+fn row_bytes(width: usize, depth: usize, color: u8) -> usize {
+    let bits = width.saturating_mul(depth).saturating_mul(channels(color));
+    bits / 8 + if bits % 8 > 0 { 1 } else { 0 }
+}
+
+/// The Adam7 passes: (x start, y start, x step, y step). Without interlacing there is one pass.
+fn pass(p: usize) -> (usize, usize, usize, usize) {
+    match p {
+        0 => (0, 0, 8, 8),
+        1 => (4, 0, 8, 8),
+        2 => (0, 4, 4, 8),
+        3 => (2, 0, 4, 4),
+        4 => (0, 2, 2, 4),
+        5 => (1, 0, 2, 2),
+        _ => (0, 1, 1, 2),
+    }
+}
+
+/// How many of `size` pixels a pass starting at `start` with `step` covers.
+fn covers(size: usize, start: usize, step: usize) -> usize {
+    if size <= start || step == 0 { 0 } else { (size - start - 1) / step + 1 }
+}
+
+/// The Paeth predictor.
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = (a as i32) + (b as i32) - (c as i32);
+    let pa = if p > a as i32 { p - a as i32 } else { a as i32 - p };
+    let pb = if p > b as i32 { p - b as i32 } else { b as i32 - p };
+    let pc = if p > c as i32 { p - c as i32 } else { c as i32 - p };
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Undoes the filters of `rows` rows of `stride` bytes, each after its filter byte, in
+/// `raw[from..]`, in place. `bpp` is the bytes in a pixel (at least 1).
+fn unfilter(raw: &mut [u8], from: usize, rows: usize, stride: usize, bpp: usize) -> Result<(), Error> {
+    let mut y: usize = 0;
+    while y < rows {
+        let line = from.saturating_add(y.saturating_mul(stride.saturating_add(1)));
+        let filter = at(raw, line);
+        let start = line.saturating_add(1);
+        let above = if y > 0 { start.saturating_sub(stride.saturating_add(1)) } else { 0 };
+        if filter > 4 {
+            return Err(Error::Invalid);
+        }
+        let mut x: usize = 0;
+        while x < stride {
+            let i = start.saturating_add(x);
+            let left = if x >= bpp { at(raw, i.saturating_sub(bpp)) } else { 0 };
+            let up = if y > 0 { at(raw, above.saturating_add(x)) } else { 0 };
+            let corner = if y > 0 && x >= bpp { at(raw, above.saturating_add(x).saturating_sub(bpp)) } else { 0 };
+            let v = at(raw, i);
+            let out = match filter {
+                0 => v,
+                1 => v.wrapping_add(left),
+                2 => v.wrapping_add(up),
+                3 => v.wrapping_add((left >> 1) + (up >> 1) + (left & up & 1)),
+                _ => v.wrapping_add(paeth(left, up, corner)),
+            };
+            put(raw, i, out);
+            x += 1;
+        }
+        y += 1;
+    }
+    Ok(())
+}
+
+/// Sample `k` of pixel `x` in the row at `raw[start..]`, at its full depth.
+fn sample(raw: &[u8], start: usize, x: usize, k: usize, depth: usize, n: usize) -> usize {
+    let index = x.saturating_mul(n).saturating_add(k);
+    if depth == 16 {
+        let i = start.saturating_add(index.saturating_mul(2));
+        (at(raw, i) as usize) * 256 + (at(raw, i.saturating_add(1)) as usize)
+    } else if depth == 8 {
+        at(raw, start.saturating_add(index)) as usize
+    } else {
+        let bit = index.saturating_mul(depth);
+        let byte = at(raw, start.saturating_add(bit / 8)) as usize;
+        let shift = 8usize.saturating_sub(depth).saturating_sub(bit % 8);
+        let mask = if depth >= 8 { 255 } else { (1usize << depth) - 1 };
+        if shift < 8 { (byte >> shift) & mask } else { 0 }
+    }
+}
+
+/// A sample at `depth` bits, as 8 bits.
+fn to8(v: usize, depth: usize) -> u8 {
+    match depth {
+        1 => if v > 0 { 255 } else { 0 },
+        2 => (v.min(3) * 85) as u8,
+        4 => (v.min(15) * 17) as u8,
+        16 => (v.min(65535) >> 8) as u8,
+        _ => v.min(255) as u8,
+    }
+}
+
+/// Converts one row of `count` pixels, filtered out at `raw[start..]`, into `rgba` at pixels
+/// `(x0 + j × dx, y)` for j < count.
+fn emit(h: &Header, raw: &[u8], start: usize, count: usize, y: usize, x0: usize, dx: usize, rgba: &mut [u8]) {
+    let n = channels(h.color);
+    let d = h.depth;
+    let mut j: usize = 0;
+    while j < count {
+        let (r, g, b, a) = match h.color {
+            0 => {
+                let v = sample(raw, start, j, 0, d, n);
+                let alpha = if h.alpha.len() >= 2 && v == crate::be16(h.alpha.as_slice(), 0) { 0 } else { 255 };
+                let s = to8(v, d);
+                (s, s, s, alpha)
+            }
+            2 => {
+                let rv = sample(raw, start, j, 0, d, n);
+                let gv = sample(raw, start, j, 1, d, n);
+                let bv = sample(raw, start, j, 2, d, n);
+                let t = h.alpha.as_slice();
+                let clear = t.len() >= 6 && rv == crate::be16(t, 0) && gv == crate::be16(t, 2) && bv == crate::be16(t, 4);
+                (to8(rv, d), to8(gv, d), to8(bv, d), if clear { 0 } else { 255 })
+            }
+            3 => {
+                let k = sample(raw, start, j, 0, d, n);
+                let p = h.palette.as_slice();
+                let base = k.saturating_mul(3);
+                if base.saturating_add(2) < p.len() {
+                    let alpha = if k < h.alpha.len() { at(h.alpha.as_slice(), k) } else { 255 };
+                    (at(p, base), at(p, base.saturating_add(1)), at(p, base.saturating_add(2)), alpha)
+                } else {
+                    // An index past the palette: black, as browsers draw it.
+                    (0, 0, 0, 255)
+                }
+            }
+            4 => {
+                let s = to8(sample(raw, start, j, 0, d, n), d);
+                (s, s, s, to8(sample(raw, start, j, 1, d, n), d))
+            }
+            _ => (
+                to8(sample(raw, start, j, 0, d, n), d),
+                to8(sample(raw, start, j, 1, d, n), d),
+                to8(sample(raw, start, j, 2, d, n), d),
+                to8(sample(raw, start, j, 3, d, n), d),
+            ),
+        };
+        let x = x0.saturating_add(j.saturating_mul(dx));
+        let o = y.saturating_mul(h.width).saturating_add(x).saturating_mul(4);
+        put(rgba, o, r);
+        put(rgba, o.saturating_add(1), g);
+        put(rgba, o.saturating_add(2), b);
+        put(rgba, o.saturating_add(3), a);
+        j += 1;
+    }
+}
+
+/// Decodes a PNG file.
+pub fn decode(bytes: &[u8]) -> Result<Image, Error>
+    ensures {
+        elim result [
+          | Ok im ↦ (0 < im.width) × (0 < im.height) × (im.width * im.height ≤ types.MAX_PIXELS) × (length im.rgba ≡ im.width * im.height * 4)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let h = chunks(bytes)?;
+    if !fits(h.width, h.height) {
+        return Err(Error::TooLarge);
+    }
+    let bits = h.depth.saturating_mul(channels(h.color));
+    let bpp = if bits >= 8 { bits / 8 } else { 1 };
+    let passes: usize = if h.interlaced { 7 } else { 1 };
+    // The size of the data once inflated: each pass's rows, each with its filter byte.
+    let mut size: usize = 0;
+    let mut p: usize = 0;
+    while p < passes {
+        let (x0, y0, dx, dy) = if h.interlaced { pass(p) } else { (0, 0, 1, 1) };
+        let w = covers(h.width, x0, dx);
+        let rows = covers(h.height, y0, dy);
+        if w > 0 && rows > 0 {
+            size = size.saturating_add(rows.saturating_mul(row_bytes(w, h.depth, h.color).saturating_add(1)));
+        }
+        p += 1;
+    }
+    // At most 8 bytes a pixel and a byte a row: anything past that is a corrupt header.
+    if size > crate::MAX_PIXELS * 9 {
+        return Err(Error::TooLarge);
+    }
+    let mut raw = Vec::zeroed(size);
+    match zip::decompress(h.data.as_slice(), raw.as_mut_slice()) {
+        Ok(n) => {
+            if n != size {
+                return Err(Error::Invalid);
+            }
+        }
+        Err(_) => return Err(Error::Invalid),
+    }
+    let mut rgba = Vec::zeroed(h.width * h.height * 4);
+    let mut from: usize = 0;
+    let mut p: usize = 0;
+    while p < passes {
+        let (x0, y0, dx, dy) = if h.interlaced { pass(p) } else { (0, 0, 1, 1) };
+        let w = covers(h.width, x0, dx);
+        let rows = covers(h.height, y0, dy);
+        if w > 0 && rows > 0 {
+            let stride = row_bytes(w, h.depth, h.color);
+            unfilter(raw.as_mut_slice(), from, rows, stride, bpp)?;
+            let mut r: usize = 0;
+            while r < rows {
+                let start = from.saturating_add(r.saturating_mul(stride.saturating_add(1))).saturating_add(1);
+                let y = y0.saturating_add(r.saturating_mul(dy));
+                emit(&h, raw.as_slice(), start, w, y, x0, dx, rgba.as_mut_slice());
+                r += 1;
+            }
+            from = from.saturating_add(rows.saturating_mul(stride.saturating_add(1)));
+        }
+        p += 1;
+    }
+    image(h.width, h.height, rgba)
+}

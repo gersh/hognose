@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Decodes image files with `imgdump` and compares each pixel with Pillow's.
+
+Each file passes if both decoders give the same RGBA pixels, or both refuse it. PNG files named
+`x...` (PngSuite's corrupt files) pass if they are refused. Files in a `crashers` directory (libpng's crash tests) pass if `imgdump` gives any answer without crashing. Pillow's result
+is brought to 8-bit RGBA the way this crate does it: 16-bit samples keep their high byte, and a
+`tRNS` color becomes transparent. Files named in the expected-differences list below are reported
+apart, each with its reason.
+
+Usage: run_image_tests.py DIR_OR_FILE... [--binary PATH] [-v]
+"""
+import io, os, subprocess, sys
+
+import numpy as np
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+
+# Files where this crate and Pillow differ on purpose.
+EXPECTED = {}
+
+
+def png_depth(path):
+    """The bit depth in a PNG's IHDR, or 0."""
+    with open(path, "rb") as f:
+        head = f.read(26)
+    return head[24] if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) == 26 else 0
+
+
+def reference(path):
+    """Pillow's pixels as (width, height, RGBA bytes), or None if Pillow refuses the file."""
+    try:
+        im = Image.open(path)
+        im.load()
+    except Exception:
+        return None
+    if getattr(im, "is_animated", False):
+        im.seek(0)
+    w, h = im.size
+    mode = im.mode
+    if mode in ("I;16", "I;16B", "I"):
+        a = np.array(im, dtype=np.uint32)
+        bits = 16
+        g = (a >> 8).astype(np.uint8) if bits == 16 else a.astype(np.uint8)
+        alpha = np.full((h, w), 255, np.uint8)
+        t = im.info.get("transparency")
+        if isinstance(t, int):
+            alpha[a == t] = 0
+        rgba = np.stack([g, g, g, alpha], axis=-1)
+        return w, h, rgba.tobytes()
+    if mode == "CMYK":
+        return None
+    t = im.info.get("transparency")
+    depth = png_depth(path)
+    if mode == "L" and isinstance(t, int) and 0 < depth < 8:
+        # The spec compares a gray image's tRNS with the sample at its own depth (as libpng
+        # does). Pillow compares it with the sample scaled to 8 bits, so it never matches.
+        g = np.array(im, dtype=np.uint8)
+        alpha = np.where(g == t * (255 // ((1 << depth) - 1)), 0, 255).astype(np.uint8)
+        return w, h, np.stack([g, g, g, alpha], axis=-1).tobytes()
+    rgba = im.convert("RGBA")
+    return w, h, rgba.tobytes()
+
+
+def ours(binary, path):
+    data = open(path, "rb").read()
+    out = subprocess.run([binary], input=data, capture_output=True, timeout=120).stdout
+    if out.startswith(b"error"):
+        return None, out.decode().strip()
+    head, _, rest = out.partition(b"\n")
+    w, h = (int(x) for x in head.split())
+    return (w, h, rest), None
+
+
+def files(args):
+    for a in args:
+        if os.path.isdir(a):
+            for name in sorted(os.listdir(a)):
+                if name.lower().endswith((".png", ".gif", ".jpg", ".jpeg")):
+                    yield os.path.join(a, name)
+        else:
+            yield a
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    binary = os.path.join(ROOT, "bazel-bin", "imgdump", "imgdump")
+    if "--binary" in sys.argv:
+        binary = sys.argv[sys.argv.index("--binary") + 1]
+        args = [a for a in args if a != binary]
+    verbose = "-v" in sys.argv
+    passed = failed = 0
+    diffs = []
+    for path in files(args):
+        name = os.path.basename(path)
+        want = reference(path)
+        try:
+            got, why = ours(binary, path)
+        except Exception as e:
+            got, why = None, f"crashed: {e}"
+        if name.startswith("x") and name.endswith(".png"):
+            # PngSuite's (and image-png's) corrupt files, named x...: they must be refused.
+            ok, note = got is None, f"refused ({why})" if got is None else "decoded a corrupt file"
+        elif os.sep + "crashers" + os.sep in path:
+            # libpng's crash tests: any answer but a crash will do.
+            ok, note = not (why or "").startswith("crashed"), why or "decoded"
+        elif want is None and got is None:
+            ok, note = True, f"both refuse ({why})"
+        elif want is None:
+            ok, note = False, "Pillow refuses, we decode"
+        elif got is None:
+            ok, note = False, f"we refuse ({why}), Pillow decodes"
+        elif got[:2] != want[:2]:
+            ok, note = False, f"size {got[:2]} vs {want[:2]}"
+        elif got[2] != want[2]:
+            a = np.frombuffer(got[2], np.uint8).astype(int)
+            b = np.frombuffer(want[2], np.uint8).astype(int)
+            if len(a) != len(b):
+                ok, note = False, f"{len(a)} bytes vs {len(b)}"
+            else:
+                d = np.abs(a - b)
+                ok, note = False, f"{int((d > 0).sum())} bytes differ, by up to {int(d.max())}"
+        else:
+            ok, note = True, "same pixels"
+        if not ok and name in EXPECTED:
+            diffs.append((name, EXPECTED[name]))
+            continue
+        passed += ok
+        failed += not ok
+        if verbose or not ok:
+            print(f"{'pass' if ok else 'FAIL'}  {name}: {note}")
+    for name, why in diffs:
+        print(f"known  {name}: {why}")
+    print(f"{passed}/{passed + failed} images match Pillow" + (f", {len(diffs)} known differences" if diffs else ""))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

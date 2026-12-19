@@ -1,0 +1,47 @@
+# Images, then a graphical browser
+
+The text browser shows pages in a terminal. This plan adds images, then a graphical browser
+that draws pages as pixels, in a window (X11) or over VNC. Everything that touches untrusted
+bytes, such as image files, font files, pages and protocol messages from the display, is
+written in Rattle and proved. Phases end with a check-in, as before.
+
+## Decisions
+
+- **Display: both VNC and X11.** The browser speaks the protocols itself, over sockets, in
+  `#![never_panics]` code. It can't start other processes, and Rattle's standard library has TCP
+  and Unix sockets but no GUI toolkit.
+  - VNC (RFB 3.8) comes first: on a Mac, Docker's port 5900 opens in the built-in Screen Sharing
+    (`vnc://localhost:5900`), with nothing to install.
+  - X11 (the core protocol, over `/tmp/.X11-unix/X0` or TCP) gives a real window on a Linux
+    desktop.
+  - Both draw the same framebuffer.
+- **Text: a TrueType rasterizer.** It parses `glyf` outlines, and CFF later, with `cmap`, `hmtx`,
+  `kern` and `GPOS` pair kerning, and rasterizes with anti-aliasing. It must be total on every
+  font file, since web fonts are untrusted too. The default fonts are DejaVu Sans, Serif and
+  Sans Mono, which have a permissive license and are bundled.
+
+## Phases
+
+| Phase | What | Proved | Checked against |
+|---|---|---|---|
+| I1 | `image` crate: PNG (every color type and bit depth, Adam7, `tRNS`, gamma ignored), GIF (LZW, the first frame), JPEG (baseline and progressive, 4:4:4/4:2:2/4:2:0, restart markers, CMYK refused) | total; the output is `width × height` RGBA, under a pixel limit; PNG's inflate is Rattle's zlib, proved correct against RFC 1950/1951 | PngSuite (libpng's `contrib/pngsuite`), libjpeg-turbo's test images and GIFs, all pixel for pixel against Pillow; fuzzed files against Pillow; planted bugs |
+| I2 | Images in the text browser: `<img>` fetched (cookies, `Referer`), `width`/`height`, `alt`; drawn as half-block true-color cells with `--ansi`, or `[alt]` | total (scaling, cell packing) | render goldens; a loopback page of images |
+| G1 | `raster`: framebuffer, clipped fills and blits, bilinear scaling, alpha blending. `font`: the TrueType parser and rasterizer, a glyph cache | total | glyphs against FreeType (via Pillow's `ImageFont`), within a coverage tolerance; fuzzed fonts |
+| G2 | `boxes`: CSS layout in pixels. The box model (margins, borders, padding, `width`/`height`, `min`/`max`), block and inline formatting with real font metrics, line breaking, `text-align`, lists, tables, images inline, `background-color`, borders, `display: none`/`inline-block`, scrolling | total | screenshot goldens; property tests on random documents (boxes nest and don't overflow the page) |
+| G3 | `vnc`: an RFB 3.8 server (raw and copy-rect encodings, then ZRLE), pointer and keyboard events. The GUI shell: an address bar, back and forward, reload, scrolling, clicking links, typing into fields, live scripts | the protocol parser total; the server `#![never_panics]` | a Python RFB client driving sessions (clicks, typing, screenshots) against the loopback site |
+| G4 | `x11`: the core protocol client (connect with MIT-MAGIC-COOKIE-1 from `~/.Xauthority`, `CreateWindow`, `PutImage` in strips, `Expose`, key and button events, the keyboard map) | the reply/event parser total; the client `#![never_panics]` | sessions on Xvfb, with screenshots via `xwd` |
+| G5 | Polish: page zoom, find, `:hover`, cursor shapes, more CSS (`float`, `position`), CFF fonts, animated GIFs | | |
+
+## The proof boundary
+
+- **Inside:** decoding every image and font file; layout; painting; parsing every message from
+  the VNC client or the X server. A malformed PNG, font or X reply can't crash the browser or
+  write outside the framebuffer.
+- **Outside:** the VNC viewer and the X server are other programs. What they draw is up to them.
+- **Not proved:** that the decoders match the formats' specs pixel for pixel (except inflate, which
+  Rattle's zlib proves), that glyphs look like FreeType's, and that layout follows CSS. The test
+  suites check these.
+
+## Results
+
+(Filled in as phases finish.)
