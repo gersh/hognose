@@ -1,0 +1,855 @@
+//! Running code: a thread's stack of values and frames, and the loop that runs compiled code (see
+//! `compile`) until it returns, traps, runs out of fuel or calls the host.
+//!
+//! One stack holds every frame's locals and operands. A frame's locals start at `fp`, and its
+//! operands at `base`, after them. The stack has a fixed size; running past it, or past
+//! `MAX_FRAMES` calls, is the trap "call stack exhausted".
+//!
+//! The loop checks every access it makes, so that bad code (which validation would have refused)
+//! traps rather than misbehaving; `run` is proved never to panic and to stop, since each step
+//! costs fuel.
+
+use crate::compile::{ENTRY, STRIDE};
+use crate::num;
+use crate::runtime::{Func, MAX_PAGES, MAX_TABLE, NONE, PAGE, State, Store};
+
+/// Values on a thread's stack, across all its frames.
+pub const STACK: usize = 1 << 20;
+pub const MAX_FRAMES: usize = 20000;
+
+pub const RETURNED: u8 = 0;
+pub const TRAPPED: u8 = 1;
+pub const OUT_OF_FUEL: u8 = 2;
+/// The code called a host function: its arguments are on top of the stack.
+pub const HOST_CALL: u8 = 3;
+
+pub const EXHAUSTED: &'static [u8] = b"call stack exhausted";
+const OOB_MEMORY: &'static [u8] = b"out of bounds memory access";
+const OOB_TABLE: &'static [u8] = b"out of bounds table access";
+const BAD: &'static [u8] = b"bad code";
+
+#[derive(Clone, Copy, Drop)]
+pub struct Frame {
+    pub func: u32,
+    pub pc: usize,
+    pub fp: usize,
+    pub base: usize,
+}
+
+#[derive(Drop)]
+pub struct Thread {
+    pub stack: Vec<u64>,
+    pub sp: usize,
+    /// The callers of the running frame.
+    pub frames: Vec<Frame>,
+    /// The running frame's function, or `NONE` when no code is running.
+    pub func: u32,
+    pub pc: usize,
+    pub fp: usize,
+    pub base: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Outcome {
+    pub how: u8,
+    pub what: &'static [u8],
+    /// For `HOST_CALL`, the function called.
+    pub func: u32,
+}
+
+#[total]
+fn zeros(n: usize) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec::new();
+    v.resize(n, 0);
+    v
+}
+
+#[total]
+pub fn new_thread() -> Thread {
+    Thread { stack: zeros(STACK), sp: 0, frames: Vec::new(), func: NONE, pc: 0, fp: 0, base: 0 }
+}
+
+#[total]
+fn outcome(how: u8, what: &'static [u8]) -> Outcome {
+    Outcome { how, what, func: NONE }
+}
+
+#[total]
+fn trap(what: &'static [u8]) -> Outcome {
+    outcome(TRAPPED, what)
+}
+
+/// Starts a call of WebAssembly function `f` with the values `args`, for `run` to carry out.
+/// False if `f` isn't a WebAssembly function of that many parameters, or the stack is full.
+#[total]
+pub fn start(store: &Store, t: &mut Thread, f: u32, args: &[u64]) -> bool {
+    let fi = f as usize;
+    if fi >= store.funcs.len() || t.func != NONE {
+        return false;
+    }
+    let func = &store.funcs[fi];
+    if func.host != NONE || func.params != args.len() {
+        return false;
+    }
+    t.sp = 0;
+    t.frames = Vec::new();
+    let n = t.stack.len();
+    if func.locals > n {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < func.locals && k < t.stack.len() {
+        t.stack[k] = if k < args.len() { args[k] } else { 0 };
+        k += 1;
+    }
+    t.func = f;
+    t.pc = 0;
+    t.fp = 0;
+    t.base = func.locals;
+    t.sp = func.locals;
+    true
+}
+
+/// After `HOST_CALL`: drops the call's `params` arguments and pushes its results.
+#[total]
+pub fn finish_host(t: &mut Thread, params: usize, results: &[u64]) -> bool {
+    if t.sp < params || t.sp > t.stack.len() {
+        return false;
+    }
+    let mut sp = t.sp - params;
+    let mut k: usize = 0;
+    while k < results.len() {
+        if sp >= t.stack.len() {
+            return false;
+        }
+        t.stack[sp] = results[k];
+        sp += 1;
+        k += 1;
+    }
+    t.sp = sp;
+    true
+}
+
+/// Runs the thread for at most `fuel` steps. When it returns, the results are the top of the
+/// stack and the thread's `func` is `NONE` again; after a trap the thread is stopped too.
+#[total]
+pub fn run(store: &mut Store, t: &mut Thread, fuel: u64) -> Outcome {
+    if t.func == NONE {
+        return trap(BAD);
+    }
+    let funcs = core::mem::take(&mut store.funcs);
+    let mut stack = core::mem::take(&mut t.stack);
+    let mut mem = Mem { bytes: Vec::new(), at: NONE };
+    let r = go(&funcs, &mut store.state, t, &mut stack, &mut mem, fuel);
+    put_back(&mut store.state, &mut mem);
+    store.funcs = funcs;
+    t.stack = stack;
+    if r.how == TRAPPED || r.how == RETURNED {
+        t.func = NONE;
+        t.frames = Vec::new();
+    }
+    r
+}
+
+/// The memory the running code uses, taken out of the store while it runs.
+#[derive(Drop)]
+struct Mem {
+    bytes: Vec<u8>,
+    at: u32,
+}
+
+#[total]
+fn put_back(st: &mut State, mem: &mut Mem) {
+    let a = mem.at as usize;
+    if mem.at != NONE && a < st.mems.len() {
+        st.mems[a].bytes = core::mem::take(&mut mem.bytes);
+    }
+    mem.at = NONE;
+}
+
+/// Makes memory `want` the one at hand.
+#[total]
+fn switch(st: &mut State, mem: &mut Mem, want: u32) -> bool {
+    if mem.at == want {
+        return true;
+    }
+    put_back(st, mem);
+    let a = want as usize;
+    if a >= st.mems.len() {
+        return false;
+    }
+    mem.bytes = core::mem::take(&mut st.mems[a].bytes);
+    mem.at = want;
+    true
+}
+
+/// How many bytes load or store `op` accesses.
+#[total]
+fn width(op: u32) -> usize {
+    if op == 0x29 || op == 0x2b || op == 0x37 || op == 0x39 {
+        8
+    } else if op == 0x28 || op == 0x2a || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x38 || op == 0x3e {
+        4
+    } else if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 || op == 0x3b || op == 0x3d {
+        2
+    } else {
+        1
+    }
+}
+
+/// The value load `op` makes of the `raw` bytes it read.
+#[total]
+fn extend(op: u32, raw: u64) -> u64 {
+    if op == 0x2c {
+        let r = raw % 0x100;
+        if r >= 0x80 { r + 0xffff_ff00 } else { r }
+    } else if op == 0x2e {
+        let r = raw % 0x1_0000;
+        if r >= 0x8000 { r + 0xffff_0000 } else { r }
+    } else if op == 0x30 {
+        let r = raw % 0x100;
+        if r >= 0x80 { r + 0xffff_ffff_ffff_ff00 } else { r }
+    } else if op == 0x32 {
+        let r = raw % 0x1_0000;
+        if r >= 0x8000 { r + 0xffff_ffff_ffff_0000 } else { r }
+    } else if op == 0x34 {
+        let r = raw % 0x1_0000_0000;
+        if r >= 0x8000_0000 { r + 0xffff_ffff_0000_0000 } else { r }
+    } else {
+        raw
+    }
+}
+
+/// The `n` bytes at `at`, little-endian. The caller has checked they are in bounds.
+#[total]
+fn read(m: &Vec<u8>, at: usize, n: usize) -> u64 {
+    if n > 8 || at > m.len() || n > m.len() - at {
+        return 0;
+    }
+    let mut v: u64 = 0;
+    let mut k: usize = n;
+    while k > 0 {
+        k -= 1;
+        v = (v % 0x100_0000_0000_0000) * 256 + m[at + k] as u64;
+    }
+    v
+}
+
+#[total]
+fn write(m: &mut Vec<u8>, at: usize, n: usize, v: u64) {
+    let len = m.len();
+    if n > 8 || at > len || n > len - at {
+        return;
+    }
+    let mut k: usize = 0;
+    let mut x = v;
+    while k < n {
+        if m.len() != len {
+            return;
+        }
+        m[at + k] = (x % 256) as u8;
+        x = x / 256;
+        k += 1;
+    }
+}
+
+#[total]
+fn mask32(x: u64) -> u64
+    ensures { result < 4294967296 }
+{
+    x % 0x1_0000_0000
+}
+
+/// The bulk memory, table and segment instructions: `0x100 + n` for 8 to 17. Each takes its
+/// operands from the top of the stack and gives the new height.
+#[total]
+fn bulk(op: u32, a: u32, b: u32, c: u32, st: &mut State, stack: &mut Vec<u64>, sp: usize, mem: &mut Mem) -> Result<usize, &'static [u8]> {
+    let ns = stack.len();
+    if sp > ns || op < 0x100 {
+        return Err(BAD);
+    }
+    let s = op - 0x100;
+    if s == 9 {
+        let d = a as usize;
+        if d < st.datas.len() {
+            st.datas[d] = Vec::new();
+        }
+        return Ok(sp);
+    }
+    if s == 13 {
+        let e = a as usize;
+        if e < st.elems.len() {
+            st.elems[e] = Vec::new();
+        }
+        return Ok(sp);
+    }
+    if s == 16 {
+        // table.size
+        let ta = a as usize;
+        if ta >= st.tables.len() || sp >= ns {
+            return Err(BAD);
+        }
+        stack[sp] = st.tables[ta].elems.len() as u64;
+        return Ok(sp + 1);
+    }
+    if s == 15 {
+        // table.grow: init n
+        if sp < 2 {
+            return Err(BAD);
+        }
+        let ta = a as usize;
+        if ta >= st.tables.len() {
+            return Err(BAD);
+        }
+        let n = mask32(stack[sp - 1]);
+        let init = stack[sp - 2];
+        let old = st.tables[ta].elems.len() as u64;
+        let limit = if st.tables[ta].has_max && (st.tables[ta].max as u64) < MAX_TABLE as u64 {
+            st.tables[ta].max as u64
+        } else {
+            MAX_TABLE as u64
+        };
+        if old > limit || n > limit - old {
+            stack[sp - 2] = 0xffff_ffff;
+        } else {
+            let mut k: u64 = 0;
+            while k < n {
+                if ta < st.tables.len() {
+                    st.tables[ta].elems.push(init);
+                }
+                k += 1;
+            }
+            stack[sp - 2] = old;
+        }
+        return Ok(sp - 1);
+    }
+    // The rest take three operands.
+    if sp < 3 {
+        return Err(BAD);
+    }
+    let n = mask32(stack[sp - 1]);
+    let y = stack[sp - 2];
+    let x = mask32(stack[sp - 3]);
+    let sp = sp - 3;
+    if s == 8 || s == 10 || s == 11 {
+        if !switch(st, mem, c) {
+            return Err(BAD);
+        }
+        let size = mem.bytes.len() as u64;
+        if s == 8 {
+            // memory.init: dest src n
+            let da = a as usize;
+            let src = mask32(y);
+            if da >= st.datas.len() {
+                return Err(BAD);
+            }
+            let have = st.datas[da].len() as u64;
+            if x > size || n > size - x || src > have || n > have - src {
+                return Err(OOB_MEMORY);
+            }
+            let mut k: u64 = 0;
+            while k < n {
+                let i = (x + k) as usize;
+                let j = (src + k) as usize;
+                if da < st.datas.len() && j < st.datas[da].len() && i < mem.bytes.len() {
+                    mem.bytes[i] = st.datas[da][j];
+                }
+                k += 1;
+            }
+        } else if s == 10 {
+            // memory.copy: dest src n
+            let src = mask32(y);
+            if x > size || n > size - x || src > size || n > size - src {
+                return Err(OOB_MEMORY);
+            }
+            if x <= src {
+                let mut k: u64 = 0;
+                while k < n {
+                    let i = (x + k) as usize;
+                    let j = (src + k) as usize;
+                    if i < mem.bytes.len() && j < mem.bytes.len() {
+                        mem.bytes[i] = mem.bytes[j];
+                    }
+                    k += 1;
+                }
+            } else {
+                let mut k: u64 = n;
+                while k > 0 {
+                    k -= 1;
+                    let i = (x + k) as usize;
+                    let j = (src + k) as usize;
+                    if i < mem.bytes.len() && j < mem.bytes.len() {
+                        mem.bytes[i] = mem.bytes[j];
+                    }
+                }
+            }
+        } else {
+            // memory.fill: dest value n
+            if x > size || n > size - x {
+                return Err(OOB_MEMORY);
+            }
+            let v = (y % 256) as u8;
+            let mut k: u64 = 0;
+            while k < n {
+                let i = (x + k) as usize;
+                if i < mem.bytes.len() {
+                    mem.bytes[i] = v;
+                }
+                k += 1;
+            }
+        }
+        return Ok(sp);
+    }
+    if s == 12 {
+        // table.init: dest src n, from segment b into table a
+        let ta = a as usize;
+        let ea = b as usize;
+        let src = mask32(y);
+        if ta >= st.tables.len() || ea >= st.elems.len() {
+            return Err(BAD);
+        }
+        let size = st.tables[ta].elems.len() as u64;
+        let have = st.elems[ea].len() as u64;
+        if x > size || n > size - x || src > have || n > have - src {
+            return Err(OOB_TABLE);
+        }
+        let mut k: u64 = 0;
+        while k < n {
+            let i = (x + k) as usize;
+            let j = (src + k) as usize;
+            if ea < st.elems.len() && j < st.elems[ea].len() {
+                let v = st.elems[ea][j];
+                if ta < st.tables.len() && i < st.tables[ta].elems.len() {
+                    st.tables[ta].elems[i] = v;
+                }
+            }
+            k += 1;
+        }
+        return Ok(sp);
+    }
+    if s == 14 {
+        // table.copy: dest src n, from table b into table a
+        let ta = a as usize;
+        let tb = b as usize;
+        let src = mask32(y);
+        if ta >= st.tables.len() || tb >= st.tables.len() {
+            return Err(BAD);
+        }
+        let size = st.tables[ta].elems.len() as u64;
+        let have = st.tables[tb].elems.len() as u64;
+        if x > size || n > size - x || src > have || n > have - src {
+            return Err(OOB_TABLE);
+        }
+        let forward = ta != tb || x <= src;
+        let mut k: u64 = 0;
+        while k < n {
+            let at = if forward { k } else { n - 1 - k };
+            let i = (x + at) as usize;
+            let j = (src + at) as usize;
+            if tb < st.tables.len() && j < st.tables[tb].elems.len() {
+                let v = st.tables[tb].elems[j];
+                if ta < st.tables.len() && i < st.tables[ta].elems.len() {
+                    st.tables[ta].elems[i] = v;
+                }
+            }
+            k += 1;
+        }
+        return Ok(sp);
+    }
+    if s == 17 {
+        // table.fill: index value n
+        let ta = a as usize;
+        if ta >= st.tables.len() {
+            return Err(BAD);
+        }
+        let size = st.tables[ta].elems.len() as u64;
+        if x > size || n > size - x {
+            return Err(OOB_TABLE);
+        }
+        let mut k: u64 = 0;
+        while k < n {
+            let i = (x + k) as usize;
+            if ta < st.tables.len() && i < st.tables[ta].elems.len() {
+                st.tables[ta].elems[i] = y;
+            }
+            k += 1;
+        }
+        return Ok(sp);
+    }
+    Err(BAD)
+}
+
+/// The loop itself. The running frame's registers live in locals here, and go back into the
+/// thread whenever the loop stops.
+#[total]
+fn go(funcs: &Vec<Func>, st: &mut State, t: &mut Thread, stack: &mut Vec<u64>, mem: &mut Mem, fuel: u64) -> Outcome {
+    let ns = stack.len();
+    let mut fid = t.func;
+    let mut f = fid as usize;
+    if f >= funcs.len() {
+        return trap(BAD);
+    }
+    let mut code = funcs[f].code.as_slice();
+    let mut pc = t.pc;
+    let mut fp = t.fp;
+    let mut base = t.base;
+    let mut sp = t.sp;
+    let mut left = fuel;
+    while left > 0 {
+        left -= 1;
+        if pc >= code.len() || code.len() - pc < STRIDE || sp > ns || ns != stack.len() || base > sp || fp > base {
+            return trap(BAD);
+        }
+        let op = code[pc];
+        let a = code[pc + 1];
+        let b = code[pc + 2];
+        let c = code[pc + 3];
+        pc += STRIDE;
+        if op == 0x20 {
+            let i = fp + a as usize;
+            if i >= base || sp >= ns {
+                return trap(BAD);
+            }
+            stack[sp] = stack[i];
+            sp += 1;
+        } else if op == 0x41 {
+            if sp >= ns {
+                return trap(EXHAUSTED);
+            }
+            stack[sp] = a as u64;
+            sp += 1;
+        } else if op >= 0x45 && op <= 0xc4 || op >= 0x100 && op <= 0x107 {
+            if num::is_binary(op) {
+                if sp < 2 {
+                    return trap(BAD);
+                }
+                let x = stack[sp - 2];
+                let y = stack[sp - 1];
+                // The commonest, done here.
+                let r = if op == 0x6a {
+                    mask32(mask32(x) + mask32(y))
+                } else if op == 0x6b {
+                    mask32(mask32(x) + 0x1_0000_0000 - mask32(y))
+                } else if op == 0x71 {
+                    x & y
+                } else if op == 0x72 {
+                    x | y
+                } else {
+                    match num::binary(op, x, y) {
+                        Ok(r) => r,
+                        Err(what) => return trap(what),
+                    }
+                };
+                stack[sp - 2] = r;
+                sp -= 1;
+            } else {
+                if sp < 1 {
+                    return trap(BAD);
+                }
+                match num::unary(op, stack[sp - 1]) {
+                    Ok(r) => stack[sp - 1] = r,
+                    Err(what) => return trap(what),
+                }
+            }
+        } else if op == 0x21 || op == 0x22 {
+            let i = fp + a as usize;
+            if i >= base || sp == 0 {
+                return trap(BAD);
+            }
+            stack[i] = stack[sp - 1];
+            if op == 0x21 {
+                sp -= 1;
+            }
+        } else if op >= 0x28 && op <= 0x35 {
+            if sp == 0 {
+                return trap(BAD);
+            }
+            if c != mem.at && !switch(st, mem, c) {
+                return trap(BAD);
+            }
+            let ea = mask32(stack[sp - 1]) + a as u64;
+            let n = width(op) as u64;
+            let size = mem.bytes.len() as u64;
+            if ea > size || n > size - ea {
+                return trap(OOB_MEMORY);
+            }
+            let raw = read(&mem.bytes, ea as usize, n as usize);
+            if sp == 0 || sp > stack.len() {
+                return trap(BAD);
+            }
+            stack[sp - 1] = extend(op, raw);
+        } else if op >= 0x36 && op <= 0x3e {
+            if sp < 2 {
+                return trap(BAD);
+            }
+            if c != mem.at && !switch(st, mem, c) {
+                return trap(BAD);
+            }
+            let v = stack[sp - 1];
+            let ea = mask32(stack[sp - 2]) + a as u64;
+            sp -= 2;
+            let n = width(op) as u64;
+            let size = mem.bytes.len() as u64;
+            if ea > size || n > size - ea {
+                return trap(OOB_MEMORY);
+            }
+            write(&mut mem.bytes, ea as usize, n as usize, v);
+        } else if op == 0x0c || op == 0x0d || op == 0x0e {
+            let mut taken = true;
+            let mut target = a;
+            let mut height = b;
+            let mut arity = c;
+            if op == 0x0d {
+                if sp == 0 {
+                    return trap(BAD);
+                }
+                sp -= 1;
+                taken = stack[sp] != 0;
+            } else if op == 0x0e {
+                if sp == 0 {
+                    return trap(BAD);
+                }
+                sp -= 1;
+                let i = stack[sp];
+                let k = if i < a as u64 { i as usize } else { a as usize };
+                let e = pc + k * STRIDE;
+                if e >= code.len() || code.len() - e < STRIDE || code[e] != ENTRY {
+                    return trap(BAD);
+                }
+                target = code[e + 1];
+                height = code[e + 2];
+                arity = code[e + 3];
+            }
+            if taken {
+                let h = base + height as usize;
+                let n = arity as usize;
+                if n > sp || h > sp - n {
+                    return trap(BAD);
+                }
+                let mut k: usize = 0;
+                while k < n {
+                    let from = sp - n + k;
+                    let to = h + k;
+                    if from < stack.len() && to < stack.len() {
+                        stack[to] = stack[from];
+                    }
+                    k += 1;
+                }
+                sp = h + n;
+                pc = target as usize;
+            }
+        } else if op == 0x04 {
+            if sp == 0 {
+                return trap(BAD);
+            }
+            sp -= 1;
+            if stack[sp] == 0 {
+                pc = a as usize;
+            }
+        } else if op == 0x10 || op == 0x11 || op == 0x0f {
+            if op == 0x0f {
+                // Return: the results go where the frame's locals began.
+                let n = funcs[f].results;
+                if n > sp || fp > sp - n {
+                    return trap(BAD);
+                }
+                let mut k: usize = 0;
+                while k < n {
+                    let from = sp - n + k;
+                    let to = fp + k;
+                    if from < stack.len() && to < stack.len() {
+                        stack[to] = stack[from];
+                    }
+                    k += 1;
+                }
+                sp = fp + n;
+                match t.frames.pop() {
+                    Some(caller) => {
+                        fid = caller.func;
+                        f = fid as usize;
+                        if f >= funcs.len() {
+                            return trap(BAD);
+                        }
+                        code = funcs[f].code.as_slice();
+                        pc = caller.pc;
+                        fp = caller.fp;
+                        base = caller.base;
+                    }
+                    None => {
+                        t.sp = sp;
+                        t.func = NONE;
+                        return outcome(RETURNED, b"");
+                    }
+                }
+            } else {
+                let mut callee = a;
+                if op == 0x11 {
+                    // call_indirect: a is the type, b the table.
+                    if sp == 0 {
+                        return trap(BAD);
+                    }
+                    sp -= 1;
+                    let i = mask32(stack[sp]);
+                    let ta = b as usize;
+                    if ta >= st.tables.len() {
+                        return trap(BAD);
+                    }
+                    if i >= st.tables[ta].elems.len() as u64 {
+                        return trap(b"undefined element");
+                    }
+                    let r = st.tables[ta].elems[i as usize];
+                    if r == 0 || r > 0xffff_ffff {
+                        return trap(b"uninitialized element");
+                    }
+                    callee = (r - 1) as u32;
+                    let ci = callee as usize;
+                    if ci >= funcs.len() || funcs[ci].ty != a {
+                        return trap(b"indirect call type mismatch");
+                    }
+                }
+                let ci = callee as usize;
+                if ci >= funcs.len() {
+                    return trap(BAD);
+                }
+                let g = &funcs[ci];
+                if sp < base || g.params > sp - base {
+                    return trap(BAD);
+                }
+                if g.host != NONE {
+                    t.func = fid;
+                    t.pc = pc;
+                    t.fp = fp;
+                    t.base = base;
+                    t.sp = sp;
+                    return Outcome { how: HOST_CALL, what: b"", func: callee };
+                }
+                if t.frames.len() >= MAX_FRAMES {
+                    return trap(EXHAUSTED);
+                }
+                let nfp = sp - g.params;
+                if g.locals < g.params || g.locals > ns || nfp > ns - g.locals {
+                    return trap(EXHAUSTED);
+                }
+                let nbase = nfp + g.locals;
+                let mut k = sp;
+                while k < nbase {
+                    if k < stack.len() {
+                        stack[k] = 0;
+                    }
+                    k += 1;
+                }
+                t.frames.push(Frame { func: fid, pc, fp, base });
+                fid = callee;
+                f = ci;
+                code = g.code.as_slice();
+                pc = 0;
+                fp = nfp;
+                base = nbase;
+                sp = nbase;
+            }
+        } else if op == 0x42 {
+            if sp >= ns {
+                return trap(EXHAUSTED);
+            }
+            stack[sp] = a as u64 + b as u64 * 0x1_0000_0000;
+            sp += 1;
+        } else if op == 0x1a {
+            if sp <= base {
+                return trap(BAD);
+            }
+            sp -= 1;
+        } else if op == 0x1b {
+            if sp < 3 {
+                return trap(BAD);
+            }
+            if stack[sp - 1] == 0 {
+                stack[sp - 3] = stack[sp - 2];
+            }
+            sp -= 2;
+        } else if op == 0x23 {
+            let g = a as usize;
+            if g >= st.globals.len() || sp >= ns {
+                return trap(BAD);
+            }
+            stack[sp] = st.globals[g].value;
+            sp += 1;
+        } else if op == 0x24 {
+            let g = a as usize;
+            if g >= st.globals.len() || sp == 0 {
+                return trap(BAD);
+            }
+            sp -= 1;
+            st.globals[g].value = stack[sp];
+        } else if op == 0x25 || op == 0x26 {
+            let ta = a as usize;
+            if ta >= st.tables.len() || sp == 0 {
+                return trap(BAD);
+            }
+            if op == 0x25 {
+                let i = mask32(stack[sp - 1]);
+                if i >= st.tables[ta].elems.len() as u64 {
+                    return trap(OOB_TABLE);
+                }
+                stack[sp - 1] = st.tables[ta].elems[i as usize];
+            } else {
+                if sp < 2 {
+                    return trap(BAD);
+                }
+                let v = stack[sp - 1];
+                let i = mask32(stack[sp - 2]);
+                sp -= 2;
+                if i >= st.tables[ta].elems.len() as u64 {
+                    return trap(OOB_TABLE);
+                }
+                st.tables[ta].elems[i as usize] = v;
+            }
+        } else if op == 0x3f || op == 0x40 {
+            if c != mem.at && !switch(st, mem, c) {
+                return trap(BAD);
+            }
+            let pages = (mem.bytes.len() / PAGE) as u64;
+            if op == 0x3f {
+                if sp >= ns {
+                    return trap(EXHAUSTED);
+                }
+                stack[sp] = pages;
+                sp += 1;
+            } else {
+                if sp == 0 {
+                    return trap(BAD);
+                }
+                let n = mask32(stack[sp - 1]);
+                let ma = c as usize;
+                if ma >= st.mems.len() {
+                    return trap(BAD);
+                }
+                let limit = if st.mems[ma].has_max && st.mems[ma].max < MAX_PAGES { st.mems[ma].max as u64 } else { MAX_PAGES as u64 };
+                if pages > limit || n > limit - pages {
+                    stack[sp - 1] = 0xffff_ffff;
+                } else {
+                    let size = (pages + n) as usize * PAGE;
+                    mem.bytes.resize(size, 0);
+                    if sp == 0 || sp > stack.len() {
+                        return trap(BAD);
+                    }
+                    stack[sp - 1] = pages;
+                }
+            }
+        } else if op >= 0x108 && op <= 0x111 {
+            match bulk(op, a, b, c, st, stack, sp, mem) {
+                Ok(n) => sp = n,
+                Err(what) => return trap(what),
+            }
+        } else if op == 0x00 {
+            return trap(b"unreachable");
+        } else {
+            return trap(BAD);
+        }
+    }
+    t.func = fid;
+    t.pc = pc;
+    t.fp = fp;
+    t.base = base;
+    t.sp = sp;
+    outcome(OUT_OF_FUEL, b"")
+}

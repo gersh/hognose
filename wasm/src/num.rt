@@ -1,0 +1,572 @@
+//! The numeric instructions, on values as bits: an i32 or f32 in the low 32 bits of a u64.
+//!
+//! Integers are done with wrapping arithmetic on the bits. Floats go through `MaybeNan`, whose
+//! arithmetic has no precondition; a NaN result is always the canonical NaN, which WebAssembly
+//! allows for every arithmetic instruction. The instructions that only move bits (abs, neg,
+//! copysign, the reinterprets) stay on the bits, so they keep a NaN's payload, as they must.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+pub const DIV_ZERO: &'static [u8] = b"integer divide by zero";
+pub const OVERFLOW: &'static [u8] = b"integer overflow";
+pub const BAD_CONVERSION: &'static [u8] = b"invalid conversion to integer";
+
+const SIGN32: u32 = 0x8000_0000;
+const SIGN64: u64 = 0x8000_0000_0000_0000;
+const NAN32: u64 = 0x7fc0_0000;
+const NAN64: u64 = 0x7ff8_0000_0000_0000;
+
+#[total]
+pub fn lo(x: u64) -> u32 {
+    let v = x % 0x1_0000_0000;
+    if v > 0xffff_ffff {
+        return 0;
+    }
+    v as u32
+}
+
+#[total]
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+#[total]
+fn neg32(x: u32) -> bool {
+    x >= SIGN32
+}
+
+#[total]
+fn neg64(x: u64) -> bool {
+    x >= SIGN64
+}
+
+#[total]
+fn shr_s32(x: u32, by: u64) -> u32 {
+    let s = by % 32;
+    if neg32(x) { !((!x) >> s) } else { x >> s }
+}
+
+#[total]
+fn shr_s64(x: u64, by: u64) -> u64 {
+    let s = by % 64;
+    if neg64(x) { !((!x) >> s) } else { x >> s }
+}
+
+#[total]
+fn mag32(x: u32) -> u32 {
+    if neg32(x) { 0u32.wrapping_sub(x) } else { x }
+}
+
+#[total]
+fn mag64(x: u64) -> u64 {
+    if neg64(x) { 0u64.wrapping_sub(x) } else { x }
+}
+
+#[total]
+fn i32_binary(op: u32, x: u32, y: u32) -> Result<u64, &'static [u8]> {
+    let s = (y % 32) as u64;
+    let r: u32 = match op {
+        0x6a => x.wrapping_add(y),
+        0x6b => x.wrapping_sub(y),
+        0x6c => x.wrapping_mul(y),
+        0x6d | 0x6f => {
+            if y == 0 {
+                return Err(DIV_ZERO);
+            }
+            let (mx, my) = (mag32(x), mag32(y));
+            if my == 0 {
+                return Err(DIV_ZERO);
+            }
+            if op == 0x6d {
+                if x == SIGN32 && y == 0xffff_ffff {
+                    return Err(OVERFLOW);
+                }
+                let q = mx / my;
+                if neg32(x) != neg32(y) { 0u32.wrapping_sub(q) } else { q }
+            } else {
+                let r = mx % my;
+                if neg32(x) { 0u32.wrapping_sub(r) } else { r }
+            }
+        }
+        0x6e => {
+            if y == 0 {
+                return Err(DIV_ZERO);
+            }
+            x / y
+        }
+        0x70 => {
+            if y == 0 {
+                return Err(DIV_ZERO);
+            }
+            x % y
+        }
+        0x71 => x & y,
+        0x72 => x | y,
+        0x73 => x ^ y,
+        0x74 => x << s,
+        0x75 => shr_s32(x, s),
+        0x76 => x >> s,
+        0x77 => x.rotate_left(y % 32),
+        _ => x.rotate_right(y % 32),
+    };
+    Ok(r as u64)
+}
+
+#[total]
+fn i64_binary(op: u32, x: u64, y: u64) -> Result<u64, &'static [u8]> {
+    let s = y % 64;
+    let r: u64 = match op {
+        0x7c => x.wrapping_add(y),
+        0x7d => x.wrapping_sub(y),
+        0x7e => x.wrapping_mul(y),
+        0x7f | 0x81 => {
+            if y == 0 {
+                return Err(DIV_ZERO);
+            }
+            let (mx, my) = (mag64(x), mag64(y));
+            if my == 0 {
+                return Err(DIV_ZERO);
+            }
+            if op == 0x7f {
+                if x == SIGN64 && y == 0xffff_ffff_ffff_ffff {
+                    return Err(OVERFLOW);
+                }
+                let q = mx / my;
+                if neg64(x) != neg64(y) { 0u64.wrapping_sub(q) } else { q }
+            } else {
+                let r = mx % my;
+                if neg64(x) { 0u64.wrapping_sub(r) } else { r }
+            }
+        }
+        0x80 => {
+            if y == 0 {
+                return Err(DIV_ZERO);
+            }
+            x / y
+        }
+        0x82 => {
+            if y == 0 {
+                return Err(DIV_ZERO);
+            }
+            x % y
+        }
+        0x83 => x & y,
+        0x84 => x | y,
+        0x85 => x ^ y,
+        0x86 => x << s,
+        0x87 => shr_s64(x, s),
+        0x88 => x >> s,
+        0x89 => x.rotate_left((y % 64) as u32),
+        _ => x.rotate_right((y % 64) as u32),
+    };
+    Ok(r)
+}
+
+#[total]
+fn i32_compare(op: u32, x: u32, y: u32) -> bool {
+    let (sx, sy) = (x ^ SIGN32, y ^ SIGN32);
+    match op {
+        0x46 => x == y,
+        0x47 => x != y,
+        0x48 => sx < sy,
+        0x49 => x < y,
+        0x4a => sx > sy,
+        0x4b => x > y,
+        0x4c => sx <= sy,
+        0x4d => x <= y,
+        0x4e => sx >= sy,
+        _ => x >= y,
+    }
+}
+
+#[total]
+fn i64_compare(op: u32, x: u64, y: u64) -> bool {
+    let (sx, sy) = (x ^ SIGN64, y ^ SIGN64);
+    match op {
+        0x51 => x == y,
+        0x52 => x != y,
+        0x53 => sx < sy,
+        0x54 => x < y,
+        0x55 => sx > sy,
+        0x56 => x > y,
+        0x57 => sx <= sy,
+        0x58 => x <= y,
+        0x59 => sx >= sy,
+        _ => x >= y,
+    }
+}
+
+#[total]
+fn f32_of(x: u64) -> MaybeNan<f32> {
+    MaybeNan::<f32>::new(f32::from_bits(lo(x)))
+}
+
+#[total]
+fn f64_of(x: u64) -> MaybeNan<f64> {
+    MaybeNan::<f64>::new(f64::from_bits(x))
+}
+
+#[total]
+fn bits32(v: MaybeNan<f32>) -> u64 {
+    if v.is_nan() {
+        return NAN32;
+    }
+    v.to_bits() as u64
+}
+
+#[total]
+fn bits64(v: MaybeNan<f64>) -> u64 {
+    if v.is_nan() {
+        return NAN64;
+    }
+    v.to_bits()
+}
+
+/// WebAssembly's min and max: a NaN wins, and -0 is less than +0.
+#[total]
+fn pick64(min: bool, x: u64, y: u64) -> u64 {
+    let (a, b) = (f64_of(x), f64_of(y));
+    if a.is_nan() || b.is_nan() {
+        return NAN64;
+    }
+    if a == b {
+        // Equal, so the same but for the sign of a zero.
+        return if min { x | y } else { x & y };
+    }
+    if (a < b) == min { x } else { y }
+}
+
+#[total]
+fn pick32(min: bool, x: u64, y: u64) -> u64 {
+    let (a, b) = (f32_of(x), f32_of(y));
+    if a.is_nan() || b.is_nan() {
+        return NAN32;
+    }
+    if a == b {
+        return if min { x | y } else { x & y };
+    }
+    if (a < b) == min { x } else { y }
+}
+
+#[total]
+fn f32_binary(op: u32, x: u64, y: u64) -> u64 {
+    let (a, b) = (f32_of(x), f32_of(y));
+    match op {
+        0x92 => bits32(a + b),
+        0x93 => bits32(a - b),
+        0x94 => bits32(a * b),
+        0x95 => bits32(a / b),
+        0x96 => pick32(true, x, y),
+        0x97 => pick32(false, x, y),
+        _ => (x & 0x7fff_ffff) | (y & 0x8000_0000),
+    }
+}
+
+#[total]
+fn f64_binary(op: u32, x: u64, y: u64) -> u64 {
+    let (a, b) = (f64_of(x), f64_of(y));
+    match op {
+        0xa0 => bits64(a + b),
+        0xa1 => bits64(a - b),
+        0xa2 => bits64(a * b),
+        0xa3 => bits64(a / b),
+        0xa4 => pick64(true, x, y),
+        0xa5 => pick64(false, x, y),
+        _ => (x & 0x7fff_ffff_ffff_ffff) | (y & SIGN64),
+    }
+}
+
+#[total]
+fn f32_compare(op: u32, x: u64, y: u64) -> bool {
+    let (a, b) = (f32_of(x), f32_of(y));
+    match op {
+        0x5b => a == b,
+        0x5c => a != b,
+        0x5d => a < b,
+        0x5e => a > b,
+        0x5f => a <= b,
+        _ => a >= b,
+    }
+}
+
+#[total]
+fn f64_compare(op: u32, x: u64, y: u64) -> bool {
+    let (a, b) = (f64_of(x), f64_of(y));
+    match op {
+        0x61 => a == b,
+        0x62 => a != b,
+        0x63 => a < b,
+        0x64 => a > b,
+        0x65 => a <= b,
+        _ => a >= b,
+    }
+}
+
+/// Round to the nearest integer, ties to even.
+#[total]
+fn nearest64(a: MaybeNan<f64>) -> MaybeNan<f64> {
+    let t = a.trunc();
+    let d = (a - t).abs();
+    let half: MaybeNan<f64> = 0.5;
+    if d != half {
+        return a.round();
+    }
+    let two: MaybeNan<f64> = 2.0;
+    let one: MaybeNan<f64> = 1.0;
+    if (t / two).trunc() * two == t {
+        t
+    } else if a < t {
+        t - one
+    } else {
+        t + one
+    }
+}
+
+#[total]
+fn nearest32(a: MaybeNan<f32>) -> MaybeNan<f32> {
+    let t = a.trunc();
+    let d = (a - t).abs();
+    let half: MaybeNan<f32> = 0.5;
+    if d != half {
+        return a.round();
+    }
+    let two: MaybeNan<f32> = 2.0;
+    let one: MaybeNan<f32> = 1.0;
+    if (t / two).trunc() * two == t {
+        t
+    } else if a < t {
+        t - one
+    } else {
+        t + one
+    }
+}
+
+#[total]
+fn f32_unary(op: u32, x: u64) -> u64 {
+    let a = f32_of(x);
+    match op {
+        0x8b => x & 0x7fff_ffff,
+        0x8c => x ^ 0x8000_0000,
+        0x8d => bits32(a.ceil()),
+        0x8e => bits32(a.floor()),
+        0x8f => bits32(a.trunc()),
+        0x90 => bits32(nearest32(a)),
+        _ => bits32(a.sqrt()),
+    }
+}
+
+#[total]
+fn f64_unary(op: u32, x: u64) -> u64 {
+    let a = f64_of(x);
+    match op {
+        0x99 => x & 0x7fff_ffff_ffff_ffff,
+        0x9a => x ^ SIGN64,
+        0x9b => bits64(a.ceil()),
+        0x9c => bits64(a.floor()),
+        0x9d => bits64(a.trunc()),
+        0x9e => bits64(nearest64(a)),
+        _ => bits64(a.sqrt()),
+    }
+}
+
+/// An i32's bits, as the integer they mean.
+#[total]
+fn signed32(x: u64) -> i128 {
+    let v = lo(x) as i128;
+    if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }
+}
+
+#[total]
+fn signed64(x: u64) -> i128 {
+    let v = x as i128;
+    if x >= SIGN64 { v - 0x1_0000_0000_0000_0000 } else { v }
+}
+
+/// A float, already promoted to f64 (exactly), truncated to an integer in `low..high`
+/// (exclusive): the trapping conversions.
+#[total]
+fn truncate(a: MaybeNan<f64>, low: MaybeNan<f64>, high: MaybeNan<f64>) -> Result<i128, &'static [u8]> {
+    if a.is_nan() {
+        return Err(BAD_CONVERSION);
+    }
+    let t = a.trunc();
+    if !(t > low && t < high) {
+        return Err(OVERFLOW);
+    }
+    let r: i128 = t.cast();
+    Ok(r)
+}
+
+/// An integer's bits: `width` 32 or 64.
+#[total]
+fn wrap(v: i128, width: u32) -> u64 {
+    let m: i128 = if width == 32 { 0x1_0000_0000 } else { 0x1_0000_0000_0000_0000 };
+    let r = ((v % m) + m) % m;
+    if r < 0 || r > 0xffff_ffff_ffff_ffff {
+        return 0;
+    }
+    r as u64
+}
+
+#[total]
+fn convert(op: u32, x: u64) -> Result<u64, &'static [u8]> {
+    // The source as an f64, for the conversions to integers: f32 to f64 is exact.
+    let from32: MaybeNan<f64> = f32_of(x).cast();
+    let wide = if op == 0xa8 || op == 0xa9 || op == 0xae || op == 0xaf { from32 } else { f64_of(x) };
+    let s32_low: MaybeNan<f64> = -2147483649.0;
+    let s32_high: MaybeNan<f64> = 2147483648.0;
+    let u_low: MaybeNan<f64> = -1.0;
+    let u32_high: MaybeNan<f64> = 4294967296.0;
+    let s64_low: MaybeNan<f64> = -9223372036854777856.0;
+    let s64_high: MaybeNan<f64> = 9223372036854775808.0;
+    let u64_high: MaybeNan<f64> = 18446744073709551616.0;
+    let r: u64 = match op {
+        0xa7 => lo(x) as u64,
+        0xa8 | 0xaa => wrap(truncate(wide, s32_low, s32_high)?, 32),
+        0xa9 | 0xab => wrap(truncate(wide, u_low, u32_high)?, 32),
+        0xac => wrap(signed32(x), 64),
+        0xad => lo(x) as u64,
+        0xae | 0xb0 => wrap(truncate(wide, s64_low, s64_high)?, 64),
+        0xaf | 0xb1 => wrap(truncate(wide, u_low, u64_high)?, 64),
+        0xb2 => {
+            let v: MaybeNan<f32> = signed32(x).cast();
+            bits32(v)
+        }
+        0xb3 => {
+            let v: MaybeNan<f32> = lo(x).cast();
+            bits32(v)
+        }
+        0xb4 => {
+            let v: MaybeNan<f32> = signed64(x).cast();
+            bits32(v)
+        }
+        0xb5 => {
+            let v: MaybeNan<f32> = x.cast();
+            bits32(v)
+        }
+        0xb6 => {
+            let v: MaybeNan<f32> = f64_of(x).cast();
+            bits32(v)
+        }
+        0xb7 => {
+            let v: MaybeNan<f64> = signed32(x).cast();
+            bits64(v)
+        }
+        0xb8 => {
+            let v: MaybeNan<f64> = lo(x).cast();
+            bits64(v)
+        }
+        0xb9 => {
+            let v: MaybeNan<f64> = signed64(x).cast();
+            bits64(v)
+        }
+        0xba => {
+            let v: MaybeNan<f64> = x.cast();
+            bits64(v)
+        }
+        0xbb => bits64(from32),
+        // The reinterprets: the same bits.
+        0xbc | 0xbe => lo(x) as u64,
+        0xbd | 0xbf => x,
+        0xc0 => {
+            let b = x % 0x100;
+            if b >= 0x80 { b | 0xffff_ff00 } else { b }
+        }
+        0xc1 => {
+            let b = x % 0x1_0000;
+            if b >= 0x8000 { b | 0xffff_0000 } else { b }
+        }
+        0xc2 => {
+            let b = x % 0x100;
+            if b >= 0x80 { b | 0xffff_ffff_ffff_ff00 } else { b }
+        }
+        0xc3 => {
+            let b = x % 0x1_0000;
+            if b >= 0x8000 { b | 0xffff_ffff_ffff_0000 } else { b }
+        }
+        _ => wrap(signed32(x), 64),
+    };
+    Ok(r)
+}
+
+/// The saturating truncations, 0xfc 0 to 7: a NaN gives 0, and the ends of the range stop it.
+#[total]
+fn saturate(sub: u32, x: u64) -> u64 {
+    let a: MaybeNan<f64> = if sub % 4 < 2 { f32_of(x).cast() } else { f64_of(x) };
+    let signed = sub % 2 == 0;
+    if sub < 4 {
+        if signed {
+            let v: i32 = a.cast();
+            wrap(v as i128, 32)
+        } else {
+            let v: u32 = a.cast();
+            v as u64
+        }
+    } else if signed {
+        let v: i64 = a.cast();
+        wrap(v as i128, 64)
+    } else {
+        let v: u64 = a.cast();
+        v
+    }
+}
+
+/// A numeric instruction of one operand: `op` is its opcode, or 0x100 + n for 0xfc n.
+#[total]
+pub fn unary(op: u32, x: u64) -> Result<u64, &'static [u8]> {
+    if op == 0x45 {
+        Ok(flag(lo(x) == 0))
+    } else if op == 0x50 {
+        Ok(flag(x == 0))
+    } else if op == 0x67 {
+        Ok(lo(x).leading_zeros() as u64)
+    } else if op == 0x68 {
+        Ok(lo(x).trailing_zeros() as u64)
+    } else if op == 0x69 {
+        Ok(lo(x).count_ones() as u64)
+    } else if op == 0x79 {
+        Ok(x.leading_zeros() as u64)
+    } else if op == 0x7a {
+        Ok(x.trailing_zeros() as u64)
+    } else if op == 0x7b {
+        Ok(x.count_ones() as u64)
+    } else if op >= 0x8b && op <= 0x91 {
+        Ok(f32_unary(op, x))
+    } else if op >= 0x99 && op <= 0x9f {
+        Ok(f64_unary(op, x))
+    } else if op >= 0x100 && op <= 0x107 {
+        Ok(saturate(op - 0x100, x))
+    } else {
+        convert(op, x)
+    }
+}
+
+/// A numeric instruction of two operands.
+#[total]
+pub fn binary(op: u32, x: u64, y: u64) -> Result<u64, &'static [u8]> {
+    if op >= 0x46 && op <= 0x4f {
+        Ok(flag(i32_compare(op, lo(x), lo(y))))
+    } else if op >= 0x51 && op <= 0x5a {
+        Ok(flag(i64_compare(op, x, y)))
+    } else if op >= 0x5b && op <= 0x60 {
+        Ok(flag(f32_compare(op, x, y)))
+    } else if op >= 0x61 && op <= 0x66 {
+        Ok(flag(f64_compare(op, x, y)))
+    } else if op >= 0x6a && op <= 0x78 {
+        i32_binary(op, lo(x), lo(y))
+    } else if op >= 0x7c && op <= 0x8a {
+        i64_binary(op, x, y)
+    } else if op >= 0x92 && op <= 0x98 {
+        Ok(f32_binary(op, x, y))
+    } else {
+        Ok(f64_binary(op, x, y))
+    }
+}
+
+/// Whether numeric `op` takes two operands (else one).
+#[total]
+pub fn is_binary(op: u32) -> bool {
+    (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x66) || (op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a)
+        || (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6)
+}

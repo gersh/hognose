@@ -1,0 +1,395 @@
+//! `wasmspec < script` runs a script of WebAssembly modules and calls, for the specification's
+//! tests (tests/run_wasm_spec.py writes the scripts from the `.wast` files). Each line is one
+//! command, with names and module bytes in hex:
+//!
+//! - `module NAME HEX`: decode, link and instantiate a module, then run its start function.
+//!   NAME is `-` for none. Prints `ok`, or `malformed: ...`, `invalid: ...`, `unlinkable: ...`,
+//!   `trap: ...` or `exhausted`.
+//! - `register NAME MODULE`: makes module MODULE (`-` for the last one) importable as NAME.
+//! - `invoke MODULE FIELD ARG...`: calls an exported function; each ARG is a value's bits in hex.
+//!   Prints `ok` and the results' bits, or `trap: ...` or `exhausted`.
+//! - `get MODULE FIELD`: prints `ok` and an exported global's bits.
+//!
+//! The module "spectest" is always there, as the tests expect.
+
+#![never_panics]
+
+use wasm::decode;
+use wasm::exec::{self, HOST_CALL, OUT_OF_FUEL, RETURNED, Thread};
+use wasm::module::{F32, F64, FUNCREF, I32, I64, KIND_FUNC, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE};
+use wasm::runtime::{self, ExportInst, Extern, Instance, NONE, Store};
+
+ghost { from Rattle.cli.specs.Filter use Exits, OnCourse };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+
+const FUEL: u64 = 20_000_000_000;
+
+fn main() -> u8
+    always io { Own (OnCourse specs.Anything) io.log }
+    ensures io { Exits (λ input output. (result ≡ 0) × specs.Anything input output) (all_calls io.log) result }
+{
+    let Some(input) = cli::read_input() else {
+        return cli::CALL_FAILED
+    };
+    cli::write_output(&run(&input))
+}
+
+#[derive(Drop)]
+struct Named {
+    name: Vec<u8>,
+    instance: u32,
+}
+
+#[derive(Drop)]
+struct World {
+    store: Store,
+    thread: Thread,
+    /// Modules by the names the script gave them.
+    modules: Vec<Named>,
+    /// Modules by the names they can be imported as.
+    registered: Vec<Named>,
+    last: u32,
+}
+
+#[total]
+fn hex_digit(c: u8) -> Option<u64> {
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u64)
+    } else if c >= b'a' && c <= b'f' {
+        Some((c - b'a') as u64 + 10)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn hex_bytes(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() && s.len() - i >= 2 {
+        let hi = hex_digit(s[i])? % 16;
+        let lo = hex_digit(s[i + 1])? % 16;
+        out.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+#[total]
+fn hex_value(s: &[u8]) -> Option<u64> {
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < s.len() && i < 16 {
+        v = (v % 0x1000_0000_0000_0000) * 16 + hex_digit(s[i])? % 16;
+        i += 1;
+    }
+    Some(v)
+}
+
+#[total]
+fn push_hex(out: &mut Vec<u8>, v: u64) {
+    let digits = b"0123456789abcdef";
+    let mut k: u64 = 16;
+    let mut started = false;
+    while k > 0 {
+        k -= 1;
+        let d = ((v >> (4 * k)) % 16) as usize;
+        if d != 0 || started || k == 0 {
+            started = true;
+            if d < digits.len() {
+                out.push(digits[d]);
+            }
+        }
+    }
+}
+
+/// The words of a line, split at spaces.
+#[total]
+fn words(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < line.len() {
+        if line[i] == b' ' {
+            if word.len() > 0 {
+                out.push(word);
+                word = Vec::new();
+            }
+        } else {
+            word.push(line[i]);
+        }
+        i += 1;
+    }
+    if word.len() > 0 {
+        out.push(word);
+    }
+    out
+}
+
+#[total]
+fn find(list: &Vec<Named>, name: &[u8]) -> Option<u32> {
+    let mut k = list.len();
+    while k > 0 {
+        k -= 1;
+        if list[k].name.as_slice() == name {
+            return Some(list[k].instance);
+        }
+    }
+    None
+}
+
+#[total]
+fn export_of(inst: &mut Instance, name: &[u8], kind: u8, addr: u32) {
+    inst.exports.push(ExportInst { name: name.to_vec(), kind, addr });
+}
+
+/// The "spectest" module the tests import from.
+#[total]
+fn spectest(store: &mut Store) -> u32 {
+    let mut inst = Instance {
+        funcs: Vec::new(),
+        tables: Vec::new(),
+        mems: Vec::new(),
+        globals: Vec::new(),
+        elems: Vec::new(),
+        datas: Vec::new(),
+        exports: Vec::new(),
+    };
+    let f = runtime::add_host(store, Vec::new(), Vec::new(), 0);
+    export_of(&mut inst, b"print", KIND_FUNC, f);
+    let f = runtime::add_host(store, vec![I32], Vec::new(), 0);
+    export_of(&mut inst, b"print_i32", KIND_FUNC, f);
+    let f = runtime::add_host(store, vec![I64], Vec::new(), 0);
+    export_of(&mut inst, b"print_i64", KIND_FUNC, f);
+    let f = runtime::add_host(store, vec![F32], Vec::new(), 0);
+    export_of(&mut inst, b"print_f32", KIND_FUNC, f);
+    let f = runtime::add_host(store, vec![F64], Vec::new(), 0);
+    export_of(&mut inst, b"print_f64", KIND_FUNC, f);
+    let f = runtime::add_host(store, vec![I32, F32], Vec::new(), 0);
+    export_of(&mut inst, b"print_i32_f32", KIND_FUNC, f);
+    let f = runtime::add_host(store, vec![F64, F64], Vec::new(), 0);
+    export_of(&mut inst, b"print_f64_f64", KIND_FUNC, f);
+    let g = runtime::add_global(store, I32, false, 666);
+    export_of(&mut inst, b"global_i32", KIND_GLOBAL, g);
+    let g = runtime::add_global(store, I64, false, 666);
+    export_of(&mut inst, b"global_i64", KIND_GLOBAL, g);
+    // 666.6
+    let g = runtime::add_global(store, F32, false, 0x4426_a666);
+    export_of(&mut inst, b"global_f32", KIND_GLOBAL, g);
+    let g = runtime::add_global(store, F64, false, 0x4084_d4cc_cccc_cccd);
+    export_of(&mut inst, b"global_f64", KIND_GLOBAL, g);
+    let t = runtime::add_table(store, FUNCREF, 10, 20, true);
+    export_of(&mut inst, b"table", KIND_TABLE, t);
+    let m = runtime::add_memory(store, 1, 2, true);
+    export_of(&mut inst, b"memory", KIND_MEMORY, m);
+    store.instances.push(inst);
+    if store.instances.len() > 0xffff_0000 { 0 } else { (store.instances.len() - 1) as u32 }
+}
+
+/// Runs the thread to the end, answering host calls; pushes the outcome to `out`.
+#[total]
+fn finish(w: &mut World, results: usize, out: &mut Vec<u8>) {
+    let mut rounds: u32 = 0;
+    while rounds < 1_000_000 {
+        rounds += 1;
+        let r = exec::run(&mut w.store, &mut w.thread, FUEL);
+        if r.how == HOST_CALL {
+            let f = r.func as usize;
+            let params = if f < w.store.funcs.len() { w.store.funcs[f].params } else { 0 };
+            if !exec::finish_host(&mut w.thread, params, &[]) {
+                out.extend_from_slice(b"trap: host");
+                return;
+            }
+        } else if r.how == RETURNED {
+            out.extend_from_slice(b"ok");
+            let sp = w.thread.sp;
+            if results <= sp && sp <= w.thread.stack.len() {
+                let mut k = sp - results;
+                while k < sp {
+                    out.push(b' ');
+                    push_hex(out, w.thread.stack[k]);
+                    k += 1;
+                }
+            }
+            return;
+        } else if r.how == OUT_OF_FUEL {
+            out.extend_from_slice(b"fuel");
+            return;
+        } else if r.what == exec::EXHAUSTED {
+            out.extend_from_slice(b"exhausted");
+            return;
+        } else {
+            out.extend_from_slice(b"trap: ");
+            out.extend_from_slice(r.what);
+            return;
+        }
+    }
+    out.extend_from_slice(b"fuel");
+}
+
+/// Calls function `f`: a host function answers nothing.
+#[total]
+fn call(w: &mut World, f: u32, args: &[u64], out: &mut Vec<u8>) {
+    let fi = f as usize;
+    if fi >= w.store.funcs.len() {
+        out.extend_from_slice(b"error: no function");
+        return;
+    }
+    let results = w.store.funcs[fi].results;
+    if w.store.funcs[fi].host != NONE {
+        out.extend_from_slice(b"ok");
+        return;
+    }
+    w.thread.func = NONE;
+    if !exec::start(&w.store, &mut w.thread, f, args) {
+        out.extend_from_slice(b"error: bad call");
+        return;
+    }
+    finish(w, results, out);
+}
+
+#[total]
+fn instance_of(w: &World, name: &[u8]) -> Option<u32> {
+    if name == b"-" {
+        if w.last == NONE { None } else { Some(w.last) }
+    } else {
+        find(&w.modules, name)
+    }
+}
+
+#[total]
+fn load_module(w: &mut World, name: &[u8], bytes: &[u8], out: &mut Vec<u8>) {
+    let m = match decode(bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            out.extend_from_slice(if e.kind == wasm::MALFORMED { b"malformed: " } else { b"invalid: " });
+            out.extend_from_slice(e.what);
+            return;
+        }
+    };
+    let mut imports: Vec<Extern> = Vec::new();
+    let mut i: usize = 0;
+    while i < m.imports.len() {
+        let im = m.imports[i];
+        let mut addr: Option<u32> = None;
+        if im.module.start <= im.module.end && im.module.end <= bytes.len() && im.name.start <= im.name.end && im.name.end <= bytes.len() {
+            let mname = &bytes[im.module.start..im.module.end];
+            let field = &bytes[im.name.start..im.name.end];
+            if let Some(inst) = find(&w.registered, mname) {
+                addr = runtime::export(&w.store, inst, field, im.kind);
+            }
+        }
+        match addr {
+            Some(a) => imports.push(Extern { kind: im.kind, addr: a }),
+            None => {
+                out.extend_from_slice(b"unlinkable: unknown import");
+                return;
+            }
+        }
+        i += 1;
+    }
+    match runtime::instantiate(&mut w.store, bytes, &m, &imports) {
+        Ok(started) => {
+            w.last = started.instance;
+            if name != b"-" {
+                w.modules.push(Named { name: name.to_vec(), instance: started.instance });
+            }
+            if started.start != NONE {
+                call(w, started.start, &[], out);
+            } else {
+                out.extend_from_slice(b"ok");
+            }
+        }
+        Err(failure) => {
+            out.extend_from_slice(if failure.trapped { b"trap: " } else { b"unlinkable: " });
+            out.extend_from_slice(failure.what);
+        }
+    }
+}
+
+#[total]
+fn command(w: &mut World, line: &[u8], out: &mut Vec<u8>) {
+    let ws = words(line);
+    if ws.len() == 0 {
+        return;
+    }
+    let verb = ws[0].as_slice();
+    if verb == b"module" && ws.len() == 3 {
+        match hex_bytes(&ws[2]) {
+            Some(bytes) => load_module(w, &ws[1], &bytes, out),
+            None => out.extend_from_slice(b"error: bad hex"),
+        }
+    } else if verb == b"register" && ws.len() == 3 {
+        match (hex_bytes(&ws[1]), instance_of(w, &ws[2])) {
+            (Some(name), Some(inst)) => {
+                w.registered.push(Named { name, instance: inst });
+                out.extend_from_slice(b"ok");
+            }
+            _ => out.extend_from_slice(b"error: no module"),
+        }
+    } else if (verb == b"invoke" || verb == b"get") && ws.len() >= 3 {
+        let Some(inst) = instance_of(w, &ws[1]) else {
+            out.extend_from_slice(b"error: no module");
+            return;
+        };
+        let Some(field) = hex_bytes(&ws[2]) else {
+            out.extend_from_slice(b"error: bad hex");
+            return;
+        };
+        if verb == b"get" {
+            match runtime::export(&w.store, inst, &field, KIND_GLOBAL) {
+                Some(g) => {
+                    let gi = g as usize;
+                    if gi < w.store.state.globals.len() {
+                        out.extend_from_slice(b"ok ");
+                        push_hex(out, w.store.state.globals[gi].value);
+                    } else {
+                        out.extend_from_slice(b"error: no global");
+                    }
+                }
+                None => out.extend_from_slice(b"error: no global"),
+            }
+            return;
+        }
+        let mut args: Vec<u64> = Vec::new();
+        let mut k: usize = 3;
+        while k < ws.len() {
+            match hex_value(&ws[k]) {
+                Some(v) => args.push(v),
+                None => {
+                    out.extend_from_slice(b"error: bad value");
+                    return;
+                }
+            }
+            k += 1;
+        }
+        match runtime::export(&w.store, inst, &field, KIND_FUNC) {
+            Some(f) => call(w, f, &args, out),
+            None => out.extend_from_slice(b"error: no function"),
+        }
+    } else {
+        out.extend_from_slice(b"error: bad command");
+    }
+}
+
+#[total]
+fn run(input: &[u8]) -> Vec<u8> {
+    let mut store = runtime::new_store();
+    let spec = spectest(&mut store);
+    let mut w = World { store, thread: exec::new_thread(), modules: Vec::new(), registered: Vec::new(), last: NONE };
+    w.registered.push(Named { name: b"spectest".to_vec(), instance: spec });
+    let mut out: Vec<u8> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < input.len() {
+        if input[i] == b'\n' {
+            if start <= i {
+                command(&mut w, &input[start..i], &mut out);
+                out.push(b'\n');
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out
+}

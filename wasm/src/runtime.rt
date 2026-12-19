@@ -1,0 +1,565 @@
+//! The runtime: a store of functions, tables, memories, globals and segments, as the
+//! specification's store holds them, and instantiation, which links a module's imports, makes its
+//! instances and runs its segments.
+
+use crate::compile;
+use crate::module::{ACTIVE, DECLARATIVE, FUNCREF, FuncType, KIND_FUNC, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, Limits, Module};
+use crate::read::{self, Span, byte};
+
+pub const NONE: u32 = 0xffff_ffff;
+pub const PAGE: usize = 65536;
+/// The most pages a memory may have here: 1 GiB. `memory.grow` past it fails, as it may.
+pub const MAX_PAGES: u32 = 16384;
+/// The most elements a table may have here.
+pub const MAX_TABLE: u32 = 10_000_000;
+
+#[derive(Clone, Drop)]
+pub struct Func {
+    /// Its type, as an index into the store's types.
+    pub ty: u32,
+    pub params: usize,
+    pub results: usize,
+    /// For a host function, the embedder's number for it; `NONE` for a WebAssembly function.
+    pub host: u32,
+    /// The parameters and the declared locals.
+    pub locals: usize,
+    /// The compiled body (see `compile`).
+    pub code: Vec<u32>,
+}
+
+#[derive(Clone, Drop)]
+pub struct TableInst {
+    pub ty: u8,
+    /// References: 0 is null, and n + 1 is function n (or, for `externref`, host value n).
+    pub elems: Vec<u64>,
+    pub max: u32,
+    pub has_max: bool,
+}
+
+#[derive(Clone, Drop)]
+pub struct MemInst {
+    pub bytes: Vec<u8>,
+    pub max: u32,
+    pub has_max: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct GlobalInst {
+    pub ty: u8,
+    pub mutable: bool,
+    pub value: u64,
+}
+
+/// What instructions change.
+#[derive(Drop)]
+pub struct State {
+    pub tables: Vec<TableInst>,
+    pub mems: Vec<MemInst>,
+    pub globals: Vec<GlobalInst>,
+    /// Element and data segments; a dropped one is empty.
+    pub elems: Vec<Vec<u64>>,
+    pub datas: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Drop)]
+pub struct ExportInst {
+    pub name: Vec<u8>,
+    pub kind: u8,
+    pub addr: u32,
+}
+
+/// A module instance: where in the store each of its index spaces is.
+#[derive(Clone, Drop)]
+pub struct Instance {
+    pub funcs: Vec<u32>,
+    pub tables: Vec<u32>,
+    pub mems: Vec<u32>,
+    pub globals: Vec<u32>,
+    pub elems: Vec<u32>,
+    pub datas: Vec<u32>,
+    pub exports: Vec<ExportInst>,
+}
+
+#[derive(Drop)]
+pub struct Store {
+    pub types: Vec<FuncType>,
+    pub funcs: Vec<Func>,
+    pub state: State,
+    pub instances: Vec<Instance>,
+}
+
+/// An import's value: something in the store.
+#[derive(Clone, Copy, Drop)]
+pub struct Extern {
+    pub kind: u8,
+    pub addr: u32,
+}
+
+#[total]
+pub fn new_store() -> Store {
+    Store {
+        types: Vec::new(),
+        funcs: Vec::new(),
+        state: State { tables: Vec::new(), mems: Vec::new(), globals: Vec::new(), elems: Vec::new(), datas: Vec::new() },
+        instances: Vec::new(),
+    }
+}
+
+#[total]
+fn addr(n: usize) -> u32 {
+    if n >= 0xffff_ffff { NONE } else { n as u32 }
+}
+
+/// The store's index for a function type, adding it if it's new: two types with the same index
+/// are the same type.
+#[total]
+pub fn intern(store: &mut Store, t: &FuncType) -> u32 {
+    let mut k: usize = 0;
+    while k < store.types.len() {
+        if store.types[k].params == t.params && store.types[k].results == t.results {
+            return addr(k);
+        }
+        k += 1;
+    }
+    store.types.push(t.clone());
+    addr(store.types.len() - 1)
+}
+
+#[total]
+pub fn add_host(store: &mut Store, params: Vec<u8>, results: Vec<u8>, host: u32) -> u32 {
+    let (np, nr) = (params.len(), results.len());
+    let ty = intern(store, &FuncType { params, results });
+    store.funcs.push(Func { ty, params: np, results: nr, host, locals: np, code: Vec::new() });
+    addr(store.funcs.len() - 1)
+}
+
+#[total]
+pub fn add_table(store: &mut Store, ty: u8, min: u32, max: u32, has_max: bool) -> u32 {
+    let mut elems: Vec<u64> = Vec::new();
+    elems.resize(min as usize, 0);
+    store.state.tables.push(TableInst { ty, elems, max, has_max });
+    addr(store.state.tables.len() - 1)
+}
+
+#[total]
+pub fn add_memory(store: &mut Store, min: u32, max: u32, has_max: bool) -> u32 {
+    let mut bytes: Vec<u8> = Vec::new();
+    let pages = if min > MAX_PAGES { MAX_PAGES } else { min };
+    bytes.resize(pages as usize * PAGE, 0);
+    store.state.mems.push(MemInst { bytes, max, has_max });
+    addr(store.state.mems.len() - 1)
+}
+
+#[total]
+pub fn add_global(store: &mut Store, ty: u8, mutable: bool, value: u64) -> u32 {
+    store.state.globals.push(GlobalInst { ty, mutable, value });
+    addr(store.state.globals.len() - 1)
+}
+
+/// Why instantiation stopped: a bad import (`trapped` false), or a trap while the segments ran
+/// (`trapped` true), after which what the segments before it did stays done.
+#[derive(Clone, Copy, Drop)]
+pub struct Failure {
+    pub trapped: bool,
+    pub what: &'static [u8],
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Started {
+    pub instance: u32,
+    /// The start function, for the embedder to run.
+    pub start: u32,
+}
+
+#[total]
+fn unlinkable(what: &'static [u8]) -> Failure {
+    Failure { trapped: false, what }
+}
+
+#[total]
+fn trap(what: &'static [u8]) -> Failure {
+    Failure { trapped: true, what }
+}
+
+/// Whether limits `actual` fit an import's limits `wanted`.
+#[total]
+fn fits(size: u64, max: u32, has_max: bool, wanted: Limits) -> bool {
+    if size < wanted.min as u64 {
+        return false;
+    }
+    if wanted.has_max && (!has_max || max > wanted.max) {
+        return false;
+    }
+    true
+}
+
+#[total]
+fn table_size(st: &State, t: usize) -> u64 {
+    if t >= st.tables.len() {
+        return 0;
+    }
+    st.tables[t].elems.len() as u64
+}
+
+#[total]
+fn memory_pages(st: &State, m: usize) -> u64 {
+    if m >= st.mems.len() {
+        return 0;
+    }
+    (st.mems[m].bytes.len() / PAGE) as u64
+}
+
+/// Links `imports` (one for each of the module's imports, in order) and makes the instance.
+#[total]
+pub fn instantiate(store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern>) -> Result<Started, Failure> {
+    if imports.len() != m.imports.len() {
+        return Err(unlinkable(b"unknown import"));
+    }
+    let mut types: Vec<u32> = Vec::new();
+    let mut k: usize = 0;
+    while k < m.types.len() {
+        let t = intern(store, &m.types[k]);
+        types.push(t);
+        k += 1;
+    }
+    let mut inst = Instance {
+        funcs: Vec::new(),
+        tables: Vec::new(),
+        mems: Vec::new(),
+        globals: Vec::new(),
+        elems: Vec::new(),
+        datas: Vec::new(),
+        exports: Vec::new(),
+    };
+    let mut tables_seen: usize = 0;
+    let mut mems_seen: usize = 0;
+    let mut i: usize = 0;
+    while i < m.imports.len() && i < imports.len() {
+        let want = m.imports[i];
+        let got = imports[i];
+        if got.kind != want.kind {
+            return Err(unlinkable(b"incompatible import type"));
+        }
+        let a = got.addr as usize;
+        if want.kind == KIND_FUNC {
+            let f = want.index as usize;
+            if a >= store.funcs.len() || f >= m.funcs.len() {
+                return Err(unlinkable(b"unknown import"));
+            }
+            let t = m.funcs[f] as usize;
+            if t >= types.len() || store.funcs[a].ty != types[t] {
+                return Err(unlinkable(b"incompatible import type"));
+            }
+            inst.funcs.push(got.addr);
+        } else if want.kind == KIND_TABLE {
+            let t = tables_seen;
+            if a >= store.state.tables.len() || t >= m.tables.len() {
+                return Err(unlinkable(b"unknown import"));
+            }
+            tables_seen = t + 1;
+            let w = m.tables[t];
+            let have = &store.state.tables[a];
+            if have.ty != w.elem || !fits(have.elems.len() as u64, have.max, have.has_max, w.limits) {
+                return Err(unlinkable(b"incompatible import type"));
+            }
+            inst.tables.push(got.addr);
+        } else if want.kind == KIND_MEMORY {
+            let t = mems_seen;
+            if a >= store.state.mems.len() || t >= m.memories.len() {
+                return Err(unlinkable(b"unknown import"));
+            }
+            mems_seen = t + 1;
+            let w = m.memories[t];
+            let have = &store.state.mems[a];
+            if !fits((have.bytes.len() / PAGE) as u64, have.max, have.has_max, w) {
+                return Err(unlinkable(b"incompatible import type"));
+            }
+            inst.mems.push(got.addr);
+        } else {
+            let g = want.index as usize;
+            if a >= store.state.globals.len() || g >= m.globals.len() {
+                return Err(unlinkable(b"unknown import"));
+            }
+            let have = store.state.globals[a];
+            if have.ty != m.globals[g].ty || have.mutable != m.globals[g].mutable {
+                return Err(unlinkable(b"incompatible import type"));
+            }
+            inst.globals.push(got.addr);
+        }
+        i += 1;
+    }
+    // The module's own functions, compiled once every address is known.
+    let mut f = m.imported_funcs;
+    while f < m.funcs.len() {
+        let t = m.funcs[f] as usize;
+        let mut params: usize = 0;
+        let mut results: usize = 0;
+        let mut ty: u32 = NONE;
+        if t < m.types.len() && t < types.len() {
+            params = m.types[t].params.len();
+            results = m.types[t].results.len();
+            ty = types[t];
+        }
+        store.funcs.push(Func { ty, params, results, host: NONE, locals: params, code: Vec::new() });
+        inst.funcs.push(addr(store.funcs.len() - 1));
+        f += 1;
+    }
+    let mut t = tables_seen;
+    while t < m.tables.len() {
+        let l = m.tables[t].limits;
+        if l.min > MAX_TABLE {
+            return Err(trap(b"table too large for this implementation"));
+        }
+        let a = add_table(store, m.tables[t].elem, l.min, l.max, l.has_max);
+        inst.tables.push(a);
+        t += 1;
+    }
+    let mut mi = mems_seen;
+    while mi < m.memories.len() {
+        let l = m.memories[mi];
+        if l.min > MAX_PAGES {
+            return Err(trap(b"memory too large for this implementation"));
+        }
+        let a = add_memory(store, l.min, l.max, l.has_max);
+        inst.mems.push(a);
+        mi += 1;
+    }
+    let mut g = m.imported_globals;
+    while g < m.globals.len() {
+        let value = eval(b, m.globals[g].init, &inst, &store.state);
+        let a = add_global(store, m.globals[g].ty, m.globals[g].mutable, value);
+        inst.globals.push(a);
+        g += 1;
+    }
+    let mut e: usize = 0;
+    while e < m.elems.len() {
+        let mut refs: Vec<u64> = Vec::new();
+        let seg = &m.elems[e];
+        let mut j: usize = 0;
+        while j < seg.funcs.len() {
+            let x = seg.funcs[j] as usize;
+            refs.push(if x < inst.funcs.len() { inst.funcs[x] as u64 + 1 } else { 0 });
+            j += 1;
+        }
+        let mut j: usize = 0;
+        while j < seg.exprs.len() {
+            refs.push(eval(b, seg.exprs[j], &inst, &store.state));
+            j += 1;
+        }
+        store.state.elems.push(refs);
+        inst.elems.push(addr(store.state.elems.len() - 1));
+        e += 1;
+    }
+    let mut d: usize = 0;
+    while d < m.datas.len() {
+        let s = m.datas[d].bytes;
+        let mut bytes: Vec<u8> = Vec::new();
+        if s.start <= s.end && s.end <= b.len() {
+            bytes.extend_from_slice(&b[s.start..s.end]);
+        }
+        store.state.datas.push(bytes);
+        inst.datas.push(addr(store.state.datas.len() - 1));
+        d += 1;
+    }
+    let mut x: usize = 0;
+    while x < m.exports.len() {
+        let ex = m.exports[x];
+        let i = ex.index as usize;
+        let a = if ex.kind == KIND_FUNC {
+            at(&inst.funcs, i)
+        } else if ex.kind == KIND_TABLE {
+            at(&inst.tables, i)
+        } else if ex.kind == KIND_MEMORY {
+            at(&inst.mems, i)
+        } else {
+            at(&inst.globals, i)
+        };
+        let mut name: Vec<u8> = Vec::new();
+        if ex.name.start <= ex.name.end && ex.name.end <= b.len() {
+            name.extend_from_slice(&b[ex.name.start..ex.name.end]);
+        }
+        inst.exports.push(ExportInst { name, kind: ex.kind, addr: a });
+        x += 1;
+    }
+    let mut c: usize = 0;
+    while c < m.codes.len() {
+        if m.imported_funcs < inst.funcs.len() && c < inst.funcs.len() - m.imported_funcs {
+            let fi = m.imported_funcs + c;
+            let fa = inst.funcs[fi] as usize;
+            let code = compile::compile(b, m, &m.codes[c], fi, &inst, &types);
+            let mut locals = if fa < store.funcs.len() { store.funcs[fa].params } else { 0 };
+            let decl = &m.codes[c].locals;
+            let mut g: usize = 0;
+            while g < decl.len() {
+                // Validation keeps the total under 2^32.
+                if locals < 0x1_0000_0000 {
+                    locals = locals + decl[g].count as usize;
+                }
+                g += 1;
+            }
+            if fa < store.funcs.len() {
+                store.funcs[fa].code = code;
+                store.funcs[fa].locals = locals;
+            }
+        }
+        c += 1;
+    }
+    let start = match m.start {
+        Some(s) => at(&inst.funcs, s as usize),
+        None => NONE,
+    };
+    store.instances.push(inst.clone());
+    let index = addr(store.instances.len() - 1);
+    initialize(store, b, m, &inst)?;
+    Ok(Started { instance: index, start })
+}
+
+#[total]
+fn at(v: &Vec<u32>, i: usize) -> u32 {
+    if i < v.len() { v[i] } else { NONE }
+}
+
+/// The active segments, run in order: the element segments, then the data segments.
+#[total]
+fn initialize(store: &mut Store, b: &[u8], m: &Module, inst: &Instance) -> Result<(), Failure> {
+    let mut e: usize = 0;
+    while e < m.elems.len() && e < inst.elems.len() {
+        let seg = &m.elems[e];
+        let ea = inst.elems[e] as usize;
+        if seg.mode == ACTIVE {
+            let offset = eval(b, seg.offset, inst, &store.state) % 0x1_0000_0000;
+            let ta = at(&inst.tables, seg.table as usize) as usize;
+            if ta >= store.state.tables.len() || ea >= store.state.elems.len() {
+                return Err(trap(b"out of bounds table access"));
+            }
+            let n = store.state.elems[ea].len() as u64;
+            let size = store.state.tables[ta].elems.len() as u64;
+            if offset > size || n > size - offset {
+                return Err(trap(b"out of bounds table access"));
+            }
+            let items = store.state.elems[ea].clone();
+            let o = offset as usize;
+            let mut j: usize = 0;
+            while j < items.len() {
+                let p = o + j;
+                if ta < store.state.tables.len() && p < store.state.tables[ta].elems.len() {
+                    store.state.tables[ta].elems[p] = items[j];
+                }
+                j += 1;
+            }
+        }
+        if (seg.mode == ACTIVE || seg.mode == DECLARATIVE) && ea < store.state.elems.len() {
+            store.state.elems[ea] = Vec::new();
+        }
+        e += 1;
+    }
+    let mut d: usize = 0;
+    while d < m.datas.len() && d < inst.datas.len() {
+        let seg = m.datas[d];
+        let da = inst.datas[d] as usize;
+        if seg.mode == ACTIVE {
+            let offset = eval(b, seg.offset, inst, &store.state) % 0x1_0000_0000;
+            let ma = at(&inst.mems, seg.memory as usize) as usize;
+            if ma >= store.state.mems.len() || da >= store.state.datas.len() {
+                return Err(trap(b"out of bounds memory access"));
+            }
+            let n = store.state.datas[da].len() as u64;
+            let size = store.state.mems[ma].bytes.len() as u64;
+            if offset > size || n > size - offset {
+                return Err(trap(b"out of bounds memory access"));
+            }
+            let bytes = store.state.datas[da].clone();
+            let o = offset as usize;
+            let mut j: usize = 0;
+            while j < bytes.len() {
+                let p = o + j;
+                if ma < store.state.mems.len() && p < store.state.mems[ma].bytes.len() {
+                    store.state.mems[ma].bytes[p] = bytes[j];
+                }
+                j += 1;
+            }
+            store.state.datas[da] = Vec::new();
+        }
+        d += 1;
+    }
+    Ok(())
+}
+
+/// The value of a constant expression, which validation has checked: its bits.
+#[total]
+pub fn eval(b: &[u8], expr: Span, inst: &Instance, st: &State) -> u64 {
+    if expr.end > b.len() {
+        return 0;
+    }
+    let s = &b[..expr.end];
+    let Ok(op) = byte(s, expr.start) else {
+        return 0;
+    };
+    let p = op.next;
+    if op.value == 0x41 {
+        match read::s32(s, p) {
+            Ok(v) => v.value as u64,
+            Err(_) => 0,
+        }
+    } else if op.value == 0x42 {
+        match read::s64(s, p) {
+            Ok(v) => v.value,
+            Err(_) => 0,
+        }
+    } else if op.value == 0x43 || op.value == 0x44 {
+        let n: usize = if op.value == 0x43 { 4 } else { 8 };
+        let mut v: u64 = 0;
+        let mut k: usize = 0;
+        while k < n {
+            if p < s.len() && k < s.len() - p {
+                v = v | ((s[p + k] as u64) << (8 * k as u64));
+            }
+            k += 1;
+        }
+        v
+    } else if op.value == 0x23 {
+        match read::u32(s, p) {
+            Ok(x) => {
+                let g = at(&inst.globals, x.value as usize) as usize;
+                if g < st.globals.len() { st.globals[g].value } else { 0 }
+            }
+            Err(_) => 0,
+        }
+    } else if op.value == 0xd2 {
+        match read::u32(s, p) {
+            Ok(x) => {
+                let f = at(&inst.funcs, x.value as usize);
+                if f == NONE { 0 } else { f as u64 + 1 }
+            }
+            Err(_) => 0,
+        }
+    } else {
+        // ref.null
+        let _ = FUNCREF;
+        0
+    }
+}
+
+/// The address of export `name` of instance `i`, if it has one of kind `kind`.
+#[total]
+pub fn export(store: &Store, i: u32, name: &[u8], kind: u8) -> Option<u32> {
+    let i = i as usize;
+    if i >= store.instances.len() {
+        return None;
+    }
+    let ex = &store.instances[i].exports;
+    let mut k: usize = 0;
+    while k < ex.len() {
+        if ex[k].kind == kind && ex[k].name.as_slice() == name {
+            return Some(ex[k].addr);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Whether the kind of an export is a global (for the embedder).
+#[total]
+pub fn is_global(kind: u8) -> bool {
+    kind == KIND_GLOBAL
+}
