@@ -1,8 +1,10 @@
-# wasm: the WebAssembly decoder and validator
+# wasm: a WebAssembly decoder, validator and interpreter
 
-W1 of [JS_PLAN.md](../JS_PLAN.md). This crate reads a WebAssembly 2.0 module and checks that it is
-valid. That is the first half of the sandbox that will run JavaScript. W2's interpreter only
-runs modules that this crate has accepted.
+W1 and W2 of [JS_PLAN.md](../JS_PLAN.md). This crate reads a WebAssembly 2.0 module, checks that
+it is valid, links and instantiates it, and runs it. It is the sandbox that will run JavaScript
+(QuickJS-ng compiled to WebAssembly).
+
+The interpreter is in [Running modules](#running-modules) below. First, decoding and validation.
 
 ```
 bazel build //wasmcheck
@@ -74,3 +76,75 @@ Three planted bugs in `tests/planted_bugs.py` check that the proofs notice:
   types) was caught by the spec tests but not by 1,500 fuzz cases, so the spec tests are what
   check the validator's rules.
 - **Speed.** QuickJS-ng's 1.2 MB module (1,593 functions) validates in 26 ms.
+
+## Running modules
+
+W2 adds four modules:
+
+- `num`: the numeric instructions, on values as bits. Floats go through `MaybeNan`, Rattle's float
+  type with no NaN preconditions. A NaN that arithmetic makes is always the canonical NaN, which
+  the specification allows; the instructions that only move bits (`abs`, `neg`, `copysign`, the
+  reinterprets) keep a NaN's payload, as they must.
+- `compile`: turns each validated function body into a flat internal code, four 32-bit words per
+  instruction. Every branch gets its target, the stack height there and its arity ahead of time,
+  and every index becomes a store address. `block` and `loop` leave nothing behind, and code after
+  a `br` or `return` isn't kept.
+- `runtime`: the store (functions, tables, memories, globals, segments), import checks,
+  instantiation, constant expressions, and the active segments.
+- `exec`: the interpreter. One value stack holds all the frames' locals and operands, and an
+  explicit frame list holds the callers, so the interpreter doesn't recurse. `run(store, thread,
+  fuel)` runs until the call returns, traps, runs out of fuel, or calls a host function. A host
+  call comes back to the embedder with its arguments on the stack; the embedder pushes the results
+  and calls `run` again.
+
+The limits of this implementation: memories up to 16,384 pages (1 GiB), tables up to 10 million
+elements, a stack of 2^20 values (8 MiB), and 20,000 nested calls. Going past the stack or the
+calls is the trap "call stack exhausted"; growing past the others fails as `memory.grow` and
+`table.grow` may. A host function can't call back into WebAssembly yet.
+
+`wasmspec` is a small runner for the spec tests. It reads a script of modules, registrations and
+calls, and the module `spectest` is always there:
+
+```
+bazel build //wasmspec
+python3 tests/run_wasm_spec.py OUT        # OUT as made for run_wasm_tests.py
+```
+
+### What is proved
+
+All of it is `#![total]`, with no assumptions: whatever module and calls it is given, it never
+panics, never reads or writes outside the stack, a memory, a table or a segment, nothing
+overflows, and `run` returns within its fuel (every instruction costs one unit). This doesn't
+rest on validation: the interpreter checks each access it makes, and code that validation would
+have refused traps (as "bad code") rather than doing harm. The proof does not say that those
+checks never fire on validated code; the tests below are what say the code it compiles is right.
+
+Three more planted bugs in `tests/planted_bugs.py` check that the proofs notice: `local.get`
+pushing one past the end of the stack, a run loop that burns no fuel, and a call that doesn't
+check its frame fits the stack. A fourth try, letting `local.get` read the slot just past a
+frame's locals, was accepted, and rightly: that slot is still inside the stack, so it is a
+semantic bug for the tests to catch, not a safety one.
+
+**Not proved:** that it implements WebAssembly's semantics. The tests check that.
+
+### Tests
+
+- **The spec tests**, all of `test/core` at `wg-2.0` that runs code (not `simd`):
+
+  | command | passed |
+  |---|---|
+  | `module` | 1126/1126 |
+  | `assert_return` | 21453/21453 |
+  | `assert_trap` | 2354/2354 |
+  | `assert_exhaustion` | 15/15 |
+  | `assert_unlinkable` | 83/83 |
+  | `assert_uninstantiable` | 34/34 |
+  | `action`, `register` | 176/176 |
+
+  Results are compared bit for bit, except where the test allows any canonical or arithmetic NaN.
+  Trap messages must match.
+- **Differential runs against wasmtime.** `tests/run_wasm_diff.py` makes random modules with
+  `wasm-tools smith` (2.0 without SIMD, every item exported, loops bounded, NaNs canonicalized),
+  runs them on both, calls each exported function and reads each exported global after every
+  call. In 7,500 modules (seeds 1–5, 1,500 each), 7,483 ran the same on both, none differed, and 17 asked for memory past the 1 GiB cap. A planted semantic bug (`memory.copy` copying the wrong way round over overlapping regions) failed 34 spec checks but no fuzz cases, so, as for validation, the spec tests are the sharper check.
+- **Speed.** `wasm/bench.py` runs the W0 spike's two benchmarks. Built with `-c opt`, it takes 5.2–6.3 ns per instruction; the spike, which had only i32 and a few instructions, took 4.9–5.1 ns on the same machine.

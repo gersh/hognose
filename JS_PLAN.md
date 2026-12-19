@@ -101,6 +101,33 @@ engine runs inside it.
   are known. The proof that W2's stack accesses are in bounds still has to be written there,
   though, because the validator's verdict isn't yet stated as a theorem that W2 can use.
 
+## W2 results
+
+- **The interpreter is in [`wasm`](wasm/README.md#running-modules)**: `num`, `compile`, `runtime`
+  and `exec`.
+  - Function bodies are compiled once to a flat code of four-word instructions, with branch
+    targets, stack heights and store addresses worked out ahead of time.
+  - `run(store, thread, fuel)` has no recursion. It stops when the call returns, traps, runs out of
+    fuel, or calls a host function; host calls go back to the embedder, which is how W3's WASI
+    calls will work.
+  - All of it is `#![total]`, with no assumptions: no module and no call makes it panic, reach
+    outside the stack, a memory or a table, or run past its fuel. That doesn't depend on
+    validation; the interpreter checks every access, and code that validation would have refused
+    traps.
+- **Tests.**
+  - The spec tests at `wg-2.0`: all 25,241 checks pass (21,453 `assert_return`, 2,354
+    `assert_trap`, 15 `assert_exhaustion`, 83 `assert_unlinkable`, 34 `assert_uninstantiable`,
+    1,126 modules, 176 actions and registrations).
+  - 7,483 random `wasm-tools smith` modules run the same as on wasmtime: the same results, traps
+    and globals. 17 more ask for memory past this implementation's 1 GiB cap. One early
+    difference was legal but worth matching: `f64.promote_f32` of a NaN now keeps its payload, as
+    hardware does, rather than returning the canonical NaN.
+  - A planted semantic bug (`memory.copy` copying the wrong way round when regions overlap) failed
+    34 spec checks and no fuzz cases, as in W1. Three planted proof bugs were refused.
+- **Speed.** On the W0 spike's benchmarks (`wasm/bench.py`, `-c opt`), 5.2–6.3 ns per instruction, against the spike's 4.9–5.1 ns on the same machine: about 20% slower, for 64-bit values and the whole instruction set. The W0 projections hold at roughly 6 ns: fib(25) about 1.3 s, JSON about 0.9 s. Tuning (fusing common instruction pairs, caching locals) is left for when QuickJS runs and can be profiled.
+- **Not done yet:** a host function can't call back into WebAssembly, and QuickJS can't run until
+  W3 gives it its WASI imports.
+
 ## Phases
 
 Each phase ends with a check-in, as the browser phases did.

@@ -87,6 +87,21 @@ BUGS = [
      "        p = step(at, next)?;\n    }\n    Err(malformed(b\"unexpected end\", p))",
      "        p = next;\n    }\n    Err(malformed(b\"unexpected end\", p))",
      "//wasm"),
+    ("local.get may push one past the end of the Wasm stack",
+     "wasm/src/exec.rt",
+     "            if i >= base || sp >= ns {\n                return trap(BAD);\n            }\n            stack[sp] = stack[i];",
+     "            if i >= base || sp > ns {\n                return trap(BAD);\n            }\n            stack[sp] = stack[i];",
+     "//wasm"),
+    ("the Wasm interpreter's loop burns no fuel (it may not end)",
+     "wasm/src/exec.rt",
+     "    while left > 0 {\n        left -= 1;\n        if pc >= code.len()",
+     "    while left > 0 {\n        if pc >= code.len()",
+     "//wasm"),
+    ("a Wasm call doesn't check its frame fits the stack",
+     "wasm/src/exec.rt",
+     "if g.locals < g.params || g.locals > ns || nfp > ns - g.locals {",
+     "if g.locals < g.params || nfp > ns - g.locals {",
+     "//wasm"),
 ]
 
 
