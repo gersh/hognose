@@ -18,8 +18,8 @@ as agreed:
 |---|---|---|
 | B1 | HTML tree construction (§13.2.6): DOM arena, insertion modes, adoption agency, foster parenting, templates, foreign content, fragments | **done**: 1777/1784 tree-construction tests, crate proved total |
 | B2 | CSS: syntax, selectors, cascade, UA stylesheet, `style` attributes | **done**: crate proved total; selector matching agrees with cssselect on 5590/5590 random cases; 29/29 cascade tests |
-| B3 | Layout to text: wrapping, blocks, lists, tables, links | next |
-| B4 | Networking: URLs, HTTP/1.1 (chunked, redirects), `file://`, `https://` via `curl` | |
+| B3 | Layout to text: wrapping, blocks, lists, tables, links | **done**: crate proved total; 27/27 golden tests; 6000/6000 random documents on every layout property |
+| B4 | Networking: URLs, HTTP/1.1 (chunked, redirects), `file://`, `https://` via `curl` | next |
 | B5 | Terminal UI: pager, follow numbered links, back | |
 
 ## The proof boundary
@@ -29,7 +29,7 @@ as agreed:
 | `tokenizer` | yes | total: no panic, no out-of-bounds access, terminates on every input |
 | `html` (tree builder, DOM) | yes | total, as above |
 | `css` (B2) | yes | total |
-| layout (B3) | planned: yes | total |
+| `layout` (B3) | yes | total |
 | HTTP over TCP (B4) | planned: yes, `never_panics` | no panic. I/O can't be total, since a socket can block |
 | `https://` via `curl` (B4) | **no** | it runs as a separate process; its output is just bytes to the verified parser |
 | Terminal I/O (B5) | planned: `never_panics` | no panic |
@@ -73,3 +73,17 @@ tests (html5lib-tests for HTML).
   measures need.
 - **`cssdump`**, a test binary (proved, like `html5tree`), prints computed styles or selector matches
   for the test scripts.
+
+## Design decisions in B3
+
+- **No recursion, so tables go innermost first.** A table met inside a cell has already been laid
+  out (in reverse tree order, a nested table comes before its ancestors), and is copied in as
+  lines. Each block subtree is laid out by one loop over enter and leave events.
+- **Cells are laid out three times**: in one column, which gives the minimum width; in the full
+  width, which gives the natural width; and in the column's final width. The measuring runs skip
+  alignment and don't break long words, so they measure content, not padding.
+- **Sanitize before layout.** C0/C1 controls and DEL are removed from text and attribute values
+  as they enter layout. A hostile page can't send the terminal an escape sequence, and the
+  random tests check this.
+- **`htmlrender`**, a proved binary, prints a page at a given width, plain or with ANSI
+  attributes, followed by its references. It is the renderer the browser in B5 will use.

@@ -1,0 +1,168 @@
+//! Layout of a styled HTML document as lines of terminal text, like lynx or w3m.
+//!
+//! Blocks stack with blank lines for vertical margins. Inline text wraps at the width, list
+//! items hang after their markers, links are numbered (`text[1]`), images show their `alt`
+//! text, and tables are laid out in columns. The output has no control characters: page text
+//! cannot send the terminal an escape sequence.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod dump;
+pub mod engine;
+pub mod line;
+pub mod table;
+
+pub use line::{BOLD, ITALIC, LINK, Line, STRIKE, Span, UNDERLINE};
+
+use css::{Display, Style, compute, style_elements};
+use css::selector::tree;
+use html::{Dom, Tag};
+use engine::{Prep, atomic, attr_text, flag, run, style_of, text_content};
+use line::add;
+
+/// A page laid out: its lines, the targets of its numbered links (link `n` is `links[n - 1]`),
+/// and its title.
+#[derive(Drop)]
+pub struct Page {
+    pub lines: Vec<Line>,
+    pub links: Vec<Vec<u8>>,
+    pub title: Vec<u8>,
+}
+
+/// The widest layout: wider requests are laid out at this width.
+pub const MAX_WIDTH: usize = 1000;
+
+pub fn lower(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &c in s {
+        out.push(if c >= b'A' && c <= b'Z' { c + 32 } else { c });
+    }
+    out
+}
+
+/// A non-negative integer attribute, if it is one.
+fn integer(dom: &Dom, n: usize, name: &[u8]) -> Option<usize> {
+    let text = dom.attribute(n, name)?;
+    let mut v: usize = 0;
+    let mut any = false;
+    for &c in text {
+        if c >= b'0' && c <= b'9' {
+            if v < 100000000 {
+                v = v * 10 + (c - b'0') as usize;
+            }
+            any = true;
+        } else if any || (c != b' ' && c != b'\t' && c != b'\n') {
+            break;
+        }
+    }
+    if any { Some(v) } else { None }
+}
+
+fn prepare(dom: &Dom, root: usize, styles: Vec<Style>, links: &mut Vec<Vec<u8>>) -> Prep {
+    let n = dom.len();
+    let mut shown = Vec::new();
+    let mut numbers = Vec::new();
+    let mut ordinals = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        shown.push(false);
+        numbers.push(0);
+        ordinals.push(0);
+        i += 1;
+    }
+    let t = tree(dom, root);
+    let mut prep = Prep { styles, shown, links: numbers, ordinals };
+    for &e in t.order.as_slice() {
+        let parent_ok = match dom.parent(e) {
+            Some(p) => e == root || (flag(prep.shown.as_slice(), p) && !atomic(dom, p)),
+            None => e == root,
+        };
+        let s = style_of(&prep, e);
+        let visible = parent_ok && !(dom.element(e).is_some() && s.display == Display::None);
+        if e < prep.shown.len() {
+            prep.shown[e] = visible;
+        }
+        if !visible {
+            continue;
+        }
+        // Links, numbered in tree order.
+        if (dom.is_html(e, Tag::A) || dom.is_html(e, Tag::Area)) && dom.attribute(e, b"href").is_some() {
+            links.push(attr_text(dom, e, b"href"));
+            if e < prep.links.len() {
+                prep.links[e] = links.len();
+            }
+        }
+        // List items, numbered among their siblings.
+        let mut counter: usize = match integer(dom, e, b"start") {
+            Some(v) => {
+                if dom.is_html(e, Tag::Ol) { v } else { 1 }
+            }
+            None => 1,
+        };
+        for &c in dom.children(e) {
+            if dom.element(c).is_some() && style_of(&prep, c).display == Display::ListItem {
+                if let Some(v) = integer(dom, c, b"value") {
+                    counter = v;
+                }
+                if c < prep.ordinals.len() {
+                    prep.ordinals[c] = counter;
+                }
+                counter = add(counter, 1);
+            }
+        }
+    }
+    prep
+}
+
+/// The text of the document's first `title` element.
+fn title(dom: &Dom, root: usize) -> Vec<u8> {
+    let t = tree(dom, root);
+    for &e in t.order.as_slice() {
+        if dom.is_html(e, Tag::Title) {
+            return text_content(dom, e);
+        }
+    }
+    Vec::new()
+}
+
+/// Lays out the document under `root` (node 0 for a whole document) in `width` columns, with
+/// the author style sheets `sheets` (the text of its `<style>` elements come first).
+pub fn layout(dom: &Dom, root: usize, sheets: &[Vec<u8>], width: usize) -> Page {
+    let width = if width == 0 { 1 } else if width > MAX_WIDTH { MAX_WIDTH } else { width };
+    let mut all = style_elements(dom, root);
+    for s in sheets {
+        all.push(s.clone());
+    }
+    let styles = compute(dom, root, all.as_slice());
+    let mut links = Vec::new();
+    let prep = prepare(dom, root, styles, &mut links);
+    // Tables, innermost first: a table comes after its ancestors in tree order.
+    let mut rendered: Vec<Option<Vec<Line>>> = Vec::new();
+    let n = dom.len();
+    let mut i: usize = 0;
+    while i < n {
+        rendered.push(None);
+        i += 1;
+    }
+    let order = tree(dom, root).order;
+    let mut k = order.len();
+    while k > 0 {
+        k -= 1;
+        if k < order.len() {
+            let e = order[k];
+            if table::is_table(&prep, e) && e != root {
+                let lines = table::table(dom, &prep, rendered.as_slice(), e, width);
+                if e < rendered.len() {
+                    rendered[e] = Some(lines);
+                }
+            }
+        }
+    }
+    let mut lines = run(dom, &prep, rendered.as_slice(), root, width, true);
+    // No blank lines at the end.
+    while lines.len() > 0 && lines[lines.len() - 1].width == 0 {
+        lines.pop();
+    }
+    Page { lines, links, title: title(dom, root) }
+}

@@ -1,0 +1,281 @@
+//! Tables: rows of cells in columns, laid out without borders.
+//!
+//! Each cell is laid out by itself (`engine::run`) three times: in one column (giving its
+//! minimum width, its longest word), in the whole width (its natural width), and in its final
+//! width. Columns get their minimum widths, then share what is left one column at a time, up to
+//! their natural widths.
+
+use css::Display;
+use html::Dom;
+use crate::engine::{Prep, flag, run, style_of};
+use crate::line::{Line, add, append, empty_line, spaces};
+
+/// Columns are separated by this many spaces.
+const GAP: usize = 2;
+/// The most columns one cell may span.
+const MAX_SPAN: usize = 64;
+/// Widths are at most this in the arithmetic of sharing out space.
+const MAX_WIDTH: usize = 4096;
+
+#[derive(Clone, Copy, Drop)]
+struct Cell {
+    node: usize,
+    span: usize,
+}
+
+fn display(prep: &Prep, n: usize) -> Display {
+    style_of(prep, n).display
+}
+
+fn shown(prep: &Prep, n: usize) -> bool {
+    flag(prep.shown.as_slice(), n)
+}
+
+/// The `colspan` of a cell, from 1 to `MAX_SPAN`.
+fn colspan(dom: &Dom, n: usize) -> usize {
+    let mut v: usize = 0;
+    let mut any = false;
+    if let Some(text) = dom.attribute(n, b"colspan") {
+        for &c in text {
+            if c >= b'0' && c <= b'9' {
+                if v < 1000 {
+                    v = v * 10 + (c - b'0') as usize;
+                }
+                any = true;
+            } else if any || (c != b' ' && c != b'\t' && c != b'\n') {
+                break;
+            }
+        }
+    }
+    if v == 0 {
+        1
+    } else if v > MAX_SPAN {
+        MAX_SPAN
+    } else {
+        v
+    }
+}
+
+fn row(dom: &Dom, prep: &Prep, r: usize, rows: &mut Vec<Vec<Cell>>) {
+    let mut cells = Vec::new();
+    for &c in dom.children(r) {
+        if shown(prep, c) && display(prep, c) == Display::TableCell {
+            cells.push(Cell { node: c, span: colspan(dom, c) });
+        }
+    }
+    rows.push(cells);
+}
+
+fn max_width(lines: &[Line]) -> usize {
+    let mut w: usize = 0;
+    for l in lines {
+        if l.width > w {
+            w = l.width;
+        }
+    }
+    w
+}
+
+fn get(v: &[usize], i: usize) -> usize {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn zeros(n: usize) -> Vec<usize> {
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        v.push(0);
+        i += 1;
+    }
+    v
+}
+
+/// The sum of `v[from..from + span]` plus the gaps between them.
+fn spanned(v: &[usize], from: usize, span: usize) -> usize {
+    let mut w: usize = 0;
+    let mut k: usize = 0;
+    while k < span {
+        if k > 0 {
+            w = add(w, GAP);
+        }
+        w = add(w, get(v, add(from, k)));
+        k += 1;
+    }
+    w
+}
+
+/// Makes the columns `from..from + span` of `v` at least `need` wide together, widening the
+/// last of them.
+fn require(v: &mut Vec<usize>, from: usize, span: usize, need: usize) {
+    let have = spanned(v.as_slice(), from, span);
+    if have < need && span > 0 {
+        let last = add(from, span - 1);
+        if last < v.len() {
+            v[last] = add(v[last], need - have);
+        }
+    }
+}
+
+/// Lays out table `t` in `width` columns.
+pub fn table(dom: &Dom, prep: &Prep, rendered: &[Option<Vec<Line>>], t: usize, width: usize) -> Vec<Line> {
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut captions: Vec<usize> = Vec::new();
+    for &c in dom.children(t) {
+        if !shown(prep, c) {
+            continue;
+        }
+        match display(prep, c) {
+            Display::TableRow => row(dom, prep, c, &mut rows),
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
+                for &r in dom.children(c) {
+                    if shown(prep, r) && display(prep, r) == Display::TableRow {
+                        row(dom, prep, r, &mut rows);
+                    }
+                }
+            }
+            Display::TableCaption => captions.push(c),
+            _ => {}
+        }
+    }
+    // The columns.
+    let mut ncols: usize = 0;
+    for r in rows.as_slice() {
+        let mut n: usize = 0;
+        for c in r.as_slice() {
+            n = add(n, c.span);
+        }
+        if n > ncols {
+            ncols = n;
+        }
+    }
+    let mut lo = zeros(ncols);
+    let mut hi = zeros(ncols);
+    // Cells with a span of 1 first, so that spanning cells only widen what is too narrow.
+    let mut pass: usize = 0;
+    while pass < 2 {
+        for r in rows.as_slice() {
+            let mut col: usize = 0;
+            for c in r.as_slice() {
+                if (c.span == 1) == (pass == 0) {
+                    let min = max_width(run(dom, prep, rendered, c.node, 1, false).as_slice());
+                    let natural = max_width(run(dom, prep, rendered, c.node, width, false).as_slice());
+                    require(&mut lo, col, c.span, if min < width { min } else { width });
+                    require(&mut hi, col, c.span, if natural < width { natural } else { width });
+                }
+                col = add(col, c.span);
+            }
+        }
+        pass += 1;
+    }
+    // Every column at least its minimum, and at least one column wide.
+    let mut widths = Vec::new();
+    let mut i: usize = 0;
+    while i < ncols {
+        let l = get(lo.as_slice(), i);
+        widths.push(if l > 0 { l } else { 1 });
+        i += 1;
+    }
+    let used = spanned(widths.as_slice(), 0, ncols);
+    let mut spare = if width > used { width - used } else { 0 };
+    // Share the rest in proportion to how far each column is from its natural width.
+    let mut deficit: usize = 0;
+    let mut k: usize = 0;
+    while k < widths.len() {
+        let h = get(hi.as_slice(), k);
+        if widths[k] < h {
+            deficit = add(deficit, h - widths[k]);
+        }
+        k += 1;
+    }
+    if deficit > spare {
+        let share = if spare > MAX_WIDTH { MAX_WIDTH } else { spare };
+        let mut given: usize = 0;
+        let mut k: usize = 0;
+        while k < widths.len() {
+            let h = get(hi.as_slice(), k);
+            if widths[k] < h {
+                let d = h - widths[k];
+                let d = if d > MAX_WIDTH { MAX_WIDTH } else { d };
+                let extra = d * share / deficit;
+                widths[k] = add(widths[k], extra);
+                given = add(given, extra);
+            }
+            k += 1;
+        }
+        spare = if spare > given { spare - given } else { 0 };
+    }
+    // Share what is left (rounding, or everything if it all fits) one column at a time, up to
+    // each column's natural width.
+    let mut budget = width;
+    while spare > 0 && budget > 0 {
+        budget -= 1;
+        let mut grew = false;
+        let mut k: usize = 0;
+        while k < widths.len() {
+            if spare > 0 && widths[k] < get(hi.as_slice(), k) {
+                widths[k] = add(widths[k], 1);
+                spare -= 1;
+                grew = true;
+            }
+            k += 1;
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut out: Vec<Line> = Vec::new();
+    let total = spanned(widths.as_slice(), 0, widths.len());
+    for &c in captions.as_slice() {
+        for l in run(dom, prep, rendered, c, total, true) {
+            out.push(l);
+        }
+    }
+    for r in rows.as_slice() {
+        // Each cell's lines and width.
+        let mut boxes: Vec<Vec<Line>> = Vec::new();
+        let mut cws: Vec<usize> = Vec::new();
+        let mut col: usize = 0;
+        let mut height: usize = 0;
+        for c in r.as_slice() {
+            let cw = spanned(widths.as_slice(), col, c.span);
+            let lines = run(dom, prep, rendered, c.node, cw, true);
+            if lines.len() > height {
+                height = lines.len();
+            }
+            boxes.push(lines);
+            cws.push(cw);
+            col = add(col, c.span);
+        }
+        let mut y: usize = 0;
+        while y < height {
+            let mut line = empty_line();
+            let mut k: usize = 0;
+            while k < boxes.len() {
+                if k > 0 {
+                    spaces(&mut line, GAP, 0);
+                }
+                let cell = &boxes[k];
+                let w = if y < cell.len() {
+                    append(&mut line, &cell[y]);
+                    cell[y].width
+                } else {
+                    0
+                };
+                // Pad every cell but the last to its column's width.
+                let cw = get(cws.as_slice(), k);
+                if k + 1 < boxes.len() && w < cw {
+                    spaces(&mut line, cw - w, 0);
+                }
+                k += 1;
+            }
+            out.push(line);
+            y += 1;
+        }
+    }
+    out
+}
+
+/// Whether `n` is a table that layout does as a table.
+pub fn is_table(prep: &Prep, n: usize) -> bool {
+    shown(prep, n) && display(prep, n) == Display::Table
+}

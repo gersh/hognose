@@ -1,0 +1,610 @@
+//! Block layout: lays out the subtree of one node into lines.
+//!
+//! The subtree is first listed in tree order with depths, then read as enter and leave events.
+//! Entering a block flushes the paragraph so far and opens a block with its own indentation;
+//! inline content adds items to the paragraph. No recursion: a table met inside the subtree has
+//! been laid out already (tables are done innermost first) and is copied in as lines.
+
+use css::{Align, Display, ListStyle, Style};
+use html::{Data, Dom, Ns, Tag};
+use crate::line::{
+    BOLD, ITALIC, Item, LINK, Line, STRIKE, UNDERLINE, add, append, columns, empty_line, push, sanitize, spaces,
+    text_items, wrap,
+};
+
+/// What layout knows about the whole document before it starts.
+#[derive(Drop)]
+pub struct Prep {
+    pub styles: Vec<Style>,
+    /// Whether each node is displayed: it and its ancestors are not `display: none`, and no
+    /// ancestor is laid out without its children (such as `select`).
+    pub shown: Vec<bool>,
+    /// Each link's number, from 1, or 0 for a node that is not a link.
+    pub links: Vec<usize>,
+    /// Each list item's number.
+    pub ordinals: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Event {
+    node: usize,
+    depth: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Frame {
+    indent: usize,
+    align: Align,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Open {
+    depth: usize,
+    block: bool,
+    spaced: bool,
+    link: usize,
+    button: bool,
+}
+
+pub fn style_of(prep: &Prep, n: usize) -> Style {
+    if n < prep.styles.len() { prep.styles[n] } else { css::cascade::initial() }
+}
+
+pub fn flag(v: &[bool], n: usize) -> bool {
+    n < v.len() && v[n]
+}
+
+pub fn number(v: &[usize], n: usize) -> usize {
+    if n < v.len() { v[n] } else { 0 }
+}
+
+pub fn is_block(d: Display) -> bool {
+    match d {
+        Display::Inline | Display::InlineBlock | Display::Contents | Display::None => false,
+        _ => true,
+    }
+}
+
+/// Elements laid out without their children.
+pub fn atomic(dom: &Dom, n: usize) -> bool {
+    match dom.element(n) {
+        Some(e) => {
+            e.ns == Ns::Svg
+                || (e.ns == Ns::Html
+                    && (e.tag == Tag::Select
+                        || e.tag == Tag::Textarea
+                        || e.tag == Tag::Iframe
+                        || e.tag == Tag::Video
+                        || e.tag == Tag::Audio))
+        }
+        None => false,
+    }
+}
+
+fn is_html(dom: &Dom, n: usize, tag: Tag) -> bool {
+    dom.is_html(n, tag)
+}
+
+/// The subtree of `root` in tree order, with depths, leaving out what is not shown and the
+/// insides of tables already laid out and of atomic elements.
+fn events(dom: &Dom, prep: &Prep, rendered: &[Option<Vec<Line>>], root: usize) -> Vec<Event> {
+    let mut out = Vec::new();
+    let mut stack: Vec<Event> = Vec::new();
+    stack.push(Event { node: root, depth: 0 });
+    let mut budget = dom.len();
+    while budget > 0 {
+        budget -= 1;
+        let Some(ev) = stack.pop() else {
+            break
+        };
+        if ev.node != root && !flag(prep.shown.as_slice(), ev.node) {
+            continue;
+        }
+        out.push(ev);
+        let done = ev.node < rendered.len() && rendered[ev.node].is_some();
+        if (done || atomic(dom, ev.node)) && ev.node != root {
+            continue;
+        }
+        let children = dom.children(ev.node);
+        let mut k = children.len();
+        while k > 0 {
+            k -= 1;
+            if k < children.len() {
+                stack.push(Event { node: children[k], depth: add(ev.depth, 1) });
+            }
+        }
+    }
+    out
+}
+
+/// The layout state while laying out one subtree.
+struct State {
+    width: usize,
+    /// Whether to align lines and break long words; not when measuring a table cell.
+    align: bool,
+    lines: Vec<Line>,
+    para: Vec<Item>,
+    frames: Vec<Frame>,
+    want_blank: bool,
+    marker: Option<Vec<u8>>,
+    links_open: usize,
+}
+
+fn current(st: &State) -> Frame {
+    let n = st.frames.len();
+    if n > 0 { st.frames[n - 1] } else { Frame { indent: 0, align: Align::Left } }
+}
+
+fn avail(st: &State) -> usize {
+    let f = current(st);
+    if f.indent < st.width && st.width - f.indent > 0 { st.width - f.indent } else { 1 }
+}
+
+/// Emits a line of the current block: indented, aligned, with a pending list marker.
+fn emit(st: &mut State, line: &Line) {
+    let n = st.lines.len();
+    if st.want_blank && n > 0 && st.lines[n - 1].width > 0 {
+        st.lines.push(empty_line());
+    }
+    st.want_blank = false;
+    let f = current(st);
+    let room = avail(st);
+    let mut out = empty_line();
+    match core::mem::replace(&mut st.marker, None) {
+        Some(m) => {
+            let mw = columns(m.as_slice());
+            spaces(&mut out, if f.indent > mw { f.indent - mw } else { 0 }, 0);
+            push(&mut out, m.as_slice(), 0);
+        }
+        None => spaces(&mut out, f.indent, 0),
+    }
+    if st.align && line.width < room {
+        let slack = room - line.width;
+        match f.align {
+            Align::Left => {}
+            Align::Center => spaces(&mut out, slack / 2, 0),
+            Align::Right => spaces(&mut out, slack, 0),
+        }
+    }
+    append(&mut out, line);
+    st.lines.push(out);
+}
+
+fn flush(st: &mut State) {
+    if st.para.len() == 0 {
+        return;
+    }
+    let para = core::mem::replace(&mut st.para, Vec::new());
+    let lines = wrap(para.as_slice(), avail(st), st.align);
+    for l in lines.as_slice() {
+        emit(st, l);
+    }
+}
+
+fn attr_of(s: &Style, link: bool) -> u8 {
+    let mut a: u8 = 0;
+    if s.bold {
+        a = a | BOLD;
+    }
+    if s.italic {
+        a = a | ITALIC;
+    }
+    if s.underline {
+        a = a | UNDERLINE;
+    }
+    if s.strike {
+        a = a | STRIKE;
+    }
+    if link {
+        a = a | LINK;
+    }
+    a
+}
+
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = Vec::new();
+    let mut m = n;
+    let mut budget: usize = 32;
+    while budget > 0 {
+        budget -= 1;
+        digits.push(b'0' + (m % 10) as u8);
+        m = m / 10;
+        if m == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k -= 1;
+        if k < digits.len() {
+            out.push(digits[k]);
+        }
+    }
+}
+
+fn push_alpha(out: &mut Vec<u8>, n: usize, upper: bool) {
+    // Bijective base 26: 1 is a, 26 is z, 27 is aa.
+    let mut letters = Vec::new();
+    let mut m = n;
+    let mut budget: usize = 16;
+    while m > 0 && budget > 0 {
+        budget -= 1;
+        let r = (m - 1) % 26;
+        let r = r as u8;
+        letters.push(if upper { b'A' + r } else { b'a' + r });
+        m = (m - 1) / 26;
+    }
+    let mut k = letters.len();
+    while k > 0 {
+        k -= 1;
+        if k < letters.len() {
+            out.push(letters[k]);
+        }
+    }
+}
+
+fn push_roman(out: &mut Vec<u8>, n: usize, upper: bool) {
+    let values: &[usize] = &[1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
+    let lower: &[&[u8]] = &[b"m", b"cm", b"d", b"cd", b"c", b"xc", b"l", b"xl", b"x", b"ix", b"v", b"iv", b"i"];
+    let caps: &[&[u8]] = &[b"M", b"CM", b"D", b"CD", b"C", b"XC", b"L", b"XL", b"X", b"IX", b"V", b"IV", b"I"];
+    let mut m = n;
+    let mut i: usize = 0;
+    while i < values.len() && i < lower.len() && i < caps.len() {
+        let v = values[i];
+        let mut budget: usize = 4;
+        while m >= v && budget > 0 {
+            budget -= 1;
+            out.extend_from_slice(if upper { caps[i] } else { lower[i] });
+            m -= v;
+        }
+        i += 1;
+    }
+}
+
+/// The marker of a list item: its text, and whether it has one.
+pub fn marker(style: ListStyle, n: usize) -> Option<Vec<u8>> {
+    let mut m = Vec::new();
+    match style {
+        ListStyle::None => return None,
+        ListStyle::Disc => m.extend_from_slice(b"* "),
+        ListStyle::Circle => m.extend_from_slice(b"o "),
+        ListStyle::Square => m.extend_from_slice(b"+ "),
+        ListStyle::Decimal => {
+            push_number(&mut m, n);
+            m.extend_from_slice(b". ");
+        }
+        ListStyle::LowerAlpha | ListStyle::UpperAlpha => {
+            if n == 0 {
+                push_number(&mut m, n);
+            } else {
+                push_alpha(&mut m, n, style == ListStyle::UpperAlpha);
+            }
+            m.extend_from_slice(b". ");
+        }
+        ListStyle::LowerRoman | ListStyle::UpperRoman => {
+            if n == 0 || n >= 4000 {
+                push_number(&mut m, n);
+            } else {
+                push_roman(&mut m, n, style == ListStyle::UpperRoman);
+            }
+            m.extend_from_slice(b". ");
+        }
+    }
+    Some(m)
+}
+
+fn is_list(dom: &Dom, n: usize) -> bool {
+    is_html(dom, n, Tag::Ul) || is_html(dom, n, Tag::Ol) || is_html(dom, n, Tag::Menu) || is_html(dom, n, Tag::Dir)
+}
+
+/// Whether a block has blank lines around it (the UA style sheet's vertical margins), and how
+/// far it indents its contents.
+fn spacing(dom: &Dom, n: usize) -> (bool, usize) {
+    let Some(e) = dom.element(n) else {
+        return (false, 0)
+    };
+    if e.ns != Ns::Html {
+        return (false, 0);
+    }
+    match e.tag {
+        Tag::P | Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 | Tag::Pre | Tag::Listing
+        | Tag::Xmp | Tag::Plaintext | Tag::Dl | Tag::Table | Tag::Fieldset => (true, 0),
+        Tag::Blockquote | Tag::Figure => (true, 4),
+        Tag::Dd => (false, 4),
+        Tag::Ul | Tag::Ol | Tag::Menu | Tag::Dir => {
+            let nested = match dom.parent(n) {
+                Some(p) => is_list(dom, p) || is_html(dom, p, Tag::Li) || is_html(dom, p, Tag::Dd),
+                None => false,
+            };
+            (!nested, 2)
+        }
+        _ => (false, 0),
+    }
+}
+
+/// The text of element `n`'s text children, with white space collapsed.
+pub fn text_content(dom: &Dom, n: usize) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for &c in dom.children(n) {
+        if let Some(node) = dom.node(c) {
+            if let Data::Text(s) = &node.data {
+                raw.extend_from_slice(s.as_slice());
+            }
+        }
+    }
+    collapse(sanitize(raw.as_slice()).as_slice())
+}
+
+/// `s` with runs of white space made one space, and trimmed.
+pub fn collapse(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut space = false;
+    for &c in s {
+        if c == b' ' || c == b'\t' || c == b'\n' {
+            space = out.len() > 0;
+        } else {
+            if space {
+                out.push(b' ');
+            }
+            space = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The value of attribute `name` of element `n`, sanitized, with white space collapsed.
+pub fn attr_text(dom: &Dom, n: usize, name: &[u8]) -> Vec<u8> {
+    match dom.attribute(n, name) {
+        Some(v) => collapse(sanitize(v).as_slice()),
+        None => Vec::new(),
+    }
+}
+
+fn bracketed(text: &[u8]) -> Vec<u8> {
+    let mut w = Vec::new();
+    w.push(b'[');
+    w.extend_from_slice(text);
+    w.push(b']');
+    w
+}
+
+/// The text standing for a replaced element or a form control, if `n` is one.
+fn replaced(dom: &Dom, n: usize) -> Option<Vec<u8>> {
+    let e = dom.element(n)?;
+    if e.ns == Ns::Svg {
+        return None;
+    }
+    if e.ns != Ns::Html {
+        return None;
+    }
+    match e.tag {
+        Tag::Img => {
+            match dom.attribute(n, b"alt") {
+                Some(_) => {
+                    let alt = attr_text(dom, n, b"alt");
+                    if alt.len() == 0 { Some(Vec::new()) } else { Some(bracketed(alt.as_slice())) }
+                }
+                None => Some(b"[image]".to_vec()),
+            }
+        }
+        Tag::Input => {
+            let kind = crate::lower(attr_text(dom, n, b"type").as_slice());
+            let value = attr_text(dom, n, b"value");
+            match kind.as_slice() {
+                b"hidden" => Some(Vec::new()),
+                b"checkbox" => Some(if dom.attribute(n, b"checked").is_some() { b"[x]".to_vec() } else { b"[ ]".to_vec() }),
+                b"radio" => Some(if dom.attribute(n, b"checked").is_some() { b"(*)".to_vec() } else { b"( )".to_vec() }),
+                b"submit" | b"button" | b"reset" | b"image" => {
+                    if value.len() > 0 {
+                        Some(bracketed(value.as_slice()))
+                    } else if kind.as_slice() == b"reset" {
+                        Some(b"[Reset]".to_vec())
+                    } else {
+                        Some(b"[Submit]".to_vec())
+                    }
+                }
+                _ => {
+                    let mut w = Vec::new();
+                    w.push(b'[');
+                    w.extend_from_slice(value.as_slice());
+                    let mut k = columns(value.as_slice());
+                    while k < 12 {
+                        w.push(b'_');
+                        k += 1;
+                    }
+                    w.push(b']');
+                    Some(w)
+                }
+            }
+        }
+        Tag::Select => {
+            // The selected option, or the first.
+            let mut first: Option<usize> = None;
+            let mut chosen: Option<usize> = None;
+            let mut stack: Vec<usize> = Vec::new();
+            stack.push(n);
+            let mut budget = dom.len();
+            while budget > 0 {
+                budget -= 1;
+                let Some(m) = stack.pop() else {
+                    break
+                };
+                if dom.is_html(m, Tag::Option) {
+                    if first.is_none() {
+                        first = Some(m);
+                    }
+                    if chosen.is_none() && dom.attribute(m, b"selected").is_some() {
+                        chosen = Some(m);
+                    }
+                }
+                let children = dom.children(m);
+                let mut k = children.len();
+                while k > 0 {
+                    k -= 1;
+                    if k < children.len() {
+                        stack.push(children[k]);
+                    }
+                }
+            }
+            let mut w = Vec::new();
+            w.push(b'[');
+            let pick = if chosen.is_some() { chosen } else { first };
+            if let Some(o) = pick {
+                w.extend_from_slice(text_content(dom, o).as_slice());
+            }
+            w.extend_from_slice(b" v]");
+            Some(w)
+        }
+        Tag::Textarea => {
+            let t = text_content(dom, n);
+            let mut w = Vec::new();
+            w.extend_from_slice(b"[textarea: ");
+            w.extend_from_slice(t.as_slice());
+            w.push(b']');
+            Some(w)
+        }
+        Tag::Iframe => Some(b"[iframe]".to_vec()),
+        Tag::Video => Some(b"[video]".to_vec()),
+        Tag::Audio => Some(b"[audio]".to_vec()),
+        _ => None,
+    }
+}
+
+/// Lays out the subtree of `root` in `width` columns, aligning lines if `align`.
+pub fn run(dom: &Dom, prep: &Prep, rendered: &[Option<Vec<Line>>], root: usize, width: usize, align: bool) -> Vec<Line> {
+    let root_style = style_of(prep, root);
+    let mut st = State {
+        width: if width == 0 { 1 } else { width },
+        align,
+        lines: Vec::new(),
+        para: Vec::new(),
+        frames: Vec::new(),
+        want_blank: false,
+        marker: None,
+        links_open: 0,
+    };
+    st.frames.push(Frame { indent: 0, align: root_style.align });
+    let evs = events(dom, prep, rendered, root);
+    let mut open: Vec<Open> = Vec::new();
+    for ev in evs.as_slice() {
+        while open.len() > 0 && open[open.len() - 1].depth >= ev.depth {
+            if let Some(o) = open.pop() {
+                leave(&mut st, o);
+            }
+        }
+        let o = enter(&mut st, dom, prep, rendered, ev.node, ev.node == root);
+        open.push(Open { depth: ev.depth, block: o.block, spaced: o.spaced, link: o.link, button: o.button });
+    }
+    while open.len() > 0 {
+        if let Some(o) = open.pop() {
+            leave(&mut st, o);
+        }
+    }
+    flush(&mut st);
+    st.lines
+}
+
+fn enter(st: &mut State, dom: &Dom, prep: &Prep, rendered: &[Option<Vec<Line>>], n: usize, is_root: bool) -> Open {
+    let mut o = Open { depth: 0, block: false, spaced: false, link: 0, button: false };
+    let s = style_of(prep, n);
+    let Some(node) = dom.node(n) else {
+        return o
+    };
+    match &node.data {
+        Data::Text(text) => {
+            if s.visible {
+                let clean = sanitize(text.as_slice());
+                text_items(clean.as_slice(), s.white_space, attr_of(&s, st.links_open > 0), s.transform, &mut st.para);
+            }
+            return o;
+        }
+        Data::Element(_) => {}
+        _ => return o,
+    }
+    if is_root {
+        return o;
+    }
+    if n < rendered.len() {
+        if let Some(lines) = &rendered[n] {
+            flush(st);
+            st.want_blank = true;
+            for l in lines.as_slice() {
+                emit(st, l);
+            }
+            st.want_blank = true;
+            return o;
+        }
+    }
+    if is_block(s.display) {
+        flush(st);
+        let (spaced, extra) = spacing(dom, n);
+        if spaced {
+            st.want_blank = true;
+        }
+        let f = current(st);
+        let mut indent = add(f.indent, extra);
+        if s.display == Display::ListItem {
+            if let Some(m) = marker(s.list_style, number(prep.ordinals.as_slice(), n)) {
+                indent = add(indent, columns(m.as_slice()));
+                st.marker = Some(m);
+            }
+        }
+        st.frames.push(Frame { indent, align: s.align });
+        o.block = true;
+        o.spaced = spaced;
+        if dom.is_html(n, Tag::Hr) {
+            let mut l = empty_line();
+            let mut k: usize = 0;
+            let room = avail(st);
+            while k < room {
+                push(&mut l, b"-", 0);
+                k += 1;
+            }
+            emit(st, &l);
+        }
+    }
+    let link = number(prep.links.as_slice(), n);
+    if link > 0 {
+        st.links_open = add(st.links_open, 1);
+        o.link = link;
+    }
+    let attr = attr_of(&s, st.links_open > 0);
+    if dom.is_html(n, Tag::Br) {
+        st.para.push(Item::Break);
+    } else if dom.is_html(n, Tag::Button) {
+        st.para.push(Item::Word(b"[".to_vec(), attr, false));
+        o.button = true;
+    } else if let Some(w) = replaced(dom, n) {
+        if s.visible && w.len() > 0 {
+            st.para.push(Item::Word(w, attr, true));
+        }
+    }
+    o
+}
+
+fn leave(st: &mut State, o: Open) {
+    if o.button {
+        st.para.push(Item::Word(b"]".to_vec(), 0, false));
+    }
+    if o.link > 0 {
+        let mut w = Vec::new();
+        w.push(b'[');
+        push_number(&mut w, o.link);
+        w.push(b']');
+        st.para.push(Item::Word(w, LINK, false));
+        if st.links_open > 0 {
+            st.links_open -= 1;
+        }
+    }
+    if o.block {
+        flush(st);
+        if st.marker.is_some() {
+            emit(st, &empty_line());
+        }
+        st.frames.pop();
+        if o.spaced {
+            st.want_blank = true;
+        }
+    }
+}

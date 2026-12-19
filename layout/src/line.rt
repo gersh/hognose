@@ -1,0 +1,331 @@
+//! Lines of styled text, the items a paragraph is made of, and wrapping items into lines.
+
+use css::{Transform, WhiteSpace};
+
+pub const BOLD: u8 = 1;
+pub const ITALIC: u8 = 2;
+pub const UNDERLINE: u8 = 4;
+pub const STRIKE: u8 = 8;
+pub const LINK: u8 = 16;
+
+/// Bytes `start..end` of a line's text have attributes `attr`.
+#[derive(Clone, Copy, Drop)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub attr: u8,
+}
+
+/// A line of output: UTF-8 text with no control characters, its attributed spans, and its width
+/// in columns (one per code point).
+#[derive(Clone, Drop)]
+pub struct Line {
+    pub text: Vec<u8>,
+    pub spans: Vec<Span>,
+    pub width: usize,
+}
+
+/// `a + b`, or `usize::MAX` if that overflows.
+pub fn add(a: usize, b: usize) -> usize
+    ensures { a ≤ result }
+{
+    if a <= usize::MAX - b { a + b } else { usize::MAX }
+}
+
+/// The number of columns `s` takes: its code points, counting each byte that does not continue
+/// a UTF-8 sequence.
+pub fn columns(s: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for &c in s {
+        if c < 0x80 || c >= 0xc0 {
+            n = add(n, 1);
+        }
+    }
+    n
+}
+
+pub fn empty_line() -> Line {
+    Line { text: Vec::new(), spans: Vec::new(), width: 0 }
+}
+
+/// Appends `s` with attributes `attr`.
+pub fn push(line: &mut Line, s: &[u8], attr: u8) {
+    if s.len() == 0 {
+        return;
+    }
+    let start = line.text.len();
+    line.text.extend_from_slice(s);
+    let end = line.text.len();
+    line.width = add(line.width, columns(s));
+    if attr == 0 {
+        return;
+    }
+    let n = line.spans.len();
+    if n > 0 {
+        let last = line.spans[n - 1];
+        if last.attr == attr && last.end == start {
+            line.spans[n - 1] = Span { start: last.start, end, attr };
+            return;
+        }
+    }
+    line.spans.push(Span { start, end, attr });
+}
+
+/// Appends `n` spaces with attributes `attr`.
+pub fn spaces(line: &mut Line, n: usize, attr: u8) {
+    let mut s = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        s.push(b' ');
+        i += 1;
+    }
+    push(line, s.as_slice(), attr);
+}
+
+/// Appends line `other`.
+pub fn append(line: &mut Line, other: &Line) {
+    let base = line.text.len();
+    line.text.extend_from_slice(other.text.as_slice());
+    line.width = add(line.width, other.width);
+    for s in other.spans.as_slice() {
+        line.spans.push(Span { start: add(base, s.start), end: add(base, s.end), attr: s.attr });
+    }
+}
+
+/// A piece of a paragraph.
+#[derive(Clone, Drop)]
+pub enum Item {
+    /// Text with no break opportunity inside, its attributes, and whether it may be broken
+    /// anywhere if it is too long for a line.
+    Word(Vec<u8>, u8, bool),
+    /// `n` spaces, their attributes, whether a line may break here, and whether they collapse
+    /// with neighbouring collapsible spaces (and vanish at the start and end of a line).
+    Glue(usize, u8, bool, bool),
+    /// A forced line break.
+    Break,
+}
+
+/// Removes what a terminal could take as a control sequence: C0 controls other than tab and
+/// newline, DEL, and the C1 controls (U+0080 to U+009F, `C2 80` to `C2 9F` in UTF-8).
+pub fn sanitize(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == 0xc2 && i + 1 < s.len() && s[i + 1] >= 0x80 && s[i + 1] < 0xa0 {
+            i += 2;
+        } else {
+            if c >= 0x20 && c != 0x7f {
+                out.push(c);
+            } else if c == b'\t' || c == b'\n' {
+                out.push(c);
+            } else if c == b'\r' || c == 0x0c {
+                out.push(b' ');
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn transform_byte(c: u8, t: Transform, first: bool) -> u8 {
+    let upper = c >= b'a' && c <= b'z';
+    let lower = c >= b'A' && c <= b'Z';
+    match t {
+        Transform::Uppercase => if upper { c - 32 } else { c },
+        Transform::Lowercase => if lower { c + 32 } else { c },
+        Transform::Capitalize => if first && upper { c - 32 } else { c },
+        Transform::None => c,
+    }
+}
+
+fn word(out: &mut Vec<Item>, w: &[u8], attr: u8, wrappable: bool, t: Transform) {
+    if w.len() == 0 {
+        return;
+    }
+    // A no-break space keeps the words together and shows as a space.
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < w.len() {
+        if w[i] == 0xc2 && i + 1 < w.len() && w[i + 1] == 0xa0 {
+            v.push(b' ');
+            i += 2;
+        } else {
+            v.push(transform_byte(w[i], t, i == 0));
+            i += 1;
+        }
+    }
+    out.push(Item::Word(v, attr, wrappable));
+}
+
+/// The items for text `s` (already sanitized) under `white-space: ws`.
+pub fn text_items(s: &[u8], ws: WhiteSpace, attr: u8, t: Transform, out: &mut Vec<Item>) {
+    let collapse = match ws {
+        WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine => true,
+        WhiteSpace::Pre | WhiteSpace::PreWrap => false,
+    };
+    let wrap = match ws {
+        WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine => true,
+        WhiteSpace::Nowrap | WhiteSpace::Pre => false,
+    };
+    let newlines = match ws {
+        WhiteSpace::Normal | WhiteSpace::Nowrap => false,
+        _ => true,
+    };
+    // The column within the current line of preserved text, for tab stops.
+    let mut column: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'\n' && newlines {
+            out.push(Item::Break);
+            column = 0;
+            i += 1;
+        } else if c == b' ' || c == b'\t' || c == b'\n' {
+            if collapse {
+                let mut j = i;
+                while j < s.len() && (s[j] == b' ' || s[j] == b'\t' || (s[j] == b'\n' && !newlines)) {
+                    j += 1;
+                }
+                out.push(Item::Glue(1, attr, wrap, true));
+                i = if j > i { j } else { i + 1 };
+            } else {
+                let n = if c == b'\t' { 8 - column % 8 } else { 1 };
+                out.push(Item::Glue(n, attr, wrap, false));
+                column = add(column, n);
+                i += 1;
+            }
+        } else {
+            let mut j = i;
+            while j < s.len() && s[j] != b' ' && s[j] != b'\t' && s[j] != b'\n' {
+                j += 1;
+            }
+            let end = if j > i { j } else { i + 1 };
+            let end = if end <= s.len() { end } else { s.len() };
+            if i < end {
+                word(out, &s[i..end], attr, wrap, t);
+                column = add(column, columns(&s[i..end]));
+            }
+            i = end;
+        }
+    }
+}
+
+/// The glue waiting to be placed before the next word.
+#[derive(Clone, Copy, Drop)]
+struct Pending {
+    n: usize,
+    attr: u8,
+    breakable: bool,
+    collapsible: bool,
+}
+
+/// Wraps a paragraph into lines of at most `width` columns, where the words allow: a word
+/// longer than a line is broken anywhere if it is wrappable and `break_words`, and overflows
+/// if not. (Measuring a table cell's narrowest layout does not break words.)
+pub fn wrap(items: &[Item], width: usize, break_words: bool) -> Vec<Line> {
+    let width = if width == 0 { 1 } else { width };
+    let mut lines = Vec::new();
+    let mut line = empty_line();
+    // Whether the line has content (preserved spaces count).
+    let mut started = false;
+    let mut pending: Option<Pending> = None;
+    let mut i: usize = 0;
+    while i < items.len() {
+        match &items[i] {
+            Item::Break => {
+                lines.push(core::mem::replace(&mut line, empty_line()));
+                started = false;
+                pending = None;
+                i += 1;
+            }
+            Item::Glue(n, attr, breakable, collapsible) => {
+                let g = Pending { n: *n, attr: *attr, breakable: *breakable, collapsible: *collapsible };
+                pending = match pending {
+                    None => {
+                        if g.collapsible && !started { None } else { Some(g) }
+                    }
+                    Some(p) => {
+                        if p.collapsible && g.collapsible {
+                            Some(p)
+                        } else {
+                            Some(Pending {
+                                n: add(p.n, g.n),
+                                attr: p.attr,
+                                breakable: p.breakable || g.breakable,
+                                collapsible: p.collapsible && g.collapsible,
+                            })
+                        }
+                    }
+                };
+                i += 1;
+            }
+            Item::Word(_, _, _) => {
+                // A chunk: the words up to the next glue or break, which stay together.
+                let mut j = i;
+                let mut chunk: usize = 0;
+                let mut wrappable = true;
+                while j < items.len() {
+                    match &items[j] {
+                        Item::Word(w, _, wr) => {
+                            chunk = add(chunk, columns(w.as_slice()));
+                            wrappable = wrappable && *wr;
+                            j += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let glue = match pending {
+                    Some(p) => p.n,
+                    None => 0,
+                };
+                let can_break = match pending {
+                    Some(p) => p.breakable && started,
+                    None => false,
+                };
+                if can_break && add(add(line.width, glue), chunk) > width {
+                    lines.push(core::mem::replace(&mut line, empty_line()));
+                    started = false;
+                } else if let Some(p) = pending {
+                    spaces(&mut line, p.n, p.attr);
+                    started = true;
+                }
+                pending = None;
+                let mut k = i;
+                while k < j && k < items.len() {
+                    if let Item::Word(w, attr, _) = &items[k] {
+                        if break_words && wrappable && add(line.width, columns(w.as_slice())) > width {
+                            place_broken(&mut lines, &mut line, w.as_slice(), *attr, width);
+                        } else {
+                            push(&mut line, w.as_slice(), *attr);
+                        }
+                    }
+                    k += 1;
+                }
+                started = true;
+                i = if j > i { j } else { i + 1 };
+            }
+        }
+    }
+    if started {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Places a word that does not fit, breaking it between code points at the line width.
+fn place_broken(lines: &mut Vec<Line>, line: &mut Line, w: &[u8], attr: u8, width: usize) {
+    let mut i: usize = 0;
+    while i < w.len() {
+        // One code point: a lead byte and its continuation bytes.
+        let mut j = i + 1;
+        while j < w.len() && w[j] >= 0x80 && w[j] < 0xc0 {
+            j += 1;
+        }
+        if line.width >= width {
+            lines.push(core::mem::replace(line, empty_line()));
+        }
+        push(line, &w[i..j], attr);
+        i = j;
+    }
+}
