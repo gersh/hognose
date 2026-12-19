@@ -1,4 +1,120 @@
-# hognose-tokenizer
+# hognose: a verified web browser in Rattle
+
+I'm building a web browser in [Rattle](https://github.com/anthropics/rattle), Anthropic's formally
+verified, Rust-like language. The goal is a fully featured browser, with JavaScript and images,
+where every part that reads untrusted bytes comes with a machine-checked proof that it can't
+crash.
+
+This is the first step: a **text-mode browser**, like lynx. It already parses real pages with
+proved-safe code: HTML, CSS, layout, URLs (with international domain names), HTTP and character
+decoding. The proofs rule out out-of-bounds access, overflow and panics on every input, and for
+most crates they also prove that every loop ends.
+
+There's a lot left to build, and **I need help: pull requests are welcome**. See
+[What's next](#whats-next) and [Contributing](#contributing).
+
+The code so far was written by Claude, Anthropic's AI model, working as a coding agent: I set the
+goals and the ground rules, and reviewed each phase. [WRITEUP.md](WRITEUP.md) is its account of
+learning Rattle, which came out after its training.
+
+Here it is on Hacker News:
+
+```
+ 1.     Expanding our safeguards on AI research[11] (anthropic.com[12])
+        239 points by surprisetalk[13] 3 hours ago[14] | 191 comments[15]
+ 2.     Anna's Archive Torrent Swarm Triage[16] (project-elyx.github.io[17])
+        983 points by rendx[18] 11 hours ago[19] | 291 comments[20]
+-- Hacker News -- 8% -- ? help >
+```
+
+## What works
+
+| Part | Crate | Proved | Tested |
+|---|---|---|---|
+| HTML tokenizer (WHATWG §13.2.5) | `tokenizer` | total | html5lib-tests: 7,042/7,046 runs on tokens |
+| HTML tree construction (§13.2.6), with quirks mode, adoption agency, foster parenting, templates, SVG/MathML | `html` | total | html5lib-tests tree construction: 1,777/1,784 |
+| CSS: syntax, selectors (every combinator and attribute operator, structural pseudo-classes, `:is`/`:where`/`:not`), cascade, `<style>`, `<link rel=stylesheet>`, `style=""`, media types | `css` | total | 1,858/1,858 selector cases against cssselect; 29 cascade cases |
+| Layout for a terminal: blocks, inline wrapping, lists, tables (`colspan`, CSS tables, captions), `white-space`, `display`, alignment, numbered links, `#fragment` anchors | `layout` | total | 34 render cases; property tests on 2,000 random documents |
+| URLs (WHATWG URL Standard) with IDNA (UTS #46, NFC, bidi, Punycode) | `web` | total | WPT: 987/987 URL cases, 2,782/2,782 IDNA cases |
+| HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan, UTF-8, windows-1252) | `web` | total | 12,000 fuzzed responses against a Python model |
+| Networking: `http:`, `file:`, and `https:` through a `curl` helper | `net` | never panics | 34 loopback cases |
+| The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
+
+"Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
+drops termination, for the code that waits on the network or the keyboard. Each crate's
+proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
+planted on purpose to check that the proofs bite, and the prover refuses all 13.
+[BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
+boundary. Each crate's README has its details and limits.
+
+What's not proved: spec conformance (that's what the tests are for), the `https:` helper (`curl`,
+a separate process whose output the verified parser reads as untrusted bytes), and Rattle's own
+trusted base (see [Assumptions](#assumptions)).
+
+## Try it
+
+You need Rattle's compiler, built from source as Rattle's README describes (its bootstrap takes
+about 4 hours). Clone it beside this repository at commit `3237c1496`, so that `../rattle/rattle`
+holds its Bazel module. Then:
+
+```bash
+bazel build //browse
+```
+
+```bash
+bazel-bin/browse/browse http://example.com/
+```
+
+On a terminal it's a pager:
+- Enter shows the next screen, and a number follows that link;
+- `u` goes back, `g URL` goes to a URL, and `/text` finds text;
+- `?` shows the rest, and `q` quits.
+
+When its output goes to a pipe, or with `--dump`, it prints the page and its links. For
+`https:`, start the helper first:
+
+```bash
+tools/https-helper.sh "$XDG_RUNTIME_DIR/hognose" &
+```
+
+```bash
+HOGNOSE_HELPER="$XDG_RUNTIME_DIR/hognose" bazel-bin/browse/browse https://news.ycombinator.com/
+```
+
+## What's next
+
+The text browser is the base; these are the steps toward a full one. Each is a good place to
+help.
+
+- **JavaScript, inside a verified WebAssembly sandbox.** A Wasm interpreter written in Rattle,
+  proved memory-safe, would run an existing JS engine compiled to Wasm. A bug in the engine then
+  stays inside the sandbox. DOM bindings come after that.
+- **Images**, with decoders proved not to crash, drawn as terminal graphics.
+- **Forms**: today, inputs are shown but can't be filled in.
+- **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings
+  (Shift_JIS, GBK, UTF-16…), compression, cookies.
+
+## Contributing
+
+Issues and pull requests are welcome, from bug reports on pages that render badly to new crates.
+Rattle is new, so expect to learn it from its repository: start with its `skills/rattle/SKILL.md`.
+[notes/RATTLE_NOTES.md](notes/RATTLE_NOTES.md) has what this project learned the hard way.
+
+The ground rules that keep the claims above true:
+
+- **Proofs stay honest.** Don't weaken a contract, or add an `assume`, `admit`, axiom or trusted
+  function, to make a proof pass. If one is truly needed, say so in the pull request and list it
+  under [Assumptions](#assumptions).
+- **Crates stay total.** The parsers and decoders stay `#![total]`. Code that does I/O can be
+  `#![never_panics]`.
+- **The build is the check.** `bazel build` of every target must succeed. Run the test scripts in
+  `tests/` that cover what you changed; each crate's README says which. A bug fix should come
+  with a test case.
+
+## The tokenizer
+
+This project started as a verified HTML5 tokenizer, the first milestone. What follows is its
+original write-up, which still holds.
 
 An HTML5 tokenizer written in [Rattle](https://github.com/anthropics/rattle), Anthropic's formally verified,
 Rust-like language. It implements the WHATWG tokenizer state machine
@@ -19,7 +135,7 @@ each phase. Claude wrote the code, contracts, proofs, harness and documents, lea
 repository, since Rattle was released on 17 December 2026, after Claude's training.
 [WRITEUP.md](WRITEUP.md) is its account of what that was like.
 
-## Quick start
+### Quick start
 
 You need Rattle's compiler, built from source as Rattle's README describes; its bootstrap took 4 h 20 min
 on a 4-core VM. This project was built against Rattle commit `3237c1496` (the initial release). Clone
@@ -51,7 +167,7 @@ the newline-normalized input).
 An optional first argument picks the initial state (`plaintext`, `rcdata`, `rawtext`, `script` or
 `cdata`). An optional second argument gives the last start tag, as html5lib-tests needs.
 
-## What is verified
+### What is verified
 
 These hold for every input, assuming the [trusted base](#assumptions) is correct.
 
@@ -99,7 +215,7 @@ Rattle writes `NAME.verdict.axioms` whenever a verified program depends on one, 
 Verification takes about 10 s for the tokenizer crate after an edit. A clean build takes 8 min 49 s on a
 4-core VM, because it also re-verifies Rattle's `core`, `alloc`, `os` and `std`.
 
-## What is not verified
+### What is not verified
 
 - **Spec conformance.** Nothing proves that the tokens are the ones the WHATWG spec gives. The state
   machine is a hand transcription of the spec, checked by html5lib-tests and by differential testing
@@ -129,7 +245,7 @@ Verification takes about 10 s for the tokenizer crate after an edit. A clean bui
 - **Character encodings other than UTF-8**, and the tree builder. This is a tokenizer only, so
   `<![CDATA[` is always a bogus comment, as the html5lib tokenizer tests expect without a tree.
 
-## Assumptions
+### Assumptions
 
 The claims above hold only if Rattle's trusted base is correct. Rattle's
 [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) gives the full
@@ -161,7 +277,7 @@ Two choices of this project add nothing to that list:
 Within those assumptions, one input is tested rather than proved: the correctness of the generated entity
 table.
 
-## Test results
+### Test results
 
 From [html5lib-tests](https://github.com/html5lib/html5lib-tests) `tokenizer/*.test` (commit `c5495c5`),
 run by `tests/run_tests.py`. RESULTS.md has the per-file table and the reasons for each exclusion.
@@ -192,7 +308,7 @@ Inputs with `<?` differ on purpose: the spec added processing-instruction states
 A fuzz run of 20,000 random inputs across all initial states exited cleanly every time. Time grows
 linearly with input size for every adversarial input tried, up to 8 MB.
 
-## Benchmark
+### Benchmark
 
 `html5tok` against [html5ever](https://github.com/servo/html5ever) 0.40.1's tokenizer, without its tree
 builder.
@@ -221,7 +337,7 @@ It does less in two others:
 
 So read this as "the same order of magnitude", not as a precise ranking.
 
-## Layout
+### Layout
 
 | Path | What |
 |---|---|
@@ -244,3 +360,6 @@ named-reference data is CC BY 4.0 (below).
 - The named-reference data comes from the WHATWG HTML Living Standard, © WHATWG (Apple, Google, Mozilla,
   Microsoft), CC BY 4.0.
 - The `cli` crate is © 2026 Anthropic PBC, Apache-2.0.
+- The IDNA tables in `web/src/idna_data.rt` are derived from the Unicode Character Database
+  (Unicode License v3), through the `idna` package (BSD-3-Clause, © Kim Davies and contributors)
+  and Python's `unicodedata`.
