@@ -16,7 +16,7 @@
 //! With standard input a terminal, or with `--interactive`, it is a pager (`ui`): it shows a
 //! screen at a time, reads a command line, and follows links, goes back, finds text… With
 //! `--plain` it shows no ANSI attributes. Otherwise, or with `--dump`, it prints the page and then
-//! its links as absolute URLs (80 columns by default; `--ansi` for attributes).
+//! its links as absolute URLs (80 columns by default; `--ansi` for attributes, and for images drawn in 24-bit color).
 //!
 //! An argument that is not a URL is taken as a path if it starts with `/`, and otherwise as a
 //! host name for `http:`. The helper's directory is `--helper DIR`, or else the environment
@@ -340,6 +340,93 @@ fn sheets_of(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher) -> Vec<Vec<u8>
     sheets
 }
 
+/// The most images fetched for a page.
+const MAX_IMAGES: usize = 32;
+
+/// Images fetched and decoded, by absolute URL: `urls[k]` is `pictures[k]` (empty if it could
+/// not be fetched or decoded).
+#[derive(Drop)]
+struct Pictures {
+    urls: Vec<Vec<u8>>,
+    pictures: Vec<layout::Picture>,
+}
+
+fn no_pictures() -> Pictures {
+    Pictures { urls: Vec::new(), pictures: Vec::new() }
+}
+
+/// The `<img>` elements under `root` with a `src`, and the `src` made absolute, in tree order.
+/// Those whose `width` or `height` says they are too small to draw are left out.
+#[partial]
+#[unconfined]
+fn image_sources(dom: &Dom, root: usize, base: &Url) -> Vec<(usize, Vec<u8>)> {
+    let mut out = Vec::new();
+    for &n in css::selector::tree(dom, root).order.as_slice() {
+        if !dom.is_html(n, Tag::Img) {
+            continue;
+        }
+        let small = |name: &[u8]| match layout::engine::pixels(dom, n, name) {
+            Some(v) => v < layout::picture::MIN_PIXELS,
+            None => false,
+        };
+        if small(b"width") || small(b"height") {
+            continue;
+        }
+        let Some(src) = dom.attribute(n, b"src") else {
+            continue
+        };
+        if let Some(u) = web::url::parse(src, Some(base)) {
+            out.push((n, serialize(&u, false)));
+        }
+    }
+    out
+}
+
+/// Fetches and decodes the images of `sources` not in `cache` yet, up to `MAX_IMAGES` in all.
+#[partial]
+#[unconfined]
+fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher, cache: &mut Pictures) {
+    for (_, url) in sources {
+        if cache.urls.len() >= MAX_IMAGES {
+            return;
+        }
+        if cache.urls.contains(url) {
+            continue;
+        }
+        let mut picture = layout::Picture { width: 0, height: 0, rgba: Vec::new() };
+        if let Some(u) = web::url::parse(url.as_slice(), None) {
+            let origin = net::Origin { initiator: Some(base.clone()), top_level: false };
+            if let Ok(got) = send_with(f, &u, b"GET", b"", b"", &origin) {
+                if got.status < 400 {
+                    if let Ok(im) = image::decode(got.body.as_slice()) {
+                        picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba };
+                    }
+                }
+            }
+        }
+        cache.urls.push(url.clone());
+        cache.pictures.push(picture);
+    }
+}
+
+/// Which picture in `cache` each of `sources` shows.
+#[partial]
+#[unconfined]
+fn uses_of(sources: &[(usize, Vec<u8>)], cache: &Pictures) -> Vec<(usize, usize)> {
+    let mut uses = Vec::new();
+    for (n, url) in sources {
+        let mut k: usize = 0;
+        while k < cache.urls.len() {
+            if &cache.urls[k] == url {
+                uses.push((*n, k));
+                break;
+            }
+            k += 1;
+        }
+    }
+    uses
+}
+
 /// The page's links, made absolute against `base`.
 #[partial]
 #[unconfined]
@@ -372,9 +459,13 @@ fn render(fetched: &Fetched, f: &mut Fetcher, engine: Option<&[u8]>, log: bool, 
     }
     let base = base_url(&dom, &fetched.url);
     let sheets = if parsed.html { sheets_of(&dom, root, &base, f) } else { Vec::new() };
-    let mut page = layout_all(&dom, root, sheets.as_slice(), width);
+    // Pictures need colors: without `--ansi`, images show their `alt` text.
+    let mut cache = no_pictures();
+    let sources = if ansi && parsed.html { image_sources(&dom, root, &base) } else { Vec::new() };
+    fetch_pictures(sources.as_slice(), &base, f, &mut cache);
+    let uses = uses_of(sources.as_slice(), &cache);
+    let mut page = layout::layout_pictures(&dom, root, sheets.as_slice(), width, None, cache.pictures.as_slice(), uses.as_slice());
     absolute(&mut page, &base);
-    let _ = ansi;
     page
 }
 
@@ -617,6 +708,7 @@ struct Doc {
     session: jsdom::Session,
     root: usize,
     sheets: Vec<Vec<u8>>,
+    pictures: Pictures,
     url: Url,
     status: u16,
     started: Option<std::time::Instant>,
@@ -757,8 +849,10 @@ fn to_ui(page: &layout::Page, url: &Url, status: u16, ansi: bool, live: bool) ->
 fn relayout(doc: &Doc, width: usize, ansi: bool) -> ui::Page {
     let dom = &doc.session.page.dom;
     let live = live_of(&doc.session.page);
-    let mut page = layout::layout_live(dom, doc.root, doc.sheets.as_slice(), width, Some(&live));
     let base = base_url(dom, &doc.url);
+    let sources = if ansi { image_sources(dom, doc.root, &base) } else { Vec::new() };
+    let uses = uses_of(sources.as_slice(), &doc.pictures);
+    let mut page = layout::layout_pictures(dom, doc.root, doc.sheets.as_slice(), width, Some(&live), doc.pictures.pictures.as_slice(), uses.as_slice());
     absolute(&mut page, &base);
     to_ui(&page, &doc.url, doc.status, ansi, !jsdom::ended(&doc.session))
 }
@@ -800,12 +894,16 @@ fn load(url: &Url, form: Option<&Form>, origin: &net::Origin, f: &mut Fetcher, e
     let mut page = jsdom::new_page(parsed.dom);
     page.cookie_context = Some(cookie::context(&fetched.url, false, true, true, net::now_seconds()));
     let session = jsdom::open(e, page, address.as_slice(), sources, now_ns());
-    let mut doc = Doc { session, root, sheets: Vec::new(), url: fetched.url.clone(), status: fetched.status, started: std::time::Instant::try_now().ok() };
+    let mut doc = Doc { session, root, sheets: Vec::new(), pictures: no_pictures(), url: fetched.url.clone(), status: fetched.status, started: std::time::Instant::try_now().ok() };
     settle(&mut doc, f, 0, SCRIPT_FUEL);
     serve(&mut doc, f);
     let _ = jsdom::take_output(&mut doc.session);
     let base = base_url(&doc.session.page.dom, &fetched.url);
     doc.sheets = sheets_of(&doc.session.page.dom, root, &base, f);
+    if ansi {
+        let sources = image_sources(&doc.session.page.dom, root, &base);
+        fetch_pictures(sources.as_slice(), &base, f, &mut doc.pictures);
+    }
     doc.session.page.changed = false;
     let page = relayout(&doc, width, ansi);
     Ok((page, Some(doc)))

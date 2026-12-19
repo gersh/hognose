@@ -1,7 +1,7 @@
 //! Writing a laid-out page as text: plain, or with ANSI attributes for a terminal.
 
 use crate::Page;
-use crate::line::{BOLD, ITALIC, LINK, Line, STRIKE, UNDERLINE};
+use crate::line::{BOLD, HAS_BG, HAS_FG, ITALIC, LINK, Line, PIXEL, STRIKE, UNDERLINE, columns};
 
 fn push_number(out: &mut Vec<u8>, n: usize) {
     let mut digits = Vec::new();
@@ -34,6 +34,30 @@ fn trimmed(l: &Line) -> &[u8] {
     &t[..end]
 }
 
+/// `;R;G;B` for the 24 bits of `c`.
+fn rgb(out: &mut Vec<u8>, c: u64) {
+    out.push(b';');
+    push_number(out, ((c >> 16) & 255) as usize);
+    out.push(b';');
+    push_number(out, ((c >> 8) & 255) as usize);
+    out.push(b';');
+    push_number(out, (c & 255) as usize);
+}
+
+/// The SGR sequence for a picture's cell: 24-bit colors.
+fn sgr_pixel(out: &mut Vec<u8>, color: u64) {
+    out.extend_from_slice(b"\x1b[0");
+    if color & HAS_FG != 0 {
+        out.extend_from_slice(b";38;2");
+        rgb(out, color & 0xff_ffff);
+    }
+    if color & HAS_BG != 0 {
+        out.extend_from_slice(b";48;2");
+        rgb(out, (color >> 24) & 0xff_ffff);
+    }
+    out.push(b'm');
+}
+
 /// The SGR sequence for attributes `a`.
 fn sgr(out: &mut Vec<u8>, a: u8) {
     out.extend_from_slice(b"\x1b[0");
@@ -55,24 +79,53 @@ fn sgr(out: &mut Vec<u8>, a: u8) {
     out.push(b'm');
 }
 
-/// One line, with ANSI attributes if `ansi`.
+/// One line, with ANSI attributes if `ansi`. Without them a picture's cells are spaces.
 pub fn line_text(out: &mut Vec<u8>, l: &Line, ansi: bool) {
     let text = trimmed(l);
-    if !ansi {
-        out.extend_from_slice(text);
-        return;
-    }
     let mut at: usize = 0;
+    // Whether a picture's colors are on, and which.
+    let mut open = false;
+    let mut last: u64 = 0;
     for s in l.spans.as_slice() {
         let start = if s.start < text.len() { s.start } else { text.len() };
         let end = if s.end < text.len() { s.end } else { text.len() };
+        if !ansi {
+            if s.attr == PIXEL && at <= start && start < end {
+                out.extend_from_slice(&text[at..start]);
+                let mut k = columns(&text[start..end]);
+                while k > 0 {
+                    out.push(b' ');
+                    k -= 1;
+                }
+                at = end;
+            }
+            continue;
+        }
         if at <= start && start < end {
+            if at < start && open {
+                out.extend_from_slice(b"\x1b[0m");
+                open = false;
+            }
             out.extend_from_slice(&text[at..start]);
-            sgr(out, s.attr);
-            out.extend_from_slice(&text[start..end]);
-            out.extend_from_slice(b"\x1b[0m");
+            if s.attr == PIXEL {
+                // Cells next to each other share their colors' sequence while it holds.
+                if !(open && last == s.color) {
+                    sgr_pixel(out, s.color);
+                }
+                open = true;
+                last = s.color;
+                out.extend_from_slice(&text[start..end]);
+            } else {
+                sgr(out, s.attr);
+                out.extend_from_slice(&text[start..end]);
+                out.extend_from_slice(b"\x1b[0m");
+                open = false;
+            }
             at = end;
         }
+    }
+    if open {
+        out.extend_from_slice(b"\x1b[0m");
     }
     if at < text.len() {
         out.extend_from_slice(&text[at..]);

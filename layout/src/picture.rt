@@ -1,0 +1,119 @@
+//! Pictures in a terminal: each cell is a half block whose foreground is one pixel and whose
+//! background is the one below it, in 24-bit color.
+
+use html::Dom;
+use crate::engine::pixels;
+use crate::line::{Line, add, empty_line, push_pixel};
+
+/// A decoded image: `rgba` holds `width × height` pixels, four bytes each, rows top to bottom.
+#[derive(Clone, Drop)]
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// CSS pixels a cell's column takes, and a half cell's row: a terminal cell is about 8 × 16.
+const CELL: usize = 8;
+/// The most lines a picture takes.
+pub const MAX_LINES: usize = 40;
+/// Smaller than this (in CSS pixels, either way) and a picture is left to its `alt` text: an
+/// icon drawn as a block would break up the text around it.
+pub const MIN_PIXELS: usize = 24;
+
+fn mul_div(a: usize, b: usize, c: usize) -> usize {
+    if c == 0 { 0 } else { a.saturating_mul(b) / c }
+}
+
+/// The columns and half rows `pic` takes for element `n`, at most `room` columns wide: from its
+/// `width` and `height` attributes, keeping its proportions if it has only one, or its own size.
+/// `(0, 0)` if it is too small to draw.
+pub fn size(dom: &Dom, n: usize, pic: &Picture, room: usize) -> (usize, usize) {
+    let (iw, ih) = (pic.width, pic.height);
+    let (w, h) = match (pixels(dom, n, b"width"), pixels(dom, n, b"height")) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, mul_div(ih, w, iw)),
+        (None, Some(h)) => (mul_div(iw, h, ih), h),
+        (None, None) => (iw, ih),
+    };
+    if w < MIN_PIXELS || h < MIN_PIXELS {
+        return (0, 0);
+    }
+    let mut cols = w.saturating_add(CELL - 1) / CELL;
+    let mut halves = h.saturating_add(CELL - 1) / CELL;
+    if cols > room {
+        halves = mul_div(halves, room, cols);
+        cols = room;
+    }
+    if halves > 2 * MAX_LINES {
+        cols = mul_div(cols, 2 * MAX_LINES, halves);
+        halves = 2 * MAX_LINES;
+    }
+    if cols == 0 || halves == 0 {
+        return (0, 0);
+    }
+    (cols, halves)
+}
+
+fn byte(b: &[u8], i: usize) -> u64 {
+    if i < b.len() { b[i] as u64 } else { 0 }
+}
+
+/// The color of the part of `pic` under cell column `cx` of `cols` and half row `hy` of
+/// `halves`: its pixels averaged, weighted by their alpha. `None` if it is mostly transparent.
+fn cell(pic: &Picture, cx: usize, hy: usize, cols: usize, halves: usize) -> Option<u32> {
+    let x0 = mul_div(cx, pic.width, cols);
+    let x1 = mul_div(add(cx, 1), pic.width, cols).max(add(x0, 1)).min(pic.width);
+    let y0 = mul_div(hy, pic.height, halves);
+    let y1 = mul_div(add(hy, 1), pic.height, halves).max(add(y0, 1)).min(pic.height);
+    let mut count: u64 = 0;
+    let mut alpha: u64 = 0;
+    let mut r: u64 = 0;
+    let mut g: u64 = 0;
+    let mut b: u64 = 0;
+    let mut y = y0;
+    while y < y1 {
+        let row = y.saturating_mul(pic.width);
+        let mut x = x0;
+        while x < x1 {
+            let o = row.saturating_add(x).saturating_mul(4);
+            let a = byte(pic.rgba.as_slice(), o.saturating_add(3));
+            r = r.saturating_add(byte(pic.rgba.as_slice(), o).saturating_mul(a));
+            g = g.saturating_add(byte(pic.rgba.as_slice(), o.saturating_add(1)).saturating_mul(a));
+            b = b.saturating_add(byte(pic.rgba.as_slice(), o.saturating_add(2)).saturating_mul(a));
+            alpha = alpha.saturating_add(a);
+            count = count.saturating_add(1);
+            x += 1;
+        }
+        y += 1;
+    }
+    if count == 0 || alpha < count.saturating_mul(128) {
+        return None;
+    }
+    let r = (r / alpha) & 255;
+    let g = (g / alpha) & 255;
+    let b = (b / alpha) & 255;
+    let c = (r << 16) | (g << 8) | b;
+    Some(if c <= 0xff_ffff { c as u32 } else { 0 })
+}
+
+/// `pic` drawn in `cols` columns and `halves` half rows.
+pub fn draw(pic: &Picture, cols: usize, halves: usize) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let rows = halves.saturating_add(1) / 2;
+    let mut row: usize = 0;
+    while row < rows {
+        let hy = row.saturating_mul(2);
+        let mut l = empty_line();
+        let mut cx: usize = 0;
+        while cx < cols {
+            let upper = cell(pic, cx, hy, cols, halves);
+            let lower = if add(hy, 1) < halves { cell(pic, cx, add(hy, 1), cols, halves) } else { None };
+            push_pixel(&mut l, upper, lower);
+            cx += 1;
+        }
+        lines.push(l);
+        row += 1;
+    }
+    lines
+}

@@ -37,7 +37,19 @@ enclosing table copies a nested one in as finished lines.
   element starts; an element that adds no line of its own gets its parent's. The pager uses this
   for `#fragment` URLs.
 - **Replaced elements and controls.**
-  - Images show as `[alt]`, as `[image]` without `alt`, and as nothing for `alt=""`. A spacer
+  - Pictures. With `--ansi`, `browse` fetches and decodes a page's images (`<img src>`, up to
+    32 a page) and passes them to `layout_pictures`. An image at least 24 pixels each way is drawn
+    as a block of half-block cells (`▀`, `▄`): two pixels a cell, each the alpha-weighted average
+    of what it covers, in 24-bit color. A mostly transparent pixel is the terminal's own
+    background.
+    - A cell is 8 CSS pixels wide, and a half cell 8 tall.
+    - The size comes from `width` and `height` (keeping the proportions when only one is
+      given), or the image's own.
+    - A picture is at most the width wide and 40 lines tall.
+    - Without `--ansi` the cells' text is spaces, and `browse` doesn't fetch images at all.
+    - `picture.rt` is total, like the rest of the crate.
+  - An image that isn't drawn shows as `[alt]`, as `[image]` without `alt`, and as nothing for
+    `alt=""`. That covers an image too small, not fetched, not decodable, or without `--ansi`. A spacer
     (no `alt`, `height` of 2 pixels or less) is blank space, a column per 10 pixels of `width`
     up to 60. Hacker News indents its comments with these.
   - Inputs show as `[value______]`, `[x]`, `(*)` and `[Submit]`. Selects show the selected

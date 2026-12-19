@@ -57,11 +57,12 @@ whose build fails unless the proofs check.
 | The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 17 scripted sessions against a loopback site |
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
 | Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does) | `image` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused); 30,000 fuzzed files |
+| Images in the pager with `--ansi`: half-block cells in 24-bit color, sized from `width`/`height` | `layout`, `browse` | total (scaling and drawing) | 16 loopback cases read back cell by cell |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 40.
+planted on purpose to check that the proofs bite, and the prover refuses all 41.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 

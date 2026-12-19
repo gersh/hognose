@@ -58,3 +58,18 @@ written in Rattle and proved. Phases end with a check-in, as before.
 - Beyond the plan: lossless JPEG; libjpeg's handling of corrupt and truncated data.
 - The JPEG reference is libjpeg-turbo's C path, since its SIMD IDCT saturates on corrupt data.
 - Speed is within 2× of Pillow.
+
+**I2, images in the text browser (done).**
+- With `--ansi`, `browse` fetches a page's images (up to 32, with its cookies) and draws each as
+  half-block cells in 24-bit color.
+  - Size: from `width` and `height`, at most the page width and 40 lines.
+  - Scaling: alpha-weighted box averaging.
+  - An image under 24 pixels either way keeps its `alt` text, so icons don't break up text.
+- Drawing is in the `layout` crate and total. One planted bug, a drawing loop that never moves
+  on, is refused.
+- 16 loopback cases read the colors back from the SGR sequences. The render, net, pager,
+  layout-property, live and cookie suites still pass.
+- Not done:
+  - `Referer`, which needs a change to the request builder and the https helper's protocol;
+  - `srcset` and `data:` URLs;
+  - images that a live page's scripts add after load. Those show their `alt` text.
