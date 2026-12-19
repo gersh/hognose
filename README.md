@@ -230,6 +230,8 @@ help.
 Issues and pull requests are welcome, from bug reports on pages that render badly to new crates.
 Rattle is new, so expect to learn it from its repository: start with its `skills/rattle/SKILL.md`.
 [notes/RATTLE_NOTES.md](notes/RATTLE_NOTES.md) has what this project learned the hard way.
+[AGENTS.md](AGENTS.md) is the guide for contributors and the coding agents they use: how to
+build, where proofs go, which tests to run, and the rules below in more detail.
 
 The ground rules that keep the claims above true:
 
