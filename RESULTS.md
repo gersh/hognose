@@ -69,6 +69,33 @@ Each of these steps was verified before it was tested.
 | + character references | 100.0% | 95.3% |
 | + input-stream errors, error positions, UTF-16 columns in the harness | 100.0% | 99.8% |
 
+## Differential test against html5ever
+
+`tests/differential.py` (test code) runs html5tok and html5ever 0.40.1's tokenizer on the same input, in
+the data state, and compares their tokens:
+
+- start tags with attributes, end tags and DOCTYPE names;
+- comments, and character data with adjacent character tokens merged.
+
+Parse errors, the self-closing flag and DOCTYPE identifiers aren't compared.
+
+| Inputs | Count | Identical tokens |
+|---|---:|---:|
+| html5lib tokenizer inputs (data state, valid UTF-8) | 6,646 | 6,646 (100.0%) |
+| html5lib tokenizer inputs containing `<?` | 52 | 24 (46.2%) |
+| HTML spec, parsing chapter (0.9 MB) | 1 | 1 (100.0%) |
+| random mixes of HTML fragments | 20,000 | 20,000 (100.0%) |
+
+The `<?` inputs differ on purpose: the WHATWG spec added processing-instruction states in 2025, after
+html5ever's tokenizer was written. html5tok follows the current spec there, and html5lib-tests agrees with
+it.
+
+To reproduce:
+
+```bash
+python3 tests/differential.py bazel-bin/html5tok/html5tok bench/html5ever-tok/target/release/html5ever-tok path/to/html5lib-tests/tokenizer page.html
+```
+
 ## Robustness and scaling
 
 `tests/stress.py` is test code, outside the proof boundary. It checks empirically what the proofs

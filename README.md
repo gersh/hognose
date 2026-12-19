@@ -144,6 +144,17 @@ run by `tests/run_tests.py`. RESULTS.md has the per-file table and the reasons f
 - The 4 skipped runs have lone-surrogate inputs, which can't be UTF-8.
 - `xmlViolation.test` checks XML coercion, which is not a tokenizer's job, so it isn't run.
 
+**Differential test against html5ever** (`tests/differential.py`): both tokenizers produce identical
+tokens on every input tried that has no `<?`. "Identical" covers tags, attributes, comments, character
+data and DOCTYPE names; parse errors aren't compared. The corpus:
+
+- 6,646 html5lib tokenizer inputs;
+- the 0.9 MB HTML spec page;
+- 20,000 random mixes of HTML fragments.
+
+Inputs with `<?` differ on purpose: the spec added processing-instruction states in 2025, after
+html5ever's tokenizer was written.
+
 A fuzz run of 20,000 random inputs across all initial states exited cleanly every time. Time grows
 linearly with input size for every adversarial input tried, up to 8 MB.
 
@@ -159,12 +170,12 @@ builder.
 
 | Input | Size | html5tok | html5ever (default) | html5ever (`exact_errors`) |
 |---|---:|---:|---:|---:|
-| HTML spec, parsing chapter | 0.9 MB | 21 ms | 14 ms | 30 ms |
-| same, ×10 | 8.8 MB | 207 ms | 110 ms | 283 ms |
-| tag soup | 7.6 MB | 243 ms | 213 ms | 231 ms |
-| plain text | 10.8 MB | 132 ms | 32 ms | 372 ms |
+| HTML spec, parsing chapter | 0.9 MB | 21 ms | 12 ms | 31 ms |
+| same, ×10 | 8.8 MB | 187 ms | 110 ms | 297 ms |
+| tag soup | 7.6 MB | 224 ms | 223 ms | 241 ms |
+| plain text | 10.8 MB | 106 ms | 39 ms | 383 ms |
 
-`html5tok` takes 1.1–4.2× html5ever's default time. It does more per byte in two ways:
+`html5tok` takes 1.0–2.7× html5ever's default time. It does more per byte in two ways:
 
 - it hex-encodes its output;
 - it records an offset for every parse error.
@@ -174,8 +185,7 @@ It does less in two others:
 - it does no UTF-8 validation;
 - it has no streaming input.
 
-So read this as "the same order of magnitude", not as a precise ranking. As a cross-check, the two produce
-the same number of start tags, end tags and attributes on the real page.
+So read this as "the same order of magnitude", not as a precise ranking.
 
 ## Layout
 

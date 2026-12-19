@@ -11,6 +11,20 @@ use html5ever::tokenizer::{
 
 struct Sink {
     out: RefCell<Vec<u8>>,
+    /// Hex-encode strings, in html5tok's format, for the differential test.
+    hex: bool,
+}
+
+fn put(out: &mut Vec<u8>, hex: bool, bytes: &[u8]) {
+    if !hex {
+        out.extend_from_slice(bytes);
+    } else if bytes.is_empty() {
+        out.push(b'-');
+    } else {
+        for b in bytes {
+            out.extend_from_slice(format!("{b:02x}").as_bytes());
+        }
+    }
 }
 
 impl TokenSink for Sink {
@@ -20,29 +34,38 @@ impl TokenSink for Sink {
         let mut out = self.out.borrow_mut();
         match token {
             Token::TagToken(Tag { kind, name, attrs, .. }) => {
-                out.push(if kind == TagKind::StartTag { b'S' } else { b'E' });
-                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(if kind == TagKind::StartTag { b"S " } else { b"E " });
+                put(&mut out, self.hex, name.as_bytes());
                 out.push(b'\n');
-                for a in attrs {
-                    out.push(b'A');
-                    out.extend_from_slice(a.name.local.as_bytes());
-                    out.push(b' ');
-                    out.extend_from_slice(a.value.as_bytes());
-                    out.push(b'\n');
+                if kind == TagKind::StartTag {
+                    for a in attrs {
+                        out.extend_from_slice(b"A ");
+                        put(&mut out, self.hex, a.name.local.as_bytes());
+                        out.push(b' ');
+                        put(&mut out, self.hex, a.value.as_bytes());
+                        out.push(b'\n');
+                    }
                 }
             }
             Token::CharacterTokens(s) => {
-                out.push(b'C');
-                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(b"C ");
+                put(&mut out, self.hex, s.as_bytes());
                 out.push(b'\n');
             }
             Token::CommentToken(s) => {
-                out.push(b'M');
-                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(b"M ");
+                put(&mut out, self.hex, s.as_bytes());
                 out.push(b'\n');
             }
-            Token::DoctypeToken(_) => out.extend_from_slice(b"D\n"),
-            Token::NullCharacterToken => out.extend_from_slice(b"C\0\n"),
+            Token::DoctypeToken(d) => {
+                out.extend_from_slice(b"D ");
+                match &d.name {
+                    Some(n) => put(&mut out, self.hex, n.as_bytes()),
+                    None => out.push(b'~'),
+                }
+                out.push(b'\n');
+            }
+            Token::NullCharacterToken => out.extend_from_slice(if self.hex { b"C 00\n" } else { b"C \0\n" }),
             Token::ParseError(_) => out.extend_from_slice(b"!\n"),
             Token::EOFToken => {}
         }
@@ -54,11 +77,13 @@ fn main() {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input).unwrap();
     let text = String::from_utf8_lossy(&input).into_owned();
-    let sink = Sink { out: RefCell::new(Vec::new()) };
-    // exact_errors makes it describe every parse error, as html5tok does; the second argument "fast"
-    // turns it off.
-    let exact_errors = std::env::args().nth(1).as_deref() != Some("fast");
+    // exact_errors makes it describe every parse error, as html5tok does. The argument "fast" turns it
+    // off; "hex" prints strings hex-encoded, in html5tok's format, for tests/differential.py.
+    let mode = std::env::args().nth(1);
+    let exact_errors = mode.as_deref() != Some("fast");
+    let hex = mode.as_deref() == Some("hex");
     let opts = TokenizerOpts { exact_errors, ..Default::default() };
+    let sink = Sink { out: RefCell::new(Vec::new()), hex };
     let tokenizer = Tokenizer::new(sink, opts);
     let queue = BufferQueue::default();
     queue.push_back(StrTendril::from(text));
