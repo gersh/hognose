@@ -20,7 +20,7 @@
     REMOVE = 19, CLONE = 20, INNER_HTML = 21, OUTER_HTML = 22, SET_INNER_HTML = 23, QUERY = 24,
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
-    CREATE_DOCTYPE = 34;
+    CREATE_DOCTYPE = 34, NS_URI = 35;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -28,6 +28,18 @@
 
   let version = 0;
   const changed = () => { version++; };
+
+  // Processing instructions are comment nodes to the browser, and CDATA sections text nodes;
+  // these say which.
+  const piTargets = new Map(), cdata = new Set();
+  const xmlDocs = new Set();
+  function typeOf(n) {
+    const t = dom(TYPE, n);
+    if (t === 8 && piTargets.has(n)) return 7;
+    if (t === 3 && cdata.has(n)) return 4;
+    return t;
+  }
+  const isCharData = (t) => t === 3 || t === 4 || t === 7 || t === 8;
 
   // ---- Exceptions --------------------------------------------------------------------------
 
@@ -69,7 +81,7 @@
     if (n === null || n === undefined || n < 0) return null;
     let w = wrappers[n];
     if (w) return w;
-    const t = dom(TYPE, n);
+    const t = typeOf(n);
     let proto;
     switch (t) {
       case 1: {
@@ -80,6 +92,8 @@
         break;
       }
       case 3: proto = Text.prototype; break;
+      case 4: proto = CDATASection.prototype; break;
+      case 7: proto = ProcessingInstruction.prototype; break;
       case 8: proto = Comment.prototype; break;
       case 9: proto = n === 0 ? HTMLDocument.prototype : Document.prototype; break;
       case 10: proto = DocumentType.prototype; break;
@@ -122,8 +136,8 @@
   }
   function ownerOf(n) {
     const r = rootOf(n);
-    if (dom(TYPE, r) === 9 && r !== n) return r;
-    if (dom(TYPE, n) === 9) return -1;
+    if (typeOf(r) === 9 && r !== n) return r;
+    if (typeOf(n) === 9) return -1;
     return owners[n] !== undefined ? owners[n] : (owners[r] !== undefined ? owners[r] : 0);
   }
   function adopt(n, doc) {
@@ -131,9 +145,9 @@
     owners[n] = doc;
   }
 
-  const isElement = (n) => dom(TYPE, n) === 1;
+  const isElement = (n) => typeOf(n) === 1;
   const local = (n) => doms(NAME, n);
-  const nsOf = (n) => NAMESPACES[dom(NS, n)] || null;
+  const nsOf = (n) => { const c = dom(NS, n); return c === 3 ? (doms(NS_URI, n) || null) : NAMESPACES[c] || null; };
 
   // ---- Mutation observers -------------------------------------------------------------------
 
@@ -223,8 +237,8 @@
 
   // Inserts node `node` into `parent` before `before` (-1 for at the end), as the DOM's
   // "pre-insert": the browser checks that the result is still a valid tree.
-  function insert(parent, node, before) {
-    const isFrag = dom(TYPE, node) === 11;
+  function insert(parent, node, before, quiet) {
+    const isFrag = typeOf(node) === 11;
     const moved = isFrag ? kids(node).slice() : [node];
     const oldParent = isFrag ? -1 : parentOf(node);
     let prevSib = -1;
@@ -251,7 +265,7 @@
     if (isFrag && observers.length && moved.length) {
       record('childList', node, { removedNodes: makeStatic(moved.map(wrap)) });
     }
-    if (observers.length && moved.length) {
+    if (observers.length && moved.length && !quiet) {
       record('childList', parent, {
         addedNodes: makeStatic(moved.map(wrap)), previousSibling: wrap(prevSib), nextSibling: wrap(before),
       });
@@ -276,8 +290,9 @@
   }
   // Scripts inserted into a document run when they are connected: here, inline ones do.
   function connected(n) {
-    if (!running || dom(TYPE, n) !== 1) return;
+    if (!running || typeOf(n) !== 1) return;
     if (rootOf(n) !== 0) return;
+    if (loaded) frameLoaded(n);
     const scripts = local(n) === 'script' && dom(NS, n) === 0 ? [n] : (doml(QUERY, n, 1, 0, 'script') || []);
     for (const s of scripts) {
       const w = wrap(s), st = state(w);
@@ -647,7 +662,7 @@
     t.addEventListener(type, function (e) {
       let f = h.value;
       const n = id(t);
-      if (f === null && n >= 0 && dom(TYPE, n) === 1) {
+      if (f === null && n >= 0 && typeOf(n) === 1) {
         const src = doms(GET_ATTR, n, 0, 0, 'on' + type);
         if (src !== null) {
           if (h.attr !== src) {
@@ -685,18 +700,20 @@
   }
   function tagName(n) {
     const q = qualified(n);
-    return dom(NS, n) === 0 && ownerIsHTML(n) ? q.toUpperCase() : q;
+    return dom(NS, n) === 0 && ownerIsHTML(n) ? q.replace(/[a-z]+/g, (m) => m.toUpperCase()) : q;
   }
-  const ownerIsHTML = (n) => true;
+  const ownerIsHTML = (n) => !xmlDocs.has(docFor(n));
 
   class Node extends EventTarget {
     constructor() { super(); throw new TypeError('Illegal constructor'); }
-    get nodeType() { return dom(TYPE, id(this)); }
+    get nodeType() { return typeOf(id(this)); }
     get nodeName() {
       const n = id(this);
-      switch (dom(TYPE, n)) {
+      switch (typeOf(n)) {
         case 1: return tagName(n);
         case 3: return '#text';
+        case 4: return '#cdata-section';
+        case 7: return piTargets.get(n);
         case 8: return '#comment';
         case 9: return '#document';
         case 10: return doms(NAME, n);
@@ -730,23 +747,23 @@
       return i >= 0 && i + 1 < k.length ? wrap(k[i + 1]) : null;
     }
     get nodeValue() {
-      const t = dom(TYPE, id(this));
-      return t === 3 || t === 8 ? doms(DATA, id(this)) : null;
+      const t = typeOf(id(this));
+      return isCharData(t) ? doms(DATA, id(this)) : null;
     }
     set nodeValue(v) {
-      const t = dom(TYPE, id(this));
-      if (t === 3 || t === 8) setData(id(this), v === null ? '' : String(v));
+      const t = typeOf(id(this));
+      if (isCharData(t)) setData(id(this), v === null ? '' : String(v));
     }
     get textContent() {
-      const n = id(this), t = dom(TYPE, n);
+      const n = id(this), t = typeOf(n);
       if (t === 9 || t === 10) return null;
-      if (t === 3 || t === 8) return doms(DATA, n);
+      if (isCharData(t)) return doms(DATA, n);
       return doms(TEXT_CONTENT, n);
     }
     set textContent(v) {
-      const n = id(this), t = dom(TYPE, n);
+      const n = id(this), t = typeOf(n);
       if (t === 9 || t === 10) return;
-      if (t === 3 || t === 8) { setData(n, v === null ? '' : String(v)); return; }
+      if (isCharData(t)) { setData(n, v === null ? '' : String(v)); return; }
       replaceAll(n, v === null || v === '' ? -1 : createText(String(v), ownerOf(n) < 0 ? n : ownerOf(n)));
     }
     appendChild(c) { return wrap(insert(id(this), nodeId(c, 'node'), -1)); }
@@ -764,32 +781,40 @@
     }
     replaceChild(node, child) {
       const p = id(this), nn = nodeId(node, 'node'), c = nodeId(child, 'child');
-      const pt = dom(TYPE, p);
+      const pt = typeOf(p);
       if (pt !== 1 && pt !== 9 && pt !== 11) fail('HierarchyRequestError');
       if (inclusiveAncestor(nn, p)) fail('HierarchyRequestError');
       if (parentOf(c) !== p) fail('NotFoundError', 'The node to replace is not a child of this node');
-      if (nn === c) return child;
+      const nt = typeOf(nn);
+      if (nt === 9 || (nt === 10 && pt !== 9) || ((nt === 3 || nt === 4) && pt === 9)) fail('HierarchyRequestError');
       if (pt === 9) checkDocumentReplace(p, nn, c);
-      const k = kids(p);
-      let ref = k[k.indexOf(c) + 1];
-      if (ref === nn) ref = k[k.indexOf(nn) + 1];
-      const before = ref === undefined ? -1 : ref;
-      remove(c);
-      try { insert(p, nn, before); } catch (e) { insert(p, c, before); throw e; }
+      const k = kids(p), i = k.indexOf(c);
+      let ref = i + 1 < k.length ? k[i + 1] : -1;
+      if (ref === nn) { const j = k.indexOf(nn); ref = j + 1 < k.length ? k[j + 1] : -1; }
+      let prev = i > 0 ? k[i - 1] : -1;
+      if (prev === nn) { const j = k.indexOf(nn); prev = j > 0 ? k[j - 1] : -1; }
+      const added = nt === 11 ? kids(nn).slice() : [nn];
+      const doc = ownerOf(c);
+      dom(REMOVE, c);
+      changed();
+      owners[c] = doc;
+      try { insert(p, nn, ref, true); } catch (e) { dom(INSERT, p, c, ref); changed(); throw e; }
+      record('childList', p, { addedNodes: makeStatic(added), removedNodes: makeStatic([c]), previousSibling: wrap(prev), nextSibling: wrap(ref) });
       return child;
     }
     cloneNode(deep = false) {
       const n = id(this);
-      if (dom(TYPE, n) === 9 && n === 0 && false) fail('NotSupportedError');
+      if (typeOf(n) === 9 && n === 0 && false) fail('NotSupportedError');
       const c = dom(CLONE, n, deep ? 1 : 0);
       if (c < 0) fail('NotSupportedError', "This node can't be cloned");
-      owners[c] = dom(TYPE, n) === 9 ? -1 : ownerOf(n);
+      owners[c] = typeOf(n) === 9 ? -1 : ownerOf(n);
+      copyMarks(n, c, deep);
       return wrap(c);
     }
     normalize() {
       const n = id(this);
       for (const t of descendantsAll(n)) {
-        if (dom(TYPE, t) !== 3 || parentOf(t) < 0) continue;
+        if (typeOf(t) !== 3 || parentOf(t) < 0) continue;
         let d = doms(DATA, t);
         if (d === '') { remove(t); continue; }
         let next = wrap(t).nextSibling;
@@ -826,7 +851,7 @@
       if (prefix === 'xml') return 'http://www.w3.org/XML/1998/namespace';
       if (prefix === 'xmlns') return 'http://www.w3.org/2000/xmlns/';
       let n = id(this);
-      const t = dom(TYPE, n);
+      const t = typeOf(n);
       if (t === 9) n = kids(n).find(isElement); else if (t !== 1) n = parentOf(n);
       for (; n !== undefined && n >= 0; n = parentOf(n)) {
         if (!isElement(n)) continue;
@@ -847,6 +872,16 @@
     DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 };
   for (const k in POSITIONS) Node[k] = Node.prototype[k] = POSITIONS[k];
 
+  // A copy's processing instructions and CDATA sections are marked as the original's are.
+  function copyMarks(from, to, deep) {
+    if (!piTargets.size && !cdata.size && !xmlDocs.size) return;
+    const a = [from].concat(deep ? descendantsAll(from) : []), b = [to].concat(deep ? descendantsAll(to) : []);
+    for (let i = 0; i < a.length && i < b.length; i++) {
+      if (piTargets.has(a[i])) piTargets.set(b[i], piTargets.get(a[i]));
+      if (cdata.has(a[i])) cdata.add(b[i]);
+    }
+    if (xmlDocs.has(from)) xmlDocs.add(to);
+  }
   function inclusiveAncestor(a, n) {
     for (let x = n; x >= 0; x = parentOf(x)) if (x === a) return true;
     return false;
@@ -863,8 +898,8 @@
     return out;
   }
   function equalNodes(a, b) {
-    const t = dom(TYPE, a);
-    if (t !== dom(TYPE, b)) return false;
+    const t = typeOf(a);
+    if (t !== typeOf(b)) return false;
     if (t === 10) return doms(NAME, a) === doms(NAME, b) && doms(DATA, a) === doms(DATA, b) && doms(SYSTEM_ID, a) === doms(SYSTEM_ID, b);
     if (t === 1) {
       if (local(a) !== local(b) || dom(NS, a) !== dom(NS, b)) return false;
@@ -875,7 +910,8 @@
         if (v === null || v !== doms(ATTR_VALUE, a, i)) return false;
       }
     }
-    if ((t === 3 || t === 8) && doms(DATA, a) !== doms(DATA, b)) return false;
+    if (isCharData(t) && doms(DATA, a) !== doms(DATA, b)) return false;
+    if (t === 7 && piTargets.get(a) !== piTargets.get(b)) return false;
     const ka = kids(a), kb = kids(b);
     if (ka.length !== kb.length) return false;
     for (let i = 0; i < ka.length; i++) if (!equalNodes(ka[i], kb[i])) return false;
@@ -883,12 +919,12 @@
   }
   function replaceAll(n, node) {
     const removed = kids(n).slice();
-    const added = node < 0 ? [] : dom(TYPE, node) === 11 ? kids(node).slice() : [node];
+    const added = node < 0 ? [] : typeOf(node) === 11 ? kids(node).slice() : [node];
     const saved = observers;
     if (node >= 0) {
       // Check first, so that a refused node leaves the children as they were.
-      const t = dom(TYPE, node);
-      if (t === 9 || (t === 10 && dom(TYPE, n) !== 9)) fail('HierarchyRequestError');
+      const t = typeOf(node);
+      if (t === 9 || (t === 10 && typeOf(n) !== 9)) fail('HierarchyRequestError');
       if (inclusiveAncestor(node, n)) fail('HierarchyRequestError');
     }
     const doc = ownerOf(n) < 0 ? n : ownerOf(n);
@@ -900,7 +936,7 @@
       if (r < 0) fail('HierarchyRequestError');
       changed();
       for (const m of added) owners[m] = doc;
-      if (obs && dom(TYPE, node) === 11 && added.length) record('childList', node, { removedNodes: makeStatic(added) });
+      if (obs && typeOf(node) === 11 && added.length) record('childList', node, { removedNodes: makeStatic(added) });
     }
     if (removed.length || added.length) record('childList', n, { addedNodes: makeStatic(added), removedNodes: makeStatic(removed) });
     for (const m of added) connected(m);
@@ -912,15 +948,15 @@
     record('characterData', n, { oldValue: old });
   }
   function checkDocumentReplace(doc, node, child) {
-    const t = dom(TYPE, node);
+    const t = typeOf(node);
     const others = kids(doc).filter((k) => k !== child);
     const elements = others.filter(isElement).length;
-    const doctypes = others.filter((k) => dom(TYPE, k) === 10).length;
+    const doctypes = others.filter((k) => typeOf(k) === 10).length;
     if (t === 3) fail('HierarchyRequestError');
     if (t === 11) {
       const fk = kids(node);
       const fe = fk.filter(isElement).length;
-      if (fe > 1 || fk.some((k) => dom(TYPE, k) === 3)) fail('HierarchyRequestError');
+      if (fe > 1 || fk.some((k) => typeOf(k) === 3)) fail('HierarchyRequestError');
       if (fe === 1 && elements > 0) fail('HierarchyRequestError');
       if (fe === 1 && followingDoctype(doc, child)) fail('HierarchyRequestError');
     }
@@ -936,7 +972,7 @@
   }
   function followingDoctype(doc, child) {
     const k = kids(doc), i = k.indexOf(child);
-    return k.slice(i + 1).some((x) => dom(TYPE, x) === 10);
+    return k.slice(i + 1).some((x) => typeOf(x) === 10);
   }
 
   // Mixins.
@@ -954,10 +990,10 @@
       replaceChildren(...nodes) {
         const n = id(this);
         const node = nodesToNode(nodes, docFor(n));
-        if (dom(TYPE, n) === 9) {
-          const t = dom(TYPE, node);
+        if (typeOf(n) === 9) {
+          const t = typeOf(node);
           const fk = t === 11 ? kids(node) : [node];
-          if (fk.filter(isElement).length > 1 || fk.some((k) => dom(TYPE, k) === 3)) fail('HierarchyRequestError');
+          if (fk.filter(isElement).length > 1 || fk.some((k) => typeOf(k) === 3)) fail('HierarchyRequestError');
         }
         replaceAll(n, nodes.length ? node : -1);
       },
@@ -1025,7 +1061,7 @@
       },
     }));
   }
-  const docFor = (n) => (dom(TYPE, n) === 9 ? n : ownerOf(n));
+  const docFor = (n) => (typeOf(n) === 9 ? n : ownerOf(n));
 
   function query(root, s, all) {
     s = String(s);
@@ -1078,8 +1114,8 @@
       if (p < 0) return this.data;
       const k = kids(p);
       let i = k.indexOf(n), j = i;
-      while (i > 0 && dom(TYPE, k[i - 1]) === 3) i--;
-      while (j + 1 < k.length && dom(TYPE, k[j + 1]) === 3) j++;
+      while (i > 0 && typeOf(k[i - 1]) === 3) i--;
+      while (j + 1 < k.length && typeOf(k[j + 1]) === 3) j++;
       return k.slice(i, j + 1).map((x) => doms(DATA, x)).join('');
     }
   }
@@ -1091,7 +1127,9 @@
       return wrap(n);
     }
   }
-  class ProcessingInstruction extends CharacterData {}
+  class ProcessingInstruction extends CharacterData {
+    get target() { return piTargets.get(id(this)); }
+  }
 
   class DocumentType extends Node {
     get name() { return doms(NAME, id(this)); }
@@ -1430,8 +1468,8 @@
     set outerHTML(v) {
       const n = id(this), p = parentOf(n);
       if (p < 0) return;
-      if (dom(TYPE, p) === 9) fail('NoModificationAllowedError');
-      const ctx = dom(TYPE, p) === 11 ? dom(CREATE_ELEMENT, 0, 0, 0, 'body') : p;
+      if (typeOf(p) === 9) fail('NoModificationAllowedError');
+      const ctx = typeOf(p) === 11 ? dom(CREATE_ELEMENT, 0, 0, 0, 'body') : p;
       const f = dom(PARSE_FRAGMENT, ctx, 0, 0, String(v));
       owners[f] = docFor(n);
       insert(p, f, n);
@@ -1443,8 +1481,8 @@
       let ctx;
       if (where === 'beforebegin' || where === 'afterend') {
         ctx = parentOf(n);
-        if (ctx < 0 || dom(TYPE, ctx) === 9) fail('NoModificationAllowedError');
-        if (dom(TYPE, ctx) === 11) ctx = dom(CREATE_ELEMENT, 0, 0, 0, 'body');
+        if (ctx < 0 || typeOf(ctx) === 9) fail('NoModificationAllowedError');
+        if (typeOf(ctx) === 11) ctx = dom(CREATE_ELEMENT, 0, 0, 0, 'body');
       } else if (where === 'afterbegin' || where === 'beforeend') ctx = n;
       else fail('SyntaxError', 'Bad position');
       const f = dom(PARSE_FRAGMENT, ctx, 0, 0, String(html));
@@ -1658,6 +1696,42 @@
     text: { get() { return this.textContent; }, set(v) { this.textContent = v; }, configurable: true },
     relList: { get() { const s = state(this); return s.relList || (s.relList = tokenList(id(this), 'rel')); }, configurable: true },
   });
+  // An iframe holds an empty HTML document: there is no loading of other pages into frames.
+  function frameDocument(f) {
+    if (rootOf(id(f)) !== 0) return null;
+    const s = state(f);
+    if (!s.doc) {
+      const d = dom(CREATE_DOCUMENT);
+      const html = dom(CREATE_ELEMENT, 0, 0, 0, 'html'), head = dom(CREATE_ELEMENT, 0, 0, 0, 'head'), body = dom(CREATE_ELEMENT, 0, 0, 0, 'body');
+      dom(INSERT, d, html, -1); dom(INSERT, html, head, -1); dom(INSERT, html, body, -1);
+      changed();
+      s.doc = wrap(d);
+      Object.setPrototypeOf(s.doc, HTMLDocument.prototype);
+      const w = Object.create(global);
+      Object.defineProperties(w, {
+        document: { value: s.doc }, window: { get() { return w; } }, self: { get() { return w; } },
+        parent: { value: global }, top: { value: global }, frameElement: { value: f },
+        location: { value: { href: 'about:blank', toString() { return 'about:blank'; } } },
+      });
+      s.win = w;
+      state(s.doc).win = w;
+    }
+    return s.doc;
+  }
+  for (const name of ['HTMLIFrameElement', 'HTMLFrameElement', 'HTMLObjectElement']) {
+    Object.defineProperties(classes[name].prototype, {
+      contentDocument: { get() { return frameDocument(this); }, configurable: true },
+      contentWindow: { get() { return frameDocument(this) ? state(this).win : null; }, configurable: true },
+    });
+  }
+  function frameLoaded(n) {
+    for (const f of [n].concat(descendantsAll(n))) {
+      if (isElement(f) && dom(NS, f) === 0 && ['iframe', 'frame'].includes(local(f))) {
+        const w = wrap(f);
+        setTimer(() => { if (rootOf(f) === 0) dispatch(w, new Event('load')); }, 0, [], false);
+      }
+    }
+  }
   Object.defineProperty(classes.HTMLTemplateElement.prototype, 'content', { get() { return wrap(dom(CONTENT, id(this))); }, configurable: true });
   Object.defineProperties(classes.HTMLScriptElement.prototype, {
     text: { get() { return this.textContent; }, set(v) { this.textContent = v; }, configurable: true },
@@ -1792,12 +1866,16 @@
 
   // ---- Documents ---------------------------------------------------------------------------
 
-  let activeElement = null, currentScript = null, readyState = 'loading', running = false;
+  let activeElement = null, currentScript = null, readyState = 'loading', running = false, loaded = false;
   const cookies = new Map();
   class Document extends Node {
     constructor() {
       const n = dom(CREATE_DOCUMENT);
-      return wrap(n);
+      const w = wrap(n);
+      Object.setPrototypeOf(w, new.target.prototype);
+      xmlDocs.add(n);
+      state(w).contentType = 'application/xml';
+      return w;
     }
     get implementation() { const s = state(this); return s.impl || (s.impl = makeImplementation(id(this))); }
     get URL() { return id(this) === 0 ? pageURL : 'about:blank'; }
@@ -1811,8 +1889,8 @@
     get characterSet() { return 'UTF-8'; }
     get charset() { return 'UTF-8'; }
     get inputEncoding() { return 'UTF-8'; }
-    get contentType() { return 'text/html'; }
-    get doctype() { return wrap(kids(id(this)).find((k) => dom(TYPE, k) === 10)); }
+    get contentType() { return state(this).contentType || 'text/html'; }
+    get doctype() { return wrap(kids(id(this)).find((k) => typeOf(k) === 10)); }
     get documentElement() { return wrap(kids(id(this)).find(isElement)); }
     get head() { const h = this.documentElement; return h && h.localName === 'html' ? wrap(kids(id(h)).find((k) => isElement(k) && local(k) === 'head' && dom(NS, k) === 0)) : null; }
     get body() {
@@ -1843,7 +1921,7 @@
     get readyState() { return id(this) === 0 ? readyState : 'complete'; }
     get currentScript() { return id(this) === 0 ? currentScript : null; }
     get activeElement() { return activeElement || this.body; }
-    get defaultView() { return id(this) === 0 ? global : null; }
+    get defaultView() { return id(this) === 0 ? global : (state(this).win || null); }
     get location() { return id(this) === 0 ? location : null; }
     get referrer() { return ''; }
     get domain() { try { return new URL(pageURL).hostname; } catch (e) { return ''; } }
@@ -1870,7 +1948,10 @@
     getElementsByName(v) { const n = id(this); v = String(v); return cachedCollection(this, 'name:' + v, () => descendants(n, '*').filter((e) => dom(NS, e) === 0 && doms(GET_ATTR, e, 0, 0, 'name') === v)); }
     createElement(name, options) {
       name = String(name); checkName(name);
-      const n = dom(CREATE_ELEMENT, 0, 0, 0, name.toLowerCase());
+      const xml = xmlDocs.has(id(this));
+      const html = !xml || state(this).contentType === 'application/xhtml+xml';
+      const n = html ? dom(CREATE_ELEMENT, 0, 0, 0, xml ? name : name.replace(/[A-Z]+/g, (m) => m.toLowerCase()))
+        : dom(CREATE_ELEMENT, 3, 0, 0, '\0' + name);
       owners[n] = id(this);
       if (options && typeof options === 'object' && options.is) setAttribute(n, 'is', String(options.is));
       return wrap(n);
@@ -1885,16 +1966,30 @@
       if (prefix === 'xml' && ns !== 'http://www.w3.org/XML/1998/namespace') fail('NamespaceError');
       if ((qname === 'xmlns' || prefix === 'xmlns') !== (ns === 'http://www.w3.org/2000/xmlns/')) fail('NamespaceError');
       const code = ns === HTML_NS ? 0 : ns === SVG_NS ? 1 : ns === MATHML_NS ? 2 : 3;
-      const n = dom(CREATE_ELEMENT, code, 0, 0, code === 3 ? qname : (code === 0 ? qname : qname));
-      if (n < 0) fail('NotSupportedError', 'Elements in namespace ' + ns + ' are not supported');
+      const n = dom(CREATE_ELEMENT, code, 0, 0, code === 3 ? (ns === null ? '' : ns) + '\0' + qname : qname);
+      if (n < 0) fail('NotSupportedError');
       owners[n] = id(this);
-      if (code === 3) { const w = wrap(n); state(w).ns = ns; }
       return wrap(n);
     }
     createTextNode(s) { return wrap(createText(String(s), id(this))); }
     createComment(s) { const n = dom(CREATE_COMMENT, 0, 0, 0, String(s)); owners[n] = id(this); return wrap(n); }
-    createCDATASection() { fail('NotSupportedError'); }
-    createProcessingInstruction() { fail('NotSupportedError', 'Processing instructions are not supported'); }
+    createCDATASection(data) {
+      if (!xmlDocs.has(id(this))) fail('NotSupportedError', 'CDATA sections are only for XML documents');
+      data = String(data);
+      if (data.includes(']]>')) fail('InvalidCharacterError');
+      const n = createText(data, id(this));
+      cdata.add(n);
+      return wrap(n);
+    }
+    createProcessingInstruction(target, data) {
+      target = String(target); data = String(data);
+      checkName(target);
+      if (data.includes('?>')) fail('InvalidCharacterError');
+      const n = dom(CREATE_COMMENT, 0, 0, 0, data);
+      owners[n] = id(this);
+      piTargets.set(n, target);
+      return wrap(n);
+    }
     createDocumentFragment() { const n = dom(CREATE_FRAGMENT); owners[n] = id(this); return wrap(n); }
     createAttribute(name) { name = String(name); checkName(name); return makeAttr(undefined, name.toLowerCase(), ''); }
     createAttributeNS(ns, name) { return makeAttr(undefined, String(name), ''); }
@@ -1975,6 +2070,9 @@
         const d = dom(CREATE_DOCUMENT);
         const w = wrap(d);
         Object.setPrototypeOf(w, XMLDocument.prototype);
+        xmlDocs.add(d);
+        state(w).contentType = ns === HTML_NS ? 'application/xhtml+xml' : ns === SVG_NS ? 'image/svg+xml' : 'application/xml';
+        qname = qname === null || qname === undefined ? '' : String(qname);
         if (doctype) insert(d, nodeId(doctype), -1);
         if (qname) insert(d, nodeId(w.createElementNS(ns, qname)), -1);
         return w;
@@ -1999,7 +2097,7 @@
   class XMLSerializer {
     serializeToString(n) {
       const i = nodeId(n);
-      const t = dom(TYPE, i);
+      const t = typeOf(i);
       if (t === 1) return doms(OUTER_HTML, i);
       if (t === 3) return doms(DATA, i).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       if (t === 8) return '<!--' + doms(DATA, i) + '-->';
@@ -2035,7 +2133,7 @@
     getClientRects() { return []; }
     toString() { return ''; }
   }
-  const SHOW = (n, what) => (what >>> (dom(TYPE, n) - 1)) & 1;
+  const SHOW = (n, what) => (what >>> (typeOf(n) - 1)) & 1;
   class TreeWalker {
     constructor(root, what, filter) { this.root = root; this.whatToShow = what >>> 0; this.filter = filter; this.currentNode = root; }
     _accept(n) {
@@ -2478,6 +2576,10 @@
   }
   defineHandlers(global, HANDLERS);
   Object.defineProperty(global, 'event', { get() { return undefined; }, configurable: true });
+  const frameList = () => descendants(0, 'iframe, frame').map((f) => (frameDocument(wrap(f)), state(wrap(f)).win));
+  Object.defineProperty(global, 'frames', { get() { const l = frameList(); return Object.assign(l, { window: global }); }, configurable: true });
+  Object.defineProperty(global, 'length', { get() { return frameList().length; }, configurable: true });
+  for (let i = 0; i < 8; i++) Object.defineProperty(global, i, { get() { return frameList()[i]; }, configurable: true });
   // Elements with an id are window properties, as in every browser: looked up when asked.
   // (QuickJS has no hook for unknown globals, so this covers the common `if (window.foo)` form only.)
 
@@ -2495,6 +2597,8 @@
     readyState = 'interactive';
     dispatch(document, new Event('readystatechange'));
     dispatch(document, new Event('DOMContentLoaded', { bubbles: true }));
+    for (const f of descendants(0, 'iframe, frame')) dispatch(wrap(f), new Event('load'));
+    loaded = true;
     readyState = 'complete';
     dispatch(document, new Event('readystatechange'));
     const body = document.body;

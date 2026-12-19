@@ -60,7 +60,46 @@ can't go inside itself, for example). The tests below check that they do their j
 
 ## Tests
 
-WPT_RESULTS
+**Pages that build themselves.** `python3 tests/run_page_tests.py` runs the pages in
+`tests/pages` and compares what they print, and the document they leave, in html5lib-tests' tree
+format, with reviewed `.expected` files. The libraries come from npm the first time (`npm pack`)
+and aren't checked in.
+
+| Page | What it does | Time |
+|---|---|---|
+| `hello.html` | builds a list, reads `document.title`, `readyState` across the load events | 0.2 s |
+| `todo.html` | clones a `<template>`, `dataset`, a `CustomEvent`, a `MutationObserver` | 0.3 s |
+| `jquery.html` | jQuery 4.1.0: building with `$()`, `.data`, `.css`, `.addClass`, `.trigger('click')` | 0.9 s |
+| `preact.html` | Preact 10.29 with hooks and htm: renders a list, `useEffect` and `setTimeout` update state | 0.4 s |
+
+All four match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
+
+**WPT `dom/nodes`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT` runs each test file through
+`jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
+`.svg` and `.xml` ones are skipped, since there is no XML parser):
+
+- **7,875 of 10,627 subtests pass (74.1%)**, and 114 files pass completely.
+- 231 files report normally. 6 more report a harness timeout, and 1 a harness error.
+- 11 report nothing. Most are crash tests with no subtests, and some need iframes or Shadow DOM.
+- 6 run out of fuel: the `NodeList-static-length-getter-tampered` tests, which loop over a list
+  of thousands of nodes far too often for an interpreter running at about 100× native.
+
+The subtest total only counts files that reported, so the 17 silent or out-of-fuel files count
+for nothing either way.
+
+Where the remaining failures are:
+
+- **Processing-instruction pseudo-attributes** (about 870 subtests): a new, tentative part of the
+  DOM standard, not done.
+- **Encodings in frames** (`Document-characterSet-normalization`, about 640): each test loads a
+  frame in one of the Encoding Standard's encodings and reads `characterSet`. Frames are blank,
+  and `characterSet` is always UTF-8.
+- **XML documents loaded into iframes** (about 500 in `Document-createElement` and
+  `Document-createElementNS`): with no XML parser, those frames stay blank.
+- **Attribute namespaces and prefixes** (`case.html`, `attributes.html`, about 230): attributes
+  keep only their qualified name.
+- Smaller gaps: `createEvent` for rare interfaces, `Range` editing (`deleteContents` and its
+  friends are stubs), Shadow DOM, the named properties of `HTMLCollection`, and `:disabled`.
 
 ## What's missing
 
@@ -70,6 +109,13 @@ WPT_RESULTS
 - **No input events yet**: nothing clicks or types into the page (W5).
 - **No layout APIs**: `getBoundingClientRect` and friends give zeros, and `getComputedStyle` gives
   the inline style.
-- **No XML documents**, no `iframe` contents, no Shadow DOM, no custom element upgrades, no
-  module scripts, and no `document.write` while the page is parsing (it appends instead).
+- **No XML parser.** `new Document()`, `createDocument` and `DOMParser` for XML give XML
+  documents that scripts can build, but nothing parses XML text. An `iframe` gets a blank HTML
+  document and fires `load`.
+- **Elements in other namespaces** are kept in the `html` crate's `Ns::Other`, with the namespace
+  URI and qualified name in the element's name. **Processing instructions** and **CDATA sections**
+  are comment and text nodes in the browser's tree, which the prelude marks. Serializing writes them
+  back as comments and text.
+- No Shadow DOM, no custom element upgrades, no module scripts, and no `document.write` while the
+  page is parsing (it appends instead).
 - Attribute namespaces are only partly kept (`setAttributeNS` stores the qualified name).

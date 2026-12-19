@@ -53,11 +53,12 @@ whose build fails unless the proofs check.
 | The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
 | WebAssembly 2.0 decoder, validator and interpreter (no SIMD), the sandbox for JavaScript | `wasm` | total; the interpreter always returns within its fuel | spec tests: 3,438/3,438 binary modules, 25,241/25,241 run checks; 83,500 fuzz cases agree with wasm-tools, 7,483 random modules run the same as on wasmtime |
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
+| DOM bindings for page scripts: scripts run in document order, then the load events and timers, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 7,875/10,627 subtests; jQuery and Preact pages build the expected tree |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 16.
+planted on purpose to check that the proofs bite, and the prover refuses all 24.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
@@ -151,6 +152,14 @@ tools/https-helper.sh "$XDG_RUNTIME_DIR/hognose" &
 HOGNOSE_HELPER="$XDG_RUNTIME_DIR/hognose" bazel-bin/browse/browse https://news.ycombinator.com/
 ```
 
+Scripts are off by default. With `--js` the browser runs a page's scripts in the sandboxed
+engine (checked in at `jsdom/engine/engine.wasm`), and then lays out the page as they leave it.
+You can also give the engine's path in `HOGNOSE_ENGINE`.
+
+```bash
+bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm file://$PWD/jsdom/tests/pages/todo.html
+```
+
 ### Docker
 
 The [Dockerfile](Dockerfile) does all of the above in a container: Ubuntu 24.04, Bazelisk, rustup,
@@ -197,9 +206,11 @@ help.
   - QuickJS-ng builds for Wasm, and the speed is measured (W0);
   - the decoder and validator, [`wasm`](wasm/README.md) (W1);
   - the interpreter, in the same crate (W2);
-  - the WASI calls, [`wasi`](wasi/README.md), so QuickJS-ng runs on it: `jsrun` (W3).
+  - the WASI calls, [`wasi`](wasi/README.md), so QuickJS-ng runs on it: `jsrun` (W3);
+  - DOM bindings, [`jsdom`](jsdom/README.md), so page scripts can see and change the page:
+    `browse --js` (W4).
 
-  Next are DOM bindings, so page scripts can see and change the page (W4).
+  Next is the live page: timers as time passes, clicks, `fetch` and forms (W5).
 - **Images**, with decoders proved not to crash, drawn as terminal graphics.
 - **Forms**: today, inputs are shown but can't be filled in.
 - **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings

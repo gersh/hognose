@@ -152,6 +152,29 @@ engine runs inside it.
 - **Not done yet:** a host function can't call back into WebAssembly, which the DOM bindings of W4
   will need, and nothing yet ties QuickJS to the browser.
 
+## W4 results
+
+- **Page scripts change the page.** The [`jsdom`](jsdom/README.md) crate answers one import,
+  `dom.call`, of about 35 operations over the `html` crate's `Dom`. The engine only holds node
+  numbers. A DOM prelude in JavaScript, compiled into `engine.wasm` as bytecode, gives them their
+  standard shape: nodes, elements, events, live collections, `MutationObserver`, `innerHTML`,
+  selectors, `URL`. Scripts run in document order, then `DOMContentLoaded` and `load` fire, then
+  the timers run on a virtual clock. `jspage` prints the result, and `browse --js` lays it out.
+- **Proved:** the crate is `#![total]`, with no assumptions. Whatever a script sends, answering it
+  never panics, never touches memory outside the engine's, and always ends, because every walk of
+  the tree is bounded by the node count. Three planted bugs were refused. The DOM's pre-insertion
+  checks are in Rattle, so a script can't, for example, put a node inside itself. That the checks
+  are the standard's is tested, not proved.
+- **Tests.**
+  - jQuery 4.1, Preact 10.29 with hooks and htm, and two hand-written pages build the expected
+    documents, in 0.2–0.9 s each.
+  - WPT `dom/nodes`: 7,875 of 10,627 subtests pass (74.1%), and 114 of 255 files pass
+    completely. Most of the rest are processing-instruction pseudo-attributes (a tentative part of
+    the standard), frames that would need XML or legacy encodings, and attribute namespaces.
+- **Not done yet:** timers follow a virtual clock that jumps ahead, not real time. There is no
+  `fetch` and no input. There is no XML parser, Shadow DOM or module scripts. All of that is W5
+  or later.
+
 ## Phases
 
 Each phase ends with a check-in, as the browser phases did.
@@ -173,7 +196,9 @@ Each phase ends with a check-in, as the browser phases did.
   intact.
 - **Not proved:** that the interpreter implements Wasm's semantics exactly (the spec test suite
   checks that), and the JS engine's correctness (QuickJS-ng's own tests check that). A bug in
-  either can make a script misbehave, but not break out.
+  either can make a script misbehave, but not break out. The same goes for the DOM prelude
+  (`jsdom/engine/dom.js`): it runs inside the sandbox, so a bug in it can only change the page
+  through the operations the host checks.
 - **Denial of service** is bounded rather than prevented: memory is capped per instance, and
   fuel limits how long a script runs before the pager gets control back.
 - Rattle's trusted base, as for the rest of the browser.
