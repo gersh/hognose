@@ -1,0 +1,1152 @@
+//! URLs: the WHATWG URL Standard's basic URL parser (§4.4), host parser (§3.5) and serializer
+//! (§4.5), without a state override.
+//!
+//! The input is bytes, read as UTF-8: a byte from 0x80 up is percent-encoded as it is, which is
+//! the same as percent-encoding its code point. A domain that is not ASCII after percent-decoding
+//! would need IDNA (UTS #46), which is not implemented: such a URL fails to parse.
+//!
+//! The state machine sometimes reprocesses a code point, and twice goes back (to start over when
+//! there is no scheme, and to reread an authority as a host). It runs on fuel, four steps per
+//! byte and some to spare, which is far more than any input needs. A run out of fuel fails.
+
+/// A host, serialized: a domain, an IPv4 address in dotted decimal, an IPv6 address in brackets,
+/// an opaque host, or empty.
+#[derive(Clone, Drop)]
+pub struct Url {
+    pub scheme: Vec<u8>,
+    pub username: Vec<u8>,
+    pub password: Vec<u8>,
+    pub host: Option<Vec<u8>>,
+    pub port: Option<u16>,
+    /// An opaque path is the one segment of `path`.
+    pub opaque: bool,
+    pub path: Vec<Vec<u8>>,
+    pub query: Option<Vec<u8>>,
+    pub fragment: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum State {
+    SchemeStart,
+    Scheme,
+    NoScheme,
+    SpecialRelativeOrAuthority,
+    PathOrAuthority,
+    Relative,
+    RelativeSlash,
+    SpecialAuthoritySlashes,
+    SpecialAuthorityIgnoreSlashes,
+    Authority,
+    Host,
+    Port,
+    File,
+    FileSlash,
+    FileHost,
+    PathStart,
+    Path,
+    OpaquePath,
+    Query,
+    Fragment,
+}
+
+/// Percent-encode sets (§1.3).
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Set {
+    C0,
+    Fragment,
+    Query,
+    SpecialQuery,
+    Path,
+    Userinfo,
+}
+
+fn in_set(c: u8, set: Set) -> bool {
+    if c < 0x20 || c > 0x7e {
+        return true;
+    }
+    let fragment = c == b' ' || c == b'"' || c == b'<' || c == b'>' || c == b'`';
+    let query = c == b' ' || c == b'"' || c == b'#' || c == b'<' || c == b'>';
+    let path = query || c == b'?' || c == b'^' || c == b'`' || c == b'{' || c == b'}';
+    let userinfo = path || c == b'/' || c == b':' || c == b';' || c == b'=' || c == b'@'
+        || (c >= b'[' && c <= b']') || c == b'|';
+    match set {
+        Set::C0 => false,
+        Set::Fragment => fragment,
+        Set::Query => query,
+        Set::SpecialQuery => query || c == b'\'',
+        Set::Path => path,
+        Set::Userinfo => userinfo,
+    }
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { b'0' + n } else if n < 16 { b'A' + (n - 10) } else { b'0' }
+}
+
+fn encode(out: &mut Vec<u8>, c: u8, set: Set) {
+    if in_set(c, set) {
+        out.push(b'%');
+        out.push(hex_digit(c / 16));
+        out.push(hex_digit(c % 16));
+    } else {
+        out.push(c);
+    }
+}
+
+fn encode_all(out: &mut Vec<u8>, s: &[u8], set: Set) {
+    for &c in s {
+        encode(out, c, set);
+    }
+}
+
+fn hex_value(c: u8) -> Option<u8>
+    ensures { (d : ℕ) → result ≡ Some d → d < 16 }
+{
+    if c >= b'0' && c <= b'9' {
+        Some(c - b'0')
+    } else if c >= b'a' && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else if c >= b'A' && c <= b'F' {
+        Some(c - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+/// Percent-decoding (§1.3).
+pub fn percent_decode(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'%' && i + 2 < s.len() {
+            match (hex_value(s[i + 1]), hex_value(s[i + 2])) {
+                (Some(a), Some(b)) => {
+                    out.push(a * 16 + b);
+                    i += 3;
+                }
+                _ => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+fn is_alpha(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+}
+
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ true → 48 ≤ c }
+{
+    c >= b'0' && c <= b'9'
+}
+
+pub fn is_special(scheme: &[u8]) -> bool {
+    scheme == b"http" || scheme == b"https" || scheme == b"ws" || scheme == b"wss" || scheme == b"ftp"
+        || scheme == b"file"
+}
+
+pub fn default_port(scheme: &[u8]) -> Option<u16> {
+    match scheme {
+        b"http" | b"ws" => Some(80),
+        b"https" | b"wss" => Some(443),
+        b"ftp" => Some(21),
+        _ => None,
+    }
+}
+
+/// Whether `s` is a Windows drive letter (`normalized`: with a colon only).
+fn drive_letter(s: &[u8], normalized: bool) -> bool {
+    s.len() == 2 && is_alpha(s[0]) && (s[1] == b':' || (!normalized && s[1] == b'|'))
+}
+
+/// Whether `s` starts with a Windows drive letter.
+fn starts_with_drive_letter(s: &[u8]) -> bool {
+    s.len() >= 2
+        && is_alpha(s[0])
+        && (s[1] == b':' || s[1] == b'|')
+        && (s.len() == 2 || s[2] == b'/' || s[2] == b'\\' || s[2] == b'?' || s[2] == b'#')
+}
+
+fn eq_lower(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if lower(a[i]) != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn single_dot(s: &[u8]) -> bool {
+    s == b"." || eq_lower(s, b"%2e")
+}
+
+fn double_dot(s: &[u8]) -> bool {
+    s == b".." || eq_lower(s, b".%2e") || eq_lower(s, b"%2e.") || eq_lower(s, b"%2e%2e")
+}
+
+fn shorten(url: &mut Url) {
+    if url.scheme.as_slice() == b"file" && url.path.len() == 1 && drive_letter(url.path[0].as_slice(), true) {
+        return;
+    }
+    url.path.pop();
+}
+
+fn forbidden_host(c: u8) -> bool {
+    c == 0 || c == b'\t' || c == b'\n' || c == b'\r' || c == b' ' || c == b'#' || c == b'/' || c == b':'
+        || c == b'<' || c == b'>' || c == b'?' || c == b'@' || c == b'[' || c == b'\\' || c == b']'
+        || c == b'^' || c == b'|'
+}
+
+fn forbidden_domain(c: u8) -> bool {
+    forbidden_host(c) || c < 0x20 || c == b'%' || c == 0x7f
+}
+
+fn push_decimal(out: &mut Vec<u8>, n: u32) {
+    let mut digits = Vec::new();
+    let mut m = n;
+    let mut budget: usize = 12;
+    while budget > 0 {
+        budget -= 1;
+        digits.push(b'0' + (m % 10) as u8);
+        m = m / 10;
+        if m == 0 {
+            break;
+        }
+    }
+    let mut k = digits.len();
+    while k > 0 {
+        k -= 1;
+        if k < digits.len() {
+            out.push(digits[k]);
+        }
+    }
+}
+
+/// An IPv4 number (§3.5): its value, capped at 2^32, or `None` if it is not one.
+fn ipv4_number(s: &[u8]) -> Option<u64> {
+    if s.len() == 0 {
+        return None;
+    }
+    let mut radix: u64 = 10;
+    let mut start: usize = 0;
+    if s.len() >= 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
+        radix = 16;
+        start = 2;
+    } else if s.len() >= 2 && s[0] == b'0' {
+        radix = 8;
+        start = 1;
+    }
+    let mut v: u64 = 0;
+    let mut i = start;
+    while i < s.len() {
+        let d = match hex_value(s[i]) {
+            Some(d) => d as u64,
+            None => return None,
+        };
+        if d >= radix {
+            return None;
+        }
+        if v <= 4294967296 {
+            v = v * radix + d;
+        }
+        i += 1;
+    }
+    Some(if v > 4294967296 { 4294967296 } else { v })
+}
+
+/// The dot-separated parts of `s`.
+fn split(s: &[u8], sep: u8) -> Vec<Vec<u8>> {
+    let mut parts = Vec::new();
+    let mut cur = Vec::new();
+    for &c in s {
+        if c == sep {
+            parts.push(core::mem::replace(&mut cur, Vec::new()));
+        } else {
+            cur.push(c);
+        }
+    }
+    parts.push(cur);
+    parts
+}
+
+/// Whether a domain ends in a number, so must be parsed as IPv4 (§3.5).
+fn ends_in_number(s: &[u8]) -> bool {
+    let mut parts = split(s, b'.');
+    if parts.len() > 0 && parts[parts.len() - 1].len() == 0 {
+        if parts.len() == 1 {
+            return false;
+        }
+        parts.pop();
+    }
+    let n = parts.len();
+    if n == 0 {
+        return false;
+    }
+    let last = parts[n - 1].as_slice();
+    if last.len() > 0 {
+        let mut all = true;
+        for &c in last {
+            if !is_digit(c) {
+                all = false;
+            }
+        }
+        if all {
+            return true;
+        }
+    }
+    ipv4_number(last).is_some()
+}
+
+/// The IPv4 parser (§3.5), serialized.
+fn ipv4(s: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = split(s, b'.');
+    if parts.len() > 1 && parts[parts.len() - 1].len() == 0 {
+        parts.pop();
+    }
+    if parts.len() > 4 || parts.len() == 0 {
+        return None;
+    }
+    let mut numbers: Vec<u64> = Vec::new();
+    for p in parts.as_slice() {
+        numbers.push(ipv4_number(p.as_slice())?);
+    }
+    let n = numbers.len();
+    let last_index = if n > 0 { n - 1 } else { 0 };
+    let mut i: usize = 0;
+    while i < last_index && i < numbers.len() {
+        if numbers[i] > 255 {
+            return None;
+        }
+        i += 1;
+    }
+    if n == 0 || n > 4 || n > numbers.len() {
+        return None;
+    }
+    // The last number fills the remaining bytes: at most 256^(5 - n).
+    let limit: u64 = match n {
+        1 => 4294967296,
+        2 => 16777216,
+        3 => 65536,
+        _ => 256,
+    };
+    let last = numbers[n - 1];
+    if last >= limit {
+        return None;
+    }
+    let mut address: u64 = last;
+    let weights: &[u64] = &[16777216, 65536, 256];
+    let mut k: usize = 0;
+    while k < last_index && k < weights.len() && k < numbers.len() {
+        if numbers[k] > 255 {
+            return None;
+        }
+        address = address + numbers[k] * weights[k];
+        if address >= 4294967296 {
+            return None;
+        }
+        k += 1;
+    }
+    if address >= 4294967296 {
+        return None;
+    }
+    let a = address as u32;
+    let mut out = Vec::new();
+    push_decimal(&mut out, a / 16777216);
+    out.push(b'.');
+    push_decimal(&mut out, (a / 65536) % 256);
+    out.push(b'.');
+    push_decimal(&mut out, (a / 256) % 256);
+    out.push(b'.');
+    push_decimal(&mut out, a % 256);
+    Some(out)
+}
+
+fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+/// The IPv6 parser (§3.5), serialized in brackets.
+fn ipv6(s: &[u8]) -> Option<Vec<u8>> {
+    let mut pieces: Vec<u32> = Vec::new();
+    let mut k: usize = 0;
+    while k < 8 {
+        pieces.push(0);
+        k += 1;
+    }
+    let mut index: usize = 0;
+    let mut compress: Option<usize> = None;
+    let mut p: usize = 0;
+    let len = s.len();
+    if at(s, 0) == b':' {
+        if at(s, 1) != b':' {
+            return None;
+        }
+        p = 2;
+        index = 1;
+        compress = Some(1);
+    }
+    let mut fuel = add(len, 16);
+    while p < len && fuel > 0 {
+        fuel -= 1;
+        if index == 8 {
+            return None;
+        }
+        if s[p] == b':' {
+            if compress.is_some() {
+                return None;
+            }
+            p += 1;
+            index += 1;
+            compress = Some(index);
+            continue;
+        }
+        let mut value: u32 = 0;
+        let mut length: usize = 0;
+        while length < 4 && p < len {
+            match hex_value(s[p]) {
+                Some(d) => {
+                    if value < 4096 {
+                        value = value * 16 + d as u32;
+                    }
+                    p += 1;
+                    length += 1;
+                }
+                None => break,
+            }
+        }
+        if p < len && s[p] == b'.' {
+            if length == 0 {
+                return None;
+            }
+            p -= length;
+            if index > 6 {
+                return None;
+            }
+            let mut seen: usize = 0;
+            let mut fuel4 = add(len, 8);
+            while p < len && fuel4 > 0 {
+                fuel4 -= 1;
+                let mut piece: u32 = 0;
+                let mut has = false;
+                if seen > 0 {
+                    if s[p] == b'.' && seen < 4 {
+                        p += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                if p >= len || !is_digit(s[p]) {
+                    return None;
+                }
+                while p < len && is_digit(s[p]) {
+                    if has && piece == 0 {
+                        return None;
+                    }
+                    let n = (s[p] - b'0') as u32;
+                    piece = if has { piece * 10 + n } else { n };
+                    has = true;
+                    if piece > 255 {
+                        return None;
+                    }
+                    p += 1;
+                }
+                if index < pieces.len() {
+                    pieces[index] = (pieces[index] % 256) * 256 + piece;
+                }
+                seen += 1;
+                if (seen == 2 || seen == 4) && index < 8 {
+                    index += 1;
+                }
+            }
+            if seen != 4 {
+                return None;
+            }
+            break;
+        } else if p < len && s[p] == b':' {
+            p += 1;
+            if p >= len {
+                return None;
+            }
+        } else if p < len {
+            return None;
+        }
+        if index < pieces.len() {
+            pieces[index] = value;
+        }
+        index += 1;
+    }
+    if let Some(c) = compress {
+        let mut swaps = if index > c { index - c } else { 0 };
+        let mut i: usize = 7;
+        while i != 0 && swaps > 0 {
+            let from = add(c, swaps) - 1;
+            if from < pieces.len() && i < pieces.len() {
+                let t = pieces[i];
+                pieces[i] = pieces[from];
+                pieces[from] = t;
+            }
+            i -= 1;
+            swaps -= 1;
+        }
+    } else if index != 8 {
+        return None;
+    }
+    Some(ipv6_serialize(pieces.as_slice()))
+}
+
+fn push_hex(out: &mut Vec<u8>, v: u32) {
+    let digits: &[u8] = b"0123456789abcdef";
+    let mut started = false;
+    let mut shift: u32 = 4;
+    while shift > 0 {
+        shift -= 1;
+        let d = ((v / (if shift == 3 { 4096 } else if shift == 2 { 256 } else if shift == 1 { 16 } else { 1 })) % 16) as usize;
+        if d != 0 || started || shift == 0 {
+            if d < digits.len() {
+                out.push(digits[d]);
+            }
+            started = true;
+        }
+    }
+}
+
+fn ipv6_serialize(pieces: &[u32]) -> Vec<u8> {
+    // The longest run of at least two zero pieces, the first if tied.
+    let mut best_start: usize = 8;
+    let mut best_len: usize = 1;
+    let mut i: usize = 0;
+    while i < pieces.len() {
+        if pieces[i] == 0 {
+            let mut j = i;
+            while j < pieces.len() && pieces[j] == 0 {
+                j += 1;
+            }
+            if j - i > best_len {
+                best_len = j - i;
+                best_start = i;
+            }
+            i = if j > i { j } else { i + 1 };
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::new();
+    out.push(b'[');
+    let mut ignore0 = false;
+    let mut k: usize = 0;
+    while k < pieces.len() {
+        if ignore0 && pieces[k] == 0 {
+            k += 1;
+            continue;
+        }
+        ignore0 = false;
+        if k == best_start {
+            out.extend_from_slice(if k == 0 { b"::" } else { b":" });
+            ignore0 = true;
+            k += 1;
+            continue;
+        }
+        push_hex(&mut out, pieces[k]);
+        if k + 1 < pieces.len() {
+            out.push(b':');
+        }
+        k += 1;
+    }
+    out.push(b']');
+    out
+}
+
+/// The host parser (§3.5), serialized.
+fn host(input: &[u8], opaque: bool) -> Option<Vec<u8>> {
+    if input.len() > 0 && input[0] == b'[' {
+        if input.len() < 2 || input[input.len() - 1] != b']' {
+            return None;
+        }
+        return ipv6(&input[1..input.len() - 1]);
+    }
+    if opaque {
+        for &c in input {
+            if forbidden_host(c) {
+                return None;
+            }
+        }
+        let mut out = Vec::new();
+        encode_all(&mut out, input, Set::C0);
+        return Some(out);
+    }
+    let domain = percent_decode(input);
+    let mut ascii = Vec::new();
+    for &c in domain.as_slice() {
+        if c >= 0x80 {
+            // Not ASCII: domain to ASCII needs IDNA, which is not implemented.
+            return None;
+        }
+        ascii.push(lower(c));
+    }
+    if ascii.len() == 0 {
+        return None;
+    }
+    for &c in ascii.as_slice() {
+        if forbidden_domain(c) {
+            return None;
+        }
+    }
+    if ends_in_number(ascii.as_slice()) {
+        return ipv4(ascii.as_slice());
+    }
+    Some(ascii)
+}
+
+pub fn add(a: usize, b: usize) -> usize
+    ensures { a ≤ result }
+    ensures { b ≤ result }
+{
+    if a <= usize::MAX - b { a + b } else { usize::MAX }
+}
+
+fn empty_url() -> Url {
+    Url {
+        scheme: Vec::new(),
+        username: Vec::new(),
+        password: Vec::new(),
+        host: None,
+        port: None,
+        opaque: false,
+        path: Vec::new(),
+        query: None,
+        fragment: None,
+    }
+}
+
+/// Removes leading and trailing C0 controls and spaces, and every tab and newline (§4.4 steps 1–3).
+fn clean(input: &[u8]) -> Vec<u8> {
+    let mut start: usize = 0;
+    while start < input.len() && input[start] <= 0x20 {
+        start += 1;
+    }
+    let mut end = input.len();
+    while end > start && input[end - 1] <= 0x20 {
+        end -= 1;
+    }
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end && i < input.len() {
+        let c = input[i];
+        if c != b'\t' && c != b'\n' && c != b'\r' {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The basic URL parser (§4.4): `input` against `base`.
+pub fn parse(input: &[u8], base: Option<&Url>) -> Option<Url> {
+    let s = clean(input);
+    let s = s.as_slice();
+    let len = s.len();
+    let mut url = empty_url();
+    let mut state = State::SchemeStart;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut at_sign = false;
+    let mut brackets = false;
+    let mut password_token = false;
+    let mut p: usize = 0;
+    let mut fuel = add(add(len, len), add(add(len, len), 64));
+    while fuel > 0 {
+        fuel -= 1;
+        // `c` is the code point at `p`, or end of input (`eof`).
+        let eof = p >= len;
+        let c = if eof { 0 } else { s[p] };
+        let rest = if p < len { &s[p + 1..] } else { &s[len..] };
+        let special = is_special(url.scheme.as_slice());
+        // Where to go next: by default the next code point; `again` reprocesses this one.
+        let mut again = false;
+        match state {
+            State::SchemeStart => {
+                if !eof && is_alpha(c) {
+                    buffer.push(lower(c));
+                    state = State::Scheme;
+                } else {
+                    state = State::NoScheme;
+                    again = true;
+                }
+            }
+            State::Scheme => {
+                if !eof && (is_alpha(c) || is_digit(c) || c == b'+' || c == b'-' || c == b'.') {
+                    buffer.push(lower(c));
+                } else if !eof && c == b':' {
+                    url.scheme = core::mem::replace(&mut buffer, Vec::new());
+                    let special = is_special(url.scheme.as_slice());
+                    let same = match base {
+                        Some(b) => b.scheme.as_slice() == url.scheme.as_slice(),
+                        None => false,
+                    };
+                    if url.scheme.as_slice() == b"file" {
+                        state = State::File;
+                    } else if special && same {
+                        state = State::SpecialRelativeOrAuthority;
+                    } else if special {
+                        state = State::SpecialAuthoritySlashes;
+                    } else if rest.len() > 0 && rest[0] == b'/' {
+                        state = State::PathOrAuthority;
+                        p += 1;
+                    } else {
+                        url.opaque = true;
+                        url.path.push(Vec::new());
+                        state = State::OpaquePath;
+                    }
+                } else {
+                    // No scheme: start over from the first code point.
+                    buffer = Vec::new();
+                    state = State::NoScheme;
+                    p = 0;
+                    continue;
+                }
+            }
+            State::NoScheme => {
+                let Some(b) = base else {
+                    return None
+                };
+                if b.opaque && !(!eof && c == b'#') {
+                    return None;
+                }
+                if b.opaque {
+                    url.scheme = b.scheme.clone();
+                    url.opaque = true;
+                    url.path = b.path.clone();
+                    url.query = b.query.clone();
+                    url.fragment = Some(Vec::new());
+                    state = State::Fragment;
+                } else if b.scheme.as_slice() != b"file" {
+                    state = State::Relative;
+                    again = true;
+                } else {
+                    state = State::File;
+                    again = true;
+                }
+            }
+            State::SpecialRelativeOrAuthority => {
+                if !eof && c == b'/' && rest.len() > 0 && rest[0] == b'/' {
+                    state = State::SpecialAuthorityIgnoreSlashes;
+                    p += 1;
+                } else {
+                    state = State::Relative;
+                    again = true;
+                }
+            }
+            State::PathOrAuthority => {
+                if !eof && c == b'/' {
+                    state = State::Authority;
+                } else {
+                    state = State::Path;
+                    again = true;
+                }
+            }
+            State::Relative => {
+                let Some(b) = base else {
+                    return None
+                };
+                url.scheme = b.scheme.clone();
+                let special = is_special(url.scheme.as_slice());
+                if !eof && (c == b'/' || (special && c == b'\\')) {
+                    state = State::RelativeSlash;
+                } else {
+                    url.username = b.username.clone();
+                    url.password = b.password.clone();
+                    url.host = b.host.clone();
+                    url.port = b.port;
+                    url.path = b.path.clone();
+                    url.query = b.query.clone();
+                    if !eof && c == b'?' {
+                        url.query = Some(Vec::new());
+                        state = State::Query;
+                    } else if !eof && c == b'#' {
+                        url.fragment = Some(Vec::new());
+                        state = State::Fragment;
+                    } else if !eof {
+                        url.query = None;
+                        shorten(&mut url);
+                        state = State::Path;
+                        again = true;
+                    }
+                }
+            }
+            State::RelativeSlash => {
+                if special && !eof && (c == b'/' || c == b'\\') {
+                    state = State::SpecialAuthorityIgnoreSlashes;
+                } else if !eof && c == b'/' {
+                    state = State::Authority;
+                } else {
+                    if let Some(b) = base {
+                        url.username = b.username.clone();
+                        url.password = b.password.clone();
+                        url.host = b.host.clone();
+                        url.port = b.port;
+                    }
+                    state = State::Path;
+                    again = true;
+                }
+            }
+            State::SpecialAuthoritySlashes => {
+                if !eof && c == b'/' && rest.len() > 0 && rest[0] == b'/' {
+                    p += 1;
+                } else {
+                    again = true;
+                }
+                state = State::SpecialAuthorityIgnoreSlashes;
+            }
+            State::SpecialAuthorityIgnoreSlashes => {
+                if eof || (c != b'/' && c != b'\\') {
+                    state = State::Authority;
+                    again = true;
+                }
+            }
+            State::Authority => {
+                if !eof && c == b'@' {
+                    if at_sign {
+                        let mut b = Vec::new();
+                        b.extend_from_slice(b"%40");
+                        b.extend_from_slice(buffer.as_slice());
+                        buffer = b;
+                    }
+                    at_sign = true;
+                    for &x in buffer.as_slice() {
+                        if x == b':' && !password_token {
+                            password_token = true;
+                        } else if password_token {
+                            encode(&mut url.password, x, Set::Userinfo);
+                        } else {
+                            encode(&mut url.username, x, Set::Userinfo);
+                        }
+                    }
+                    buffer = Vec::new();
+                } else if eof || c == b'/' || c == b'?' || c == b'#' || (special && c == b'\\') {
+                    if at_sign && buffer.len() == 0 {
+                        return None;
+                    }
+                    // Go back to the start of the buffer, and read it as the host.
+                    let back = buffer.len();
+                    p = if p >= back { p - back } else { 0 };
+                    buffer = Vec::new();
+                    state = State::Host;
+                    continue;
+                } else {
+                    buffer.push(c);
+                }
+            }
+            State::Host => {
+                if !eof && c == b':' && !brackets {
+                    if buffer.len() == 0 {
+                        return None;
+                    }
+                    url.host = Some(host(buffer.as_slice(), !special)?);
+                    buffer = Vec::new();
+                    state = State::Port;
+                } else if eof || c == b'/' || c == b'?' || c == b'#' || (special && c == b'\\') {
+                    again = true;
+                    if special && buffer.len() == 0 {
+                        return None;
+                    }
+                    url.host = Some(host(buffer.as_slice(), !special)?);
+                    buffer = Vec::new();
+                    state = State::PathStart;
+                } else {
+                    if c == b'[' {
+                        brackets = true;
+                    }
+                    if c == b']' {
+                        brackets = false;
+                    }
+                    buffer.push(c);
+                }
+            }
+            State::Port => {
+                if !eof && is_digit(c) {
+                    buffer.push(c);
+                } else if eof || c == b'/' || c == b'?' || c == b'#' || (special && c == b'\\') {
+                    if buffer.len() > 0 {
+                        let mut port: u32 = 0;
+                        for &d in buffer.as_slice() {
+                            if port <= 65535 && d >= b'0' && d <= b'9' {
+                                port = port * 10 + (d - b'0') as u32;
+                            }
+                        }
+                        if port > 65535 {
+                            return None;
+                        }
+                        let port = port as u16;
+                        url.port = if default_port(url.scheme.as_slice()) == Some(port) { None } else { Some(port) };
+                        buffer = Vec::new();
+                    }
+                    state = State::PathStart;
+                    again = true;
+                } else {
+                    return None;
+                }
+            }
+            State::File => {
+                url.scheme = b"file".to_vec();
+                url.host = Some(Vec::new());
+                if !eof && (c == b'/' || c == b'\\') {
+                    state = State::FileSlash;
+                } else {
+                    let file_base = match base {
+                        Some(b) => b.scheme.as_slice() == b"file",
+                        None => false,
+                    };
+                    if file_base {
+                        if let Some(b) = base {
+                            url.host = b.host.clone();
+                            url.path = b.path.clone();
+                            url.query = b.query.clone();
+                        }
+                        if !eof && c == b'?' {
+                            url.query = Some(Vec::new());
+                            state = State::Query;
+                        } else if !eof && c == b'#' {
+                            url.fragment = Some(Vec::new());
+                            state = State::Fragment;
+                        } else if !eof {
+                            url.query = None;
+                            if !starts_with_drive_letter(&s[p..]) {
+                                shorten(&mut url);
+                            } else {
+                                url.path = Vec::new();
+                            }
+                            state = State::Path;
+                            again = true;
+                        }
+                    } else {
+                        state = State::Path;
+                        again = true;
+                    }
+                }
+            }
+            State::FileSlash => {
+                if !eof && (c == b'/' || c == b'\\') {
+                    state = State::FileHost;
+                } else {
+                    if let Some(b) = base {
+                        if b.scheme.as_slice() == b"file" {
+                            url.host = b.host.clone();
+                            let here = if p < len { &s[p..] } else { &s[len..] };
+                            if !starts_with_drive_letter(here) && b.path.len() > 0
+                                && drive_letter(b.path[0].as_slice(), true)
+                            {
+                                url.path.push(b.path[0].clone());
+                            }
+                        }
+                    }
+                    state = State::Path;
+                    again = true;
+                }
+            }
+            State::FileHost => {
+                if eof || c == b'/' || c == b'\\' || c == b'?' || c == b'#' {
+                    again = true;
+                    if drive_letter(buffer.as_slice(), false) {
+                        state = State::Path;
+                    } else if buffer.len() == 0 {
+                        url.host = Some(Vec::new());
+                        state = State::PathStart;
+                    } else {
+                        let h = host(buffer.as_slice(), false)?;
+                        url.host = Some(if h.as_slice() == b"localhost" { Vec::new() } else { h });
+                        buffer = Vec::new();
+                        state = State::PathStart;
+                    }
+                } else {
+                    buffer.push(c);
+                }
+            }
+            State::PathStart => {
+                if special {
+                    state = State::Path;
+                    if eof || (c != b'/' && c != b'\\') {
+                        again = true;
+                    }
+                } else if !eof && c == b'?' {
+                    url.query = Some(Vec::new());
+                    state = State::Query;
+                } else if !eof && c == b'#' {
+                    url.fragment = Some(Vec::new());
+                    state = State::Fragment;
+                } else if !eof {
+                    state = State::Path;
+                    if c != b'/' {
+                        again = true;
+                    }
+                }
+            }
+            State::Path => {
+                let slash = !eof && (c == b'/' || (special && c == b'\\'));
+                if eof || slash || c == b'?' || c == b'#' {
+                    let seg = buffer.as_slice();
+                    if double_dot(seg) {
+                        shorten(&mut url);
+                        if !slash {
+                            url.path.push(Vec::new());
+                        }
+                    } else if single_dot(seg) && !slash {
+                        url.path.push(Vec::new());
+                    } else if !single_dot(seg) {
+                        let mut seg = core::mem::replace(&mut buffer, Vec::new());
+                        if url.scheme.as_slice() == b"file" && url.path.len() == 0 && drive_letter(seg.as_slice(), false) {
+                            if seg.len() > 1 {
+                                seg[1] = b':';
+                            }
+                        }
+                        url.path.push(seg);
+                    }
+                    buffer = Vec::new();
+                    if !eof && c == b'?' {
+                        url.query = Some(Vec::new());
+                        state = State::Query;
+                    }
+                    if !eof && c == b'#' {
+                        url.fragment = Some(Vec::new());
+                        state = State::Fragment;
+                    }
+                } else {
+                    encode(&mut buffer, c, Set::Path);
+                }
+            }
+            State::OpaquePath => {
+                if !eof && c == b'?' {
+                    url.query = Some(Vec::new());
+                    state = State::Query;
+                } else if !eof && c == b'#' {
+                    url.fragment = Some(Vec::new());
+                    state = State::Fragment;
+                } else if !eof && c == b' ' {
+                    let next = if rest.len() > 0 { rest[0] } else { 0 };
+                    if url.path.len() > 0 {
+                        let i = url.path.len() - 1;
+                        if next == b'?' || next == b'#' {
+                            url.path[i].extend_from_slice(b"%20");
+                        } else {
+                            url.path[i].push(b' ');
+                        }
+                    }
+                } else if !eof {
+                    if url.path.len() > 0 {
+                        let i = url.path.len() - 1;
+                        encode(&mut url.path[i], c, Set::C0);
+                    }
+                }
+            }
+            State::Query => {
+                if eof || c == b'#' {
+                    let set = if special { Set::SpecialQuery } else { Set::Query };
+                    let mut q = match core::mem::replace(&mut url.query, None) {
+                        Some(q) => q,
+                        None => Vec::new(),
+                    };
+                    encode_all(&mut q, buffer.as_slice(), set);
+                    url.query = Some(q);
+                    buffer = Vec::new();
+                    if !eof {
+                        url.fragment = Some(Vec::new());
+                        state = State::Fragment;
+                    }
+                } else {
+                    buffer.push(c);
+                }
+            }
+            State::Fragment => {
+                if !eof {
+                    let mut f = match core::mem::replace(&mut url.fragment, None) {
+                        Some(f) => f,
+                        None => Vec::new(),
+                    };
+                    encode(&mut f, c, Set::Fragment);
+                    url.fragment = Some(f);
+                }
+            }
+        }
+        if again {
+            continue;
+        }
+        if p >= len {
+            return Some(url);
+        }
+        p += 1;
+    }
+    None
+}
+
+/// The URL serializer (§4.5), without the fragment if `exclude_fragment`.
+pub fn serialize(url: &Url, exclude_fragment: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(url.scheme.as_slice());
+    out.push(b':');
+    match &url.host {
+        Some(h) => {
+            out.extend_from_slice(b"//");
+            if url.username.len() > 0 || url.password.len() > 0 {
+                out.extend_from_slice(url.username.as_slice());
+                if url.password.len() > 0 {
+                    out.push(b':');
+                    out.extend_from_slice(url.password.as_slice());
+                }
+                out.push(b'@');
+            }
+            out.extend_from_slice(h.as_slice());
+            if let Some(port) = url.port {
+                out.push(b':');
+                push_decimal(&mut out, port as u32);
+            }
+        }
+        None => {
+            if !url.opaque && url.path.len() > 1 && url.path[0].len() == 0 {
+                out.extend_from_slice(b"/.");
+            }
+        }
+    }
+    out.extend_from_slice(path_text(url).as_slice());
+    if let Some(q) = &url.query {
+        out.push(b'?');
+        out.extend_from_slice(q.as_slice());
+    }
+    if !exclude_fragment {
+        if let Some(f) = &url.fragment {
+            out.push(b'#');
+            out.extend_from_slice(f.as_slice());
+        }
+    }
+    out
+}
+
+/// The URL path serializer.
+pub fn path_text(url: &Url) -> Vec<u8> {
+    let mut out = Vec::new();
+    if url.opaque {
+        if url.path.len() > 0 {
+            out.extend_from_slice(url.path[0].as_slice());
+        }
+    } else {
+        for seg in url.path.as_slice() {
+            out.push(b'/');
+            out.extend_from_slice(seg.as_slice());
+        }
+    }
+    out
+}
