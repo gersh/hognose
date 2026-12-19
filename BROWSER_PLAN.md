@@ -42,7 +42,7 @@ HOGNOSE_HELPER="$XDG_RUNTIME_DIR/hognose" bazel-bin/browse/browse https://en.wik
 | B1 | HTML tree construction (§13.2.6): DOM arena, insertion modes, adoption agency, foster parenting, templates, foreign content, fragments | **done**: 1777/1784 tree-construction tests, crate proved total |
 | B2 | CSS: syntax, selectors, cascade, UA stylesheet, `style` attributes | **done**: crate proved total; selector matching agrees with cssselect on 5590/5590 random cases; 29/29 cascade tests |
 | B3 | Layout to text: wrapping, blocks, lists, tables, links | **done**: crate proved total; 27/27 golden tests (30/30 after B4's fixes); 6000/6000 random documents on every layout property |
-| B4 | Networking: URLs, HTTP/1.1 (chunked, redirects), `file://`, `https://` via `curl` | **done**: `web` proved total, `net` and `browse` never panic; 969/987 WPT URL tests; 12,000/12,000 fuzzed responses agree with a model; 34/34 end-to-end HTTP tests |
+| B4 | Networking: URLs, HTTP/1.1 (chunked, redirects), `file://`, `https://` via `curl` | **done**: `web` proved total, `net` and `browse` never panic; 987/987 WPT URL tests, 2,782/2,782 WPT IDNA tests; 12,000/12,000 fuzzed responses agree with a model; 34/34 end-to-end HTTP tests |
 | B5 | Terminal UI: pager, follow numbered links, back | **done**: `ui` proved total, `browse` never panics; 28/28 pager tests, including one in a pseudo-terminal; 400 random sessions clean |
 
 ## The proof boundary
