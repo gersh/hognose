@@ -21,7 +21,12 @@ repository, since Rattle was released on 17 December 2026, after Claude's traini
 
 ## Quick start
 
-You need Rattle's compiler, built from source as Rattle's README describes; its bootstrap took 4 h 20 min
+To try it without building, download the verified `html5tok` binary from
+[release v0.1.0](https://github.com/gersh/hognose-tokenizer/releases/tag/v0.1.0). It is a static build
+for x86-64 Linux, and needs a Haswell or later CPU (x86-64-v3). It was built from commit `9a8cc55`. Check it
+with `sha256sum -c html5tok-x86_64-linux.sha256`.
+
+To build it yourself, you need Rattle's compiler, built from source as Rattle's README describes; its bootstrap took 4 h 20 min
 on a 4-core VM. This project was built against Rattle commit `3237c1496` (the initial release). Clone
 Rattle beside this repository at that commit, so that `../rattle/rattle` holds its Bazel module, then:
 
