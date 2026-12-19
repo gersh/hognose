@@ -1,0 +1,199 @@
+//! An HTML5 tree builder (§13.2.6 of the WHATWG HTML standard) over the verified tokenizer.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod body;
+pub mod dom;
+mod foreign;
+mod modes;
+pub mod serialize;
+pub mod tags;
+mod tree;
+
+pub use dom::{Attribute, Data, Dom, Element, Node, Ns, Quirks};
+pub use tags::Tag;
+
+use tags::tag_of;
+use tokenizer::{Sink, State, Switch, Token, tokenize_into};
+use tree::{Builder, Chars, DoctypeToken, Next, TagToken, Tok};
+
+/// How many times one token may be reprocessed before the tree builder gives up on it.
+const FUEL: usize = 64;
+
+fn kind(c: u8) -> Chars {
+    if c == 0 {
+        Chars::Null
+    } else if c == b'\t' || c == b'\n' || c == 0x0c || c == b'\r' || c == b' ' {
+        Chars::Space
+    } else {
+        Chars::Other
+    }
+}
+
+impl Builder {
+    /// Runs the dispatcher and the rules on one token, reprocessing as they ask.
+    fn run(&mut self, tok: &Tok) {
+        let mut fuel = FUEL;
+        let mut mode = self.mode;
+        let mut foreign = !self.html_content(tok);
+        let mut foster = false;
+        'reprocessing: while fuel > 0 {
+            fuel -= 1;
+            self.foster = foster;
+            let next = if foreign { self.foreign_content(tok) } else { self.rules(mode, tok) };
+            self.foster = false;
+            match next {
+                Next::Done => return,
+                Next::Reprocess => {
+                    mode = self.mode;
+                    foreign = !self.html_content(tok);
+                    foster = false;
+                }
+                Next::Using(m) => {
+                    mode = m;
+                    foreign = false;
+                }
+                Next::Fostered(m) => {
+                    mode = m;
+                    foreign = false;
+                    foster = true;
+                }
+            }
+        }
+        self.out_of_fuel = true;
+    }
+
+    /// Splits character data into runs of one kind, and runs each.
+    fn characters(&mut self, data: &[u8]) {
+        let mut start: usize = 0;
+        if self.skip_lf && data.len() > 0 && data[0] == b'\n' {
+            start = 1;
+        }
+        self.skip_lf = false;
+        'runs: while start < data.len() {
+            let k = kind(data[start]);
+            let mut end = start + 1;
+            'run: while end < data.len() && kind(data[end]) == k {
+                end += 1;
+            }
+            let mut run = Vec::new();
+            if start <= end && end <= data.len() {
+                run.extend_from_slice(&data[start..end]);
+            }
+            self.run(&Tok::Text(k, run));
+            start = end;
+        }
+    }
+
+    fn token(&mut self, token: Token) {
+        match token {
+            Token::Character(data) => {
+                self.characters(data.as_slice());
+                return;
+            }
+            Token::StartTag(name, attrs, self_closing) => {
+                let mut converted = Vec::new();
+                for a in attrs.as_slice() {
+                    let mut value = Vec::new();
+                    value.extend_from_slice(a.value.as_slice());
+                    converted.push(Attribute { name: a.name.to_vec(), value });
+                }
+                let tag = tag_of(name.as_slice());
+                let t = TagToken { tag, name: name.to_vec(), attrs: converted, self_closing };
+                self.skip_lf = false;
+                self.run(&Tok::Start(t));
+            }
+            Token::EndTag(name) => {
+                let tag = tag_of(name.as_slice());
+                self.skip_lf = false;
+                self.run(&Tok::End(tag, name.to_vec()));
+            }
+            Token::Comment(data) => {
+                self.skip_lf = false;
+                self.run(&Tok::Comment(data));
+            }
+            Token::Doctype(name, public_id, system_id, force_quirks) => {
+                self.skip_lf = false;
+                self.run(&Tok::Doctype(DoctypeToken { name, public_id, system_id, force_quirks }));
+            }
+            Token::ProcessingInstruction(target, data) => {
+                // The tree-construction tests predate processing instructions in HTML, and want the
+                // bogus comment `<?target data>` once made.
+                let mut c = Vec::new();
+                c.push(b'?');
+                c.extend_from_slice(target.as_slice());
+                if data.len() > 0 {
+                    c.push(b' ');
+                    c.extend_from_slice(data.as_slice());
+                }
+                self.skip_lf = false;
+                self.run(&Tok::Comment(c));
+            }
+        }
+    }
+}
+
+impl Sink for Builder {
+    fn process(&mut self, token: Token) -> Switch {
+        self.switch = Switch::Stay;
+        self.token(token);
+        self.switch
+    }
+
+    fn foreign(&self) -> bool {
+        self.open.len() > 0 && match self.dom.ns(self.adjusted_current()) {
+            Some(ns) => ns != Ns::Html,
+            None => false,
+        }
+    }
+}
+
+/// What parsing gives: the document, and whether any token hit the reprocessing cap.
+#[derive(Drop)]
+pub struct Parsed {
+    pub dom: Dom,
+    pub out_of_fuel: bool,
+    /// The node whose children are what was parsed: the document, or the fragment's root.
+    pub root: usize,
+}
+
+/// Parses a document. `input` should have had its newlines normalized.
+pub fn parse(input: &[u8]) -> Parsed {
+    let mut b = Builder::new();
+    let _errors = tokenize_into(input, State::Data, &mut b);
+    b.run(&Tok::Eof);
+    let Builder { dom, out_of_fuel, .. } = b;
+    Parsed { dom, out_of_fuel, root: 0 }
+}
+
+/// Parses `input` as the contents of an element named `name` (lowercase) in `ns`: the HTML fragment
+/// parsing algorithm. The fragment is the children of `root` in the result.
+pub fn parse_fragment(input: &[u8], ns: Ns, name: &[u8]) -> Parsed {
+    let mut b = Builder::new();
+    let tag = tag_of(tree::lowercase(name).as_slice());
+    let context = b.create(ns, tag, name, Vec::new());
+    b.context = Some(context);
+    let root = b.create(Ns::Html, Tag::Html, b"html", Vec::new());
+    b.dom.append(0, root);
+    b.open.push(root);
+    if ns == Ns::Html && tag == Tag::Template {
+        b.templates.push(tree::Mode::InTemplate);
+    }
+    b.reset_mode();
+    let initial = if ns != Ns::Html {
+        State::Data
+    } else {
+        match tag {
+            Tag::Title | Tag::Textarea => State::Rcdata,
+            Tag::Style | Tag::Xmp | Tag::Iframe | Tag::Noembed | Tag::Noframes => State::Rawtext,
+            Tag::Script => State::ScriptData,
+            Tag::Plaintext => State::Plaintext,
+            _ => State::Data,
+        }
+    };
+    let _errors = tokenize_into(input, initial, &mut b);
+    b.run(&Tok::Eof);
+    let Builder { dom, out_of_fuel, .. } = b;
+    Parsed { dom, out_of_fuel, root }
+}

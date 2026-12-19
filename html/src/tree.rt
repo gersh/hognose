@@ -1,0 +1,789 @@
+//! The tree builder's state (§13.2.4) and the algorithms that create and insert nodes (§13.2.6.1-3).
+
+use crate::dom::{Attribute, Data, Dom, Element, Ns, position};
+use crate::tags::{Tag, foreign_attribute, name_of, svg_attribute, svg_tag};
+use tokenizer::Switch;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Mode {
+    Initial,
+    BeforeHtml,
+    BeforeHead,
+    InHead,
+    InHeadNoscript,
+    AfterHead,
+    InBody,
+    Text,
+    InTable,
+    InTableText,
+    InCaption,
+    InColumnGroup,
+    InTableBody,
+    InRow,
+    InCell,
+    InTemplate,
+    AfterBody,
+    InFrameset,
+    AfterFrameset,
+    AfterAfterBody,
+    AfterAfterFrameset,
+}
+
+/// A start tag, with a lowercase name.
+#[derive(Drop)]
+pub struct TagToken {
+    pub tag: Tag,
+    pub name: Vec<u8>,
+    pub attrs: Vec<Attribute>,
+    pub self_closing: bool,
+}
+
+/// What kind of characters a run of character tokens holds; the rules treat each kind alike.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Chars {
+    Space,
+    Null,
+    Other,
+}
+
+#[derive(Drop)]
+pub struct DoctypeToken {
+    pub name: Option<Vec<u8>>,
+    pub public_id: Option<Vec<u8>>,
+    pub system_id: Option<Vec<u8>>,
+    pub force_quirks: bool,
+}
+
+/// A token as the tree builder sees it. Character tokens come as runs of one kind.
+#[derive(Drop)]
+pub enum Tok {
+    Start(TagToken),
+    End(Tag, Vec<u8>),
+    Text(Chars, Vec<u8>),
+    Comment(Vec<u8>),
+    Doctype(DoctypeToken),
+    Eof,
+}
+
+/// What a rule asks for after it has handled a token.
+#[derive(Clone, Copy, Drop)]
+pub enum Next {
+    Done,
+    /// Reprocess the token in the current insertion mode, through the dispatcher.
+    Reprocess,
+    /// Process the token using the rules of a mode, leaving the insertion mode as it is.
+    Using(Mode),
+    /// The same, with foster parenting enabled ("in table", anything else).
+    Fostered(Mode),
+}
+
+/// Which elements end a scope (§13.2.4.2).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Scope {
+    Default,
+    ListItem,
+    Button,
+    Table,
+}
+
+/// An insertion location: a parent, and the child to insert before (none: at the end).
+#[derive(Clone, Copy, Drop)]
+pub struct Loc {
+    pub parent: usize,
+    pub before: Option<usize>,
+}
+
+pub fn has_tag(tags: &[Tag], t: Tag) -> bool {
+    for &x in tags {
+        if x == t {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn lower_byte(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+/// Whether `a`, lowercased, is `b`.
+pub fn eq_lower(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if lower_byte(a[i]) != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn lowercase(a: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &c in a {
+        out.push(lower_byte(c));
+    }
+    out
+}
+
+pub fn starts_with(a: &[u8], prefix: &[u8]) -> bool {
+    if a.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() && i < a.len() {
+        if a[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub const HEADINGS: [Tag; 6] = [Tag::H1, Tag::H2, Tag::H3, Tag::H4, Tag::H5, Tag::H6];
+
+pub struct Builder {
+    pub dom: Dom,
+    pub mode: Mode,
+    pub original: Mode,
+    pub templates: Vec<Mode>,
+    pub open: Vec<usize>,
+    /// The list of active formatting elements; `None` is a marker.
+    pub active: Vec<Option<usize>>,
+    pub head: Option<usize>,
+    pub form: Option<usize>,
+    pub frameset_ok: bool,
+    pub foster: bool,
+    /// Drop a line feed that starts the next token (after `<pre>`, `<listing>`, `<textarea>`).
+    pub skip_lf: bool,
+    pub table_text: Vec<u8>,
+    pub table_text_dirty: bool,
+    /// The tokenizer state the last start tag asks for.
+    pub switch: Switch,
+    /// The fragment parsing algorithm's context element, which is not in the tree.
+    pub context: Option<usize>,
+    /// Whether some token needed more reprocessing than the cap allows (none has, in the tests).
+    pub out_of_fuel: bool,
+}
+
+impl Builder {
+    pub fn new() -> Builder {
+        Builder {
+            dom: Dom::new(),
+            mode: Mode::Initial,
+            original: Mode::Initial,
+            templates: Vec::new(),
+            open: Vec::new(),
+            active: Vec::new(),
+            head: None,
+            form: None,
+            frameset_ok: true,
+            foster: false,
+            skip_lf: false,
+            table_text: Vec::new(),
+            table_text_dirty: false,
+            switch: Switch::Stay,
+            out_of_fuel: false,
+            context: None,
+        }
+    }
+
+    // ---- The stack of open elements ----
+
+    /// The current node; the document if the stack is empty.
+    pub fn current(&self) -> usize {
+        let n = self.open.len();
+        if n > 0 { self.open[n - 1] } else { 0 }
+    }
+
+    /// The adjusted current node: the context element if only the root is open (fragment case).
+    pub fn adjusted_current(&self) -> usize {
+        if self.open.len() == 1 {
+            if let Some(c) = self.context {
+                return c;
+            }
+        }
+        self.current()
+    }
+
+    pub fn context_is(&self, tag: Tag) -> bool {
+        match self.context {
+            Some(c) => self.dom.is_html(c, tag),
+            None => false,
+        }
+    }
+
+    pub fn open_at(&self, i: usize) -> usize {
+        if i < self.open.len() { self.open[i] } else { 0 }
+    }
+
+    pub fn current_is(&self, tag: Tag) -> bool {
+        self.open.len() > 0 && self.dom.is_html(self.current(), tag)
+    }
+
+    pub fn open_index(&self, n: usize) -> Option<usize> {
+        position(self.open.as_slice(), n)
+    }
+
+    pub fn pop(&mut self) {
+        let _ = self.open.pop();
+    }
+
+    /// Whether `n` is an HTML element named like the token `tag`/`name`.
+    pub fn is_named(&self, n: usize, tag: Tag, name: &[u8]) -> bool {
+        match self.dom.element(n) {
+            Some(e) => e.ns == Ns::Html && e.tag == tag && (tag != Tag::Other || e.name.as_slice() == name),
+            None => false,
+        }
+    }
+
+    pub fn template_on_stack(&self) -> bool {
+        for &n in self.open.as_slice() {
+            if self.dom.is_html(n, Tag::Template) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Pops elements until an HTML element with one of `tags` has been popped.
+    pub fn pop_until_any(&mut self, tags: &[Tag]) {
+        'popping: while self.open.len() > 0 {
+            let n = self.current();
+            self.pop();
+            if let Some(e) = self.dom.element(n) {
+                if e.ns == Ns::Html && has_tag(tags, e.tag) {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn pop_until(&mut self, tag: Tag) {
+        self.pop_until_any(&[tag]);
+    }
+
+    /// Pops elements until `node` has been popped.
+    pub fn pop_until_node(&mut self, node: usize) {
+        if let Some(i) = self.open_index(node) {
+            self.open.truncate(i);
+        }
+    }
+
+    pub fn remove_open(&mut self, node: usize) {
+        if let Some(i) = self.open_index(node) {
+            if i < self.open.len() {
+                self.open.remove(i);
+            }
+        }
+    }
+
+    /// Pops while the current node is not an HTML element with one of `tags`, or the root.
+    pub fn clear_back_to(&mut self, tags: &[Tag]) {
+        'clearing: while self.open.len() > 1 {
+            let n = self.current();
+            if let Some(e) = self.dom.element(n) {
+                if e.ns == Ns::Html && (has_tag(tags, e.tag) || e.tag == Tag::Html) {
+                    return;
+                }
+            }
+            self.pop();
+        }
+    }
+
+    /// Generates implied end tags, except for `except` (`Tag::Other` for none). With `thoroughly`,
+    /// also closes table parts.
+    pub fn implied_end_tags(&mut self, except: Tag, thoroughly: bool) {
+        'implying: while self.open.len() > 0 {
+            let n = self.current();
+            let Some(e) = self.dom.element(n) else { return };
+            if e.ns != Ns::Html || e.tag == except {
+                return;
+            }
+            let implied = match e.tag {
+                Tag::Dd | Tag::Dt | Tag::Li | Tag::Optgroup | Tag::Option | Tag::P | Tag::Rb | Tag::Rp
+                | Tag::Rt | Tag::Rtc => true,
+                Tag::Caption | Tag::Colgroup | Tag::Tbody | Tag::Td | Tag::Tfoot | Tag::Th | Tag::Thead
+                | Tag::Tr => thoroughly,
+                _ => false,
+            };
+            if !implied {
+                return;
+            }
+            self.pop();
+        }
+    }
+
+    pub fn is_special(&self, n: usize) -> bool {
+        let Some(e) = self.dom.element(n) else { return false };
+        match e.ns {
+            Ns::Html => match e.tag {
+                Tag::Address | Tag::Applet | Tag::Area | Tag::Article | Tag::Aside | Tag::Base
+                | Tag::Basefont | Tag::Bgsound | Tag::Blockquote | Tag::Body | Tag::Br | Tag::Button
+                | Tag::Caption | Tag::Center | Tag::Col | Tag::Colgroup | Tag::Dd | Tag::Details
+                | Tag::Dir | Tag::Div | Tag::Dl | Tag::Dt | Tag::Embed | Tag::Fieldset | Tag::Figcaption
+                | Tag::Figure | Tag::Footer | Tag::Form | Tag::Frame | Tag::Frameset | Tag::H1 | Tag::H2
+                | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 | Tag::Head | Tag::Header | Tag::Hgroup | Tag::Hr
+                | Tag::Html | Tag::Iframe | Tag::Img | Tag::Input | Tag::Keygen | Tag::Li | Tag::Link
+                | Tag::Listing | Tag::Main | Tag::Marquee | Tag::Menu | Tag::Meta | Tag::Nav
+                | Tag::Noembed | Tag::Noframes | Tag::Noscript | Tag::Object | Tag::Ol | Tag::P
+                | Tag::Param | Tag::Plaintext | Tag::Pre | Tag::Script | Tag::Search | Tag::Section
+                | Tag::Select | Tag::Source | Tag::Style | Tag::Summary | Tag::Table | Tag::Tbody
+                | Tag::Td | Tag::Template | Tag::Textarea | Tag::Tfoot | Tag::Th | Tag::Thead
+                | Tag::Title | Tag::Tr | Tag::Track | Tag::Ul | Tag::Wbr | Tag::Xmp => true,
+                _ => false,
+            },
+            Ns::MathMl => match e.tag {
+                Tag::Mi | Tag::Mo | Tag::Mn | Tag::Ms | Tag::Mtext | Tag::AnnotationXml => true,
+                _ => false,
+            },
+            Ns::Svg => match e.tag {
+                Tag::Foreignobject | Tag::Desc | Tag::Title => true,
+                _ => false,
+            },
+        }
+    }
+
+    pub fn is_boundary(&self, n: usize, scope: Scope) -> bool {
+        let Some(e) = self.dom.element(n) else { return true };
+        match e.ns {
+            Ns::Html => match scope {
+                Scope::Table => e.tag == Tag::Html || e.tag == Tag::Table || e.tag == Tag::Template,
+                _ => match e.tag {
+                    Tag::Applet | Tag::Caption | Tag::Html | Tag::Table | Tag::Td | Tag::Th | Tag::Marquee
+                    | Tag::Object | Tag::Select | Tag::Template => true,
+                    Tag::Ol | Tag::Ul => scope == Scope::ListItem,
+                    Tag::Button => scope == Scope::Button,
+                    _ => false,
+                },
+            },
+            Ns::MathMl => scope != Scope::Table && match e.tag {
+                Tag::Mi | Tag::Mo | Tag::Mn | Tag::Ms | Tag::Mtext | Tag::AnnotationXml => true,
+                _ => false,
+            },
+            Ns::Svg => scope != Scope::Table && match e.tag {
+                Tag::Foreignobject | Tag::Desc | Tag::Title => true,
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether an HTML element with one of `tags` is in `scope`.
+    pub fn in_scope_any(&self, tags: &[Tag], scope: Scope) -> bool {
+        let mut i = self.open.len();
+        'scoping: while i > 0 {
+            i -= 1;
+            let n = self.open_at(i);
+            if let Some(e) = self.dom.element(n) {
+                if e.ns == Ns::Html && has_tag(tags, e.tag) {
+                    return true;
+                }
+            }
+            if self.is_boundary(n, scope) {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub fn in_scope(&self, tag: Tag, scope: Scope) -> bool {
+        self.in_scope_any(&[tag], scope)
+    }
+
+    /// Whether the HTML element named `tag`/`name` is in scope.
+    pub fn named_in_scope(&self, tag: Tag, name: &[u8]) -> bool {
+        let mut i = self.open.len();
+        'scoping: while i > 0 {
+            i -= 1;
+            let n = self.open_at(i);
+            if self.is_named(n, tag, name) {
+                return true;
+            }
+            if self.is_boundary(n, Scope::Default) {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub fn node_in_scope(&self, node: usize) -> bool {
+        let mut i = self.open.len();
+        'scoping: while i > 0 {
+            i -= 1;
+            let n = self.open_at(i);
+            if n == node {
+                return true;
+            }
+            if self.is_boundary(n, Scope::Default) {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub fn close_p(&mut self) {
+        self.implied_end_tags(Tag::P, false);
+        self.pop_until(Tag::P);
+    }
+
+    pub fn close_p_in_button_scope(&mut self) {
+        if self.in_scope(Tag::P, Scope::Button) {
+            self.close_p();
+        }
+    }
+
+    // ---- Creating and inserting nodes ----
+
+    /// The appropriate place for inserting a node.
+    pub fn place(&self, target: Option<usize>) -> Loc {
+        let target = match target {
+            Some(t) => t,
+            None => self.current(),
+        };
+        if self.foster {
+            let fosters = match self.dom.element(target) {
+                Some(e) => e.ns == Ns::Html && match e.tag {
+                    Tag::Table | Tag::Tbody | Tag::Tfoot | Tag::Thead | Tag::Tr => true,
+                    _ => false,
+                },
+                None => false,
+            };
+            if fosters {
+                let mut i = self.open.len();
+                'fostering: while i > 0 {
+                    i -= 1;
+                    let n = self.open_at(i);
+                    if self.dom.is_html(n, Tag::Template) {
+                        return self.into_contents(n);
+                    }
+                    if self.dom.is_html(n, Tag::Table) {
+                        if let Some(p) = self.dom.parent(n) {
+                            return Loc { parent: p, before: Some(n) };
+                        }
+                        let above = if i > 0 { self.open_at(i - 1) } else { 0 };
+                        return Loc { parent: above, before: None };
+                    }
+                }
+                return Loc { parent: self.open_at(0), before: None };
+            }
+        }
+        self.into_contents(target)
+    }
+
+    /// The end of `n`, or of its contents if it is a template.
+    pub fn into_contents(&self, n: usize) -> Loc {
+        if let Some(e) = self.dom.element(n) {
+            if let Some(c) = e.contents {
+                return Loc { parent: c, before: None };
+            }
+        }
+        Loc { parent: n, before: None }
+    }
+
+    pub fn insert_at(&mut self, n: usize, loc: Loc) {
+        self.dom.insert_before(loc.parent, n, loc.before);
+    }
+
+    /// Creates an element, and its contents if it is an HTML `template`.
+    pub fn create(&mut self, ns: Ns, tag: Tag, name: &[u8], attrs: Vec<Attribute>) -> usize {
+        let contents = if ns == Ns::Html && tag == Tag::Template {
+            Some(self.dom.add(Data::Fragment))
+        } else {
+            None
+        };
+        let mut html_point = false;
+        if ns == Ns::MathMl && tag == Tag::AnnotationXml {
+            for a in attrs.as_slice() {
+                if a.name.as_slice() == b"encoding"
+                    && (eq_lower(a.value.as_slice(), b"text/html")
+                        || eq_lower(a.value.as_slice(), b"application/xhtml+xml"))
+                {
+                    html_point = true;
+                }
+            }
+        }
+        let mut owned = Vec::new();
+        owned.extend_from_slice(name);
+        self.dom.add(Data::Element(Element { ns, tag, name: owned, attrs, contents, html_point }))
+    }
+
+    /// Inserts an element at the appropriate place and pushes it onto the stack.
+    pub fn insert_element(&mut self, n: usize) -> usize {
+        let loc = self.place(None);
+        self.insert_at(n, loc);
+        self.open.push(n);
+        n
+    }
+
+    pub fn insert_html(&mut self, t: &TagToken) -> usize {
+        let mut attrs = Vec::new();
+        attrs.extend_from_slice(t.attrs.as_slice());
+        let n = self.create(Ns::Html, t.tag, t.name.as_slice(), attrs);
+        self.insert_element(n)
+    }
+
+    /// Inserts an HTML element for a start tag with no attributes.
+    pub fn insert_implied(&mut self, tag: Tag) -> usize {
+        let n = self.create(Ns::Html, tag, name_of(tag), Vec::new());
+        self.insert_element(n)
+    }
+
+    /// Inserts a foreign element, adjusting the names of the element and its attributes.
+    pub fn insert_foreign(&mut self, t: &TagToken, ns: Ns) -> usize {
+        let mut attrs = Vec::new();
+        for a in t.attrs.as_slice() {
+            let mut name = Vec::new();
+            let fixed = if ns == Ns::MathMl && a.name.as_slice() == b"definitionurl" {
+                Some(b"definitionURL" as &[u8])
+            } else if ns == Ns::Svg {
+                svg_attribute(a.name.as_slice())
+            } else {
+                None
+            };
+            match fixed {
+                Some(f) => name.extend_from_slice(f),
+                None => match foreign_attribute(a.name.as_slice()) {
+                    Some(f) => name.extend_from_slice(f),
+                    None => name.extend_from_slice(a.name.as_slice()),
+                },
+            }
+            let mut value = Vec::new();
+            value.extend_from_slice(a.value.as_slice());
+            attrs.push(Attribute { name, value });
+        }
+        let name = if ns == Ns::Svg {
+            match svg_tag(t.name.as_slice()) {
+                Some(f) => f,
+                None => t.name.as_slice(),
+            }
+        } else {
+            t.name.as_slice()
+        };
+        let n = self.create(ns, t.tag, name, attrs);
+        self.insert_element(n)
+    }
+
+    pub fn insert_text(&mut self, data: &[u8]) {
+        if data.len() == 0 {
+            return;
+        }
+        let loc = self.place(None);
+        if let Some(node) = self.dom.node(loc.parent) {
+            if let Data::Document = node.data {
+                return;
+            }
+        }
+        if let Some(prev) = self.dom.previous(loc.parent, loc.before) {
+            if self.dom.extend_text(prev, data) {
+                return;
+            }
+        }
+        let mut owned = Vec::new();
+        owned.extend_from_slice(data);
+        let n = self.dom.add(Data::Text(owned));
+        self.insert_at(n, loc);
+    }
+
+    pub fn insert_comment(&mut self, data: &[u8], loc: Option<Loc>) {
+        let loc = match loc {
+            Some(l) => l,
+            None => self.place(None),
+        };
+        let mut owned = Vec::new();
+        owned.extend_from_slice(data);
+        let n = self.dom.add(Data::Comment(owned));
+        self.insert_at(n, loc);
+    }
+
+    /// Follows the generic raw text or RCDATA element parsing algorithm.
+    pub fn text_element(&mut self, t: &TagToken, switch: Switch) {
+        self.insert_html(t);
+        self.switch = switch;
+        self.original = self.mode;
+        self.mode = Mode::Text;
+    }
+
+    // ---- The list of active formatting elements ----
+
+    pub fn active_index(&self, n: usize) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.active.len() {
+            if self.active[i] == Some(n) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The index of the last element with `tag` after the last marker.
+    pub fn formatting_after_marker(&self, tag: Tag) -> Option<usize> {
+        let mut i = self.active.len();
+        'searching: while i > 0 {
+            i -= 1;
+            let Some(entry) = self.active_at(i) else { return None };
+            if self.dom.is_html(entry, tag) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn active_at(&self, i: usize) -> Option<usize> {
+        if i < self.active.len() { self.active[i] } else { None }
+    }
+
+    pub fn push_formatting(&mut self, n: usize) {
+        let mut count: usize = 0;
+        let mut earliest: Option<usize> = None;
+        let mut i = self.active.len();
+        'counting: while i > 0 {
+            i -= 1;
+            let Some(entry) = self.active_at(i) else { break 'counting };
+            if self.same_element(entry, n) {
+                if count < 3 {
+                    count += 1;
+                }
+                earliest = Some(i);
+            }
+        }
+        if count >= 3 {
+            if let Some(e) = earliest {
+                if e < self.active.len() {
+                    self.active.remove(e);
+                }
+            }
+        }
+        self.active.push(Some(n));
+    }
+
+    /// Whether two elements have the same name, namespace and attributes.
+    pub fn same_element(&self, a: usize, b: usize) -> bool {
+        match (self.dom.element(a), self.dom.element(b)) {
+            (Some(x), Some(y)) => {
+                x.ns == y.ns
+                    && x.name.as_slice() == y.name.as_slice()
+                    && crate::dom::same_attributes(x.attrs.as_slice(), y.attrs.as_slice())
+            }
+            _ => false,
+        }
+    }
+
+    pub fn push_marker(&mut self) {
+        self.active.push(None);
+    }
+
+    pub fn clear_to_marker(&mut self) {
+        'clearing: while self.active.len() > 0 {
+            match self.active.pop() {
+                Some(None) => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// A new HTML element like `n` (same name and attributes), not inserted anywhere.
+    pub fn clone_element(&mut self, n: usize) -> usize {
+        let mut name = Vec::new();
+        let mut attrs = Vec::new();
+        let mut tag = Tag::Other;
+        if let Some(e) = self.dom.element(n) {
+            name.extend_from_slice(e.name.as_slice());
+            attrs.extend_from_slice(e.attrs.as_slice());
+            tag = e.tag;
+        }
+        self.create(Ns::Html, tag, name.as_slice(), attrs)
+    }
+
+    pub fn reconstruct(&mut self) {
+        let len = self.active.len();
+        if len == 0 {
+            return;
+        }
+        match self.active_at(len - 1) {
+            None => return,
+            Some(n) => {
+                if self.open_index(n).is_some() {
+                    return;
+                }
+            }
+        }
+        let mut i = len - 1;
+        'rewinding: while i > 0 {
+            match self.active_at(i - 1) {
+                None => break 'rewinding,
+                Some(n) => {
+                    if self.open_index(n).is_some() {
+                        break 'rewinding;
+                    }
+                }
+            }
+            i -= 1;
+        }
+        'creating: while i < self.active.len() {
+            if let Some(old) = self.active_at(i) {
+                let n = self.clone_element(old);
+                self.insert_element(n);
+                if i < self.active.len() {
+                    self.active[i] = Some(n);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // ---- The insertion mode ----
+
+    pub fn reset_mode(&mut self) {
+        let mut i = self.open.len();
+        'resetting: while i > 0 {
+            i -= 1;
+            let last = i == 0;
+            let n = match self.context {
+                Some(c) => if last { c } else { self.open_at(i) },
+                None => self.open_at(i),
+            };
+            let Some(e) = self.dom.element(n) else { continue 'resetting };
+            if e.ns != Ns::Html {
+                if last {
+                    break 'resetting;
+                }
+                continue 'resetting;
+            }
+            let mode = match e.tag {
+                Tag::Td | Tag::Th => if last { None } else { Some(Mode::InCell) },
+                Tag::Tr => Some(Mode::InRow),
+                Tag::Tbody | Tag::Thead | Tag::Tfoot => Some(Mode::InTableBody),
+                Tag::Caption => Some(Mode::InCaption),
+                Tag::Colgroup => Some(Mode::InColumnGroup),
+                Tag::Table => Some(Mode::InTable),
+                Tag::Template => Some(self.current_template_mode()),
+                Tag::Head => if last { None } else { Some(Mode::InHead) },
+                Tag::Body => Some(Mode::InBody),
+                Tag::Frameset => Some(Mode::InFrameset),
+                Tag::Html => match self.head {
+                    None => Some(Mode::BeforeHead),
+                    Some(_) => Some(Mode::AfterHead),
+                },
+                _ => None,
+            };
+            if let Some(m) = mode {
+                self.mode = m;
+                return;
+            }
+        }
+        self.mode = Mode::InBody;
+    }
+
+    pub fn current_template_mode(&self) -> Mode {
+        let n = self.templates.len();
+        if n > 0 { self.templates[n - 1] } else { Mode::InTemplate }
+    }
+
+    pub fn pop_template_mode(&mut self) {
+        let _ = self.templates.pop();
+    }
+}

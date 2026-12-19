@@ -1,0 +1,538 @@
+//! The "in body" insertion mode (§13.2.6.4.7) and the adoption agency algorithm.
+
+use crate::dom::{Ns, Quirks, find_attribute};
+use crate::tags::Tag;
+use crate::tree::{Builder, Chars, HEADINGS, Mode, Next, Scope, TagToken, Tok, eq_lower};
+use tokenizer::Switch;
+
+impl Builder {
+    pub fn in_body(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Null, _) => Next::Done,
+            Tok::Text(kind, d) => {
+                self.reconstruct();
+                self.insert_text(d.as_slice());
+                if *kind == Chars::Other {
+                    self.frameset_ok = false;
+                }
+                Next::Done
+            }
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), None);
+                Next::Done
+            }
+            Tok::Doctype(_) => Next::Done,
+            Tok::Start(t) => self.body_start(t),
+            Tok::End(tag, name) => self.body_end(*tag, name.as_slice()),
+            Tok::Eof => {
+                if self.templates.len() > 0 { Next::Using(Mode::InTemplate) } else { Next::Done }
+            }
+        }
+    }
+
+    fn body_start(&mut self, t: &TagToken) -> Next {
+        match t.tag {
+            Tag::Html => {
+                if !self.template_on_stack() {
+                    let root = self.open_at(0);
+                    self.dom.add_missing_attributes(root, t.attrs.as_slice());
+                }
+            }
+            Tag::Base | Tag::Basefont | Tag::Bgsound | Tag::Link | Tag::Meta | Tag::Noframes | Tag::Script
+            | Tag::Style | Tag::Template | Tag::Title => return Next::Using(Mode::InHead),
+            Tag::Body => {
+                if self.open.len() > 1 && self.dom.is_html(self.open_at(1), Tag::Body) && !self.template_on_stack() {
+                    self.frameset_ok = false;
+                    let body = self.open_at(1);
+                    self.dom.add_missing_attributes(body, t.attrs.as_slice());
+                }
+            }
+            Tag::Frameset => {
+                if self.open.len() > 1 && self.dom.is_html(self.open_at(1), Tag::Body) && self.frameset_ok {
+                    let body = self.open_at(1);
+                    self.dom.detach(body);
+                    self.open.truncate(1);
+                    self.insert_html(t);
+                    self.mode = Mode::InFrameset;
+                }
+            }
+            Tag::Address | Tag::Article | Tag::Aside | Tag::Blockquote | Tag::Center | Tag::Details
+            | Tag::Dialog | Tag::Dir | Tag::Div | Tag::Dl | Tag::Fieldset | Tag::Figcaption | Tag::Figure
+            | Tag::Footer | Tag::Header | Tag::Hgroup | Tag::Main | Tag::Menu | Tag::Nav | Tag::Ol | Tag::P
+            | Tag::Search | Tag::Section | Tag::Summary | Tag::Ul => {
+                self.close_p_in_button_scope();
+                self.insert_html(t);
+            }
+            Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 => {
+                self.close_p_in_button_scope();
+                let cur = self.current();
+                if let Some(e) = self.dom.element(cur) {
+                    if e.ns == Ns::Html && crate::tree::has_tag(&HEADINGS, e.tag) {
+                        self.pop();
+                    }
+                }
+                self.insert_html(t);
+            }
+            Tag::Pre | Tag::Listing => {
+                self.close_p_in_button_scope();
+                self.insert_html(t);
+                self.skip_lf = true;
+                self.frameset_ok = false;
+            }
+            Tag::Form => {
+                let in_template = self.template_on_stack();
+                if self.form.is_none() || in_template {
+                    self.close_p_in_button_scope();
+                    let n = self.insert_html(t);
+                    if !in_template {
+                        self.form = Some(n);
+                    }
+                }
+            }
+            Tag::Li => {
+                self.frameset_ok = false;
+                self.close_list_item(&[Tag::Li]);
+                self.close_p_in_button_scope();
+                self.insert_html(t);
+            }
+            Tag::Dd | Tag::Dt => {
+                self.frameset_ok = false;
+                self.close_list_item(&[Tag::Dd, Tag::Dt]);
+                self.close_p_in_button_scope();
+                self.insert_html(t);
+            }
+            Tag::Plaintext => {
+                self.close_p_in_button_scope();
+                self.insert_html(t);
+                self.switch = Switch::Plaintext;
+            }
+            Tag::Button => {
+                if self.in_scope(Tag::Button, Scope::Default) {
+                    self.implied_end_tags(Tag::Other, false);
+                    self.pop_until(Tag::Button);
+                }
+                self.reconstruct();
+                self.insert_html(t);
+                self.frameset_ok = false;
+            }
+            Tag::A => {
+                if let Some(i) = self.formatting_after_marker(Tag::A) {
+                    if let Some(existing) = self.active_at(i) {
+                        if self.adoption(Tag::A, b"a") {
+                            self.any_other_end(Tag::A, b"a");
+                        }
+                        if let Some(j) = self.active_index(existing) {
+                            if j < self.active.len() {
+                                self.active.remove(j);
+                            }
+                        }
+                        self.remove_open(existing);
+                    }
+                }
+                self.reconstruct();
+                let n = self.insert_html(t);
+                self.push_formatting(n);
+            }
+            Tag::B | Tag::Big | Tag::Code | Tag::Em | Tag::Font | Tag::I | Tag::S | Tag::Small | Tag::Strike
+            | Tag::Strong | Tag::Tt | Tag::U => {
+                self.reconstruct();
+                let n = self.insert_html(t);
+                self.push_formatting(n);
+            }
+            Tag::Nobr => {
+                self.reconstruct();
+                if self.in_scope(Tag::Nobr, Scope::Default) {
+                    if self.adoption(Tag::Nobr, b"nobr") {
+                        self.any_other_end(Tag::Nobr, b"nobr");
+                    }
+                    self.reconstruct();
+                }
+                let n = self.insert_html(t);
+                self.push_formatting(n);
+            }
+            Tag::Applet | Tag::Marquee | Tag::Object => {
+                self.reconstruct();
+                self.insert_html(t);
+                self.push_marker();
+                self.frameset_ok = false;
+            }
+            Tag::Table => {
+                if self.dom.quirks != Quirks::Quirks {
+                    self.close_p_in_button_scope();
+                }
+                self.insert_html(t);
+                self.frameset_ok = false;
+                self.mode = Mode::InTable;
+            }
+            Tag::Area | Tag::Br | Tag::Embed | Tag::Img | Tag::Keygen | Tag::Wbr => {
+                self.void_element(t);
+                self.frameset_ok = false;
+            }
+            Tag::Image => {
+                let img = TagToken { tag: Tag::Img, name: crate::tree::lowercase(b"img"), attrs: clone_attrs(t), self_closing: t.self_closing };
+                self.void_element(&img);
+                self.frameset_ok = false;
+            }
+            Tag::Input => {
+                if self.context_is(Tag::Select) {
+                    return Next::Done;
+                }
+                if self.in_scope(Tag::Select, Scope::Default) {
+                    self.pop_until(Tag::Select);
+                }
+                self.void_element(t);
+                let hidden = match find_attribute(t.attrs.as_slice(), b"type") {
+                    Some(v) => eq_lower(v, b"hidden"),
+                    None => false,
+                };
+                if !hidden {
+                    self.frameset_ok = false;
+                }
+            }
+            Tag::Param | Tag::Source | Tag::Track => {
+                self.insert_html(t);
+                self.pop();
+            }
+            Tag::Hr => {
+                self.close_p_in_button_scope();
+                if self.in_scope(Tag::Select, Scope::Default) {
+                    self.implied_end_tags(Tag::Other, false);
+                }
+                self.insert_html(t);
+                self.pop();
+                self.frameset_ok = false;
+            }
+            Tag::Textarea => {
+                self.insert_html(t);
+                self.skip_lf = true;
+                self.switch = Switch::Rcdata;
+                self.original = self.mode;
+                self.frameset_ok = false;
+                self.mode = Mode::Text;
+            }
+            Tag::Xmp => {
+                self.close_p_in_button_scope();
+                self.reconstruct();
+                self.frameset_ok = false;
+                self.text_element(t, Switch::Rawtext);
+            }
+            Tag::Iframe => {
+                self.frameset_ok = false;
+                self.text_element(t, Switch::Rawtext);
+            }
+            Tag::Noembed => self.text_element(t, Switch::Rawtext),
+            Tag::Select => {
+                if self.context_is(Tag::Select) {
+                    return Next::Done;
+                }
+                if self.in_scope(Tag::Select, Scope::Default) {
+                    self.pop_until(Tag::Select);
+                } else {
+                    self.reconstruct();
+                    self.insert_html(t);
+                    self.frameset_ok = false;
+                }
+            }
+            Tag::Option => {
+                if self.in_scope(Tag::Select, Scope::Default) {
+                    self.implied_end_tags(Tag::Optgroup, false);
+                } else if self.current_is(Tag::Option) {
+                    self.pop();
+                }
+                self.reconstruct();
+                self.insert_html(t);
+            }
+            Tag::Optgroup => {
+                if self.in_scope(Tag::Select, Scope::Default) {
+                    self.implied_end_tags(Tag::Other, false);
+                } else if self.current_is(Tag::Option) {
+                    self.pop();
+                }
+                self.reconstruct();
+                self.insert_html(t);
+            }
+            Tag::Rb | Tag::Rtc => {
+                if self.in_scope(Tag::Ruby, Scope::Default) {
+                    self.implied_end_tags(Tag::Other, false);
+                }
+                self.insert_html(t);
+            }
+            Tag::Rp | Tag::Rt => {
+                if self.in_scope(Tag::Ruby, Scope::Default) {
+                    self.implied_end_tags(Tag::Rtc, false);
+                }
+                self.insert_html(t);
+            }
+            Tag::Math => {
+                self.reconstruct();
+                self.insert_foreign(t, Ns::MathMl);
+                if t.self_closing {
+                    self.pop();
+                }
+            }
+            Tag::Svg => {
+                self.reconstruct();
+                self.insert_foreign(t, Ns::Svg);
+                if t.self_closing {
+                    self.pop();
+                }
+            }
+            Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Frame | Tag::Head | Tag::Tbody | Tag::Td
+            | Tag::Tfoot | Tag::Th | Tag::Thead | Tag::Tr => {}
+            _ => {
+                self.reconstruct();
+                self.insert_html(t);
+            }
+        }
+        Next::Done
+    }
+
+    fn void_element(&mut self, t: &TagToken) {
+        self.reconstruct();
+        self.insert_html(t);
+        self.pop();
+    }
+
+    /// The loop of the `li`, `dd` and `dt` start tags: closes an open item with one of `tags`.
+    fn close_list_item(&mut self, tags: &[Tag]) {
+        let mut i = self.open.len();
+        'items: while i > 0 {
+            i -= 1;
+            let n = self.open_at(i);
+            let Some(e) = self.dom.element(n) else { return };
+            if e.ns == Ns::Html && crate::tree::has_tag(tags, e.tag) {
+                let tag = e.tag;
+                self.implied_end_tags(tag, false);
+                self.pop_until(tag);
+                return;
+            }
+            let ordinary = e.ns == Ns::Html && (e.tag == Tag::Address || e.tag == Tag::Div || e.tag == Tag::P);
+            if self.is_special(n) && !ordinary {
+                return;
+            }
+        }
+    }
+
+    fn body_end(&mut self, tag: Tag, name: &[u8]) -> Next {
+        match tag {
+            Tag::Template => return Next::Using(Mode::InHead),
+            Tag::Body => {
+                if self.in_scope(Tag::Body, Scope::Default) {
+                    self.mode = Mode::AfterBody;
+                }
+            }
+            Tag::Html => {
+                if self.in_scope(Tag::Body, Scope::Default) {
+                    self.mode = Mode::AfterBody;
+                    return Next::Reprocess;
+                }
+            }
+            Tag::Address | Tag::Article | Tag::Aside | Tag::Blockquote | Tag::Button | Tag::Center
+            | Tag::Details | Tag::Dialog | Tag::Dir | Tag::Div | Tag::Dl | Tag::Fieldset | Tag::Figcaption
+            | Tag::Figure | Tag::Footer | Tag::Header | Tag::Hgroup | Tag::Listing | Tag::Main | Tag::Menu
+            | Tag::Nav | Tag::Ol | Tag::Pre | Tag::Search | Tag::Section | Tag::Select | Tag::Summary
+            | Tag::Ul => {
+                if self.in_scope(tag, Scope::Default) {
+                    self.implied_end_tags(Tag::Other, false);
+                    self.pop_until(tag);
+                }
+            }
+            Tag::Form => {
+                if !self.template_on_stack() {
+                    let node = self.form;
+                    self.form = None;
+                    if let Some(n) = node {
+                        if self.node_in_scope(n) {
+                            self.implied_end_tags(Tag::Other, false);
+                            self.remove_open(n);
+                        }
+                    }
+                } else if self.in_scope(Tag::Form, Scope::Default) {
+                    self.implied_end_tags(Tag::Other, false);
+                    self.pop_until(Tag::Form);
+                }
+            }
+            Tag::P => {
+                if !self.in_scope(Tag::P, Scope::Button) {
+                    self.insert_implied(Tag::P);
+                }
+                self.close_p();
+            }
+            Tag::Li => {
+                if self.in_scope(Tag::Li, Scope::ListItem) {
+                    self.implied_end_tags(Tag::Li, false);
+                    self.pop_until(Tag::Li);
+                }
+            }
+            Tag::Dd | Tag::Dt => {
+                if self.in_scope(tag, Scope::Default) {
+                    self.implied_end_tags(tag, false);
+                    self.pop_until(tag);
+                }
+            }
+            Tag::H1 | Tag::H2 | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 => {
+                if self.in_scope_any(&HEADINGS, Scope::Default) {
+                    self.implied_end_tags(Tag::Other, false);
+                    self.pop_until_any(&HEADINGS);
+                }
+            }
+            Tag::A | Tag::B | Tag::Big | Tag::Code | Tag::Em | Tag::Font | Tag::I | Tag::Nobr | Tag::S
+            | Tag::Small | Tag::Strike | Tag::Strong | Tag::Tt | Tag::U => {
+                if self.adoption(tag, name) {
+                    self.any_other_end(tag, name);
+                }
+            }
+            Tag::Applet | Tag::Marquee | Tag::Object => {
+                if self.in_scope(tag, Scope::Default) {
+                    self.implied_end_tags(Tag::Other, false);
+                    self.pop_until(tag);
+                    self.clear_to_marker();
+                }
+            }
+            Tag::Br => {
+                let br = TagToken { tag: Tag::Br, name: crate::tree::lowercase(b"br"), attrs: Vec::new(), self_closing: false };
+                self.void_element(&br);
+                self.frameset_ok = false;
+            }
+            _ => self.any_other_end(tag, name),
+        }
+        Next::Done
+    }
+
+    pub fn any_other_end(&mut self, tag: Tag, name: &[u8]) {
+        let mut i = self.open.len();
+        'ending: while i > 0 {
+            i -= 1;
+            let n = self.open_at(i);
+            if self.is_named(n, tag, name) {
+                self.implied_end_tags(tag, false);
+                self.pop_until_node(n);
+                return;
+            }
+            if self.is_special(n) {
+                return;
+            }
+        }
+    }
+
+    /// The adoption agency algorithm. True when the caller should act as for "any other end tag".
+    pub fn adoption(&mut self, subject: Tag, name: &[u8]) -> bool {
+        let cur = self.current();
+        if self.is_named(cur, subject, name) && self.active_index(cur).is_none() {
+            self.pop();
+            return false;
+        }
+        let mut outer: usize = 0;
+        'outer: while outer < 8 {
+            outer += 1;
+            let Some(fi) = self.formatting_after_marker(subject) else { return true };
+            let Some(fe) = self.active_at(fi) else { return true };
+            let Some(fe_open) = self.open_index(fe) else {
+                if fi < self.active.len() {
+                    self.active.remove(fi);
+                }
+                return false;
+            };
+            if !self.node_in_scope(fe) {
+                return false;
+            }
+            let mut furthest: Option<usize> = None;
+            let mut j = fe_open + 1;
+            'furthest: while j < self.open.len() {
+                if self.is_special(self.open_at(j)) {
+                    furthest = Some(j);
+                    break 'furthest;
+                }
+                j += 1;
+            }
+            let Some(fb_index) = furthest else {
+                self.open.truncate(fe_open);
+                if fi < self.active.len() {
+                    self.active.remove(fi);
+                }
+                return false;
+            };
+            let fb = self.open_at(fb_index);
+            let common = if fe_open > 0 { self.open_at(fe_open - 1) } else { 0 };
+            let mut bookmark = fi;
+            let mut node_index = fb_index;
+            let mut last = fb;
+            let mut inner: usize = 0;
+            'inner: while node_index > 0 {
+                node_index -= 1;
+                if inner < 8 {
+                    inner += 1;
+                }
+                let node = self.open_at(node_index);
+                if node == fe {
+                    break 'inner;
+                }
+                let mut ai = self.active_index(node);
+                if inner > 3 {
+                    if let Some(a) = ai {
+                        if a < self.active.len() {
+                            self.active.remove(a);
+                        }
+                        if a < bookmark {
+                            bookmark -= 1;
+                        }
+                        ai = None;
+                    }
+                }
+                let Some(a) = ai else {
+                    if node_index < self.open.len() {
+                        self.open.remove(node_index);
+                    }
+                    continue 'inner;
+                };
+                let fresh = self.clone_element(node);
+                if a < self.active.len() {
+                    self.active[a] = Some(fresh);
+                }
+                if node_index < self.open.len() {
+                    self.open[node_index] = fresh;
+                }
+                if last == fb {
+                    bookmark = a + 1;
+                }
+                self.dom.append(fresh, last);
+                last = fresh;
+            }
+            let loc = self.place(Some(common));
+            self.dom.detach(last);
+            self.insert_at(last, loc);
+            let fresh = self.clone_element(fe);
+            self.dom.move_children(fb, fresh);
+            self.dom.append(fb, fresh);
+            if let Some(f) = self.active_index(fe) {
+                if f < self.active.len() {
+                    self.active.remove(f);
+                }
+                if f < bookmark {
+                    bookmark -= 1;
+                }
+            }
+            if bookmark <= self.active.len() {
+                self.active.insert(bookmark, Some(fresh));
+            } else {
+                self.active.push(Some(fresh));
+            }
+            self.remove_open(fe);
+            match self.open_index(fb) {
+                Some(k) => {
+                    if k < self.open.len() {
+                        self.open.insert(k + 1, fresh);
+                    }
+                }
+                None => self.open.push(fresh),
+            }
+        }
+        false
+    }
+}
+
+fn clone_attrs(t: &TagToken) -> Vec<crate::dom::Attribute> {
+    let mut v = Vec::new();
+    v.extend_from_slice(t.attrs.as_slice());
+    v
+}

@@ -1,0 +1,144 @@
+//! The tree construction dispatcher (§13.2.6) and the rules for foreign content (§13.2.6.5).
+
+use crate::dom::{Ns, find_attribute};
+use crate::tags::Tag;
+use crate::tree::{Builder, Chars, Next, Tok, eq_lower};
+
+const REPLACEMENT: &[u8] = b"\xef\xbf\xbd";
+
+impl Builder {
+    pub fn is_mathml_text_point(&self, n: usize) -> bool {
+        match self.dom.element(n) {
+            Some(e) => e.ns == Ns::MathMl && match e.tag {
+                Tag::Mi | Tag::Mo | Tag::Mn | Tag::Ms | Tag::Mtext => true,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    pub fn is_html_point(&self, n: usize) -> bool {
+        match self.dom.element(n) {
+            Some(e) => match e.ns {
+                Ns::MathMl => e.html_point,
+                Ns::Svg => e.tag == Tag::Foreignobject || e.tag == Tag::Desc || e.tag == Tag::Title,
+                Ns::Html => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Whether the dispatcher sends `tok` to the rules for HTML content.
+    pub fn html_content(&self, tok: &Tok) -> bool {
+        if self.open.len() == 0 {
+            return true;
+        }
+        let n = self.adjusted_current();
+        let Some(e) = self.dom.element(n) else { return true };
+        if e.ns == Ns::Html {
+            return true;
+        }
+        match tok {
+            Tok::Start(t) => {
+                if self.is_mathml_text_point(n) && t.tag != Tag::Mglyph && t.tag != Tag::Malignmark {
+                    return true;
+                }
+                if e.ns == Ns::MathMl && e.tag == Tag::AnnotationXml && t.tag == Tag::Svg {
+                    return true;
+                }
+                self.is_html_point(n)
+            }
+            Tok::Text(_, _) => self.is_mathml_text_point(n) || self.is_html_point(n),
+            Tok::Eof => true,
+            _ => false,
+        }
+    }
+
+    /// Pops until the current node is a MathML text integration point, an HTML integration point,
+    /// or an HTML element.
+    fn break_out(&mut self) {
+        'breaking: while self.open.len() > 1 {
+            let n = self.current();
+            if self.dom.ns(n) == Some(Ns::Html) || self.is_mathml_text_point(n) || self.is_html_point(n) {
+                return;
+            }
+            self.pop();
+        }
+    }
+
+    pub fn foreign_content(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Null, d) => {
+                let mut text = Vec::new();
+                for _ in d.as_slice() {
+                    text.extend_from_slice(REPLACEMENT);
+                }
+                self.insert_text(text.as_slice());
+                Next::Done
+            }
+            Tok::Text(kind, d) => {
+                self.insert_text(d.as_slice());
+                if *kind == Chars::Other {
+                    self.frameset_ok = false;
+                }
+                Next::Done
+            }
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), None);
+                Next::Done
+            }
+            Tok::Doctype(_) => Next::Done,
+            Tok::Start(t) => {
+                let breaks = match t.tag {
+                    Tag::B | Tag::Big | Tag::Blockquote | Tag::Body | Tag::Br | Tag::Center | Tag::Code
+                    | Tag::Dd | Tag::Div | Tag::Dl | Tag::Dt | Tag::Em | Tag::Embed | Tag::H1 | Tag::H2
+                    | Tag::H3 | Tag::H4 | Tag::H5 | Tag::H6 | Tag::Head | Tag::Hr | Tag::I | Tag::Img
+                    | Tag::Li | Tag::Listing | Tag::Menu | Tag::Meta | Tag::Nobr | Tag::Ol | Tag::P
+                    | Tag::Pre | Tag::Ruby | Tag::S | Tag::Small | Tag::Span | Tag::Strong | Tag::Strike
+                    | Tag::Sub | Tag::Sup | Tag::Table | Tag::Tt | Tag::U | Tag::Ul | Tag::Var => true,
+                    Tag::Font => {
+                        let a = t.attrs.as_slice();
+                        find_attribute(a, b"color").is_some()
+                            || find_attribute(a, b"face").is_some()
+                            || find_attribute(a, b"size").is_some()
+                    }
+                    _ => false,
+                };
+                if breaks {
+                    self.break_out();
+                    return Next::Using(self.mode);
+                }
+                let ns = match self.dom.ns(self.adjusted_current()) {
+                    Some(ns) => ns,
+                    None => Ns::Html,
+                };
+                self.insert_foreign(t, ns);
+                if t.self_closing {
+                    self.pop();
+                }
+                Next::Done
+            }
+            Tok::End(tag, name) => {
+                if *tag == Tag::Br || *tag == Tag::P {
+                    self.break_out();
+                    return Next::Using(self.mode);
+                }
+                let mut i = self.open.len();
+                'ending: while i > 1 {
+                    i -= 1;
+                    let n = self.open_at(i);
+                    let Some(e) = self.dom.element(n) else { return Next::Done };
+                    if e.ns == Ns::Html {
+                        return Next::Using(self.mode);
+                    }
+                    if eq_lower(e.name.as_slice(), name.as_slice()) {
+                        self.open.truncate(i);
+                        return Next::Done;
+                    }
+                }
+                Next::Done
+            }
+            Tok::Eof => Next::Done,
+        }
+    }
+}

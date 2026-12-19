@@ -1,0 +1,867 @@
+//! The insertion modes of §13.2.6.4, except "in body" (body.rt).
+
+use crate::dom::{Data, Ns, Quirks};
+use crate::tags::{Tag, quirky_prefixes, quirky_public_ids};
+use crate::tree::{Builder, Chars, DoctypeToken, Loc, Mode, Next, Scope, Tok, eq_lower, lowercase, starts_with};
+use tokenizer::Switch;
+
+/// The quirks mode a DOCTYPE puts the document in.
+fn doctype_quirks(d: &DoctypeToken) -> Quirks {
+    if d.force_quirks {
+        return Quirks::Quirks;
+    }
+    match &d.name {
+        Some(name) => {
+            if name.as_slice() != b"html" {
+                return Quirks::Quirks;
+            }
+        }
+        None => return Quirks::Quirks,
+    }
+    let system_missing = d.system_id.is_none();
+    if let Some(s) = &d.system_id {
+        if eq_lower(s.as_slice(), b"http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
+            return Quirks::Quirks;
+        }
+    }
+    let Some(p) = &d.public_id else { return Quirks::No };
+    let public = lowercase(p.as_slice());
+    for &q in quirky_public_ids() {
+        if public.as_slice() == q {
+            return Quirks::Quirks;
+        }
+    }
+    for &q in quirky_prefixes() {
+        if starts_with(public.as_slice(), q) {
+            return Quirks::Quirks;
+        }
+    }
+    let html401 = starts_with(public.as_slice(), b"-//w3c//dtd html 4.01 frameset//")
+        || starts_with(public.as_slice(), b"-//w3c//dtd html 4.01 transitional//");
+    if html401 && system_missing {
+        return Quirks::Quirks;
+    }
+    if starts_with(public.as_slice(), b"-//w3c//dtd xhtml 1.0 frameset//")
+        || starts_with(public.as_slice(), b"-//w3c//dtd xhtml 1.0 transitional//")
+        || html401
+    {
+        return Quirks::Limited;
+    }
+    Quirks::No
+}
+
+fn owned(v: &Option<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(x) = v {
+        out.extend_from_slice(x.as_slice());
+    }
+    out
+}
+
+fn is_space(tok: &Tok) -> bool {
+    match tok {
+        Tok::Text(Chars::Space, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether the token is an end tag that the "anything else" entry handles in the early modes.
+fn end_is(tok: &Tok, tags: &[Tag]) -> bool {
+    match tok {
+        Tok::End(tag, _) => crate::tree::has_tag(tags, *tag),
+        _ => false,
+    }
+}
+
+const DOCUMENT: Loc = Loc { parent: 0, before: None };
+
+impl Builder {
+    pub fn initial(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Space, _) => Next::Done,
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), Some(DOCUMENT));
+                Next::Done
+            }
+            Tok::Doctype(d) => {
+                let has_ids = d.public_id.is_some() || d.system_id.is_some();
+                let n = self.dom.add(Data::Doctype(owned(&d.name), owned(&d.public_id), owned(&d.system_id), has_ids));
+                self.dom.append(0, n);
+                self.dom.quirks = doctype_quirks(d);
+                self.mode = Mode::BeforeHtml;
+                Next::Done
+            }
+            _ => {
+                self.dom.quirks = Quirks::Quirks;
+                self.mode = Mode::BeforeHtml;
+                Next::Reprocess
+            }
+        }
+    }
+
+    fn html_root(&mut self, n: usize) {
+        self.dom.append(0, n);
+        self.open.push(n);
+        self.mode = Mode::BeforeHead;
+    }
+
+    pub fn before_html(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Doctype(_) | Tok::Text(Chars::Space, _) => return Next::Done,
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), Some(DOCUMENT));
+                return Next::Done;
+            }
+            Tok::Start(t) => {
+                if t.tag == Tag::Html {
+                    let mut attrs = Vec::new();
+                    attrs.extend_from_slice(t.attrs.as_slice());
+                    let n = self.create(Ns::Html, Tag::Html, b"html", attrs);
+                    self.html_root(n);
+                    return Next::Done;
+                }
+            }
+            Tok::End(tag, _) => {
+                if !crate::tree::has_tag(&[Tag::Head, Tag::Body, Tag::Html, Tag::Br], *tag) {
+                    return Next::Done;
+                }
+            }
+            _ => {}
+        }
+        let n = self.create(Ns::Html, Tag::Html, b"html", Vec::new());
+        self.html_root(n);
+        Next::Reprocess
+    }
+
+    pub fn before_head(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Space, _) | Tok::Doctype(_) => return Next::Done,
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), None);
+                return Next::Done;
+            }
+            Tok::Start(t) => {
+                if t.tag == Tag::Html {
+                    return Next::Using(Mode::InBody);
+                }
+                if t.tag == Tag::Head {
+                    let n = self.insert_html(t);
+                    self.head = Some(n);
+                    self.mode = Mode::InHead;
+                    return Next::Done;
+                }
+            }
+            Tok::End(tag, _) => {
+                if !crate::tree::has_tag(&[Tag::Head, Tag::Body, Tag::Html, Tag::Br], *tag) {
+                    return Next::Done;
+                }
+            }
+            _ => {}
+        }
+        let n = self.insert_implied(Tag::Head);
+        self.head = Some(n);
+        self.mode = Mode::InHead;
+        Next::Reprocess
+    }
+
+    pub fn in_head(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Space, d) => {
+                self.insert_text(d.as_slice());
+                return Next::Done;
+            }
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), None);
+                return Next::Done;
+            }
+            Tok::Doctype(_) => return Next::Done,
+            Tok::Start(t) => match t.tag {
+                Tag::Html => return Next::Using(Mode::InBody),
+                Tag::Base | Tag::Basefont | Tag::Bgsound | Tag::Link | Tag::Meta => {
+                    self.insert_html(t);
+                    self.pop();
+                    return Next::Done;
+                }
+                Tag::Title => {
+                    self.text_element(t, Switch::Rcdata);
+                    return Next::Done;
+                }
+                Tag::Noframes | Tag::Style => {
+                    self.text_element(t, Switch::Rawtext);
+                    return Next::Done;
+                }
+                Tag::Noscript => {
+                    // Scripting is disabled: this browser runs no script.
+                    self.insert_html(t);
+                    self.mode = Mode::InHeadNoscript;
+                    return Next::Done;
+                }
+                Tag::Script => {
+                    self.text_element(t, Switch::ScriptData);
+                    return Next::Done;
+                }
+                Tag::Template => {
+                    self.insert_html(t);
+                    self.push_marker();
+                    self.frameset_ok = false;
+                    self.mode = Mode::InTemplate;
+                    self.templates.push(Mode::InTemplate);
+                    return Next::Done;
+                }
+                Tag::Head => return Next::Done,
+                _ => {}
+            },
+            Tok::End(tag, _) => match tag {
+                Tag::Head => {
+                    self.pop();
+                    self.mode = Mode::AfterHead;
+                    return Next::Done;
+                }
+                Tag::Body | Tag::Html | Tag::Br => {}
+                Tag::Template => {
+                    if self.template_on_stack() {
+                        self.implied_end_tags(Tag::Other, true);
+                        self.pop_until(Tag::Template);
+                        self.clear_to_marker();
+                        self.pop_template_mode();
+                        self.reset_mode();
+                    }
+                    return Next::Done;
+                }
+                _ => return Next::Done,
+            },
+            _ => {}
+        }
+        self.pop();
+        self.mode = Mode::AfterHead;
+        Next::Reprocess
+    }
+
+    pub fn in_head_noscript(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Doctype(_) => return Next::Done,
+            Tok::Text(Chars::Space, _) | Tok::Comment(_) => return Next::Using(Mode::InHead),
+            Tok::Start(t) => match t.tag {
+                Tag::Html => return Next::Using(Mode::InBody),
+                Tag::Basefont | Tag::Bgsound | Tag::Link | Tag::Meta | Tag::Noframes | Tag::Style => {
+                    return Next::Using(Mode::InHead);
+                }
+                Tag::Head | Tag::Noscript => return Next::Done,
+                _ => {}
+            },
+            Tok::End(tag, _) => match tag {
+                Tag::Noscript => {
+                    self.pop();
+                    self.mode = Mode::InHead;
+                    return Next::Done;
+                }
+                Tag::Br => {}
+                _ => return Next::Done,
+            },
+            _ => {}
+        }
+        self.pop();
+        self.mode = Mode::InHead;
+        Next::Reprocess
+    }
+
+    pub fn after_head(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Space, d) => {
+                self.insert_text(d.as_slice());
+                return Next::Done;
+            }
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), None);
+                return Next::Done;
+            }
+            Tok::Doctype(_) => return Next::Done,
+            Tok::Start(t) => match t.tag {
+                Tag::Html => return Next::Using(Mode::InBody),
+                Tag::Body => {
+                    self.insert_html(t);
+                    self.frameset_ok = false;
+                    self.mode = Mode::InBody;
+                    return Next::Done;
+                }
+                Tag::Frameset => {
+                    self.insert_html(t);
+                    self.mode = Mode::InFrameset;
+                    return Next::Done;
+                }
+                Tag::Base | Tag::Basefont | Tag::Bgsound | Tag::Link | Tag::Meta | Tag::Noframes
+                | Tag::Script | Tag::Style | Tag::Template | Tag::Title => {
+                    let Some(head) = self.head else { return Next::Done };
+                    self.open.push(head);
+                    let next = self.in_head(tok);
+                    self.remove_open(head);
+                    return next;
+                }
+                Tag::Head => return Next::Done,
+                _ => {}
+            },
+            Tok::End(tag, _) => match tag {
+                Tag::Template => return Next::Using(Mode::InHead),
+                Tag::Body | Tag::Html | Tag::Br => {}
+                _ => return Next::Done,
+            },
+            _ => {}
+        }
+        self.insert_implied(Tag::Body);
+        self.frameset_ok = true;
+        self.mode = Mode::InBody;
+        Next::Reprocess
+    }
+
+    pub fn text(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(_, d) => {
+                self.insert_text(d.as_slice());
+                Next::Done
+            }
+            Tok::Eof => {
+                self.pop();
+                self.mode = self.original;
+                Next::Reprocess
+            }
+            Tok::End(_, _) => {
+                self.pop();
+                self.mode = self.original;
+                Next::Done
+            }
+            _ => Next::Done,
+        }
+    }
+
+    fn current_is_table_like(&self) -> bool {
+        let n = self.current();
+        match self.dom.element(n) {
+            Some(e) => e.ns == Ns::Html && match e.tag {
+                Tag::Table | Tag::Tbody | Tag::Template | Tag::Tfoot | Tag::Thead | Tag::Tr => true,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    pub fn in_table(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(_, _) => {
+                if self.current_is_table_like() {
+                    self.table_text = Vec::new();
+                    self.table_text_dirty = false;
+                    self.original = self.mode;
+                    self.mode = Mode::InTableText;
+                    return Next::Reprocess;
+                }
+            }
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), None);
+                return Next::Done;
+            }
+            Tok::Doctype(_) => return Next::Done,
+            Tok::Start(t) => match t.tag {
+                Tag::Caption => {
+                    self.clear_back_to(&[Tag::Table, Tag::Template]);
+                    self.push_marker();
+                    self.insert_html(t);
+                    self.mode = Mode::InCaption;
+                    return Next::Done;
+                }
+                Tag::Colgroup => {
+                    self.clear_back_to(&[Tag::Table, Tag::Template]);
+                    self.insert_html(t);
+                    self.mode = Mode::InColumnGroup;
+                    return Next::Done;
+                }
+                Tag::Col => {
+                    self.clear_back_to(&[Tag::Table, Tag::Template]);
+                    self.insert_implied(Tag::Colgroup);
+                    self.mode = Mode::InColumnGroup;
+                    return Next::Reprocess;
+                }
+                Tag::Tbody | Tag::Tfoot | Tag::Thead => {
+                    self.clear_back_to(&[Tag::Table, Tag::Template]);
+                    self.insert_html(t);
+                    self.mode = Mode::InTableBody;
+                    return Next::Done;
+                }
+                Tag::Td | Tag::Th | Tag::Tr => {
+                    self.clear_back_to(&[Tag::Table, Tag::Template]);
+                    self.insert_implied(Tag::Tbody);
+                    self.mode = Mode::InTableBody;
+                    return Next::Reprocess;
+                }
+                Tag::Table => {
+                    if !self.in_scope(Tag::Table, Scope::Table) {
+                        return Next::Done;
+                    }
+                    self.pop_until(Tag::Table);
+                    self.reset_mode();
+                    return Next::Reprocess;
+                }
+                Tag::Style | Tag::Script | Tag::Template => return Next::Using(Mode::InHead),
+                Tag::Input => {
+                    let hidden = match crate::dom::find_attribute(t.attrs.as_slice(), b"type") {
+                        Some(v) => eq_lower(v, b"hidden"),
+                        None => false,
+                    };
+                    if hidden {
+                        self.insert_html(t);
+                        self.pop();
+                        return Next::Done;
+                    }
+                }
+                Tag::Form => {
+                    let in_template = self.template_on_stack();
+                    if self.form.is_some() && !in_template {
+                        return Next::Done;
+                    }
+                    let n = self.insert_html(t);
+                    if !in_template {
+                        self.form = Some(n);
+                    }
+                    self.pop();
+                    return Next::Done;
+                }
+                _ => {}
+            },
+            Tok::End(tag, _) => match tag {
+                Tag::Table => {
+                    if self.in_scope(Tag::Table, Scope::Table) {
+                        self.pop_until(Tag::Table);
+                        self.reset_mode();
+                    }
+                    return Next::Done;
+                }
+                Tag::Body | Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Html | Tag::Tbody | Tag::Td
+                | Tag::Tfoot | Tag::Th | Tag::Thead | Tag::Tr => return Next::Done,
+                Tag::Template => return Next::Using(Mode::InHead),
+                _ => {}
+            },
+            Tok::Eof => return Next::Using(Mode::InBody),
+        }
+        Next::Fostered(Mode::InBody)
+    }
+
+    pub fn in_table_text(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Null, _) => return Next::Done,
+            Tok::Text(kind, d) => {
+                self.table_text.extend_from_slice(d.as_slice());
+                if *kind == Chars::Other {
+                    self.table_text_dirty = true;
+                }
+                return Next::Done;
+            }
+            _ => {}
+        }
+        let text = core::mem::replace(&mut self.table_text, Vec::new());
+        if self.table_text_dirty {
+            // As "in table", anything else: "in body" character rules with foster parenting.
+            self.foster = true;
+            self.reconstruct();
+            self.insert_text(text.as_slice());
+            self.frameset_ok = false;
+            self.foster = false;
+        } else {
+            self.insert_text(text.as_slice());
+        }
+        self.table_text_dirty = false;
+        self.mode = self.original;
+        Next::Reprocess
+    }
+
+    fn close_caption(&mut self) -> bool {
+        if !self.in_scope(Tag::Caption, Scope::Table) {
+            return false;
+        }
+        self.implied_end_tags(Tag::Other, false);
+        self.pop_until(Tag::Caption);
+        self.clear_to_marker();
+        self.mode = Mode::InTable;
+        true
+    }
+
+    pub fn in_caption(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::End(Tag::Caption, _) => {
+                self.close_caption();
+                return Next::Done;
+            }
+            Tok::Start(t) => match t.tag {
+                Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Tbody | Tag::Td | Tag::Tfoot | Tag::Th
+                | Tag::Thead | Tag::Tr => {
+                    return if self.close_caption() { Next::Reprocess } else { Next::Done };
+                }
+                _ => {}
+            },
+            Tok::End(Tag::Table, _) => {
+                return if self.close_caption() { Next::Reprocess } else { Next::Done };
+            }
+            Tok::End(tag, _) => match tag {
+                Tag::Body | Tag::Col | Tag::Colgroup | Tag::Html | Tag::Tbody | Tag::Td | Tag::Tfoot
+                | Tag::Th | Tag::Thead | Tag::Tr => return Next::Done,
+                _ => {}
+            },
+            _ => {}
+        }
+        Next::Using(Mode::InBody)
+    }
+
+    pub fn in_column_group(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Space, d) => {
+                self.insert_text(d.as_slice());
+                return Next::Done;
+            }
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), None);
+                return Next::Done;
+            }
+            Tok::Doctype(_) => return Next::Done,
+            Tok::Start(t) => match t.tag {
+                Tag::Html => return Next::Using(Mode::InBody),
+                Tag::Col => {
+                    self.insert_html(t);
+                    self.pop();
+                    return Next::Done;
+                }
+                Tag::Template => return Next::Using(Mode::InHead),
+                _ => {}
+            },
+            Tok::End(tag, _) => match tag {
+                Tag::Colgroup => {
+                    if self.current_is(Tag::Colgroup) {
+                        self.pop();
+                        self.mode = Mode::InTable;
+                    }
+                    return Next::Done;
+                }
+                Tag::Col => return Next::Done,
+                Tag::Template => return Next::Using(Mode::InHead),
+                _ => {}
+            },
+            Tok::Eof => return Next::Using(Mode::InBody),
+            _ => {}
+        }
+        if !self.current_is(Tag::Colgroup) {
+            return Next::Done;
+        }
+        self.pop();
+        self.mode = Mode::InTable;
+        Next::Reprocess
+    }
+
+    fn leave_table_body(&mut self) {
+        self.clear_back_to(&[Tag::Tbody, Tag::Tfoot, Tag::Thead, Tag::Template]);
+        self.pop();
+        self.mode = Mode::InTable;
+    }
+
+    pub fn in_table_body(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Start(t) => match t.tag {
+                Tag::Tr => {
+                    self.clear_back_to(&[Tag::Tbody, Tag::Tfoot, Tag::Thead, Tag::Template]);
+                    self.insert_html(t);
+                    self.mode = Mode::InRow;
+                    return Next::Done;
+                }
+                Tag::Th | Tag::Td => {
+                    self.clear_back_to(&[Tag::Tbody, Tag::Tfoot, Tag::Thead, Tag::Template]);
+                    self.insert_implied(Tag::Tr);
+                    self.mode = Mode::InRow;
+                    return Next::Reprocess;
+                }
+                Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Tbody | Tag::Tfoot | Tag::Thead => {
+                    if !self.in_scope_any(&[Tag::Tbody, Tag::Thead, Tag::Tfoot], Scope::Table) {
+                        return Next::Done;
+                    }
+                    self.leave_table_body();
+                    return Next::Reprocess;
+                }
+                _ => {}
+            },
+            Tok::End(tag, _) => match tag {
+                Tag::Tbody | Tag::Tfoot | Tag::Thead => {
+                    if self.in_scope(*tag, Scope::Table) {
+                        self.leave_table_body();
+                    }
+                    return Next::Done;
+                }
+                Tag::Table => {
+                    if !self.in_scope_any(&[Tag::Tbody, Tag::Thead, Tag::Tfoot], Scope::Table) {
+                        return Next::Done;
+                    }
+                    self.leave_table_body();
+                    return Next::Reprocess;
+                }
+                Tag::Body | Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Html | Tag::Td | Tag::Th
+                | Tag::Tr => return Next::Done,
+                _ => {}
+            },
+            _ => {}
+        }
+        Next::Using(Mode::InTable)
+    }
+
+    fn leave_row(&mut self) {
+        self.clear_back_to(&[Tag::Tr, Tag::Template]);
+        self.pop();
+        self.mode = Mode::InTableBody;
+    }
+
+    pub fn in_row(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Start(t) => match t.tag {
+                Tag::Th | Tag::Td => {
+                    self.clear_back_to(&[Tag::Tr, Tag::Template]);
+                    self.insert_html(t);
+                    self.mode = Mode::InCell;
+                    self.push_marker();
+                    return Next::Done;
+                }
+                Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Tbody | Tag::Tfoot | Tag::Thead | Tag::Tr => {
+                    if !self.in_scope(Tag::Tr, Scope::Table) {
+                        return Next::Done;
+                    }
+                    self.leave_row();
+                    return Next::Reprocess;
+                }
+                _ => {}
+            },
+            Tok::End(tag, _) => match tag {
+                Tag::Tr => {
+                    if self.in_scope(Tag::Tr, Scope::Table) {
+                        self.leave_row();
+                    }
+                    return Next::Done;
+                }
+                Tag::Table => {
+                    if !self.in_scope(Tag::Tr, Scope::Table) {
+                        return Next::Done;
+                    }
+                    self.leave_row();
+                    return Next::Reprocess;
+                }
+                Tag::Tbody | Tag::Tfoot | Tag::Thead => {
+                    if !self.in_scope(*tag, Scope::Table) || !self.in_scope(Tag::Tr, Scope::Table) {
+                        return Next::Done;
+                    }
+                    self.leave_row();
+                    return Next::Reprocess;
+                }
+                Tag::Body | Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Html | Tag::Td | Tag::Th => {
+                    return Next::Done;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Next::Using(Mode::InTable)
+    }
+
+    fn close_cell(&mut self) {
+        self.implied_end_tags(Tag::Other, false);
+        self.pop_until_any(&[Tag::Td, Tag::Th]);
+        self.clear_to_marker();
+        self.mode = Mode::InRow;
+    }
+
+    pub fn in_cell(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::End(tag, _) => match tag {
+                Tag::Td | Tag::Th => {
+                    if self.in_scope(*tag, Scope::Table) {
+                        self.implied_end_tags(Tag::Other, false);
+                        self.pop_until(*tag);
+                        self.clear_to_marker();
+                        self.mode = Mode::InRow;
+                    }
+                    return Next::Done;
+                }
+                Tag::Body | Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Html => return Next::Done,
+                Tag::Table | Tag::Tbody | Tag::Tfoot | Tag::Thead | Tag::Tr => {
+                    if !self.in_scope(*tag, Scope::Table) {
+                        return Next::Done;
+                    }
+                    self.close_cell();
+                    return Next::Reprocess;
+                }
+                _ => {}
+            },
+            Tok::Start(t) => match t.tag {
+                Tag::Caption | Tag::Col | Tag::Colgroup | Tag::Tbody | Tag::Td | Tag::Tfoot | Tag::Th
+                | Tag::Thead | Tag::Tr => {
+                    if !self.in_scope_any(&[Tag::Td, Tag::Th], Scope::Table) {
+                        return Next::Done;
+                    }
+                    self.close_cell();
+                    return Next::Reprocess;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Next::Using(Mode::InBody)
+    }
+
+    fn switch_template_mode(&mut self, mode: Mode) -> Next {
+        self.pop_template_mode();
+        self.templates.push(mode);
+        self.mode = mode;
+        Next::Reprocess
+    }
+
+    pub fn in_template(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(_, _) | Tok::Comment(_) | Tok::Doctype(_) => Next::Using(Mode::InBody),
+            Tok::Start(t) => match t.tag {
+                Tag::Base | Tag::Basefont | Tag::Bgsound | Tag::Link | Tag::Meta | Tag::Noframes
+                | Tag::Script | Tag::Style | Tag::Template | Tag::Title => Next::Using(Mode::InHead),
+                Tag::Caption | Tag::Colgroup | Tag::Tbody | Tag::Tfoot | Tag::Thead => {
+                    self.switch_template_mode(Mode::InTable)
+                }
+                Tag::Col => self.switch_template_mode(Mode::InColumnGroup),
+                Tag::Tr => self.switch_template_mode(Mode::InTableBody),
+                Tag::Td | Tag::Th => self.switch_template_mode(Mode::InRow),
+                _ => self.switch_template_mode(Mode::InBody),
+            },
+            Tok::End(Tag::Template, _) => Next::Using(Mode::InHead),
+            Tok::End(_, _) => Next::Done,
+            Tok::Eof => {
+                if !self.template_on_stack() {
+                    return Next::Done;
+                }
+                self.pop_until(Tag::Template);
+                self.clear_to_marker();
+                self.pop_template_mode();
+                self.reset_mode();
+                Next::Reprocess
+            }
+        }
+    }
+
+    pub fn after_body(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Space, _) => return Next::Using(Mode::InBody),
+            Tok::Comment(c) => {
+                let root = self.open_at(0);
+                self.insert_comment(c.as_slice(), Some(Loc { parent: root, before: None }));
+                return Next::Done;
+            }
+            Tok::Doctype(_) | Tok::Eof => return Next::Done,
+            Tok::Start(t) => {
+                if t.tag == Tag::Html {
+                    return Next::Using(Mode::InBody);
+                }
+            }
+            Tok::End(Tag::Html, _) => {
+                if self.context.is_none() {
+                    self.mode = Mode::AfterAfterBody;
+                }
+                return Next::Done;
+            }
+            _ => {}
+        }
+        self.mode = Mode::InBody;
+        Next::Reprocess
+    }
+
+    pub fn in_frameset(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Space, d) => self.insert_text(d.as_slice()),
+            Tok::Comment(c) => self.insert_comment(c.as_slice(), None),
+            Tok::Start(t) => match t.tag {
+                Tag::Html => return Next::Using(Mode::InBody),
+                Tag::Frameset => {
+                    self.insert_html(t);
+                }
+                Tag::Frame => {
+                    self.insert_html(t);
+                    self.pop();
+                }
+                Tag::Noframes => return Next::Using(Mode::InHead),
+                _ => {}
+            },
+            Tok::End(Tag::Frameset, _) => {
+                if self.open.len() > 1 {
+                    self.pop();
+                    if self.context.is_none() && !self.current_is(Tag::Frameset) {
+                        self.mode = Mode::AfterFrameset;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Next::Done
+    }
+
+    pub fn after_frameset(&mut self, tok: &Tok) -> Next {
+        match tok {
+            Tok::Text(Chars::Space, d) => self.insert_text(d.as_slice()),
+            Tok::Comment(c) => self.insert_comment(c.as_slice(), None),
+            Tok::Start(t) => match t.tag {
+                Tag::Html => return Next::Using(Mode::InBody),
+                Tag::Noframes => return Next::Using(Mode::InHead),
+                _ => {}
+            },
+            Tok::End(Tag::Html, _) => self.mode = Mode::AfterAfterFrameset,
+            _ => {}
+        }
+        Next::Done
+    }
+
+    pub fn after_after(&mut self, tok: &Tok, frameset: bool) -> Next {
+        match tok {
+            Tok::Comment(c) => {
+                self.insert_comment(c.as_slice(), Some(DOCUMENT));
+                return Next::Done;
+            }
+            Tok::Doctype(_) | Tok::Text(Chars::Space, _) => return Next::Using(Mode::InBody),
+            Tok::Eof => return Next::Done,
+            Tok::Start(t) => {
+                if t.tag == Tag::Html {
+                    return Next::Using(Mode::InBody);
+                }
+                if frameset && t.tag == Tag::Noframes {
+                    return Next::Using(Mode::InHead);
+                }
+            }
+            _ => {}
+        }
+        if frameset {
+            return Next::Done;
+        }
+        self.mode = Mode::InBody;
+        Next::Reprocess
+    }
+
+    /// The rules of insertion mode `mode`.
+    pub fn rules(&mut self, mode: Mode, tok: &Tok) -> Next {
+        match mode {
+            Mode::Initial => self.initial(tok),
+            Mode::BeforeHtml => self.before_html(tok),
+            Mode::BeforeHead => self.before_head(tok),
+            Mode::InHead => self.in_head(tok),
+            Mode::InHeadNoscript => self.in_head_noscript(tok),
+            Mode::AfterHead => self.after_head(tok),
+            Mode::InBody => self.in_body(tok),
+            Mode::Text => self.text(tok),
+            Mode::InTable => self.in_table(tok),
+            Mode::InTableText => self.in_table_text(tok),
+            Mode::InCaption => self.in_caption(tok),
+            Mode::InColumnGroup => self.in_column_group(tok),
+            Mode::InTableBody => self.in_table_body(tok),
+            Mode::InRow => self.in_row(tok),
+            Mode::InCell => self.in_cell(tok),
+            Mode::InTemplate => self.in_template(tok),
+            Mode::AfterBody => self.after_body(tok),
+            Mode::InFrameset => self.in_frameset(tok),
+            Mode::AfterFrameset => self.after_frameset(tok),
+            Mode::AfterAfterBody => self.after_after(tok, false),
+            Mode::AfterAfterFrameset => self.after_after(tok, true),
+        }
+    }
+}

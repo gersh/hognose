@@ -1,0 +1,278 @@
+//! The document tree: an arena of nodes that refer to each other by index.
+//!
+//! Every access checks its index, so no global invariant about the indices is needed for memory
+//! safety: an index that is out of range reads as "no such node", and a write to it does nothing.
+
+use crate::tags::Tag;
+
+/// An element's namespace.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Ns {
+    Html,
+    Svg,
+    MathMl,
+}
+
+/// An attribute. A namespaced attribute of foreign content is named `prefix local-name`.
+#[derive(Clone, Drop)]
+pub struct Attribute {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct Element {
+    pub ns: Ns,
+    /// The tag, from the lowercase name; `Other` for names no rule mentions.
+    pub tag: Tag,
+    /// The local name, with SVG's case adjustments.
+    pub name: Vec<u8>,
+    pub attrs: Vec<Attribute>,
+    /// A `template`'s contents: a fragment node.
+    pub contents: Option<usize>,
+    /// Whether a MathML `annotation-xml` is an HTML integration point (its encoding is HTML).
+    pub html_point: bool,
+}
+
+#[derive(Drop)]
+pub enum Data {
+    Document,
+    Fragment,
+    /// Name, public identifier, system identifier, and whether either identifier was given.
+    Doctype(Vec<u8>, Vec<u8>, Vec<u8>, bool),
+    Element(Element),
+    Text(Vec<u8>),
+    Comment(Vec<u8>),
+}
+
+#[derive(Drop)]
+pub struct Node {
+    pub data: Data,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+}
+
+/// Whether a document is in quirks mode (§13.2.6.4.1).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Quirks {
+    No,
+    Limited,
+    Quirks,
+}
+
+/// A parsed document. Node 0 is the document.
+#[derive(Drop)]
+pub struct Dom {
+    pub nodes: Vec<Node>,
+    pub quirks: Quirks,
+}
+
+/// Where `x` is in `v`.
+pub fn position(v: &[usize], x: usize) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < v.len() {
+        if v[i] == x {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether two attribute lists hold the same names with the same values, in any order. Names are
+/// distinct within each list, since the tokenizer drops duplicates.
+pub fn same_attributes(a: &[Attribute], b: &[Attribute]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for x in a {
+        let mut found = false;
+        for y in b {
+            if x.name.as_slice() == y.name.as_slice() && x.value.as_slice() == y.value.as_slice() {
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+impl Dom {
+    pub fn new() -> Dom {
+        let mut nodes = Vec::new();
+        nodes.push(Node { data: Data::Document, parent: None, children: Vec::new() });
+        Dom { nodes, quirks: Quirks::No }
+    }
+
+    /// Adds a node with no parent, and returns its index.
+    pub fn add(&mut self, data: Data) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(Node { data, parent: None, children: Vec::new() });
+        id
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn node(&self, n: usize) -> Option<&Node> {
+        if n < self.nodes.len() { Some(&self.nodes[n]) } else { None }
+    }
+
+    pub fn element(&self, n: usize) -> Option<&Element> {
+        if n < self.nodes.len() {
+            if let Data::Element(e) = &self.nodes[n].data {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    pub fn parent(&self, n: usize) -> Option<usize> {
+        if n < self.nodes.len() { self.nodes[n].parent } else { None }
+    }
+
+    pub fn children(&self, n: usize) -> &[usize] {
+        if n < self.nodes.len() { self.nodes[n].children.as_slice() } else { &[] }
+    }
+
+    /// Whether `n` is an element in `ns` with tag `tag`.
+    pub fn is(&self, n: usize, ns: Ns, tag: Tag) -> bool {
+        match self.element(n) {
+            Some(e) => e.ns == ns && e.tag == tag,
+            None => false,
+        }
+    }
+
+    pub fn is_html(&self, n: usize, tag: Tag) -> bool {
+        self.is(n, Ns::Html, tag)
+    }
+
+    pub fn ns(&self, n: usize) -> Option<Ns> {
+        match self.element(n) {
+            Some(e) => Some(e.ns),
+            None => None,
+        }
+    }
+
+    /// The value of the attribute `name` of element `n`.
+    pub fn attribute(&self, n: usize, name: &[u8]) -> Option<&[u8]> {
+        if let Some(e) = self.element(n) {
+            for a in e.attrs.as_slice() {
+                if a.name.as_slice() == name {
+                    return Some(a.value.as_slice());
+                }
+            }
+        }
+        None
+    }
+
+    /// Takes `child` out of its parent's children.
+    pub fn detach(&mut self, child: usize) {
+        let Some(parent) = self.parent(child) else { return };
+        if parent < self.nodes.len() {
+            if let Some(i) = position(self.nodes[parent].children.as_slice(), child) {
+                if i < self.nodes[parent].children.len() {
+                    self.nodes[parent].children.remove(i);
+                }
+            }
+        }
+        if child < self.nodes.len() {
+            self.nodes[child].parent = None;
+        }
+    }
+
+    /// Makes `child` the last child of `parent`, taking it from where it was.
+    pub fn append(&mut self, parent: usize, child: usize) {
+        if parent >= self.nodes.len() || child >= self.nodes.len() || parent == child {
+            return;
+        }
+        self.detach(child);
+        self.nodes[parent].children.push(child);
+        self.nodes[child].parent = Some(parent);
+    }
+
+    /// Puts `child` into `parent` just before `before`, or last if `before` is not a child of it.
+    pub fn insert_before(&mut self, parent: usize, child: usize, before: Option<usize>) {
+        if parent >= self.nodes.len() || child >= self.nodes.len() || parent == child {
+            return;
+        }
+        self.detach(child);
+        let at = match before {
+            Some(b) => position(self.nodes[parent].children.as_slice(), b),
+            None => None,
+        };
+        match at {
+            Some(i) => {
+                if i <= self.nodes[parent].children.len() {
+                    self.nodes[parent].children.insert(i, child);
+                } else {
+                    self.nodes[parent].children.push(child);
+                }
+            }
+            None => self.nodes[parent].children.push(child),
+        }
+        self.nodes[child].parent = Some(parent);
+    }
+
+    /// The child of `parent` just before `before`, or its last child if `before` is `None`.
+    pub fn previous(&self, parent: usize, before: Option<usize>) -> Option<usize> {
+        let kids = self.children(parent);
+        let end = match before {
+            Some(b) => match position(kids, b) {
+                Some(i) => i,
+                None => return None,
+            },
+            None => kids.len(),
+        };
+        if end > 0 && end <= kids.len() { Some(kids[end - 1]) } else { None }
+    }
+
+    /// Appends `data` to text node `n`; false if `n` is not a text node.
+    pub fn extend_text(&mut self, n: usize, data: &[u8]) -> bool {
+        if n < self.nodes.len() {
+            if let Data::Text(t) = &mut self.nodes[n].data {
+                t.extend_from_slice(data);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Moves every child of `from` to the end of `to`.
+    pub fn move_children(&mut self, from: usize, to: usize) {
+        if from >= self.nodes.len() || to >= self.nodes.len() || from == to {
+            return;
+        }
+        let kids = core::mem::replace(&mut self.nodes[from].children, Vec::new());
+        for k in kids {
+            if k < self.nodes.len() {
+                self.nodes[k].parent = Some(to);
+            }
+            self.nodes[to].children.push(k);
+        }
+    }
+
+    /// Gives element `n` the attributes of `attrs` that it lacks.
+    pub fn add_missing_attributes(&mut self, n: usize, attrs: &[Attribute]) {
+        for a in attrs {
+            if self.attribute(n, a.name.as_slice()).is_none() && n < self.nodes.len() {
+                if let Data::Element(e) = &mut self.nodes[n].data {
+                    e.attrs.push(a.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The value of attribute `name` in `attrs`.
+pub fn find_attribute<'a>(attrs: &'a [Attribute], name: &[u8]) -> Option<&'a [u8]> {
+    for a in attrs {
+        if a.name.as_slice() == name {
+            return Some(a.value.as_slice());
+        }
+    }
+    None
+}
