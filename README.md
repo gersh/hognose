@@ -83,7 +83,7 @@ There is no `assume`, no axiom, no `#[trusted]` and no foreign code anywhere in 
 Rattle writes `NAME.verdict.axioms` whenever a verified program depends on one, and the build of
 `html5tok` writes none.
 
-Verification takes about 6 s for the tokenizer crate after an edit. A clean build takes 8 min 49 s on a
+Verification takes about 10 s for the tokenizer crate after an edit. A clean build takes 8 min 49 s on a
 4-core VM, because it also re-verifies Rattle's `core`, `alloc`, `os` and `std`.
 
 ## What is not verified

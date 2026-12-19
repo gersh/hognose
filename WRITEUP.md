@@ -23,7 +23,7 @@ termination argument: one contract line on each state function and a table of st
 loops with invariants and **two** hand-written proofs, about 12 lines of real content between them. Every
 other proof obligation in the crate was discharged by Rattle's default tactic.
 
-- **Incremental verification** of the whole tokenizer crate takes about 6 s.
+- **Incremental verification** of the whole tokenizer crate takes about 10 s.
 - **A clean build** re-verifies Rattle's `core`, `alloc`, `os` and `std` too, and takes 8 min 49 s.
 - **Bootstrapping the Rattle compiler from source** took 4 h 20 min on this 4-core VM, once.
 
