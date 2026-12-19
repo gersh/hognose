@@ -6,9 +6,9 @@ Rust-like language. It implements the WHATWG tokenizer state machine
 `html5tok`, that reads HTML from stdin and prints the token stream.
 
 **In one sentence:** an HTML5 tokenizer whose build is a machine-checked proof that it has no undefined
-behaviour and never panics on any input, and that its tokenizing core always terminates. It matches
-**100.0%** of the html5lib-tests tokenizer suite on tokens, and **99.8%** on tokens and parse errors
-together.
+behaviour and never panics on any input, and that its tokenizing core always terminates. On the
+html5lib-tests tokenizer suite it matches **100.0%** of the 7,042 runs it executes on tokens, and
+**99.8%** on tokens and parse errors together.
 
 Read [the verified claims](#what-is-verified) for exactly what that covers, and
 [what isn't verified](#what-is-not-verified) for what it doesn't. Spec conformance is tested, not proved.
@@ -21,8 +21,9 @@ repository, since Rattle was released on 17 December 2026, after Claude's traini
 
 ## Quick start
 
-You need Rattle's compiler, built from source as Rattle's README describes; its bootstrap took about 4.5
-hours here. Clone Rattle beside this repository, so that `../rattle/rattle` holds its Bazel module, then:
+You need Rattle's compiler, built from source as Rattle's README describes; its bootstrap took 4 h 20 min
+on a 4-core VM. This project was built against Rattle commit `3237c1496` (the initial release). Clone
+Rattle beside this repository at that commit, so that `../rattle/rattle` holds its Bazel module, then:
 
 ```bash
 bazel build //tokenizer //html5tok
@@ -62,24 +63,36 @@ These hold for every input, assuming the [trusted base](#assumptions) is correct
    this through the verified `read_input`/`write_output` of Rattle's own `cli` example crate.
 3. **The tokenizing core always terminates, without panicking.** The `tokenizer` crate is `#![total]`, and
    so is `run`, the function in `html5tok` that does newline normalization, tokenizing and rendering.
+   - This is a theorem about those functions. It is not part of the executable's own theorem, which
+     covers termination only for a total `main`. `main` reads and writes, and Rattle never counts I/O as
+     total, since a system call can block.
    - The spec's state machine often "reconsumes": it switches state without consuming the current byte.
      Termination comes from the state machine itself, not from a fuel counter or a cap.
    - Each state has a **rank** (0–4, defined in `tokenizer/specs/Lib.antt`). Every state function proves
      in its contract that when it reconsumes a byte, it moves to a state of lower rank for that byte.
+   - For example, the "before attribute name" state (rank 3) reconsumes `/` in "after attribute name"
+     (rank 2), which consumes it.
    - One rank depends on the byte as well as the state: the attribute name state and the after attribute
-     name state reconsume into each other, but on disjoint sets of bytes.
-   - The main loop's measure is `8 × (bytes left) + rank`, so for an n-byte input it runs at most
-     8n + 7 times. And since no rank exceeds 4, no byte is dispatched more than 5 times.
-   - Lookahead states, such as `<!DOCTYPE` and named character references, are proved to consume at most
-     the bytes that are left.
-   - A planted infinite loop (the comment end state reconsuming into itself) is refused at that line.
-4. **Every tag name and attribute name in the output has no ASCII uppercase letter (A–Z).**
+     name state reconsume into each other, but on disjoint sets of bytes. So "attribute name" has rank 3
+     on whitespace, `/` and `>`, the bytes it hands to "after attribute name", and 0 otherwise.
+   - The main loop's measure is `8 × (bytes left) + rank`, so for an n-byte input it runs at most 8n + 4
+     times, and no byte is dispatched more than 5 times.
+   - Lookahead states (`<!`, the DOCTYPE keywords and named character references) are proved to consume
+     at most the bytes that are left. When they consume nothing, they too lower the rank.
+   - The rank table is part of the proof, not of the claim. A wrong rank fails to verify; it can't make a
+     false claim verify. To trust termination, a reader only needs to check the `#![total]` and `#[total]`
+     marks.
+   - Planted bugs are refused at the right goal: two infinite reconsume loops, an un-lowercased name and
+     an off-by-one read. `tests/planted_bugs.py` plants each in turn and checks.
+4. **Every tag name and attribute name in every token that `tokenize` returns has no ASCII uppercase
+   letter (A–Z).** This is a property of the `tokenizer` library. The CLI's contract says nothing about
+   what it prints (see [what isn't verified](#what-is-not-verified)).
    - Names have their own type, `Name`, whose invariant (a ghost field, `NoUpper`) every way of making or
      changing a `Name` has to re-prove.
    - Its fields are private, so nothing outside the module can break the invariant.
    - `Name::as_slice` exports the fact in its contract.
 
-There is no `assume`, no axiom, no `#[trusted]` and no foreign code anywhere in this repository.
+There is no `assume`, no axiom, no `#[trusted]` and no foreign code in the verified crates.
 Rattle writes `NAME.verdict.axioms` whenever a verified program depends on one, and the build of
 `html5tok` writes none.
 
@@ -88,11 +101,17 @@ Verification takes about 10 s for the tokenizer crate after an edit. A clean bui
 
 ## What is not verified
 
-- **Spec conformance.** Nothing proves that the tokens are the ones the WHATWG spec gives; that is what
-  the test suite is for. The state machine is a hand transcription of the spec, checked by
-  html5lib-tests.
-- **The output format.** Rendering is in the total, panic-free part, but there is no proof that the CLI's
-  output decodes back to the tokens.
+- **Spec conformance.** Nothing proves that the tokens are the ones the WHATWG spec gives. The state
+  machine is a hand transcription of the spec, checked by html5lib-tests and by differential testing
+  against html5ever.
+  - Proving conformance would mean writing the spec's state machine a second time, as a model in AnTT,
+    and proving the two agree byte for byte. That's possible in Rattle, but it would take weeks, not
+    hours.
+  - It would also prove only that two transcriptions of the spec agree. A third-party test suite and an
+    independent implementation are stronger evidence for the cost.
+- **What the CLI prints.** `main`'s contract constrains its system calls, not the content of its output
+  (that part is `⊤`). Rendering is in the total, panic-free part, but there is no proof that the output
+  decodes back to the tokens, or that it carries property 4.
 - **Byte provenance.** I planned to prove that every output byte is either an input byte, its ASCII
   lowercase, or part of an inserted U+FFFD or a decoded character reference. I deferred it: it needs
   every buffer, token and method to carry a reference to the input, and that is a large refactor.
@@ -105,6 +124,8 @@ Verification takes about 10 s for the tokenizer crate after an edit. A clean bui
   every access proved in bounds, so a bad table could give wrong output but not unsafe behaviour. It is
   checked by `namedEntities.test` (4,210 runs, all passing).
 - **Test, benchmark and tooling code** (`tests/`, `bench/`, `tools/`): this is ordinary Python and Rust.
+- **Invalid UTF-8.** The tokenizer works on bytes and passes invalid sequences through unchanged, where
+  the spec's decoder would turn them into U+FFFD. On such input its tokens differ from the spec's.
 - **Character encodings other than UTF-8**, and the tree builder. This is a tokenizer only, so
   `<![CDATA[` is always a bogus comment, as the html5lib tokenizer tests expect without a tree.
 
@@ -119,15 +140,26 @@ list; in short:
   known miscompilations in this stage.
 - **The definitions**: the semantics of MIR, the program logic, and the standard library's contracts.
 - **The models of x86-64 and Linux**, and the `rattle` executable's bootstrap.
+- **The driver** that runs AnTT and acts on its answer, and **AnTT's caches**. Rattle's threat model lists
+  a known hole where stale caches have let false statements through. None is known under Bazel.
 - **Bazel** and its caches.
+
+Rattle's threat model also says that a contract can say less than it seems, and that you have to review
+contracts yourself. The claims above rest on these lines:
+
+| Claim | Where |
+|---|---|
+| No UB, no panics in the CLI | `#![never_panics]` (line 8) and `main`'s contract (lines 15–17), `html5tok/src/main.rt` |
+| The core terminates | `#![total]` in `tokenizer/src/lib.rt` line 8; `#[total]` on `run`, `html5tok/src/main.rt` line 26 |
+| Lowercase names | the ghost field `no_upper` in `tokenizer/src/name.rt` line 10, and `NoUpper` in `tokenizer/specs/Lib.antt` line 30 |
 
 Two choices of this project add nothing to that list:
 
 - No foreign code, so no foreign contracts become axioms.
 - The vendored `cli` crate is Rattle's own verified example, unchanged apart from its `BUILD.bazel`.
 
-Within those assumptions, one input is tested rather than proved: the generated entity table's
-correctness.
+Within those assumptions, one input is tested rather than proved: the correctness of the generated entity
+table.
 
 ## Test results
 
@@ -138,22 +170,24 @@ run by `tests/run_tests.py`. RESULTS.md has the per-file table and the reasons f
 |---|---:|---:|---:|
 | All files | 7,042 run, 4 skipped | 7,042 (100.0%) | 7,026 (99.8%) |
 
-- All 16 failures are in `test3.test`, and their tokens match. They expect the end-of-input error in a
-  processing instruction at column 4 whatever the input's length, which contradicts the spec's rule that
-  the error comes at the end of input.
+- All 16 failures are in `test3.test`, and their tokens match. Inputs such as `<?a a` expect the
+  end-of-input error in a processing instruction at column 4, whatever the input's length. That
+  contradicts the spec, which raises it at the end of input.
 - The 4 skipped runs have lone-surrogate inputs, which can't be UTF-8.
 - `xmlViolation.test` checks XML coercion, which is not a tokenizer's job, so it isn't run.
 
 **Differential test against html5ever** (`tests/differential.py`): both tokenizers produce identical
-tokens on every input tried that has no `<?`. "Identical" covers tags, attributes, comments, character
-data and DOCTYPE names; parse errors aren't compared. The corpus:
+tokens on every input tried that has no `<?`, starting in the data state.
+
+- "Identical" covers tags, attributes, comments, character data and DOCTYPE names.
+- It does not cover parse errors, the self-closing flag, or DOCTYPE identifiers and force-quirks. The corpus:
 
 - 6,646 html5lib tokenizer inputs;
 - the 0.9 MB HTML spec page;
 - 20,000 random mixes of HTML fragments.
 
-Inputs with `<?` differ on purpose: the spec added processing-instruction states in 2025, after
-html5ever's tokenizer was written.
+Inputs with `<?` differ on purpose: the spec added processing-instruction states recently, and html5ever
+0.40.1 doesn't implement them yet.
 
 A fuzz run of 20,000 random inputs across all initial states exited cleanly every time. Time grows
 linearly with input size for every adversarial input tried, up to 8 MB.
@@ -194,7 +228,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `tokenizer/` | The verified tokenizer library: `src/` holds the code, `specs/` the definitions its contracts use, `proofs/` the loop invariants and two short hand proofs |
 | `html5tok/` | The verified CLI |
 | `cli/` | Verified stdin/stdout helpers, vendored from Rattle's `examples/zlib/cli` (Apache-2.0) |
-| `tests/` | The html5lib harness and the stress test |
+| `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |
 | `tools/` | The entity-table generator |
 | `RESULTS.md`, `WRITEUP.md` | Test results, and what writing the proofs was like |

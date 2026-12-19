@@ -49,8 +49,8 @@ python3 tests/run_tests.py bazel-bin/html5tok/html5tok path/to/html5lib-tests/to
 ### The 16 failures
 
 - All 16 are in `test3.test`, and their tokens match. Only the column of one error differs.
-- Each of these runs expects `eof-in-processing-instruction` at column 4 for every input from `<?a a` to
-  `<?Z Z?`. Its counterparts `<?a` … `<?Z` also expect column 4.
+- The inputs are `<?X X`, `<?X X?` and similar, for X in a, b, y, z, A, B, Y and Z. Each run expects
+  `eof-in-processing-instruction` at column 4. Their counterparts `<?a` … `<?Z` also expect column 4.
 - The spec raises the error at the end of input, which is column 6 or 7 for the longer inputs. That is
   where this tokenizer puts it, and where it puts every other EOF error in the suite.
 - The processing-instruction states are a recent addition to the spec, and these expectations look like
@@ -81,13 +81,13 @@ Parse errors, the self-closing flag and DOCTYPE identifiers aren't compared.
 
 | Inputs | Count | Identical tokens |
 |---|---:|---:|
-| html5lib tokenizer inputs (data state, valid UTF-8) | 6,646 | 6,646 (100.0%) |
+| html5lib tokenizer inputs (data state, valid UTF-8, no `<?`) | 6,646 | 6,646 (100.0%) |
 | html5lib tokenizer inputs containing `<?` | 52 | 24 (46.2%) |
 | HTML spec, parsing chapter (0.9 MB) | 1 | 1 (100.0%) |
 | random mixes of HTML fragments | 20,000 | 20,000 (100.0%) |
 
-The `<?` inputs differ on purpose: the WHATWG spec added processing-instruction states in 2025, after
-html5ever's tokenizer was written. html5tok follows the current spec there, and html5lib-tests agrees with
+The `<?` inputs differ on purpose: the WHATWG spec added processing-instruction states recently, and
+html5ever 0.40.1 doesn't implement them yet. html5tok follows the current spec there, and html5lib-tests agrees with
 it.
 
 To reproduce:
@@ -124,9 +124,10 @@ already claim, and measures what they don't: speed.
   still running after 11 minutes.
 - The cause was the duplicate-attribute check, which compared each new name with every earlier one, so
   the cost was quadratic in the number of attributes.
-- It had a proved loop measure, so it terminated, but termination is not speed. The fix is a
-  `std::collections::HashSet` of the tag's attribute names, with the same verdict under `#![total]`.
+- It had a proved loop measure, so it terminated, but termination is not speed.
+- The first fix was a `std::collections::HashSet`. A review pointed out that std's hasher for total code
+  has a fixed seed, so an attacker could choose colliding names. The fix now in place is a `BTreeSet` of
+  the tag's attribute names: O(log n) per attribute in the worst case, with the same verdict under
+  `#![total]`.
 - Proving a cost bound would need a cost model, which Rattle doesn't offer. So linear time is a measured
   property here, not a proved one.
-- A hash set is expected constant time, not worst case. Inputs crafted to collide could make the check
-  slower, but never wrong and never non-terminating.

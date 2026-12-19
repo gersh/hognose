@@ -20,7 +20,8 @@ its examples and the error messages its compiler prints. This is an account of w
 The line counts leave out blank lines and comments, and many of the AnTT lines are import headers.
 There is about **one line of contract, spec or proof for every 8 lines of code**. Most of that is the
 termination argument: one contract line on each state function and a table of state ranks. There are 7
-loops with invariants and **two** hand-written proofs, about 12 lines of real content between them. Every
+loops with invariants and **two** hand-written proofs in the tokenizer, about 12 lines of real content
+between them. The CLI adds two one-line answers. Every
 other proof obligation in the crate was discharged by Rattle's default tactic.
 
 - **Incremental verification** of the whole tokenizer crate takes about 10 s.
@@ -97,9 +98,9 @@ small edits at a handful of call sites.
 
 **Getting started.**
 
-- The compiler must be bootstrapped from source, which took over four hours.
-- The sandbox's network policy blocked crates.io and Bazel's registries until hosts were allowed.
-- Bazel's first build re-verifies the standard library: 7 minutes before the first `hello`.
+- The compiler must be bootstrapped from source, which took 4 h 20 min.
+- Bazel's first build verifies the standard library, which takes 7–9 minutes before even `hello`
+  verifies.
 
 None of this is hard, but it's a long first step for a "small" project.
 
@@ -119,7 +120,7 @@ such as `fn is_upper(c: u8) -> bool { c >= b'A' && c <= b'Z' }` is opaque to its
 
 It works, but writing a two-line invariant takes a context switch to a different syntax.
 
-**Hand proofs mean learning a second standard library.** The one manual proof needed `get_or-append` and
+**Hand proofs mean learning a second standard library.** The first manual proof needed `get_or-append` and
 `get_or-append_right`, lemmas about indexing into `xs ++ [c]`. I found them by grepping AnTT's library
 source. The tactic `grind` then closed the goal once I passed it those lemmas, applied to the right
 arguments. Short in the end, but the search took longer than the proof.
@@ -131,7 +132,12 @@ in each arm. This turned out to be a fine way to write a state machine anyway.
 **What verification doesn't tell you.** Duplicate attributes were first found by scanning the earlier
 attributes. That passed verification, with a proved loop measure, and it was quadratic: one tag with
 130,000 attributes was still running after 11 minutes. Rattle makes no claims about time, so the stress
-test, not the prover, found it. The fix uses std's verified `HashSet`, which verified first time.
+test, not the prover, found it.
+
+The first fix used std's verified `HashSet`. A review then pointed out that std's hasher for total code
+has a fixed seed, so an attacker could pick colliding names and bring the slowdown back. The fix now in
+place is a `BTreeSet`, which is O(log n) per insert in the worst case. Both verified first time; neither
+problem was one a prover could see.
 
 **The property I didn't prove.** I planned a second functional property, byte provenance: every output byte
 comes from the input, or is its lowercase, or is part of U+FFFD or a decoded reference. The input is only
