@@ -12,8 +12,13 @@ Usage: run_image_tests.py DIR_OR_FILE... [--binary PATH] [-v]
 """
 import io, os, subprocess, sys
 
+# The reference is libjpeg-turbo's C code. Its SIMD IDCT computes in 16 bits and saturates where
+# the C code does not, which shows only on corrupt data whose coefficients run past that range
+# (Pillow's hopper_bad_exif.jpg). Set before Pillow loads libjpeg-turbo.
+os.environ["JSIMD_FORCENONE"] = "1"
+
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
@@ -23,6 +28,8 @@ EXPECTED = {
     # A 32x32 screen whose frame is past the pixel limit. Pillow refuses the file as a
     # decompression bomb; this crate leaves the frame out and shows the empty 32x32 canvas.
     "decompression_bomb.gif": "a frame past the pixel limit: an empty canvas here, refused by Pillow",
+    # Arithmetic coding (T.81 annex D) is not implemented: it is rare on the web.
+    "testimgari.jpg": "arithmetic-coded: refused here as unsupported",
 }
 
 
@@ -38,6 +45,19 @@ def reference(path):
     try:
         im = Image.open(path)
         im.load()
+    except OSError as e:
+        # A JPEG whose data stops early: this crate shows what was decoded, the way libjpeg
+        # does when it is let go on (it decodes the rest from zero bits). Compare with that.
+        if "truncated" not in str(e) or not path.lower().endswith((".jpg", ".jpeg")):
+            return None
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
+        try:
+            im = Image.open(path)
+            im.load()
+        except Exception:
+            return None
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = False
     except Exception:
         return None
     if getattr(im, "is_animated", False):

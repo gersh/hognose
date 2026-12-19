@@ -1,8 +1,838 @@
-//! Not yet.
+//! JPEG (ITU T.81, with JFIF and Adobe's markers): baseline, extended and progressive Huffman
+//! coding, 8-bit samples, any sampling factors from 1 to 4, restart intervals, and gray, YCbCr or
+//! RGB color. It follows libjpeg's choices where the standard leaves them open, so its pixels
+//! match libjpeg-turbo's defaults: the accurate integer IDCT (`jidctint.c`), "fancy" upsampling
+//! for 2:1 sampling (`jdsample.c`), and libjpeg's fixed-point YCbCr conversion (`jdcolor.c`).
+//! Data cut short, or a Huffman code that names nothing, ends the scan, and the rest of the image
+//! is as far as it got (as browsers show a partial download). Arithmetic coding, 12-bit samples,
+//! lossless JPEG and CMYK are refused as unsupported.
+//!
+//! The IDCT and the color conversion use wrapping arithmetic: on any coefficient a valid file can
+//! hold, nothing wraps, and on the rest the result is garbage pixels, as in libjpeg, not a crash.
 
-use crate::{Error, Image};
+use crate::{Error, Image, at, be16, fits, image, put};
 
-pub fn decode(_bytes: &[u8]) -> Result<Image, Error>
+/// The zig-zag order: the `k`th coefficient in a block's data is at `ZIGZAG[k]` in row order.
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
+    28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
+    54, 47, 55, 62, 63,
+];
+
+/// Coefficient `k` of the zig-zag order; past 63 it is 63, as in libjpeg's padded table.
+fn zigzag(k: usize) -> usize {
+    if k < 64 { ZIGZAG[k] as usize } else { 63 }
+}
+
+/// A Huffman table (T.81 Annex C and F.2.2.3): the codes of each length, and their values.
+#[derive(Drop)]
+struct Huffman {
+    /// The largest code of each length 1 to 16 (index 0 unused), or -1 for none.
+    max: Vec<i32>,
+    /// The first code of each length.
+    min: Vec<i32>,
+    /// Where each length's values start in `values`.
+    start: Vec<i32>,
+    values: Vec<u8>,
+}
+
+fn no_table() -> Huffman {
+    Huffman { max: Vec::new(), min: Vec::new(), start: Vec::new(), values: Vec::new() }
+}
+
+/// Builds a table from the 16 counts and the values of a DHT segment.
+fn huffman(counts: &[u8], values: &[u8]) -> Huffman {
+    let mut t = Huffman { max: Vec::zeroed(18), min: Vec::zeroed(17), start: Vec::zeroed(17), values: values.to_vec() };
+    let mut code: i32 = 0;
+    let mut k: i32 = 0;
+    let mut l: usize = 1;
+    while l <= 16 {
+        let n = at(counts, l - 1) as i32;
+        put32(t.start.as_mut_slice(), l, k);
+        put32(t.min.as_mut_slice(), l, code);
+        code = code.wrapping_add(n);
+        k = k.wrapping_add(n);
+        put32(t.max.as_mut_slice(), l, if n > 0 { code.wrapping_sub(1) } else { -1 });
+        code = code.wrapping_mul(2);
+        l += 1;
+    }
+    t
+}
+
+fn get32(b: &[i32], i: usize) -> i32 {
+    if i < b.len() { b[i] } else { -1 }
+}
+
+fn put32(b: &mut [i32], i: usize, v: i32) {
+    if i < b.len() {
+        b[i] = v;
+    }
+}
+
+/// The entropy-coded data's bits, with the `FF 00` stuffing taken out. At a marker or past the
+/// end it gives zeros, and says so in `ended`.
+#[derive(Drop)]
+struct Reader {
+    pos: usize,
+    acc: u32,
+    count: u32,
+    ended: bool,
+}
+
+fn bit(r: &mut Reader, d: &[u8]) -> u32
+    ensures { result ≤ 1 }
+{
+    if r.count == 0 {
+        let mut b: u32 = 0;
+        if r.pos < d.len() {
+            let v = d[r.pos];
+            if v == 0xff {
+                if at(d, r.pos.saturating_add(1)) == 0 {
+                    b = 0xff;
+                    r.pos = r.pos.saturating_add(2);
+                } else {
+                    // A marker: the scan's data has ended.
+                    r.ended = true;
+                }
+            } else {
+                b = v as u32;
+                r.pos += 1;
+            }
+        } else {
+            r.ended = true;
+        }
+        r.acc = b;
+        r.count = 8;
+    }
+    r.count -= 1;
+    (r.acc >> (r.count & 31)) & 1
+}
+
+/// `n` bits (at most 16), the first the highest.
+fn bits(r: &mut Reader, d: &[u8], n: u32) -> u32 {
+    let mut v: u32 = 0;
+    let mut k: u32 = 0;
+    while k < n && k < 16 {
+        v = v.wrapping_shl(1) | bit(r, d);
+        k += 1;
+    }
+    v
+}
+
+/// `n` bits as a signed difference (T.81 F.2.2.1, EXTEND).
+fn extend(r: &mut Reader, d: &[u8], n: u32) -> i64 {
+    if n == 0 || n > 16 {
+        return 0;
+    }
+    let v = bits(r, d, n) as i64;
+    let half: i64 = 1i64.wrapping_shl((n - 1) & 15);
+    if v < half { v.wrapping_sub(half.wrapping_mul(2).wrapping_sub(1)) } else { v }
+}
+
+/// The next Huffman-coded value, or 256 if the code names nothing.
+fn symbol(r: &mut Reader, d: &[u8], t: &Huffman) -> usize {
+    let mut code: i32 = 0;
+    let mut l: usize = 1;
+    while l <= 16 {
+        code = code.wrapping_shl(1) | (bit(r, d) as i32);
+        let max = get32(t.max.as_slice(), l);
+        if max >= 0 && code <= max {
+            let i = get32(t.start.as_slice(), l).wrapping_add(code.wrapping_sub(get32(t.min.as_slice(), l)));
+            if i >= 0 && (i as usize) < t.values.len() {
+                return t.values[i as usize] as usize;
+            }
+            return 256;
+        }
+        l += 1;
+    }
+    // libjpeg reads a 17th bit before it gives up on a code.
+    bit(r, d);
+    256
+}
+
+/// A component of the frame.
+#[derive(Drop)]
+struct Component {
+    id: u8,
+    h: usize,
+    v: usize,
+    quant: usize,
+    /// Blocks in a row and in a column, padded to whole MCUs.
+    bw: usize,
+    bh: usize,
+    /// Samples in a row and a column (before upsampling).
+    sw: usize,
+    sh: usize,
+    /// The coefficients, 64 a block, block rows top to bottom.
+    coef: Vec<i16>,
+    /// The DC prediction, and the scan's tables.
+    pred: i64,
+    dc: usize,
+    ac: usize,
+    /// In a lossless frame, the point transform: samples are kept unshifted in `coef`, one a
+    /// sample, at `y * bw * 8 + x`.
+    pt: u32,
+}
+
+/// Stores a coefficient as libjpeg does, in 16 bits: a value past them wraps.
+fn coef_set(c: &mut Component, i: usize, v: i64) {
+    if i < c.coef.len() {
+        let w = (v.wrapping_add(32768) & 65535) - 32768;
+        c.coef[i] = if w >= -32768 && w <= 32767 { w as i16 } else { 0 };
+    }
+}
+
+fn coef_get(c: &Component, i: usize) -> i64 {
+    if i < c.coef.len() { c.coef[i] as i64 } else { 0 }
+}
+
+/// What a scan's header says.
+#[derive(Drop)]
+struct Scan {
+    /// Indices into the frame's components.
+    comps: Vec<usize>,
+    ss: usize,
+    se: usize,
+    ah: u32,
+    al: u32,
+}
+
+/// The state of decoding.
+#[derive(Drop)]
+struct Decoder {
+    comps: Vec<Component>,
+    dc: Vec<Huffman>,
+    ac: Vec<Huffman>,
+    quant: Vec<Vec<u16>>,
+    progressive: bool,
+    lossless: bool,
+    eobrun: u32,
+}
+
+/// Decodes one block of a component, at `base` in its coefficients.
+fn block(dec: &mut Decoder, ci: usize, base: usize, scan: &Scan, r: &mut Reader, d: &[u8]) {
+    if ci >= dec.comps.len() {
+        return;
+    }
+    let dci = dec.comps[ci].dc;
+    let aci = dec.comps[ci].ac;
+    let empty = no_table();
+    let dct = if dci < dec.dc.len() { &dec.dc[dci] } else { &empty };
+    let act = if aci < dec.ac.len() { &dec.ac[aci] } else { &empty };
+    let progressive = dec.progressive;
+    let comp = &mut dec.comps[ci];
+    coefficients(comp, dct, act, &mut dec.eobrun, progressive, base, scan, r, d);
+}
+
+/// Decodes one block's coefficients into `comp`, at `base`.
+fn coefficients(comp: &mut Component, dct: &Huffman, act: &Huffman, eobrun: &mut u32, progressive: bool, base: usize, scan: &Scan, r: &mut Reader, d: &[u8]) {
+    let al = scan.al & 15;
+    if !progressive {
+        let t = symbol(r, d, dct);
+        let diff = if t < 16 { extend(r, d, t as u32) } else { 0 };
+        let p = comp.pred.wrapping_add(diff);
+        comp.pred = p;
+        coef_set(comp, base, p);
+        let mut k: usize = 1;
+        while k < 64 {
+            let rs = symbol(r, d, act);
+            if rs > 255 {
+                return;
+            }
+            let run = rs >> 4;
+            let s = (rs & 15) as u32;
+            if s == 0 {
+                if run == 15 {
+                    k += 16;
+                    continue;
+                }
+                break;
+            }
+            // Past 63, libjpeg's padded zig-zag table puts the value in coefficient 63.
+            k += run;
+            let v = extend(r, d, s);
+            coef_set(comp, base.saturating_add(zigzag(k)), v);
+            k += 1;
+        }
+        return;
+    }
+    if scan.ss == 0 {
+        // A DC scan.
+        if scan.ah == 0 {
+            let t = symbol(r, d, dct);
+            let diff = if t < 16 { extend(r, d, t as u32) } else { 0 };
+            let p = comp.pred.wrapping_add(diff);
+            comp.pred = p;
+            coef_set(comp, base, p.wrapping_shl(al));
+        } else if bit(r, d) == 1 {
+            let v = coef_get(comp, base) | 1i64.wrapping_shl(al);
+            coef_set(comp, base, v);
+        }
+        return;
+    }
+    let se = scan.se.min(63);
+    if scan.ah == 0 {
+        // The first scan of these AC coefficients.
+        if *eobrun > 0 {
+            *eobrun -= 1;
+            return;
+        }
+        let mut k = scan.ss;
+        while k <= se {
+            let rs = symbol(r, d, act);
+            if rs > 255 {
+                return;
+            }
+            let run = rs >> 4;
+            let s = (rs & 15) as u32;
+            if s == 0 {
+                if run < 15 {
+                    let e = 1u32.wrapping_shl(run as u32).wrapping_add(if run > 0 { bits(r, d, run as u32) } else { 0 });
+                    *eobrun = e.wrapping_sub(1);
+                    break;
+                }
+                k += 16;
+                continue;
+            }
+            // Past 63, libjpeg's padded zig-zag table puts the value in coefficient 63.
+            k += run;
+            let v = extend(r, d, s).wrapping_shl(al);
+            coef_set(comp, base.saturating_add(zigzag(k)), v);
+            k += 1;
+        }
+        return;
+    }
+    // A refining scan (T.81 G.1.2.3), as libjpeg's decode_mcu_AC_refine does it.
+    let p1: i64 = 1i64.wrapping_shl(al);
+    let m1: i64 = 0i64.wrapping_sub(p1);
+    let mut k = scan.ss;
+    if *eobrun == 0 {
+        while k <= se {
+            let rs = symbol(r, d, act);
+            if rs > 255 {
+                return;
+            }
+            let mut run = (rs >> 4) as i64;
+            let s = rs & 15;
+            let mut value: i64 = 0;
+            if s != 0 {
+                value = if bit(r, d) == 1 { p1 } else { m1 };
+            } else if run != 15 {
+                *eobrun = 1u32.wrapping_shl(run as u32).wrapping_add(if run > 0 { bits(r, d, run as u32) } else { 0 });
+                break;
+            }
+            while k <= se {
+                let z = base.saturating_add(zigzag(k));
+                let c = coef_get(comp, z);
+                if c != 0 {
+                    if bit(r, d) == 1 && (c & p1) == 0 {
+                        coef_set(comp, z, c.wrapping_add(if c >= 0 { p1 } else { m1 }));
+                    }
+                } else {
+                    run = run.wrapping_sub(1);
+                    if run < 0 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            if value != 0 {
+                coef_set(comp, base.saturating_add(zigzag(k)), value);
+            }
+            k += 1;
+        }
+    }
+    if *eobrun > 0 {
+        while k <= se {
+            let z = base.saturating_add(zigzag(k));
+            let c = coef_get(comp, z);
+            if c != 0 && bit(r, d) == 1 && (c & p1) == 0 {
+                coef_set(comp, z, c.wrapping_add(if c >= 0 { p1 } else { m1 }));
+            }
+            k += 1;
+        }
+        *eobrun -= 1;
+    }
+}
+
+/// After a restart interval: skips to the RST marker and past it, and starts afresh.
+fn restart(dec: &mut Decoder, r: &mut Reader, d: &[u8]) {
+    let mut i = r.pos;
+    while i < d.len() && !(d[i] == 0xff && at(d, i.saturating_add(1)) >= 0xd0 && at(d, i.saturating_add(1)) <= 0xd7) {
+        if d[i] == 0xff && at(d, i.saturating_add(1)) != 0 && at(d, i.saturating_add(1)) != 0xff {
+            // Another marker: the scan ends here.
+            r.pos = i;
+            r.ended = true;
+            r.count = 0;
+            return;
+        }
+        i += 1;
+    }
+    r.pos = i.saturating_add(2);
+    r.count = 0;
+    r.acc = 0;
+    r.ended = false;
+    dec.eobrun = 0;
+    let mut c: usize = 0;
+    while c < dec.comps.len() {
+        dec.comps[c].pred = 0;
+        c += 1;
+    }
+}
+
+/// A lossless scan (T.81 annex H, as libjpeg decodes it): each sample is a prediction from its
+/// neighbours plus a Huffman-coded difference, modulo 2^16. Gives where the data ended.
+fn lossless_scan(dec: &mut Decoder, s: &Scan, d: &[u8], from: usize, restart_interval: usize, width: usize, height: usize) -> usize {
+    let mut r = Reader { pos: from, acc: 0, count: 0, ended: false };
+    let total = width.saturating_mul(height);
+    let predictor = s.ss;
+    let pt = s.al & 7;
+    let initial: i64 = 1i64.wrapping_shl(7u32.saturating_sub(pt));
+    // The row a restart last began in: it is predicted as the first row is.
+    let mut fresh: usize = 0;
+    let mut n: usize = 0;
+    while n < total {
+        if restart_interval > 0 && n > 0 && n % restart_interval == 0 {
+            restart(dec, &mut r, d);
+            fresh = n / width.max(1);
+        }
+        let x = n % width.max(1);
+        let y = n / width.max(1);
+        let mut j: usize = 0;
+        while j < s.comps.len() {
+            let ci = s.comps[j];
+            if ci < dec.comps.len() && !r.ended {
+                let dci = dec.comps[ci].dc;
+                let diff: i64 = if dci < dec.dc.len() {
+                    let t = symbol(&mut r, d, &dec.dc[dci]);
+                    if t == 16 { 32768 } else if t < 16 { extend(&mut r, d, t as u32) } else { 0 }
+                } else {
+                    0
+                };
+                let c = &mut dec.comps[ci];
+                c.pt = pt;
+                let stride = c.bw.saturating_mul(8);
+                let here = y.saturating_mul(stride).saturating_add(x);
+                let ra = if x > 0 { coef_get(c, here - 1) & 65535 } else { 0 };
+                let rb = if y > 0 { coef_get(c, here.saturating_sub(stride)) & 65535 } else { 0 };
+                let rc = if x > 0 && y > 0 { coef_get(c, here.saturating_sub(stride).saturating_sub(1)) & 65535 } else { 0 };
+                let pred: i64 = if y == fresh {
+                    if x == 0 { initial } else { ra }
+                } else if x == 0 {
+                    rb
+                } else if predictor == 1 {
+                    ra
+                } else if predictor == 2 {
+                    rb
+                } else if predictor == 3 {
+                    rc
+                } else if predictor == 4 {
+                    ra.wrapping_add(rb).wrapping_sub(rc)
+                } else if predictor == 5 {
+                    ra.wrapping_add(rb.wrapping_sub(rc).wrapping_shr(1))
+                } else if predictor == 6 {
+                    rb.wrapping_add(ra.wrapping_sub(rc).wrapping_shr(1))
+                } else {
+                    ra.wrapping_add(rb).wrapping_shr(1)
+                };
+                coef_set(c, here, pred.wrapping_add(diff) & 65535);
+            }
+            j += 1;
+        }
+        n += 1;
+    }
+    r.pos
+}
+
+/// A lossless component's samples, shifted back by the point transform and kept to 8 bits.
+fn lossless_samples(dec: &Decoder, ci: usize) -> Vec<u8> {
+    if ci >= dec.comps.len() {
+        return Vec::new();
+    }
+    let c = &dec.comps[ci];
+    let n = c.coef.len();
+    let mut out = Vec::zeroed(n);
+    let mut i: usize = 0;
+    while i < n {
+        let v = (c.coef[i] as i64).wrapping_shl(c.pt & 7) & 255;
+        put(out.as_mut_slice(), i, if v >= 0 && v <= 255 { v as u8 } else { 0 });
+        i += 1;
+    }
+    out
+}
+
+/// Decodes one scan's data from `d[from..]`, and gives where it ended.
+fn scan(dec: &mut Decoder, s: &Scan, d: &[u8], from: usize, restart_interval: usize, mcux: usize, mcuy: usize) -> usize {
+    let mut r = Reader { pos: from, acc: 0, count: 0, ended: false };
+    dec.eobrun = 0;
+    let mut c: usize = 0;
+    while c < dec.comps.len() {
+        dec.comps[c].pred = 0;
+        c += 1;
+    }
+    let single = s.comps.len() == 1;
+    // A single component's scan covers its own blocks, not whole MCUs.
+    let (cols, rows) = if single {
+        let ci = at_usize(s.comps.as_slice(), 0);
+        if ci < dec.comps.len() {
+            let comp = &dec.comps[ci];
+            ((comp.sw.saturating_add(7)) / 8, (comp.sh.saturating_add(7)) / 8)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (mcux, mcuy)
+    };
+    let total = cols.saturating_mul(rows);
+    let mut n: usize = 0;
+    while n < total {
+        if restart_interval > 0 && n > 0 && n % restart_interval == 0 {
+            restart(dec, &mut r, d);
+        }
+        // Once the data has run out (until the next restart), libjpeg leaves
+        // the remaining MCUs as they are, and so does this. The MCU that ran
+        // out was decoded from zero bits.
+        if r.ended {
+            n += 1;
+            continue;
+        }
+        let x = n % cols.max(1);
+        let y = n / cols.max(1);
+        if single {
+            let ci = at_usize(s.comps.as_slice(), 0);
+            let bw = if ci < dec.comps.len() { dec.comps[ci].bw } else { 0 };
+            let base = y.saturating_mul(bw).saturating_add(x).saturating_mul(64);
+            block(dec, ci, base, s, &mut r, d);
+        } else {
+            let mut j: usize = 0;
+            while j < s.comps.len() {
+                let ci = s.comps[j];
+                let (h, v, bw) = if ci < dec.comps.len() { (dec.comps[ci].h, dec.comps[ci].v, dec.comps[ci].bw) } else { (0, 0, 0) };
+                let mut by: usize = 0;
+                while by < v {
+                    let mut bx: usize = 0;
+                    while bx < h {
+                        let row = y.saturating_mul(v).saturating_add(by);
+                        let col = x.saturating_mul(h).saturating_add(bx);
+                        let base = row.saturating_mul(bw).saturating_add(col).saturating_mul(64);
+                        block(dec, ci, base, s, &mut r, d);
+                        bx += 1;
+                    }
+                    by += 1;
+                }
+                j += 1;
+            }
+        }
+        n += 1;
+    }
+    // Where the next marker is.
+    let mut i = r.pos;
+    while i < d.len() && !(d[i] == 0xff && at(d, i.saturating_add(1)) != 0 && !(at(d, i.saturating_add(1)) >= 0xd0 && at(d, i.saturating_add(1)) <= 0xd7)) {
+        i += 1;
+    }
+    i
+}
+
+fn at_usize(b: &[usize], i: usize) -> usize {
+    if i < b.len() { b[i] } else { usize::MAX }
+}
+
+/// Clamps to a sample.
+fn clamp(v: i64) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
+}
+
+/// libjpeg's post-IDCT range limit: `v` + 128 clamped to a sample, for `v` within ±512. Past
+/// that, libjpeg's table wraps (by 1024), so a wild overshoot gives 0 where clamping would give 255.
+fn range_limit(v: i64) -> u8 {
+    let i = (v & 1023) as usize;
+    if i < 128 {
+        (i + 128) as u8
+    } else if i < 512 {
+        255
+    } else if i < 896 {
+        0
+    } else {
+        (i - 896) as u8
+    }
+}
+
+const CONST_BITS: u32 = 13;
+const PASS1_BITS: u32 = 2;
+const FIX_0_298631336: i64 = 2446;
+const FIX_0_390180644: i64 = 3196;
+const FIX_0_541196100: i64 = 4433;
+const FIX_0_765366865: i64 = 6270;
+const FIX_0_899976223: i64 = 7373;
+const FIX_1_175875602: i64 = 9633;
+const FIX_1_501321110: i64 = 12299;
+const FIX_1_847759065: i64 = 15137;
+const FIX_1_961570560: i64 = 16069;
+const FIX_2_053119869: i64 = 16819;
+const FIX_2_562915447: i64 = 20995;
+const FIX_3_072711026: i64 = 25172;
+
+fn get64(b: &[i64], i: usize) -> i64 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+fn put64(b: &mut [i64], i: usize, v: i64) {
+    if i < b.len() {
+        b[i] = v;
+    }
+}
+
+/// libjpeg's `jpeg_idct_islow`: the inverse DCT of the dequantized block `inp` (row order), into
+/// 8 × 8 samples of `out` from `at`, `stride` apart.
+fn idct(inp: &[i64], out: &mut [u8], at_: usize, stride: usize) {
+    let mut ws: Vec<i64> = Vec::zeroed(64);
+    // Columns.
+    let mut c: usize = 0;
+    while c < 8 {
+        let g0 = get64(inp, c);
+        let g1 = get64(inp, 8 + c);
+        let g2 = get64(inp, 16 + c);
+        let g3 = get64(inp, 24 + c);
+        let g4 = get64(inp, 32 + c);
+        let g5 = get64(inp, 40 + c);
+        let g6 = get64(inp, 48 + c);
+        let g7 = get64(inp, 56 + c);
+        if g1 == 0 && g2 == 0 && g3 == 0 && g4 == 0 && g5 == 0 && g6 == 0 && g7 == 0 {
+            let dc = g0.wrapping_shl(PASS1_BITS);
+            let mut k: usize = 0;
+            while k < 8 {
+                put64(ws.as_mut_slice(), k * 8 + c, dc);
+                k += 1;
+            }
+            c += 1;
+            continue;
+        }
+        let (a, b) = idct_1d(g0, g1, g2, g3, g4, g5, g6, g7, CONST_BITS - PASS1_BITS);
+        let mut k: usize = 0;
+        while k < 8 {
+            put64(ws.as_mut_slice(), k * 8 + c, if k < 4 { pick(&a, k) } else { pick(&b, 7 - k) });
+            k += 1;
+        }
+        c += 1;
+    }
+    // Rows, with the +128 level shift folded into the rounding.
+    let mut row: usize = 0;
+    while row < 8 {
+        let w = ws.as_slice();
+        let o = row * 8;
+        let shift = CONST_BITS + PASS1_BITS + 3;
+        let (a, b) = idct_1d(
+            get64(w, o), get64(w, o + 1), get64(w, o + 2), get64(w, o + 3),
+            get64(w, o + 4), get64(w, o + 5), get64(w, o + 6), get64(w, o + 7), shift,
+        );
+        let mut k: usize = 0;
+        while k < 8 {
+            let v = if k < 4 { pick(&a, k) } else { pick(&b, 7 - k) };
+            put(out, at_.saturating_add(row.saturating_mul(stride)).saturating_add(k), range_limit(v));
+            k += 1;
+        }
+        row += 1;
+    }
+}
+
+fn pick(v: &(i64, i64, i64, i64), k: usize) -> i64 {
+    match k {
+        0 => v.0,
+        1 => v.1,
+        2 => v.2,
+        _ => v.3,
+    }
+}
+
+/// One pass of the islow IDCT on 8 values: gives outputs 0..3 and 7..4, each descaled by
+/// `shift` bits with rounding.
+fn idct_1d(d0: i64, d1: i64, d2: i64, d3: i64, d4: i64, d5: i64, d6: i64, d7: i64, shift: u32) -> ((i64, i64, i64, i64), (i64, i64, i64, i64)) {
+    // Even part.
+    let z2 = d2;
+    let z3 = d6;
+    let z1 = z2.wrapping_add(z3).wrapping_mul(FIX_0_541196100);
+    let tmp2 = z1.wrapping_add(z3.wrapping_mul(-FIX_1_847759065));
+    let tmp3 = z1.wrapping_add(z2.wrapping_mul(FIX_0_765366865));
+    let tmp0 = d0.wrapping_add(d4).wrapping_shl(CONST_BITS);
+    let tmp1 = d0.wrapping_sub(d4).wrapping_shl(CONST_BITS);
+    let tmp10 = tmp0.wrapping_add(tmp3);
+    let tmp13 = tmp0.wrapping_sub(tmp3);
+    let tmp11 = tmp1.wrapping_add(tmp2);
+    let tmp12 = tmp1.wrapping_sub(tmp2);
+    // Odd part.
+    let t0 = d7;
+    let t1 = d5;
+    let t2 = d3;
+    let t3 = d1;
+    let z1 = t0.wrapping_add(t3);
+    let z2 = t1.wrapping_add(t2);
+    let z3 = t0.wrapping_add(t2);
+    let z4 = t1.wrapping_add(t3);
+    let z5 = z3.wrapping_add(z4).wrapping_mul(FIX_1_175875602);
+    let t0 = t0.wrapping_mul(FIX_0_298631336);
+    let t1 = t1.wrapping_mul(FIX_2_053119869);
+    let t2 = t2.wrapping_mul(FIX_3_072711026);
+    let t3 = t3.wrapping_mul(FIX_1_501321110);
+    let z1 = z1.wrapping_mul(-FIX_0_899976223);
+    let z2 = z2.wrapping_mul(-FIX_2_562915447);
+    let z3 = z3.wrapping_mul(-FIX_1_961570560).wrapping_add(z5);
+    let z4 = z4.wrapping_mul(-FIX_0_390180644).wrapping_add(z5);
+    let t0 = t0.wrapping_add(z1).wrapping_add(z3);
+    let t1 = t1.wrapping_add(z2).wrapping_add(z4);
+    let t2 = t2.wrapping_add(z2).wrapping_add(z3);
+    let t3 = t3.wrapping_add(z1).wrapping_add(z4);
+    (
+        (
+            descale(tmp10.wrapping_add(t3), shift),
+            descale(tmp11.wrapping_add(t2), shift),
+            descale(tmp12.wrapping_add(t1), shift),
+            descale(tmp13.wrapping_add(t0), shift),
+        ),
+        (
+            descale(tmp10.wrapping_sub(t3), shift),
+            descale(tmp11.wrapping_sub(t2), shift),
+            descale(tmp12.wrapping_sub(t1), shift),
+            descale(tmp13.wrapping_sub(t0), shift),
+        ),
+    )
+}
+
+/// `v` divided by 2^`shift`, rounded (libjpeg's DESCALE).
+fn descale(v: i64, shift: u32) -> i64 {
+    let s = shift & 63;
+    let round: i64 = 1i64.wrapping_shl(s.wrapping_sub(1) & 63);
+    v.wrapping_add(round).wrapping_shr(s)
+}
+
+/// The component's samples after the IDCT: `bw × 8` by `bh × 8`.
+fn samples(dec: &Decoder, ci: usize) -> Vec<u8> {
+    if ci >= dec.comps.len() {
+        return Vec::new();
+    }
+    let c = &dec.comps[ci];
+    let stride = c.bw.saturating_mul(8);
+    let mut out = Vec::zeroed(stride.saturating_mul(c.bh.saturating_mul(8)));
+    let empty: Vec<u16> = Vec::new();
+    let q = if c.quant < dec.quant.len() { dec.quant[c.quant].as_slice() } else { empty.as_slice() };
+    let mut deq: Vec<i64> = Vec::zeroed(64);
+    let mut by: usize = 0;
+    while by < c.bh {
+        let mut bx: usize = 0;
+        while bx < c.bw {
+            let base = by.saturating_mul(c.bw).saturating_add(bx).saturating_mul(64);
+            let mut k: usize = 0;
+            while k < 64 {
+                let qv = if k < q.len() { q[k] as i64 } else { 0 };
+                put64(deq.as_mut_slice(), k, coef_get(c, base.saturating_add(k)).wrapping_mul(qv));
+                k += 1;
+            }
+            let at_ = by.saturating_mul(8).saturating_mul(stride).saturating_add(bx.saturating_mul(8));
+            idct(deq.as_slice(), out.as_mut_slice(), at_, stride);
+            bx += 1;
+        }
+        by += 1;
+    }
+    out
+}
+
+/// Sample (x, y) of a plane `stride` wide, with x and y clamped to `w × h`.
+fn sample(p: &[u8], stride: usize, w: usize, h: usize, x: usize, y: usize) -> i32 {
+    let x = if x < w { x } else { w.saturating_sub(1) };
+    let y = if y < h { y } else { h.saturating_sub(1) };
+    at(p, y.saturating_mul(stride).saturating_add(x)) as i32
+}
+
+/// Upsamples a component's plane to the image's size, as libjpeg does by default: fancy (a
+/// triangle filter) for 2:1 horizontally, vertically or both, and repeating samples otherwise.
+fn upsample(p: &[u8], c: &Component, hmax: usize, vmax: usize, width: usize, height: usize) -> Vec<u8> {
+    let stride = c.bw.saturating_mul(8);
+    let hs = if c.h > 0 { hmax / c.h } else { 1 };
+    let vs = if c.v > 0 { vmax / c.v } else { 1 };
+    let mut out = Vec::zeroed(width.saturating_mul(height));
+    let w = c.sw;
+    let h = c.sh;
+    let mut y: usize = 0;
+    while y < height {
+        let mut x: usize = 0;
+        while x < width {
+            // libjpeg upsamples h2v1 and h2v2 by plain replication when the
+            // component is at most 2 samples wide.
+            let v: i32 = if hs == 1 && vs == 1 {
+                sample(p, stride, w, h, x, y)
+            } else if hs == 2 && w <= 2 {
+                sample(p, stride, w, h, x / 2, y / vs.max(1))
+            } else if hs == 2 && vs == 1 {
+                h2(p, stride, w, h, x, y / 1)
+            } else if hs == 1 && vs == 2 {
+                let sy = y / 2;
+                let this = sample(p, stride, w, h, x, sy);
+                if y % 2 == 0 {
+                    let near = sample(p, stride, w, h, x, sy.saturating_sub(1));
+                    tri(this, near, 1, 2)
+                } else {
+                    let near = sample(p, stride, w, h, x, sy.saturating_add(1));
+                    tri(this, near, 2, 2)
+                }
+            } else if hs == 2 && vs == 2 {
+                h2v2(p, stride, w, h, x, y)
+            } else {
+                sample(p, stride, w, h, x / hs.max(1), y / vs.max(1))
+            };
+            put(out.as_mut_slice(), y.saturating_mul(width).saturating_add(x), clamp(v as i64));
+            x += 1;
+        }
+        y += 1;
+    }
+    out
+}
+
+/// libjpeg's h2v1 fancy upsampling: output sample x of row `sy`.
+fn h2(p: &[u8], stride: usize, w: usize, h: usize, x: usize, sy: usize) -> i32 {
+    let sx = x / 2;
+    let this = sample(p, stride, w, h, sx, sy);
+    if w <= 1 {
+        return this;
+    }
+    if x % 2 == 0 {
+        if sx == 0 { this } else { tri(this, sample(p, stride, w, h, sx - 1, sy), 1, 2) }
+    } else if sx.saturating_add(1) >= w {
+        this
+    } else {
+        tri(this, sample(p, stride, w, h, sx + 1, sy), 2, 2)
+    }
+}
+
+/// libjpeg's h2v2 fancy upsampling: output sample (x, y).
+fn h2v2(p: &[u8], stride: usize, w: usize, h: usize, x: usize, y: usize) -> i32 {
+    let sy = y / 2;
+    let other = if y % 2 == 0 { sy.saturating_sub(1) } else { sy.saturating_add(1) };
+    let sx = x / 2;
+    let this = colsum(p, stride, w, h, sx, sy, other);
+    if w <= 1 {
+        return if x % 2 == 0 { tri(this, this, 8, 4) } else { tri(this, this, 7, 4) };
+    }
+    if x % 2 == 0 {
+        if sx == 0 { tri(this, this, 8, 4) } else { tri(this, colsum(p, stride, w, h, sx - 1, sy, other), 8, 4) }
+    } else if sx.saturating_add(1) >= w {
+        tri(this, this, 7, 4)
+    } else {
+        tri(this, colsum(p, stride, w, h, sx + 1, sy, other), 7, 4)
+    }
+}
+
+/// Three times the sample at (x, `sy`) and once the one at (x, `other`).
+fn colsum(p: &[u8], stride: usize, w: usize, h: usize, x: usize, sy: usize, other: usize) -> i32 {
+    sample(p, stride, w, h, x, sy).wrapping_mul(3).wrapping_add(sample(p, stride, w, h, x, other))
+}
+
+/// The triangle filter's step: (3 × `this` + `near` + `bias`) >> `shift`. The values are sums of
+/// a few samples, so nothing wraps.
+fn tri(this: i32, near: i32, bias: i32, shift: u32) -> i32 {
+    this.wrapping_mul(3).wrapping_add(near).wrapping_add(bias).wrapping_shr(shift)
+}
+
+/// Decodes a JPEG file.
+pub fn decode(bytes: &[u8]) -> Result<Image, Error>
     ensures {
         elim result [
           | Ok im ↦ (0 < im.width) × (0 < im.height) × (im.width * im.height ≤ types.MAX_PIXELS) × (length im.rgba ≡ im.width * im.height * 4)
@@ -10,5 +840,290 @@ pub fn decode(_bytes: &[u8]) -> Result<Image, Error>
         ]
     }
 {
-    Err(Error::Unsupported)
+    if !bytes.starts_with(b"\xff\xd8") {
+        return Err(Error::Unknown);
+    }
+    let mut dec = Decoder {
+        comps: Vec::new(),
+        dc: Vec::new(),
+        ac: Vec::new(),
+        quant: Vec::new(),
+        progressive: false,
+        lossless: false,
+        eobrun: 0,
+    };
+    let mut k: usize = 0;
+    while k < 4 {
+        dec.dc.push(no_table());
+        dec.ac.push(no_table());
+        dec.quant.push(Vec::new());
+        k += 1;
+    }
+    let mut width: usize = 0;
+    let mut height: usize = 0;
+    let mut hmax: usize = 1;
+    let mut vmax: usize = 1;
+    let mut mcux: usize = 0;
+    let mut mcuy: usize = 0;
+    let mut restart_interval: usize = 0;
+    let mut adobe: Option<u8> = None;
+    let mut framed = false;
+    let mut scanned = false;
+    let mut i: usize = 2;
+    while i < bytes.len() {
+        if bytes[i] != 0xff {
+            i += 1;
+            continue;
+        }
+        let m = at(bytes, i.saturating_add(1));
+        if m == 0xff || m == 0 {
+            i += 1;
+            continue;
+        }
+        i = i.saturating_add(2);
+        if m == 0xd9 {
+            break;
+        }
+        if m >= 0xd0 && m <= 0xd7 || m == 0x01 {
+            continue;
+        }
+        let len = be16(bytes, i);
+        if len < 2 || len > bytes.len() - i.min(bytes.len()) {
+            break;
+        }
+        let seg = &bytes[i.saturating_add(2)..i.saturating_add(len)];
+        let next = i.saturating_add(len);
+        if m == 0xc0 || m == 0xc1 || m == 0xc2 || m == 0xc3 {
+            if framed {
+                return Err(Error::Invalid);
+            }
+            framed = true;
+            dec.progressive = m == 0xc2;
+            dec.lossless = m == 0xc3;
+            if at(seg, 0) != 8 {
+                return Err(Error::Unsupported);
+            }
+            height = be16(seg, 1);
+            width = be16(seg, 3);
+            let n = at(seg, 5) as usize;
+            if n != 1 && n != 3 {
+                return Err(Error::Unsupported);
+            }
+            if seg.len() < 6 + 3 * n {
+                return Err(Error::Invalid);
+            }
+            if !fits(width, height) {
+                return Err(if width == 0 || height == 0 { Error::Unsupported } else { Error::TooLarge });
+            }
+            let mut j: usize = 0;
+            while j < n {
+                let o = 6usize.saturating_add(j.saturating_mul(3));
+                let hv = at(seg, o.saturating_add(1));
+                let h = (hv >> 4) as usize;
+                let v = (hv & 15) as usize;
+                if h < 1 || h > 4 || v < 1 || v > 4 {
+                    return Err(Error::Invalid);
+                }
+                if dec.lossless && (h != 1 || v != 1) {
+                    // Lossless with subsampled components.
+                    return Err(Error::Unsupported);
+                }
+                hmax = hmax.max(h);
+                vmax = vmax.max(v);
+                dec.comps.push(Component {
+                    id: at(seg, o),
+                    h,
+                    v,
+                    quant: (at(seg, o.saturating_add(2)) & 3) as usize,
+                    bw: 0,
+                    bh: 0,
+                    sw: 0,
+                    sh: 0,
+                    coef: Vec::new(),
+                    pred: 0,
+                    dc: 0,
+                    ac: 0,
+                    pt: 0,
+                });
+                j += 1;
+            }
+            mcux = width.saturating_add(8 * hmax - 1) / (8 * hmax);
+            mcuy = height.saturating_add(8 * vmax - 1) / (8 * vmax);
+            let mut j: usize = 0;
+            while j < dec.comps.len() {
+                let (h, v) = (dec.comps[j].h, dec.comps[j].v);
+                let bw = mcux.saturating_mul(h);
+                let bh = mcuy.saturating_mul(v);
+                // At most 16 × 4 × 4 coefficients a pixel past the limit: refuse.
+                let blocks = bw.saturating_mul(bh);
+                if blocks > crate::MAX_PIXELS / 4 {
+                    return Err(Error::TooLarge);
+                }
+                dec.comps[j].bw = bw;
+                dec.comps[j].bh = bh;
+                dec.comps[j].sw = width.saturating_mul(h).saturating_add(hmax - 1) / hmax;
+                dec.comps[j].sh = height.saturating_mul(v).saturating_add(vmax - 1) / vmax;
+                dec.comps[j].coef = Vec::zeroed(blocks.saturating_mul(64));
+                j += 1;
+            }
+        } else if m >= 0xc5 && m <= 0xcf && m != 0xc8 && m != 0xcc {
+            // Hierarchical or arithmetic-coded.
+            return Err(Error::Unsupported);
+        } else if m == 0xc4 {
+            let mut o: usize = 0;
+            while o.saturating_add(17) <= seg.len() {
+                let tc = seg[o] >> 4;
+                let th = (seg[o] & 15) as usize;
+                let counts = &seg[o + 1..o + 17];
+                let mut total: usize = 0;
+                let mut c: usize = 0;
+                while c < 16 {
+                    total += counts[c] as usize;
+                    c += 1;
+                }
+                let vs = o + 17;
+                if total > 256 || total > seg.len() - vs {
+                    return Err(Error::Invalid);
+                }
+                let t = huffman(counts, &seg[vs..vs + total]);
+                if tc == 0 {
+                    if th < dec.dc.len() {
+                        dec.dc[th] = t;
+                    }
+                } else if th < dec.ac.len() {
+                    dec.ac[th] = t;
+                }
+                o = vs + total;
+            }
+        } else if m == 0xdb {
+            let mut o: usize = 0;
+            while o < seg.len() {
+                let pq = seg[o] >> 4;
+                let tq = (seg[o] & 3) as usize;
+                let size: usize = if pq == 0 { 64 } else { 128 };
+                if size > seg.len() - o - 1 {
+                    return Err(Error::Invalid);
+                }
+                let mut t: Vec<u16> = Vec::zeroed(64);
+                let mut k: usize = 0;
+                while k < 64 {
+                    let v = if pq == 0 { at(seg, o + 1 + k) as u16 } else { be16(seg, o + 1 + 2 * k) as u16 };
+                    let z = zigzag(k);
+                    if z < t.len() {
+                        t[z] = v;
+                    }
+                    k += 1;
+                }
+                if tq < dec.quant.len() {
+                    dec.quant[tq] = t;
+                }
+                o = o + 1 + size;
+            }
+        } else if m == 0xdd {
+            restart_interval = be16(seg, 0);
+        } else if m == 0xee {
+            if seg.starts_with(b"Adobe") && seg.len() >= 12 {
+                adobe = Some(seg[11]);
+            }
+        } else if m == 0xda {
+            if !framed {
+                return Err(Error::Invalid);
+            }
+            let n = at(seg, 0) as usize;
+            if n < 1 || n > 4 || seg.len() < 4 + 2 * n {
+                return Err(Error::Invalid);
+            }
+            let mut s = Scan { comps: Vec::new(), ss: 0, se: 63, ah: 0, al: 0 };
+            let mut j: usize = 0;
+            while j < n {
+                let id = at(seg, 1 + 2 * j);
+                let tables = at(seg, 2 + 2 * j);
+                let mut c: usize = 0;
+                while c < dec.comps.len() {
+                    if dec.comps[c].id == id {
+                        dec.comps[c].dc = (tables >> 4) as usize & 3;
+                        dec.comps[c].ac = (tables & 15) as usize & 3;
+                        s.comps.push(c);
+                        break;
+                    }
+                    c += 1;
+                }
+                j += 1;
+            }
+            let o = 1 + 2 * n;
+            s.ss = at(seg, o) as usize;
+            s.se = at(seg, o + 1) as usize;
+            s.ah = (at(seg, o + 2) >> 4) as u32;
+            s.al = (at(seg, o + 2) & 15) as u32;
+            if dec.lossless {
+                if s.comps.len() > 0 && s.ss >= 1 && s.ss <= 7 && s.al < 8 {
+                    let end = lossless_scan(&mut dec, &s, bytes, next, restart_interval, width, height);
+                    i = if end > next { end } else { next };
+                    scanned = true;
+                    continue;
+                }
+                return Err(Error::Invalid);
+            }
+            if !dec.progressive {
+                s.ss = 0;
+                s.se = 63;
+            }
+            if s.comps.len() > 0 && s.ss <= s.se && s.se <= 63 {
+                let end = scan(&mut dec, &s, bytes, next, restart_interval, mcux, mcuy);
+                i = if end > next { end } else { next };
+                scanned = true;
+                continue;
+            }
+        }
+        i = next;
+    }
+    if !framed || !scanned || !fits(width, height) {
+        return Err(Error::Invalid);
+    }
+    // Back to pixels.
+    let n = dec.comps.len();
+    let mut planes: Vec<Vec<u8>> = Vec::new();
+    let mut c: usize = 0;
+    while c < n {
+        let p = if dec.lossless { lossless_samples(&dec, c) } else { samples(&dec, c) };
+        let up = upsample(p.as_slice(), &dec.comps[c], hmax, vmax, width, height);
+        planes.push(up);
+        c += 1;
+    }
+    let mut rgba = Vec::zeroed(width * height * 4);
+    let empty: Vec<u8> = Vec::new();
+    let y_ = if planes.len() > 0 { planes[0].as_slice() } else { empty.as_slice() };
+    let cb_ = if planes.len() > 1 { planes[1].as_slice() } else { empty.as_slice() };
+    let cr_ = if planes.len() > 2 { planes[2].as_slice() } else { empty.as_slice() };
+    // Three components are YCbCr unless Adobe's marker says otherwise, or their ids are R, G, B.
+    let rgb = n == 3
+        && (adobe == Some(0) || (adobe.is_none() && at_id(&dec, 0) == b'R' && at_id(&dec, 1) == b'G' && at_id(&dec, 2) == b'B'));
+    let mut p: usize = 0;
+    let total = width * height;
+    while p < total {
+        let yv = at(y_, p) as i64;
+        let (r, g, b) = if n == 1 {
+            (yv as u8, yv as u8, yv as u8)
+        } else if rgb {
+            (yv as u8, at(cb_, p), at(cr_, p))
+        } else {
+            let cb = (at(cb_, p) as i64) - 128;
+            let cr = (at(cr_, p) as i64) - 128;
+            let r = yv.wrapping_add(cr.wrapping_mul(91881).wrapping_add(32768).wrapping_shr(16));
+            let g = yv.wrapping_add(cb.wrapping_mul(-22554).wrapping_add(32768).wrapping_add(cr.wrapping_mul(-46802)).wrapping_shr(16));
+            let b = yv.wrapping_add(cb.wrapping_mul(116130).wrapping_add(32768).wrapping_shr(16));
+            (clamp(r), clamp(g), clamp(b))
+        };
+        let o = p.saturating_mul(4);
+        put(rgba.as_mut_slice(), o, r);
+        put(rgba.as_mut_slice(), o.saturating_add(1), g);
+        put(rgba.as_mut_slice(), o.saturating_add(2), b);
+        put(rgba.as_mut_slice(), o.saturating_add(3), 255);
+        p += 1;
+    }
+    image(width, height, rgba)
+}
+
+fn at_id(dec: &Decoder, c: usize) -> u8 {
+    if c < dec.comps.len() { dec.comps[c].id } else { 0 }
 }
