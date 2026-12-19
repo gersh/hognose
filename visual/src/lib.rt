@@ -1,0 +1,1181 @@
+//! CSS box properties for pixel layout: their cascade and computed values.
+//!
+//! The `css` crate cascades the properties a text browser needs (display, weight, alignment and
+//! the like). This crate cascades the rest of what a graphical browser lays out and paints:
+//! `color`, `background-color`, `font-size`, `font-family`, `line-height`, margins, padding,
+//! borders, `width`, `height` and their limits, `box-sizing`, `border-spacing` and
+//! `vertical-align`, with their shorthands (`margin`, `padding`, `border` and its parts,
+//! `background`, `font`), the CSS-wide keywords, and HTML's presentational attributes (`bgcolor`,
+//! `width`, `cellpadding`, `<font size>` and others).
+//!
+//! Computed lengths are in 1/64 pixels, as layout uses them; percentages stay percentages until
+//! layout knows what they are of. Colors are `0xAARRGGBB`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod colors;
+pub mod ua;
+pub mod values;
+
+use css::parse::{Decl, lower, style_attribute, stylesheet};
+use css::selector::{Tree, parse_list, select, tree};
+use css::syntax::{Tok, tokenize};
+use html::{Dom, Quirks, Tag};
+pub use values::{BorderStyle, Family, VAlign};
+use values::{MICRO, Spec, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
+
+/// A computed length: in 1/64 pixels, or a percentage (in millionths of a percent) of what
+/// layout resolves it against.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Len {
+    Auto,
+    Px(i64),
+    Pct(i64),
+    /// `none`, for the `max-` properties.
+    Unlimited,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum LineHeight {
+    Normal,
+    /// A multiple of the font size, in millionths.
+    Number(i64),
+    Px(i64),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Sides {
+    pub top: Len,
+    pub right: Len,
+    pub bottom: Len,
+    pub left: Len,
+}
+
+/// A border side: its width in 1/64 pixels (0 unless it has a visible style), its style and its
+/// color.
+#[derive(Clone, Copy, Drop)]
+pub struct Border {
+    pub width: i64,
+    pub style: BorderStyle,
+    pub color: u32,
+}
+
+/// An element's computed box properties.
+#[derive(Clone, Copy, Drop)]
+pub struct Visual {
+    pub color: u32,
+    pub background: u32,
+    /// In 1/64 pixels.
+    pub font_size: i64,
+    /// For a size from a keyword (`medium`, `small`, ...) or inherited from one: the keyword's
+    /// size over `medium`'s, in millionths; else 0. A `monospace` font draws such a size at 13/16.
+    pub keyword: i64,
+    pub family: Family,
+    pub mono_generic: bool,
+    pub line_height: LineHeight,
+    pub margin: Sides,
+    pub padding: Sides,
+    pub border_top: Border,
+    pub border_right: Border,
+    pub border_bottom: Border,
+    pub border_left: Border,
+    pub width: Len,
+    pub height: Len,
+    pub min_width: Len,
+    pub min_height: Len,
+    pub max_width: Len,
+    pub max_height: Len,
+    pub border_box: bool,
+    /// `border-spacing`, in 1/64 pixels.
+    pub spacing: i64,
+    pub valign: VAlign,
+}
+
+/// The properties, by index.
+const COLOR: usize = 0;
+const BACKGROUND: usize = 1;
+const FONT_SIZE: usize = 2;
+const FONT_FAMILY: usize = 3;
+const LINE_HEIGHT: usize = 4;
+const MARGIN: usize = 5;
+const PADDING: usize = 9;
+const BORDER_WIDTH: usize = 13;
+const BORDER_STYLE: usize = 17;
+const BORDER_COLOR: usize = 21;
+const WIDTH: usize = 25;
+const HEIGHT: usize = 26;
+const MIN_WIDTH: usize = 27;
+const MIN_HEIGHT: usize = 28;
+const MAX_WIDTH: usize = 29;
+const MAX_HEIGHT: usize = 30;
+const BOX_SIZING: usize = 31;
+const SPACING: usize = 32;
+const VERTICAL_ALIGN: usize = 33;
+pub const PROPS: usize = 34;
+
+/// The largest font size, in 1/64 pixels (16384 pixels), and the largest length kept.
+const MAX_FONT: i64 = 1 << 20;
+const MAX_LENGTH: i64 = 1 << 36;
+
+const MEDIUM: i64 = 16 * 64;
+
+pub fn initial() -> Visual {
+    let none = Border { width: 0, style: BorderStyle::None, color: 0xff000000 };
+    let zero = Sides { top: Len::Px(0), right: Len::Px(0), bottom: Len::Px(0), left: Len::Px(0) };
+    Visual {
+        color: 0xff000000,
+        background: 0,
+        font_size: MEDIUM,
+        keyword: MICRO,
+        family: Family::Serif,
+        mono_generic: false,
+        line_height: LineHeight::Normal,
+        margin: zero,
+        padding: zero,
+        border_top: none,
+        border_right: none,
+        border_bottom: none,
+        border_left: none,
+        width: Len::Auto,
+        height: Len::Auto,
+        min_width: Len::Auto,
+        min_height: Len::Auto,
+        max_width: Len::Unlimited,
+        max_height: Len::Unlimited,
+        border_box: false,
+        spacing: 0,
+        valign: VAlign::Baseline,
+    }
+}
+
+fn inherited(p: usize) -> bool {
+    p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING
+}
+
+/// The value of a non-negative length or percentage.
+fn non_negative(s: Spec) -> Option<Spec> {
+    match s {
+        Spec::Length(v, u) => {
+            if v >= 0 { Some(Spec::Length(v, u)) } else { None }
+        }
+        Spec::Percent(v) => {
+            if v >= 0 { Some(Spec::Percent(v)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn font_keyword(w: &[u8]) -> Option<Spec> {
+    let px = match w {
+        b"xx-small" => 9 * MICRO,
+        b"x-small" => 10 * MICRO,
+        b"small" => 13 * MICRO,
+        b"medium" => 16 * MICRO,
+        b"large" => 18 * MICRO,
+        b"x-large" => 24 * MICRO,
+        b"xx-large" => 32 * MICRO,
+        b"xxx-large" => 48 * MICRO,
+        b"larger" => return Some(Spec::Larger),
+        b"smaller" => return Some(Spec::Smaller),
+        _ => return None,
+    };
+    // A keyword size: its ratio to medium, as a number.
+    Some(Spec::Number(px / 16))
+}
+
+/// Property `p`'s value, from one component.
+fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
+    if v.len() == 0 {
+        return None;
+    }
+    let one = if v.len() == 1 { Some(&v[0]) } else { None };
+    let word = ident(v);
+    let w = match &word {
+        Some(x) => x.as_slice(),
+        None => b"",
+    };
+    if p == COLOR || p == BACKGROUND || (p >= BORDER_COLOR && p < BORDER_COLOR + 4) {
+        return color(v);
+    }
+    if p == FONT_SIZE {
+        if let Some(k) = font_keyword(w) {
+            return Some(k);
+        }
+        return non_negative(length(one?, quirks)?);
+    }
+    if p == FONT_FAMILY {
+        return family(v);
+    }
+    if p == LINE_HEIGHT {
+        if w == b"normal" {
+            return Some(Spec::Normal);
+        }
+        if let Tok::Number(n) = one? {
+            let x = number(n.as_slice())?;
+            return if x >= 0 { Some(Spec::Number(x)) } else { None };
+        }
+        return non_negative(length(one?, false)?);
+    }
+    if p >= MARGIN && p < MARGIN + 4 {
+        if w == b"auto" {
+            return Some(Spec::Auto);
+        }
+        return length(one?, quirks);
+    }
+    if p >= PADDING && p < PADDING + 4 {
+        return non_negative(length(one?, quirks)?);
+    }
+    if p >= BORDER_WIDTH && p < BORDER_WIDTH + 4 {
+        return border_width(v, quirks);
+    }
+    if p >= BORDER_STYLE && p < BORDER_STYLE + 4 {
+        return Some(Spec::Border(border_style(w)?));
+    }
+    if p == WIDTH || p == HEIGHT || p == MIN_WIDTH || p == MIN_HEIGHT {
+        if w == b"auto" {
+            return Some(Spec::Auto);
+        }
+        return non_negative(length(one?, quirks)?);
+    }
+    if p == MAX_WIDTH || p == MAX_HEIGHT {
+        if w == b"none" {
+            return Some(Spec::NoneValue);
+        }
+        return non_negative(length(one?, quirks)?);
+    }
+    if p == BOX_SIZING {
+        return match w {
+            b"border-box" => Some(Spec::BorderBox(true)),
+            b"content-box" => Some(Spec::BorderBox(false)),
+            _ => None,
+        };
+    }
+    if p == SPACING {
+        return non_negative(length(one?, quirks)?);
+    }
+    if p == VERTICAL_ALIGN {
+        if let Some(a) = valign(w) {
+            return Some(Spec::VAlign(a));
+        }
+        return None;
+    }
+    None
+}
+
+/// The four sides from one to four components, in the order top, right, bottom, left.
+fn four(base: usize, v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
+    let c = components(v);
+    let base = base.min(PROPS);
+    // Which component each side takes.
+    let pick: [usize; 4] = match c.len() {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 1],
+        3 => [0, 1, 2, 1],
+        4 => [0, 1, 2, 3],
+        _ => return,
+    };
+    let mut got: Vec<(usize, Spec)> = Vec::new();
+    let mut k: usize = 0;
+    for &i in pick.as_slice() {
+        if i >= c.len() {
+            return;
+        }
+        match longhand(base + k.min(3), c[i].as_slice(), quirks) {
+            Some(s) => got.push((base + k.min(3), s)),
+            None => return,
+        }
+        k = k.saturating_add(1);
+    }
+    out.extend_from_slice(got.as_slice());
+}
+
+/// A `border` side shorthand: a width, a style and a color in any order, each at most once;
+/// the ones left out are reset.
+fn border_side(sides: &[usize], v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
+    let mut width: Option<Spec> = None;
+    let mut style: Option<Spec> = None;
+    let mut col: Option<Spec> = None;
+    for c in components(v).as_slice() {
+        let c = c.as_slice();
+        if width.is_none() {
+            if let Some(s) = border_width(c, quirks) {
+                width = Some(s);
+                continue;
+            }
+        }
+        if style.is_none() {
+            if let Some(w) = ident(c) {
+                if let Some(b) = border_style(w.as_slice()) {
+                    style = Some(Spec::Border(b));
+                    continue;
+                }
+            }
+        }
+        if col.is_none() {
+            if let Some(s) = color(c) {
+                col = Some(s);
+                continue;
+            }
+        }
+        return;
+    }
+    for &k in sides {
+        let k = k.min(3);
+        out.push((BORDER_WIDTH + k, width.unwrap_or(Spec::Length(3 * MICRO, Unit::Px))));
+        out.push((BORDER_STYLE + k, style.unwrap_or(Spec::Border(BorderStyle::None))));
+        out.push((BORDER_COLOR + k, col.unwrap_or(Spec::CurrentColor)));
+    }
+}
+
+/// Whether a component of `font` before the size is one this browser skips: a style, a
+/// variant or a weight.
+fn font_prefix(c: &[Tok]) -> bool {
+    match ident(c) {
+        Some(x) => {
+            let x = x.as_slice();
+            x == b"normal" || x == b"italic" || x == b"oblique" || x == b"bold" || x == b"bolder"
+                || x == b"lighter" || x == b"small-caps"
+        }
+        None => match c {
+            [Tok::Number(_)] => true,
+            _ => false,
+        },
+    }
+}
+
+/// The tokens of `c` before and after its first `/`, and whether it has one.
+fn split_slash(c: &[Tok]) -> (Vec<Tok>, Vec<Tok>, bool) {
+    let mut before: Vec<Tok> = Vec::new();
+    let mut after: Vec<Tok> = Vec::new();
+    let mut seen = false;
+    for t in c {
+        if !seen {
+            if let Tok::Delim(b'/') = t {
+                seen = true;
+                continue;
+            }
+            before.push(t.clone());
+        } else {
+            after.push(t.clone());
+        }
+    }
+    (before, after, seen)
+}
+
+/// The `font` shorthand: styles and weights, a size, an optional `/ line-height`, then the
+/// families.
+fn font(v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
+    // 0: before the size; 1: after a `/`, at the line height; 2: at the families; 3: after the
+    // size, where a `/` may come.
+    let mut state: u32 = 0;
+    let mut size: Option<Spec> = None;
+    let mut line = Spec::Normal;
+    let mut rest: Vec<Tok> = Vec::new();
+    for comp in components(v).as_slice() {
+        let comp = comp.as_slice();
+        if state == 0 && font_prefix(comp) {
+            continue;
+        }
+        if state == 2 {
+            rest.extend_from_slice(comp);
+            rest.push(Tok::Whitespace);
+            continue;
+        }
+        if state == 1 {
+            match longhand(LINE_HEIGHT, comp, quirks) {
+                Some(s) => line = s,
+                None => return,
+            }
+            state = 2;
+            continue;
+        }
+        let (before, after, slash) = split_slash(comp);
+        if state == 3 {
+            if !slash || before.len() > 0 {
+                rest.extend_from_slice(comp);
+                rest.push(Tok::Whitespace);
+                state = 2;
+                continue;
+            }
+        } else {
+            match longhand(FONT_SIZE, before.as_slice(), quirks) {
+                Some(s) => size = Some(s),
+                None => return,
+            }
+        }
+        if !slash {
+            state = 3;
+        } else if after.len() == 0 {
+            state = 1;
+        } else {
+            match longhand(LINE_HEIGHT, after.as_slice(), quirks) {
+                Some(s) => line = s,
+                None => return,
+            }
+            state = 2;
+        }
+    }
+    let Some(size) = size else {
+        return
+    };
+    if state == 1 {
+        return;
+    }
+    let Some(fam) = family(rest.as_slice()) else {
+        return
+    };
+    out.push((FONT_SIZE, size));
+    out.push((LINE_HEIGHT, line));
+    out.push((FONT_FAMILY, fam));
+}
+
+fn index(name: &[u8]) -> Option<usize> {
+    let p = match name {
+        b"color" => COLOR,
+        b"background-color" => BACKGROUND,
+        b"font-size" => FONT_SIZE,
+        b"font-family" => FONT_FAMILY,
+        b"line-height" => LINE_HEIGHT,
+        b"margin-top" => MARGIN,
+        b"margin-right" => MARGIN + 1,
+        b"margin-bottom" => MARGIN + 2,
+        b"margin-left" => MARGIN + 3,
+        b"padding-top" => PADDING,
+        b"padding-right" => PADDING + 1,
+        b"padding-bottom" => PADDING + 2,
+        b"padding-left" => PADDING + 3,
+        b"border-top-width" => BORDER_WIDTH,
+        b"border-right-width" => BORDER_WIDTH + 1,
+        b"border-bottom-width" => BORDER_WIDTH + 2,
+        b"border-left-width" => BORDER_WIDTH + 3,
+        b"border-top-style" => BORDER_STYLE,
+        b"border-right-style" => BORDER_STYLE + 1,
+        b"border-bottom-style" => BORDER_STYLE + 2,
+        b"border-left-style" => BORDER_STYLE + 3,
+        b"border-top-color" => BORDER_COLOR,
+        b"border-right-color" => BORDER_COLOR + 1,
+        b"border-bottom-color" => BORDER_COLOR + 2,
+        b"border-left-color" => BORDER_COLOR + 3,
+        b"width" => WIDTH,
+        b"height" => HEIGHT,
+        b"min-width" => MIN_WIDTH,
+        b"min-height" => MIN_HEIGHT,
+        b"max-width" => MAX_WIDTH,
+        b"max-height" => MAX_HEIGHT,
+        b"box-sizing" => BOX_SIZING,
+        b"border-spacing" => SPACING,
+        b"vertical-align" => VERTICAL_ALIGN,
+        _ => return None,
+    };
+    Some(p)
+}
+
+/// The longhands a shorthand sets, for the CSS-wide keywords.
+fn longhands(name: &[u8]) -> Vec<usize> {
+    match name {
+        b"margin" => [5, 6, 7, 8].to_vec(),
+        b"padding" => [9, 10, 11, 12].to_vec(),
+        b"border-width" => [13, 14, 15, 16].to_vec(),
+        b"border-style" => [17, 18, 19, 20].to_vec(),
+        b"border-color" => [21, 22, 23, 24].to_vec(),
+        b"border" => [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24].to_vec(),
+        b"border-top" => [13, 17, 21].to_vec(),
+        b"border-right" => [14, 18, 22].to_vec(),
+        b"border-bottom" => [15, 19, 23].to_vec(),
+        b"border-left" => [16, 20, 24].to_vec(),
+        b"background" => [BACKGROUND].to_vec(),
+        b"font" => [FONT_SIZE, LINE_HEIGHT, FONT_FAMILY].to_vec(),
+        _ => match index(name) {
+            Some(p) => [p].to_vec(),
+            None => Vec::new(),
+        },
+    }
+}
+
+/// The longhand values a declaration sets: none if it is invalid.
+pub fn expand(name: &[u8], v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
+    if let Some(w) = ident(v) {
+        let wide = match w.as_slice() {
+            b"inherit" => Some(Spec::Inherit),
+            b"initial" => Some(Spec::Initial),
+            b"unset" | b"revert" | b"revert-layer" => Some(Spec::Unset),
+            _ => None,
+        };
+        if let Some(s) = wide {
+            for &p in longhands(name).as_slice() {
+                out.push((p, s));
+            }
+            return;
+        }
+    }
+    match name {
+        b"margin" => four(MARGIN, v, quirks, out),
+        b"padding" => four(PADDING, v, quirks, out),
+        b"border-width" => four(BORDER_WIDTH, v, quirks, out),
+        b"border-style" => four(BORDER_STYLE, v, quirks, out),
+        b"border-color" => four(BORDER_COLOR, v, quirks, out),
+        b"border" => border_side(&[0, 1, 2, 3], v, quirks, out),
+        b"border-top" => border_side(&[0], v, quirks, out),
+        b"border-right" => border_side(&[1], v, quirks, out),
+        b"border-bottom" => border_side(&[2], v, quirks, out),
+        b"border-left" => border_side(&[3], v, quirks, out),
+        b"background" => {
+            // Only the color is drawn; the other parts (images, positions) are skipped.
+            let mut found = Spec::Color(0);
+            for c in components(v).as_slice() {
+                if let Some(s) = color(c.as_slice()) {
+                    found = s;
+                }
+            }
+            out.push((BACKGROUND, found));
+        }
+        b"font" => font(v, quirks, out),
+        _ => {
+            if let Some(p) = index(name) {
+                if let Some(s) = longhand(p, v, quirks) {
+                    out.push((p, s));
+                }
+            }
+        }
+    }
+}
+
+/// The value with the highest rank so far.
+#[derive(Clone, Copy, Drop)]
+struct Win {
+    rank: usize,
+    spec: Spec,
+}
+
+const LEVEL: usize = 33554432;
+const STYLE_ATTRIBUTE: usize = 16777216;
+
+fn rank(ua: bool, important: bool, specificity: usize) -> usize {
+    let level: usize = if ua {
+        if important { 3 } else { 0 }
+    } else {
+        if important { 2 } else { 1 }
+    };
+    level * LEVEL + specificity.min(STYLE_ATTRIBUTE)
+}
+
+/// The cascade's state: a winner per element and property.
+#[derive(Drop)]
+struct Cascade {
+    wins: Vec<Option<Win>>,
+}
+
+impl Cascade {
+    fn offer(&mut self, e: usize, p: usize, w: Win) {
+        if p >= PROPS || e > 1 << 30 {
+            return;
+        }
+        let i = e * PROPS + p;
+        if i >= self.wins.len() {
+            return;
+        }
+        let keep = match self.wins[i] {
+            Some(old) => old.rank > w.rank,
+            None => false,
+        };
+        if !keep {
+            self.wins[i] = Some(w);
+        }
+    }
+
+    fn get(&self, e: usize, p: usize) -> Spec {
+        if p >= PROPS || e > 1 << 30 {
+            return Spec::Unset;
+        }
+        let i = e * PROPS + p;
+        if i < self.wins.len() {
+            match self.wins[i] {
+                Some(w) => w.spec,
+                None => Spec::Unset,
+            }
+        } else {
+            Spec::Unset
+        }
+    }
+}
+
+fn settings(decls: &[Decl], quirks: bool) -> Vec<(usize, Spec, bool)> {
+    let mut out = Vec::new();
+    for d in decls {
+        let mut sets = Vec::new();
+        expand(d.name.as_slice(), d.value.as_slice(), quirks, &mut sets);
+        for &(p, s) in sets.as_slice() {
+            out.push((p, s, d.important));
+        }
+    }
+    out
+}
+
+fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, c: &mut Cascade) {
+    for rule in stylesheet(css) {
+        let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
+            continue
+        };
+        let sets = settings(rule.decls.as_slice(), quirks);
+        if sets.len() == 0 {
+            continue;
+        }
+        for sel in selectors.as_slice() {
+            let marked = select(dom, t, sel);
+            for &e in t.order.as_slice() {
+                if e < marked.len() && marked[e] {
+                    for &(p, s, important) in sets.as_slice() {
+                        c.offer(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// HTML's dimension value (§2.3.4.4): digits, perhaps a fraction, perhaps `%`, after leading
+/// whitespace; anything after them is ignored.
+fn dimension(v: &[u8]) -> Option<Spec> {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut percent = false;
+    for &c in v {
+        if digits.len() == 0 && (c == b' ' || c == b'\t' || c == b'\n') {
+            continue;
+        }
+        if (c >= b'0' && c <= b'9') || c == b'.' {
+            if digits.len() < 32 {
+                digits.push(c);
+            }
+            continue;
+        }
+        percent = c == b'%';
+        break;
+    }
+    if digits.len() == 0 {
+        return None;
+    }
+    let n = number(digits.as_slice())?;
+    if percent { Some(Spec::Percent(n)) } else { Some(Spec::Length(n, Unit::Px)) }
+}
+
+fn byte_at(v: &[u8], i: usize) -> u8 {
+    if i < v.len() { v[i] } else { b'0' }
+}
+
+/// HTML's legacy color value (§2.3.6): a name, `#rgb`, or anything else read as hex digits.
+fn legacy_color(v: &[u8]) -> Option<u32> {
+    let mut s: Vec<u8> = Vec::new();
+    for &c in v {
+        if c != b' ' && c != b'\t' && c != b'\n' && c != b'\r' && s.len() < 256 {
+            s.push(c);
+        }
+    }
+    let low = lower(s.as_slice());
+    if s.len() == 0 || low.as_slice() == b"transparent" {
+        return None;
+    }
+    if let Some(c) = colors::named(low.as_slice()) {
+        return Some(c);
+    }
+    let hash = s.len() > 0 && s[0] == b'#';
+    // The digits, every byte that isn't one read as 0.
+    let mut d: Vec<u8> = Vec::new();
+    let mut first = true;
+    for &c in s.as_slice() {
+        if first && hash {
+            first = false;
+            continue;
+        }
+        first = false;
+        if d.len() >= 128 {
+            break;
+        }
+        let ok = (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+        d.push(if ok { c } else { b'0' });
+    }
+    if d.len() == 3 {
+        if let Some(c) = hex_color(d.as_slice()) {
+            return Some(c);
+        }
+    }
+    // Three equal parts, padded with zeros.
+    let n = (d.len() + 2) / 3;
+    let n = n.max(1).min(64);
+    // Of each part, its last eight digits at most, then without the leading zeros all three have,
+    // keeping two.
+    let m = n.min(8);
+    let off = n - m;
+    let mut z: usize = 0;
+    while z < 6 && z + 2 < m {
+        let a = byte_at(d.as_slice(), off + z);
+        let b = byte_at(d.as_slice(), n + off + z);
+        let c = byte_at(d.as_slice(), 2 * n + off + z);
+        if a != b'0' || b != b'0' || c != b'0' {
+            break;
+        }
+        z += 1;
+    }
+    let mut hex: Vec<u8> = Vec::new();
+    for k in [0usize, 1, 2] {
+        let at = k.min(2) * n + off + z;
+        if m >= 2 {
+            hex.push(byte_at(d.as_slice(), at));
+            hex.push(byte_at(d.as_slice(), at + 1));
+        } else {
+            hex.push(b'0');
+            hex.push(byte_at(d.as_slice(), at));
+        }
+    }
+    hex_color(hex.as_slice())
+}
+
+/// The nearest ancestor table of `e`.
+fn table_of(dom: &Dom, e: usize) -> Option<usize> {
+    let mut n = dom.parent(e);
+    let mut steps: usize = 0;
+    while steps < 1024 {
+        let Some(p) = n else {
+            return None
+        };
+        if dom.is_html(p, Tag::Table) {
+            return Some(p);
+        }
+        n = dom.parent(p);
+        steps += 1;
+    }
+    None
+}
+
+/// The same value for the four sides of property `base`.
+fn sides(out: &mut Vec<(usize, Spec)>, base: usize, s: Spec) {
+    let base = base.min(PROPS);
+    out.push((base, s));
+    out.push((base + 1, s));
+    out.push((base + 2, s));
+    out.push((base + 3, s));
+}
+
+/// The presentational attributes of `e` (HTML §15), as declarations.
+fn hints(dom: &Dom, e: usize) -> Vec<(usize, Spec)> {
+    let mut out: Vec<(usize, Spec)> = Vec::new();
+    let is = |t: Tag| dom.is_html(e, t);
+    if let Some(v) = dom.attribute(e, b"bgcolor") {
+        if let Some(c) = legacy_color(v) {
+            out.push((BACKGROUND, Spec::Color(c)));
+        }
+    }
+    if is(Tag::Body) {
+        if let Some(c) = dom.attribute(e, b"text").and_then(legacy_color) {
+            out.push((COLOR, Spec::Color(c)));
+        }
+    }
+    if is(Tag::Font) {
+        if let Some(c) = dom.attribute(e, b"color").and_then(legacy_color) {
+            out.push((COLOR, Spec::Color(c)));
+        }
+        if let Some(f) = dom.attribute(e, b"face") {
+            if let Some(s) = family(tokenize(f).as_slice()) {
+                out.push((FONT_FAMILY, s));
+            }
+        }
+        if let Some(sz) = dom.attribute(e, b"size") {
+            let t = sz.trim_ascii();
+            let relative = t.first() == Some(&b'+') || t.first() == Some(&b'-');
+            if let Some(n) = number(t) {
+                // `n` is signed: `+2` and `-1` are relative to 3.
+                let n = n.max(-1_000_000_000).min(1_000_000_000) / MICRO;
+                let level = (if relative { 3 + n } else { n }).max(1).min(7);
+                let k: i64 = match level {
+                    1 => 625_000,
+                    2 => 812_500,
+                    3 => MICRO,
+                    4 => 1_125_000,
+                    5 => 1_500_000,
+                    6 => 2_000_000,
+                    _ => 3_000_000,
+                };
+                out.push((FONT_SIZE, Spec::Number(k)));
+            }
+        }
+    }
+    let sized = is(Tag::Img) || is(Tag::Table) || is(Tag::Td) || is(Tag::Th) || is(Tag::Iframe) || is(Tag::Col)
+        || is(Tag::Hr) || dom.is_html(e, Tag::Embed) || dom.is_html(e, Tag::Object) || dom.is_html(e, Tag::Video)
+        || dom.is_html(e, Tag::Canvas);
+    if sized {
+        if let Some(d) = dom.attribute(e, b"width").and_then(dimension) {
+            out.push((WIDTH, d));
+        }
+        if !is(Tag::Hr) {
+            if let Some(d) = dom.attribute(e, b"height").and_then(dimension) {
+                out.push((HEIGHT, d));
+            }
+        }
+    }
+    if is(Tag::Td) || is(Tag::Th) || dom.is_html(e, Tag::Tr) {
+        if let Some(v) = dom.attribute(e, b"valign") {
+            if let Some(a) = valign(lower(v).as_slice()) {
+                out.push((VERTICAL_ALIGN, Spec::VAlign(a)));
+            }
+        }
+    }
+    if is(Tag::Table) {
+        if let Some(d) = dom.attribute(e, b"cellspacing").and_then(dimension) {
+            if let Spec::Length(_, _) = d {
+                out.push((SPACING, d));
+            }
+        }
+        if let Some(b) = dom.attribute(e, b"border") {
+            let w = match dimension(b) {
+                Some(Spec::Length(v, _)) => v,
+                _ => MICRO,
+            };
+            sides(&mut out, BORDER_WIDTH, Spec::Length(w, Unit::Px));
+            sides(&mut out, BORDER_STYLE, Spec::Border(if w > 0 { BorderStyle::Outset } else { BorderStyle::None }));
+        }
+    }
+    if is(Tag::Td) || is(Tag::Th) {
+        if let Some(t) = table_of(dom, e) {
+            if let Some(d) = dom.attribute(t, b"cellpadding").and_then(dimension) {
+                if let Spec::Length(_, _) = d {
+                    sides(&mut out, PADDING, d);
+                }
+            }
+            if let Some(b) = dom.attribute(t, b"border") {
+                let on = match dimension(b) {
+                    Some(Spec::Length(v, _)) => v > 0,
+                    _ => true,
+                };
+                if on {
+                    sides(&mut out, BORDER_WIDTH, Spec::Length(MICRO, Unit::Px));
+                    sides(&mut out, BORDER_STYLE, Spec::Border(BorderStyle::Inset));
+                }
+            }
+        }
+    }
+    if is(Tag::Img) {
+        if let Some(b) = dom.attribute(e, b"border").and_then(dimension) {
+            if let Spec::Length(w, _) = b {
+                sides(&mut out, BORDER_WIDTH, Spec::Length(w, Unit::Px));
+                sides(&mut out, BORDER_STYLE, Spec::Border(BorderStyle::Solid));
+            }
+        }
+    }
+    out
+}
+
+/// What relative lengths are resolved against, in 1/64 pixels.
+#[derive(Clone, Copy, Drop)]
+struct Basis {
+    em: i64,
+    rem: i64,
+    vw: i64,
+    vh: i64,
+    ch: i64,
+}
+
+/// `v` millionths of `unit`, in 1/64 pixels.
+fn to_px(v: i64, unit: Unit, b: &Basis) -> i64 {
+        let per = match unit {
+        Unit::Px => 64,
+        Unit::Em => b.em,
+        Unit::Rem => b.rem,
+        Unit::Ex => b.em / 2,
+        Unit::Ch => b.ch,
+        Unit::Vw => b.vw / 100,
+        Unit::Vh => b.vh / 100,
+        Unit::Vmin => b.vw.min(b.vh) / 100,
+        Unit::Vmax => b.vw.max(b.vh) / 100,
+    };
+    let per = per.max(0).min(MAX_FONT * 4);
+    (v.saturating_mul(per) / MICRO).max(-MAX_LENGTH).min(MAX_LENGTH)
+}
+
+fn len_of(s: Spec, b: &Basis, init: Len) -> Len {
+    match s {
+        Spec::Length(v, u) => Len::Px(to_px(v, u, b)),
+        Spec::Percent(v) => Len::Pct(v.max(-1_000_000_000_000).min(1_000_000_000_000)),
+        Spec::Auto => Len::Auto,
+        Spec::NoneValue => Len::Unlimited,
+        _ => init,
+    }
+}
+
+/// A border width as Chromium draws it: whole pixels, at least one if it isn't zero.
+fn snap(w: i64) -> i64 {
+    if w <= 0 { 0 } else if w < 64 { 64 } else { w / 64 * 64 }
+}
+
+/// What a property's value comes to: the spec itself, or the parent's or the initial value's.
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum From {
+    Own,
+    Parent,
+    Init,
+}
+
+fn source(s: Spec, p: usize) -> From {
+    match s {
+        Spec::Inherit => From::Parent,
+        Spec::Initial => From::Init,
+        Spec::Unset => if inherited(p) { From::Parent } else { From::Init },
+        _ => From::Own,
+    }
+}
+
+fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: i64) -> Visual {
+    let init = initial();
+    let mut v = init;
+    let spec = |p: usize| c.get(e, p);
+    // Font family first: a `monospace` font changes what a keyword size means.
+    let fs = spec(FONT_FAMILY);
+    match source(fs, FONT_FAMILY) {
+        From::Parent => {
+            v.family = parent.family;
+            v.mono_generic = parent.mono_generic;
+        }
+        From::Init => {}
+        From::Own => match fs {
+            Spec::Family(f) => v.family = f,
+            Spec::MonoGeneric => {
+                v.family = Family::Mono;
+                v.mono_generic = true;
+            }
+            _ => {}
+        },
+    }
+    let base = |keyword: i64, mono: bool| -> i64 {
+        let medium: i64 = if mono { 13 * 64 } else { MEDIUM };
+        (medium.saturating_mul(keyword.max(0).min(1 << 30)) / MICRO).min(MAX_FONT)
+    };
+    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch: parent.font_size.saturating_mul(636) / 1000 };
+    let size = spec(FONT_SIZE);
+    match source(size, FONT_SIZE) {
+        From::Parent => {
+            v.keyword = parent.keyword;
+            v.font_size = if parent.keyword > 0 { base(parent.keyword, v.mono_generic) } else { parent.font_size };
+        }
+        From::Init => {
+            v.keyword = MICRO;
+            v.font_size = base(MICRO, v.mono_generic);
+        }
+        From::Own => match size {
+            Spec::Number(k) => {
+                v.keyword = k;
+                v.font_size = base(k, v.mono_generic);
+            }
+            Spec::Larger | Spec::Smaller => {
+                let up = match size {
+                    Spec::Larger => true,
+                    _ => false,
+                };
+                let scale = |x: i64| if up { x.saturating_mul(6) / 5 } else { x.saturating_mul(5) / 6 };
+                if parent.keyword > 0 {
+                    v.keyword = scale(parent.keyword.min(1 << 30));
+                    v.font_size = base(v.keyword, v.mono_generic);
+                } else {
+                    v.keyword = 0;
+                    v.font_size = scale(parent.font_size.min(MAX_FONT));
+                }
+            }
+            Spec::Length(x, u) => {
+                let relative = match u {
+                    Unit::Em | Unit::Ex | Unit::Ch => true,
+                    _ => false,
+                };
+                if relative && parent.keyword > 0 {
+                    let k = parent.keyword.min(1 << 30).saturating_mul(x.max(0).min(1 << 30)) / MICRO;
+                    v.keyword = k;
+                    v.font_size = base(k, v.mono_generic);
+                    if u != Unit::Em {
+                        v.font_size = to_px(x, u, &pb);
+                        v.keyword = 0;
+                    }
+                } else {
+                    v.keyword = 0;
+                    v.font_size = to_px(x, u, &pb);
+                }
+            }
+            Spec::Percent(x) => {
+                if parent.keyword > 0 {
+                    let k = parent.keyword.min(1 << 30).saturating_mul(x.max(0).min(1 << 30)) / (100 * MICRO);
+                    v.keyword = k;
+                    v.font_size = base(k, v.mono_generic);
+                } else {
+                    v.keyword = 0;
+                    v.font_size = parent.font_size.saturating_mul(x.max(0).min(1 << 30)) / (100 * MICRO);
+                }
+            }
+            _ => {}
+        },
+    }
+    v.font_size = v.font_size.max(0).min(MAX_FONT);
+    let b = Basis {
+        em: v.font_size,
+        rem: root_size,
+        vw,
+        vh,
+        ch: v.font_size.saturating_mul(if v.family == Family::Mono { 602 } else { 636 }) / 1000,
+    };
+    // Color, which `currentcolor` means everywhere else.
+    let cs = spec(COLOR);
+    v.color = match source(cs, COLOR) {
+        From::Parent => parent.color,
+        From::Init => init.color,
+        From::Own => match cs {
+            Spec::Color(x) => x,
+            _ => parent.color,
+        },
+    };
+    let col = |s: Spec, dflt: u32| -> u32 {
+        match s {
+            Spec::Color(x) => x,
+            Spec::CurrentColor => v.color,
+            _ => dflt,
+        }
+    };
+    v.background = col(spec(BACKGROUND), 0);
+    let lh = spec(LINE_HEIGHT);
+    v.line_height = match source(lh, LINE_HEIGHT) {
+        From::Parent => parent.line_height,
+        From::Init => LineHeight::Normal,
+        From::Own => match lh {
+            Spec::Number(x) => LineHeight::Number(x.max(0).min(1 << 40)),
+            Spec::Length(x, u) => LineHeight::Px(to_px(x, u, &b)),
+            Spec::Percent(x) => LineHeight::Px(v.font_size.saturating_mul(x.max(0).min(1 << 30)) / (100 * MICRO)),
+            _ => LineHeight::Normal,
+        },
+    };
+    let own = |p: usize| -> Spec {
+        let s = spec(p);
+        if source(s, p) == From::Own { s } else { Spec::Initial }
+    };
+    let zero = Len::Px(0);
+    v.margin = Sides {
+        top: len_of(own(MARGIN), &b, zero),
+        right: len_of(own(MARGIN + 1), &b, zero),
+        bottom: len_of(own(MARGIN + 2), &b, zero),
+        left: len_of(own(MARGIN + 3), &b, zero),
+    };
+    v.padding = Sides {
+        top: len_of(own(PADDING), &b, zero),
+        right: len_of(own(PADDING + 1), &b, zero),
+        bottom: len_of(own(PADDING + 2), &b, zero),
+        left: len_of(own(PADDING + 3), &b, zero),
+    };
+    let side = |k: usize| -> Border {
+        let k = k.min(3);
+        let style = match own(BORDER_STYLE + k) {
+            Spec::Border(s) => s,
+            _ => BorderStyle::None,
+        };
+        let w = match own(BORDER_WIDTH + k) {
+            Spec::Length(x, u) => to_px(x, u, &b),
+            _ => 3 * 64,
+        };
+        let visible = style != BorderStyle::None && style != BorderStyle::Hidden;
+        Border { width: if visible { snap(w) } else { 0 }, style, color: col(own(BORDER_COLOR + k), v.color) }
+    };
+    v.border_top = side(0);
+    v.border_right = side(1);
+    v.border_bottom = side(2);
+    v.border_left = side(3);
+    v.width = len_of(own(WIDTH), &b, Len::Auto);
+    v.height = len_of(own(HEIGHT), &b, Len::Auto);
+    v.min_width = len_of(own(MIN_WIDTH), &b, Len::Auto);
+    v.min_height = len_of(own(MIN_HEIGHT), &b, Len::Auto);
+    v.max_width = len_of(own(MAX_WIDTH), &b, Len::Unlimited);
+    v.max_height = len_of(own(MAX_HEIGHT), &b, Len::Unlimited);
+    v.border_box = match own(BOX_SIZING) {
+        Spec::BorderBox(x) => x,
+        _ => false,
+    };
+    let sp = spec(SPACING);
+    v.spacing = match source(sp, SPACING) {
+        From::Parent => parent.spacing,
+        From::Init => 0,
+        From::Own => match sp {
+            Spec::Length(x, u) => to_px(x, u, &b).max(0),
+            _ => 0,
+        },
+    };
+    let va = spec(VERTICAL_ALIGN);
+    v.valign = match va {
+        Spec::VAlign(a) => a,
+        Spec::Inherit => parent.valign,
+        _ => VAlign::Baseline,
+    };
+    v
+}
+
+/// The computed box properties of every node under `root`, indexed by node, from the
+/// user-agent style sheet, the presentational attributes, the author style sheets `sheets` (in
+/// order) and the `style` attributes, for a viewport `vw` × `vh` pixels. A node that is not an
+/// element gets its parent's inherited values.
+pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> Vec<Visual> {
+    let n = dom.len().min(16_777_216);
+    let t = tree(dom, root);
+    let quirks = dom.quirks == Quirks::Quirks;
+    let mut c = Cascade { wins: Vec::new() };
+    let mut styles: Vec<Visual> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        let mut k: usize = 0;
+        while k < PROPS {
+            c.wins.push(None);
+            k += 1;
+        }
+        styles.push(initial());
+        i += 1;
+    }
+    apply_sheet(dom, &t, ua::UA, true, false, &mut c);
+    for &e in t.order.as_slice() {
+        for &(p, s) in hints(dom, e).as_slice() {
+            c.offer(e, p, Win { rank: rank(false, false, 0), spec: s });
+        }
+    }
+    for css in sheets {
+        apply_sheet(dom, &t, css.as_slice(), false, quirks, &mut c);
+    }
+    for &e in t.order.as_slice() {
+        if let Some(css) = dom.attribute(e, b"style") {
+            for &(p, s, important) in settings(style_attribute(css).as_slice(), quirks).as_slice() {
+                c.offer(e, p, Win { rank: rank(false, important, STYLE_ATTRIBUTE), spec: s });
+            }
+        }
+    }
+    let vw64 = vw.max(0).min(1 << 20) * 64;
+    let vh64 = vh.max(0).min(1 << 20) * 64;
+    let mut root_size = MEDIUM;
+    let mut first = true;
+    for &e in t.order.as_slice() {
+        let parent = match dom.parent(e) {
+            Some(p) => {
+                if p < styles.len() && dom.element(p).is_some() { styles[p] } else { initial() }
+            }
+            None => initial(),
+        };
+        let v = if dom.element(e).is_some() {
+            let v = resolve(&c, e, &parent, root_size, vw64, vh64);
+            if first {
+                root_size = v.font_size;
+                first = false;
+            }
+            v
+        } else {
+            let mut v = initial();
+            v.color = parent.color;
+            v.font_size = parent.font_size;
+            v.keyword = parent.keyword;
+            v.family = parent.family;
+            v.mono_generic = parent.mono_generic;
+            v.line_height = parent.line_height;
+            v.spacing = parent.spacing;
+            v
+        };
+        if e < styles.len() {
+            styles[e] = v;
+        }
+    }
+    styles
+}

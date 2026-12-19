@@ -1,0 +1,458 @@
+//! Parsing property values into specified values: numbers in millionths, lengths with their
+//! units, percentages and colors. Nothing here depends on the element: relative units are
+//! resolved later, when values are computed.
+
+use css::syntax::Tok;
+use css::parse::lower;
+use crate::colors::named;
+
+/// A million: numbers are kept as integers in millionths.
+pub const MICRO: i64 = 1_000_000;
+/// The largest magnitude a number is kept at (in millionths): 10^15, so a billion pixels.
+const LIMIT: i64 = 1_000_000_000_000_000;
+
+/// The units a length is resolved against when it is computed.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Unit {
+    /// Absolute units, already converted to pixels.
+    Px,
+    Em,
+    Rem,
+    Ex,
+    Ch,
+    Vw,
+    Vh,
+    Vmin,
+    Vmax,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Family {
+    Serif,
+    Sans,
+    Mono,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum BorderStyle {
+    None,
+    Hidden,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum VAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+}
+
+/// A specified value, as the cascade keeps it.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Spec {
+    Inherit,
+    Initial,
+    Unset,
+    Auto,
+    NoneValue,
+    Normal,
+    /// A length in millionths of its unit.
+    Length(i64, Unit),
+    /// A percentage, in millionths of a percent.
+    Percent(i64),
+    /// A plain number, in millionths.
+    Number(i64),
+    Color(u32),
+    CurrentColor,
+    Family(Family),
+    Border(BorderStyle),
+    Larger,
+    Smaller,
+    BorderBox(bool),
+    VAlign(VAlign),
+    /// `monospace` itself, which also makes a keyword font size smaller (13px for medium).
+    MonoGeneric,
+}
+
+/// A number's text (as the tokenizer leaves it) in millionths: an optional sign, digits, and a
+/// fraction of up to six places (more are cut off). An exponent is not understood.
+pub fn number(s: &[u8]) -> Option<i64> {
+    let mut neg = false;
+    let mut whole: i64 = 0;
+    let mut frac: i64 = 0;
+    let mut places: usize = 0;
+    let mut digits = false;
+    // 0: at the start, 1: in the whole part, 2: in the fraction.
+    let mut state: u32 = 0;
+    for &c in s {
+        if c >= b'0' && c <= b'9' {
+            let d = (c as i64) - 48;
+            if state == 2 {
+                if places < 6 {
+                    frac = frac.saturating_mul(10).saturating_add(d);
+                    places += 1;
+                }
+            } else {
+                whole = whole.saturating_mul(10).saturating_add(d).min(LIMIT);
+                state = 1;
+            }
+            digits = true;
+        } else if state == 0 && !digits && (c == b'-' || c == b'+') {
+            neg = c == b'-';
+            state = 1;
+        } else if c == b'.' && state != 2 {
+            state = 2;
+        } else {
+            return None;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    while places < 6 {
+        frac = frac.saturating_mul(10);
+        places += 1;
+    }
+    let v = whole.saturating_mul(MICRO).saturating_add(frac).min(LIMIT);
+    Some(if neg { 0i64.saturating_sub(v) } else { v })
+}
+
+/// A length with unit `unit` (lowercase), in millionths: absolute units become pixels.
+fn with_unit(v: i64, unit: &[u8]) -> Option<Spec> {
+    let px = |n: i64, d: i64| Spec::Length((v / d).saturating_mul(n).max(-LIMIT).min(LIMIT), Unit::Px);
+    match unit {
+        b"px" => Some(Spec::Length(v, Unit::Px)),
+        b"pt" => Some(px(4, 3)),
+        b"pc" => Some(px(16, 1)),
+        b"in" => Some(px(96, 1)),
+        b"cm" => Some(Spec::Length((v / 254).saturating_mul(9600).max(-LIMIT).min(LIMIT), Unit::Px)),
+        b"mm" => Some(Spec::Length((v / 254).saturating_mul(960).max(-LIMIT).min(LIMIT), Unit::Px)),
+        b"q" => Some(Spec::Length((v / 254).saturating_mul(240).max(-LIMIT).min(LIMIT), Unit::Px)),
+        b"em" => Some(Spec::Length(v, Unit::Em)),
+        b"rem" => Some(Spec::Length(v, Unit::Rem)),
+        b"ex" => Some(Spec::Length(v, Unit::Ex)),
+        b"ch" => Some(Spec::Length(v, Unit::Ch)),
+        b"vw" => Some(Spec::Length(v, Unit::Vw)),
+        b"vh" => Some(Spec::Length(v, Unit::Vh)),
+        b"vmin" => Some(Spec::Length(v, Unit::Vmin)),
+        b"vmax" => Some(Spec::Length(v, Unit::Vmax)),
+        _ => None,
+    }
+}
+
+/// A length or a percentage. A unitless 0 is a length; in quirks mode any unitless number is a
+/// length in pixels.
+pub fn length(t: &Tok, quirks: bool) -> Option<Spec> {
+    match t {
+        Tok::Dimension(n, u) => with_unit(number(n.as_slice())?, lower(u.as_slice()).as_slice()),
+        Tok::Percentage(n) => Some(Spec::Percent(number(n.as_slice())?)),
+        Tok::Number(n) => {
+            let v = number(n.as_slice())?;
+            if v == 0 || quirks { Some(Spec::Length(v, Unit::Px)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// The value's tokens split at top-level whitespace and commas: its components. A function's
+/// tokens stay together with it.
+pub fn components(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Whitespace => {
+                if depth == 0 {
+                    if cur.len() > 0 {
+                        out.push(cur);
+                        cur = Vec::new();
+                    }
+                    continue;
+                }
+            }
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    if cur.len() > 0 {
+        out.push(cur);
+    }
+    out
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u32)
+    } else if c >= b'a' && c <= b'f' {
+        Some((c - b'a') as u32 + 10)
+    } else if c >= b'A' && c <= b'F' {
+        Some((c - b'A') as u32 + 10)
+    } else {
+        None
+    }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, as `0xAARRGGBB`.
+pub fn hex_color(h: &[u8]) -> Option<u32> {
+    let mut d: Vec<u32> = Vec::new();
+    for &c in h {
+        d.push(hex_digit(c)?);
+    }
+    let g = |i: usize| if i < d.len() { d[i].min(15) } else { 0 };
+    match d.len() {
+        3 => Some(0xff000000 | (g(0) * 17) << 16 | (g(1) * 17) << 8 | g(2) * 17),
+        4 => Some((g(3) * 17) << 24 | (g(0) * 17) << 16 | (g(1) * 17) << 8 | g(2) * 17),
+        6 => Some(0xff000000 | (g(0) * 16 + g(1)) << 16 | (g(2) * 16 + g(3)) << 8 | (g(4) * 16 + g(5))),
+        8 => Some((g(6) * 16 + g(7)) << 24 | (g(0) * 16 + g(1)) << 16 | (g(2) * 16 + g(3)) << 8 | (g(4) * 16 + g(5))),
+        _ => None,
+    }
+}
+
+/// A number in millionths, clamped to `0..=max` and scaled to `0..=255`, rounded.
+fn channel(v: i64, max: i64) -> u32 {
+    let max = max.min(1_000_000_000_000);
+    if max <= 0 {
+        return 0;
+    }
+    let v = v.max(0).min(max);
+    (v.saturating_mul(255).saturating_add(max / 2) / max).max(0).min(255) as u32
+}
+
+/// The numeric arguments of a color function: numbers and percentages, in millionths (a
+/// percentage keeps its own scale: 100% is 100 000 000), skipping commas, slashes and
+/// whitespace.
+fn arguments(v: &[Tok]) -> Option<Vec<(i64, bool)>> {
+    let mut out = Vec::new();
+    for t in v {
+        match t {
+            Tok::Number(n) => out.push((number(n.as_slice())?, false)),
+            Tok::Percentage(n) => out.push((number(n.as_slice())?, true)),
+            Tok::Dimension(n, u) => {
+                // An angle for hsl(): degrees only.
+                if lower(u.as_slice()).as_slice() != b"deg" {
+                    return None;
+                }
+                out.push((number(n.as_slice())?, false));
+            }
+            Tok::Whitespace | Tok::Comma | Tok::Delim(b'/') => {}
+            Tok::Ident(w) => {
+                if lower(w.as_slice()).as_slice() != b"none" {
+                    return None;
+                }
+                out.push((0, false));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn alpha_of(a: Option<(i64, bool)>) -> u32 {
+    match a {
+        Some((v, true)) => channel(v, 100 * MICRO),
+        Some((v, false)) => channel(v, MICRO),
+        None => 255,
+    }
+}
+
+/// One RGB channel of an HSL color, from the hue `hh` shifted for the channel.
+fn hue_part(t1: i64, t2: i64, hh: i64) -> u32 {
+    let t1 = t1.max(-4 * MICRO).min(4 * MICRO);
+    let t2 = t2.max(-4 * MICRO).min(4 * MICRO);
+    let hh = hh.max(-1000 * MICRO).min(1000 * MICRO);
+    let hh = ((hh % (360 * MICRO)) + 360 * MICRO) % (360 * MICRO);
+    let v = if hh < 60 * MICRO {
+        t1 + (t2 - t1).saturating_mul(hh) / (60 * MICRO)
+    } else if hh < 180 * MICRO {
+        t2
+    } else if hh < 240 * MICRO {
+        t1 + (t2 - t1).saturating_mul(240 * MICRO - hh) / (60 * MICRO)
+    } else {
+        t1
+    };
+    channel(v, MICRO)
+}
+
+/// A hue (degrees, in millionths) and saturation and lightness (0 to 1, in millionths) as RGB.
+fn hsl(h: i64, s: i64, l: i64) -> u32 {
+    let h = ((h % (360 * MICRO)) + 360 * MICRO) % (360 * MICRO);
+    let s = s.max(0).min(MICRO);
+    let l = l.max(0).min(MICRO);
+    let t2 = if l <= MICRO / 2 { l * (MICRO + s) / MICRO } else { l + s - l * s / MICRO };
+    let t1 = 2 * l - t2;
+    let r = hue_part(t1, t2, h + 120 * MICRO);
+    let g = hue_part(t1, t2, h);
+    let b = hue_part(t1, t2, h - 120 * MICRO);
+    (r << 16) | (g << 8) | b
+}
+
+/// A color component, as `Spec::Color` or `Spec::CurrentColor`.
+pub fn color(t: &[Tok]) -> Option<Spec> {
+    if t.len() == 0 {
+        return None;
+    }
+    match &t[0] {
+        Tok::Hash(h, _) => {
+            if t.len() == 1 { Some(Spec::Color(hex_color(h.as_slice())?)) } else { None }
+        }
+        Tok::Ident(w) => {
+            if t.len() != 1 {
+                return None;
+            }
+            let w = lower(w.as_slice());
+            if w.as_slice() == b"currentcolor" {
+                return Some(Spec::CurrentColor);
+            }
+            if w.as_slice() == b"transparent" {
+                return Some(Spec::Color(0));
+            }
+            Some(Spec::Color(named(w.as_slice())?))
+        }
+        Tok::Function(f) => {
+            let f = lower(f.as_slice());
+            let end = if t.len() > 1 { t.len() - 1 } else { 1 };
+            match &t[t.len() - 1] {
+                Tok::CloseParen => {}
+                _ => return None,
+            }
+            let args = arguments(&t[1..end])?;
+            if args.len() < 3 || args.len() > 4 {
+                return None;
+            }
+            let a = alpha_of(if args.len() == 4 { Some(args[3]) } else { None });
+            let f = f.as_slice();
+            if f == b"rgb" || f == b"rgba" {
+                let c = |x: (i64, bool)| if x.1 { channel(x.0, 100 * MICRO) } else { channel(x.0, 255 * MICRO) };
+                Some(Spec::Color(a << 24 | c(args[0]) << 16 | c(args[1]) << 8 | c(args[2])))
+            } else if f == b"hsl" || f == b"hsla" {
+                let pct = |x: (i64, bool)| if x.1 { x.0 / 100 } else { x.0 / 100 };
+                Some(Spec::Color(a << 24 | hsl(args[0].0, pct(args[1]), pct(args[2]))))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A component that is a single identifier, lowercase.
+pub fn ident(t: &[Tok]) -> Option<Vec<u8>> {
+    if t.len() != 1 {
+        return None;
+    }
+    match &t[0] {
+        Tok::Ident(w) => Some(lower(w.as_slice())),
+        _ => None,
+    }
+}
+
+pub fn border_style(w: &[u8]) -> Option<BorderStyle> {
+    match w {
+        b"none" => Some(BorderStyle::None),
+        b"hidden" => Some(BorderStyle::Hidden),
+        b"solid" => Some(BorderStyle::Solid),
+        b"dashed" => Some(BorderStyle::Dashed),
+        b"dotted" => Some(BorderStyle::Dotted),
+        b"double" => Some(BorderStyle::Double),
+        b"groove" => Some(BorderStyle::Groove),
+        b"ridge" => Some(BorderStyle::Ridge),
+        b"inset" => Some(BorderStyle::Inset),
+        b"outset" => Some(BorderStyle::Outset),
+        _ => None,
+    }
+}
+
+/// A border width: a non-negative length, or `thin`, `medium` or `thick`.
+pub fn border_width(t: &[Tok], quirks: bool) -> Option<Spec> {
+    if let Some(w) = ident(t) {
+        return match w.as_slice() {
+            b"thin" => Some(Spec::Length(MICRO, Unit::Px)),
+            b"medium" => Some(Spec::Length(3 * MICRO, Unit::Px)),
+            b"thick" => Some(Spec::Length(5 * MICRO, Unit::Px)),
+            _ => None,
+        };
+    }
+    if t.len() != 1 {
+        return None;
+    }
+    match length(&t[0], quirks)? {
+        Spec::Length(v, u) => {
+            if v >= 0 { Some(Spec::Length(v, u)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// A font family list: the first family this browser has, by name or generic family.
+pub fn family(v: &[Tok]) -> Option<Spec> {
+    let mut name: Vec<u8> = Vec::new();
+    for t in v {
+        match t {
+            Tok::Comma => {
+                if let Some(s) = family_spec(name.as_slice()) {
+                    return Some(s);
+                }
+                name = Vec::new();
+            }
+            Tok::Ident(w) => {
+                if name.len() > 0 {
+                    name.push(b' ');
+                }
+                name.extend_from_slice(lower(w.as_slice()).as_slice());
+            }
+            Tok::Str(s) => name.extend_from_slice(lower(s.as_slice()).as_slice()),
+            _ => {}
+        }
+    }
+    family_spec(name.as_slice())
+}
+
+fn family_spec(name: &[u8]) -> Option<Spec> {
+    if name == b"monospace" {
+        return Some(Spec::MonoGeneric);
+    }
+    Some(Spec::Family(family_name(name)?))
+}
+
+fn family_name(n: &[u8]) -> Option<Family> {
+    match n {
+        b"serif" | b"dejavu serif" | b"times" | b"times new roman" | b"georgia" | b"liberation serif"
+        | b"cambria" | b"garamond" | b"palatino" | b"book antiqua" | b"ui-serif" => Some(Family::Serif),
+        b"sans-serif" | b"dejavu sans" | b"arial" | b"helvetica" | b"helvetica neue" | b"verdana"
+        | b"tahoma" | b"geneva" | b"liberation sans" | b"segoe ui" | b"roboto" | b"system-ui"
+        | b"-apple-system" | b"blinkmacsystemfont" | b"ui-sans-serif" | b"open sans" | b"lucida grande"
+        | b"trebuchet ms" | b"calibri" | b"noto sans" | b"ubuntu" | b"inter" => Some(Family::Sans),
+        b"monospace" | b"dejavu sans mono" | b"courier" | b"courier new" | b"consolas" | b"menlo"
+        | b"monaco" | b"liberation mono" | b"ui-monospace" | b"sfmono-regular" | b"lucida console" => Some(Family::Mono),
+        _ => None,
+    }
+}
+
+pub fn valign(w: &[u8]) -> Option<VAlign> {
+    match w {
+        b"baseline" => Some(VAlign::Baseline),
+        b"top" => Some(VAlign::Top),
+        b"middle" => Some(VAlign::Middle),
+        b"bottom" => Some(VAlign::Bottom),
+        b"sub" => Some(VAlign::Sub),
+        b"super" => Some(VAlign::Super),
+        b"text-top" => Some(VAlign::TextTop),
+        b"text-bottom" => Some(VAlign::TextBottom),
+        _ => None,
+    }
+}
