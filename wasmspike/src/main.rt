@@ -1,0 +1,850 @@
+//! `wasmspike < module.wasm` runs the module's exported function `run`, which takes nothing and
+//! returns an i32 or nothing, and prints its result and the number of instructions it ran.
+//!
+//! This is W0 of JS_PLAN.md: a spike, to measure what a verified interpreter costs, not the
+//! interpreter itself. It knows one function, i32 values, the structured control instructions, the
+//! i32 arithmetic, and i32 loads and stores; anything else, it refuses. It is proved never to panic,
+//! and to stop: every instruction spends one unit of fuel.
+
+#![never_panics]
+
+ghost { from Rattle.cli.specs.Filter use Exits, OnCourse };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+
+fn main() -> u8
+    always io { Own (OnCourse specs.Anything) io.log }
+    ensures io { Exits (λ input output. (result ≡ 0) × specs.Anything input output) (all_calls io.log) result }
+{
+    let Some(input) = cli::read_input() else {
+        return cli::CALL_FAILED
+    };
+    cli::write_output(&run(&input))
+}
+
+const NONE: u32 = 0xffff_ffff;
+const FUEL: u64 = 100_000_000_000;
+const STACK: usize = 4096;
+const PAGE: usize = 65536;
+
+// Instructions, as the decoder lays them out: three words each, the operation and two operands.
+const OP_TRAP: u32 = 0;
+const OP_BR: u32 = 1;
+const OP_BR_IF: u32 = 2;
+const OP_IF: u32 = 3;
+const OP_RETURN: u32 = 4;
+const OP_DROP: u32 = 5;
+const OP_SELECT: u32 = 6;
+const OP_GET: u32 = 7;
+const OP_SET: u32 = 8;
+const OP_TEE: u32 = 9;
+const OP_CONST: u32 = 10;
+const OP_LOAD: u32 = 11;
+const OP_STORE: u32 = 12;
+const OP_EQZ: u32 = 13;
+// The binary operations keep their Wasm opcodes, 0x46 to 0x78.
+
+#[derive(Clone, Copy, Drop)]
+struct Leb {
+    value: u64,
+    next: usize,
+}
+
+/// An unsigned LEB128 number of at most five bytes, at `pos`.
+#[total]
+fn uleb(b: &[u8], pos: usize) -> Option<Leb> {
+    let mut value: u64 = 0;
+    let mut shift: u64 = 0;
+    let mut i = pos;
+    while i < b.len() && shift < 35 {
+        let c = b[i];
+        value = value | (((c % 128) as u64) << shift);
+        i += 1;
+        if c < 128 {
+            return Some(Leb { value, next: i });
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Num {
+    value: u32,
+    next: usize,
+}
+
+/// A u32, as an unsigned LEB128 number.
+#[total]
+fn leb32(b: &[u8], pos: usize) -> Option<Num> {
+    let r = uleb(b, pos)?;
+    if r.value > 0xffff_ffff {
+        return None;
+    }
+    Some(Num { value: r.value as u32, next: r.next })
+}
+
+/// An i32 as a signed LEB128 number, its bits in the low 32 bits of the value.
+#[total]
+fn sleb32(b: &[u8], pos: usize) -> Option<Num> {
+    let mut value: u64 = 0;
+    let mut shift: u64 = 0;
+    let mut i = pos;
+    while i < b.len() && shift < 35 {
+        let c = b[i];
+        value = value | (((c % 128) as u64) << shift);
+        i += 1;
+        shift += 7;
+        if c < 128 {
+            if c >= 64 && shift < 64 {
+                value = value | (0xffff_ffff_ffff_ffff << shift);
+            }
+            let low = value % 0x1_0000_0000;
+            if low > 0xffff_ffff {
+                return None;
+            }
+            return Some(Num { value: low as u32, next: i });
+        }
+    }
+    None
+}
+
+#[derive(Drop)]
+struct Module {
+    code: Vec<u32>,
+    locals: usize,
+    result: bool,
+    pages: usize,
+}
+
+/// The module, if it has no imports, `run` is a function of no parameters, and the decoder knows
+/// every instruction in it.
+#[total]
+fn decode(b: &[u8]) -> Option<Module> {
+    if b.len() < 8 || b[0] != 0 || b[1] != 0x61 || b[2] != 0x73 || b[3] != 0x6d {
+        return None;
+    }
+    // Per type: 0 for no parameters and no result, 1 for no parameters and an i32, 2 for others.
+    let mut types: Vec<u8> = Vec::new();
+    let mut funcs: Vec<u32> = Vec::new();
+    let mut run: u32 = NONE;
+    let mut pages: usize = 0;
+    let mut body: usize = 0;
+    let mut body_end: usize = 0;
+    let mut pos: usize = 8;
+    while pos < b.len() {
+        let id = b[pos];
+        let size = leb32(b, pos + 1)?;
+        let start = size.next;
+        if start > b.len() || size.value as usize > b.len() - start {
+            return None;
+        }
+        let end = start + size.value as usize;
+        if id == 1 {
+            types = function_types(&b[start..end])?;
+        } else if id == 2 {
+            return None;
+        } else if id == 3 {
+            funcs = indices(&b[start..end])?;
+        } else if id == 5 {
+            pages = memory(&b[start..end])?;
+        } else if id == 7 {
+            run = export_run(&b[start..end])?;
+        } else if id == 10 {
+            let found = body_of(&b[start..end], run)?;
+            if found.start > found.end || found.end > end - start {
+                return None;
+            }
+            body = start + found.start;
+            body_end = start + found.end;
+        }
+        if end <= pos {
+            return None;
+        }
+        pos = end;
+    }
+    let f = run as usize;
+    if f >= funcs.len() || body >= body_end || body_end > b.len() {
+        return None;
+    }
+    let t = funcs[f] as usize;
+    if t >= types.len() || types[t] > 1 {
+        return None;
+    }
+    let result = types[t] == 1;
+    let compiled = compile(&b[body..body_end], result)?;
+    Some(Module { code: compiled.code, locals: compiled.locals, result, pages })
+}
+
+#[total]
+fn function_types(s: &[u8]) -> Option<Vec<u8>> {
+    let count = leb32(s, 0)?;
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = count.next;
+    let mut k: u64 = 0;
+    while k < count.value as u64 && pos < s.len() && s.len() - pos > 2 {
+        if s[pos] != 0x60 {
+            return None;
+        }
+        let params = s[pos + 1];
+        let results = s[pos + 2];
+        let mut kind: u8 = 2;
+        let mut next = pos + 3;
+        if params == 0 && results == 0 {
+            kind = 0;
+        } else if params == 0 && results == 1 && next < s.len() {
+            if s[next] == 0x7f {
+                kind = 1;
+            }
+            next += 1;
+        } else {
+            // Not one `run` can have; skip it, if its types are each one byte.
+            let p = params as usize;
+            if p >= 128 || p > s.len() - next {
+                return None;
+            }
+            next = next + p;
+            if next >= s.len() || s[next] >= 128 || s[next] as usize >= s.len() - next {
+                return None;
+            }
+            next = next + 1 + s[next] as usize;
+        }
+        out.push(kind);
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+        k += 1;
+    }
+    if k < count.value as u64 {
+        return None;
+    }
+    Some(out)
+}
+
+#[total]
+fn indices(s: &[u8]) -> Option<Vec<u32>> {
+    let count = leb32(s, 0)?;
+    let mut out: Vec<u32> = Vec::new();
+    let mut pos = count.next;
+    let mut k: u64 = 0;
+    while k < count.value as u64 && pos < s.len() {
+        let x = leb32(s, pos)?;
+        out.push(x.value);
+        if x.next <= pos {
+            return None;
+        }
+        pos = x.next;
+        k += 1;
+    }
+    if k < count.value as u64 {
+        return None;
+    }
+    Some(out)
+}
+
+/// The first memory's initial pages, at most 256.
+#[total]
+fn memory(s: &[u8]) -> Option<usize> {
+    let count = leb32(s, 0)?;
+    if count.value == 0 {
+        return Some(0);
+    }
+    let pos = count.next;
+    if pos >= s.len() {
+        return None;
+    }
+    let min = leb32(s, pos + 1)?;
+    if min.value > 256 {
+        return None;
+    }
+    Some(min.value as usize)
+}
+
+/// The function index of the export `run`.
+#[total]
+fn export_run(s: &[u8]) -> Option<u32> {
+    let count = leb32(s, 0)?;
+    let mut pos = count.next;
+    let mut k: u64 = 0;
+    while k < count.value as u64 && pos < s.len() {
+        let len = leb32(s, pos)?;
+        let name = len.next;
+        if name > s.len() || len.value as usize >= s.len() - name {
+            return None;
+        }
+        let kind_at = name + len.value as usize;
+        let index = leb32(s, kind_at + 1)?;
+        if s[kind_at] == 0 && &s[name..kind_at] == b"run" {
+            return Some(index.value);
+        }
+        if index.next <= pos {
+            return None;
+        }
+        pos = index.next;
+        k += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+/// Where body `f` starts and ends, counting from the section's start.
+#[total]
+fn body_of(s: &[u8], f: u32) -> Option<Span> {
+    let count = leb32(s, 0)?;
+    let mut pos = count.next;
+    let mut k: u64 = 0;
+    while k < count.value as u64 && pos < s.len() {
+        let size = leb32(s, pos)?;
+        let start = size.next;
+        if start > s.len() || size.value as usize > s.len() - start {
+            return None;
+        }
+        let end = start + size.value as usize;
+        if k == f as u64 {
+            return Some(Span { start, end });
+        }
+        if end <= pos {
+            return None;
+        }
+        pos = end;
+        k += 1;
+    }
+    None
+}
+
+#[derive(Drop)]
+struct Compiled {
+    code: Vec<u32>,
+    locals: usize,
+}
+
+#[derive(Drop)]
+struct Control {
+    // 0 a block, 1 a loop, 2 an `if`, 3 the function.
+    kind: Vec<u8>,
+    height: Vec<usize>,
+    arity: Vec<u32>,
+    // A loop's start; for the others, the last branch to the end, each branch linking to the one
+    // before it through its first operand, until the end is known.
+    target: Vec<u32>,
+    // An `if` without an `else` yet: where its jump is.
+    jump: Vec<u32>,
+}
+
+#[total]
+fn emit(code: &mut Vec<u32>, op: u32, a: u32, b: u32) {
+    code.push(op);
+    code.push(a);
+    code.push(b);
+}
+
+#[total]
+fn here(code: &Vec<u32>) -> Option<u32> {
+    if code.len() >= 0x1000_0000 {
+        return None;
+    }
+    Some(code.len() as u32)
+}
+
+/// A branch's second operand: the label's height, and whether it carries a value.
+#[total]
+fn label(height: usize, arity: u32) -> Option<u32> {
+    if height >= STACK || arity > 1 {
+        return None;
+    }
+    Some(height as u32 * 2 + arity)
+}
+
+/// Points every branch in the chain from `link` at `to`.
+#[total]
+fn patch(code: &mut Vec<u32>, link: u32, to: u32) {
+    let n = code.len();
+    let mut l = link;
+    let mut guard = n;
+    while l != NONE && guard > 0 {
+        guard -= 1;
+        let at = l as usize + 1;
+        if at >= n || at >= code.len() {
+            return;
+        }
+        l = code[at];
+        code[at] = to;
+    }
+}
+
+/// The body's code, and how many locals it has; the function has no parameters.
+#[total]
+fn compile(s: &[u8], result: bool) -> Option<Compiled> {
+    let groups = leb32(s, 0)?;
+    let mut pos = groups.next;
+    let mut locals: u64 = 0;
+    let mut g: u64 = 0;
+    while g < groups.value as u64 && pos < s.len() {
+        let n = leb32(s, pos)?;
+        if n.next >= s.len() || s[n.next] != 0x7f {
+            return None;
+        }
+        locals = locals + n.value as u64;
+        if locals > 50000 {
+            return None;
+        }
+        if n.next + 1 <= pos {
+            return None;
+        }
+        pos = n.next + 1;
+        g += 1;
+    }
+    let mut code: Vec<u32> = Vec::new();
+    let mut c = Control { kind: Vec::new(), height: Vec::new(), arity: Vec::new(), target: Vec::new(), jump: Vec::new() };
+    c.kind.push(3);
+    c.height.push(0);
+    c.arity.push(if result { 1 } else { 0 });
+    c.target.push(NONE);
+    c.jump.push(NONE);
+    let mut h: usize = 0;
+    let mut dead = false;
+    while pos < s.len() {
+        let op = s[pos];
+        let mut next = pos + 1;
+        // How many values the instruction takes, and how many it gives.
+        let mut takes: usize = 0;
+        let mut gives: usize = 0;
+        if op == 0x00 {
+            emit(&mut code, OP_TRAP, 0, 0);
+            dead = true;
+        } else if op == 0x01 {
+        } else if op == 0x02 || op == 0x03 || op == 0x04 {
+            if next >= s.len() {
+                return None;
+            }
+            let bt = s[next];
+            next += 1;
+            let arity: u32 = if bt == 0x40 { 0 } else if bt == 0x7f { 1 } else { return None };
+            if op == 0x04 {
+                if h == 0 && !dead {
+                    return None;
+                }
+                if h > 0 {
+                    h -= 1;
+                }
+            }
+            let at = here(&code)?;
+            c.kind.push(op - 2);
+            c.height.push(h);
+            c.arity.push(arity);
+            c.target.push(if op == 0x03 { at } else { NONE });
+            if op == 0x04 {
+                c.jump.push(at);
+                emit(&mut code, OP_IF, NONE, 0);
+            } else {
+                c.jump.push(NONE);
+            }
+        } else if op == 0x05 || op == 0x0b {
+            let n = c.kind.len();
+            if n == 0 || n != c.height.len() || n != c.arity.len() || n != c.target.len() || n != c.jump.len() {
+                return None;
+            }
+            let f = n - 1;
+            if op == 0x05 {
+                if c.kind[f] != 2 || c.jump[f] == NONE {
+                    return None;
+                }
+                let at = here(&code)?;
+                let l = label(c.height[f], c.arity[f])?;
+                emit(&mut code, OP_BR, c.target[f], l);
+                c.target[f] = at;
+                let to = here(&code)?;
+                patch(&mut code, c.jump[f], to);
+                c.jump[f] = NONE;
+                h = c.height[f];
+                dead = false;
+            } else {
+                let to = here(&code)?;
+                if c.kind[f] == 2 && c.jump[f] != NONE {
+                    if c.arity[f] != 0 {
+                        return None;
+                    }
+                    patch(&mut code, c.jump[f], to);
+                }
+                if c.kind[f] != 1 {
+                    patch(&mut code, c.target[f], to);
+                }
+                if c.height[f] >= STACK || c.arity[f] > 1 {
+                    return None;
+                }
+                h = c.height[f] + c.arity[f] as usize;
+                dead = false;
+                if c.kind[f] == 3 {
+                    emit(&mut code, OP_RETURN, 0, 0);
+                    if next != s.len() {
+                        return None;
+                    }
+                    return Some(Compiled { code, locals: locals as usize });
+                }
+                c.kind.pop();
+                c.height.pop();
+                c.arity.pop();
+                c.target.pop();
+                c.jump.pop();
+            }
+        } else if op == 0x0c || op == 0x0d {
+            let d = leb32(s, next)?;
+            next = d.next;
+            let n = c.kind.len();
+            if d.value as usize >= n || n != c.height.len() || n != c.arity.len() || n != c.target.len() {
+                return None;
+            }
+            if op == 0x0d {
+                if h == 0 && !dead {
+                    return None;
+                }
+                if h > 0 {
+                    h -= 1;
+                }
+            }
+            let f = n - 1 - d.value as usize;
+            let arity = if c.kind[f] == 1 { 0 } else { c.arity[f] };
+            let l = label(c.height[f], arity)?;
+            if c.height[f] >= STACK || arity > 1 {
+                return None;
+            }
+            if (h < c.height[f] + arity as usize) && !dead {
+                return None;
+            }
+            let at = here(&code)?;
+            emit(&mut code, if op == 0x0c { OP_BR } else { OP_BR_IF }, c.target[f], l);
+            if c.kind[f] != 1 {
+                c.target[f] = at;
+            }
+            if op == 0x0c {
+                dead = true;
+            }
+        } else if op == 0x0f {
+            emit(&mut code, OP_RETURN, 0, 0);
+            dead = true;
+        } else if op == 0x1a {
+            emit(&mut code, OP_DROP, 0, 0);
+            takes = 1;
+        } else if op == 0x1b {
+            emit(&mut code, OP_SELECT, 0, 0);
+            takes = 3;
+            gives = 1;
+        } else if op == 0x20 || op == 0x21 || op == 0x22 {
+            let x = leb32(s, next)?;
+            next = x.next;
+            if x.value as u64 >= locals {
+                return None;
+            }
+            let o = if op == 0x20 { OP_GET } else if op == 0x21 { OP_SET } else { OP_TEE };
+            emit(&mut code, o, x.value, 0);
+            takes = if op == 0x20 { 0 } else { 1 };
+            gives = if op == 0x21 { 0 } else { 1 };
+        } else if op == 0x28 || op == 0x36 {
+            let align = leb32(s, next)?;
+            let offset = leb32(s, align.next)?;
+            next = offset.next;
+            emit(&mut code, if op == 0x28 { OP_LOAD } else { OP_STORE }, offset.value, 0);
+            takes = if op == 0x28 { 1 } else { 2 };
+            gives = if op == 0x28 { 1 } else { 0 };
+        } else if op == 0x41 {
+            let v = sleb32(s, next)?;
+            next = v.next;
+            emit(&mut code, OP_CONST, v.value, 0);
+            gives = 1;
+        } else if op == 0x45 {
+            emit(&mut code, OP_EQZ, 0, 0);
+            takes = 1;
+            gives = 1;
+        } else if (op >= 0x46 && op <= 0x4f) || (op >= 0x6a && op <= 0x6c) || (op >= 0x71 && op <= 0x78) {
+            emit(&mut code, op as u32, 0, 0);
+            takes = 2;
+            gives = 1;
+        } else {
+            return None;
+        }
+        if h < takes {
+            if !dead {
+                return None;
+            }
+            h = 0;
+        } else {
+            h -= takes;
+        }
+        if h >= STACK {
+            return None;
+        }
+        h = h + gives;
+        if h >= STACK {
+            return None;
+        }
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+    }
+    None
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Ran {
+    // 0 returned, 1 trapped, 2 ran out of fuel.
+    how: u8,
+    value: u32,
+    steps: u64,
+}
+
+#[total]
+fn zeros_u32(n: usize) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    v.resize(n, 0);
+    v
+}
+
+#[total]
+fn zeros_u8(n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    v.resize(n, 0);
+    v
+}
+
+#[total]
+fn flag(b: bool) -> u32 {
+    if b { 1 } else { 0 }
+}
+
+/// `op` on two i32s; `op` is one of the binary operations the decoder lets through.
+#[total]
+fn binary(op: u32, x: u32, y: u32) -> u32 {
+    let s = (y % 32) as u64;
+    if op == 0x6a {
+        x.wrapping_add(y)
+    } else if op == 0x6b {
+        x.wrapping_sub(y)
+    } else if op == 0x6c {
+        x.wrapping_mul(y)
+    } else if op == 0x71 {
+        x & y
+    } else if op == 0x72 {
+        x | y
+    } else if op == 0x73 {
+        x ^ y
+    } else if op == 0x74 {
+        x << s
+    } else if op == 0x75 {
+        if x >= 0x8000_0000 { !((!x) >> s) } else { x >> s }
+    } else if op == 0x76 {
+        x >> s
+    } else if op == 0x77 {
+        x.rotate_left(y % 32)
+    } else if op == 0x78 {
+        x.rotate_right(y % 32)
+    } else if op == 0x46 {
+        flag(x == y)
+    } else if op == 0x47 {
+        flag(x != y)
+    } else if op == 0x48 {
+        flag((x ^ 0x8000_0000) < (y ^ 0x8000_0000))
+    } else if op == 0x49 {
+        flag(x < y)
+    } else if op == 0x4a {
+        flag((x ^ 0x8000_0000) > (y ^ 0x8000_0000))
+    } else if op == 0x4b {
+        flag(x > y)
+    } else if op == 0x4c {
+        flag((x ^ 0x8000_0000) <= (y ^ 0x8000_0000))
+    } else if op == 0x4d {
+        flag(x <= y)
+    } else if op == 0x4e {
+        flag((x ^ 0x8000_0000) >= (y ^ 0x8000_0000))
+    } else {
+        flag(x >= y)
+    }
+}
+
+/// Runs the module's code for at most `fuel` instructions.
+#[total]
+fn exec(m: &Module, fuel: u64) -> Ran {
+    if m.pages > 256 {
+        return Ran { how: 1, value: 0, steps: 0 };
+    }
+    let code = m.code.as_slice();
+    let mut locals = zeros_u32(m.locals);
+    let mut stack = zeros_u32(STACK);
+    let mut mem = zeros_u8(m.pages * PAGE);
+    let nl = locals.len();
+    let ns = stack.len();
+    let nm = mem.len();
+    let mut sp: usize = 0;
+    let mut pc: usize = 0;
+    let mut left = fuel;
+    while left > 0 {
+        left -= 1;
+        if pc >= code.len() || code.len() - pc < 3 || sp > ns || ns != stack.len() || nl != locals.len() || nm != mem.len() {
+            return Ran { how: 1, value: 0, steps: fuel - left };
+        }
+        let op = code[pc];
+        let a = code[pc + 1];
+        let b = code[pc + 2];
+        pc += 3;
+        if op >= 0x46 {
+            if sp < 2 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            stack[sp - 2] = binary(op, stack[sp - 2], stack[sp - 1]);
+            sp -= 1;
+        } else if op == OP_GET {
+            let i = a as usize;
+            if i >= nl || sp >= ns {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            stack[sp] = locals[i];
+            sp += 1;
+        } else if op == OP_SET || op == OP_TEE {
+            let i = a as usize;
+            if i >= nl || sp == 0 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            locals[i] = stack[sp - 1];
+            if op == OP_SET {
+                sp -= 1;
+            }
+        } else if op == OP_CONST {
+            if sp >= ns {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            stack[sp] = a;
+            sp += 1;
+        } else if op == OP_BR || op == OP_BR_IF {
+            let mut taken = true;
+            if op == OP_BR_IF {
+                if sp == 0 {
+                    return Ran { how: 1, value: 0, steps: fuel - left };
+                }
+                sp -= 1;
+                taken = stack[sp] != 0;
+            }
+            if taken {
+                let height = (b / 2) as usize;
+                if height > sp {
+                    return Ran { how: 1, value: 0, steps: fuel - left };
+                }
+                if b % 2 == 1 {
+                    if sp == 0 || height >= ns {
+                        return Ran { how: 1, value: 0, steps: fuel - left };
+                    }
+                    stack[height] = stack[sp - 1];
+                    sp = height + 1;
+                } else {
+                    sp = height;
+                }
+                pc = a as usize;
+            }
+        } else if op == OP_IF {
+            if sp == 0 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            sp -= 1;
+            if stack[sp] == 0 {
+                pc = a as usize;
+            }
+        } else if op == OP_EQZ {
+            if sp == 0 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            stack[sp - 1] = flag(stack[sp - 1] == 0);
+        } else if op == OP_LOAD {
+            if sp == 0 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            let at = stack[sp - 1] as usize;
+            let off = a as usize;
+            if at > nm || off > nm - at || nm - at - off < 4 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            let e = at + off;
+            stack[sp - 1] = (mem[e] as u32) | ((mem[e + 1] as u32) << 8) | ((mem[e + 2] as u32) << 16) | ((mem[e + 3] as u32) << 24);
+        } else if op == OP_STORE {
+            if sp < 2 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            let v = stack[sp - 1];
+            let at = stack[sp - 2] as usize;
+            sp -= 2;
+            let off = a as usize;
+            if at > nm || off > nm - at || nm - at - off < 4 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            let e = at + off;
+            mem[e] = (v % 256) as u8;
+            mem[e + 1] = ((v >> 8) % 256) as u8;
+            mem[e + 2] = ((v >> 16) % 256) as u8;
+            mem[e + 3] = (v >> 24) as u8;
+        } else if op == OP_DROP {
+            if sp == 0 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            sp -= 1;
+        } else if op == OP_SELECT {
+            if sp < 3 {
+                return Ran { how: 1, value: 0, steps: fuel - left };
+            }
+            if stack[sp - 1] == 0 {
+                stack[sp - 3] = stack[sp - 2];
+            }
+            sp -= 2;
+        } else if op == OP_RETURN {
+            let value = if m.result && sp > 0 { stack[sp - 1] } else { 0 };
+            return Ran { how: 0, value, steps: fuel - left };
+        } else {
+            return Ran { how: 1, value: 0, steps: fuel - left };
+        }
+    }
+    Ran { how: 2, value: 0, steps: fuel }
+}
+
+#[total]
+fn push_decimal(out: &mut Vec<u8>, n: u64) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut x = n;
+    let mut k: usize = 0;
+    while k < 20 {
+        digits.push(b'0' + (x % 10) as u8);
+        x = x / 10;
+        k += 1;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut j = digits.len();
+    while j > 0 {
+        j -= 1;
+        out.push(digits[j]);
+    }
+}
+
+#[total]
+fn run(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let Some(m) = decode(input) else {
+        out.extend_from_slice(b"invalid or unsupported module\n");
+        return out;
+    };
+    let r = exec(&m, FUEL);
+    if r.how == 0 {
+        out.extend_from_slice(b"result ");
+        push_decimal(&mut out, r.value as u64);
+    } else if r.how == 1 {
+        out.extend_from_slice(b"trap");
+    } else {
+        out.extend_from_slice(b"out of fuel");
+    }
+    out.extend_from_slice(b"\nsteps ");
+    push_decimal(&mut out, r.steps);
+    out.push(b'\n');
+    out
+}

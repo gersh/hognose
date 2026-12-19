@@ -43,7 +43,45 @@ engine runs inside it.
   (`html5tok` against html5ever). A Wasm interpreter running QuickJS, an interpreter running an
   interpreter, will still be slow: a guess is 50–200× slower than native QuickJS. That's fine for
   the small scripts that build menus or fill in content, and too slow for heavy single-page apps.
-  W0 measures it before anything else depends on it.
+  W0 measured it (below).
+
+## W0 results
+
+- **QuickJS-ng builds for Wasm.**
+  - wasi-libc and the clang builtins were built from source, and QuickJS-ng was cross-compiled
+    with them. That makes a 1.2 MB `qjs` for `wasm32-wasip1`.
+  - Under wasmtime it runs scripts with arrays, JSON, floats, `Date` and regexps.
+  - It imports 25 WASI preview1 functions. W3 implements them. Most of them are file calls that
+    can just fail; it needs only args, clocks, `fd_write`, `random_get` and `proc_exit`.
+- **What W2 must implement.**
+  - The engine uses 145 distinct opcodes: the Wasm MVP, sign extension, and `memory.copy` and
+    `memory.fill`.
+  - It uses no SIMD, no saturating float-to-int instructions, and no multi-value results.
+  - It has a 592-entry function table (596 `call_indirect`s) and 1,568 functions, and starts with
+    35 pages of memory.
+  - Under 1% of its code is f64 or f32 instructions (a static count), so `MaybeNan` is needed but is rarely on the hot path.
+- **The interpreter's speed.**
+  - [wasmspike](wasmspike/README.md) is a verified spike: `#![never_panics]`, every loop with a
+    measure, and fuel. It covers one function of i32 code.
+  - It runs **4–5 ns per Wasm instruction**, untuned, with `-c opt`, and agrees exactly with
+    wasmtime on results and instruction counts.
+- **What that means for JavaScript.** wasmtime's fuel counts how many Wasm instructions QuickJS
+  executes, so the time for each workload can be projected at 5 ns per instruction:
+
+  | script | Wasm instructions | projected | native QuickJS |
+  |---|---|---|---|
+  | start up, run nothing | 2.1 M | 10 ms | 3 ms |
+  | build 2,000 element-like objects, filter, join HTML | 51 M | 0.25 s | |
+  | JSON round trip of 5,000 records | 152 M | 0.76 s | 13 ms (~60×) |
+  | regex replace over 40 KB | 159 M | 0.8 s | |
+  | `fib(25)`, recursive | 209 M | 1.0 s | 16 ms (~65×) |
+
+  Calls, `br_table` and i64 values were not in the spike, so the real per-instruction cost can be
+  higher. Tuning can bring it down: a `match` dispatch, fused instruction pairs such as
+  `local.get` with `i32.add`, and dropping stack checks the validator has already proved.
+- **Verdict.** Use the plan as written. That's about 60× native QuickJS, at the fast end of the
+  guess. A page's menu or content script runs in well under a second; heavy apps will be slow, as
+  the plan expected. Startup is cheap enough to run QuickJS fresh on each page.
 
 ## Phases
 
