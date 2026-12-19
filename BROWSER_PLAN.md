@@ -13,6 +13,28 @@ as agreed:
   (`display`, `visibility`, `white-space`, `list-style-type`, …). **No JavaScript**, so `noscript`
   content is shown.
 
+## Using it
+
+```bash
+bazel build //browse
+```
+
+```bash
+bazel-bin/browse/browse http://example.com/
+```
+
+On a terminal it is a pager: Enter for the next screen, a number to follow a link, `u` to go
+back, `g URL`, `/text`, `?` for the rest, `q` to quit. With output to a pipe, or `--dump`, it
+prints the page and its links. For `https:`, start the helper first (see `net/README.md`):
+
+```bash
+tools/https-helper.sh "$XDG_RUNTIME_DIR/hognose" &
+```
+
+```bash
+HOGNOSE_HELPER="$XDG_RUNTIME_DIR/hognose" bazel-bin/browse/browse https://en.wikipedia.org/wiki/Rattlesnake
+```
+
 ## Phases
 
 | Phase | What | Status |
@@ -21,7 +43,7 @@ as agreed:
 | B2 | CSS: syntax, selectors, cascade, UA stylesheet, `style` attributes | **done**: crate proved total; selector matching agrees with cssselect on 5590/5590 random cases; 29/29 cascade tests |
 | B3 | Layout to text: wrapping, blocks, lists, tables, links | **done**: crate proved total; 27/27 golden tests (30/30 after B4's fixes); 6000/6000 random documents on every layout property |
 | B4 | Networking: URLs, HTTP/1.1 (chunked, redirects), `file://`, `https://` via `curl` | **done**: `web` proved total, `net` and `browse` never panic; 969/987 WPT URL tests; 12,000/12,000 fuzzed responses agree with a model; 34/34 end-to-end HTTP tests |
-| B5 | Terminal UI: pager, follow numbered links, back | next |
+| B5 | Terminal UI: pager, follow numbered links, back | **done**: `ui` proved total, `browse` never panics; 28/28 pager tests, including one in a pseudo-terminal; 400 random sessions clean |
 
 ## The proof boundary
 
@@ -35,7 +57,8 @@ as agreed:
 | `net` (B4): `file:`, `http:` over TCP, redirects | yes | `never_panics`: no panic. I/O can't be total, since a socket can block; timeouts and a 32 MiB cap bound it |
 | `browse` (B4) | yes | `never_panics` |
 | `https://` helper: `tools/https-helper.sh` and `curl` (B4) | **no** | a separate process; what it sends back is untrusted bytes to the verified parser |
-| Terminal I/O (B5) | planned: `never_panics` | no panic |
+| `ui` (B5): the pager | yes | total |
+| Terminal I/O in `browse` (B5) | yes | `never_panics` |
 
 "Total" is about crashes and termination, not about matching the spec. Conformance comes from the
 tests (html5lib-tests for HTML).
@@ -121,3 +144,21 @@ tests (html5lib-tests for HTML).
   content and wrapping its caption one letter per line.
 - **Test binaries:** `urltest` (the WPT URL cases) and `httpdump` (prints a parsed response), both
   proved.
+
+## Design decisions in B5
+
+- **The pager is a pure state machine.** `ui` has no I/O. `step(session, command)` updates the
+  history, position, search and message, and returns what to do; `screen` draws. So the whole of
+  the interactive behaviour is proved total, and can be tested by feeding command lines. Only the
+  loop in `browse`, which reads lines, fetches and writes, is `never_panics`.
+- **Line mode, not raw mode.** Rattle's Linux layer offers `TCGETS` and `TIOCGWINSZ`, but not
+  `TCSETS`, so the browser can't put the terminal in raw mode. Commands are lines ended by
+  Enter, and an empty line is "next screen", which keeps paging to one key. This is the second
+  deviation from the plan caused by the standard library, after curl in B4.
+- **The terminal is found by asking it.** Standard input answering `TCGETS` means interactive
+  (or `--interactive` forces it). Standard output answering means clearing between screens. The
+  size comes from `TIOCGWINSZ`, else `LINES`/`COLUMNS`, else 24 × 80. A Linux wrapper's
+  precondition (`may_pass`) proves only for constant arguments, so the file descriptor is a
+  literal at each call.
+- **The dump stays.** With `--dump`, or when standard input is not a terminal, `browse` prints
+  the page as in B4, so the B4 tests and scripts are unchanged.

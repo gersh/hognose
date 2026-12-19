@@ -1,0 +1,586 @@
+//! The browser's pager: commands, history, scrolling, search and the screen, as a state machine
+//! with no I/O. `browse` reads a command line, calls `step`, does what the `Action` asks (fetching
+//! a page), and writes `screen`.
+//!
+//! The terminal stays in line mode: Rattle's standard library can read a terminal's settings
+//! (`TCGETS`) but not change them, so a command is a line, ended by Enter. An empty line shows the
+//! next screen.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use layout::line::{add, sanitize};
+use web::url::{Url, parse, serialize};
+
+/// The most pages kept in the history.
+pub const MAX_HISTORY: usize = 100;
+
+#[derive(Clone, Drop, PartialEq)]
+pub enum Command {
+    /// The next screen (an empty line, or `space`).
+    Next,
+    /// The previous screen (`b` or `-`).
+    Prev,
+    /// The top of the page (`t`).
+    Top,
+    /// The end of the page (`e`).
+    End,
+    /// Follow link N (a number).
+    Follow(usize),
+    /// The previous page in the history (`u`, `back` or `<`).
+    Back,
+    /// The next page in the history (`f`, `forward` or `>`).
+    Forward,
+    /// Go to a URL, which may be relative to this page (`g URL`).
+    Go(Vec<u8>),
+    /// Find text, from the line after the top (`/TEXT`).
+    Find(Vec<u8>),
+    /// Find the same text again (`n`, or `/` alone).
+    FindNext,
+    /// Fetch this page again (`r`).
+    Reload,
+    /// The page's list of links (`l`).
+    Links,
+    /// Show where this page is (`=`).
+    Where,
+    /// The commands (`?` or `h`).
+    Help,
+    /// Quit (`q`).
+    Quit,
+    /// A line that is no command.
+    Unknown,
+}
+
+fn is_space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+/// `s` without leading or trailing white space.
+pub fn trim(s: &[u8]) -> &[u8] {
+    let mut start: usize = 0;
+    while start < s.len() && is_space(s[start]) {
+        start += 1;
+    }
+    let mut end = s.len();
+    while end > start && is_space(s[end - 1]) {
+        end -= 1;
+    }
+    if start <= end && end <= s.len() { &s[start..end] } else { &s[s.len()..] }
+}
+
+/// A decimal number of at most 9 digits.
+fn number(s: &[u8]) -> Option<usize> {
+    if s.len() == 0 || s.len() > 9 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for &c in s {
+        if c < b'0' || c > b'9' || n > 100000000 {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as usize;
+    }
+    Some(n)
+}
+
+/// The command a line means.
+pub fn parse_command(line: &[u8]) -> Command {
+    let l = trim(line);
+    if l.len() == 0 {
+        return Command::Next;
+    }
+    if let Some(n) = number(l) {
+        return Command::Follow(n);
+    }
+    if l[0] == b'/' {
+        let text = trim(&l[1..]);
+        return if text.len() == 0 { Command::FindNext } else { Command::Find(text.to_vec()) };
+    }
+    if l.len() >= 2 && l[0] == b'g' && is_space(l[1]) {
+        return Command::Go(trim(&l[2..]).to_vec());
+    }
+    if l.len() >= 3 && &l[..2] == b"go" && is_space(l[2]) {
+        return Command::Go(trim(&l[3..]).to_vec());
+    }
+    match l {
+        b"b" | b"-" => Command::Prev,
+        b"t" | b"top" => Command::Top,
+        b"e" | b"end" => Command::End,
+        b"u" | b"back" | b"<" => Command::Back,
+        b"f" | b"forward" | b">" => Command::Forward,
+        b"n" => Command::FindNext,
+        b"r" | b"reload" => Command::Reload,
+        b"l" | b"links" => Command::Links,
+        b"=" => Command::Where,
+        b"?" | b"h" | b"help" => Command::Help,
+        b"q" | b"quit" | b"exit" => Command::Quit,
+        b"g" | b"go" => Command::Go(Vec::new()),
+        _ => Command::Unknown,
+    }
+}
+
+/// A page in the history, laid out.
+#[derive(Clone, Drop)]
+pub struct Page {
+    pub url: Url,
+    pub title: Vec<u8>,
+    /// The lines as they are shown (with ANSI attributes, if on).
+    pub lines: Vec<Vec<u8>>,
+    /// The same lines as plain text, for finding.
+    pub plain: Vec<Vec<u8>>,
+    /// Link N's absolute URL is `links[N - 1]`.
+    pub links: Vec<Vec<u8>>,
+    /// The line where the list of links starts (the length of `lines` if there is none).
+    pub references: usize,
+    /// The first line on the screen.
+    pub top: usize,
+}
+
+/// A page that only says something: for a URL that could not be fetched.
+pub fn message_page(url: &Url, message: &[u8]) -> Page {
+    let mut lines = Vec::new();
+    let mut l = b"Could not load ".to_vec();
+    l.extend_from_slice(sanitize(serialize(url, false).as_slice()).as_slice());
+    lines.push(l);
+    lines.push(Vec::new());
+    lines.push(sanitize(message));
+    let n = lines.len();
+    Page {
+        url: url.clone(),
+        title: b"Error".to_vec(),
+        lines: lines.clone(),
+        plain: lines,
+        links: Vec::new(),
+        references: n,
+        top: 0,
+    }
+}
+
+/// What `browse` must do after a step.
+#[derive(Clone, Drop)]
+pub enum Action {
+    /// Show the screen.
+    Show,
+    /// Fetch `Url` and show it as a new page (`replace` false) or in place of this one (a reload).
+    Load(Url, bool),
+    /// Quit.
+    Quit,
+}
+
+#[derive(Clone, Drop)]
+pub struct Session {
+    pub pages: Vec<Page>,
+    /// The page shown: an index into `pages`.
+    pub at: usize,
+    /// The screen's size.
+    pub rows: usize,
+    pub cols: usize,
+    /// The last text found.
+    pub find: Vec<u8>,
+    /// What the status line says once, instead of the page's title.
+    pub message: Vec<u8>,
+    /// Whether the next screen is the help.
+    pub help: bool,
+}
+
+pub fn new_session(rows: usize, cols: usize) -> Session {
+    Session {
+        pages: Vec::new(),
+        at: 0,
+        rows: if rows < 2 { 2 } else { rows },
+        cols: if cols < 10 { 10 } else { cols },
+        find: Vec::new(),
+        message: Vec::new(),
+        help: false,
+    }
+}
+
+/// The number of page lines on a screen: all rows but the status line.
+pub fn height(s: &Session) -> usize {
+    if s.rows > 1 { s.rows - 1 } else { 1 }
+}
+
+/// Shows `page` as the next page, dropping the pages that were ahead of this one.
+pub fn push(s: &mut Session, page: Page) {
+    let keep = if s.pages.len() == 0 { 0 } else { add(s.at, 1) };
+    while s.pages.len() > keep {
+        s.pages.pop();
+    }
+    if s.pages.len() >= MAX_HISTORY {
+        // Drop the oldest.
+        let mut kept = Vec::new();
+        let mut i: usize = 1;
+        while i < s.pages.len() {
+            kept.push(s.pages[i].clone());
+            i += 1;
+        }
+        s.pages = kept;
+    }
+    s.pages.push(page);
+    s.at = s.pages.len() - 1;
+}
+
+/// Puts `page` in place of the page shown (a reload), keeping the position if it still fits.
+pub fn replace(s: &mut Session, page: Page) {
+    if s.at < s.pages.len() {
+        let top = s.pages[s.at].top;
+        let mut p = page;
+        p.top = if top < p.lines.len() { top } else { 0 };
+        s.pages[s.at] = p;
+    } else {
+        push(s, page);
+    }
+}
+
+fn say(s: &mut Session, text: &[u8]) {
+    s.message = text.to_vec();
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+/// Whether `needle` occurs in `hay`, ignoring ASCII case.
+pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let last = hay.len() - needle.len();
+    let mut i: usize = 0;
+    while i <= last {
+        let mut k: usize = 0;
+        let mut same = true;
+        while k < needle.len() && i + k < hay.len() {
+            if lower(hay[i + k]) != lower(needle[k]) {
+                same = false;
+                break;
+            }
+            k += 1;
+        }
+        if same {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether two URLs are the same document: equal but for their fragments.
+fn same_document(a: &Url, b: &Url) -> bool {
+    serialize(a, true) == serialize(b, true)
+}
+
+/// Does one command, and says what `browse` must do next.
+pub fn step(s: &mut Session, c: Command) -> Action {
+    s.message = Vec::new();
+    s.help = false;
+    let h = height(s);
+    if s.at >= s.pages.len() {
+        return match c {
+            Command::Quit => Action::Quit,
+            _ => Action::Show,
+        };
+    }
+    let at = s.at;
+    let n = s.pages[at].lines.len();
+    let top = s.pages[at].top;
+    match c {
+        Command::Next => {
+            if add(top, h) < n {
+                s.pages[at].top = add(top, h);
+            } else {
+                say(s, b"(end of page)");
+            }
+        }
+        Command::Prev => {
+            s.pages[at].top = if top > h { top - h } else { 0 };
+            if top == 0 {
+                say(s, b"(top of page)");
+            }
+        }
+        Command::Top => s.pages[at].top = 0,
+        Command::End => s.pages[at].top = if n > h { n - h } else { 0 },
+        Command::Follow(k) => {
+            let links = s.pages[at].links.len();
+            if k == 0 || k > links {
+                let mut m = b"(no link ".to_vec();
+                push_number(&mut m, k);
+                m.extend_from_slice(b")");
+                say(s, m.as_slice());
+            } else {
+                let href = s.pages[at].links[k - 1].clone();
+                match parse(href.as_slice(), None) {
+                    Some(u) => {
+                        if same_document(&u, &s.pages[at].url) {
+                            say(s, b"(a link to this same page)");
+                        } else {
+                            return Action::Load(u, false);
+                        }
+                    }
+                    None => say(s, b"(that link's URL does not parse)"),
+                }
+            }
+        }
+        Command::Back => {
+            if at > 0 {
+                s.at = at - 1;
+            } else {
+                say(s, b"(no earlier page)");
+            }
+        }
+        Command::Forward => {
+            if add(at, 1) < s.pages.len() {
+                s.at = at + 1;
+            } else {
+                say(s, b"(no later page)");
+            }
+        }
+        Command::Go(text) => {
+            if text.len() == 0 {
+                say(s, b"(g needs a URL: g example.com)");
+            } else {
+                match go_url(text.as_slice(), &s.pages[at].url) {
+                    Some(u) => return Action::Load(u, false),
+                    None => say(s, b"(not a URL)"),
+                }
+            }
+        }
+        Command::Find(text) => {
+            s.find = text;
+            find(s);
+        }
+        Command::FindNext => {
+            if s.find.len() == 0 {
+                say(s, b"(nothing to find yet: /TEXT)");
+            } else {
+                find(s);
+            }
+        }
+        Command::Reload => {
+            let u = s.pages[at].url.clone();
+            return Action::Load(u, true);
+        }
+        Command::Links => {
+            let r = s.pages[at].references;
+            if r < n {
+                s.pages[at].top = r;
+            } else {
+                say(s, b"(this page has no links)");
+            }
+        }
+        Command::Where => {
+            let u = sanitize(serialize(&s.pages[at].url, false).as_slice());
+            say(s, u.as_slice());
+        }
+        Command::Help => s.help = true,
+        Command::Quit => return Action::Quit,
+        Command::Unknown => say(s, b"(unknown command: ? for help)"),
+    }
+    Action::Show
+}
+
+/// The URL that `g TEXT` means: TEXT resolved against the page, unless it has no scheme and
+/// looks like a host (`example.com/x`), which means `http:`. A path from `/` stays on this site.
+pub fn go_url(text: &[u8], base: &Url) -> Option<Url> {
+    if let Some(u) = parse(text, None) {
+        return Some(u);
+    }
+    if looks_like_file(text) {
+        return parse(text, Some(base));
+    }
+    let mut has_dot = false;
+    let mut has_slash_first = text.len() > 0 && (text[0] == b'/' || text[0] == b'.' || text[0] == b'#' || text[0] == b'?');
+    for &c in text {
+        if c == b'.' {
+            has_dot = true;
+        }
+    }
+    if has_dot && !has_slash_first {
+        let mut u = b"http://".to_vec();
+        u.extend_from_slice(text);
+        if let Some(v) = parse(u.as_slice(), None) {
+            return Some(v);
+        }
+        has_slash_first = true;
+    }
+    if has_slash_first || !has_dot {
+        return parse(text, Some(base));
+    }
+    None
+}
+
+/// Whether `text` ends in a document's extension (`page.html`), so is a relative URL and not a
+/// host name.
+fn looks_like_file(text: &[u8]) -> bool {
+    let mut end = text.len();
+    let mut i: usize = 0;
+    while i < text.len() {
+        if text[i] == b'?' || text[i] == b'#' {
+            end = i;
+            break;
+        }
+        i += 1;
+    }
+    let exts: [&[u8]; 7] = [b".html", b".htm", b".xhtml", b".txt", b".php", b".asp", b".css"];
+    for e in exts.as_slice() {
+        if end >= e.len() && end <= text.len() {
+            let tail = web::url::lowercase(&text[end - e.len()..end]);
+            if tail.as_slice() == *e {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Moves to the next line after the top that has `s.find`.
+fn find(s: &mut Session) {
+    let at = s.at;
+    if at >= s.pages.len() {
+        return;
+    }
+    let n = s.pages[at].plain.len();
+    let mut i = add(s.pages[at].top, 1);
+    while i < n {
+        if contains(s.pages[at].plain[i].as_slice(), s.find.as_slice()) {
+            s.pages[at].top = i;
+            return;
+        }
+        i += 1;
+    }
+    say(s, b"(not found below this line; t goes to the top)");
+}
+
+pub fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = Vec::new();
+    let mut m = n;
+    let mut budget: usize = 24;
+    while budget > 0 {
+        budget -= 1;
+        digits.push(b'0' + (m % 10) as u8);
+        m = m / 10;
+        if m == 0 {
+            break;
+        }
+    }
+    while digits.len() > 0 {
+        if let Some(d) = digits.pop() {
+            out.push(d);
+        }
+    }
+}
+
+/// `s` cut to at most `cols` columns, at a code point's start.
+fn fit(s: &[u8], cols: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut used: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c < 0x20 {
+            // No control character reaches the status line, not even a tab or newline.
+            i += 1;
+            continue;
+        }
+        // A continuation byte belongs to the code point before it.
+        if c < 0x80 || c >= 0xc0 {
+            if used >= cols {
+                break;
+            }
+            used += 1;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+const HELP: [&[u8]; 16] = [
+    b"Commands (type one, then Enter):",
+    b"",
+    b"  Enter     next screen          b       previous screen",
+    b"  t         top of the page      e       end of the page",
+    b"  NUMBER    follow link NUMBER   l       the list of links",
+    b"  u         back a page          f       forward a page",
+    b"  g URL     go to URL (relative URLs are from this page; example.com means http:)",
+    b"  /TEXT     find TEXT below      n       find it again",
+    b"  r         reload               =       show this page's URL",
+    b"  ?         this help            q       quit",
+    b"",
+    b"https: needs the helper: tools/https-helper.sh, with HOGNOSE_HELPER set.",
+    b"",
+    b"The terminal stays in line mode (Rattle cannot change a terminal's settings),",
+    b"so every command ends with Enter.",
+    b"",
+];
+
+/// The screen: a screenful of the page from its top line (or the help), then the status line,
+/// which is also the prompt. With `clear`, it starts by clearing the terminal and pads the page
+/// to the full height, so the status line stays at the bottom.
+pub fn screen(s: &Session, clear: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if clear {
+        out.extend_from_slice(b"\x1b[H\x1b[2J");
+    }
+    let h = height(s);
+    let mut shown: usize = 0;
+    let mut status = Vec::new();
+    if s.help {
+        for l in HELP.as_slice() {
+            if shown < h {
+                out.extend_from_slice(fit(l, s.cols).as_slice());
+                out.push(b'\n');
+                shown += 1;
+            }
+        }
+        status.extend_from_slice(b"-- help: Enter returns to the page");
+    } else if s.at < s.pages.len() {
+        let p = &s.pages[s.at];
+        let mut i = p.top;
+        while i < p.lines.len() && shown < h {
+            out.extend_from_slice(p.lines[i].as_slice());
+            if clear {
+                out.extend_from_slice(b"\x1b[0m");
+            }
+            out.push(b'\n');
+            shown += 1;
+            i += 1;
+        }
+        let text = if s.message.len() > 0 {
+            sanitize(s.message.as_slice())
+        } else if p.title.len() > 0 {
+            sanitize(p.title.as_slice())
+        } else {
+            b"(untitled)".to_vec()
+        };
+        let n = p.lines.len();
+        let seen = if add(p.top, h) < n { add(p.top, h) } else { n };
+        // The position and the keys always show; the text gets what room is left.
+        let mut tail = b" -- ".to_vec();
+        if n == 0 || seen >= n {
+            tail.extend_from_slice(b"end");
+        } else {
+            push_number(&mut tail, if seen < 1000000000000 { seen * 100 / n } else { 99 });
+            tail.extend_from_slice(b"%");
+        }
+        tail.extend_from_slice(b" -- ? help");
+        let used = add(tail.len(), 6);
+        let room = if s.cols > used { s.cols - used } else { 1 };
+        status.extend_from_slice(b"-- ");
+        status.extend_from_slice(fit(text.as_slice(), room).as_slice());
+        status.extend_from_slice(tail.as_slice());
+    }
+    if clear {
+        while shown < h {
+            out.push(b'\n');
+            shown += 1;
+        }
+    }
+    let cols = if s.cols > 3 { s.cols - 3 } else { s.cols };
+    out.extend_from_slice(fit(status.as_slice(), cols).as_slice());
+    out.extend_from_slice(b" > ");
+    out
+}

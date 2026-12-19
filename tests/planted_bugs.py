@@ -52,6 +52,16 @@ BUGS = [
      "{ &h[1..h.len() - 1] }",
      "{ &h[2..h.len() - 1] }",
      "//net"),
+    ("the pager follows link N + 1 of N links (one past the list)",
+     "ui/src/lib.rt",
+     "if k == 0 || k > links {",
+     "if k == 0 || k > links + 1 {",
+     "//ui"),
+    ("finding text never moves to the next line (an infinite loop)",
+     "ui/src/lib.rt",
+     "            return;\n        }\n        i += 1;\n    }\n    say(s, b\"(not found",
+     "            return;\n        }\n        i += 0;\n    }\n    say(s, b\"(not found",
+     "//ui"),
 ]
 
 

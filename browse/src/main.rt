@@ -1,11 +1,18 @@
-//! `browse [--width N] [--ansi] [--helper DIR] URL` fetches a page (`http:`, `file:`, or `https:`
-//! through the helper), with its linked style sheets, lays it out in N columns (80 by default),
-//! and prints it, then its links as absolute URLs. An argument that is not a URL is taken as a
-//! path if it starts with `/`, and otherwise as a host name for `http:`. The helper's directory
-//! is `--helper DIR`, or else the environment variable `HOGNOSE_HELPER`.
+//! `browse [--width N] [--ansi] [--helper DIR] [--dump | --interactive] [--plain] URL` fetches a
+//! page (`http:`, `file:`, or `https:` through the helper), with its linked style sheets, and lays
+//! it out in N columns.
 //!
-//! The exit status is 0 for a page shown, 1 for a page that could not be fetched, and 2 for bad
-//! arguments.
+//! With standard input a terminal, or with `--interactive`, it is a pager (`ui`): it shows a
+//! screen at a time, reads a command line, and follows links, goes back, finds text… With
+//! `--plain` it shows no ANSI attributes. Otherwise, or with `--dump`, it prints the page and then
+//! its links as absolute URLs (80 columns by default; `--ansi` for attributes).
+//!
+//! An argument that is not a URL is taken as a path if it starts with `/`, and otherwise as a
+//! host name for `http:`. The helper's directory is `--helper DIR`, or else the environment
+//! variable `HOGNOSE_HELPER`.
+//!
+//! The exit status of a dump is 0 for a page shown, 1 for a page that could not be fetched, and 2
+//! for bad arguments. The pager exits 0.
 
 #![never_panics]
 
@@ -14,7 +21,8 @@ use html::{Dom, Tag, parse};
 use layout::dump::page_text;
 use layout::layout_all;
 use net::{Failure, Fetched, describe, fetch};
-use std::io::Write;
+use std::io::{Read, Write};
+use ui::{Action, Session};
 use tokenizer::normalize_newlines;
 use web::encoding::decode;
 use web::url::{Url, lowercase, serialize};
@@ -27,8 +35,11 @@ const MAX_SHEETS: usize = 32;
 fn main() -> u8 {
     let mut arguments = std::env::args();
     let _path = arguments.next_bytes();
-    let mut width: usize = 80;
+    let mut width: Option<usize> = None;
     let mut ansi = false;
+    let mut dump = false;
+    let mut force = false;
+    let mut plain = false;
     let mut target: Vec<u8> = Vec::new();
     let mut helper: Option<Vec<u8>> = match std::env::var_bytes(b"HOGNOSE_HELPER") {
         Some(h) => Some(h.to_vec()),
@@ -42,10 +53,16 @@ fn main() -> u8 {
         };
         if a == b"--width" {
             if let Some(n) = arguments.next_bytes() {
-                width = number(n);
+                width = Some(number(n));
             }
         } else if a == b"--ansi" {
             ansi = true;
+        } else if a == b"--dump" {
+            dump = true;
+        } else if a == b"--interactive" {
+            force = true;
+        } else if a == b"--plain" {
+            plain = true;
         } else if a == b"--helper" {
             if let Some(d) = arguments.next_bytes() {
                 helper = Some(d.to_vec());
@@ -55,12 +72,19 @@ fn main() -> u8 {
         }
     }
     let Some(start) = start_url(target.as_slice()) else {
-        complain(b"browse: no URL, or not one: browse [--width N] [--ansi] [--helper DIR] URL");
+        complain(b"browse: no URL, or not one: browse [--width N] [--ansi] [--helper DIR] [--dump | --interactive] [--plain] URL");
         return 2
     };
     let helper_dir = match &helper {
         Some(h) => Some(h.as_slice()),
         None => None,
+    };
+    if !dump && (force || is_terminal(0)) {
+        return interactive(&start, helper_dir, width, !plain);
+    }
+    let width = match width {
+        Some(w) => w,
+        None => 80,
     };
     let fetched = match fetch(&start, helper_dir) {
         Ok(f) => f,
@@ -82,7 +106,7 @@ fn main() -> u8 {
         push_number(&mut m, fetched.status as usize);
         complain(m.as_slice());
     }
-    let output = show(&fetched, helper_dir, width, ansi);
+    let output = page_text(&render(&fetched, helper_dir, width, ansi), ansi);
     if std::io::stdout().write_all(output.as_slice()).is_err() {
         return 1;
     }
@@ -209,10 +233,10 @@ fn base_url(dom: &Dom, url: &Url) -> Url {
     url.clone()
 }
 
-/// The page, laid out and printed.
+/// The page, laid out, with its links made absolute.
 #[partial]
 #[unconfined]
-fn show(fetched: &Fetched, helper: Option<&[u8]>, width: usize, ansi: bool) -> Vec<u8> {
+fn render(fetched: &Fetched, helper: Option<&[u8]>, width: usize, ansi: bool) -> layout::Page {
     let ct = match &fetched.content_type {
         Some(c) => Some(c.as_slice()),
         None => None,
@@ -260,7 +284,8 @@ fn show(fetched: &Fetched, helper: Option<&[u8]>, width: usize, ansi: bool) -> V
         }
     }
     page.links = absolute;
-    page_text(&page, ansi)
+    let _ = ansi;
+    page
 }
 
 /// A linked style sheet's text, or `None` if it could not be fetched.
@@ -280,4 +305,189 @@ fn fetch_sheet(href: &[u8], base: &Url, helper: Option<&[u8]>) -> Option<Vec<u8>
         None => None,
     };
     Some(decode(f.body.as_slice(), ct))
+}
+
+/// Whether standard input (`fd` 0) or output (any other) is a terminal: whether it answers
+/// `TCGETS`.
+#[partial]
+#[unconfined]
+fn is_terminal(fd: u32) -> bool {
+    let mut settings = [0u8; 36];
+    let answer = if fd == 0 {
+        std::os::linux::ioctl_tcgets(0, 0x5401, &mut settings)
+    } else {
+        std::os::linux::ioctl_tcgets(1, 0x5401, &mut settings)
+    };
+    answer >= 0
+}
+
+/// The terminal's rows and columns (`TIOCGWINSZ` on standard output), or `LINES` and `COLUMNS`,
+/// or 24 by 80.
+#[partial]
+#[unconfined]
+fn terminal_size() -> (usize, usize) {
+    let mut size = [0u8; 8];
+    if std::os::linux::ioctl_tiocgwinsz(1, 0x5413, &mut size) >= 0 {
+        let rows = size[0] as usize + 256 * size[1] as usize;
+        let cols = size[2] as usize + 256 * size[3] as usize;
+        if rows > 0 && cols > 0 {
+            return (rows, cols);
+        }
+    }
+    let rows = match std::env::var_bytes(b"LINES") {
+        Some(v) => number(v),
+        None => 0,
+    };
+    let cols = match std::env::var_bytes(b"COLUMNS") {
+        Some(v) => number(v),
+        None => 0,
+    };
+    (if rows > 0 { rows } else { 24 }, if cols > 0 { cols } else { 80 })
+}
+
+/// Fetches and lays out `url` for the pager, or says why it could not.
+#[partial]
+#[unconfined]
+fn load(url: &Url, helper: Option<&[u8]>, width: usize, ansi: bool) -> Result<ui::Page, Vec<u8>> {
+    let fetched = match fetch(url, helper) {
+        Ok(f) => f,
+        Err(e) => return Err(describe(&e)),
+    };
+    let page = render(&fetched, helper, width, ansi);
+    let shown = page_text(&page, ansi);
+    let plain = if ansi { page_text(&page, false) } else { shown.clone() };
+    let references = if page.links.len() > 0 { page.lines.len() + 1 } else { page.lines.len() };
+    let mut title = page.title.clone();
+    if fetched.status >= 400 {
+        let mut t = b"[status ".to_vec();
+        push_number(&mut t, fetched.status as usize);
+        t.extend_from_slice(b"] ");
+        t.extend_from_slice(title.as_slice());
+        title = t;
+    }
+    Ok(ui::Page {
+        url: fetched.url.clone(),
+        title,
+        lines: split_lines(shown.as_slice()),
+        plain: split_lines(plain.as_slice()),
+        links: page.links.clone(),
+        references,
+        top: 0,
+    })
+}
+
+/// The lines of `text`, without the empty one after a final newline.
+#[total]
+fn split_lines(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    for &c in text {
+        if c == b'\n' {
+            out.push(core::mem::replace(&mut line, Vec::new()));
+        } else {
+            line.push(c);
+        }
+    }
+    if line.len() > 0 {
+        out.push(line);
+    }
+    out
+}
+
+/// The next line of standard input, without its newline; `None` at the end.
+#[partial]
+#[unconfined]
+fn read_line(input: &mut std::io::Stdin, pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    loop {
+        let mut i: usize = 0;
+        while i < pending.len() {
+            if pending[i] == b'\n' {
+                let line = pending[..i].to_vec();
+                let rest = pending[i + 1..].to_vec();
+                *pending = rest;
+                return Some(line);
+            }
+            i += 1;
+        }
+        if pending.len() > 65536 {
+            return Some(core::mem::replace(pending, Vec::new()));
+        }
+        let mut buffer = [0u8; 4096];
+        match input.read(&mut buffer) {
+            Ok(0) | Err(_) => {
+                if pending.len() == 0 {
+                    return None;
+                }
+                return Some(core::mem::replace(pending, Vec::new()));
+            }
+            Ok(n) => {
+                if n <= buffer.len() {
+                    pending.extend_from_slice(&buffer[..n]);
+                }
+            }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn write_out(bytes: &[u8]) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+}
+
+/// The pager.
+#[partial]
+#[unconfined]
+fn interactive(start: &Url, helper: Option<&[u8]>, width: Option<usize>, ansi: bool) -> u8 {
+    let (rows, cols) = terminal_size();
+    let width = match width {
+        Some(w) => w,
+        None => cols,
+    };
+    // Clear between screens only on a terminal: a script reading the output sees plain lines.
+    let clear = is_terminal(1);
+    let mut session: Session = ui::new_session(rows, cols);
+    match load(start, helper, width, ansi) {
+        Ok(p) => ui::push(&mut session, p),
+        Err(m) => ui::push(&mut session, ui::message_page(start, m.as_slice())),
+    }
+    let mut input = std::io::stdin();
+    let mut pending = Vec::new();
+    loop {
+        write_out(ui::screen(&session, clear).as_slice());
+        let Some(line) = read_line(&mut input, &mut pending) else {
+            break
+        };
+        if !clear {
+            write_out(b"\n");
+        }
+        match ui::step(&mut session, ui::parse_command(line.as_slice())) {
+            Action::Show => {}
+            Action::Quit => break,
+            Action::Load(url, replace) => {
+                let mut m = b"loading ".to_vec();
+                m.extend_from_slice(layout::line::sanitize(serialize(&url, false).as_slice()).as_slice());
+                m.extend_from_slice(b" ...\n");
+                write_out(m.as_slice());
+                match load(&url, helper, width, ansi) {
+                    Ok(p) => {
+                        if replace {
+                            ui::replace(&mut session, p);
+                        } else {
+                            ui::push(&mut session, p);
+                        }
+                    }
+                    Err(e) => {
+                        let mut m = b"could not load: ".to_vec();
+                        m.extend_from_slice(e.as_slice());
+                        session.message = m;
+                    }
+                }
+            }
+        }
+    }
+    write_out(b"\n");
+    0
 }
