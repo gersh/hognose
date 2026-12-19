@@ -45,3 +45,16 @@ written in Rattle and proved. Phases end with a check-in, as before.
 ## Results
 
 (Filled in as phases finish.)
+
+**I1, the `image` crate (done).**
+- Proved: totality, and that every image returned is `width × height` RGBA under the pixel
+  limit. Inflate is Rattle's verified zlib, vendored, cut to decompression only.
+- Tested pixel for pixel against Pillow:
+  - PNG 335/335;
+  - GIF 37/37, plus 1 known difference: a frame past the pixel limit;
+  - JPEG 62/62, plus 1 known difference: an arithmetic-coded file, refused.
+- 30,000 fuzzed files with no crash, no hang and no malformed output.
+- 8 planted bugs, all refused.
+- Beyond the plan: lossless JPEG; libjpeg's handling of corrupt and truncated data.
+- The JPEG reference is libjpeg-turbo's C path, since its SIMD IDCT saturates on corrupt data.
+- Speed is within 2× of Pillow.

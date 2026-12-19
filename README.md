@@ -56,11 +56,12 @@ whose build fails unless the proofs check.
 | DOM bindings for page scripts: scripts run in document order, then the load events, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 7,877/10,627 subtests; jQuery and Preact pages build the expected tree |
 | The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 17 scripted sessions against a loopback site |
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
+| Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does) | `image` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused); 30,000 fuzzed files |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 32.
+planted on purpose to check that the proofs bite, and the prover refuses all 40.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
@@ -410,6 +411,8 @@ Two choices of this project add nothing to that list:
 
 - No foreign code, so no foreign contracts become axioms.
 - The vendored `cli` crate is Rattle's own verified example, unchanged apart from its `BUILD.bazel`.
+- The vendored zlib (`third_party/zlib`) is Rattle's own verified example too, with its proofs.
+  It was cut to decompression only, and its `BUILD` labels were changed; nothing in it is trusted.
 
 Within those assumptions, one input is tested rather than proved: the correctness of the generated entity
 table.
@@ -481,6 +484,8 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `tokenizer/` | The verified tokenizer library: `src/` holds the code, `specs/` the definitions its contracts use, `proofs/` the loop invariants and two short hand proofs |
 | `html5tok/` | The verified CLI |
 | `cli/` | Verified stdin/stdout helpers, vendored from Rattle's `examples/zlib/cli` (Apache-2.0) |
+| `third_party/zlib/` | Rattle's verified zlib, decompression only (Apache-2.0; its `NOTICE` and `licenses/` cover the code it derives from) |
+| `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |
 | `tools/` | The entity-table generator |
@@ -489,14 +494,18 @@ So read this as "the same order of magnitude", not as a precise ranking.
 
 ## License
 
-Apache-2.0; see [LICENSE](LICENSE). The vendored `cli` crate is also Apache-2.0, and the
+Apache-2.0; see [LICENSE](LICENSE). The vendored `cli` crate and zlib are also Apache-2.0 (zlib's
+`checksum` crate is also 0BSD and MIT, and its notices are in `third_party/zlib`), and the
 named-reference data is CC BY 4.0 (below).
 
 ## Credits
 
 - The named-reference data comes from the WHATWG HTML Living Standard, © WHATWG (Apple, Google, Mozilla,
   Microsoft), CC BY 4.0.
-- The `cli` crate is © 2026 Anthropic PBC, Apache-2.0.
+- The `cli` crate and `third_party/zlib` are © 2026 Anthropic PBC, Apache-2.0. See `third_party/zlib/NOTICE`
+  for the work they derive from.
+- The image tests use test files from libpng, image-png, Pillow and libjpeg-turbo. They aren't
+  vendored, and each is under its project's license.
 - The IDNA tables in `web/src/idna_data.rt` are derived from the Unicode Character Database
   (Unicode License v3), through the `idna` package (BSD-3-Clause, © Kim Davies and contributors)
   and Python's `unicodedata`.
