@@ -1,0 +1,136 @@
+# `css`: CSS for a text browser, in Rattle
+
+The CSS a terminal browser needs, over the DOM from `../html`. It covers:
+
+- **Syntax:** the CSS Syntax Level 3 tokenizer, plus rule and declaration parsing.
+- **Selectors:** Selectors Level 4, minus what a static page can't use.
+- **Cascade:** origin, importance, specificity and order, and inheritance.
+- **UA sheet:** the user-agent style sheet from the HTML standard's rendering section.
+
+**Proved:** the crate is `#![total]`. No function can panic, read or write out of bounds, overflow,
+or loop forever, on any input. That includes malformed CSS, any selector text, and any DOM the
+arena can hold. As with the tree builder, this is not a proof of matching the spec; the tests
+below check that. There are no assumptions: nothing is `assume`d, admitted or trusted.
+
+## What is computed
+
+`compute(dom, root, sheets)` gives every node a `Style` with these fields:
+
+| Field | From |
+|---|---|
+| `display` | `display` (flex and grid become `block`; inline-flex and inline-grid become `inline-block`) |
+| `visible` | `visibility` |
+| `white_space` | `white-space` |
+| `list_style` | `list-style-type`, `list-style` |
+| `bold` | `font-weight`, `font` (≥ 600, `bold` or `bolder`) |
+| `italic` | `font-style`, `font` |
+| `underline`, `strike` | `text-decoration-line`, `text-decoration`, propagated from ancestors |
+| `transform` | `text-transform` |
+| `align` | `text-align` |
+
+The CSS-wide keywords work: `inherit`, `initial`, and `unset` (also `revert`, which is treated as
+`unset`). The sources are applied in this order:
+
+1. the UA sheet (`src/ua.rt`);
+2. author sheets in document order: `style_elements` collects the `<style>` elements whose `media`
+   a screen meets;
+3. `style` attributes, which rank above any selector of the same origin.
+
+A declaration's rank is (origin and importance, specificity, order), as in CSS Cascading §6.
+
+## Tests
+
+**Selector matching, against an independent implementation.**
+
+```bash
+python3 tests/run_css_tests.py --runs 2000 --seed 1
+```
+
+- Random documents are matched against random selectors by `cssdump --match` and by `cssselect`
+  1.6.0 with `lxml`.
+- The selectors cover every combinator, attribute operator and structural pseudo-class, plus `:not`,
+  `:is` and `:where`.
+- Results over three seeds of 2,000 cases each:
+  - **5590/5590 agree**, and 1,995 of those match at least one element.
+  - 410 cases were skipped because cssselect rejects `:not(a, b)` with a list argument, which this
+    crate supports.
+
+**The cascade, by hand.**
+
+```bash
+python3 tests/run_cascade_tests.py
+```
+
+`tests/css/cascade.txt` has 29 cases (**29/29 pass**). They cover:
+
+- importance against specificity against order, and `style` attributes;
+- inheritance and the CSS-wide keywords;
+- decoration propagation;
+- shorthand resets;
+- invalid values and invalid selectors (which drop the whole rule);
+- `@media`, `@import` and other at-rules;
+- comments, `<!--` and `-->`;
+- escapes;
+- unbalanced brackets;
+- nested rules;
+- the UA sheet's lists, hiding, white space and alignment.
+
+**Robustness.**
+
+- 10,000 fuzzed style sheets, `style` attributes and selector texts all exited cleanly. The slowest
+  run took 12 ms.
+- Other timings:
+  - 2,000 rules against 6,000 elements: 0.24 s;
+  - 150,000 rules: 0.17 s;
+  - nesting depth 3,000: 0.07 s.
+
+Two planted bugs were refused by the prover:
+
+- an unchecked index in `selector::flag`;
+- a tokenizer loop that might not advance.
+
+## Layout
+
+| File | What |
+|---|---|
+| `src/syntax.rt` | the tokenizer (CSS Syntax §4), with input preprocessing |
+| `src/parse.rt` | style sheets, rules, declaration lists, `style` attributes, media queries |
+| `src/selector.rt` | selector parsing, specificity, matching |
+| `src/cascade.rt` | property values, the cascade, inheritance |
+| `src/ua.rt` | the user-agent style sheet |
+| `src/dump.rt` | the text dumps that `cssdump` prints, for the tests |
+| `proofs/Invariants.antt` | loop invariants and termination measures |
+
+## How matching works
+
+Matching works on sets, with no backtracking. Take `A > B C` as an example:
+
+1. Mark every element that matches `A`.
+2. Then mark every element that matches `B` and whose parent is marked.
+3. Then mark every element that matches `C` and has a marked ancestor.
+
+Each step is one pass in tree order. A node's parent and its previous siblings come before it, so
+the transitive combinators (descendant and `~`) carry the "reaches a mark" flag along in the same
+pass. The cost is the number of compounds times the number of nodes. That is linear for a fixed
+selector, and termination is plain loop counting.
+
+## Limits and deviations
+
+- **Selectors:**
+  - Not supported: `:nth-child()` and its family, `:has()`, `:lang()`, `:dir()`, and namespaces.
+    Any of these makes the selector invalid, which drops the rule.
+  - `:is()`, `:where()` and `:not()` take compound selectors only. A complex argument is dropped
+    from `:is()`/`:where()` (they are forgiving) and makes `:not()` invalid.
+  - User-action, form-state and other dynamic pseudo-classes never match. So do pseudo-elements;
+    there is no generated content.
+  - Type selectors on SVG and MathML elements are compared ignoring case.
+  - Quirks mode's case-insensitive classes and ids aren't implemented.
+- **Rules:**
+  - `@media` is evaluated by media type only: `all`, `screen` or none matches, and media features
+    are taken to hold.
+  - `@supports`, `@layer`, `@container` and other block at-rules are skipped with their contents.
+  - Nested style rules (CSS nesting) are skipped; the declarations around them still apply.
+- **Quadratic case:** `-of-type` pseudo-classes walk the siblings. 20,000 siblings that all have
+  different tag names take 2.5 s.
+- **Not yet:** `<link rel=stylesheet>` sheets come in B4, with networking. HTML presentational
+  hints are covered only through the UA sheet (`align`, `nowrap`, `hidden`, list `type`).

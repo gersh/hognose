@@ -17,8 +17,8 @@ as agreed:
 | Phase | What | Status |
 |---|---|---|
 | B1 | HTML tree construction (§13.2.6): DOM arena, insertion modes, adoption agency, foster parenting, templates, foreign content, fragments | **done**: 1777/1784 tree-construction tests, crate proved total |
-| B2 | CSS: syntax, selectors, cascade, UA stylesheet, `style` attributes | next |
-| B3 | Layout to text: wrapping, blocks, lists, tables, links | |
+| B2 | CSS: syntax, selectors, cascade, UA stylesheet, `style` attributes | **done**: crate proved total; selector matching agrees with cssselect on 5590/5590 random cases; 29/29 cascade tests |
+| B3 | Layout to text: wrapping, blocks, lists, tables, links | next |
 | B4 | Networking: URLs, HTTP/1.1 (chunked, redirects), `file://`, `https://` via `curl` | |
 | B5 | Terminal UI: pager, follow numbered links, back | |
 
@@ -28,7 +28,8 @@ as agreed:
 |---|---|---|
 | `tokenizer` | yes | total: no panic, no out-of-bounds access, terminates on every input |
 | `html` (tree builder, DOM) | yes | total, as above |
-| CSS, layout (B2, B3) | planned: yes | total |
+| `css` (B2) | yes | total |
+| layout (B3) | planned: yes | total |
 | HTTP over TCP (B4) | planned: yes, `never_panics` | no panic. I/O can't be total, since a socket can block |
 | `https://` via `curl` (B4) | **no** | it runs as a separate process; its output is just bytes to the verified parser |
 | Terminal I/O (B5) | planned: `never_panics` | no panic |
@@ -55,3 +56,20 @@ tests (html5lib-tests for HTML).
 - **Scripting disabled.** The browser runs no script, so `<noscript>` is parsed as ordinary content.
 - **No `Vec::insert`.** It is not total (it can panic if allocation fails; `push` aborts instead),
   so insertion rebuilds the vector with pushes.
+
+## Design decisions in B2
+
+- **Matching by sets, not by backtracking.** A selector is matched for all elements at once, with one
+  pass in tree order per compound. The pass marks the elements whose parent (`>`), an ancestor
+  (descendant), the previous sibling (`+`) or an earlier sibling (`~`) is already marked. This gives
+  the same answer as right-to-left backtracking, with no search, and its termination proof is loop
+  counting. See `css/README.md`.
+- **Only the properties a text browser renders** are parsed into values. Every other declaration is
+  parsed and then ignored. Values outside the supported keywords are invalid, which keeps the
+  earlier value, as in CSS.
+- **Contracts at the joints.** Callers see only contracts, so the scanning helpers carry small
+  ones, which the prover checks like everything else: "returns a position after its input"
+  (`i < result`), "`add` never decreases", and "a hex digit is below 16". They are what the loop
+  measures need.
+- **`cssdump`**, a test binary (proved, like `html5tree`), prints computed styles or selector matches
+  for the test scripts.

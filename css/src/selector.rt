@@ -1,0 +1,893 @@
+//! Selectors (Selectors Level 4, the part a text browser needs) and matching them against a DOM.
+//!
+//! Supported: type, universal, `#id`, `.class`, attribute selectors with every operator and the
+//! `i`/`s` flags, the four combinators, the structural pseudo-classes `:first-child`,
+//! `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:root`,
+//! `:empty`, the link pseudo-classes, and `:not()`, `:is()`, `:where()` over compound selectors.
+//! User-action and form-state pseudo-classes, and pseudo-elements, never match. Any other
+//! pseudo-class (such as `:nth-child()`) makes the selector invalid, which drops its rule.
+//!
+//! Matching is by sets: for a selector `A > B C` it marks every element matching `A`, then every
+//! element matching `B` whose parent is marked, and so on, each step one pass over the document
+//! in tree order. There is no backtracking, and the time is the number of compounds times the
+//! number of nodes (times the siblings, for the `-of-type` pseudo-classes).
+
+use html::{Data, Dom, Ns};
+use crate::parse::lower;
+use crate::syntax::{Tok, add};
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Op {
+    Exists,
+    Equals,
+    Includes,
+    DashMatch,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Pseudo {
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    Root,
+    Empty,
+    Link,
+}
+
+#[derive(Clone, Drop)]
+pub enum Simple {
+    /// A lowercase local name.
+    Type(Vec<u8>),
+    Id(Vec<u8>),
+    Class(Vec<u8>),
+    /// Lowercase name, operator, value, and whether the value compares ASCII case-insensitively.
+    Attr(Vec<u8>, Op, Vec<u8>, bool),
+    Pseudo(Pseudo),
+    /// A pseudo-class or pseudo-element no element of a static page has.
+    Never,
+}
+
+/// A compound selector: simple selectors, plus `:not()`s and `:is()`s, each a list of
+/// alternative compounds (of simple selectors only).
+#[derive(Clone, Drop)]
+pub struct Compound {
+    pub simples: Vec<Simple>,
+    pub not: Vec<Vec<Vec<Simple>>>,
+    pub is: Vec<Vec<Vec<Simple>>>,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Comb {
+    Descendant,
+    Child,
+    Next,
+    Subsequent,
+}
+
+/// A complex selector: `combs[k]` joins `parts[k]` and `parts[k + 1]`.
+#[derive(Clone, Drop)]
+pub struct Selector {
+    pub parts: Vec<Compound>,
+    pub combs: Vec<Comb>,
+    /// (ids, classes, types) packed as `a * 65536 + b * 256 + c`, each capped at 255.
+    pub specificity: usize,
+}
+
+/// Specificity counts.
+#[derive(Clone, Copy, Drop)]
+struct Counts {
+    a: usize,
+    b: usize,
+    c: usize,
+}
+
+fn cap(x: usize) -> usize
+    ensures { result ≤ 255 }
+{
+    if x < 255 { x } else { 255 }
+}
+
+fn pack(n: Counts) -> usize {
+    cap(n.a) * 65536 + cap(n.b) * 256 + cap(n.c)
+}
+
+/// Adds packed specificity `s` to `n`.
+fn add_packed(n: &mut Counts, s: usize) {
+    n.a = add(n.a, s / 65536);
+    n.b = add(n.b, (s / 256) % 256);
+    n.c = add(n.c, s % 256);
+}
+
+fn is_ws(t: &Tok) -> bool {
+    match t {
+        Tok::Whitespace => true,
+        _ => false,
+    }
+}
+
+fn skip_ws(t: &[Tok], i: usize, end: usize) -> usize
+    ensures { i ≤ result }
+{
+    let mut j = i;
+    while j < end && j < t.len() && is_ws(&t[j]) {
+        j += 1;
+    }
+    j
+}
+
+fn delim(t: &[Tok], i: usize, c: u8) -> bool {
+    if i < t.len() {
+        if let Tok::Delim(d) = &t[i] {
+            return *d == c;
+        }
+    }
+    false
+}
+
+/// The position just after the `)` that closes the function or parenthesis at `i`, or `end`.
+fn close_paren(t: &[Tok], i: usize, end: usize) -> usize
+    ensures { i ≤ result }
+{
+    let mut depth: usize = 0;
+    let mut j = i;
+    while j < end && j < t.len() {
+        match &t[j] {
+            Tok::Function(_) | Tok::OpenParen => depth = add(depth, 1),
+            Tok::CloseParen => {
+                if depth <= 1 {
+                    return j + 1;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Parses an attribute selector whose `[` is at `i`, pushing it onto `out`, and returns the
+/// position after its `]`.
+fn attribute(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>) -> Option<usize> {
+    let mut j = skip_ws(t, add(i, 1), end);
+    if j >= end || j >= t.len() {
+        return None;
+    }
+    let name = match &t[j] {
+        Tok::Ident(n) => lower(n.as_slice()),
+        _ => return None,
+    };
+    j = skip_ws(t, add(j, 1), end);
+    if j >= end || j >= t.len() {
+        return None;
+    }
+    if let Tok::CloseSquare = &t[j] {
+        out.push(Simple::Attr(name, Op::Exists, Vec::new(), false));
+        return Some(j + 1);
+    }
+    let op = if delim(t, j, b'=') {
+        j += 1;
+        Op::Equals
+    } else {
+        let op = if delim(t, j, b'~') {
+            Op::Includes
+        } else if delim(t, j, b'|') {
+            Op::DashMatch
+        } else if delim(t, j, b'^') {
+            Op::Prefix
+        } else if delim(t, j, b'$') {
+            Op::Suffix
+        } else if delim(t, j, b'*') {
+            Op::Substring
+        } else {
+            return None;
+        };
+        if !delim(t, add(j, 1), b'=') {
+            return None;
+        }
+        j = add(j, 2);
+        op
+    };
+    j = skip_ws(t, j, end);
+    if j >= end || j >= t.len() {
+        return None;
+    }
+    let value = match &t[j] {
+        Tok::Ident(v) | Tok::Str(v) => v.clone(),
+        _ => return None,
+    };
+    j = skip_ws(t, add(j, 1), end);
+    if j >= end || j >= t.len() {
+        return None;
+    }
+    let mut insensitive = false;
+    if let Tok::Ident(flag) = &t[j] {
+        let f = lower(flag.as_slice());
+        if f.as_slice() == b"i" {
+            insensitive = true;
+        } else if f.as_slice() != b"s" {
+            return None;
+        }
+        j = skip_ws(t, add(j, 1), end);
+    }
+    if j >= end || j >= t.len() {
+        return None;
+    }
+    if let Tok::CloseSquare = &t[j] {
+        out.push(Simple::Attr(name, op, value, insensitive));
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+/// What a pseudo-class name (lowercase, without the colon) stands for: `Some(None)` for one that
+/// never matches, `None` for one this module does not know.
+fn pseudo_class(name: &[u8]) -> Option<Option<Pseudo>> {
+    match name {
+        b"first-child" => Some(Some(Pseudo::FirstChild)),
+        b"last-child" => Some(Some(Pseudo::LastChild)),
+        b"only-child" => Some(Some(Pseudo::OnlyChild)),
+        b"first-of-type" => Some(Some(Pseudo::FirstOfType)),
+        b"last-of-type" => Some(Some(Pseudo::LastOfType)),
+        b"only-of-type" => Some(Some(Pseudo::OnlyOfType)),
+        b"root" => Some(Some(Pseudo::Root)),
+        b"empty" => Some(Some(Pseudo::Empty)),
+        b"link" | b"any-link" => Some(Some(Pseudo::Link)),
+        b"hover" | b"active" | b"focus" | b"focus-within" | b"focus-visible" | b"visited"
+        | b"target" | b"target-within" | b"checked" | b"indeterminate" | b"default" | b"autofill"
+        | b"placeholder-shown" | b"valid" | b"invalid" | b"user-valid" | b"user-invalid"
+        | b"in-range" | b"out-of-range" | b"required" | b"optional" | b"read-only"
+        | b"read-write" | b"disabled" | b"enabled" | b"fullscreen" | b"modal" | b"popover-open"
+        | b"playing" | b"paused" | b"local-link" | b"open" | b"closed" => Some(None),
+        // The pseudo-elements that may be written with one colon.
+        b"before" | b"after" | b"first-line" | b"first-letter" => Some(None),
+        _ => None,
+    }
+}
+
+/// Parses the alternatives of `:is()`, `:where()` or `:not()` in `t[from..to]` (each a compound
+/// of simple selectors) into `out`, adding the largest specificity to `n`. An alternative that
+/// does not parse is dropped if `forgiving`, and fails the whole list otherwise.
+fn alternatives(t: &[Tok], from: usize, to: usize, forgiving: bool, out: &mut Vec<Vec<Simple>>) -> Option<usize> {
+    let end = if to < t.len() { to } else { t.len() };
+    let mut best: usize = 0;
+    let mut i = from;
+    while i < end {
+        // One alternative runs to the next top-level comma.
+        let mut j = i;
+        while j < end {
+            match &t[j] {
+                Tok::Comma => break,
+                Tok::Function(_) | Tok::OpenParen => {
+                    let c = close_paren(t, j, end);
+                    j = if c > j { c } else { j + 1 };
+                }
+                _ => j += 1,
+            }
+        }
+        let stop = if j < end { j } else { end };
+        let start = skip_ws(t, i, stop);
+        let mut simples = Vec::new();
+        let mut n = Counts { a: 0, b: 0, c: 0 };
+        let mut ok = false;
+        if let Some(k) = simple_compound(t, start, stop, &mut simples, &mut n) {
+            if k > start && skip_ws(t, k, stop) >= stop {
+                ok = true;
+            }
+        }
+        if ok {
+            let s = pack(n);
+            if s > best {
+                best = s;
+            }
+            out.push(simples);
+        } else if !forgiving {
+            return None;
+        }
+        if j >= end {
+            break;
+        }
+        i = j + 1;
+    }
+    if out.len() == 0 && !forgiving {
+        return None;
+    }
+    Some(best)
+}
+
+/// Parses a compound of simple selectors (no `:not()`/`:is()`/`:where()`) from `i`.
+fn simple_compound(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
+    let mut j = type_selector(t, i, end, out, n)?;
+    while j < end && j < t.len() {
+        let before = j;
+        j = simple(t, j, end, out, n)?;
+        if j <= before {
+            break;
+        }
+    }
+    Some(j)
+}
+
+/// Parses an optional type or universal selector at `i`.
+fn type_selector(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
+    if i >= end || i >= t.len() {
+        return Some(i);
+    }
+    let j = match &t[i] {
+        Tok::Ident(name) => {
+            out.push(Simple::Type(lower(name.as_slice())));
+            n.c = add(n.c, 1);
+            i + 1
+        }
+        Tok::Delim(b'*') => i + 1,
+        _ => i,
+    };
+    // Namespace prefixes are not supported.
+    if delim(t, j, b'|') {
+        return None;
+    }
+    Some(j)
+}
+
+/// Parses one simple selector (other than a type selector) at `i`, or none: then it returns `i`.
+fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
+    if i >= end || i >= t.len() {
+        return Some(i);
+    }
+    match &t[i] {
+        Tok::Hash(v, true) => {
+            out.push(Simple::Id(v.clone()));
+            n.a = add(n.a, 1);
+            Some(i + 1)
+        }
+        Tok::Hash(_, false) => None,
+        Tok::Delim(b'.') => {
+            let j = i + 1;
+            if j < end && j < t.len() {
+                if let Tok::Ident(c) = &t[j] {
+                    out.push(Simple::Class(c.clone()));
+                    n.b = add(n.b, 1);
+                    return Some(j + 1);
+                }
+            }
+            None
+        }
+        Tok::OpenSquare => {
+            n.b = add(n.b, 1);
+            attribute(t, i, end, out)
+        }
+        Tok::Colon => {
+            let j = i + 1;
+            if j >= end || j >= t.len() {
+                return None;
+            }
+            match &t[j] {
+                Tok::Colon => {
+                    // A pseudo-element.
+                    let k = j + 1;
+                    if k >= end || k >= t.len() {
+                        return None;
+                    }
+                    n.c = add(n.c, 1);
+                    match &t[k] {
+                        Tok::Ident(_) => {
+                            out.push(Simple::Never);
+                            Some(k + 1)
+                        }
+                        Tok::Function(_) => {
+                            out.push(Simple::Never);
+                            Some(close_paren(t, k, end))
+                        }
+                        _ => None,
+                    }
+                }
+                Tok::Ident(name) => match pseudo_class(lower(name.as_slice()).as_slice()) {
+                    Some(Some(p)) => {
+                        out.push(Simple::Pseudo(p));
+                        n.b = add(n.b, 1);
+                        Some(j + 1)
+                    }
+                    Some(None) => {
+                        out.push(Simple::Never);
+                        n.b = add(n.b, 1);
+                        Some(j + 1)
+                    }
+                    None => None,
+                },
+                _ => None,
+            }
+        }
+        _ => Some(i),
+    }
+}
+
+/// Parses a compound selector from `i`, with `:not()`, `:is()` and `:where()`.
+fn compound(t: &[Tok], i: usize, end: usize, n: &mut Counts) -> Option<(Compound, usize)> {
+    let mut c = Compound { simples: Vec::new(), not: Vec::new(), is: Vec::new() };
+    let mut j = type_selector(t, i, end, &mut c.simples, n)?;
+    while j < end && j < t.len() {
+        let before = j;
+        let mut function = false;
+        if let Tok::Colon = &t[j] {
+            let k = j + 1;
+            if k < end && k < t.len() {
+                if let Tok::Function(name) = &t[k] {
+                    function = true;
+                    let name = lower(name.as_slice());
+                    let close = close_paren(t, k, end);
+                    // The arguments are between the function token and its `)`.
+                    let last = if close > k + 1 { close - 1 } else { k + 1 };
+                    let mut alts = Vec::new();
+                    match name.as_slice() {
+                        b"not" => {
+                            let s = alternatives(t, k + 1, last, false, &mut alts)?;
+                            add_packed(n, s);
+                            c.not.push(alts);
+                        }
+                        b"is" | b"matches" | b"-webkit-any" => {
+                            let s = alternatives(t, k + 1, last, true, &mut alts)?;
+                            add_packed(n, s);
+                            c.is.push(alts);
+                        }
+                        b"where" => {
+                            alternatives(t, k + 1, last, true, &mut alts)?;
+                            c.is.push(alts);
+                        }
+                        _ => return None,
+                    }
+                    j = close;
+                }
+            }
+        }
+        if !function {
+            j = simple(t, j, end, &mut c.simples, n)?;
+        }
+        if j <= before {
+            break;
+        }
+    }
+    Some((c, j))
+}
+
+/// Parses the complex selector in `t[from..to]`.
+fn complex(t: &[Tok], from: usize, to: usize) -> Option<Selector> {
+    let end = if to < t.len() { to } else { t.len() };
+    let mut parts = Vec::new();
+    let mut combs = Vec::new();
+    let mut n = Counts { a: 0, b: 0, c: 0 };
+    let mut i = skip_ws(t, from, end);
+    while i < end {
+        let (c, j) = compound(t, i, end, &mut n)?;
+        if j <= i {
+            return None;
+        }
+        parts.push(c);
+        let k = skip_ws(t, j, end);
+        if k >= end {
+            break;
+        }
+        let comb = if delim(t, k, b'>') {
+            Some(Comb::Child)
+        } else if delim(t, k, b'+') {
+            Some(Comb::Next)
+        } else if delim(t, k, b'~') {
+            Some(Comb::Subsequent)
+        } else {
+            None
+        };
+        i = match comb {
+            Some(c) => {
+                combs.push(c);
+                let next = skip_ws(t, add(k, 1), end);
+                if next >= end {
+                    return None;
+                }
+                next
+            }
+            None => {
+                if k == j {
+                    return None;
+                }
+                combs.push(Comb::Descendant);
+                k
+            }
+        };
+    }
+    if parts.len() == 0 {
+        return None;
+    }
+    Some(Selector { parts, combs, specificity: pack(n) })
+}
+
+/// Parses a selector list, such as a style rule's prelude. Any invalid selector in it makes the
+/// whole list invalid.
+pub fn parse_list(t: &[Tok]) -> Option<Vec<Selector>> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i <= t.len() {
+        let mut j = i;
+        while j < t.len() {
+            match &t[j] {
+                Tok::Comma => break,
+                Tok::Function(_) | Tok::OpenParen => {
+                    let c = close_paren(t, j, t.len());
+                    j = if c > j { c } else { j + 1 };
+                }
+                _ => j += 1,
+            }
+        }
+        out.push(complex(t, i, j)?);
+        if j >= t.len() {
+            break;
+        }
+        i = j + 1;
+    }
+    Some(out)
+}
+
+/// Parses a selector list from text, for tests.
+pub fn parse_text(text: &[u8]) -> Option<Vec<Selector>> {
+    parse_list(crate::syntax::tokenize(text).as_slice())
+}
+
+/// The document's nodes in tree order, and each element's neighbouring element siblings.
+#[derive(Drop)]
+pub struct Tree {
+    /// The nodes reachable from the root, in tree order.
+    pub order: Vec<usize>,
+    pub prev: Vec<Option<usize>>,
+    pub next: Vec<Option<usize>>,
+}
+
+fn nones(n: usize) -> Vec<Option<usize>> {
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        v.push(None);
+        i += 1;
+    }
+    v
+}
+
+fn falses(n: usize) -> Vec<bool> {
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        v.push(false);
+        i += 1;
+    }
+    v
+}
+
+fn flag(v: &[bool], i: usize) -> bool {
+    i < v.len() && v[i]
+}
+
+fn get(v: &[Option<usize>], i: usize) -> Option<usize> {
+    if i < v.len() { v[i] } else { None }
+}
+
+pub fn is_element(dom: &Dom, n: usize) -> bool {
+    dom.element(n).is_some()
+}
+
+/// The nodes under `root`, in tree order. Each node is visited at most once even if the arena
+/// were not a tree: the walk gives up after `dom.len()` nodes.
+pub fn tree(dom: &Dom, root: usize) -> Tree {
+    let n = dom.len();
+    let mut order = Vec::new();
+    let mut prev = nones(n);
+    let mut next = nones(n);
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(root);
+    let mut budget = n;
+    'walk: while budget > 0 {
+        budget -= 1;
+        let Some(node) = stack.pop() else {
+            break
+        };
+        order.push(node);
+        let children = dom.children(node);
+        let mut last: Option<usize> = None;
+        for &c in children {
+            if is_element(dom, c) {
+                if c < prev.len() {
+                    prev[c] = last;
+                }
+                if let Some(l) = last {
+                    if l < next.len() {
+                        next[l] = Some(c);
+                    }
+                }
+                last = Some(c);
+            }
+        }
+        let mut k = children.len();
+        while k > 0 {
+            k -= 1;
+            if k < children.len() {
+                stack.push(children[k]);
+            }
+        }
+    }
+    Tree { order, prev, next }
+}
+
+fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        let x = if a[i] >= b'A' && a[i] <= b'Z' { a[i] + 32 } else { a[i] };
+        let y = if b[i] >= b'A' && b[i] <= b'Z' { b[i] + 32 } else { b[i] };
+        if x != y {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn eq(a: &[u8], b: &[u8], insensitive: bool) -> bool {
+    if insensitive { eq_ignore_case(a, b) } else { a == b }
+}
+
+fn starts(a: &[u8], b: &[u8], insensitive: bool) -> bool {
+    a.len() >= b.len() && eq(&a[..b.len()], b, insensitive)
+}
+
+fn ends(a: &[u8], b: &[u8], insensitive: bool) -> bool {
+    a.len() >= b.len() && eq(&a[a.len() - b.len()..], b, insensitive)
+}
+
+fn contains(a: &[u8], b: &[u8], insensitive: bool) -> bool {
+    if b.len() > a.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i <= a.len() - b.len() {
+        if eq(&a[i..i + b.len()], b, insensitive) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == 0x0c || c == b'\r'
+}
+
+/// Whether the whitespace-separated list `list` has the word `w`.
+fn has_word(list: &[u8], w: &[u8], insensitive: bool) -> bool {
+    if w.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < list.len() {
+        if space(list[i]) {
+            i += 1;
+        } else {
+            let mut j = i;
+            while j < list.len() && !space(list[j]) {
+                j += 1;
+            }
+            if eq(&list[i..j], w, insensitive) {
+                return true;
+            }
+            i = if j > i { j } else { i + 1 };
+        }
+    }
+    false
+}
+
+/// The value of the attribute of element `e` named `name` (lowercase), compared ignoring case.
+fn attribute_value<'a>(dom: &'a Dom, e: usize, name: &[u8]) -> Option<&'a [u8]> {
+    if let Some(el) = dom.element(e) {
+        for a in el.attrs.as_slice() {
+            if eq_ignore_case(a.name.as_slice(), name) {
+                return Some(a.value.as_slice());
+            }
+        }
+    }
+    None
+}
+
+fn same_type(dom: &Dom, a: usize, b: usize) -> bool {
+    match (dom.element(a), dom.element(b)) {
+        (Some(x), Some(y)) => x.ns == y.ns && x.name.as_slice() == y.name.as_slice(),
+        _ => false,
+    }
+}
+
+/// Whether element `e` has a sibling of its type in the direction `links` points.
+fn type_sibling(dom: &Dom, links: &[Option<usize>], e: usize) -> bool {
+    let mut cur = get(links, e);
+    let mut budget = dom.len();
+    while budget > 0 {
+        budget -= 1;
+        match cur {
+            Some(s) => {
+                if same_type(dom, s, e) {
+                    return true;
+                }
+                cur = get(links, s);
+            }
+            None => return false,
+        }
+    }
+    false
+}
+
+fn matches_pseudo(dom: &Dom, tree: &Tree, p: Pseudo, e: usize) -> bool {
+    let first = get(tree.prev.as_slice(), e).is_none();
+    let last = get(tree.next.as_slice(), e).is_none();
+    match p {
+        Pseudo::FirstChild => first,
+        Pseudo::LastChild => last,
+        Pseudo::OnlyChild => first && last,
+        Pseudo::FirstOfType => !type_sibling(dom, tree.prev.as_slice(), e),
+        Pseudo::LastOfType => !type_sibling(dom, tree.next.as_slice(), e),
+        Pseudo::OnlyOfType => {
+            !type_sibling(dom, tree.prev.as_slice(), e) && !type_sibling(dom, tree.next.as_slice(), e)
+        }
+        Pseudo::Root => match dom.parent(e) {
+            Some(p) => match dom.node(p) {
+                Some(node) => match &node.data {
+                    Data::Document => true,
+                    _ => false,
+                },
+                None => false,
+            },
+            None => false,
+        },
+        Pseudo::Empty => {
+            for &c in dom.children(e) {
+                if let Some(node) = dom.node(c) {
+                    match &node.data {
+                        Data::Element(_) | Data::Text(_) => return false,
+                        _ => {}
+                    }
+                }
+            }
+            true
+        }
+        Pseudo::Link => match dom.element(e) {
+            Some(el) => {
+                el.ns == Ns::Html
+                    && (el.name.as_slice() == b"a" || el.name.as_slice() == b"area" || el.name.as_slice() == b"link")
+                    && attribute_value(dom, e, b"href").is_some()
+            }
+            None => false,
+        },
+    }
+}
+
+fn matches_simple(dom: &Dom, tree: &Tree, s: &Simple, e: usize) -> bool {
+    let Some(el) = dom.element(e) else {
+        return false
+    };
+    match s {
+        Simple::Type(name) => eq_ignore_case(el.name.as_slice(), name.as_slice()),
+        Simple::Id(id) => match attribute_value(dom, e, b"id") {
+            Some(v) => v == id.as_slice(),
+            None => false,
+        },
+        Simple::Class(c) => match attribute_value(dom, e, b"class") {
+            Some(v) => has_word(v, c.as_slice(), false),
+            None => false,
+        },
+        Simple::Attr(name, op, value, insensitive) => match attribute_value(dom, e, name.as_slice()) {
+            Some(v) => {
+                let w = value.as_slice();
+                let i = *insensitive;
+                match op {
+                    Op::Exists => true,
+                    Op::Equals => eq(v, w, i),
+                    Op::Includes => has_word(v, w, i),
+                    Op::DashMatch => {
+                        eq(v, w, i) || (v.len() > w.len() && starts(v, w, i) && v[w.len()] == b'-')
+                    }
+                    Op::Prefix => w.len() > 0 && starts(v, w, i),
+                    Op::Suffix => w.len() > 0 && ends(v, w, i),
+                    Op::Substring => w.len() > 0 && contains(v, w, i),
+                }
+            }
+            None => false,
+        },
+        Simple::Pseudo(p) => matches_pseudo(dom, tree, *p, e),
+        Simple::Never => false,
+    }
+}
+
+fn matches_all(dom: &Dom, tree: &Tree, simples: &[Simple], e: usize) -> bool {
+    for s in simples {
+        if !matches_simple(dom, tree, s, e) {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_any(dom: &Dom, tree: &Tree, alts: &[Vec<Simple>], e: usize) -> bool {
+    for a in alts {
+        if matches_all(dom, tree, a.as_slice(), e) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether element `e` matches compound `c`.
+pub fn matches_compound(dom: &Dom, tree: &Tree, c: &Compound, e: usize) -> bool {
+    if !is_element(dom, e) || !matches_all(dom, tree, c.simples.as_slice(), e) {
+        return false;
+    }
+    for alts in c.not.as_slice() {
+        if matches_any(dom, tree, alts.as_slice(), e) {
+            return false;
+        }
+    }
+    for alts in c.is.as_slice() {
+        if !matches_any(dom, tree, alts.as_slice(), e) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The elements `sel` matches, as flags indexed by node.
+pub fn select(dom: &Dom, tree: &Tree, sel: &Selector) -> Vec<bool> {
+    let n = dom.len();
+    let order = tree.order.as_slice();
+    let mut cur = falses(n);
+    if sel.parts.len() == 0 {
+        return cur;
+    }
+    for &e in order {
+        if matches_compound(dom, tree, &sel.parts[0], e) && e < cur.len() {
+            cur[e] = true;
+        }
+    }
+    let mut k: usize = 1;
+    while k < sel.parts.len() {
+        let part = &sel.parts[k];
+        let comb = if k - 1 < sel.combs.len() { sel.combs[k - 1] } else { Comb::Descendant };
+        // `reach[e]`: whether `e` has the relation `comb` to a marked element. Tree order visits
+        // a node's parent and previous siblings before it, so `reach` of those is already known.
+        let mut reach = falses(n);
+        for &e in order {
+            let link = match comb {
+                Comb::Descendant | Comb::Child => dom.parent(e),
+                Comb::Next | Comb::Subsequent => get(tree.prev.as_slice(), e),
+            };
+            if let Some(l) = link {
+                let marked = flag(cur.as_slice(), l);
+                let r = match comb {
+                    Comb::Child | Comb::Next => marked,
+                    Comb::Descendant | Comb::Subsequent => marked || flag(reach.as_slice(), l),
+                };
+                if r && e < reach.len() {
+                    reach[e] = true;
+                }
+            }
+        }
+        let mut nxt = falses(n);
+        for &e in order {
+            if flag(reach.as_slice(), e) && matches_compound(dom, tree, part, e) && e < nxt.len() {
+                nxt[e] = true;
+            }
+        }
+        cur = nxt;
+        k += 1;
+    }
+    cur
+}

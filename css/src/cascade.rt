@@ -1,0 +1,773 @@
+//! The cascade (CSS Cascading Level 4, §6) and inheritance, for the properties a text browser
+//! renders: `display`, `visibility`, `white-space`, `list-style-type`, `font-weight`,
+//! `font-style`, `text-decoration-line`, `text-transform` and `text-align`, with the `font`,
+//! `list-style` and `text-decoration` shorthands and the CSS-wide keywords.
+//!
+//! Each declaration is ranked by origin and importance, then specificity, then order: for every
+//! element and property the highest rank wins, and among equal ranks the last. A `style`
+//! attribute ranks above every selector of its origin.
+
+use html::{Dom, Ns};
+use crate::parse::{Decl, lower, media_matches, style_attribute, stylesheet};
+use crate::selector::{Tree, parse_list, select, tree};
+use crate::syntax::{Tok, tokenize};
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Display {
+    None,
+    Inline,
+    Block,
+    ListItem,
+    InlineBlock,
+    Table,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableRow,
+    TableCell,
+    TableCaption,
+    TableColumn,
+    TableColumnGroup,
+    Contents,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum WhiteSpace {
+    Normal,
+    Pre,
+    Nowrap,
+    PreWrap,
+    PreLine,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum ListStyle {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Transform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// An element's computed style. `underline` and `strike` are the decorations in effect, the
+/// element's own and those its ancestors propagate to it.
+#[derive(Clone, Copy, Drop)]
+pub struct Style {
+    pub display: Display,
+    pub visible: bool,
+    pub white_space: WhiteSpace,
+    pub list_style: ListStyle,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub transform: Transform,
+    pub align: Align,
+}
+
+pub fn initial() -> Style {
+    Style {
+        display: Display::Inline,
+        visible: true,
+        white_space: WhiteSpace::Normal,
+        list_style: ListStyle::Disc,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        transform: Transform::None,
+        align: Align::Left,
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Prop {
+    Display,
+    Visibility,
+    WhiteSpace,
+    ListStyle,
+    Weight,
+    FontStyle,
+    Underline,
+    Strike,
+    Transform,
+    Align,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Value {
+    Display(Display),
+    Visible(bool),
+    WhiteSpace(WhiteSpace),
+    ListStyle(ListStyle),
+    Bold(bool),
+    Italic(bool),
+    Underline(bool),
+    Strike(bool),
+    Transform(Transform),
+    Align(Align),
+    Inherit,
+    Initial,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Set {
+    prop: Prop,
+    value: Value,
+    important: bool,
+}
+
+/// The value with the highest rank so far.
+#[derive(Clone, Copy, Drop)]
+struct Win {
+    rank: usize,
+    value: Value,
+}
+
+/// For one element, the winning value of each property so far.
+#[derive(Clone, Copy, Drop)]
+struct Pending {
+    display: Option<Win>,
+    visibility: Option<Win>,
+    white_space: Option<Win>,
+    list_style: Option<Win>,
+    weight: Option<Win>,
+    font_style: Option<Win>,
+    underline: Option<Win>,
+    strike: Option<Win>,
+    transform: Option<Win>,
+    align: Option<Win>,
+}
+
+fn better(slot: Option<Win>, w: Win) -> Option<Win> {
+    match slot {
+        Some(old) => {
+            if old.rank > w.rank { Some(old) } else { Some(w) }
+        }
+        None => Some(w),
+    }
+}
+
+fn offer(p: &mut Pending, prop: Prop, w: Win) {
+    match prop {
+        Prop::Display => p.display = better(p.display, w),
+        Prop::Visibility => p.visibility = better(p.visibility, w),
+        Prop::WhiteSpace => p.white_space = better(p.white_space, w),
+        Prop::ListStyle => p.list_style = better(p.list_style, w),
+        Prop::Weight => p.weight = better(p.weight, w),
+        Prop::FontStyle => p.font_style = better(p.font_style, w),
+        Prop::Underline => p.underline = better(p.underline, w),
+        Prop::Strike => p.strike = better(p.strike, w),
+        Prop::Transform => p.transform = better(p.transform, w),
+        Prop::Align => p.align = better(p.align, w),
+    }
+}
+
+fn empty() -> Pending {
+    Pending {
+        display: None,
+        visibility: None,
+        white_space: None,
+        list_style: None,
+        weight: None,
+        font_style: None,
+        underline: None,
+        strike: None,
+        transform: None,
+        align: None,
+    }
+}
+
+/// The words of a value: its identifiers, lowercase, or `None` if it has anything but
+/// identifiers and whitespace.
+fn words(value: &[Tok]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    for t in value {
+        match t {
+            Tok::Ident(w) => out.push(lower(w.as_slice())),
+            Tok::Whitespace => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The single keyword a value is, lowercase.
+fn keyword(value: &[Tok]) -> Option<Vec<u8>> {
+    let mut w = words(value)?;
+    if w.len() == 1 { w.pop() } else { None }
+}
+
+fn display(w: &[u8]) -> Option<Display> {
+    match w {
+        b"none" => Some(Display::None),
+        b"inline" | b"ruby" | b"ruby-text" => Some(Display::Inline),
+        b"block" | b"flex" | b"grid" | b"flow-root" | b"run-in" => Some(Display::Block),
+        b"list-item" => Some(Display::ListItem),
+        b"inline-block" | b"inline-flex" | b"inline-grid" => Some(Display::InlineBlock),
+        b"table" | b"inline-table" => Some(Display::Table),
+        b"table-row-group" => Some(Display::TableRowGroup),
+        b"table-header-group" => Some(Display::TableHeaderGroup),
+        b"table-footer-group" => Some(Display::TableFooterGroup),
+        b"table-row" => Some(Display::TableRow),
+        b"table-cell" => Some(Display::TableCell),
+        b"table-caption" => Some(Display::TableCaption),
+        b"table-column" => Some(Display::TableColumn),
+        b"table-column-group" => Some(Display::TableColumnGroup),
+        b"contents" => Some(Display::Contents),
+        _ => None,
+    }
+}
+
+fn list_style(w: &[u8]) -> Option<ListStyle> {
+    match w {
+        b"none" => Some(ListStyle::None),
+        b"disc" => Some(ListStyle::Disc),
+        b"circle" => Some(ListStyle::Circle),
+        b"square" => Some(ListStyle::Square),
+        b"decimal" | b"decimal-leading-zero" => Some(ListStyle::Decimal),
+        b"lower-alpha" | b"lower-latin" => Some(ListStyle::LowerAlpha),
+        b"upper-alpha" | b"upper-latin" => Some(ListStyle::UpperAlpha),
+        b"lower-roman" => Some(ListStyle::LowerRoman),
+        b"upper-roman" => Some(ListStyle::UpperRoman),
+        _ => None,
+    }
+}
+
+/// The value of a CSS-wide keyword for a property.
+fn wide(w: &[u8], inherited: bool) -> Option<Value> {
+    match w {
+        b"inherit" => Some(Value::Inherit),
+        b"initial" => Some(Value::Initial),
+        b"unset" | b"revert" | b"revert-layer" => {
+            if inherited { Some(Value::Inherit) } else { Some(Value::Initial) }
+        }
+        _ => None,
+    }
+}
+
+fn is_inherited(p: Prop) -> bool {
+    match p {
+        Prop::Display | Prop::Underline | Prop::Strike => false,
+        _ => true,
+    }
+}
+
+/// The integer a number token's text is, if it is a plain integer below 10000.
+fn integer(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 || text.len() > 4 {
+        return None;
+    }
+    let mut n: usize = 0;
+    for &c in text {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        if n < 1000 {
+            n = n * 10 + (c - b'0') as usize;
+        }
+    }
+    Some(n)
+}
+
+/// The settings a declaration makes, appended to `out`. An invalid declaration makes none.
+fn settings(d: &Decl, out: &mut Vec<Set>) {
+    let v = d.value.as_slice();
+    let important = d.important;
+    let name = d.name.as_slice();
+    let props: &[Prop] = match name {
+        b"display" => &[Prop::Display],
+        b"visibility" => &[Prop::Visibility],
+        b"white-space" => &[Prop::WhiteSpace],
+        b"list-style-type" | b"list-style" => &[Prop::ListStyle],
+        b"font-weight" => &[Prop::Weight],
+        b"font-style" => &[Prop::FontStyle],
+        b"font" => &[Prop::Weight, Prop::FontStyle],
+        b"text-decoration" | b"text-decoration-line" => &[Prop::Underline, Prop::Strike],
+        b"text-transform" => &[Prop::Transform],
+        b"text-align" => &[Prop::Align],
+        _ => return,
+    };
+    // A CSS-wide keyword sets every property the declaration covers.
+    if let Some(k) = keyword(v) {
+        if wide(k.as_slice(), true).is_some() {
+            for &p in props {
+                if let Some(value) = wide(k.as_slice(), is_inherited(p)) {
+                    out.push(Set { prop: p, value, important });
+                }
+            }
+            return;
+        }
+    }
+    match name {
+        b"display" => {
+            if let Some(k) = keyword(v) {
+                if let Some(x) = display(k.as_slice()) {
+                    out.push(Set { prop: Prop::Display, value: Value::Display(x), important });
+                }
+            }
+        }
+        b"visibility" => {
+            if let Some(k) = keyword(v) {
+                let x = match k.as_slice() {
+                    b"visible" => Some(true),
+                    b"hidden" | b"collapse" => Some(false),
+                    _ => None,
+                };
+                if let Some(x) = x {
+                    out.push(Set { prop: Prop::Visibility, value: Value::Visible(x), important });
+                }
+            }
+        }
+        b"white-space" => {
+            if let Some(k) = keyword(v) {
+                let x = match k.as_slice() {
+                    b"normal" => Some(WhiteSpace::Normal),
+                    b"pre" => Some(WhiteSpace::Pre),
+                    b"nowrap" => Some(WhiteSpace::Nowrap),
+                    b"pre-wrap" | b"break-spaces" => Some(WhiteSpace::PreWrap),
+                    b"pre-line" => Some(WhiteSpace::PreLine),
+                    _ => None,
+                };
+                if let Some(x) = x {
+                    out.push(Set { prop: Prop::WhiteSpace, value: Value::WhiteSpace(x), important });
+                }
+            }
+        }
+        b"list-style-type" => {
+            if let Some(k) = keyword(v) {
+                // An unknown counter style counts as `decimal`.
+                let x = match list_style(k.as_slice()) {
+                    Some(x) => x,
+                    None => ListStyle::Decimal,
+                };
+                out.push(Set { prop: Prop::ListStyle, value: Value::ListStyle(x), important });
+            }
+        }
+        b"list-style" => {
+            // The shorthand: a type keyword among its words, or `disc`.
+            let mut x = ListStyle::Disc;
+            for t in v {
+                if let Tok::Ident(w) = t {
+                    if let Some(s) = list_style(lower(w.as_slice()).as_slice()) {
+                        x = s;
+                    }
+                }
+            }
+            out.push(Set { prop: Prop::ListStyle, value: Value::ListStyle(x), important });
+        }
+        b"font-weight" => {
+            let number = if v.len() == 1 {
+                match &v[0] {
+                    Tok::Number(n) => integer(n.as_slice()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let x = match number {
+                Some(n) => Some(n >= 600),
+                None => match keyword(v) {
+                    Some(k) => match k.as_slice() {
+                        b"bold" | b"bolder" => Some(true),
+                        b"normal" | b"lighter" => Some(false),
+                        _ => None,
+                    },
+                    None => None,
+                },
+            };
+            if let Some(x) = x {
+                out.push(Set { prop: Prop::Weight, value: Value::Bold(x), important });
+            }
+        }
+        b"font-style" => {
+            if let Some(Tok::Ident(w)) = v.first() {
+                let x = match lower(w.as_slice()).as_slice() {
+                    b"italic" | b"oblique" => Some(true),
+                    b"normal" => Some(false),
+                    _ => None,
+                };
+                if let Some(x) = x {
+                    out.push(Set { prop: Prop::FontStyle, value: Value::Italic(x), important });
+                }
+            }
+        }
+        b"font" => {
+            // The words before the size give the style and the weight; the others reset.
+            let mut bold = false;
+            let mut italic = false;
+            for t in v {
+                match t {
+                    Tok::Ident(w) => match lower(w.as_slice()).as_slice() {
+                        b"bold" | b"bolder" => bold = true,
+                        b"italic" | b"oblique" => italic = true,
+                        _ => {}
+                    },
+                    Tok::Number(n) => {
+                        if let Some(n) = integer(n.as_slice()) {
+                            bold = n >= 600;
+                        }
+                    }
+                    Tok::Whitespace => {}
+                    _ => break,
+                }
+            }
+            out.push(Set { prop: Prop::Weight, value: Value::Bold(bold), important });
+            out.push(Set { prop: Prop::FontStyle, value: Value::Italic(italic), important });
+        }
+        b"text-decoration" | b"text-decoration-line" => {
+            let mut under = false;
+            let mut strike = false;
+            for t in v {
+                if let Tok::Ident(w) = t {
+                    match lower(w.as_slice()).as_slice() {
+                        b"underline" => under = true,
+                        b"line-through" => strike = true,
+                        _ => {}
+                    }
+                }
+            }
+            out.push(Set { prop: Prop::Underline, value: Value::Underline(under), important });
+            out.push(Set { prop: Prop::Strike, value: Value::Strike(strike), important });
+        }
+        b"text-transform" => {
+            if let Some(k) = keyword(v) {
+                let x = match k.as_slice() {
+                    b"none" => Some(Transform::None),
+                    b"uppercase" => Some(Transform::Uppercase),
+                    b"lowercase" => Some(Transform::Lowercase),
+                    b"capitalize" => Some(Transform::Capitalize),
+                    _ => None,
+                };
+                if let Some(x) = x {
+                    out.push(Set { prop: Prop::Transform, value: Value::Transform(x), important });
+                }
+            }
+        }
+        b"text-align" => {
+            if let Some(k) = keyword(v) {
+                let x = match k.as_slice() {
+                    b"left" | b"start" | b"justify" | b"-webkit-left" => Some(Align::Left),
+                    b"center" | b"-webkit-center" | b"-moz-center" => Some(Align::Center),
+                    b"right" | b"end" | b"-webkit-right" => Some(Align::Right),
+                    _ => None,
+                };
+                if let Some(x) = x {
+                    out.push(Set { prop: Prop::Align, value: Value::Align(x), important });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ranks: a level for origin and importance, times this, plus the specificity.
+const LEVEL: usize = 33554432;
+/// The specificity of a `style` attribute: above every selector's.
+const STYLE_ATTRIBUTE: usize = 16777216;
+
+/// The level of a declaration from the user agent (`ua`) or the author.
+fn level(ua: bool, important: bool) -> usize
+    ensures { result ≤ 3 }
+{
+    if ua {
+        if important { 3 } else { 0 }
+    } else {
+        if important { 2 } else { 1 }
+    }
+}
+
+fn rank(ua: bool, important: bool, specificity: usize) -> usize {
+    let s = if specificity <= STYLE_ATTRIBUTE { specificity } else { STYLE_ATTRIBUTE };
+    level(ua, important) * LEVEL + s
+}
+
+/// Applies the rules of style sheet `css`.
+fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, pending: &mut Vec<Pending>) {
+    for rule in stylesheet(css) {
+        let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
+            continue
+        };
+        let mut sets = Vec::new();
+        for d in rule.decls.as_slice() {
+            settings(d, &mut sets);
+        }
+        if sets.len() == 0 {
+            continue;
+        }
+        for sel in selectors.as_slice() {
+            let marked = select(dom, t, sel);
+            for &e in t.order.as_slice() {
+                if e < marked.len() && marked[e] && e < pending.len() {
+                    for s in sets.as_slice() {
+                        let w = Win { rank: rank(ua, s.important, sel.specificity), value: s.value };
+                        if e < pending.len() {
+                            offer(&mut pending[e], s.prop, w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies the `style` attributes.
+fn apply_attributes(dom: &Dom, t: &Tree, pending: &mut Vec<Pending>) {
+    for &e in t.order.as_slice() {
+        if let Some(css) = dom.attribute(e, b"style") {
+            if e < pending.len() {
+                let mut sets = Vec::new();
+                for d in style_attribute(css).as_slice() {
+                    settings(&d, &mut sets);
+                }
+                for s in sets.as_slice() {
+                    let w = Win { rank: rank(false, s.important, STYLE_ATTRIBUTE), value: s.value };
+                    if e < pending.len() {
+                        offer(&mut pending[e], s.prop, w);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The text of the `<style>` elements under `root` whose `media` a screen meets, in tree order:
+/// the document's author style sheets.
+pub fn style_elements(dom: &Dom, root: usize) -> Vec<Vec<u8>> {
+    let t = tree(dom, root);
+    let mut out = Vec::new();
+    for &e in t.order.as_slice() {
+        if dom.is_html(e, html::Tag::Style) {
+            let applies = match dom.attribute(e, b"media") {
+                Some(m) => media_matches(tokenize(m).as_slice()),
+                None => true,
+            };
+            if applies {
+                let mut css = Vec::new();
+                for &c in dom.children(e) {
+                    if let Some(node) = dom.node(c) {
+                        if let html::Data::Text(s) = &node.data {
+                            css.extend_from_slice(s.as_slice());
+                        }
+                    }
+                }
+                out.push(css);
+            }
+        }
+    }
+    out
+}
+
+/// What the winning declaration says about a property.
+#[derive(Clone, Copy, Drop)]
+enum Choice<T> {
+    Unset,
+    Inherit,
+    Initial,
+    Is(T),
+}
+
+/// A computed value from the cascade's choice, the parent's value and the initial value.
+fn pick<T: Copy>(c: Choice<T>, parent: T, init: T, inherited: bool) -> T {
+    match c {
+        Choice::Is(x) => x,
+        Choice::Inherit => parent,
+        Choice::Initial => init,
+        Choice::Unset => {
+            if inherited { parent } else { init }
+        }
+    }
+}
+
+fn get_display(w: Option<Win>) -> Choice<Display> {
+    match w {
+        Some(win) => match win.value {
+            Value::Display(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_visible(w: Option<Win>) -> Choice<bool> {
+    match w {
+        Some(win) => match win.value {
+            Value::Visible(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_white_space(w: Option<Win>) -> Choice<WhiteSpace> {
+    match w {
+        Some(win) => match win.value {
+            Value::WhiteSpace(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_list_style(w: Option<Win>) -> Choice<ListStyle> {
+    match w {
+        Some(win) => match win.value {
+            Value::ListStyle(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_bold(w: Option<Win>) -> Choice<bool> {
+    match w {
+        Some(win) => match win.value {
+            Value::Bold(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_italic(w: Option<Win>) -> Choice<bool> {
+    match w {
+        Some(win) => match win.value {
+            Value::Italic(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_underline(w: Option<Win>) -> Choice<bool> {
+    match w {
+        Some(win) => match win.value {
+            Value::Underline(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_strike(w: Option<Win>) -> Choice<bool> {
+    match w {
+        Some(win) => match win.value {
+            Value::Strike(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_transform(w: Option<Win>) -> Choice<Transform> {
+    match w {
+        Some(win) => match win.value {
+            Value::Transform(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn get_align(w: Option<Win>) -> Choice<Align> {
+    match w {
+        Some(win) => match win.value {
+            Value::Align(x) => Choice::Is(x),
+            Value::Inherit => Choice::Inherit,
+            _ => Choice::Initial,
+        },
+        None => Choice::Unset,
+    }
+}
+
+fn resolve(p: &Pending, parent: &Style) -> Style {
+    let init = initial();
+    // Text decorations propagate: an element has its ancestors' as well as its own.
+    let own_underline = pick(get_underline(p.underline), parent.underline, false, false);
+    let own_strike = pick(get_strike(p.strike), parent.strike, false, false);
+    Style {
+        display: pick(get_display(p.display), parent.display, init.display, false),
+        visible: pick(get_visible(p.visibility), parent.visible, init.visible, true),
+        white_space: pick(get_white_space(p.white_space), parent.white_space, init.white_space, true),
+        list_style: pick(get_list_style(p.list_style), parent.list_style, init.list_style, true),
+        bold: pick(get_bold(p.weight), parent.bold, init.bold, true),
+        italic: pick(get_italic(p.font_style), parent.italic, init.italic, true),
+        underline: parent.underline || own_underline,
+        strike: parent.strike || own_strike,
+        transform: pick(get_transform(p.transform), parent.transform, init.transform, true),
+        align: pick(get_align(p.align), parent.align, init.align, true),
+    }
+}
+
+/// The computed style of every node under `root`, indexed by node, from the user-agent style
+/// sheet, the author style sheets `sheets` (in order) and the `style` attributes. A node that is
+/// not an element has its parent's inherited style, with `display: inline`; a node outside the
+/// tree has the initial style.
+pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>]) -> Vec<Style> {
+    let n = dom.len();
+    let t = tree(dom, root);
+    let mut pending = Vec::new();
+    let mut styles = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        pending.push(empty());
+        styles.push(initial());
+        i += 1;
+    }
+    apply_sheet(dom, &t, crate::ua::UA, true, &mut pending);
+    for css in sheets {
+        apply_sheet(dom, &t, css.as_slice(), false, &mut pending);
+    }
+    apply_attributes(dom, &t, &mut pending);
+    for &e in t.order.as_slice() {
+        let parent = match dom.parent(e) {
+            Some(p) => {
+                if p < styles.len() && dom.element(p).is_some() { styles[p] } else { initial() }
+            }
+            None => initial(),
+        };
+        if e < styles.len() && e < pending.len() {
+            if dom.element(e).is_some() {
+                styles[e] = resolve(&pending[e], &parent);
+            } else {
+                let mut s = parent;
+                s.display = Display::Inline;
+                styles[e] = s;
+            }
+        }
+    }
+    styles
+}
+
+/// Whether element `e` is in the HTML namespace; foreign elements are styled the same way.
+pub fn is_html(dom: &Dom, e: usize) -> bool {
+    dom.ns(e) == Some(Ns::Html)
+}
