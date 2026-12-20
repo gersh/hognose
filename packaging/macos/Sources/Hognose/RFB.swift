@@ -12,7 +12,7 @@ struct RFBError: Error, CustomStringConvertible {
 final class RFBClient {
     private let fd: Int32
     private var buffer = [UInt8](repeating: 0, count: 1 << 16)
-    private var start = 0, end = 0
+    private var head = 0, tail = 0  // the unread bytes are buffer[head..<tail]
     private let sendLock = NSLock()
     let frameLock = NSLock()
     private(set) var width = 0
@@ -229,20 +229,20 @@ final class RFBClient {
 
     // Reading and writing.
     private func fill() throws {
-        if start == end { start = 0; end = 0 }
-        let k = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!.advanced(by: end), $0.count - end) }
+        if head == tail { head = 0; tail = 0 }
+        let k = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!.advanced(by: tail), $0.count - tail) }
         if k <= 0 { throw RFBError("closed") }
-        end += k
+        tail += k
     }
 
     private func read(_ n: Int) throws -> [UInt8] {
         var out = [UInt8]()
         out.reserveCapacity(n)
         while out.count < n {
-            if start == end { try fill() }
-            let k = min(n - out.count, end - start)
-            out.append(contentsOf: buffer[start..<start + k])
-            start += k
+            if head == tail { try fill() }
+            let k = min(n - out.count, tail - head)
+            out.append(contentsOf: buffer[head..<head + k])
+            head += k
         }
         return out
     }
