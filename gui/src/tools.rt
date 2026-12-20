@@ -1,0 +1,300 @@
+//! The developer tools in the window: the inspector (F12, or Ctrl-Shift-I), which highlights an
+//! element's boxes and shows what it is, its boxes, its computed values and the rules that
+//! match it in a panel along the bottom; and view source (Ctrl-U, or a `view-source:` address).
+//! What they show is worked out in the `devtools` crate.
+
+use boxes::control::hit;
+use boxes::paint::Item;
+use html::Dom;
+use shell::{BAR, Key};
+use crate::page::*;
+use crate::input::boxes_of;
+
+/// The inspector's state.
+#[derive(Drop)]
+pub struct Inspector {
+    /// The element shown.
+    pub node: usize,
+    /// What the panel says of it, wrapped to the window.
+    pub lines: Vec<Vec<u8>>,
+    /// The first line in sight.
+    pub first: usize,
+    /// Whether a click chose the element; until then, it is the one under the pointer.
+    pub pinned: bool,
+}
+
+/// The `<body>`, else the root element: what the inspector starts with.
+#[total]
+fn start_node(dom: &Dom, root: usize) -> usize {
+    for &c in dom.children(root) {
+        if dom.is_html(c, html::Tag::Body) {
+            return c;
+        }
+    }
+    root
+}
+
+/// Opens the inspector, or closes it.
+#[partial]
+#[unconfined]
+pub fn toggle(b: &mut Browser) {
+    if b.inspector.is_some() {
+        b.inspector = None;
+        arrange(b);
+        clamp(b);
+        return;
+    }
+    let node = {
+        let dom = dom_of(&b.page);
+        start_node(dom, root_of(dom))
+    };
+    b.inspector = Some(Inspector { node, lines: Vec::new(), first: 0, pinned: false });
+    // The page's view is shorter by the panel.
+    arrange(b);
+    clamp(b);
+    show(b, node);
+}
+
+/// After a new page: the inspector, if open, shows its body.
+#[partial]
+#[unconfined]
+pub fn reset(b: &mut Browser) {
+    if b.inspector.is_some() {
+        let node = {
+            let dom = dom_of(&b.page);
+            start_node(dom, root_of(dom))
+        };
+        if let Some(i) = &mut b.inspector {
+            i.pinned = false;
+        }
+        show(b, node);
+    }
+}
+
+/// Shows element `node` in the inspector.
+#[partial]
+#[unconfined]
+pub fn show(b: &mut Browser, node: usize) {
+    let width = b.width.min(4096) as i64;
+    let height = view_height(b);
+    let lines = {
+        let p = &b.page;
+        let dom = dom_of(p);
+        let root = root_of(dom);
+        match &p.arranged {
+            Some(a) => {
+                let screen = Some(css::media::Screen { width, height });
+                devtools::inspect::describe(dom, root, a.styles.as_slice(), a.visuals.as_slice(), &a.layout, p.sheets.as_slice(), screen, node)
+            }
+            None => Vec::new(),
+        }
+    };
+    let wrapped = devtools::inspect::wrap(lines.as_slice(), devtools::inspect::panel_cols(width));
+    if let Some(i) = &mut b.inspector {
+        i.node = node;
+        i.lines = wrapped;
+        i.first = 0;
+    }
+}
+
+/// The element node of `n`, or of its nearest element ancestor (a hit can name text).
+#[total]
+fn element_of(dom: &Dom, n: usize) -> usize {
+    let mut at = n;
+    let mut fuel: usize = 0;
+    while fuel < 4096 && dom.element(at).is_none() {
+        match dom.parent(at) {
+            Some(p) => at = p,
+            None => return n,
+        }
+        fuel += 1;
+    }
+    at
+}
+
+/// The element sibling before (`ahead` false) or after `n`.
+#[total]
+fn sibling(dom: &Dom, n: usize, ahead: bool) -> Option<usize> {
+    let p = dom.parent(n)?;
+    let kids = dom.children(p);
+    let mut found: Option<usize> = None;
+    let mut seen = false;
+    for &c in kids {
+        if c == n {
+            seen = true;
+            if !ahead && found.is_some() {
+                return found;
+            }
+            if !ahead {
+                return None;
+            }
+        } else if dom.element(c).is_some() {
+            if ahead && seen {
+                return Some(c);
+            }
+            if !ahead {
+                found = Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// What a key does while the inspector is open: true if it took it. Up goes to the parent,
+/// Down to the first child element, Left and Right to the element siblings, Page Up and Page
+/// Down move through the panel's lines, Escape closes it.
+#[partial]
+#[unconfined]
+pub fn key(b: &mut Browser, k: Key) -> bool {
+    let Some(i) = &b.inspector else {
+        return false
+    };
+    let node = i.node;
+    let rows = devtools::inspect::panel_rows(b.height.min(4096) as i64);
+    let next: Option<usize> = {
+        let dom = dom_of(&b.page);
+        match k {
+            Key::Up => match dom.parent(node) {
+                Some(p) if dom.element(p).is_some() => Some(p),
+                _ => None,
+            },
+            Key::Down => {
+                let mut first: Option<usize> = None;
+                for &c in dom.children(node) {
+                    if first.is_none() && dom.element(c).is_some() {
+                        first = Some(c);
+                    }
+                }
+                first
+            }
+            Key::Left => sibling(dom, node, false),
+            Key::Right => sibling(dom, node, true),
+            _ => None,
+        }
+    };
+    match k {
+        Key::Up | Key::Down | Key::Left | Key::Right => {
+            if let Some(n) = next {
+                if let Some(i) = &mut b.inspector {
+                    i.pinned = true;
+                }
+                show(b, n);
+            }
+            true
+        }
+        Key::PageUp => {
+            scroll_lines(b, 0i64.saturating_sub(rows.min(4096) as i64));
+            true
+        }
+        Key::PageDown => {
+            scroll_lines(b, rows.min(4096) as i64);
+            true
+        }
+        Key::Escape => {
+            toggle(b);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Moves the panel's lines by `d`.
+#[partial]
+#[unconfined]
+pub fn scroll_lines(b: &mut Browser, d: i64) {
+    let rows = devtools::inspect::panel_rows(b.height.min(4096) as i64);
+    if let Some(i) = &mut b.inspector {
+        let last = i.lines.len().saturating_sub(rows.max(1)).min(1 << 40) as i64;
+        let at = (i.first.min(1 << 40) as i64).saturating_add(d).max(0).min(last.max(0));
+        i.first = at as usize;
+    }
+}
+
+/// The window row where the panel starts.
+#[total]
+pub fn panel_top(height: usize) -> i64 {
+    let h = height.min(4096) as i64;
+    h.saturating_sub(devtools::inspect::panel_height(h))
+}
+
+/// What the pointer does while the inspector is open: true if it took the event. Over the
+/// page, it shows the element under it until a click pins one; the wheel over the panel moves
+/// its lines; a click on the panel does nothing.
+#[partial]
+#[unconfined]
+pub fn pointer(b: &mut Browser, pressed: u8, x: i64, y: i64) -> bool {
+    if b.inspector.is_none() || y < BAR as i64 {
+        return false;
+    }
+    if y >= panel_top(b.height) {
+        if pressed & 8 != 0 {
+            scroll_lines(b, -3);
+        }
+        if pressed & 16 != 0 {
+            scroll_lines(b, 3);
+        }
+        return true;
+    }
+    if pressed & 24 != 0 {
+        // The wheel over the page scrolls it.
+        return false;
+    }
+    let pinned = match &b.inspector {
+        Some(i) => i.pinned,
+        None => false,
+    };
+    let click = pressed & 1 != 0;
+    if pinned && !click {
+        return true;
+    }
+    let px = x;
+    let py = y.saturating_sub(BAR as i64).saturating_add(b.page.scroll);
+    let target = match &b.page.arranged {
+        Some(a) => {
+            let d = boxes_of(b, a);
+            hit(&d, &a.layout, px.saturating_mul(64), py.saturating_mul(64))
+        }
+        None => None,
+    };
+    let node = match target {
+        Some(n) => element_of(dom_of(&b.page), n),
+        None => return true,
+    };
+    if click {
+        if let Some(i) = &mut b.inspector {
+            i.pinned = true;
+        }
+    }
+    let same = match &b.inspector {
+        Some(i) => i.node == node,
+        None => true,
+    };
+    if !same {
+        show(b, node);
+    }
+    true
+}
+
+/// The highlight over the element shown, on the page.
+#[total]
+pub fn highlight(b: &Browser) -> Vec<Item> {
+    match (&b.inspector, &b.page.arranged) {
+        (Some(i), Some(a)) => devtools::inspect::highlight(&a.layout, i.node),
+        _ => Vec::new(),
+    }
+}
+
+/// The panel, in window coordinates.
+#[partial]
+#[unconfined]
+pub fn panel(b: &Browser) -> Vec<Item> {
+    let Some(i) = &b.inspector else {
+        return Vec::new()
+    };
+    let mut title = devtools::inspect::label(dom_of(&b.page), i.node);
+    title.extend_from_slice(b"   \xe2\x80\x94 click to pick; \xe2\x86\x91\xe2\x86\x93\xe2\x86\x90\xe2\x86\x92 move; PgUp/PgDn scroll; Esc closes");
+    if !i.pinned {
+        title.extend_from_slice(b" (following the pointer)");
+    }
+    devtools::inspect::panel(title.as_slice(), i.lines.as_slice(), i.first, b.width.min(4096) as i64, b.height.min(4096) as i64)
+}

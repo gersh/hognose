@@ -1,0 +1,321 @@
+//! View source: a page's HTML shown as a page of its own, a numbered line each, its tags,
+//! attributes, values and comments in colours.
+
+/// How a piece of source is coloured, by its class in the page this writes.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Class {
+    Text,
+    Tag,
+    Name,
+    Value,
+    Comment,
+    Doctype,
+}
+
+/// Where the scanner is.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum State {
+    Text,
+    /// A tag's name.
+    TagName,
+    /// Between a tag's attributes.
+    Attrs,
+    /// Just after an attribute's `=`.
+    Equals,
+    /// In a value quoted by this byte.
+    Quoted(u8),
+    Unquoted,
+    Comment,
+    Doctype,
+    /// The text of a `<script>` (true) or `<style>` (false), up to its end tag.
+    Raw(bool),
+}
+
+/// The largest source shown, in bytes: past it, the page says it stops.
+pub const MAX_SOURCE: usize = 1 << 22;
+
+/// The page's style sheet.
+const STYLE: &[u8] = b"<style>body{margin:8px;background:#fff;color:#000;font-family:DejaVu Sans Mono;font-size:13px}div{white-space:pre-wrap;line-height:17px}.n{color:#999}.t{color:#881280}.a{color:#994500}.v{color:#1a1aa6}.c{color:#236e25}.d{color:#808080}</style>";
+
+/// The class attribute's value for a class.
+pub fn class_name(c: Class) -> &'static [u8] {
+    match c {
+        Class::Text => b"",
+        Class::Tag => b"t",
+        Class::Name => b"a",
+        Class::Value => b"v",
+        Class::Comment => b"c",
+        Class::Doctype => b"d",
+    }
+}
+
+/// Whether `src` has `word` at `at`, ignoring ASCII case (`word` is lower case).
+pub fn starts_ci(src: &[u8], at: usize, word: &[u8]) -> bool {
+    if at > src.len() || src.len() - at < word.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < word.len() {
+        let mut c = src[at + k];
+        if c >= b'A' && c <= b'Z' {
+            c = c + 32;
+        }
+        if c != word[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\x0c'
+}
+
+fn letter(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+}
+
+/// The decimal digits of `n`.
+pub fn digits(n: usize) -> Vec<u8> {
+    let mut rev: Vec<u8> = Vec::new();
+    let mut m = n;
+    let mut fuel: usize = 0;
+    while fuel < 20 {
+        rev.push(b'0' + (m % 10) as u8);
+        m = m / 10;
+        if m == 0 {
+            break;
+        }
+        fuel += 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut k = rev.len();
+    while k > 0 {
+        k -= 1;
+        out.push(rev[k]);
+    }
+    out
+}
+
+/// Escapes one byte of text into the page.
+fn put(out: &mut Vec<u8>, c: u8) {
+    if c == b'&' {
+        out.extend_from_slice(b"&amp;");
+    } else if c == b'<' {
+        out.extend_from_slice(b"&lt;");
+    } else if c == b'>' {
+        out.extend_from_slice(b"&gt;");
+    } else if c == b'\t' {
+        out.extend_from_slice(b"    ");
+    } else {
+        out.push(c);
+    }
+}
+
+/// Escapes text into the page.
+pub fn escape(out: &mut Vec<u8>, text: &[u8]) {
+    for &c in text {
+        put(out, c);
+    }
+}
+
+/// Starts line `line` of `width` digits: its `<div>` and its number.
+fn start_line(out: &mut Vec<u8>, line: usize, width: usize) {
+    out.extend_from_slice(b"<div><span class=n>");
+    let d = digits(line);
+    let mut k = d.len();
+    while k < width && k < 64 {
+        out.push(b' ');
+        k += 1;
+    }
+    out.extend_from_slice(d.as_slice());
+    out.extend_from_slice(b"  </span>");
+}
+
+/// What the scanner does with the byte at `i`: the state after it and the byte's class.
+pub fn step(src: &[u8], i: usize, state: State, name_start: usize) -> (State, Class) {
+    if i >= src.len() {
+        return (state, Class::Text);
+    }
+    let c = src[i];
+    match state {
+        State::Text => {
+            if c == b'<' {
+                if starts_ci(src, i, b"<!--") {
+                    return (State::Comment, Class::Comment);
+                }
+                if starts_ci(src, i, b"<!") || starts_ci(src, i, b"<?") {
+                    return (State::Doctype, Class::Doctype);
+                }
+                if i + 1 < src.len() && (letter(src[i + 1]) || src[i + 1] == b'/') {
+                    return (State::TagName, Class::Tag);
+                }
+            }
+            (State::Text, Class::Text)
+        }
+        State::TagName => {
+            if c == b'>' {
+                (after_tag(src, name_start), Class::Tag)
+            } else if space(c) {
+                (State::Attrs, Class::Text)
+            } else {
+                (State::TagName, Class::Tag)
+            }
+        }
+        State::Attrs => {
+            if c == b'>' {
+                (after_tag(src, name_start), Class::Tag)
+            } else if c == b'/' {
+                (State::Attrs, Class::Tag)
+            } else if c == b'=' {
+                (State::Equals, Class::Text)
+            } else if space(c) {
+                (State::Attrs, Class::Text)
+            } else {
+                (State::Attrs, Class::Name)
+            }
+        }
+        State::Equals => {
+            if c == b'"' || c == b'\'' {
+                (State::Quoted(c), Class::Value)
+            } else if c == b'>' {
+                (after_tag(src, name_start), Class::Tag)
+            } else if space(c) {
+                (State::Equals, Class::Text)
+            } else {
+                (State::Unquoted, Class::Value)
+            }
+        }
+        State::Quoted(q) => {
+            if c == q {
+                (State::Attrs, Class::Value)
+            } else {
+                (State::Quoted(q), Class::Value)
+            }
+        }
+        State::Unquoted => {
+            if c == b'>' {
+                (after_tag(src, name_start), Class::Tag)
+            } else if space(c) {
+                (State::Attrs, Class::Text)
+            } else {
+                (State::Unquoted, Class::Value)
+            }
+        }
+        State::Comment => {
+            if c == b'>' && i >= 2 && src[i - 1] == b'-' && src[i - 2] == b'-' && i >= name_start && i - name_start >= 4 {
+                (State::Text, Class::Comment)
+            } else {
+                (State::Comment, Class::Comment)
+            }
+        }
+        State::Doctype => {
+            if c == b'>' {
+                (State::Text, Class::Doctype)
+            } else {
+                (State::Doctype, Class::Doctype)
+            }
+        }
+        State::Raw(script) => {
+            let word: &[u8] = if script { b"</script" } else { b"</style" };
+            if c == b'<' && starts_ci(src, i, word) {
+                (State::TagName, Class::Tag)
+            } else {
+                (State::Raw(script), Class::Text)
+            }
+        }
+    }
+}
+
+/// The state after a tag that starts at `start` (its `<`) ends: the text of a `<script>` or
+/// `<style>` start tag is raw, else text.
+pub fn after_tag(src: &[u8], start: usize) -> State {
+    if starts_ci(src, start, b"<script") && !word_goes_on(src, start.saturating_add(7)) {
+        return State::Raw(true);
+    }
+    if starts_ci(src, start, b"<style") && !word_goes_on(src, start.saturating_add(6)) {
+        return State::Raw(false);
+    }
+    State::Text
+}
+
+/// Whether a tag name goes on at `at`.
+fn word_goes_on(src: &[u8], at: usize) -> bool {
+    at < src.len() && (letter(src[at]) || (src[at] >= b'0' && src[at] <= b'9') || src[at] == b'-')
+}
+
+/// The number of lines in `src`.
+pub fn lines(src: &[u8]) -> usize {
+    let mut n: usize = 1;
+    for &c in src {
+        if c == b'\n' {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// A page showing `src`, the source of the page at `address`.
+pub fn source_page(src0: &[u8], address: &[u8]) -> Vec<u8> {
+    let cut = src0.len() > MAX_SOURCE;
+    let src = if cut { &src0[..MAX_SOURCE] } else { src0 };
+    let mut out: Vec<u8> = b"<!DOCTYPE html><html><head><title>view-source:".to_vec();
+    escape(&mut out, address);
+    out.extend_from_slice(b"</title>");
+    out.extend_from_slice(STYLE);
+    out.extend_from_slice(b"</head><body>");
+    let width = digits(lines(src)).len();
+    let mut line: usize = 1;
+    start_line(&mut out, line, width);
+    let mut state = State::Text;
+    let mut name_start: usize = 0;
+    // The class whose span is open, if any.
+    let mut open: Class = Class::Text;
+    let mut i: usize = 0;
+    while i < src.len() {
+        let c = src[i];
+        let (next, class) = step(src, i, state, name_start);
+        if (state == State::Text || state == State::Raw(true) || state == State::Raw(false)) && next != state {
+            name_start = i;
+        }
+        state = next;
+        if c == b'\r' {
+            i += 1;
+            continue;
+        }
+        if c == b'\n' {
+            if open != Class::Text {
+                out.extend_from_slice(b"</span>");
+                open = Class::Text;
+            }
+            out.extend_from_slice(b"</div>");
+            line = line.saturating_add(1);
+            start_line(&mut out, line, width);
+            i += 1;
+            continue;
+        }
+        if class != open {
+            if open != Class::Text {
+                out.extend_from_slice(b"</span>");
+            }
+            if class != Class::Text {
+                out.extend_from_slice(b"<span class=");
+                out.extend_from_slice(class_name(class));
+                out.push(b'>');
+            }
+            open = class;
+        }
+        put(&mut out, c);
+        i += 1;
+    }
+    if open != Class::Text {
+        out.extend_from_slice(b"</span>");
+    }
+    out.extend_from_slice(b"</div>");
+    if cut {
+        out.extend_from_slice(b"<p class=n>(The rest is not shown: only the first 4 MiB of the source is.)</p>");
+    }
+    out.extend_from_slice(b"</body></html>");
+    out
+}

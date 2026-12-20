@@ -41,6 +41,18 @@ the page the last one left.
   sent when the scripts change the page. `fetch` and `XMLHttpRequest` go to the page's origin.
 - Without scripts (`--no-js`, or no engine), links are followed and fields can be typed in, but
   forms are not sent: that is the scripts' job here.
+- **View source:** Ctrl+U, or an address that starts `view-source:`, fetches the page again and
+  shows its HTML, a numbered line each, with tags, attributes, values and comments coloured.
+  It is a page in the history like any other (back returns; reload fetches it again), and the
+  bar shows `view-source:` before its address.
+- **The inspector:** F12 (or Ctrl+Shift+I) opens a panel along the bottom (the page's view is
+  shorter by it) on the `<body>`. The element under the pointer is highlighted as Chrome
+  highlights it, its margins orange, borders yellow, padding green and content blue, and the
+  panel says what it is: its path, its border box, its box's used margins, borders and padding,
+  its computed values, and the rules that match it with their declarations. A click pins an
+  element; Up goes to its parent, Down to its first child, Left and Right to its siblings;
+  Page Up, Page Down and the wheel over the panel scroll it; Escape or F12 closes it. The
+  panel's text comes from the `devtools` crate, which `boxdump inspect` prints too.
 
 ## How it works
 
@@ -72,7 +84,7 @@ hand-written pages, see `boxes`).
 Four planted bugs check the new code: a scroll farther than the view that moves a negative
 number of rows, taking a character off a field's text that never stops (both `shell`), a
 textarea's lines split one byte past its value (`boxes`), and trimming the typed address past
-its end (`gui`). All refused.
+its end (`gui`). All refused. The developer tools' own four are in `devtools`.
 
 Not proved: that what is shown is what a browser would show. The tests check that.
 
@@ -82,7 +94,7 @@ Not proved: that what is shown is what a browser would show. The tests check tha
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and
 what the site was asked for. After every step, the framebuffer built from incremental updates
 (CopyRect, ZRLE or Raw) must equal a full update of the same moment, which checks the damage and
-the copies. 20 cases, all passing:
+the copies. 22 cases, all passing (the vncdotool one is skipped without `--vncdo`):
 
 - the first frame; a link, back, forward, reload, Alt+Left; a link without scripts;
 - the wheel (with a CopyRect), Page Down, Home, End, and no update when nothing moved; a
@@ -93,6 +105,10 @@ the copies. 20 cases, all passing:
   listener, a script that navigates and back again;
 - the address bar (typing, Ctrl+L, Escape, a host without a scheme); an image; an error page and
   recovering from it;
+- view source by Ctrl+U (fetched again, tags in their colour), back, a typed `view-source:`
+  address and reloading it; the inspector by F12: the body highlighted, the pointer picking an
+  element whose margin, padding and content are checked pixel by pixel against the highlight's
+  colours blended over the page, a click pinning it, Left to its sibling, Escape closing it;
 - 16-bit, 8-bit and big-endian pixel formats, Raw only; viewers one after another, and one that
   sends junk; a password, wrong and right;
 - with `--vncdo PATH`, [vncdotool](https://github.com/sibson/vncdotool), an independent client,

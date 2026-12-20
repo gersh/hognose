@@ -1,0 +1,174 @@
+//! The style rules that match an element, written back out as text, for the inspector.
+
+use css::media::Screen;
+use css::parse::{Decl, style_attribute, stylesheet_on};
+use css::selector::{parse_list, select, tree};
+use css::syntax::Tok;
+use html::Dom;
+
+/// A rule that matches: the sheet it is in (`usize::MAX` for the `style` attribute), its
+/// selector list and its declarations, as text.
+#[derive(Clone, Drop)]
+pub struct Matched {
+    pub sheet: usize,
+    pub selector: Vec<u8>,
+    pub declarations: Vec<Vec<u8>>,
+}
+
+/// The most rules listed for an element.
+pub const MAX_RULES: usize = 200;
+
+/// Writes a name or string's bytes, as CSS would have them.
+fn name(out: &mut Vec<u8>, v: &[u8]) {
+    out.extend_from_slice(v);
+}
+
+/// Writes one token.
+pub fn token(out: &mut Vec<u8>, t: &Tok) {
+    match t {
+        Tok::Ident(v) => name(out, v.as_slice()),
+        Tok::Function(v) => {
+            name(out, v.as_slice());
+            out.push(b'(');
+        }
+        Tok::AtKeyword(v) => {
+            out.push(b'@');
+            name(out, v.as_slice());
+        }
+        Tok::Hash(v, _) => {
+            out.push(b'#');
+            name(out, v.as_slice());
+        }
+        Tok::Str(v) => {
+            out.push(b'"');
+            name(out, v.as_slice());
+            out.push(b'"');
+        }
+        Tok::BadString => out.extend_from_slice(b"\"\""),
+        Tok::Url(v) => {
+            out.extend_from_slice(b"url(");
+            name(out, v.as_slice());
+            out.push(b')');
+        }
+        Tok::BadUrl => out.extend_from_slice(b"url()"),
+        Tok::Delim(c) => out.push(*c),
+        Tok::Number(v) => name(out, v.as_slice()),
+        Tok::Percentage(v) => {
+            name(out, v.as_slice());
+            out.push(b'%');
+        }
+        Tok::Dimension(v, u) => {
+            name(out, v.as_slice());
+            name(out, u.as_slice());
+        }
+        Tok::Whitespace => out.push(b' '),
+        Tok::Cdo => out.extend_from_slice(b"<!--"),
+        Tok::Cdc => out.extend_from_slice(b"-->"),
+        Tok::Colon => out.push(b':'),
+        Tok::Semicolon => out.push(b';'),
+        Tok::Comma => out.extend_from_slice(b", "),
+        Tok::OpenSquare => out.push(b'['),
+        Tok::CloseSquare => out.push(b']'),
+        Tok::OpenParen => out.push(b'('),
+        Tok::CloseParen => out.push(b')'),
+        Tok::OpenCurly => out.push(b'{'),
+        Tok::CloseCurly => out.push(b'}'),
+    }
+}
+
+/// Tokens as text, with runs of whitespace as one space and none at either end, and no space
+/// before a comma.
+pub fn text_of(toks: &[Tok]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < toks.len() {
+        let t = &toks[k];
+        let space = match t {
+            Tok::Whitespace => true,
+            _ => false,
+        };
+        let comma = match t {
+            Tok::Comma => true,
+            _ => false,
+        };
+        if space {
+            if out.last() != Some(&b' ') && out.len() > 0 {
+                out.push(b' ');
+            }
+        } else {
+            if comma && out.last() == Some(&b' ') {
+                out.pop();
+            }
+            token(&mut out, t);
+        }
+        k += 1;
+    }
+    let mut n = out.len();
+    while n > 0 && n <= out.len() && out[n - 1] == b' ' {
+        n -= 1;
+    }
+    out.truncate(n);
+    out
+}
+
+/// A declaration as text: `name: value`, with `!important` if it is.
+pub fn declaration(d: &Decl) -> Vec<u8> {
+    let mut out = d.name.clone();
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(text_of(d.value.as_slice()).as_slice());
+    if d.important {
+        out.extend_from_slice(b" !important");
+    }
+    out
+}
+
+fn declarations(decls: &[Decl]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for d in decls {
+        out.push(declaration(d));
+    }
+    out
+}
+
+fn flag(v: &[bool], i: usize) -> bool {
+    if i < v.len() { v[i] } else { false }
+}
+
+/// The rules in `sheets` (for a screen, or for none: see `css::media::matches`) that match
+/// element `node` of the tree under `root`, the last first (the cascade's order, which wins ties,
+/// reversed), with its `style` attribute's declarations first of all. At most `MAX_RULES` from
+/// the sheets: the last ones.
+pub fn matching(dom: &Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Screen>, node: usize) -> Vec<Matched> {
+    let t = tree(dom, root);
+    let mut found: Vec<Matched> = Vec::new();
+    let mut s: usize = 0;
+    while s < sheets.len() {
+        for rule in stylesheet_on(sheets[s].as_slice(), screen) {
+            let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
+                continue
+            };
+            let mut hit = false;
+            for sel in selectors.as_slice() {
+                if !hit {
+                    let marked = select(dom, &t, sel);
+                    hit = flag(marked.as_slice(), node);
+                }
+            }
+            if hit {
+                found.push(Matched { sheet: s, selector: text_of(rule.prelude.as_slice()), declarations: declarations(rule.decls.as_slice()) });
+            }
+        }
+        s += 1;
+    }
+    let mut out: Vec<Matched> = Vec::new();
+    if let Some(css) = dom.attribute(node, b"style") {
+        out.push(Matched { sheet: usize::MAX, selector: b"element.style".to_vec(), declarations: declarations(style_attribute(css).as_slice()) });
+    }
+    let mut k = found.len();
+    let stop = found.len().saturating_sub(MAX_RULES);
+    while k > stop {
+        k -= 1;
+        out.push(found[k].clone());
+    }
+    out
+}

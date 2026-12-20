@@ -63,7 +63,8 @@ def page_images(html, folder):
 def chromium(cases):
     with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
         json.dump([{'html': c[1], 'width': c[2], 'height': c[3],
-                    'images': {src: base64.b64encode(data).decode() for src, data in (c[4] if len(c) > 4 else ())}}
+                    'images': {src: base64.b64encode(data).decode() for src, data in (c[4] if len(c) > 4 else ())},
+                    'screenshot': c[5] if len(c) > 5 else None}
                    for c in cases], f)
         name = f.name
     try:

@@ -1,7 +1,8 @@
 // Lays out pages in Chromium and prints each element's border box, for run_box_tests.py.
 // Input (a JSON file named on the command line): [{html, width, height}]. Output: one JSON
 // array per page of [tag, x, y, w, h] in pixels, in tree order, or null for an element
-// without a box; then the page's scroll height.
+// without a box; then the page's scroll height. A case with `screenshot` (a path) also saves
+// a PNG of the viewport there.
 const { chromium } = require('playwright');
 const fs = require('fs');
 (async () => {
@@ -30,6 +31,8 @@ const fs = require('fs');
       });
       return { rects, height: document.documentElement.scrollHeight };
     }));
+    // A screenshot of the viewport too, if the case names a file for it (pagecheck's --png).
+    if (c.screenshot) await page.screenshot({ path: c.screenshot });
   }
   await browser.close();
   process.stdout.write(JSON.stringify(out));

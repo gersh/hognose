@@ -18,6 +18,8 @@ pub struct Entry {
     pub url: Url,
     pub form: Option<Form>,
     pub scroll: i64,
+    /// Whether it shows the page's source (`view-source:`).
+    pub view: bool,
 }
 
 /// A page's document: a live one, whose scripts run, or a still one.
@@ -53,6 +55,8 @@ pub struct Page {
     pub focus: usize,
     pub scroll: i64,
     pub arranged: Option<Arranged>,
+    /// Whether it is a page's source, shown as a page (`view-source:`).
+    pub view: bool,
 }
 
 /// A select's options, open over the page: the select, the options, which is lit, and where
@@ -84,6 +88,8 @@ pub struct Browser {
     pub modifiers: u8,
     pub buttons: u8,
     pub popup: Option<Popup>,
+    /// The developer tools' inspector, while it is open.
+    pub inspector: Option<crate::tools::Inspector>,
 }
 
 #[partial]
@@ -92,7 +98,9 @@ pub fn still(html: &[u8], url: Option<Url>) -> Page {
     let parsed = html::parse(html);
     let dom = parsed.dom;
     let root = root_of(&dom);
-    Page { source: Source::Still(dom), root, sheets: Vec::new(), images: loader::no_pictures(), url, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None }
+    // Its own `<style>` elements (a still page made here has no linked sheets).
+    let sheets = css::cascade::style_elements(&dom, root);
+    Page { source: Source::Still(dom), root, sheets, images: loader::no_pictures(), url, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false }
 }
 
 #[partial]
@@ -124,7 +132,9 @@ pub fn dom_of(p: &Page) -> &Dom {
 #[total]
 pub fn view_height(b: &Browser) -> i64 {
     let h = b.height.min(4096) as i64;
-    if h > BAR as i64 + 1 { h - BAR as i64 } else { 1 }
+    let panel = if b.inspector.is_some() { devtools::inspect::panel_height(h) } else { 0 };
+    let room = h.saturating_sub(panel);
+    if room > BAR as i64 + 1 { room - BAR as i64 } else { 1 }
 }
 
 /// A page of scrolling: the view, less a step, so that a line stays in sight.
@@ -138,8 +148,23 @@ pub fn page_step(b: &Browser) -> i64 {
 #[partial]
 #[unconfined]
 pub fn go(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Origin, push: bool) {
+    go_view(b, url, form, origin, push, false);
+}
+
+/// The address the bar shows for a page.
+#[total]
+pub fn address_of(url: &Url, view: bool) -> Vec<u8> {
+    let mut a: Vec<u8> = if view { b"view-source:".to_vec() } else { Vec::new() };
+    a.extend_from_slice(serialize(url, false).as_slice());
+    a
+}
+
+/// Opens `url`, or with `view` its source, and shows it.
+#[partial]
+#[unconfined]
+pub fn go_view(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Origin, push: bool, view: bool) {
     // A link to a fragment of this same page moves within it.
-    if form.is_none() && url.fragment.is_some() {
+    if form.is_none() && url.fragment.is_some() && !view && !b.page.view {
         if let Some(here) = &b.page.url {
             if serialize(here, true) == serialize(&url, true) {
                 let scroll = anchor(&b.page, &url);
@@ -158,7 +183,7 @@ pub fn go(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Origin, p
     if b.at < b.history.len() {
         b.history[b.at].scroll = scroll_now;
     }
-    let mut page = match open(b, &url, form.as_ref(), origin) {
+    let mut page = match open(b, &url, form.as_ref(), origin, view) {
         Ok(p) => p,
         Err(message) => {
             let mut html = b"<!DOCTYPE html><body style='font-family: DejaVu Sans; padding: 40px'><h2>Can't open this page</h2><p>".to_vec();
@@ -174,17 +199,19 @@ pub fn go(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Origin, p
     };
     if push {
         b.history.truncate(b.at.saturating_add(1).min(b.history.len()));
-        b.history.push(Entry { url: shown.clone(), form, scroll: 0 });
+        b.history.push(Entry { url: shown.clone(), form, scroll: 0, view });
         b.at = b.history.len() - 1;
     } else if b.at < b.history.len() {
         page.scroll = b.history[b.at].scroll;
     }
-    b.page = page;
     b.popup = None;
-    b.bar.address = serialize(&shown, false);
+    page.view = view;
+    b.page = page;
+    b.bar.address = address_of(&shown, view);
     b.bar.editing = false;
     b.bar.selected = false;
     arrange(b);
+    crate::tools::reset(b);
     if push && shown.fragment.is_some() {
         if let Some(s) = anchor(&b.page, &shown) {
             b.page.scroll = s;
@@ -196,11 +223,20 @@ pub fn go(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Origin, p
 
 #[partial]
 #[unconfined]
-pub fn open(b: &mut Browser, url: &Url, form: Option<&Form>, origin: &net::Origin) -> Result<Page, Vec<u8>> {
+pub fn open(b: &mut Browser, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool) -> Result<Page, Vec<u8>> {
     let fetched = match loader::fetch(url, form, origin, &mut b.f) {
         Ok(g) => g,
         Err(e) => return Err(net::describe(&e)),
     };
+    if view {
+        let ct = match &fetched.content_type {
+            Some(c) => Some(c.as_slice()),
+            None => None,
+        };
+        let text = web::encoding::decode(fetched.body.as_slice(), ct);
+        let shown = devtools::source::source_page(text.as_slice(), serialize(&fetched.url, false).as_slice());
+        return Ok(still(shown.as_slice(), Some(fetched.url.clone())));
+    }
     let parsed = loader::parse_fetched(&fetched);
     let root = parsed.root;
     let address = Some(fetched.url.clone());
@@ -208,7 +244,7 @@ pub fn open(b: &mut Browser, url: &Url, form: Option<&Form>, origin: &net::Origi
         if parsed.html {
             let doc = loader::open(&fetched, parsed, &mut b.f, e.as_slice(), true);
             let sheets = doc.sheets.clone();
-            return Ok(Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None });
+            return Ok(Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false });
         }
     }
     let base = loader::base_url(&parsed.dom, &fetched.url);
@@ -216,7 +252,7 @@ pub fn open(b: &mut Browser, url: &Url, form: Option<&Form>, origin: &net::Origi
     let mut images = loader::no_pictures();
     let sources = loader::image_sources(&parsed.dom, root, &base);
     loader::fetch_pictures(sources.as_slice(), &base, &mut b.f, &mut images);
-    Ok(Page { source: Source::Still(parsed.dom), root, sheets, images, url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None })
+    Ok(Page { source: Source::Still(parsed.dom), root, sheets, images, url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false })
 }
 
 /// Where the element a URL's fragment names starts, in page pixels.
@@ -345,10 +381,14 @@ pub fn draw(b: &mut Browser) -> Vec<u32> {
     if let Some(a) = &b.page.arranged {
         paint(a.items.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, a.bitmaps.as_slice(), scroll);
     }
+    let marks = crate::tools::highlight(b);
+    paint(marks.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], scroll);
     if let Some(p) = &b.popup {
         let items = list_items(p);
         paint(items.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], scroll);
     }
+    let panel = crate::tools::panel(b);
+    paint(panel.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], 0);
     b.bar.can_back = b.at > 0;
     b.bar.can_forward = b.at.saturating_add(1) < b.history.len();
     if b.caches.len() == 0 {
@@ -392,7 +432,7 @@ pub fn reload(b: &mut Browser) {
         let e = b.history[b.at].clone();
         let scroll = b.page.scroll;
         b.history[b.at].scroll = scroll;
-        go(b, e.url, e.form, &net::by_user(), false);
+        go_view(b, e.url, e.form, &net::by_user(), false, e.view);
     }
 }
 
@@ -406,7 +446,7 @@ pub fn back(b: &mut Browser) {
         }
         b.at -= 1;
         let e = b.history[b.at].clone();
-        go(b, e.url, e.form, &net::by_user(), false);
+        go_view(b, e.url, e.form, &net::by_user(), false, e.view);
     }
 }
 
@@ -418,6 +458,6 @@ pub fn forward(b: &mut Browser) {
         b.history[b.at].scroll = scroll;
         b.at += 1;
         let e = b.history[b.at].clone();
-        go(b, e.url, e.form, &net::by_user(), false);
+        go_view(b, e.url, e.form, &net::by_user(), false, e.view);
     }
 }

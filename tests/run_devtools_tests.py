@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Tests the developer tools through `boxdump`: view source and the inspector.
+
+    python3 tests/run_devtools_tests.py [--random N] [--seed S] [FILES...]
+
+View source: the page `boxdump source` makes of a document must show its text exactly. Its
+lines, read back from the page (each line's `<div>`, less its number, unescaped), must be the
+document's lines, tabs as four spaces; its numbers must count from 1; and every run it colours
+as a tag must start one (`<`) or end one (`>` or `/>`). Checked on the box test pages (tests/boxes/*.html, or FILES) and on N
+random documents of HTML-ish bytes (default 300).
+
+The inspector: for each element of the box test pages at 800x600, what `boxdump inspect`
+says (its border box, its used margins, borders and padding, and its display, float, font
+size, color and background) is compared with Chromium's getBoundingClientRect and
+getComputedStyle. Lengths match within half a pixel; colors exactly. The differences known and
+left (KNOWN) are printed but don't fail the run.
+
+It needs boxdump built (bazel build -c opt //boxdump) and Playwright's Chromium.
+"""
+import argparse, base64, glob, html as htmllib, json, os, random, re, subprocess, sys, tempfile
+from html.parser import HTMLParser
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'tests'))
+import run_box_tests as T
+
+
+class Lines(HTMLParser):
+    """The text of each `<div>` of a view-source page, its number apart, and its tags' text."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.lines, self.numbers, self.tags = [], [], []
+        self.cur = None
+        self.span = []
+    def handle_starttag(self, tag, attrs):
+        if tag == 'div':
+            self.cur = ['', '']
+        elif tag == 'span' and self.cur is not None:
+            cls = dict(attrs).get('class')
+            self.span.append(cls)
+            if cls == 't':
+                self.tags.append('')
+    def handle_endtag(self, tag):
+        if tag == 'div' and self.cur is not None:
+            self.numbers.append(self.cur[0])
+            self.lines.append(self.cur[1])
+            self.cur = None
+        elif tag == 'span' and self.span:
+            self.span.pop()
+    def handle_data(self, d):
+        if self.cur is None:
+            return
+        if self.span and self.span[-1] == 'n':
+            self.cur[0] += d
+        else:
+            self.cur[1] += d
+            if self.span and self.span[-1] == 't':
+                self.tags[-1] += d
+
+
+def source_of(text):
+    r = subprocess.run([T.BOXDUMP], input=T.boxdump_input(text, 'source', ()), capture_output=True, timeout=60)
+    if r.returncode != 0:
+        return None
+    return r.stdout.decode('utf-8')
+
+
+def check_source(text):
+    """None if the view-source page of `text` shows it exactly, else what is wrong."""
+    page = source_of(text)
+    if page is None:
+        return 'boxdump failed'
+    p = Lines()
+    p.feed(page)
+    want = text.replace('\r', '').replace('\t', '    ').split('\n')
+    if p.lines != want:
+        for k, (a, b) in enumerate(zip(p.lines, want)):
+            if a != b:
+                return f'line {k + 1} shows {a!r}, not {b!r}'
+        return f'{len(p.lines)} lines shown, not {len(want)}'
+    if [n.strip() for n in p.numbers] != [str(k + 1) for k in range(len(want))]:
+        return 'the line numbers are wrong'
+    # A run in the tags' colour starts a tag, or ends one after its attributes.
+    for t in p.tags:
+        if not t[:1] in ('<', '>', '/'):
+            return f'a run coloured as a tag that neither starts nor ends one: {t!r}'
+    return None
+
+
+PIECES = ['<', '>', '</', '<!--', '-->', '<!DOCTYPE html>', '<p>', '<a href="x">', "<b class='y'>",
+          '<script>', '</script>', '<style>', '</style>', 'if (a < b) {}', '&amp;', '&', '\n', '\r\n',
+          '\t', ' ', '"', "'", '=', 'text', 'é', '日本', '<div id=z>', '/>', '<?xml?>', '<!x>', '--']
+
+
+def random_doc(rng):
+    return ''.join(rng.choice(PIECES) for _ in range(rng.randint(0, 60)))
+
+
+def px(s):
+    return float(s[:-2]) if s.endswith('px') else None
+
+
+def color(s):
+    """A getComputedStyle color as ours prints it."""
+    m = re.match(r'rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)', s)
+    if not m:
+        return s
+    r, g, b = (int(m.group(k)) for k in (1, 2, 3))
+    a = float(m.group(4)) if m.group(4) else 1.0
+    if a == 0:
+        return 'transparent'
+    out = '#%02x%02x%02x' % (r, g, b)
+    if a < 1:
+        out += '%02x' % round(a * 255)
+    return out
+
+
+def ours_values(text):
+    """The values to compare from `boxdump inspect`'s lines."""
+    v = {}
+    lines = text.splitlines()
+    if len(lines) > 1:
+        m = re.search(r'  ([-\d.]+)px × ([-\d.]+)px at ([-\d.]+)px, ([-\d.]+)px', lines[1])
+        v['rect'] = [float(m.group(k)) for k in (3, 4, 1, 2)] if m else None
+    for line in lines:
+        m = re.match(r'\S.*  margin (.+)  border (.+)  padding (.+)$', line)
+        if m and 'margin' not in v:
+            for name, part in zip(('margin', 'border', 'padding'), m.groups()):
+                v[name] = [float(x[:-2]) for x in part.split()]
+        m = re.match(r'display: ([\w-]+); float: (\w+);', line)
+        if m:
+            v['display'], v['float'] = m.groups()
+        m = re.match(r'font: (?:bold )?(?:italic )?([\d.]+)px .*; color: (\S+); background: (\S+)$', line)
+        if m:
+            v['font-size'] = float(m.group(1))
+            v['color'], v['background-color'] = m.group(2), m.group(3)
+    return v
+
+
+def compare(ours, theirs):
+    """The values that differ: [(name, ours, Chromium's)], and how many were compared."""
+    bad, n = [], 0
+    st = theirs['style']
+    if theirs['rect'] is not None or ours.get('rect') is not None:
+        n += 1
+        a, b = ours.get('rect'), theirs['rect']
+        if (a is None) != (b is None) or (a and any(abs(x - y) > 0.5 for x, y in zip(a, b))):
+            bad.append(('rect', a, b))
+    for name in ('margin', 'border', 'padding'):
+        if name in ours:
+            n += 1
+            sides = ('top', 'right', 'bottom', 'left')
+            want = [px(st[f'{name}-{s}-width' if name == 'border' else f'{name}-{s}']) for s in sides]
+            if any(w is None or abs(x - w) > 0.5 for x, w in zip(ours[name], want)):
+                bad.append((name, ours[name], want))
+    for name in ('display', 'float', 'color', 'background-color'):
+        if name in ours:
+            n += 1
+            want = color(st[name]) if 'color' in name else st[name]
+            if ours[name] != want:
+                bad.append((name, ours[name], want))
+    if 'font-size' in ours:
+        n += 1
+        if abs(ours['font-size'] - px(st['font-size'])) > 0.5:
+            bad.append(('font-size', ours['font-size'], st['font-size']))
+    return bad, n
+
+
+# Differences known and left: a select's background is #efefef to getComputedStyle, but
+# Chromium paints its native look, white, as hognose paints the select's background.
+KNOWN = {('select', 'background-color')}
+
+
+def chromium(cases):
+    with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
+        json.dump([{'html': h, 'width': w, 'height': ht,
+                    'images': {src: base64.b64encode(d).decode() for src, d in imgs}}
+                   for h, w, ht, imgs in cases], f)
+        name = f.name
+    try:
+        r = subprocess.run(['node', os.path.join(ROOT, 'tests/devtools_chromium.js'), name],
+                           capture_output=True, timeout=1800, check=True)
+    finally:
+        os.unlink(name)
+    return json.loads(r.stdout)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--random', type=int, default=300)
+    ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('files', nargs='*')
+    a = ap.parse_args()
+    files = a.files or sorted(glob.glob(os.path.join(ROOT, 'tests/boxes/*.html')))
+    failed = 0
+    # View source.
+    docs = [(os.path.basename(f), open(f, encoding='utf-8').read()) for f in files]
+    rng = random.Random(a.seed)
+    docs += [(f'random {k}', random_doc(rng)) for k in range(a.random)]
+    ok = 0
+    for name, text in docs:
+        why = check_source(text)
+        if why:
+            failed += 1
+            print(f'FAIL  view source of {name}: {why}')
+        else:
+            ok += 1
+    print(f'view source: {ok}/{len(docs)} documents shown exactly')
+    # The inspector.
+    W, H = 800, 600
+    pages = []
+    for f in files:
+        text = open(f, encoding='utf-8').read()
+        pages.append((text, W, H, T.page_images(text, os.path.dirname(f))))
+    theirs_all = chromium(pages)
+    agree = total = 0
+    for f, (text, _, _, imgs), theirs in zip(files, pages, theirs_all):
+        for k, t in enumerate(theirs):
+            r = subprocess.run([T.BOXDUMP], input=T.boxdump_input(text, f'inspect {W} {H} {k}', imgs),
+                               capture_output=True, timeout=60)
+            ours = ours_values(r.stdout.decode('utf-8', 'replace'))
+            bad, n = compare(ours, t)
+            total += n
+            agree += n - len(bad)
+            for name, x, y in bad:
+                known = (t['tag'], name) in KNOWN
+                if not known:
+                    failed += 1
+                print(f'{"known" if known else "differs"}  {os.path.basename(f)} #{k} {t["tag"]} {name}: ours {x}, Chromium {y}')
+    print(f'inspector: {agree}/{total} values agree with Chromium')
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()

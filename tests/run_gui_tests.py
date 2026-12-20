@@ -65,6 +65,8 @@ document.getElementById('box').style.background = c; };</script>""",
     '/navigate.html': STYLE + """<p><button id=b style='font-size:30px'>Away</button>
 <script>b.onclick = () => { location.href = '/blue.html'; };</script>""",
     '/image.html': STYLE + "<img src=/square.png width=80 height=40>",
+    '/boxes.html': STYLE + block('#ff0000', 50, id='a')
+        + "<div id=b style='height:50px; margin:20px; padding:10px; border:5px solid #000000; background:#0000ff'></div>",
 }
 FILES = {'/square.png': (png(8, 4, (0, 0xaa, 0)), 'image/png'), '/color': (b'#00aa00', 'text/plain')}
 
@@ -513,6 +515,99 @@ def case_vncdotool(base):
         assert im.size == (W, H), im.size
         px = im.getpixel((100, BAR + 20))
         assert near((px[0] << 16) | (px[1] << 8) | px[2], GREEN), f'vncdotool saw {px} after the link'
+    finally:
+        g.close()
+
+
+def blend(d, rgb, a):
+    """`rgb` over `d` at alpha `a`, as raster::blend mixes them."""
+    out = 0
+    for sh in (16, 8, 0):
+        s_, d_ = (rgb >> sh) & 255, (d >> sh) & 255
+        out |= ((s_ * a + d_ * (255 - a) + 127) // 255) << sh
+    return out
+
+CONTENT, PADDING, MARGIN = (0x6fa8dc, 0xa8), (0x93c47d, 0x8c), (0xf6b26b, 0xa8)
+
+def ctrl(c, ch, shift=False):
+    c.key(0xffe3, True)
+    if shift:
+        c.key(0xffe1, True)
+    c.tap(ord(ch))
+    if shift:
+        c.key(0xffe1, False)
+    c.key(0xffe3, False)
+
+def case_view_source(base):
+    """Ctrl+U shows the page's source, fetched again, as a page; back returns; a typed
+    view-source: address does the same."""
+    g = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        before = len(requested('/red.html'))
+        ctrl(c, 'u')
+        update(c, 'source')
+        assert len(requested('/red.html')) == before + 1, 'the source was not fetched'
+        expect(c, 600, BAR + 200, WHITE, 'the source page')
+        assert not near(at(c, 100, BAR + 20), RED), 'the source page shows the page'
+        # The first line's `<style>` tag is in the tags' purple, somewhere in its first 300 pixels.
+        purple = [x for x in range(30, 300) for y in range(BAR + 8, BAR + 22) if near(at(c, x, y), 0x881280, 40)]
+        assert purple, 'no tag coloured on the first line'
+        c.click(18, 18)
+        update(c, 'back')
+        expect(c, 100, BAR + 20, RED, 'back from the source')
+        c.key(0xffe3, True); c.tap(ord('l')); c.key(0xffe3, False)
+        for ch in ('view-source:' + base + '/green.html').encode():
+            c.tap(ch)
+        c.tap(0xff0d)
+        update(c, 'typed')
+        expect(c, 600, BAR + 200, WHITE, 'the typed view-source: address')
+        assert not near(at(c, 100, BAR + 20), GREEN), 'the typed view-source: address shows the page'
+        assert requested('/green.html'), 'the typed address was not fetched'
+        # Reload fetches it again and shows the source again: the same frame, so no update.
+        before = len(requested('/green.html'))
+        c.click(82, 18)
+        time.sleep(0.3)
+        assert len(requested('/green.html')) == before + 1, 'reload did not fetch again'
+        no_update(c)
+    finally:
+        g.close()
+
+def case_inspector(base):
+    """F12 opens the inspector on the body; the pointer picks an element, which is highlighted
+    as Chrome does (margin, border, padding, content); a click pins it; Up goes to its parent;
+    Escape closes the panel."""
+    g = Gui(base + '/boxes.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 20, RED, 'before')
+        c.tap(0xffc9)
+        update(c, 'inspector')
+        expect(c, 100, BAR + 20, blend(RED, *CONTENT), 'the body, highlighted')
+        expect(c, 4, H - 6, 0xf8f9fa, 'the panel')
+        top = H - max(120, H * 2 // 5)
+        expect(c, 300, top - 2, WHITE, 'the page above the panel')
+        # Over #b: its margin, padding and content.
+        c.pointer(300, BAR + 120)
+        update(c, 'hover-b')
+        expect(c, 10, BAR + 100, blend(WHITE, *MARGIN), "#b's margin")
+        expect(c, 300, BAR + 80, blend(BLUE, *PADDING), "#b's padding")
+        expect(c, 300, BAR + 110, blend(BLUE, *CONTENT), "#b's content")
+        expect(c, 100, BAR + 20, RED, '#a, not highlighted')
+        # A click pins #b: moving away keeps it.
+        c.click(300, BAR + 120)
+        c.pointer(100, BAR + 20)
+        update(c, 'pinned')
+        expect(c, 300, BAR + 110, blend(BLUE, *CONTENT), '#b, pinned')
+        # Left: its sibling #a.
+        c.tap(0xff51)
+        update(c, 'left')
+        expect(c, 100, BAR + 20, blend(RED, *CONTENT), '#a, by Left')
+        expect(c, 300, BAR + 110, BLUE, '#b, no longer')
+        c.tap(0xff1b)
+        update(c, 'closed')
+        expect(c, 100, BAR + 20, RED, 'closed')
+        expect(c, 4, H - 6, WHITE, 'no panel')
     finally:
         g.close()
 

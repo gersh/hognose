@@ -67,12 +67,14 @@ whose build fails unless the proofs check.
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
 | Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, form controls, borders and backgrounds, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 11 hand-written pages at two widths 22/22, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 298,150 points, 98.1% agree |
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
-| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 20 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
+| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 22 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
+| Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 311/311 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 3,522/3,523 values |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 61.
+planted on purpose to check that the proofs bite: the prover refused each of the 74 when it
+was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
@@ -204,6 +206,17 @@ the keys; the bar has back, forward, reload and the address. Scripts run unless 
 
 ![The graphical browser showing a page of form controls](docs/gui.png)
 
+When a page looks wrong, F12 opens the inspector: point at an element to see its boxes
+highlighted and its box model, computed values and matching rules; Ctrl+U shows the source.
+From a shell, `tools/pagecheck.py` lays a page out with hognose and with Chromium (Playwright's)
+and lists the elements whose boxes differ, the likely causes first, with what the inspector
+says of them:
+
+```bash
+bazel build -c opt //boxdump
+python3 tools/pagecheck.py https://example.com/ --width 1280 --png /tmp/check
+```
+
 ### Docker
 
 The [Dockerfile](Dockerfile) does all of the above in a container: Ubuntu 24.04, Bazelisk, rustup,
@@ -267,9 +280,9 @@ help.
   Next: requests to other sites, with CORS; keyboard events and focus; and a faster interpreter.
 - **A graphical browser**, planned in [GUI_PLAN.md](GUI_PLAN.md). Done so far: images in the
   pager (I1, I2); fonts and painting (G1); layout in pixels (G2); and the browser over VNC, with
-  form controls, clicks, typing and scripts (G3); floats, flexbox and media queries. Next:
-  developer tools (view source, a box inspector), an X11 window (G4), then positioning, zoom,
-  find and `:hover` (G5).
+  form controls, clicks, typing and scripts (G3); floats, flexbox and media queries; developer
+  tools (view source, an inspector, and `tools/pagecheck.py` for finding layout bugs). Next: an
+  X11 window (G4), then positioning, zoom, find and `:hover` (G5).
 - **Forms without scripts**: with `--js` forms can be filled in and sent; without it they are
   only shown.
 - **More of the web**: positioning, grid, custom properties, `rowspan`, more encodings
@@ -541,11 +554,12 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `vnc/`, `vncdump/` | The RFB (VNC) server protocol, and a CLI that plays a session from a script |
 | `loader/` | Loading a page, its scripts, sheets and images: shared by both browsers |
 | `shell/`, `gui/` | The graphical browser's bar, keys and frame differences, and the browser itself |
+| `devtools/` | View source and the inspector, for the GUI and `boxdump` |
 | `third_party/dejavu/` | The DejaVu fonts, the GUI's defaults (Bitstream Vera license; DejaVu's changes are public domain) |
 | `docs/` | The README's screenshot |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |
-| `tools/` | The entity-table generator |
+| `tools/` | The table generators, and `pagecheck.py`, which compares a page's layout with Chromium's |
 | `RESULTS.md`, `WRITEUP.md` | Test results, and what writing the proofs was like |
 | `notes/` | Working notes: learning Rattle (`RATTLE_NOTES.md`), the build log (`PROGRESS.md`), and the first learning crate (`probe/`) |
 

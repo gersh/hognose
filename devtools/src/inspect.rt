@@ -1,0 +1,791 @@
+//! The inspector's account of an element: its name and where it is in the tree, its boxes, its
+//! computed values, the rules that match it, the highlight over its boxes and the panel that
+//! shows all of it.
+
+use boxes::paint::Item;
+use boxes::{Kind, Layout};
+use css::cascade::{Align, Display, Style, WhiteSpace};
+use css::media::Screen;
+use html::Dom;
+use visual::{BorderStyle, Clear, Family, Float, Justify, Len, LineHeight, Place, VAlign, Visual};
+
+use crate::rules::matching;
+
+
+/// Appends `n`'s decimal digits.
+pub fn int(out: &mut Vec<u8>, n: i64) {
+    let v = n.max(-(1 << 60)).min(1 << 60);
+    if v < 0 {
+        out.push(b'-');
+    }
+    let m = if v < 0 { (0 - v) as usize } else { v as usize };
+    out.extend_from_slice(crate::source::digits(m).as_slice());
+}
+
+/// Appends a length in 1/64 pixels, in pixels to two places at most: `12px`, `12.5px`.
+pub fn px(out: &mut Vec<u8>, v: i64) {
+    let v = v.max(-(1 << 60)).min(1 << 60);
+    let a = if v < 0 { 0i64.saturating_sub(v) } else { v };
+    // Hundredths of a pixel, rounded.
+    let h = a.saturating_mul(100).saturating_add(32) / 64;
+    if v < 0 && h > 0 {
+        out.push(b'-');
+    }
+    int(out, h / 100);
+    let f = h % 100;
+    if f != 0 {
+        out.push(b'.');
+        out.push(b'0' + (f / 10) as u8);
+        if f % 10 != 0 {
+            out.push(b'0' + (f % 10) as u8);
+        }
+    }
+    out.extend_from_slice(b"px");
+}
+
+/// Appends a computed length.
+pub fn len(out: &mut Vec<u8>, l: Len) {
+    match l {
+        Len::Auto => out.extend_from_slice(b"auto"),
+        Len::Unlimited => out.extend_from_slice(b"none"),
+        Len::Px(v) => px(out, v),
+        Len::Pct(m) => {
+            // Millionths of a percent, to two places.
+            let m = m.max(-(1 << 60)).min(1 << 60);
+            let a = if m < 0 { 0 - m } else { m };
+            let h = (a + 5000) / 10000;
+            if m < 0 && h > 0 {
+                out.push(b'-');
+            }
+            int(out, h / 100);
+            let f = h % 100;
+            if f != 0 {
+                out.push(b'.');
+                out.push(b'0' + (f / 10) as u8);
+                if f % 10 != 0 {
+                    out.push(b'0' + (f % 10) as u8);
+                }
+            }
+            out.push(b'%');
+        }
+    }
+}
+
+const HEX: &[u8] = b"0123456789abcdef";
+
+/// Appends a color `0xAARRGGBB` as `#rrggbb`, or `transparent`, or `#rrggbbaa`.
+pub fn color(out: &mut Vec<u8>, argb: u32) {
+    let a = argb >> 24;
+    if a == 0 {
+        out.extend_from_slice(b"transparent");
+        return;
+    }
+    out.push(b'#');
+    let mut shift: u32 = 20;
+    let mut k: usize = 0;
+    while k < 6 {
+        out.push(HEX[((argb >> shift) & 15) as usize]);
+        shift = shift.saturating_sub(4);
+        k += 1;
+    }
+    if a != 255 {
+        out.push(HEX[((a >> 4) & 15) as usize]);
+        out.push(HEX[(a & 15) as usize]);
+    }
+}
+
+pub fn display_name(d: Display) -> &'static [u8] {
+    match d {
+        Display::None => b"none",
+        Display::Inline => b"inline",
+        Display::Block => b"block",
+        Display::ListItem => b"list-item",
+        Display::InlineBlock => b"inline-block",
+        Display::Table => b"table",
+        Display::TableRowGroup => b"table-row-group",
+        Display::TableHeaderGroup => b"table-header-group",
+        Display::TableFooterGroup => b"table-footer-group",
+        Display::TableRow => b"table-row",
+        Display::TableCell => b"table-cell",
+        Display::TableCaption => b"table-caption",
+        Display::TableColumn => b"table-column",
+        Display::TableColumnGroup => b"table-column-group",
+        Display::Contents => b"contents",
+    }
+}
+
+pub fn kind_name(k: Kind) -> &'static [u8] {
+    match k {
+        Kind::Root => b"viewport",
+        Kind::Block => b"block",
+        Kind::Anonymous => b"anonymous block",
+        Kind::InlineBlock => b"inline-block",
+        Kind::Image => b"replaced",
+        Kind::Table => b"table",
+        Kind::Row => b"table row",
+        Kind::Cell => b"table cell",
+    }
+}
+
+fn float_name(f: Float) -> &'static [u8] {
+    match f {
+        Float::None => b"none",
+        Float::Left => b"left",
+        Float::Right => b"right",
+    }
+}
+
+fn clear_name(c: Clear) -> &'static [u8] {
+    match c {
+        Clear::None => b"none",
+        Clear::Left => b"left",
+        Clear::Right => b"right",
+        Clear::Both => b"both",
+    }
+}
+
+fn family_name(f: Family) -> &'static [u8] {
+    match f {
+        Family::Serif => b"serif",
+        Family::Sans => b"sans-serif",
+        Family::Mono => b"monospace",
+    }
+}
+
+fn justify_name(j: Justify) -> &'static [u8] {
+    match j {
+        Justify::Start => b"flex-start",
+        Justify::End => b"flex-end",
+        Justify::Center => b"center",
+        Justify::Between => b"space-between",
+        Justify::Around => b"space-around",
+        Justify::Evenly => b"space-evenly",
+    }
+}
+
+fn place_name(p: Place) -> &'static [u8] {
+    match p {
+        Place::Auto => b"auto",
+        Place::Stretch => b"stretch",
+        Place::Start => b"flex-start",
+        Place::End => b"flex-end",
+        Place::Center => b"center",
+        Place::Baseline => b"baseline",
+    }
+}
+
+fn align_name(a: Align) -> &'static [u8] {
+    match a {
+        Align::Left => b"left",
+        Align::Right => b"right",
+        Align::Center => b"center",
+    }
+}
+
+fn white_space_name(w: WhiteSpace) -> &'static [u8] {
+    match w {
+        WhiteSpace::Normal => b"normal",
+        WhiteSpace::Pre => b"pre",
+        WhiteSpace::Nowrap => b"nowrap",
+        WhiteSpace::PreWrap => b"pre-wrap",
+        WhiteSpace::PreLine => b"pre-line",
+    }
+}
+
+fn valign_name(v: VAlign) -> &'static [u8] {
+    match v {
+        VAlign::Baseline => b"baseline",
+        VAlign::Top => b"top",
+        VAlign::Middle => b"middle",
+        VAlign::Bottom => b"bottom",
+        VAlign::Sub => b"sub",
+        VAlign::Super => b"super",
+        VAlign::TextTop => b"text-top",
+        VAlign::TextBottom => b"text-bottom",
+    }
+}
+
+fn style_name(s: BorderStyle) -> &'static [u8] {
+    match s {
+        BorderStyle::None => b"none",
+        BorderStyle::Hidden => b"hidden",
+        BorderStyle::Solid => b"solid",
+        BorderStyle::Dashed => b"dashed",
+        BorderStyle::Dotted => b"dotted",
+        BorderStyle::Double => b"double",
+        BorderStyle::Groove => b"groove",
+        BorderStyle::Ridge => b"ridge",
+        BorderStyle::Inset => b"inset",
+        BorderStyle::Outset => b"outset",
+    }
+}
+
+/// Appends `name: value; `.
+fn put(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    out.extend_from_slice(name);
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"; ");
+}
+
+fn put_len(out: &mut Vec<u8>, name: &[u8], l: Len) {
+    out.extend_from_slice(name);
+    out.extend_from_slice(b": ");
+    len(out, l);
+    out.extend_from_slice(b"; ");
+}
+
+/// Drops a line's trailing `; `.
+fn end(mut v: Vec<u8>) -> Vec<u8> {
+    let mut k = v.len();
+    while k > 0 && k <= v.len() && (v[k - 1] == b' ' || v[k - 1] == b';') {
+        k -= 1;
+    }
+    v.truncate(k);
+    v
+}
+
+/// A node as a selector would name it: `div#main.a.b`, or `#text` for text.
+pub fn label(dom: &Dom, n: usize) -> Vec<u8> {
+    let Some(e) = dom.element(n) else {
+        return b"#text".to_vec()
+    };
+    let mut out = e.name.clone();
+    if let Some(id) = dom.attribute(n, b"id") {
+        if id.len() > 0 {
+            out.push(b'#');
+            out.extend_from_slice(id);
+        }
+    }
+    if let Some(class) = dom.attribute(n, b"class") {
+        let mut fresh = true;
+        for &c in class {
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == b'\x0c' {
+                fresh = true;
+            } else {
+                if fresh {
+                    out.push(b'.');
+                    fresh = false;
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// The labels of the elements among `order`, a line each.
+pub fn labels(dom: &Dom, order: &[usize]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &n in order {
+        if dom.element(n).is_some() {
+            out.extend_from_slice(label(dom, n).as_slice());
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// The node's ancestors and itself, from the top: `html > body > div#main`.
+pub fn path(dom: &Dom, n: usize) -> Vec<u8> {
+    let mut chain: Vec<usize> = Vec::new();
+    let mut at = Some(n);
+    let mut fuel: usize = 0;
+    // At most 256 ancestors.
+    while fuel < 256 {
+        let Some(k) = at else {
+            break
+        };
+        if dom.element(k).is_some() || k == n {
+            chain.push(k);
+        }
+        at = dom.parent(k);
+        fuel += 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut k = chain.len();
+    while k > 0 {
+        k -= 1;
+        out.extend_from_slice(label(dom, chain[k]).as_slice());
+        if k > 0 {
+            out.extend_from_slice(b" > ");
+        }
+    }
+    out
+}
+
+/// A rectangle in 1/64 pixels.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Rect {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+/// The node's own boxes (not anonymous ones): their indices in the layout.
+pub fn boxes_of(l: &Layout, n: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    for b in l.boxes.as_slice() {
+        if b.node == n && b.kind != Kind::Anonymous && b.kind != Kind::Root {
+            out.push(i);
+        }
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// The border boxes of the node: its boxes', else its pieces on lines.
+pub fn rects_of(l: &Layout, n: usize) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    for &i in boxes_of(l, n).as_slice() {
+        if i < l.boxes.len() {
+            let b = &l.boxes[i];
+            out.push(Rect { x: b.x, y: b.y, w: b.w, h: b.h });
+        }
+    }
+    if out.len() == 0 {
+        for s in l.spans.as_slice() {
+            if s.node == n {
+                out.push(Rect { x: s.x, y: s.y, w: s.w, h: s.h });
+            }
+        }
+    }
+    out
+}
+
+/// The smallest rectangle around them all.
+pub fn union(rs: &[Rect]) -> Option<Rect> {
+    if rs.len() == 0 {
+        return None;
+    }
+    let mut x0 = rs[0].x;
+    let mut y0 = rs[0].y;
+    let mut x1 = rs[0].x.saturating_add(rs[0].w.max(0));
+    let mut y1 = rs[0].y.saturating_add(rs[0].h.max(0));
+    for r in rs {
+        x0 = x0.min(r.x);
+        y0 = y0.min(r.y);
+        x1 = x1.max(r.x.saturating_add(r.w.max(0)));
+        y1 = y1.max(r.y.saturating_add(r.h.max(0)));
+    }
+    Some(Rect { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) })
+}
+
+/// Chrome's highlight colors, translucent: content, padding, border, margin.
+pub const CONTENT: u32 = 0xa86fa8dc;
+pub const PADDING: u32 = 0x8c93c47d;
+pub const BORDER: u32 = 0xa8ffe599;
+pub const MARGIN: u32 = 0xa8f6b26b;
+
+/// The fills between `outer` and `inner` (inside it): up to four bands.
+fn ring(out: &mut Vec<Item>, o: Rect, i: Rect, argb: u32) {
+    let o_right = o.x.saturating_add(o.w);
+    let o_bottom = o.y.saturating_add(o.h);
+    let top = i.y.saturating_sub(o.y).max(0);
+    let bottom = o_bottom.saturating_sub(i.y.saturating_add(i.h)).max(0);
+    let left = i.x.saturating_sub(o.x).max(0);
+    let right = o_right.saturating_sub(i.x.saturating_add(i.w)).max(0);
+    let mid = o.h.saturating_sub(top).saturating_sub(bottom).max(0);
+    let mid_y = o.y.saturating_add(top);
+    if top > 0 && o.w > 0 {
+        out.push(Item::Fill { x: o.x, y: o.y, w: o.w, h: top, argb });
+    }
+    if bottom > 0 && o.w > 0 {
+        out.push(Item::Fill { x: o.x, y: o_bottom.saturating_sub(bottom), w: o.w, h: bottom, argb });
+    }
+    if left > 0 && mid > 0 {
+        out.push(Item::Fill { x: o.x, y: mid_y, w: left, h: mid, argb });
+    }
+    if right > 0 && mid > 0 {
+        out.push(Item::Fill { x: o_right.saturating_sub(right), y: mid_y, w: right, h: mid, argb });
+    }
+}
+
+/// `r` with its sides moved in by `by` (top, right, bottom, left; negative moves out).
+fn inset(r: Rect, by: [i64; 4]) -> Rect {
+    let lim: i64 = 1 << 36;
+    let t = by[0].max(0 - lim).min(lim);
+    let rt = by[1].max(0 - lim).min(lim);
+    let b = by[2].max(0 - lim).min(lim);
+    let l = by[3].max(0 - lim).min(lim);
+    let x = r.x.max(0 - lim).min(lim);
+    let y = r.y.max(0 - lim).min(lim);
+    let w = r.w.max(0).min(lim);
+    let h = r.h.max(0).min(lim);
+    Rect { x: x + l, y: y + t, w: (w - l - rt).max(0), h: (h - t - b).max(0) }
+}
+
+fn negate(v: [i64; 4]) -> [i64; 4] {
+    let lim: i64 = 1 << 36;
+    [0 - v[0].max(0 - lim).min(lim), 0 - v[1].max(0 - lim).min(lim), 0 - v[2].max(0 - lim).min(lim), 0 - v[3].max(0 - lim).min(lim)]
+}
+
+/// The highlight over node `n`'s boxes, as Chrome draws it: its margins, borders, padding and
+/// content in four colors. Pieces of an inline element on lines are drawn as content.
+pub fn highlight(l: &Layout, n: usize) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let own = boxes_of(l, n);
+    for &i in own.as_slice() {
+        if i < l.boxes.len() {
+            let b = &l.boxes[i];
+            let border = Rect { x: b.x, y: b.y, w: b.w, h: b.h };
+            let margin = inset(border, negate(b.margin));
+            let padding = inset(border, b.border);
+            let content = inset(padding, b.padding);
+            ring(&mut out, margin, inset(border, [0, 0, 0, 0]), MARGIN);
+            ring(&mut out, inset(border, [0, 0, 0, 0]), padding, BORDER);
+            ring(&mut out, padding, content, PADDING);
+            if content.w > 0 && content.h > 0 {
+                out.push(Item::Fill { x: content.x, y: content.y, w: content.w, h: content.h, argb: CONTENT });
+            }
+        }
+    }
+    if own.len() == 0 {
+        for s in l.spans.as_slice() {
+            if s.node == n {
+                out.push(Item::Fill { x: s.x, y: s.y, w: s.w, h: s.h, argb: CONTENT });
+            }
+        }
+    }
+    out
+}
+
+/// Adds the highlight over node `n` to a display list.
+pub fn highlight_onto(items: &mut Vec<Item>, l: &Layout, n: usize) {
+    for it in highlight(l, n) {
+        items.push(it);
+    }
+}
+
+/// The lines as text, each ended by a newline.
+pub fn text(lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for line in lines {
+        out.extend_from_slice(line.as_slice());
+        out.push(b'\n');
+    }
+    out
+}
+
+/// A margin's computed length resolved against a containing block `cb` wide, or `used` for
+/// `auto`.
+fn resolved(l: Len, cb: i64, used: i64) -> i64 {
+    match l {
+        Len::Px(v) => v,
+        Len::Pct(p) => cb.max(0).min(1 << 36).saturating_mul(p.max(0 - (1 << 40)).min(1 << 40)) / 100000000,
+        _ => used,
+    }
+}
+
+fn sides(out: &mut Vec<u8>, v: [i64; 4]) {
+    let mut k: usize = 0;
+    while k < 4 {
+        if k > 0 {
+            out.push(b' ');
+        }
+        px(out, v[k]);
+        k += 1;
+    }
+}
+
+/// What the inspector says about node `n`, a line each: its path, its boxes, its computed
+/// values and then the rules in `sheets` that match it.
+pub fn describe(dom: &Dom, root: usize, styles: &[Style], visuals: &[Visual], l: &Layout, sheets: &[Vec<u8>], screen: Option<Screen>, n: usize) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    lines.push(path(dom, n));
+    let rects = rects_of(l, n);
+    let mut line = label(dom, n);
+    match union(rects.as_slice()) {
+        Some(r) => {
+            line.extend_from_slice(b"  ");
+            px(&mut line, r.w);
+            line.extend_from_slice(b" \xc3\x97 ");
+            px(&mut line, r.h);
+            line.extend_from_slice(b" at ");
+            px(&mut line, r.x);
+            line.extend_from_slice(b", ");
+            px(&mut line, r.y);
+            if rects.len() > 1 {
+                line.extend_from_slice(b" (");
+                int(&mut line, rects.len() as i64);
+                line.extend_from_slice(b" boxes)");
+            }
+        }
+        None => line.extend_from_slice(b"  (no box)"),
+    }
+    lines.push(line);
+    let own = boxes_of(l, n);
+    if own.len() > 0 && own[0] < l.boxes.len() {
+        let b = &l.boxes[own[0]];
+        let mut m = kind_name(b.kind).to_vec();
+        if b.atom {
+            m.extend_from_slice(b" (on a line)");
+        }
+        m.extend_from_slice(b"  margin ");
+        // Left and right as getComputedStyle has them: the specified lengths, resolved, not
+        // the used ones an over-constrained width changes (only `auto` takes the used one).
+        let mut margin = b.margin;
+        if n < visuals.len() {
+            let cb = if b.parent < l.boxes.len() { l.boxes[b.parent].content_width() } else { 0 };
+            margin[1] = resolved(visuals[n].margin.right, cb, margin[1]);
+            margin[3] = resolved(visuals[n].margin.left, cb, margin[3]);
+        }
+        sides(&mut m, margin);
+        m.extend_from_slice(b"  border ");
+        sides(&mut m, b.border);
+        m.extend_from_slice(b"  padding ");
+        sides(&mut m, b.padding);
+        lines.push(m);
+    }
+    if n < styles.len() && n < visuals.len() && dom.element(n).is_some() {
+        let s = styles[n];
+        let v = visuals[n];
+        let mut a: Vec<u8> = Vec::new();
+        // A float's, a flex item's or the root's display is blockified, as getComputedStyle
+        // reports it.
+        let in_flex = match dom.parent(n) {
+            Some(p) => p < visuals.len() && visuals[p].flow.flex,
+            None => false,
+        };
+        let blockified = v.flow.float != Float::None || in_flex || n == root;
+        // Replaced elements are atomic inlines here, which the UA sheet says as `inline-block`;
+        // Chromium reports their `inline`.
+        let replaced = match dom.element(n) {
+            Some(e) => {
+                let t = e.name.as_slice();
+                t == b"img" || t == b"video" || t == b"audio" || t == b"iframe" || t == b"object" || t == b"embed"
+            }
+            None => false,
+        };
+        let display = if replaced && s.display == Display::InlineBlock { Display::Inline } else { s.display };
+        let shown = if blockified && (display == Display::Inline || display == Display::InlineBlock) { Display::Block } else { display };
+        let name: &[u8] = if v.flow.flex && shown == Display::InlineBlock {
+            b"inline-flex"
+        } else if v.flow.flex && shown != Display::None {
+            b"flex"
+        } else {
+            display_name(shown)
+        };
+        put(&mut a, b"display", name);
+        put(&mut a, b"float", float_name(v.flow.float));
+        put(&mut a, b"clear", clear_name(v.flow.clear));
+        put(&mut a, b"box-sizing", if v.border_box { b"border-box" } else { b"content-box" });
+        if !s.visible {
+            put(&mut a, b"visibility", b"hidden");
+        }
+        lines.push(end(a));
+        let mut w: Vec<u8> = Vec::new();
+        put_len(&mut w, b"width", v.width);
+        put_len(&mut w, b"height", v.height);
+        put_len(&mut w, b"min-width", v.min_width);
+        put_len(&mut w, b"max-width", v.max_width);
+        put_len(&mut w, b"min-height", v.min_height);
+        put_len(&mut w, b"max-height", v.max_height);
+        lines.push(end(w));
+        let mut sp: Vec<u8> = b"margin: ".to_vec();
+        len(&mut sp, v.margin.top);
+        sp.push(b' ');
+        len(&mut sp, v.margin.right);
+        sp.push(b' ');
+        len(&mut sp, v.margin.bottom);
+        sp.push(b' ');
+        len(&mut sp, v.margin.left);
+        sp.extend_from_slice(b"; padding: ");
+        len(&mut sp, v.padding.top);
+        sp.push(b' ');
+        len(&mut sp, v.padding.right);
+        sp.push(b' ');
+        len(&mut sp, v.padding.bottom);
+        sp.push(b' ');
+        len(&mut sp, v.padding.left);
+        lines.push(sp);
+        let mut bd: Vec<u8> = b"border: ".to_vec();
+        let borders = [v.border_top, v.border_right, v.border_bottom, v.border_left];
+        let mut k: usize = 0;
+        while k < 4 {
+            if k > 0 {
+                bd.extend_from_slice(b" / ");
+            }
+            px(&mut bd, borders[k].width);
+            bd.push(b' ');
+            bd.extend_from_slice(style_name(borders[k].style));
+            bd.push(b' ');
+            color(&mut bd, borders[k].color);
+            k += 1;
+        }
+        lines.push(bd);
+        let mut f: Vec<u8> = Vec::new();
+        f.extend_from_slice(b"font: ");
+        if s.bold {
+            f.extend_from_slice(b"bold ");
+        }
+        if s.italic {
+            f.extend_from_slice(b"italic ");
+        }
+        px(&mut f, v.font_size);
+        f.push(b' ');
+        f.extend_from_slice(family_name(v.family));
+        f.extend_from_slice(b"; line-height: ");
+        match v.line_height {
+            LineHeight::Normal => f.extend_from_slice(b"normal"),
+            LineHeight::Px(p) => px(&mut f, p),
+            LineHeight::Number(m) => {
+                let m = m.max(0).min(1 << 40);
+                int(&mut f, m / 1000000);
+                let frac = (m % 1000000) / 10000;
+                if frac != 0 {
+                    f.push(b'.');
+                    f.push(b'0' + (frac / 10) as u8);
+                    if frac % 10 != 0 {
+                        f.push(b'0' + (frac % 10) as u8);
+                    }
+                }
+            }
+        }
+        f.extend_from_slice(b"; color: ");
+        color(&mut f, v.color);
+        f.extend_from_slice(b"; background: ");
+        color(&mut f, v.background);
+        lines.push(f);
+        let mut t: Vec<u8> = Vec::new();
+        put(&mut t, b"text-align", align_name(s.align));
+        put(&mut t, b"white-space", white_space_name(s.white_space));
+        put(&mut t, b"vertical-align", valign_name(v.valign));
+        lines.push(end(t));
+        let fl = v.flow;
+        if fl.flex {
+            let mut x: Vec<u8> = Vec::new();
+            let dir: &[u8] = if fl.column {
+                if fl.reverse { b"column-reverse" } else { b"column" }
+            } else if fl.reverse {
+                b"row-reverse"
+            } else {
+                b"row"
+            };
+            put(&mut x, b"flex-direction", dir);
+            put(&mut x, b"flex-wrap", if fl.wrap { b"wrap" } else { b"nowrap" });
+            put(&mut x, b"justify-content", justify_name(fl.justify));
+            put(&mut x, b"align-items", place_name(fl.align_items));
+            put_len(&mut x, b"column-gap", fl.column_gap);
+            put_len(&mut x, b"row-gap", fl.row_gap);
+            lines.push(end(x));
+        }
+        if in_flex {
+            let mut x: Vec<u8> = b"flex: ".to_vec();
+            int(&mut x, fl.grow.max(0).min(1 << 40) / 1000000);
+            x.push(b' ');
+            int(&mut x, fl.shrink.max(0).min(1 << 40) / 1000000);
+            x.push(b' ');
+            len(&mut x, fl.basis);
+            x.extend_from_slice(b"; align-self: ");
+            x.extend_from_slice(place_name(fl.align_self));
+            lines.push(x);
+        }
+    }
+    let rules = matching(dom, root, sheets, screen, n);
+    if rules.len() > 0 {
+        lines.push(b"".to_vec());
+    }
+    for r in rules.as_slice() {
+        let mut head = r.selector.clone();
+        head.extend_from_slice(b" {");
+        if r.sheet != usize::MAX {
+            head.extend_from_slice(b"    /* sheet ");
+            int(&mut head, r.sheet.min(1000000) as i64);
+            head.extend_from_slice(b" */");
+        }
+        lines.push(head);
+        for d in r.declarations.as_slice() {
+            let mut x = b"    ".to_vec();
+            x.extend_from_slice(d.as_slice());
+            x.push(b';');
+            lines.push(x);
+        }
+        lines.push(b"}".to_vec());
+    }
+    lines
+}
+
+/// The lines cut to `cols` bytes at most, at UTF-8 character starts; a cut line goes on, indented
+/// by two, on the next.
+pub fn wrap(lines: &[Vec<u8>], cols: usize) -> Vec<Vec<u8>> {
+    let width: usize = if cols < 8 { 8 } else if cols > 1048576 { 1048576 } else { cols };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for line in lines {
+        let s = line.as_slice();
+        let mut from: usize = 0;
+        let mut first = true;
+        while from < s.len() {
+            let room = if first { width } else { width - 2 };
+            let left = s.len() - from;
+            let take = if left > room { room } else { left };
+            let mut to = from + take;
+            // Back up to a character's start (not past `from + 1`).
+            while to < s.len() && to - from > 1 && s[to] >= 0x80 && s[to] < 0xc0 {
+                to -= 1;
+            }
+            let mut piece: Vec<u8> = if first { Vec::new() } else { b"  ".to_vec() };
+            piece.extend_from_slice(&s[from..to]);
+            out.push(piece);
+            from = to;
+            first = false;
+        }
+        if s.len() == 0 {
+            out.push(Vec::new());
+        }
+    }
+    out
+}
+
+/// The panel's text size and line height, in 1/64 pixels, and its mono face.
+pub const TEXT: i64 = 12 * 64;
+pub const LINE: i64 = 16 * 64;
+pub const MONO: usize = 4;
+/// An advance of DejaVu Sans Mono at 12 pixels, in 1/64 pixels (1233/2048 of the size).
+pub const ADVANCE: i64 = 462;
+
+/// How tall the panel is in a window `height` pixels tall: two fifths, at least 120 pixels.
+pub fn panel_height(height: i64) -> i64 {
+    let h = height.max(0).min(1 << 20);
+    (h * 2 / 5).max(120).min(h)
+}
+
+/// The panel along the bottom of a window `width` × `height` pixels (in window coordinates, in
+/// 1/64 pixels): a title line, then `lines` from line `first`, as many as fit.
+pub fn panel(title: &[u8], lines: &[Vec<u8>], first: usize, width: i64, height: i64) -> Vec<Item> {
+    let w = width.max(0).min(1 << 20) * 64;
+    let ph = panel_height(height).max(0).min(1 << 20) * 64;
+    let top = (height.max(0).min(1 << 20) * 64).saturating_sub(ph);
+    let mut out: Vec<Item> = Vec::new();
+    out.push(Item::Fill { x: 0, y: top, w, h: 64, argb: 0xffcbcdd1 });
+    out.push(Item::Fill { x: 0, y: top.saturating_add(64), w, h: ph.saturating_sub(64), argb: 0xfff8f9fa });
+    out.push(Item::Fill { x: 0, y: top.saturating_add(64), w, h: LINE + 256, argb: 0xffe8eaed });
+    out.push(Item::Text { x: 8 * 64, y: top.saturating_add(64 + 128 + 12 * 64), face: MONO, size: TEXT, argb: 0xff202124, text: title.to_vec() });
+    let bottom = top.saturating_add(ph);
+    let mut y = top.saturating_add(64 + LINE + 256 + 4 * 64);
+    let mut k = first;
+    while k < lines.len() && y.saturating_add(LINE) <= bottom {
+        let l = lines[k].as_slice();
+        let head = l.len() > 0 && l[0] != b' ' && l[l.len() - 1] == b'{';
+        let ink: u32 = if head { 0xff881280 } else { 0xff202124 };
+        out.push(Item::Text { x: 8 * 64, y: y.saturating_add(12 * 64), face: MONO, size: TEXT, argb: ink, text: l.to_vec() });
+        y = y.saturating_add(LINE);
+        k += 1;
+    }
+    out
+}
+
+/// How many lines of text the panel shows.
+pub fn panel_rows(height: i64) -> usize {
+    let ph = panel_height(height).max(0).min(1 << 20) * 64;
+    let room = (ph - 64 - LINE - 256 - 4 * 64).max(0);
+    (room / LINE) as usize
+}
+
+/// How many bytes of a line fit across a window `width` pixels wide.
+pub fn panel_cols(width: i64) -> usize {
+    let w = (width.max(0).min(1 << 20) - 16) * 64;
+    (w.max(0) / ADVANCE) as usize
+}
