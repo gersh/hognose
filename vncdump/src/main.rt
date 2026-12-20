@@ -1,0 +1,167 @@
+//! `vncdump < SCRIPT` plays the server side of an RFB session, for the protocol tests. The script
+//! is a line `WIDTH HEIGHT CHUNK PASSWORD` (`-` for none) and then the bytes a client sent. The
+//! server's challenge is the bytes 0 to 15. The client's bytes are fed to the server `CHUNK` at a
+//! time, and everything the server sends is written out:
+//!
+//! - an update request gets the requested rectangle of a test pattern (`pattern` below), in ZRLE
+//!   if the client takes it, else Raw; an incremental one also gets, first, a CopyRect that copies
+//!   the top-left quarter of the screen to the bottom-right quarter;
+//! - a key, a pointer event or a clipboard text is echoed back as a ServerCutText: `key D SYM`,
+//!   `pointer BUTTONS X Y` or `cut TEXT`.
+
+#![never_panics]
+
+use vnc::Rect;
+use vnc::proto::{Event, Server, greeting, new};
+
+ghost { from Rattle.cli.specs.Filter use Exits, OnCourse };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+
+fn main() -> u8
+    always io { Own (OnCourse specs.Anything) io.log }
+    ensures io { Exits (λ input output. (result ≡ 0) × specs.Anything input output) (all_calls io.log) result }
+{
+    let Some(input) = cli::read_input() else {
+        return cli::CALL_FAILED
+    };
+    cli::write_output(&run(&input))
+}
+
+/// The test pattern's pixel at `(x, y)`: a flat band on top, two-colour stripes on the left, and
+/// a busy mix of colours elsewhere.
+#[total]
+fn pattern(x: usize, y: usize, h: usize) -> u32 {
+    if y < h / 4 {
+        0x33_6699
+    } else if x < 16 {
+        if (y / 3) % 2 == 0 { 0xff_ffff } else { 0x00_0000 }
+    } else if x < 40 {
+        if (x % 5 + y % 5) % 5 == 0 { 0xcc_0000 } else if (x % 5 + y % 5) % 5 == 1 { 0x00_cc00 } else { 0x20_2020 }
+    } else {
+        let r = ((x % 256) * 7 + (y % 256) * 3) % 256;
+        let g = ((x % 256) ^ (y % 256)) % 256;
+        let b = ((x % 256) * (y % 256) / 16) % 256;
+        ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    }
+}
+
+/// The number at `b[i..]`, and where the next starts (one byte past its end).
+#[total]
+fn number(b: &[u8], from: usize) -> (usize, usize) {
+    let mut v: usize = 0;
+    let mut i = from;
+    while i < b.len() && b[i] >= b'0' && b[i] <= b'9' {
+        v = v.saturating_mul(10).saturating_add((b[i] - b'0') as usize);
+        i += 1;
+    }
+    (v, i.saturating_add(1))
+}
+
+#[total]
+fn decimal(out: &mut Vec<u8>, n: usize) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut v = n;
+    let mut k: usize = 0;
+    while k < 20 {
+        digits.push(b'0' + (v % 10) as u8);
+        v /= 10;
+        k += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i]);
+    }
+}
+
+#[total]
+fn run(input: &[u8]) -> Vec<u8> {
+    let (width, i) = number(input, 0);
+    let (height, i) = number(input, i);
+    let (chunk, mut i) = number(input, i);
+    let width = width.min(vnc::MAX_SIDE);
+    let height = height.min(vnc::MAX_SIDE);
+    let chunk = chunk.max(1);
+    let mut password: Vec<u8> = Vec::new();
+    while i < input.len() && input[i] != b'\n' {
+        password.push(input[i]);
+        i += 1;
+    }
+    let start = i.saturating_add(1).min(input.len());
+    if password.as_slice() == b"-" {
+        password = Vec::new();
+    }
+    let mut pixels: Vec<u32> = Vec::new();
+    let mut y: usize = 0;
+    while y < height {
+        let mut x: usize = 0;
+        while x < width {
+            pixels.push(pattern(x, y, height));
+            x += 1;
+        }
+        y += 1;
+    }
+    let challenge: Vec<u8> = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f".to_vec();
+    let mut server = new(width, height, b"vncdump", password.as_slice(), challenge.as_slice());
+    let mut out = greeting();
+    let rest = &input[start..];
+    let mut p: usize = 0;
+    while p < rest.len() {
+        let n = chunk.min(rest.len() - p);
+        let mut events: Vec<Event> = Vec::new();
+        server.feed(&rest[p..p + n], &mut out, &mut events);
+        let mut e: usize = 0;
+        while e < events.len() {
+            answer(&mut server, &events[e], pixels.as_slice(), width, height, &mut out);
+            e += 1;
+        }
+        p += n;
+    }
+    out
+}
+
+#[total]
+fn answer(server: &mut Server, event: &Event, pixels: &[u32], width: usize, height: usize, out: &mut Vec<u8>) {
+    match event {
+        Event::Ready => {}
+        Event::Update { incremental, x, y, w, h } => {
+            let copy = *incremental && server.state.copy_rect;
+            vnc::update(out, if copy { 2 } else { 1 });
+            if copy {
+                let r = Rect { x: width / 2, y: height / 2, w: width / 2, h: height / 2 };
+                vnc::copy_rect(out, r, 0, 0, width, height);
+            }
+            let r = Rect { x: *x, y: *y, w: *w, h: *h };
+            let f = server.state.format;
+            if server.state.zrle {
+                vnc::zrle::zrle(out, pixels, width, height, r, f, &mut server.state.zlib_started);
+            } else {
+                vnc::raw(out, pixels, width, height, r, f);
+            }
+        }
+        Event::Key { down, sym } => {
+            let mut t = b"key ".to_vec();
+            t.push(if *down { b'1' } else { b'0' });
+            t.push(b' ');
+            decimal(&mut t, *sym as usize);
+            vnc::cut_text(out, t.as_slice());
+        }
+        Event::Pointer { buttons, x, y } => {
+            let mut t = b"pointer ".to_vec();
+            decimal(&mut t, *buttons as usize);
+            t.push(b' ');
+            decimal(&mut t, *x);
+            t.push(b' ');
+            decimal(&mut t, *y);
+            vnc::cut_text(out, t.as_slice());
+        }
+        Event::Cut(text) => {
+            let mut t = b"cut ".to_vec();
+            t.extend_from_slice(text.as_slice());
+            vnc::cut_text(out, t.as_slice());
+        }
+    }
+}

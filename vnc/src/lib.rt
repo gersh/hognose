@@ -1,0 +1,272 @@
+//! The server side of the Remote Framebuffer protocol (RFB 3.3, 3.7 and 3.8, RFC 6143), which VNC
+//! viewers speak: the handshake, with no security or with VNC Authentication; the client's
+//! messages, read from bytes as they arrive; and framebuffer updates in the Raw, CopyRect and ZRLE
+//! encodings, converted to whatever true-colour pixel format the client asks for.
+//!
+//! The crate does no I/O: [`proto::Server::feed`] takes the bytes a client sent and gives back the
+//! bytes to answer with and what the client asked for; the encoders append an update to a buffer.
+//! Every function is total, whatever the client sends: a malformed or unsupported message closes
+//! the session rather than misreading the bytes after it. Messages are buffered until whole, and
+//! the buffer is bounded: the longest message the server keeps is `MAX_MESSAGE` bytes, and longer
+//! clipboard texts are skipped as they arrive.
+//!
+//! Not supported: colour-map pixel formats (a client that asks for one is disconnected), the
+//! Hextile, RRE, Tight and other encodings, and the protocol's extensions.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod des;
+pub mod proto;
+pub mod zrle;
+
+/// The largest framebuffer side, which the protocol's 16-bit sizes can hold.
+pub const MAX_SIDE: usize = 16384;
+
+/// The encodings' numbers.
+pub const RAW: i32 = 0;
+pub const COPY_RECT: i32 = 1;
+pub const ZRLE: i32 = 16;
+/// The pseudo-encoding a client lists when it can take a change of framebuffer size.
+pub const DESKTOP_SIZE: i32 = -223;
+
+/// How the client wants pixels sent: `bpp` bits each (8, 16 or 32), in either byte order, with
+/// red, green and blue each scaled to `0..=max` and shifted left by `shift`.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Format {
+    pub bpp: u8,
+    pub depth: u8,
+    pub big_endian: bool,
+    pub red_max: u16,
+    pub green_max: u16,
+    pub blue_max: u16,
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
+}
+
+/// The server's own format, which a client gets until it asks for another: 32 bits, little-endian,
+/// 8 bits a channel, `0x00RRGGBB`.
+pub fn native() -> Format {
+    Format {
+        bpp: 32,
+        depth: 24,
+        big_endian: false,
+        red_max: 255,
+        green_max: 255,
+        blue_max: 255,
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    }
+}
+
+/// A rectangle of the framebuffer.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// The byte at `i` (0 past the end).
+pub fn at(b: &[u8], i: usize) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+/// The big-endian 16-bit number at `i`.
+pub fn be16(b: &[u8], i: usize) -> usize
+    ensures { result < 65536 }
+{
+    (at(b, i) as usize) * 256 + (at(b, i.saturating_add(1)) as usize)
+}
+
+/// The big-endian 32-bit number at `i`.
+pub fn be32(b: &[u8], i: usize) -> u32 {
+    ((at(b, i) as u32) << 24)
+        | ((at(b, i.saturating_add(1)) as u32) << 16)
+        | ((at(b, i.saturating_add(2)) as u32) << 8)
+        | (at(b, i.saturating_add(3)) as u32)
+}
+
+/// The low byte of `v`.
+pub fn low(v: u64) -> u8 {
+    let b = v & 0xff;
+    if b < 256 { b as u8 } else { 0 }
+}
+
+/// Appends `v` as 2 big-endian bytes (it is clamped to 65535).
+pub fn put16(out: &mut Vec<u8>, v: usize) {
+    let v = v.min(65535) as u64;
+    out.push(low(v >> 8));
+    out.push(low(v));
+}
+
+/// Appends `v` as 4 big-endian bytes.
+pub fn put32(out: &mut Vec<u8>, v: u32) {
+    let v = v as u64;
+    out.push(low(v >> 24));
+    out.push(low(v >> 16));
+    out.push(low(v >> 8));
+    out.push(low(v));
+}
+
+/// The format, as the 16 bytes of the protocol's PIXEL_FORMAT.
+pub fn put_format(out: &mut Vec<u8>, f: Format) {
+    out.push(f.bpp);
+    out.push(f.depth);
+    out.push(if f.big_endian { 1 } else { 0 });
+    out.push(1);
+    put16(out, f.red_max as usize);
+    put16(out, f.green_max as usize);
+    put16(out, f.blue_max as usize);
+    out.push(f.red_shift);
+    out.push(f.green_shift);
+    out.push(f.blue_shift);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+}
+
+/// A PIXEL_FORMAT's 16 bytes, if they name a format this server can send: 8, 16 or 32 bits a
+/// pixel, and true colour.
+pub fn parse_format(b: &[u8]) -> Option<Format> {
+    let bpp = at(b, 0);
+    if !(bpp == 8 || bpp == 16 || bpp == 32) || at(b, 3) == 0 {
+        return None;
+    }
+    Some(Format {
+        bpp: bpp,
+        depth: at(b, 1),
+        big_endian: at(b, 2) != 0,
+        red_max: be16(b, 4).min(65535) as u16,
+        green_max: be16(b, 6).min(65535) as u16,
+        blue_max: be16(b, 8).min(65535) as u16,
+        red_shift: at(b, 10),
+        green_shift: at(b, 11),
+        blue_shift: at(b, 12),
+    })
+}
+
+/// `v << s`, or 0 when the shift is 64 or more.
+fn shift(v: u64, s: u8) -> u64 {
+    if s < 64 { v << (s as u64) } else { 0 }
+}
+
+/// A channel of 0 to 255, scaled to `0..=max`.
+fn scale(c: u64, max: u16) -> u64 {
+    (c.min(255) * (max as u64) + 127) / 255
+}
+
+/// The pixel value, in format `f`, of the color `0x00RRGGBB`, before it is cut to `f.bpp` bits.
+pub fn value(f: Format, rgb: u32) -> u64 {
+    let rgb = rgb as u64;
+    shift(scale((rgb >> 16) & 0xff, f.red_max), f.red_shift)
+        | shift(scale((rgb >> 8) & 0xff, f.green_max), f.green_shift)
+        | shift(scale(rgb & 0xff, f.blue_max), f.blue_shift)
+}
+
+/// Appends the `n` low bytes of `v` (n at most 4), in the format's byte order.
+pub fn put_bytes(out: &mut Vec<u8>, v: u64, n: u64, big_endian: bool) {
+    let n = n.min(4);
+    let mut k: u64 = 0;
+    while k < n {
+        let s = if big_endian { 8 * (n - 1 - k) } else { 8 * k };
+        out.push(low(v >> s));
+        k += 1;
+    }
+}
+
+/// Appends the color `0x00RRGGBB` as a pixel in format `f`.
+pub fn put_pixel(out: &mut Vec<u8>, f: Format, rgb: u32) {
+    put_bytes(out, value(f, rgb), (f.bpp as u64) / 8, f.big_endian);
+}
+
+/// `r` clipped to a `width × height` framebuffer.
+pub fn clip(r: Rect, width: usize, height: usize) -> Rect
+    ensures { (result.x + result.w ≤ width) × (result.y + result.h ≤ height) }
+{
+    let x = r.x.min(width);
+    let y = r.y.min(height);
+    Rect { x: x, y: y, w: r.w.min(width - x), h: r.h.min(height - y) }
+}
+
+/// The ServerInit message: the framebuffer's size, the server's pixel format and the desktop's
+/// name (at most 255 bytes of it).
+pub fn server_init(width: usize, height: usize, name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put16(&mut out, width);
+    put16(&mut out, height);
+    put_format(&mut out, native());
+    let n = name.len().min(255);
+    put32(&mut out, n as u32);
+    out.extend_from_slice(&name[0..n]);
+    out
+}
+
+/// Starts a FramebufferUpdate of `count` rectangles (at most 65535).
+pub fn update(out: &mut Vec<u8>, count: usize) {
+    out.push(0);
+    out.push(0);
+    put16(out, count);
+}
+
+/// A rectangle's header.
+pub fn rect(out: &mut Vec<u8>, r: Rect, encoding: i32) {
+    put16(out, r.x);
+    put16(out, r.y);
+    put16(out, r.w);
+    put16(out, r.h);
+    let e: u32 = if encoding >= 0 { encoding as u32 } else { (4294967296 + (encoding as i64)) as u32 };
+    put32(out, e);
+}
+
+/// Appends rectangle `r` of the framebuffer `pixels` (`width` a row) in the Raw encoding: its
+/// header, then its pixels row by row. `r` is clipped to the framebuffer first, so the header
+/// always matches the pixels that follow.
+pub fn raw(out: &mut Vec<u8>, pixels: &[u32], width: usize, height: usize, r: Rect, f: Format) {
+    let r = clip(r, width, height);
+    rect(out, r, RAW);
+    let mut y = r.y;
+    while y < r.y + r.h {
+        let mut x = r.x;
+        while x < r.x + r.w {
+            let i = y.saturating_mul(width).saturating_add(x);
+            put_pixel(out, f, if i < pixels.len() { pixels[i] } else { 0 });
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Appends a CopyRect rectangle: the client copies the `r.w × r.h` pixels at `(sx, sy)` of what it
+/// shows to `r`. Both are clipped to the framebuffer (the rectangle shrinks to fit both).
+pub fn copy_rect(out: &mut Vec<u8>, r: Rect, sx: usize, sy: usize, width: usize, height: usize) {
+    let s = clip(Rect { x: sx, y: sy, w: r.w, h: r.h }, width, height);
+    let d = clip(Rect { x: r.x, y: r.y, w: s.w, h: s.h }, width, height);
+    rect(out, d, COPY_RECT);
+    put16(out, s.x);
+    put16(out, s.y);
+}
+
+/// A DesktopSize rectangle, which tells a client the framebuffer is now `width × height`.
+pub fn desktop_size(out: &mut Vec<u8>, width: usize, height: usize) {
+    rect(out, Rect { x: 0, y: 0, w: width, h: height }, DESKTOP_SIZE);
+}
+
+/// The Bell message.
+pub fn bell(out: &mut Vec<u8>) {
+    out.push(2);
+}
+
+/// The ServerCutText message, which puts `text` (Latin-1) on the client's clipboard.
+pub fn cut_text(out: &mut Vec<u8>, text: &[u8]) {
+    out.push(3);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    let n = text.len().min(1 << 20);
+    put32(out, n as u32);
+    out.extend_from_slice(&text[0..n]);
+}

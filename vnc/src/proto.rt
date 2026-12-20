@@ -1,0 +1,333 @@
+//! The session: the handshake, then the client's messages, read from bytes as they come.
+
+use crate::{Format, at, be16, be32, des, native, parse_format, put32, server_init, COPY_RECT, DESKTOP_SIZE, ZRLE};
+
+/// The longest message kept whole: a SetEncodings with every encoding the protocol can list.
+pub const MAX_MESSAGE: usize = 4 + 4 * 65535;
+/// The longest clipboard text passed on; longer ones are skipped.
+pub const MAX_CUT: usize = 1 << 16;
+
+const VERSION: u8 = 0;
+const SECURITY: u8 = 1;
+const AUTH: u8 = 2;
+const INIT: u8 = 3;
+const NORMAL: u8 = 4;
+const CLOSED: u8 = 5;
+
+/// What a client asked for.
+#[derive(Drop)]
+pub enum Event {
+    /// The handshake is done: the client wants updates now.
+    Ready,
+    /// FramebufferUpdateRequest: the client wants this rectangle; if `incremental`, only what
+    /// changed in it since it was last sent.
+    Update { incremental: bool, x: usize, y: usize, w: usize, h: usize },
+    /// KeyEvent: an X11 keysym pressed or released.
+    Key { down: bool, sym: u32 },
+    /// PointerEvent: the pointer's position and which buttons are down (bit 0 the left, 3 and 4
+    /// the wheel's up and down).
+    Pointer { buttons: u8, x: usize, y: usize },
+    /// ClientCutText: the client's clipboard, in Latin-1.
+    Cut(Vec<u8>),
+}
+
+/// The session's state, apart from the bytes waiting to be read.
+#[derive(Drop)]
+pub struct State {
+    phase: u8,
+    /// The protocol's minor version, 3, 7 or 8.
+    minor: u8,
+    password: Vec<u8>,
+    challenge: Vec<u8>,
+    width: usize,
+    height: usize,
+    name: Vec<u8>,
+    /// Bytes of a long clipboard text still to skip.
+    skip: usize,
+    /// The format the client wants pixels in.
+    pub format: Format,
+    /// The encodings it takes besides Raw.
+    pub zrle: bool,
+    pub copy_rect: bool,
+    pub desktop_size: bool,
+    /// Whether the ZRLE zlib stream has begun.
+    pub zlib_started: bool,
+    /// Why the session closed, if it did.
+    pub reason: Vec<u8>,
+}
+
+/// A session with one client.
+#[derive(Drop)]
+pub struct Server {
+    pub state: State,
+    input: Vec<u8>,
+}
+
+/// A session that will offer VNC Authentication if `password` isn't empty (with `challenge`,
+/// which should be 16 random bytes), or none. Send the client `greeting()` first.
+pub fn new(width: usize, height: usize, name: &[u8], password: &[u8], challenge: &[u8]) -> Server {
+    Server {
+        state: State {
+            phase: VERSION,
+            minor: 8,
+            password: password.to_vec(),
+            challenge: challenge.to_vec(),
+            width: width,
+            height: height,
+            name: name.to_vec(),
+            skip: 0,
+            format: native(),
+            zrle: false,
+            copy_rect: false,
+            desktop_size: false,
+            zlib_started: false,
+            reason: Vec::new(),
+        },
+        input: Vec::new(),
+    }
+}
+
+/// The server's ProtocolVersion message, which it sends first.
+pub fn greeting() -> Vec<u8> {
+    b"RFB 003.008\n".to_vec()
+}
+
+impl Server {
+    /// Whether the session is over; the bytes to send should still be sent before closing.
+    pub fn closed(&self) -> bool {
+        self.state.phase == CLOSED
+    }
+
+    /// Whether the handshake is done.
+    pub fn ready(&self) -> bool {
+        self.state.phase == NORMAL
+    }
+
+    /// The bytes waiting for the rest of their message.
+    pub fn pending(&self) -> usize {
+        self.input.len()
+    }
+
+    /// Changes the framebuffer's size, as later messages will report it.
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.state.width = width;
+        self.state.height = height;
+    }
+
+    /// Reads `bytes` from the client: appends to `out` what to send back, and to `events` what
+    /// the client asked for, in order.
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>) {
+        if self.state.phase == CLOSED {
+            return;
+        }
+        self.input.extend_from_slice(bytes);
+        let len = self.input.len();
+        let mut p: usize = 0;
+        while p < len && self.state.phase != CLOSED {
+            if self.state.skip > 0 {
+                let n = self.state.skip.min(len - p);
+                self.state.skip -= n;
+                p += n;
+                continue;
+            }
+            if len > self.input.len() {
+                break;
+            }
+            let n = step(&mut self.state, &self.input[p..len], out, events);
+            if n == 0 || n > len - p {
+                break;
+            }
+            p += n;
+        }
+        if self.state.phase == CLOSED {
+            self.input = Vec::new();
+        } else if p > 0 {
+            let all = self.input.as_slice();
+            let rest = if p <= all.len() { all[p..].to_vec() } else { Vec::new() };
+            self.input = rest;
+        }
+        if self.input.len() > MAX_MESSAGE {
+            close(&mut self.state, b"message too long");
+            self.input = Vec::new();
+        }
+    }
+}
+
+/// Ends the session for `why`.
+fn close(s: &mut State, why: &[u8]) {
+    s.phase = CLOSED;
+    s.reason = why.to_vec();
+}
+
+/// The SecurityResult that says authentication failed, and its reason in 3.8.
+fn refuse(s: &mut State, out: &mut Vec<u8>, why: &[u8]) {
+    put32(out, 1);
+    if s.minor == 8 {
+        put32(out, why.len().min(0xffff_ffff) as u32);
+        out.extend_from_slice(why);
+    }
+    close(s, why);
+}
+
+/// The security type this server offers: 2 (VNC Authentication) with a password, else 1 (None).
+fn security(s: &State) -> u8 {
+    if s.password.len() > 0 { 2 } else { 1 }
+}
+
+/// Reads one message from the start of `m`, if it is all there: returns how many bytes it took,
+/// or 0 to wait for more.
+fn step(s: &mut State, m: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>) -> usize {
+    let len = m.len();
+    if s.phase == VERSION {
+        if len < 12 {
+            return 0;
+        }
+        if &m[0..4] != b"RFB " || at(m, 7) != b'.' || at(m, 11) != b'\n' {
+            close(s, b"not an RFB client");
+            return 12;
+        }
+        let minor = (at(m, 8) as usize).saturating_sub(48) * 100
+            + (at(m, 9) as usize).saturating_sub(48) * 10
+            + (at(m, 10) as usize).saturating_sub(48);
+        s.minor = if minor >= 8 { 8 } else if minor == 7 { 7 } else { 3 };
+        if s.minor == 3 {
+            // 3.3: the server names the security type.
+            put32(out, security(s) as u32);
+            if security(s) == 2 {
+                out.extend_from_slice(s.challenge.as_slice());
+                s.phase = AUTH;
+            } else {
+                s.phase = INIT;
+            }
+        } else {
+            out.push(1);
+            out.push(security(s));
+            s.phase = SECURITY;
+        }
+        return 12;
+    }
+    if s.phase == SECURITY {
+        if len < 1 {
+            return 0;
+        }
+        if m[0] != security(s) {
+            refuse(s, out, b"security type not offered");
+        } else if m[0] == 2 {
+            out.extend_from_slice(s.challenge.as_slice());
+            s.phase = AUTH;
+        } else {
+            if s.minor == 8 {
+                put32(out, 0);
+            }
+            s.phase = INIT;
+        }
+        return 1;
+    }
+    if s.phase == AUTH {
+        if len < 16 {
+            return 0;
+        }
+        let expected = des::vnc_response(s.password.as_slice(), s.challenge.as_slice());
+        if &m[0..16] == expected.as_slice() {
+            put32(out, 0);
+            s.phase = INIT;
+        } else {
+            refuse(s, out, b"wrong password");
+        }
+        return 16;
+    }
+    if s.phase == INIT {
+        if len < 1 {
+            return 0;
+        }
+        out.extend_from_slice(server_init(s.width, s.height, s.name.as_slice()).as_slice());
+        s.phase = NORMAL;
+        events.push(Event::Ready);
+        return 1;
+    }
+    if s.phase != NORMAL || len < 1 {
+        return 0;
+    }
+    let kind = m[0];
+    if kind == 0 {
+        // SetPixelFormat
+        if len < 20 {
+            return 0;
+        }
+        match parse_format(&m[4..20]) {
+            Some(f) => s.format = f,
+            None => close(s, b"unsupported pixel format"),
+        }
+        20
+    } else if kind == 2 {
+        // SetEncodings
+        if len < 4 {
+            return 0;
+        }
+        let need = 4 + 4 * be16(m, 2);
+        if len < need {
+            return 0;
+        }
+        s.zrle = false;
+        s.copy_rect = false;
+        s.desktop_size = false;
+        let mut i: usize = 4;
+        while i < need && need - i >= 4 {
+            let e = be32(m, i);
+            if e == ZRLE as u32 {
+                s.zrle = true;
+            } else if e == COPY_RECT as u32 {
+                s.copy_rect = true;
+            } else if e == (4294967296 + (DESKTOP_SIZE as i64)) as u32 {
+                s.desktop_size = true;
+            }
+            i += 4;
+        }
+        need
+    } else if kind == 3 {
+        // FramebufferUpdateRequest
+        if len < 10 {
+            return 0;
+        }
+        events.push(Event::Update {
+            incremental: m[1] != 0,
+            x: be16(m, 2),
+            y: be16(m, 4),
+            w: be16(m, 6),
+            h: be16(m, 8),
+        });
+        10
+    } else if kind == 4 {
+        // KeyEvent
+        if len < 8 {
+            return 0;
+        }
+        events.push(Event::Key { down: m[1] != 0, sym: be32(m, 4) });
+        8
+    } else if kind == 5 {
+        // PointerEvent
+        if len < 6 {
+            return 0;
+        }
+        events.push(Event::Pointer { buttons: m[1], x: be16(m, 2), y: be16(m, 4) });
+        6
+    } else if kind == 6 {
+        // ClientCutText
+        if len < 8 {
+            return 0;
+        }
+        let n = be32(m, 4) as usize;
+        if n > MAX_CUT {
+            s.skip = n;
+            return 8;
+        }
+        if len - 8 < n {
+            return 0;
+        }
+        events.push(Event::Cut(m[8..8 + n].to_vec()));
+        8 + n
+    } else {
+        close(s, b"unknown message");
+        len
+    }
+}
