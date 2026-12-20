@@ -158,12 +158,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 let arguments = CommandLine.arguments.dropFirst()
 if arguments.first == "--check" {
-    // The build's smoke test: the resources are there and the configuration is valid.
+    // The build's smoke test: the resources are there and the configuration builds, and is valid
+    // where VMs can run (not on CI's Macs, which are VMs themselves).
     do {
+        let supported = VZVirtualMachine.isSupported
         _ = try HognoseVM.configuration(password: "check", width: 800, height: 600, url: nil, rosetta: false,
-                                     console: VZFileHandleSerialPortAttachment(fileHandleForReading: Pipe().fileHandleForReading,
-                                                                                       fileHandleForWriting: Pipe().fileHandleForWriting))
-        print("check: ok (\(HognoseVM.kernelName), \(HognoseVM.initrdName); VMs supported here: \(VZVirtualMachine.isSupported))")
+                                        console: VZFileHandleSerialPortAttachment(fileHandleForReading: Pipe().fileHandleForReading,
+                                                                                  fileHandleForWriting: Pipe().fileHandleForWriting),
+                                        validate: supported)
+        print("check: ok (\(HognoseVM.kernelName), \(HognoseVM.initrdName); " +
+              (supported ? "the configuration is valid)" : "not validated: this Mac can't run VMs)"))
         exit(0)
     } catch {
         print("check: FAIL, \(error)")

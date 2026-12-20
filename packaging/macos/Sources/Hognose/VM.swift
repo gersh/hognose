@@ -42,7 +42,7 @@ final class HognoseVM: NSObject, VZVirtualMachineDelegate {
 
     /// The VM's settings. `rosetta` shares Rosetta with the VM (Apple silicon only).
     static func configuration(password: String, width: Int, height: Int, url: String?, rosetta: Bool,
-                              console: VZSerialPortAttachment) throws -> VZVirtualMachineConfiguration {
+                              console: VZSerialPortAttachment, validate: Bool = true) throws -> VZVirtualMachineConfiguration {
         let kernel = resources.appendingPathComponent(kernelName)
         let initrd = resources.appendingPathComponent(initrdName)
         guard FileManager.default.fileExists(atPath: kernel.path), FileManager.default.fileExists(atPath: initrd.path) else {
@@ -81,7 +81,7 @@ final class HognoseVM: NSObject, VZVirtualMachineDelegate {
         }
         #endif
         c.directorySharingDevices = shares
-        try c.validate()
+        if validate { try c.validate() }
         return c
     }
 
