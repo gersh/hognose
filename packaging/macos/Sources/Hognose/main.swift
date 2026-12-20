@@ -161,7 +161,8 @@ if arguments.first == "--check" {
     // The build's smoke test: the resources are there and the configuration is valid.
     do {
         _ = try HognoseVM.configuration(password: "check", width: 800, height: 600, url: nil, rosetta: false,
-                                     console: VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: FileHandle.nullDevice))
+                                     console: VZFileHandleSerialPortAttachment(fileHandleForReading: Pipe().fileHandleForReading,
+                                                                                       fileHandleForWriting: Pipe().fileHandleForWriting))
         print("check: ok (\(HognoseVM.kernelName), \(HognoseVM.initrdName); VMs supported here: \(VZVirtualMachine.isSupported))")
         exit(0)
     } catch {
