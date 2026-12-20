@@ -1,0 +1,442 @@
+//! The properties that choose how boxes flow: floats and clearance, flex layout, and what starts
+//! a new block formatting context (`overflow`, `display: flow-root`).
+
+use crate::Len;
+use crate::values::{Spec, components, ident, length, number};
+use css::syntax::Tok;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+/// `justify-content`.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Justify {
+    Start,
+    End,
+    Center,
+    Between,
+    Around,
+    Evenly,
+}
+
+/// `align-items` and `align-self`; `Auto` only for `align-self`.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Place {
+    Auto,
+    Stretch,
+    Start,
+    End,
+    Center,
+    Baseline,
+}
+
+/// An element's computed flow properties.
+#[derive(Clone, Copy, Drop)]
+pub struct Flow {
+    pub float: Float,
+    pub clear: Clear,
+    /// `display: flex` or `inline-flex`.
+    pub flex: bool,
+    /// `flex-direction: column` or `column-reverse`.
+    pub column: bool,
+    /// `row-reverse` or `column-reverse`.
+    pub reverse: bool,
+    /// `flex-wrap: wrap` or `wrap-reverse`.
+    pub wrap: bool,
+    pub justify: Justify,
+    pub align_items: Place,
+    pub align_self: Place,
+    /// `flex-grow` and `flex-shrink`, in millionths.
+    pub grow: i64,
+    pub shrink: i64,
+    pub basis: Len,
+    pub column_gap: Len,
+    pub row_gap: Len,
+    /// `overflow` other than `visible`, or `display: flow-root`: the element's content is a new
+    /// block formatting context, which holds its floats.
+    pub contain: bool,
+}
+
+pub fn initial() -> Flow {
+    Flow {
+        float: Float::None,
+        clear: Clear::None,
+        flex: false,
+        column: false,
+        reverse: false,
+        wrap: false,
+        justify: Justify::Start,
+        align_items: Place::Stretch,
+        align_self: Place::Auto,
+        grow: 0,
+        shrink: 1_000_000,
+        basis: Len::Auto,
+        column_gap: Len::Px(0),
+        row_gap: Len::Px(0),
+        contain: false,
+    }
+}
+
+/// The properties, from 0; the cascade numbers them from its own base.
+pub const DISPLAY: usize = 0;
+pub const FLOAT: usize = 1;
+pub const CLEAR: usize = 2;
+pub const DIRECTION: usize = 3;
+pub const WRAP: usize = 4;
+pub const JUSTIFY: usize = 5;
+pub const ALIGN_ITEMS: usize = 6;
+pub const ALIGN_SELF: usize = 7;
+pub const GROW: usize = 8;
+pub const SHRINK: usize = 9;
+pub const BASIS: usize = 10;
+pub const COLUMN_GAP: usize = 11;
+pub const ROW_GAP: usize = 12;
+pub const OVERFLOW: usize = 13;
+pub const COUNT: usize = 14;
+
+pub fn index(name: &[u8]) -> Option<usize> {
+    let p = match name {
+        b"display" => DISPLAY,
+        b"float" => FLOAT,
+        b"clear" => CLEAR,
+        b"flex-direction" => DIRECTION,
+        b"flex-wrap" => WRAP,
+        b"justify-content" => JUSTIFY,
+        b"align-items" => ALIGN_ITEMS,
+        b"align-self" => ALIGN_SELF,
+        b"flex-grow" => GROW,
+        b"flex-shrink" => SHRINK,
+        b"flex-basis" => BASIS,
+        b"column-gap" | b"grid-column-gap" => COLUMN_GAP,
+        b"row-gap" | b"grid-row-gap" => ROW_GAP,
+        b"overflow" | b"overflow-x" | b"overflow-y" => OVERFLOW,
+        _ => return None,
+    };
+    Some(p)
+}
+
+/// The longhands a shorthand sets, for the CSS-wide keywords.
+pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
+    match name {
+        b"flex" => Some([GROW, SHRINK, BASIS].to_vec()),
+        b"flex-flow" => Some([DIRECTION, WRAP].to_vec()),
+        b"gap" | b"grid-gap" => Some([ROW_GAP, COLUMN_GAP].to_vec()),
+        _ => None,
+    }
+}
+
+fn place(w: &[u8], auto: bool) -> Option<u8> {
+    match w {
+        b"auto" => if auto { Some(0) } else { None },
+        b"normal" | b"stretch" => Some(1),
+        b"flex-start" | b"start" | b"self-start" | b"left" => Some(2),
+        b"flex-end" | b"end" | b"self-end" | b"right" => Some(3),
+        b"center" => Some(4),
+        b"baseline" | b"first" | b"last" => Some(5),
+        _ => None,
+    }
+}
+
+/// Property `p`'s value from its tokens, or None if they are invalid.
+pub fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
+    let word = ident(v);
+    let w = match &word {
+        Some(x) => x.as_slice(),
+        None => b"",
+    };
+    let key = |k: u8| Some(Spec::Key(k));
+    match p {
+        DISPLAY => match w {
+            b"flex" | b"inline-flex" | b"-webkit-flex" | b"-webkit-inline-flex" | b"-webkit-box"
+            | b"-webkit-inline-box" => key(1),
+            b"flow-root" => key(2),
+            b"" => None,
+            _ => key(0),
+        },
+        FLOAT => match w {
+            b"none" => key(0),
+            b"left" | b"inline-start" => key(1),
+            b"right" | b"inline-end" => key(2),
+            _ => None,
+        },
+        CLEAR => match w {
+            b"none" => key(0),
+            b"left" | b"inline-start" => key(1),
+            b"right" | b"inline-end" => key(2),
+            b"both" | b"all" => key(3),
+            _ => None,
+        },
+        DIRECTION => match w {
+            b"row" => key(0),
+            b"row-reverse" => key(1),
+            b"column" => key(2),
+            b"column-reverse" => key(3),
+            _ => None,
+        },
+        WRAP => match w {
+            b"nowrap" => key(0),
+            b"wrap" | b"wrap-reverse" => key(1),
+            _ => None,
+        },
+        JUSTIFY => match w {
+            b"normal" | b"flex-start" | b"start" | b"left" | b"stretch" => key(0),
+            b"flex-end" | b"end" | b"right" => key(1),
+            b"center" => key(2),
+            b"space-between" => key(3),
+            b"space-around" => key(4),
+            b"space-evenly" => key(5),
+            _ => None,
+        },
+        ALIGN_ITEMS => key(place(w, false)?),
+        ALIGN_SELF => key(place(w, true)?),
+        GROW | SHRINK => factor(v),
+        BASIS => {
+            if w == b"auto" || w == b"content" {
+                return Some(Spec::Auto);
+            }
+            non_negative(length(single(v)?, quirks)?)
+        }
+        COLUMN_GAP | ROW_GAP => {
+            if w == b"normal" {
+                return Some(Spec::Length(0, crate::values::Unit::Px));
+            }
+            non_negative(length(single(v)?, quirks)?)
+        }
+        OVERFLOW => match w {
+            b"visible" => key(0),
+            b"hidden" | b"clip" | b"auto" | b"scroll" | b"overlay" => key(1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn single(v: &[Tok]) -> Option<&Tok> {
+    if v.len() == 1 { Some(&v[0]) } else { None }
+}
+
+fn non_negative(s: Spec) -> Option<Spec> {
+    match s {
+        Spec::Length(x, _) => if x >= 0 { Some(s) } else { None },
+        Spec::Percent(x) => if x >= 0 { Some(s) } else { None },
+        _ => None,
+    }
+}
+
+/// A non-negative number, in millionths.
+fn factor(v: &[Tok]) -> Option<Spec> {
+    match single(v)? {
+        Tok::Number(n) => {
+            let x = number(n.as_slice())?;
+            if x >= 0 { Some(Spec::Number(x)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// The longhands of shorthand `name`, appended to `out` with the cascade's numbering from
+/// `base`; false if `name` isn't one of these shorthands.
+pub fn shorthand(name: &[u8], v: &[Tok], quirks: bool, base: usize, out: &mut Vec<(usize, Spec)>) -> bool {
+    let c = components(v);
+    match name {
+        b"flex" => {
+            let w = ident(v);
+            let one = match &w {
+                Some(x) => x.as_slice(),
+                None => b"",
+            };
+            if one == b"none" {
+                out.push((base.saturating_add(GROW), Spec::Number(0)));
+                out.push((base.saturating_add(SHRINK), Spec::Number(0)));
+                out.push((base.saturating_add(BASIS), Spec::Auto));
+                return true;
+            }
+            if one == b"auto" {
+                out.push((base.saturating_add(GROW), Spec::Number(1_000_000)));
+                out.push((base.saturating_add(SHRINK), Spec::Number(1_000_000)));
+                out.push((base.saturating_add(BASIS), Spec::Auto));
+                return true;
+            }
+            // Up to two numbers (grow, shrink) and a basis, which defaults to 0%.
+            let mut nums: Vec<Spec> = Vec::new();
+            let mut basis: Option<Spec> = None;
+            for part in c.as_slice() {
+                if let Some(n) = factor(part.as_slice()) {
+                    if nums.len() >= 2 {
+                        return true;
+                    }
+                    nums.push(n);
+                    continue;
+                }
+                if basis.is_some() {
+                    return true;
+                }
+                match longhand(BASIS, part.as_slice(), quirks) {
+                    Some(b) => basis = Some(b),
+                    None => return true,
+                }
+            }
+            if c.len() == 0 {
+                return true;
+            }
+            let grow = if nums.len() > 0 { nums[0] } else { Spec::Number(1_000_000) };
+            let shrink = if nums.len() > 1 { nums[1] } else { Spec::Number(1_000_000) };
+            out.push((base.saturating_add(GROW), grow));
+            out.push((base.saturating_add(SHRINK), shrink));
+            out.push((base.saturating_add(BASIS), basis.unwrap_or(Spec::Percent(0))));
+            true
+        }
+        b"flex-flow" => {
+            let mut dir: Option<Spec> = None;
+            let mut wrap: Option<Spec> = None;
+            for part in c.as_slice() {
+                if let Some(d) = longhand(DIRECTION, part.as_slice(), quirks) {
+                    dir = Some(d);
+                } else if let Some(x) = longhand(WRAP, part.as_slice(), quirks) {
+                    wrap = Some(x);
+                } else {
+                    return true;
+                }
+            }
+            if c.len() == 0 {
+                return true;
+            }
+            out.push((base.saturating_add(DIRECTION), dir.unwrap_or(Spec::Key(0))));
+            out.push((base.saturating_add(WRAP), wrap.unwrap_or(Spec::Key(0))));
+            true
+        }
+        b"gap" | b"grid-gap" => {
+            if c.len() == 0 || c.len() > 2 {
+                return true;
+            }
+            let Some(row) = longhand(ROW_GAP, c[0].as_slice(), quirks) else {
+                return true
+            };
+            let col = if c.len() > 1 { longhand(COLUMN_GAP, c[1].as_slice(), quirks) } else { Some(row) };
+            let Some(col) = col else {
+                return true
+            };
+            out.push((base.saturating_add(ROW_GAP), row));
+            out.push((base.saturating_add(COLUMN_GAP), col));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn key_of(s: Spec) -> Option<u8> {
+    match s {
+        Spec::Key(k) => Some(k),
+        _ => None,
+    }
+}
+
+fn place_of(k: u8) -> Place {
+    match k {
+        0 => Place::Auto,
+        1 => Place::Stretch,
+        2 => Place::Start,
+        3 => Place::End,
+        4 => Place::Center,
+        _ => Place::Baseline,
+    }
+}
+
+/// The computed flow properties from the cascade's choices, `specs[p]` for property `p`; the
+/// lengths (`flex-basis`, the gaps) are the cascade's to resolve. None of them inherit except
+/// through `inherit`, which takes `parent`'s.
+pub fn resolve(specs: &[Spec], parent: &Flow) -> Flow {
+    let mut f = initial();
+    let get = |p: usize| if p < specs.len() { specs[p] } else { Spec::Initial };
+    let own = |p: usize| -> Option<u8> {
+        match get(p) {
+            Spec::Inherit => None,
+            s => key_of(s),
+        }
+    };
+    let inherit = |p: usize| match get(p) {
+        Spec::Inherit => true,
+        _ => false,
+    };
+    f.flex = if inherit(DISPLAY) { parent.flex } else { own(DISPLAY) == Some(1) };
+    f.contain = own(DISPLAY) == Some(2) || own(OVERFLOW) == Some(1) || (inherit(OVERFLOW) && parent.contain);
+    f.float = if inherit(FLOAT) {
+        parent.float
+    } else {
+        match own(FLOAT) {
+            Some(1) => Float::Left,
+            Some(2) => Float::Right,
+            _ => Float::None,
+        }
+    };
+    f.clear = if inherit(CLEAR) {
+        parent.clear
+    } else {
+        match own(CLEAR) {
+            Some(1) => Clear::Left,
+            Some(2) => Clear::Right,
+            Some(3) => Clear::Both,
+            _ => Clear::None,
+        }
+    };
+    let dir = if inherit(DIRECTION) { None } else { own(DIRECTION) };
+    if inherit(DIRECTION) {
+        f.column = parent.column;
+        f.reverse = parent.reverse;
+    } else if let Some(d) = dir {
+        f.column = d >= 2;
+        f.reverse = d == 1 || d == 3;
+    }
+    f.wrap = if inherit(WRAP) { parent.wrap } else { own(WRAP) == Some(1) };
+    f.justify = if inherit(JUSTIFY) {
+        parent.justify
+    } else {
+        match own(JUSTIFY) {
+            Some(1) => Justify::End,
+            Some(2) => Justify::Center,
+            Some(3) => Justify::Between,
+            Some(4) => Justify::Around,
+            Some(5) => Justify::Evenly,
+            _ => Justify::Start,
+        }
+    };
+    f.align_items = if inherit(ALIGN_ITEMS) {
+        parent.align_items
+    } else {
+        match own(ALIGN_ITEMS) {
+            Some(k) => place_of(k),
+            None => Place::Stretch,
+        }
+    };
+    f.align_self = if inherit(ALIGN_SELF) {
+        parent.align_self
+    } else {
+        match own(ALIGN_SELF) {
+            Some(k) => place_of(k),
+            None => Place::Auto,
+        }
+    };
+    f.grow = match get(GROW) {
+        Spec::Number(x) => x.min(1_000_000_000_000),
+        Spec::Inherit => parent.grow,
+        _ => 0,
+    };
+    f.shrink = match get(SHRINK) {
+        Spec::Number(x) => x.min(1_000_000_000_000),
+        Spec::Inherit => parent.shrink,
+        _ => 1_000_000,
+    };
+    f
+}

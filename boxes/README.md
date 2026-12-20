@@ -37,6 +37,19 @@ control with the keyboard.
   Tables 3's min-content, percentage and max-content guesses), `colspan` spread in proportion,
   `width` (as a border box), `border-spacing`, captions above the table's border, row groups,
   `vertical-align` in cells, nested tables, `border` and `cellpadding` attributes.
+- Floats (CSS 2.1 §9.5): `float: left|right`, and `align` on images and tables; lines get
+  shorter beside them, a float in the middle of a line goes on it if it fits and below it if not,
+  floats stack along their side and drop below when there's no room, `clear` and
+  `<br clear>`, a float's width shrinks to fit, and boxes that hold their floats (the root, floats,
+  inline-blocks, cells, `overflow` other than `visible`, `display: flow-root`, flex containers and
+  items) grow to hold them. A box that holds its own floats goes beside the floats around it,
+  narrowed if its width is `auto` (laid out again at that width), or below them.
+- Flexbox: `display: flex` (and `-webkit-box`), `flex-direction` (row, column, reversed rows),
+  `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
+  automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
+  center, baseline), auto margins, `gap`; a flex container's intrinsic widths.
+- `<svg>` as a replaced box sized by CSS, its `width`/`height`, or its `viewBox`'s proportions
+  (filling the containing block's width when that is all it has). Its content isn't drawn.
 - `display: none`, the canvas background propagated from the root or `<body>`, inset and outset
   border shading as Chromium computes it, underline and line-through, and scrolling the painted
   viewport.
@@ -62,12 +75,15 @@ textarea's lines, and Chromium's flat 1 px borders.
 `control::hit` finds the element under a pixel as `document.elementFromPoint` does: the last box
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
-box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 4th pixel of the
-hand-written pages and 20 random documents: 98.0% of 780,000 points agree. The points that
+box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
+hand-written pages without images and 40 random documents: 98.1% of 298,150 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
-Not done: floats, positioning, `overflow`, `direction` and writing modes, `text-indent`,
+Not done: positioning, clipping for `overflow`, grid, `order`, `align-content` and
+`wrap-reverse` (as `wrap`), floats painted in their own layer (they paint in tree order), floats
+from outside a block reaching the lines and boxes of its children (only its own children's lines
+and boxes go beside floats), `direction` and writing modes, `text-indent`,
 `letter-spacing`, justification, hyphenation, row spans, fixed table layout, italic faces
 (the six faces are regular and bold of DejaVu Sans, Serif and Sans Mono), and text shaping
 beyond `kern` (GPOS kerning and ligatures are G5's).
@@ -78,10 +94,14 @@ Totality: no panic, no overflow, no index out of bounds, and termination, whatev
 and its styles hold. Huge, negative and percentage lengths are clamped to ±2^36 1/64 pixels, and
 every loop has a measure.
 
-Six planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (two are in `visual`):
-an inline atom's box placed without checking it exists, line breaking that stops moving on after
-a forced break, border shading that divides by a zero channel, and a textarea's lines split one
-byte past its value are all refused.
+Thirteen planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (two are in
+`visual`): an inline atom's box placed without checking it exists, line breaking that stops
+moving on after a forced break, border shading that divides by a zero channel, a textarea's
+lines split one byte past its value, capping a table's percentages one column past the end,
+sharing a table's extra width over columns that want none, a `viewBox` of three numbers read as
+four, walking up from a float to the root with no bound, laying a box out again beside floats
+past its own index, and looking for room beside floats without counting the tries are all
+refused.
 
 Not proved: that the layout is CSS's. The tests check that.
 
@@ -92,9 +112,9 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 8 hand-written pages (block margins, inline formatting, lists, tables, images, form
-    controls, centering and percentage columns) at 800 and 360 px wide: 16/16 page layouts,
-    608/608 elements;
+  - 11 hand-written pages (block margins, inline formatting, lists, tables, images, form
+    controls, centering and percentage columns, floats, flexbox, media queries with `var()` and
+    `<svg>` sizes) at 800 and 360 px wide: 22/22 page layouts, 840/840 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly

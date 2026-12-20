@@ -15,14 +15,17 @@
 #![total]
 
 pub mod colors;
+pub mod flow;
 mod hints;
 pub mod ua;
 pub mod values;
 
-use css::parse::{Decl, lower, style_attribute, stylesheet};
+use css::media::Screen;
+use css::parse::{Decl, lower, style_attribute, stylesheet_on};
 use css::selector::{Tree, parse_list, select, tree};
 use css::syntax::{Tok, tokenize};
 use html::{Dom, Quirks, Tag};
+pub use flow::{Clear, Float, Flow, Justify, Place};
 pub use values::{BorderStyle, Family, VAlign};
 use values::{MICRO, Spec, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
 
@@ -91,6 +94,8 @@ pub struct Visual {
     /// `border-spacing`, in 1/64 pixels.
     pub spacing: i64,
     pub valign: VAlign,
+    /// Floats, clearance, flex layout and formatting contexts.
+    pub flow: Flow,
 }
 
 /// The properties, by index.
@@ -113,7 +118,9 @@ const MAX_HEIGHT: usize = 30;
 const BOX_SIZING: usize = 31;
 const SPACING: usize = 32;
 const VERTICAL_ALIGN: usize = 33;
-pub const PROPS: usize = 34;
+/// The flow properties, numbered from here (`flow::COUNT` of them).
+const FLOW: usize = 34;
+pub const PROPS: usize = 48;
 
 /// The largest font size, in 1/64 pixels (16384 pixels), and the largest length kept.
 const MAX_FONT: i64 = 1 << 20;
@@ -147,6 +154,7 @@ pub fn initial() -> Visual {
         border_box: false,
         spacing: 0,
         valign: VAlign::Baseline,
+        flow: flow::initial(),
     }
 }
 
@@ -189,6 +197,9 @@ fn font_keyword(w: &[u8]) -> Option<Spec> {
 fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
     if v.len() == 0 {
         return None;
+    }
+    if p >= FLOW {
+        return flow::longhand(p - FLOW, v, quirks);
     }
     let one = if v.len() == 1 { Some(&v[0]) } else { None };
     let word = ident(v);
@@ -467,7 +478,7 @@ fn index(name: &[u8]) -> Option<usize> {
         b"box-sizing" => BOX_SIZING,
         b"border-spacing" => SPACING,
         b"vertical-align" => VERTICAL_ALIGN,
-        _ => return None,
+        _ => return Some(FLOW.saturating_add(flow::index(name)?)),
     };
     Some(p)
 }
@@ -487,9 +498,18 @@ fn longhands(name: &[u8]) -> Vec<usize> {
         b"border-left" => [16, 20, 24].to_vec(),
         b"background" => [BACKGROUND].to_vec(),
         b"font" => [FONT_SIZE, LINE_HEIGHT, FONT_FAMILY].to_vec(),
-        _ => match index(name) {
-            Some(p) => [p].to_vec(),
-            None => Vec::new(),
+        _ => match flow::longhands(name) {
+            Some(ps) => {
+                let mut out: Vec<usize> = Vec::new();
+                for &p in ps.as_slice() {
+                    out.push(FLOW.saturating_add(p));
+                }
+                return out;
+            }
+            None => match index(name) {
+                Some(p) => [p].to_vec(),
+                None => Vec::new(),
+            },
         },
     }
 }
@@ -509,6 +529,9 @@ pub fn expand(name: &[u8], v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>
             }
             return;
         }
+    }
+    if flow::shorthand(name, v, quirks, FLOW, out) {
+        return;
     }
     match name {
         b"margin" => four(MARGIN, v, quirks, out),
@@ -613,8 +636,8 @@ fn settings(decls: &[Decl], quirks: bool) -> Vec<(usize, Spec, bool)> {
     out
 }
 
-fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, c: &mut Cascade) {
-    for rule in stylesheet(css) {
+fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: Screen, c: &mut Cascade) {
+    for rule in stylesheet_on(css, Some(screen)) {
         let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
             continue
         };
@@ -876,6 +899,22 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         Spec::Inherit => parent.valign,
         _ => VAlign::Baseline,
     };
+    let mut fs: Vec<Spec> = Vec::new();
+    for k in 0..flow::COUNT {
+        fs.push(spec(FLOW + k));
+    }
+    v.flow = flow::resolve(fs.as_slice(), &parent.flow);
+    let flow_len = |k: usize, init: Len, inherited: Len| -> Len {
+        let s = if k < fs.len() { fs[k] } else { Spec::Initial };
+        match s {
+            Spec::Inherit => inherited,
+            Spec::Percent(_) | Spec::Length(_, _) | Spec::Auto => len_of(s, &b, init),
+            _ => init,
+        }
+    };
+    v.flow.basis = flow_len(flow::BASIS, Len::Auto, parent.flow.basis);
+    v.flow.column_gap = flow_len(flow::COLUMN_GAP, Len::Px(0), parent.flow.column_gap);
+    v.flow.row_gap = flow_len(flow::ROW_GAP, Len::Px(0), parent.flow.row_gap);
     v
 }
 
@@ -899,14 +938,15 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> 
         styles.push(initial());
         i += 1;
     }
-    apply_sheet(dom, &t, ua::UA, true, false, &mut c);
+    let screen = Screen { width: vw, height: vh };
+    apply_sheet(dom, &t, ua::UA, true, false, screen, &mut c);
     for &e in t.order.as_slice() {
         for &(p, s) in hints::hints(dom, e).as_slice() {
             c.offer(e, p, Win { rank: rank(false, false, 0), spec: s });
         }
     }
     for css in sheets {
-        apply_sheet(dom, &t, css.as_slice(), false, quirks, &mut c);
+        apply_sheet(dom, &t, css.as_slice(), false, quirks, screen, &mut c);
     }
     for &e in t.order.as_slice() {
         if let Some(css) = dom.attribute(e, b"style") {

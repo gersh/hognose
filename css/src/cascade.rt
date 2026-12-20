@@ -8,7 +8,8 @@
 //! attribute ranks above every selector of its origin.
 
 use html::{Dom, Ns, Quirks};
-use crate::parse::{Decl, lower, media_matches, style_attribute, stylesheet};
+use crate::media::Screen;
+use crate::parse::{Decl, lower, media_matches, style_attribute, stylesheet_on};
 use crate::selector::{Tree, parse_list, select, tree};
 use crate::syntax::{Tok, tokenize};
 
@@ -518,8 +519,8 @@ fn rank(ua: bool, important: bool, specificity: usize) -> usize {
 }
 
 /// Applies the rules of style sheet `css`.
-fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, pending: &mut Vec<Pending>) {
-    for rule in stylesheet(css) {
+fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, screen: Option<Screen>, pending: &mut Vec<Pending>) {
+    for rule in stylesheet_on(css, screen) {
         let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
             continue
         };
@@ -567,7 +568,8 @@ fn apply_attributes(dom: &Dom, t: &Tree, pending: &mut Vec<Pending>) {
 }
 
 /// The text of the `<style>` elements under `root` whose `media` a screen meets, in tree order:
-/// the document's author style sheets.
+/// the document's author style sheets. One with a `media` query is wrapped in `@media`, so that
+/// the query is evaluated against the screen it is laid out on.
 pub fn style_elements(dom: &Dom, root: usize) -> Vec<Vec<u8>> {
     let t = tree(dom, root);
     let mut out = Vec::new();
@@ -586,7 +588,7 @@ pub fn style_elements(dom: &Dom, root: usize) -> Vec<Vec<u8>> {
                         }
                     }
                 }
-                out.push(css);
+                out.push(under_media(css.as_slice(), dom.attribute(e, b"media")));
             }
         }
     }
@@ -598,8 +600,25 @@ pub fn style_elements(dom: &Dom, root: usize) -> Vec<Vec<u8>> {
 pub enum Sheet {
     /// The text of a `<style>` element.
     Text(Vec<u8>),
-    /// The `href` of a `<link rel=stylesheet>`, unresolved.
-    Link(Vec<u8>),
+    /// The `href` of a `<link rel=stylesheet>`, unresolved, and its `media` attribute.
+    Link(Vec<u8>, Option<Vec<u8>>),
+}
+
+/// Sheet `css` as it applies under the `media` attribute `media`: inside `@media media { }`, so
+/// that the query is evaluated where the sheet is applied, on the screen of the moment.
+pub fn under_media(css: &[u8], media: Option<&[u8]>) -> Vec<u8> {
+    match media {
+        None => css.to_vec(),
+        Some(m) => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"@media ");
+            out.extend_from_slice(m);
+            out.extend_from_slice(b" {\n");
+            out.extend_from_slice(css);
+            out.extend_from_slice(b"\n}");
+            out
+        }
+    }
 }
 
 /// Whether the space-separated list `value` has `token`, in any ASCII case.
@@ -660,11 +679,15 @@ pub fn sheet_sources(dom: &Dom, root: usize) -> Vec<Sheet> {
                     }
                 }
             }
-            out.push(Sheet::Text(css));
+            out.push(Sheet::Text(under_media(css.as_slice(), dom.attribute(e, b"media"))));
         } else if let Some(rel) = dom.attribute(e, b"rel") {
             if has_token(rel, b"stylesheet") && !has_token(rel, b"alternate") {
                 if let Some(href) = dom.attribute(e, b"href") {
-                    out.push(Sheet::Link(href.to_vec()));
+                    let media = match dom.attribute(e, b"media") {
+                        Some(m) => Some(m.to_vec()),
+                        None => None,
+                    };
+                    out.push(Sheet::Link(href.to_vec(), media));
                 }
             }
         }
@@ -828,6 +851,12 @@ fn resolve(p: &Pending, parent: &Style) -> Style {
 /// not an element has its parent's inherited style, with `display: inline`; a node outside the
 /// tree has the initial style.
 pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>]) -> Vec<Style> {
+    compute_on(dom, root, sheets, None)
+}
+
+/// The computed styles, with `@media` queries evaluated on `screen` (none: every query that
+/// names a screen holds).
+pub fn compute_on(dom: &Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Screen>) -> Vec<Style> {
     let n = dom.len();
     let t = tree(dom, root);
     let mut pending = Vec::new();
@@ -838,12 +867,12 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>]) -> Vec<Style> {
         styles.push(initial());
         i += 1;
     }
-    apply_sheet(dom, &t, crate::ua::UA, true, &mut pending);
+    apply_sheet(dom, &t, crate::ua::UA, true, screen, &mut pending);
     if dom.quirks == Quirks::Quirks {
-        apply_sheet(dom, &t, crate::ua::QUIRKS, true, &mut pending);
+        apply_sheet(dom, &t, crate::ua::QUIRKS, true, screen, &mut pending);
     }
     for css in sheets {
-        apply_sheet(dom, &t, css.as_slice(), false, &mut pending);
+        apply_sheet(dom, &t, css.as_slice(), false, screen, &mut pending);
     }
     apply_attributes(dom, &t, &mut pending);
     for &e in t.order.as_slice() {

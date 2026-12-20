@@ -1,0 +1,614 @@
+//! Flex layout (CSS Flexbox 1 §9) on one axis: items in lines along it, each from its flex basis,
+//! grown or shrunk to fill its line (§9.7, with items frozen at their limits), placed by
+//! `justify-content` and auto margins, and aligned across by `align-items` and `align-self`.
+//!
+//! A flex item's `column` is the line it is on. Not done: `order`, `align-content` other than
+//! its default, `flex-wrap: wrap-reverse` as wrap, and baselines in a column.
+
+use crate::block::{add, clamp, edges, get, horizontal_px, limits, or_zero, resolve, specified_width, styled, sub};
+use crate::{Box, Doc, Kind, visual_of};
+use visual::{Flow, Justify, Len, Place, Visual};
+
+const ONE: i64 = 1_000_000;
+
+fn gap(l: Len, base: i64) -> i64 {
+    or_zero(l, base).max(0)
+}
+
+/// The items' alignment across, from their own `align-self` or the container's `align-items`.
+fn alignment(f: &Flow, item: &Visual) -> Place {
+    match item.flow.align_self {
+        Place::Auto => f.align_items,
+        p => p,
+    }
+}
+
+/// A flex container's narrowest and widest content widths: its items side by side, or the
+/// widest of them for a column, or for the narrowest of a container whose lines wrap.
+pub fn intrinsic(d: &Doc, boxes: &[Box], i: usize) -> (i64, i64) {
+    let Some(b) = get(boxes, i) else {
+        return (0, 0)
+    };
+    let f = visual_of(d, b.node).flow;
+    let g = gap(f.column_gap, 0);
+    let mut min: i64 = 0;
+    let mut max: i64 = 0;
+    let mut n: i64 = 0;
+    for &c in b.children.as_slice() {
+        let Some(x) = get(boxes, c) else {
+            continue
+        };
+        let extra = horizontal_px(&visual_of(d, x.node), x.kind);
+        let a = clamp(x.min_content.saturating_add(extra));
+        let w = clamp(x.max_content.saturating_add(extra));
+        if f.column {
+            min = min.max(a);
+            max = max.max(w);
+        } else {
+            max = clamp(max.saturating_add(w));
+            min = if f.wrap { min.max(a) } else { clamp(min.saturating_add(a)) };
+        }
+        n = n.saturating_add(1);
+    }
+    if !f.column && n > 1 {
+        let gaps = clamp(g.saturating_mul(n - 1));
+        max = clamp(max.saturating_add(gaps));
+        if !f.wrap {
+            min = clamp(min.saturating_add(gaps));
+        }
+    }
+    (min, max.max(min))
+}
+
+/// One item while its line is sized: content-box sizes along the axis.
+#[derive(Clone, Copy, Drop)]
+struct Item {
+    b: usize,
+    base: i64,
+    hyp: i64,
+    min: i64,
+    max: Option<i64>,
+    /// Borders and padding, and margins (auto as 0), along the axis.
+    extra: i64,
+    margins: i64,
+    grow: i64,
+    shrink: i64,
+    target: i64,
+    frozen: bool,
+}
+
+fn outer(it: &Item, size: i64) -> i64 {
+    clamp(size.saturating_add(it.extra).saturating_add(it.margins))
+}
+
+fn clamp_item(it: &Item, v: i64) -> i64 {
+    let v = match it.max {
+        Some(m) => v.min(m),
+        None => v,
+    };
+    v.max(it.min).max(0)
+}
+
+/// Grows or shrinks the items of a line to fill `space` (§9.7).
+fn resolve_line(items: &mut Vec<Item>, space: i64, gaps: i64) {
+    let mut hyp_total = gaps;
+    for it in items.as_slice() {
+        hyp_total = add(hyp_total, outer(it, it.hyp));
+    }
+    let growing = hyp_total < space;
+    let n = items.len();
+    let mut k: usize = 0;
+    while k < n {
+        if k >= items.len() {
+            break;
+        }
+        let it = items[k];
+        let factor = if growing { it.grow } else { it.shrink };
+        if factor == 0 || (growing && it.base > it.hyp) || (!growing && it.base < it.hyp) {
+            items[k].frozen = true;
+            items[k].target = it.hyp;
+        } else {
+            items[k].target = it.base;
+        }
+        k += 1;
+    }
+    let mut initial_free = space;
+    for it in items.as_slice() {
+        initial_free = sub(initial_free, outer(it, if it.frozen { it.target } else { it.base }));
+    }
+    initial_free = sub(initial_free, gaps);
+    let mut round: usize = 0;
+    while round <= n {
+        round += 1;
+        let mut free = sub(space, gaps);
+        let mut factors: i64 = 0;
+        let mut scaled: i64 = 0;
+        let mut any = false;
+        for it in items.as_slice() {
+            if it.frozen {
+                free = sub(free, outer(it, it.target));
+            } else {
+                free = sub(free, outer(it, it.base));
+                factors = add(factors, if growing { it.grow } else { it.shrink });
+                scaled = add(scaled, clamp(it.shrink.min(1 << 40).saturating_mul(it.base.max(0)) / ONE));
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+        // Factors that add up to less than one take only that part of the free space.
+        if factors < ONE {
+            let part = clamp(initial_free.saturating_mul(factors) / ONE);
+            if part.saturating_abs() < free.saturating_abs() {
+                free = part;
+            }
+        }
+        let mut violation: i64 = 0;
+        let mut k: usize = 0;
+        while k < n {
+            if k >= items.len() {
+                break;
+            }
+            let it = items[k];
+            if !it.frozen {
+                let t = if growing {
+                    if factors > 0 { add(it.base, clamp(free.saturating_mul(it.grow) / factors.max(1))) } else { it.base }
+                } else {
+                    let s = clamp(it.shrink.min(1 << 40).saturating_mul(it.base.max(0)) / ONE);
+                    if scaled > 0 { add(it.base, clamp(free.saturating_mul(s) / scaled.max(1))) } else { it.base }
+                };
+                let c = clamp_item(&it, t);
+                violation = add(violation, sub(c, t));
+                items[k].target = c;
+            }
+            k += 1;
+        }
+        // Freeze every item if nothing was clamped, else the ones clamped the way that won.
+        let mut k: usize = 0;
+        while k < n {
+            if k >= items.len() {
+                break;
+            }
+            let it = items[k];
+            if !it.frozen {
+                let t_free = if growing { it.target } else { it.target };
+                let clamped_min = t_free == it.min && violation > 0;
+                let clamped_max = match it.max {
+                    Some(m) => t_free == m && violation < 0,
+                    None => false,
+                };
+                if violation == 0 || clamped_min || clamped_max {
+                    items[k].frozen = true;
+                }
+            }
+            k += 1;
+        }
+        if violation == 0 {
+            break;
+        }
+    }
+}
+
+/// The places of `n` things in `free` room left over, by `justify-content`: the offset before
+/// the first, and the extra between each.
+fn spread(j: Justify, free: i64, n: i64) -> (i64, i64) {
+    let n = n.max(1).min(1 << 30);
+    if free <= 0 {
+        return match j {
+            Justify::End => (free, 0),
+            Justify::Center => (free / 2, 0),
+            _ => (0, 0),
+        };
+    }
+    match j {
+        Justify::Start => (0, 0),
+        Justify::End => (free, 0),
+        Justify::Center => (free / 2, 0),
+        Justify::Between => if n > 1 { (0, free / (n - 1)) } else { (0, 0) },
+        Justify::Around => (free / (n * 2), free / n),
+        Justify::Evenly => (free / (n + 1), free / (n + 1)),
+    }
+}
+
+/// The items' widths and places across, in container `i` of the width it has.
+pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return
+    };
+    let kids = b.children.clone();
+    let cw = b.content_width();
+    let cl = b.content_left();
+    let f = visual_of(d, b.node).flow;
+    for &c in kids.as_slice() {
+        if c < boxes.len() && styled(boxes[c].kind) {
+            let v = visual_of(d, boxes[c].node);
+            edges(&mut boxes[c], &v, cw);
+        }
+    }
+    if f.column {
+        for &c in kids.as_slice() {
+            if c >= boxes.len() {
+                continue;
+            }
+            let k = boxes[c].kind;
+            let v = if k == Kind::Anonymous { visual::initial() } else { visual_of(d, boxes[c].node) };
+            let extra = boxes[c].horizontal_extra();
+            let ml = or_zero(v.margin.left, cw);
+            let mr = or_zero(v.margin.right, cw);
+            let avail = sub(cw, add(add(ml, mr), extra)).max(0);
+            let a = alignment(&f, &v);
+            let auto_margins = v.margin.left == Len::Auto || v.margin.right == Len::Auto;
+            let w = match specified_width(&v, cw, extra) {
+                Some(w) => w,
+                None => {
+                    if a == Place::Stretch && !auto_margins && k != Kind::Image {
+                        avail
+                    } else {
+                        avail.max(boxes[c].min_content).min(boxes[c].max_content)
+                    }
+                }
+            };
+            let (min, max) = limits(&v, cw, extra);
+            let w = match max {
+                Some(m) => w.min(m),
+                None => w,
+            }
+            .max(min);
+            let w = if k == Kind::Image { sub(boxes[c].w, extra).max(0).max(w.min(0)) } else { w };
+            let box_w = add(w, extra);
+            let room = sub(cw, add(box_w, add(ml, mr)));
+            let shift = if auto_margins {
+                if v.margin.left == Len::Auto && v.margin.right == Len::Auto {
+                    (room / 2).max(0)
+                } else if v.margin.left == Len::Auto {
+                    room.max(0)
+                } else {
+                    0
+                }
+            } else {
+                match a {
+                    Place::Center => room / 2,
+                    Place::End => room,
+                    _ => 0,
+                }
+            };
+            boxes[c].w = box_w;
+            boxes[c].margin[3] = add(ml, shift);
+            boxes[c].margin[1] = sub(cw, add(box_w, add(ml, shift)));
+            boxes[c].x = clamp(cl.saturating_add(ml).saturating_add(shift));
+            boxes[c].column = 0;
+        }
+        return;
+    }
+    let g = gap(f.column_gap, cw);
+    // Each item's flex base size and hypothetical main size.
+    let mut items: Vec<Item> = Vec::new();
+    for &c in kids.as_slice() {
+        if c >= boxes.len() {
+            continue;
+        }
+        let k = boxes[c].kind;
+        let v = if k == Kind::Anonymous { visual::initial() } else { visual_of(d, boxes[c].node) };
+        let extra = boxes[c].horizontal_extra();
+        let content = if k == Kind::Image {
+            crate::block::image_size(d, boxes[c].node, cw).0
+        } else {
+            boxes[c].max_content
+        };
+        let width = specified_width(&v, cw, extra);
+        let base = match v.flow.basis {
+            Len::Px(_) | Len::Pct(_) => {
+                let x = resolve(v.flow.basis, cw).unwrap_or(0);
+                if v.border_box { sub(x, extra).max(0) } else { x.max(0) }
+            }
+            _ => width.unwrap_or(content),
+        };
+        let (min_w, max_w) = limits(&v, cw, extra);
+        // The automatic minimum: no smaller than its content, or its width if that is smaller.
+        let min = match v.min_width {
+            Len::Auto => {
+                if v.flow.contain {
+                    0
+                } else {
+                    let m = if k == Kind::Image { content } else { boxes[c].content_min };
+                    match width {
+                        Some(w) => m.min(w),
+                        None => m,
+                    }
+                    .min(max_w.unwrap_or(i64::MAX))
+                }
+            }
+            _ => min_w,
+        };
+        let margins = add(or_zero(v.margin.left, cw), or_zero(v.margin.right, cw));
+        let mut it = Item {
+            b: c,
+            base,
+            hyp: 0,
+            min,
+            max: max_w,
+            extra,
+            margins,
+            grow: v.flow.grow,
+            shrink: v.flow.shrink,
+            target: 0,
+            frozen: false,
+        };
+        it.hyp = clamp_item(&it, base);
+        items.push(it);
+    }
+    // Lines: as many items as fit on each, or all on one.
+    let mut line_of: Vec<usize> = Vec::new();
+    let mut line: usize = 0;
+    let mut used: i64 = 0;
+    let mut count: usize = 0;
+    for it in items.as_slice() {
+        let w = outer(it, it.hyp);
+        if f.wrap && count > 0 && add(add(used, g), w) > cw {
+            line = line.saturating_add(1);
+            used = 0;
+            count = 0;
+        }
+        used = if count > 0 { add(add(used, g), w) } else { w };
+        count = count.saturating_add(1);
+        line_of.push(line);
+    }
+    let lines = line.saturating_add(1);
+    let mut l: usize = 0;
+    while l < lines && l < items.len() {
+        let mut members: Vec<Item> = Vec::new();
+        for k in 0..items.len() {
+            if k < line_of.len() && line_of[k] == l {
+                members.push(items[k]);
+            }
+        }
+        let n = members.len() as i64;
+        let gaps = clamp(g.saturating_mul((n - 1).max(0)));
+        resolve_line(&mut members, cw, gaps);
+        let mut total = gaps;
+        let mut autos: i64 = 0;
+        for it in members.as_slice() {
+            total = add(total, outer(it, it.target));
+            if let Some(x) = get(boxes.as_slice(), it.b) {
+                let v = visual_of(d, x.node);
+                if x.kind != Kind::Anonymous {
+                    if v.margin.left == Len::Auto {
+                        autos = autos.saturating_add(1);
+                    }
+                    if v.margin.right == Len::Auto {
+                        autos = autos.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let free = sub(cw, total);
+        // Auto margins take the free room first; else `justify-content` places the items.
+        let (lead, between) = if autos > 0 { (0, 0) } else { spread(f.justify, free, n) };
+        let per_auto = if autos > 0 && free > 0 { free / autos } else { 0 };
+        // With `row-reverse` the items go from the right edge leftwards.
+        let mut x = lead;
+        for k in 0..members.len() {
+            let it = members[k];
+            let c = it.b;
+            if c >= boxes.len() {
+                continue;
+            }
+            let v = if boxes[c].kind == Kind::Anonymous { visual::initial() } else { visual_of(d, boxes[c].node) };
+            let ml = if v.margin.left == Len::Auto { per_auto } else { or_zero(v.margin.left, cw) };
+            let mr = if v.margin.right == Len::Auto { per_auto } else { or_zero(v.margin.right, cw) };
+            let w = add(it.target, it.extra);
+            boxes[c].w = w;
+            boxes[c].margin[3] = ml;
+            boxes[c].margin[1] = mr;
+            boxes[c].x = if f.reverse {
+                clamp(cl.saturating_add(cw).saturating_sub(x).saturating_sub(mr).saturating_sub(w))
+            } else {
+                clamp(cl.saturating_add(x).saturating_add(ml))
+            };
+            boxes[c].column = l;
+            x = clamp(x.saturating_add(ml).saturating_add(w).saturating_add(mr).saturating_add(g).saturating_add(between));
+        }
+        l += 1;
+    }
+}
+
+/// Lays out container `i`'s items across, once their heights are known: returns its content
+/// height.
+pub fn heights(d: &Doc, boxes: &mut Vec<Box>, i: usize) -> i64 {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return 0
+    };
+    let kids = b.children.clone();
+    let top0 = b.content_top();
+    let fixed = b.fixed_height;
+    let f = visual_of(d, b.node).flow;
+    let cw = b.content_width();
+    if f.column {
+        return column(d, boxes, i, &kids, top0, fixed, &f);
+    }
+    let rg = gap(f.row_gap, 0);
+    let mut lines: usize = 0;
+    for &c in kids.as_slice() {
+        if let Some(x) = get(boxes.as_slice(), c) {
+            lines = lines.max(x.column.saturating_add(1));
+        }
+    }
+    let lines = lines.min(kids.len()).max(1);
+    // Each line's height, and how far its baselines are below its top.
+    let mut sizes: Vec<i64> = Vec::new();
+    let mut bases: Vec<i64> = Vec::new();
+    for l in 0..lines {
+        let mut size: i64 = 0;
+        let mut above: i64 = 0;
+        let mut below: i64 = 0;
+        for &c in kids.as_slice() {
+            let Some(x) = get(boxes.as_slice(), c) else {
+                continue
+            };
+            if x.column != l {
+                continue;
+            }
+            let h = clamp(x.margin[0].saturating_add(x.h).saturating_add(x.margin[2]));
+            size = size.max(h);
+            let v = if x.kind == Kind::Anonymous { visual::initial() } else { visual_of(d, x.node) };
+            if alignment(&f, &v) == Place::Baseline {
+                let base = add(x.margin[0], x.first_baseline.unwrap_or(x.h));
+                above = above.max(base);
+                below = below.max(sub(h, base));
+            }
+        }
+        sizes.push(size.max(add(above, below)));
+        bases.push(above);
+    }
+    let gaps = clamp(rg.saturating_mul(lines as i64 - 1));
+    let mut total = gaps;
+    for &s in sizes.as_slice() {
+        total = add(total, s);
+    }
+    // A container of a set height gives its lines the room: one line takes it all, several
+    // share what is left (`align-content: normal`).
+    if let Some(h) = fixed {
+        if lines == 1 && sizes.len() == 1 {
+            sizes[0] = h.max(0);
+        } else if h > total && lines > 0 {
+            let more = sub(h, total) / (lines as i64);
+            let mut l: usize = 0;
+            while l < sizes.len() {
+                sizes[l] = add(sizes[l], more);
+                l += 1;
+            }
+        }
+    }
+    let mut tops: Vec<i64> = Vec::new();
+    let mut y = top0;
+    for &s in sizes.as_slice() {
+        tops.push(y);
+        y = clamp(y.saturating_add(s).saturating_add(rg));
+    }
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    for &c in kids.as_slice() {
+        if c >= boxes.len() {
+            continue;
+        }
+        let l = boxes[c].column;
+        if l >= sizes.len() || l >= tops.len() || l >= bases.len() {
+            continue;
+        }
+        let k = boxes[c].kind;
+        let v = if k == Kind::Anonymous { visual::initial() } else { visual_of(d, boxes[c].node) };
+        let line = sizes[l];
+        let top = tops[l];
+        let mt = boxes[c].margin[0];
+        let mb = boxes[c].margin[2];
+        let auto_margins = v.margin.top == Len::Auto || v.margin.bottom == Len::Auto;
+        let a = alignment(&f, &v);
+        if a == Place::Stretch && v.height == Len::Auto && !auto_margins && k != Kind::Image {
+            let mut h = sub(line, add(mt, mb)).max(boxes[c].h);
+            let vextra = boxes[c].vertical_extra();
+            if let Len::Px(m) = v.max_height {
+                let m = if v.border_box { m } else { add(m, vextra) };
+                h = h.min(m).max(boxes[c].h.min(m));
+            }
+            boxes[c].h = h;
+        }
+        let h = clamp(mt.saturating_add(boxes[c].h).saturating_add(mb));
+        let room = sub(line, h);
+        let off = if auto_margins {
+            if v.margin.top == Len::Auto && v.margin.bottom == Len::Auto {
+                (room / 2).max(0)
+            } else if v.margin.top == Len::Auto {
+                room.max(0)
+            } else {
+                0
+            }
+        } else {
+            match a {
+                Place::Center => room / 2,
+                Place::End => room,
+                Place::Baseline => sub(bases[l], add(mt, boxes[c].first_baseline.unwrap_or(boxes[c].h))),
+                _ => 0,
+            }
+        };
+        boxes[c].y = clamp(top.saturating_add(off).saturating_add(mt));
+        let by = boxes[c].y;
+        if first.is_none() || l == 0 {
+            if first.is_none() {
+                first = Some(add(by, boxes[c].first_baseline.unwrap_or(boxes[c].h)));
+            }
+        }
+        last = Some(add(by, boxes[c].last_baseline.unwrap_or(boxes[c].h)));
+    }
+    let _ = cw;
+    if i < boxes.len() {
+        boxes[i].first_baseline = first;
+        boxes[i].last_baseline = last;
+        boxes[i].top = (boxes[i].margin[0].max(0), boxes[i].margin[0].min(0));
+        boxes[i].bottom = (boxes[i].margin[2].max(0), boxes[i].margin[2].min(0));
+        boxes[i].through = false;
+    }
+    sub(y, add(top0, if sizes.len() > 0 { rg } else { 0 })).max(0)
+}
+
+/// A column container's items, one below the other, grown or shrunk to its height if it has
+/// one; returns its content height.
+fn column(d: &Doc, boxes: &mut Vec<Box>, i: usize, kids: &Vec<usize>, top0: i64, fixed: Option<i64>, f: &Flow) -> i64 {
+    let g = gap(f.row_gap, 0);
+    let n = kids.len() as i64;
+    let gaps = clamp(g.saturating_mul((n - 1).max(0)));
+    let mut total = gaps;
+    let mut grow: i64 = 0;
+    for &c in kids.as_slice() {
+        if let Some(x) = get(boxes.as_slice(), c) {
+            total = add(total, clamp(x.margin[0].saturating_add(x.h).saturating_add(x.margin[2])));
+            let v = if x.kind == Kind::Anonymous { visual::initial() } else { visual_of(d, x.node) };
+            grow = add(grow, v.flow.grow);
+        }
+    }
+    let free = match fixed {
+        Some(h) => sub(h, total),
+        None => 0,
+    };
+    // Free room goes to the items that grow, else `justify-content` places them.
+    let (lead, between) = if grow > 0 && free > 0 { (0, 0) } else { spread(f.justify, free, n) };
+    let mut y = add(top0, lead);
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    let mut order: Vec<usize> = Vec::new();
+    for k in 0..kids.len() {
+        order.push(if f.reverse { kids.len() - 1 - k } else { k });
+    }
+    for &k in order.as_slice() {
+        if k >= kids.len() {
+            continue;
+        }
+        let c = kids[k];
+        if c >= boxes.len() {
+            continue;
+        }
+        let v = if boxes[c].kind == Kind::Anonymous { visual::initial() } else { visual_of(d, boxes[c].node) };
+        if grow > 0 && free > 0 && v.flow.grow > 0 {
+            let more = clamp(free.saturating_mul(v.flow.grow.min(1 << 30)) / grow.max(1));
+            boxes[c].h = add(boxes[c].h, more);
+        }
+        y = add(y, boxes[c].margin[0]);
+        boxes[c].y = y;
+        if first.is_none() {
+            first = boxes[c].first_baseline.map(|b| add(b, y));
+        }
+        if let Some(b) = boxes[c].last_baseline {
+            last = Some(add(b, y));
+        }
+        y = clamp(y.saturating_add(boxes[c].h).saturating_add(boxes[c].margin[2]).saturating_add(g).saturating_add(between));
+    }
+    if i < boxes.len() {
+        boxes[i].first_baseline = first;
+        boxes[i].last_baseline = last;
+        boxes[i].top = (boxes[i].margin[0].max(0), boxes[i].margin[0].min(0));
+        boxes[i].bottom = (boxes[i].margin[2].max(0), boxes[i].margin[2].min(0));
+        boxes[i].through = false;
+    }
+    let end = if n > 0 { sub(sub(y, g), between) } else { y };
+    sub(end, top0).max(0)
+}

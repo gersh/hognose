@@ -21,6 +21,9 @@ enum Level {
     Image,
     BlockImage,
     Break,
+    /// A floated element (not an image or table one, which keep their own levels for the box
+    /// they make, and float as `floated` says).
+    Float,
 }
 
 fn is_text(d: &Doc, n: usize) -> bool {
@@ -82,13 +85,19 @@ fn level(d: &Doc, blocky: &[bool], n: usize) -> Level {
     if s.display == Display::None {
         return Level::Hidden;
     }
-    if e.ns == Ns::Html && e.tag == Tag::Img {
-        return if block_display(s.display) { Level::BlockImage } else { Level::Image };
-    }
     if e.ns == Ns::Html && e.tag == Tag::Br {
         return Level::Break;
     }
+    if floated(d, n) {
+        return Level::Float;
+    }
+    if e.ns == Ns::Html && e.tag == Tag::Img {
+        return if block_display(s.display) { Level::BlockImage } else { Level::Image };
+    }
     if crate::control::widget(d, n).is_some() {
+        return if block_display(s.display) { Level::BlockImage } else { Level::Image };
+    }
+    if crate::block::is_svg(d, n) {
         return if block_display(s.display) { Level::BlockImage } else { Level::Image };
     }
     if empty_element(d, n) {
@@ -99,6 +108,32 @@ fn level(d: &Doc, blocky: &[bool], n: usize) -> Level {
             if flag(blocky, n) { Level::Block } else { Level::Inline }
         }
         Display::InlineBlock => Level::Atom,
+        Display::Table => Level::Table,
+        Display::TableColumn | Display::TableColumnGroup => Level::Hidden,
+        _ => Level::Block,
+    }
+}
+
+/// Whether element `n` floats.
+fn floated(d: &Doc, n: usize) -> bool {
+    d.dom.element(n).is_some() && visual_of(d, n).flow.float != visual::Float::None
+}
+
+/// The level an element has as a float's own box, or as a flex item: as a block.
+fn blockified(d: &Doc, n: usize) -> Level {
+    let Some(e) = d.dom.element(n) else {
+        return Level::Hidden
+    };
+    if style_of(d, n).display == Display::None {
+        return Level::Hidden;
+    }
+    if (e.ns == Ns::Html && e.tag == Tag::Img) || crate::control::widget(d, n).is_some() {
+        return Level::BlockImage;
+    }
+    if empty_element(d, n) {
+        return Level::Empty;
+    }
+    match style_of(d, n).display {
         Display::Table => Level::Table,
         Display::TableColumn | Display::TableColumnGroup => Level::Hidden,
         _ => Level::Block,
@@ -152,8 +187,14 @@ fn blocky(d: &Doc, order: &[usize]) -> Vec<bool> {
         let mut has = false;
         for &c in d.dom.children(n) {
             if d.dom.element(c).is_some() {
+                // A block child, or an inline one that holds a block; not a float, and not an
+                // inline-block, whose blocks are inside its own box.
                 let s = style_of(d, c);
-                if s.display != Display::None && (block_display(s.display) || flag(b.as_slice(), c)) {
+                let inline = s.display == Display::Inline || s.display == Display::Contents;
+                if s.display != Display::None
+                    && !floated(d, c)
+                    && (block_display(s.display) || (inline && flag(b.as_slice(), c)))
+                {
                     has = true;
                 }
             }
@@ -231,7 +272,7 @@ fn has_inline_content(st: &Builder, node: usize, from: usize, to: usize) -> bool
                     return true;
                 }
             }
-        } else if l != Level::Hidden {
+        } else if l != Level::Hidden && l != Level::Float {
             return true;
         }
         i += 1;
@@ -241,6 +282,10 @@ fn has_inline_content(st: &Builder, node: usize, from: usize, to: usize) -> bool
 
 fn content(st: &mut Builder, adv: &mut Advances, w: Work) {
     let to = w.to.min(st.d.dom.children(w.node).len());
+    if w.b < st.boxes.len() && st.boxes[w.b].flex {
+        flex_items(st, w, to);
+        return;
+    }
     let mut any_block = false;
     let mut i = w.from;
     while i < to {
@@ -282,6 +327,76 @@ fn anonymous(st: &mut Builder, parent: usize, node: usize, from: usize, to: usiz
     if has_inline_content(st, node, from, to) {
         let a = push_box(&mut st.boxes, Kind::Anonymous, node, parent);
         st.work.push(Work { b: a, node, from, to });
+        return;
+    }
+    // Floats with nothing on a line beside them are blocks among blocks.
+    let mut i = from;
+    while i < to {
+        let c = child(st.d, node, i);
+        if level(st.d, st.blocky.as_slice(), c) == Level::Float {
+            float_box(st, parent, c);
+        }
+        i += 1;
+    }
+}
+
+/// The box of floated element `c`, a child of box `parent`.
+fn float_box(st: &mut Builder, parent: usize, c: usize) -> usize {
+    let at = st.boxes.len();
+    let l = blockified(st.d, c);
+    if l == Level::Empty {
+        push_box(&mut st.boxes, Kind::InlineBlock, c, parent);
+    } else {
+        block_box(st, parent, c, if l == Level::Hidden { Level::Block } else { l });
+    }
+    if at < st.boxes.len() {
+        st.boxes[at].float = visual_of(st.d, c).flow.float;
+    }
+    at
+}
+
+/// The items of a flex container: each child element is one, as a block, and each run of text
+/// between them is an anonymous one. Floats don't float in it.
+fn flex_items(st: &mut Builder, w: Work, to: usize) {
+    let mut run: Option<usize> = None;
+    let mut i = w.from;
+    while i < to {
+        let c = child(st.d, w.node, i);
+        let l = level(st.d, st.blocky.as_slice(), c);
+        if l == Level::Text {
+            if run.is_none() {
+                run = Some(i);
+            }
+        } else if l != Level::Hidden && l != Level::Break {
+            if let Some(s) = run {
+                let at = st.boxes.len();
+                anonymous(st, w.b, w.node, s, i);
+                mark_item(st, at);
+                run = None;
+            }
+            let at = st.boxes.len();
+            let b = blockified(st.d, c);
+            if b == Level::Empty {
+                push_box(&mut st.boxes, Kind::InlineBlock, c, w.b);
+            } else if b != Level::Hidden {
+                block_box(st, w.b, c, b);
+            }
+            mark_item(st, at);
+        }
+        i += 1;
+    }
+    if let Some(s) = run {
+        let at = st.boxes.len();
+        anonymous(st, w.b, w.node, s, to);
+        mark_item(st, at);
+    }
+}
+
+/// Marks box `at`, if it was made, a flex item.
+fn mark_item(st: &mut Builder, at: usize) {
+    if at < st.boxes.len() {
+        st.boxes[at].item = true;
+        st.boxes[at].float = visual::Float::None;
     }
 }
 
@@ -295,6 +410,9 @@ fn block_box(st: &mut Builder, parent: usize, c: usize, l: Level) {
         return;
     }
     let b = push_box(&mut st.boxes, Kind::Block, c, parent);
+    if b < st.boxes.len() {
+        st.boxes[b].flex = visual_of(st.d, c).flow.flex;
+    }
     let s = style_of(st.d, c);
     if s.display == Display::ListItem && b < st.boxes.len() {
         if let Some(m) = marker(st.d, c, s.list_style) {
@@ -545,11 +663,17 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from
                 p.space = true;
             }
             Level::Hidden => {}
+            Level::Float => {
+                let b = float_box(st, owner, c);
+                let v = visual_of(d, c);
+                p.frags.push(piece(FragKind::Float, b, Vec::new(), 0, face_of(d, c), v.font_size, v.color));
+            }
             _ => {
                 let kind = if l == Level::Image || l == Level::BlockImage { Kind::Image } else { Kind::InlineBlock };
                 let b = push_box(&mut st.boxes, kind, c, owner);
                 if b < st.boxes.len() {
                     st.boxes[b].atom = true;
+                    st.boxes[b].flex = kind == Kind::InlineBlock && visual_of(d, c).flow.flex;
                 }
                 if l == Level::Atom || l == Level::Block || l == Level::Table {
                     st.work.push(Work { b, node: c, from: 0, to: d.dom.children(c).len() });

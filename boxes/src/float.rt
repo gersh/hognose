@@ -1,0 +1,185 @@
+//! Floats (CSS 2.1 §9.5): where each goes in its block formatting context, and the room the
+//! floats there leave for lines and for what clears them.
+
+use crate::block::{add, clamp, get, sub};
+use crate::{Box, Kind};
+use visual::{Clear, Float};
+
+/// A float's margin box, in the coordinates of the box whose content it is laid out in: its
+/// border box's.
+#[derive(Clone, Copy, Drop)]
+pub struct Excl {
+    pub left: bool,
+    pub x0: i64,
+    pub x1: i64,
+    pub y0: i64,
+    pub y1: i64,
+}
+
+/// The left and right edges of the room between `l` and `r` that the floats leave from `y0` down
+/// to `y1` (at least one unit down).
+pub fn room(ex: &[Excl], l: i64, r: i64, y0: i64, y1: i64) -> (i64, i64) {
+    let mut a = l;
+    let mut b = r;
+    let y1 = y1.max(add(y0, 1));
+    for e in ex {
+        if e.y0 < y1 && e.y1 > y0 {
+            if e.left {
+                a = a.max(e.x1);
+            } else {
+                b = b.min(e.x0);
+            }
+        }
+    }
+    (a, b)
+}
+
+/// The nearest bottom of a float below `y`.
+pub fn next_bottom(ex: &[Excl], y: i64) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    for e in ex {
+        if e.y1 > y {
+            best = Some(match best {
+                Some(b) => b.min(e.y1),
+                None => e.y1,
+            });
+        }
+    }
+    best
+}
+
+/// Where a float with a margin box `w` × `h` goes, at `y` or below, between `l` and `r`: its
+/// margin box's left and top. It goes as high as it fits beside the floats there, and against
+/// the left edge or the right (rules 1–8 of CSS 2.1 §9.5.1, for floats in one context).
+pub fn place(ex: &[Excl], left: bool, w: i64, h: i64, l: i64, r: i64, y: i64) -> (i64, i64) {
+    let mut y = y;
+    let mut k: usize = 0;
+    while k < ex.len() {
+        let (a, b) = room(ex, l, r, y, add(y, h.max(0)));
+        let narrowed = a > l || b < r;
+        if !narrowed || sub(b, a) >= w {
+            return (if left { a } else { sub(b, w) }, y);
+        }
+        match next_bottom(ex, y) {
+            Some(n) => y = n,
+            None => return (if left { a } else { sub(b, w) }, y),
+        }
+        k += 1;
+    }
+    let (a, b) = room(ex, l, r, y, add(y, h.max(0)));
+    (if left { a } else { sub(b, w) }, y)
+}
+
+/// The lowest bottom of the floats a box with `clear: c` must be below, or `y` if lower.
+pub fn cleared(ex: &[Excl], c: Clear, y: i64) -> i64 {
+    let mut out = y;
+    for e in ex {
+        let applies = match c {
+            Clear::None => false,
+            Clear::Left => e.left,
+            Clear::Right => !e.left,
+            Clear::Both => true,
+        };
+        if applies {
+            out = out.max(e.y1);
+        }
+    }
+    out
+}
+
+/// Box `f`'s margin box, if it floats, at the place its border box has in its parent.
+pub fn margin_box(boxes: &[Box], f: usize) -> Option<Excl> {
+    let b = get(boxes, f)?;
+    if b.float == Float::None {
+        return None;
+    }
+    let x0 = sub(b.x, b.margin[3]);
+    let y0 = sub(b.y, b.margin[0]);
+    Some(Excl {
+        left: b.float == Float::Left,
+        x0,
+        x1: clamp(x0.saturating_add(b.margin[3]).saturating_add(b.w).saturating_add(b.margin[1])),
+        y0,
+        y1: clamp(y0.saturating_add(b.margin[0]).saturating_add(b.h).saturating_add(b.margin[2])),
+    })
+}
+
+/// The margin box size of a float: width and height.
+pub fn size(b: &Box) -> (i64, i64) {
+    (
+        clamp(b.margin[3].saturating_add(b.w).saturating_add(b.margin[1])),
+        clamp(b.margin[0].saturating_add(b.h).saturating_add(b.margin[2])),
+    )
+}
+
+/// Whether box `i`'s content is a block formatting context of its own, which holds the floats
+/// in it: the root's, a float's, an inline-block's, a cell's, a flex item's, or one with
+/// `overflow` or `display: flow-root`.
+pub fn contains(boxes: &[Box], i: usize, contain: bool) -> bool {
+    match get(boxes, i) {
+        Some(b) => {
+            b.parent == 0
+                || b.kind == Kind::Root
+                || b.kind == Kind::InlineBlock
+                || b.kind == Kind::Cell
+                || b.kind == Kind::Image
+                || b.kind == Kind::Table
+                || b.float != Float::None
+                || b.item
+                || b.flex
+                || (contain && b.kind == Kind::Block)
+        }
+        None => true,
+    }
+}
+
+/// The bottom of the floats that no box between them and the root element holds, below the
+/// root element's border-box top: the root element is a formatting context of its own, so it
+/// grows to hold them. Positions are still relative to parents (before `place`).
+pub fn root_bottom(d: &crate::Doc, boxes: &[Box]) -> i64 {
+    let mut bottom: i64 = 0;
+    let mut f: usize = 2;
+    while f < boxes.len() {
+        if boxes[f].float != Float::None {
+            let mut y = boxes[f].y.saturating_add(boxes[f].h).saturating_add(boxes[f].margin[2]);
+            let mut p = boxes[f].parent;
+            let mut held = false;
+            let mut steps: usize = 0;
+            while p > 1 && p < boxes.len() && steps < boxes.len() {
+                if contains(boxes, p, crate::visual_of(d, boxes[p].node).flow.contain) {
+                    held = true;
+                    break;
+                }
+                y = y.saturating_add(boxes[p].y);
+                p = boxes[p].parent;
+                steps += 1;
+            }
+            if !held && p == 1 {
+                bottom = bottom.max(y);
+            }
+        }
+        f += 1;
+    }
+    clamp(bottom)
+}
+
+/// Where a box that holds its own floats goes, `need` wide (its left margin and border box) and
+/// `h` tall, from `y` down, between `l` and `r` beside floats `ex`: the first place with room,
+/// below floats if need be. Its top and the left edge of the room there.
+pub fn beside(ex: &[Excl], l: i64, r: i64, need: i64, h: i64, y: i64) -> (i64, i64) {
+    let mut y = y;
+    let mut k: usize = 0;
+    let n = ex.len().min(1 << 30);
+    while k <= n {
+        let (ra, rb) = room(ex, l, r, y, add(y, h.max(1)));
+        if sub(rb, ra) >= need {
+            return (y, ra);
+        }
+        match next_bottom(ex, y) {
+            Some(nb) if nb > y => y = nb,
+            _ => return (y, ra),
+        }
+        k += 1;
+    }
+    (y, l)
+}

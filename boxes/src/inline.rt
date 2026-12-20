@@ -4,6 +4,7 @@
 use crate::block::{add, clamp, get, or_zero, sub};
 use crate::build::px;
 use crate::text::metrics;
+use crate::float::Excl;
 use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, Line, Span, face_of, style_of, visual_of};
 use css::cascade::{Align, WhiteSpace};
 use visual::{LineHeight, VAlign, Visual};
@@ -43,28 +44,23 @@ fn collapsible(d: &Doc, f: &Frag) -> bool {
     !(ws == WhiteSpace::Pre || ws == WhiteSpace::PreWrap)
 }
 
-/// The ranges of pieces on each line, filling lines `avail` wide in turn.
-fn break_lines(d: &Doc, frags: &[Frag], avail: i64) -> Vec<(usize, usize)> {
-    let mut lines: Vec<(usize, usize)> = Vec::new();
-    let mut start: usize = 0;
+/// The end of the line that starts at piece `start`, filling it `avail` wide: past `start`
+/// unless there are no pieces left.
+fn next_line(d: &Doc, frags: &[Frag], start: usize, avail: i64) -> usize {
     let mut used: i64 = 0;
     let mut has = false;
-    let mut unit_start: usize = 0;
+    let mut unit_start: usize = start;
     let mut unit: i64 = 0;
     let mut solid: i64 = 0;
     let mut unit_has = false;
-    let mut i: usize = 0;
+    let mut i: usize = start;
     while i < frags.len() {
-        if i < start {
-            i += 1;
-            continue;
-        }
         let f = &frags[i];
         if unit == 0 && !unit_has {
             unit_start = unit_start.max(start);
         }
         unit = clamp(unit.saturating_add(f.width));
-        if !collapsible(d, f) && f.kind != FragKind::Break {
+        if !collapsible(d, f) && f.kind != FragKind::Break && f.kind != FragKind::Float {
             solid = unit;
             if f.kind != FragKind::Open && f.kind != FragKind::Close {
                 unit_has = true;
@@ -74,16 +70,7 @@ fn break_lines(d: &Doc, frags: &[Frag], avail: i64) -> Vec<(usize, usize)> {
         if f.wrap || f.kind == FragKind::Break || last {
             if has && solid > 0 && used.saturating_add(solid) > avail && unit_start > start {
                 // Elements that close, or open and close empty, where the line wraps stay on it.
-                let at = past_empty(frags, unit_start).min(i);
-                let mut k = unit_start;
-                while k < at {
-                    unit = sub(unit, frags[k].width);
-                    k += 1;
-                }
-                lines.push((start, at));
-                start = at;
-                used = 0;
-                has = false;
+                return past_empty(frags, unit_start).min(i);
             }
             used = clamp(used.saturating_add(unit));
             has = has || unit_has;
@@ -93,22 +80,54 @@ fn break_lines(d: &Doc, frags: &[Frag], avail: i64) -> Vec<(usize, usize)> {
                 while e < frags.len() && frags[e].kind == FragKind::Close {
                     e += 1;
                 }
-                lines.push((start, e));
-                start = e;
-                used = 0;
-                has = false;
+                return e;
             }
             unit = 0;
             solid = 0;
             unit_has = false;
-            unit_start = (i + 1).max(start);
+            unit_start = i + 1;
         }
         i += 1;
     }
-    if start < frags.len() {
-        lines.push((start, frags.len()));
+    frags.len()
+}
+
+/// How wide pieces `s..e` are on a line, without the white space that collapses at its ends.
+fn measure(d: &Doc, frags: &[Frag], s: usize, e: usize) -> i64 {
+    let e = e.min(frags.len());
+    let mut a = s;
+    while a < e && (collapsible(d, &frags[a]) || frags[a].kind == FragKind::Float) {
+        a += 1;
     }
-    lines
+    let mut b = e;
+    while b > a && b <= frags.len() && collapsible(d, &frags[b - 1]) {
+        b -= 1;
+    }
+    let mut w: i64 = 0;
+    let mut k = a;
+    while k < b {
+        w = clamp(w.saturating_add(frags[k].width));
+        k += 1;
+    }
+    w
+}
+
+/// Places float box `f` at `y` or below, between `l` and `r`, beside the floats `ex`, and adds
+/// it to them; returns its margin box's top.
+pub fn put_float(d: &Doc, boxes: &mut Vec<Box>, f: usize, ex: &mut Vec<Excl>, l: i64, r: i64, y: i64) -> i64 {
+    let Some(b) = get(boxes.as_slice(), f) else {
+        return y
+    };
+    let (w, h) = crate::float::size(b);
+    let left = b.float != visual::Float::Right;
+    let y = crate::float::cleared(ex.as_slice(), visual_of(d, b.node).flow.clear, y);
+    let (x0, y0) = crate::float::place(ex.as_slice(), left, w, h, l, r, y);
+    if f < boxes.len() {
+        boxes[f].x = clamp(x0.saturating_add(boxes[f].margin[3]));
+        boxes[f].y = clamp(y0.saturating_add(boxes[f].margin[0]));
+    }
+    ex.push(Excl { left, x0, x1: clamp(x0.saturating_add(w)), y0, y1: clamp(y0.saturating_add(h)) });
+    y0
 }
 
 /// Where the pieces from `from` on stop being closing tags or empty elements.
@@ -139,8 +158,9 @@ fn margin_box(b: &Box) -> (i64, i64) {
     )
 }
 
-/// Sets the lines of box `owner`'s inline formatting context; returns their height.
-pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize) -> i64 {
+/// Sets the lines of box `owner`'s inline formatting context, and places its floats, beside the
+/// floats `outer` from around it (in its border box's coordinates); returns the lines' height.
+pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, outer: &[Excl]) -> i64 {
     if owner >= boxes.len() {
         return 0;
     }
@@ -167,18 +187,73 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize) -
         }
         j += 1;
     }
-    let ranges = break_lines(d, frags.as_slice(), avail);
+    let right = add(left, avail);
+    let mut ex: Vec<Excl> = outer.to_vec();
+    let mut placed: Vec<bool> = Vec::new();
+    for _ in 0..frags.len() {
+        placed.push(false);
+    }
+    // The top of the last float placed: a float goes no higher.
+    let mut floor = i64::MIN;
     let mut out: Vec<Line> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     let mut y = top0;
-    for &(ls, le) in ranges.as_slice() {
-        let le = le.min(frags.len());
+    let mut start: usize = 0;
+    let mut budget = frags.len().saturating_mul(4).saturating_add(64);
+    while start < frags.len() && budget > 0 {
+        budget -= 1;
+        // Floats at the start of the line go first, at its top.
+        let mut s = start;
+        while s < frags.len() && frags[s].kind == FragKind::Float {
+            if s < placed.len() && !placed[s] {
+                floor = put_float(d, boxes, frags[s].node, &mut ex, left, right, y.max(floor));
+                placed[s] = true;
+            }
+            s += 1;
+        }
+        let (ra, rb) = crate::float::room(ex.as_slice(), left, right, y, add(y, add(strut.0, strut.1)));
+        let width = sub(rb, ra).max(0);
+        let ls = start;
+        let le = next_line(d, frags.as_slice(), start, width).max(start + 1).min(frags.len());
+        // A line that doesn't fit beside floats goes below them.
+        if (ra > left || rb < right) && measure(d, frags.as_slice(), ls, le) > width {
+            if let Some(nb) = crate::float::next_bottom(ex.as_slice(), y) {
+                y = nb;
+                continue;
+            }
+        }
+        // A float on the line goes at its top if it fits beside what comes before it there,
+        // and the line is broken again; else it goes below the line.
+        let mut again = false;
+        let mut deferred: Vec<usize> = Vec::new();
+        let mut j = ls;
+        while j < le {
+            if frags[j].kind == FragKind::Float && j < placed.len() && !placed[j] {
+                let fw = match get(boxes.as_slice(), frags[j].node) {
+                    Some(b) => crate::float::size(b).0,
+                    None => 0,
+                };
+                if deferred.len() == 0 && add(measure(d, frags.as_slice(), ls, j), fw) <= width {
+                    floor = put_float(d, boxes, frags[j].node, &mut ex, left, right, y.max(floor));
+                    placed[j] = true;
+                    again = true;
+                    break;
+                }
+                deferred.push(j);
+            }
+            j += 1;
+        }
+        if again {
+            continue;
+        }
         // White space that collapses at the line's ends isn't drawn.
         let mut j = ls;
         while j < le {
             if collapsible(d, &frags[j]) {
                 frags[j].shown = false;
-            } else if frags[j].kind != FragKind::Open && frags[j].kind != FragKind::Close {
+            } else if frags[j].kind != FragKind::Open && frags[j].kind != FragKind::Close
+                && frags[j].kind != FragKind::Float
+            {
                 break;
             }
             j += 1;
@@ -192,7 +267,7 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize) -
             if collapsible(d, &frags[j]) {
                 frags[j].shown = false;
             } else if frags[j].kind != FragKind::Open && frags[j].kind != FragKind::Close
-                && frags[j].kind != FragKind::Break
+                && frags[j].kind != FragKind::Break && frags[j].kind != FragKind::Float
             {
                 break;
             }
@@ -213,7 +288,7 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize) -
             }
             j += 1;
         }
-        let room = sub(avail, x);
+        let room = sub(width, x);
         let offset = if room <= 0 {
             0
         } else {
@@ -266,7 +341,7 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize) -
                     up = up.max(above);
                     down = down.max(below);
                 }
-            } else {
+            } else if f.kind != FragKind::Float {
                 let (above, below) = frag_extent(d, f);
                 up = up.max(above);
                 down = down.max(below);
@@ -295,7 +370,7 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize) -
         let height = clamp(up.saturating_add(down));
         let mut j = ls;
         while j < le {
-            frags[j].x = clamp(frags[j].x.saturating_add(left).saturating_add(offset));
+            frags[j].x = clamp(frags[j].x.saturating_add(ra).saturating_add(offset));
             frags[j].baseline = clamp(baseline.saturating_add(frags[j].shift));
             if frags[j].kind == FragKind::Atom && frags[j].node < boxes.len() {
                 let fx = frags[j].x;
@@ -330,6 +405,22 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize) -
         }
         out.push(Line { start: ls, end: le, top: y, height, baseline });
         y = clamp(y.saturating_add(height));
+        for &f in deferred.as_slice() {
+            if f < frags.len() && f < placed.len() {
+                floor = put_float(d, boxes, frags[f].node, &mut ex, left, right, y.max(floor));
+                placed[f] = true;
+            }
+        }
+        // A <br clear> moves the next line below the floats it clears.
+        let mut k = le;
+        while k > ls && k <= frags.len() && frags[k - 1].kind == FragKind::Close {
+            k -= 1;
+        }
+        if k > ls && k <= frags.len() && frags[k - 1].kind == FragKind::Break {
+            let c = visual_of(d, frags[k - 1].node).flow.clear;
+            y = crate::float::cleared(ex.as_slice(), c, y);
+        }
+        start = le;
     }
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;

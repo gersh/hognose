@@ -65,7 +65,7 @@ whose build fails unless the proofs check.
 | Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
 | Painting: a framebuffer with clipped, alpha-blended fills, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
-| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, form controls, borders and backgrounds, painted on the canvas; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 7 hand-written pages at two widths 14/14, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 780,000 points, 98.0% agree |
+| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, form controls, borders and backgrounds, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 11 hand-written pages at two widths 22/22, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 298,150 points, 98.1% agree |
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
 | The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 20 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
 
@@ -267,11 +267,12 @@ help.
   Next: requests to other sites, with CORS; keyboard events and focus; and a faster interpreter.
 - **A graphical browser**, planned in [GUI_PLAN.md](GUI_PLAN.md). Done so far: images in the
   pager (I1, I2); fonts and painting (G1); layout in pixels (G2); and the browser over VNC, with
-  form controls, clicks, typing and scripts (G3). Next: an X11 window (G4), then floats,
-  positioning, zoom, find and `:hover` (G5).
+  form controls, clicks, typing and scripts (G3); floats, flexbox and media queries. Next:
+  developer tools (view source, a box inspector), an X11 window (G4), then positioning, zoom,
+  find and `:hover` (G5).
 - **Forms without scripts**: with `--js` forms can be filled in and sent; without it they are
   only shown.
-- **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings
+- **More of the web**: positioning, grid, custom properties, `rowspan`, more encodings
   (Shift_JIS, GBK, UTF-16…), compression.
 
 ## Contributing

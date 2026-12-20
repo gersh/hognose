@@ -34,10 +34,29 @@ The CSS-wide keywords work: `inherit`, `initial`, and `unset` (also `revert`, wh
 
 1. the UA sheet (`src/ua.rt`);
 2. author sheets in document order: `style_elements` collects the `<style>` elements whose `media`
-   a screen meets;
+   a screen meets, each with a `media` query wrapped in `@media` so it is evaluated where the
+   sheet is applied;
 3. `style` attributes, which rank above any selector of the same origin.
 
 A declaration's rank is (origin and importance, specificity, order), as in CSS Cascading §6.
+
+**Media queries** (`src/media.rt`, Media Queries 4). `compute_on(dom, root, sheets, screen)`
+evaluates `@media` against a screen of a given size in CSS pixels; `compute` (the text browser's)
+takes every query that names a screen to hold, as before. On a screen a query list matches if one
+query does: `not` and `only`, the media types `all` and `screen`, and conditions of `and`, `or`,
+`not` and nested parentheses over `width`, `height` (with `min-`/`max-`, `device-` and the range
+forms such as `400px < width <= 900px`, in `px`, `em`, `rem`, `pt`, `pc`, `in`, `cm`, `mm`),
+`orientation`, `aspect-ratio`, `resolution` and `-webkit-device-pixel-ratio` (one device pixel
+per CSS pixel), `color`, `monochrome`, `hover`, `pointer`, `prefers-color-scheme` (light),
+`prefers-reduced-motion` and `prefers-contrast` (no preference), `forced-colors` (none),
+`display-mode` (browser), `scripting`, `update`, `color-gamut`, `dynamic-range`, `grid` and
+`overflow-block`/`-inline`. A feature it doesn't know doesn't hold, as in browsers. Range forms
+are for `width`, `height` and `resolution` only.
+
+**`var()`.** Custom properties aren't computed: a `var(--x, fallback)` takes its fallback (nested
+ones too), and a `var()` with no fallback makes the declaration `unset`, as one whose variable
+is missing is (CSS Variables §3.1). Pages that set a custom property and use it without a
+fallback get the property's inherited or initial value instead.
 
 ## Tests
 
@@ -62,7 +81,7 @@ python3 tests/run_css_tests.py --runs 2000 --seed 1
 python3 tests/run_cascade_tests.py
 ```
 
-`tests/css/cascade.txt` has 29 cases (**29/29 pass**). They cover:
+`tests/css/cascade.txt` has 31 cases (**31/31 pass**). They cover:
 
 - importance against specificity against order, and `style` attributes;
 - inheritance and the CSS-wide keywords;
@@ -70,6 +89,7 @@ python3 tests/run_cascade_tests.py
 - shorthand resets;
 - invalid values and invalid selectors (which drop the whole rule);
 - `@media`, `@import` and other at-rules;
+- `var()` fallbacks;
 - comments, `<!--` and `-->`;
 - escapes;
 - unbalanced brackets;
@@ -85,17 +105,21 @@ python3 tests/run_cascade_tests.py
   - 150,000 rules: 0.17 s;
   - nesting depth 3,000: 0.07 s.
 
-Two planted bugs were refused by the prover:
+Five planted bugs were refused by the prover:
 
 - an unchecked index in `selector::flag`;
-- a tokenizer loop that might not advance.
+- a tokenizer loop that might not advance;
+- a media query's closing parenthesis searched for without moving on;
+- a media query number read one byte past its end;
+- the tokens after an unclosed `var()` copied from one past the end.
 
 ## Layout
 
 | File | What |
 |---|---|
 | `src/syntax.rt` | the tokenizer (CSS Syntax §4), with input preprocessing |
-| `src/parse.rt` | style sheets, rules, declaration lists, `style` attributes, media queries |
+| `src/parse.rt` | style sheets, rules, declaration lists, `style` attributes, `var()` fallbacks |
+| `src/media.rt` | media queries evaluated on a screen |
 | `src/selector.rt` | selector parsing, specificity, matching |
 | `src/cascade.rt` | property values, the cascade, inheritance |
 | `src/ua.rt` | the user-agent style sheet |

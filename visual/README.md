@@ -10,9 +10,13 @@ compute(dom, root, sheets, viewport_width, viewport_height) -> Vec<Visual>   // 
 
 - Properties: `color`, `background-color`, `font-size`, `font-family`, `line-height`, margins,
   padding, border widths, styles and colors, `width`, `height`, `min-`/`max-`, `box-sizing`,
-  `border-spacing`, `vertical-align`.
+  `border-spacing`, `vertical-align`; and for floats and flexbox (`flow.rt`): `float`, `clear`,
+  `display: flex`/`-webkit-box`/`flow-root`, `flex-direction`, `flex-wrap`, `flex-grow`,
+  `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`,
+  `row-gap`, and whether `overflow` makes a box hold its floats.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (only its
-  color is used), `font`.
+  color is used), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`).
+- `@media` is evaluated on the viewport (see `css/README.md`).
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
   `in`, `cm`, `mm`, `q`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
   `transparent`, `currentcolor`); `inherit`, `initial`, `unset`; `!important`; quirks-mode
@@ -20,7 +24,8 @@ compute(dom, root, sheets, viewport_width, viewport_height) -> Vec<Visual>   // 
 - The user-agent sheet (`ua.rt`), as Chromium's for these properties.
 - HTML's presentational attributes (`hints.rt`): `width`, `height`, `bgcolor`, `<body text>`,
   `border` (tables, their cells, images), `cellpadding`, `cellspacing`, `valign`, and
-  `<font size color face>`, with HTML's legacy color and dimension parsing.
+  `<font size color face>`, `align` on images and tables (floats, or a centered table) and
+  `<br clear>`, with HTML's legacy color and dimension parsing.
 
 Computed lengths are in 1/64 pixels, clamped to ±2^36; percentages stay percentages until layout
 knows what they are of. Colors are `0xAARRGGBB`.

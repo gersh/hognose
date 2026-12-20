@@ -1,0 +1,531 @@
+//! Media queries (Media Queries 4): whether a query list matches a screen of a given size.
+//!
+//! A screen is a viewport in CSS pixels, one device pixel to each, with light colors, a fine
+//! pointer that hovers, and no preference for less motion or more contrast. A query matches if
+//! its media type is `all`, `screen` or absent and its condition holds; `not` negates it, and a
+//! list matches if one of its queries does. A feature this doesn't know doesn't hold, as in
+//! browsers. With no screen, every feature holds (as the text browser has always taken them).
+
+use crate::parse::lower;
+use crate::syntax::Tok;
+
+/// The viewport a query is evaluated against, in CSS pixels.
+#[derive(Clone, Copy, Drop)]
+pub struct Screen {
+    pub width: i64,
+    pub height: i64,
+}
+
+/// The lowercase name of an identifier, or nothing.
+fn word(t: &Tok) -> Vec<u8> {
+    match t {
+        Tok::Ident(w) => lower(w.as_slice()),
+        _ => Vec::new(),
+    }
+}
+
+fn delim(t: &Tok) -> u8 {
+    match t {
+        Tok::Delim(c) => *c,
+        _ => 0,
+    }
+}
+
+/// Whether `s[at..]` starts with `p`.
+fn starts(s: &[u8], at: usize, p: &[u8]) -> bool {
+    if at > s.len() || s.len() - at < p.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < p.len() {
+        if at + k >= s.len() || s[at + k] != p[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// A number's text as thousandths. At most 12 digits before the point and 3 after count.
+pub fn milli(text: &[u8]) -> Option<i64> {
+    let mut whole: i64 = 0;
+    let mut frac: i64 = 0;
+    let mut places: usize = 0;
+    let mut neg = false;
+    let mut point = false;
+    let mut digits: usize = 0;
+    let mut i: usize = 0;
+    while i < text.len() {
+        let c = text[i];
+        if i == 0 && (c == b'-' || c == b'+') {
+            neg = c == b'-';
+        } else if c == b'.' && !point {
+            point = true;
+        } else if c >= b'0' && c <= b'9' {
+            let d = (c as i64) - 48;
+            if point {
+                if places < 3 {
+                    frac = frac.saturating_mul(10).saturating_add(d);
+                    places = places + 1;
+                }
+            } else if digits < 12 {
+                whole = whole.saturating_mul(10).saturating_add(d);
+                digits = digits + 1;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    while places < 3 {
+        frac = frac.saturating_mul(10);
+        places = places + 1;
+    }
+    let x = whole.saturating_mul(1000).saturating_add(frac);
+    Some(if neg { 0i64.saturating_sub(x) } else { x })
+}
+
+/// A length as thousandths of a CSS pixel (`em` and `rem` are 16px in a query).
+fn length(t: &Tok) -> Option<i64> {
+    match t {
+        Tok::Dimension(n, u) => {
+            let v = match milli(n.as_slice()) {
+                Some(v) => v,
+                None => return None,
+            };
+            let unit = lower(u.as_slice());
+            match unit.as_slice() {
+                b"px" => Some(v),
+                b"em" | b"rem" => Some(v.saturating_mul(16)),
+                b"pt" => Some(v.saturating_mul(4) / 3),
+                b"pc" => Some(v.saturating_mul(16)),
+                b"in" => Some(v.saturating_mul(96)),
+                b"cm" => Some(v.saturating_mul(4800) / 127),
+                b"mm" => Some(v.saturating_mul(480) / 127),
+                _ => None,
+            }
+        }
+        Tok::Number(n) => match milli(n.as_slice()) {
+            Some(0) => Some(0),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A resolution as thousandths of a `dppx` (a bare number is a device pixel ratio).
+fn resolution(t: &Tok) -> Option<i64> {
+    match t {
+        Tok::Dimension(n, u) => {
+            let v = match milli(n.as_slice()) {
+                Some(v) => v,
+                None => return None,
+            };
+            let unit = lower(u.as_slice());
+            match unit.as_slice() {
+                b"dppx" | b"x" => Some(v),
+                b"dpi" => Some(v / 96),
+                b"dpcm" => Some(v.saturating_mul(127) / 4800),
+                _ => None,
+            }
+        }
+        Tok::Number(n) => milli(n.as_slice()),
+        _ => None,
+    }
+}
+
+/// `x` against `y` by `c`, one of `<`, `>` and `=`, with `eq` allowing equality for `<`, `>`.
+fn holds(x: i64, c: u8, eq: bool, y: i64) -> bool {
+    if c == b'<' {
+        if eq { x <= y } else { x < y }
+    } else if c == b'>' {
+        if eq { x >= y } else { x > y }
+    } else {
+        x == y
+    }
+}
+
+/// A screen measurement for a range feature, in thousandths: width, height, or resolution.
+fn measured(name: &[u8], s: &Screen) -> Option<i64> {
+    match name {
+        b"width" | b"device-width" => Some(s.width.max(0).min(1 << 40).saturating_mul(1000)),
+        b"height" | b"device-height" => Some(s.height.max(0).min(1 << 40).saturating_mul(1000)),
+        b"resolution" | b"device-pixel-ratio" => Some(1000),
+        _ => None,
+    }
+}
+
+/// A bound for feature `name`, from token `t`.
+fn bound(name: &[u8], t: &Tok) -> Option<i64> {
+    match name {
+        b"resolution" | b"device-pixel-ratio" => resolution(t),
+        _ => length(t),
+    }
+}
+
+/// Feature `name: value` (or `name` alone, with no value) on screen `s`. `value` has no
+/// whitespace.
+fn feature(name: &[u8], value: &[Tok], s: &Screen) -> bool {
+    let mut at: usize = 0;
+    if starts(name, 0, b"-webkit-") {
+        at = 8;
+    }
+    let mut kind: u8 = b'=';
+    if starts(name, at, b"min-") {
+        kind = b'>';
+        at += 4;
+    } else if starts(name, at, b"max-") {
+        kind = b'<';
+        at += 4;
+    }
+    if at > name.len() {
+        return false;
+    }
+    let base = &name[at..];
+    let boolean = value.len() == 0;
+    let w = if boolean { Vec::new() } else { word(&value[0]) };
+    let w = w.as_slice();
+    match measured(base, s) {
+        Some(v) => {
+            if boolean {
+                return kind == b'=' && v > 0;
+            }
+            return match bound(base, &value[0]) {
+                Some(b) => holds(v, kind, true, b),
+                None => false,
+            };
+        }
+        None => {}
+    }
+    match base {
+        b"orientation" => {
+            let portrait = s.height >= s.width;
+            (w == b"portrait" && portrait) || (w == b"landscape" && !portrait)
+        }
+        b"aspect-ratio" | b"device-aspect-ratio" => {
+            if boolean {
+                return kind == b'=';
+            }
+            let a = match &value[0] {
+                Tok::Number(n) => milli(n.as_slice()),
+                _ => None,
+            };
+            let b = if value.len() >= 3 && delim(&value[1]) == b'/' {
+                match &value[2] {
+                    Tok::Number(n) => milli(n.as_slice()),
+                    _ => None,
+                }
+            } else {
+                Some(1000)
+            };
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    if a <= 0 || b <= 0 {
+                        return false;
+                    }
+                    // width/height against a/b, as width*b against height*a.
+                    let l = s.width.max(0).min(1 << 20).saturating_mul(b.min(1 << 30));
+                    let r = s.height.max(0).min(1 << 20).saturating_mul(a.min(1 << 30));
+                    holds(l, kind, true, r)
+                }
+                _ => false,
+            }
+        }
+        b"color" | b"monochrome" | b"color-index" => {
+            let have: i64 = if base == b"color" { 8000 } else { 0 };
+            if boolean {
+                return kind == b'=' && have > 0;
+            }
+            match &value[0] {
+                Tok::Number(n) => match milli(n.as_slice()) {
+                    Some(b) => holds(have, kind, true, b),
+                    None => false,
+                },
+                _ => false,
+            }
+        }
+        b"hover" | b"any-hover" => boolean || w == b"hover",
+        b"pointer" | b"any-pointer" => boolean || w == b"fine",
+        b"prefers-color-scheme" => w == b"light",
+        b"prefers-reduced-motion" | b"prefers-contrast" | b"prefers-reduced-transparency"
+        | b"prefers-reduced-data" => w == b"no-preference",
+        b"forced-colors" | b"inverted-colors" => w == b"none",
+        b"display-mode" => w == b"browser",
+        b"scripting" => boolean || w == b"enabled",
+        b"update" => boolean || w == b"fast",
+        b"color-gamut" => w == b"srgb",
+        b"dynamic-range" | b"video-dynamic-range" => w == b"standard",
+        b"overflow-block" | b"overflow-inline" => boolean || w == b"scroll",
+        b"grid" => {
+            if boolean {
+                return false;
+            }
+            match &value[0] {
+                Tok::Number(n) => match milli(n.as_slice()) {
+                    Some(0) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A range, `width >= 600px` or `400px < width <= 700px`, without whitespace.
+fn range(p: &[Tok], s: &Screen) -> bool {
+    let mut at: usize = 0;
+    let mut found = false;
+    while at < p.len() {
+        if let Tok::Ident(_) = &p[at] {
+            found = true;
+            break;
+        }
+        at += 1;
+    }
+    if !found || at >= p.len() {
+        return false;
+    }
+    let name = word(&p[at]);
+    let name = name.as_slice();
+    let v = match measured(name, s) {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut any = false;
+    // After the name: `name op value`.
+    if at + 1 < p.len() {
+        let c = delim(&p[at + 1]);
+        if c == b'<' || c == b'>' || c == b'=' {
+            let mut vi = at + 2;
+            let mut eq = false;
+            if vi < p.len() && delim(&p[vi]) == b'=' && c != b'=' {
+                eq = true;
+                vi += 1;
+            }
+            if vi >= p.len() {
+                return false;
+            }
+            match bound(name, &p[vi]) {
+                Some(b) => {
+                    if !holds(v, c, eq, b) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+            any = true;
+        } else {
+            return false;
+        }
+    }
+    // Before it: `value op name`, which is `name op' value` with the operator turned round.
+    if at >= 2 {
+        let mut c = delim(&p[at - 1]);
+        let mut eq = false;
+        let mut vi = at - 2;
+        if c == b'=' && at >= 3 {
+            let d = delim(&p[at - 2]);
+            if d == b'<' || d == b'>' {
+                c = d;
+                eq = true;
+                vi = at - 3;
+            }
+        }
+        if c != b'<' && c != b'>' && c != b'=' {
+            return false;
+        }
+        let flipped = if c == b'<' { b'>' } else if c == b'>' { b'<' } else { b'=' };
+        match bound(name, &p[vi]) {
+            Some(b) => {
+                if !holds(v, flipped, eq, b) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        any = true;
+    } else if at == 1 {
+        return false;
+    }
+    any
+}
+
+/// The index of the `)` that closes the `(` at `from`, or the end.
+fn matching(p: &[Tok], from: usize) -> usize
+    requires { from < length p.now }
+    ensures { from ≤ result }
+{
+    let mut depth: usize = 0;
+    let mut i = from;
+    while i < p.len() {
+        match &p[i] {
+            Tok::OpenParen | Tok::Function(_) => depth = crate::syntax::add(depth, 1),
+            Tok::CloseParen => {
+                if depth <= 1 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    p.len()
+}
+
+/// What is inside one pair of parentheses: a nested condition, a feature, or a range.
+fn group(p: &[Tok], s: &Screen, fuel: usize) -> bool {
+    if p.len() == 0 {
+        return false;
+    }
+    if let Tok::OpenParen = &p[0] {
+        return condition(p, s, fuel);
+    }
+    let first = word(&p[0]);
+    if first.as_slice() == b"not" {
+        return condition(p, s, fuel);
+    }
+    if first.len() > 0 {
+        if p.len() == 1 {
+            return feature(first.as_slice(), &[], s);
+        }
+        if let Tok::Colon = &p[1] {
+            if p.len() == 2 {
+                return false;
+            }
+            return feature(first.as_slice(), &p[2..], s);
+        }
+    }
+    range(p, s)
+}
+
+/// A condition, `(feature)` groups joined by `and` or `or`, perhaps after `not`, with groups
+/// nested at most `fuel` deep.
+fn condition(p: &[Tok], s: &Screen, fuel: usize) -> bool {
+    if fuel == 0 {
+        return false;
+    }
+    let mut result = true;
+    let mut first = true;
+    let mut or = false;
+    let mut negate = false;
+    let mut i: usize = 0;
+    while i < p.len() {
+        match &p[i] {
+            Tok::Ident(_) => {
+                let w = word(&p[i]);
+                let w = w.as_slice();
+                if w == b"or" {
+                    or = true;
+                } else if w == b"and" {
+                    or = false;
+                } else if w == b"not" {
+                    negate = true;
+                } else {
+                    return false;
+                }
+                i += 1;
+            }
+            Tok::OpenParen => {
+                let close = matching(p, i);
+                let inner = if close > i && close <= p.len() { &p[i + 1..close] } else { &p[0..0] };
+                let mut v = group(inner, s, fuel - 1);
+                if negate {
+                    v = !v;
+                    negate = false;
+                }
+                if first {
+                    result = v;
+                    first = false;
+                } else if or {
+                    result = result || v;
+                } else {
+                    result = result && v;
+                }
+                i = if close < p.len() { close + 1 } else { p.len() };
+            }
+            _ => return false,
+        }
+    }
+    result
+}
+
+/// How deeply a query's parentheses may nest.
+const DEPTH: usize = 32;
+
+/// One query without whitespace: `[not|only] type [and condition]`, or a condition.
+fn query(p: &[Tok], s: &Screen) -> bool {
+    let mut i: usize = 0;
+    let mut negate = false;
+    if p.len() > 0 {
+        let w = word(&p[0]);
+        if w.as_slice() == b"not" && p.len() > 1 {
+            if let Tok::Ident(_) = &p[1] {
+                negate = true;
+                i = 1;
+            }
+        } else if w.as_slice() == b"only" {
+            i = 1;
+        }
+    }
+    let mut type_ok = true;
+    if i < p.len() {
+        let w = word(&p[i]);
+        if w.len() > 0 && w.as_slice() != b"not" {
+            type_ok = w.as_slice() == b"all" || w.as_slice() == b"screen";
+            i += 1;
+            if i < p.len() {
+                if word(&p[i]).as_slice() != b"and" {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+    }
+    let v = if i < p.len() { type_ok && condition(&p[i..], s, DEPTH) } else { type_ok };
+    if negate { !v } else { v }
+}
+
+/// Whether the query list `toks` matches screen `screen` (or, with none, any screen).
+pub fn matches(toks: &[Tok], screen: Option<Screen>) -> bool {
+    let s = match screen {
+        Some(s) => s,
+        None => return crate::parse::media_matches(toks),
+    };
+    let mut part: Vec<Tok> = Vec::new();
+    let mut any = false;
+    let mut depth: usize = 0;
+    for t in toks {
+        match t {
+            Tok::OpenParen | Tok::Function(_) => depth = crate::syntax::add(depth, 1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let comma = match t {
+            Tok::Comma => depth == 0,
+            _ => false,
+        };
+        if comma {
+            if part.len() > 0 {
+                any = true;
+                if query(part.as_slice(), &s) {
+                    return true;
+                }
+            }
+            part = Vec::new();
+        } else {
+            match t {
+                Tok::Whitespace => {}
+                _ => part.push(t.clone()),
+            }
+        }
+    }
+    if part.len() > 0 {
+        any = true;
+        if query(part.as_slice(), &s) {
+            return true;
+        }
+    }
+    !any
+}

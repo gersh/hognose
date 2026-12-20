@@ -2,6 +2,7 @@
 //! margins, and the boxes' places on the page.
 
 use crate::build::px;
+use crate::float::Excl;
 use crate::{Box, Doc, FragKind, Ifc, Kind, style_of, visual_of};
 use css::cascade::Align;
 use visual::{Len, Visual};
@@ -40,12 +41,12 @@ pub fn get(boxes: &[Box], i: usize) -> Option<&Box> {
 }
 
 /// Whether a box's margins, borders and padding come from its element.
-fn styled(k: Kind) -> bool {
+pub fn styled(k: Kind) -> bool {
     !(k == Kind::Root || k == Kind::Anonymous || k == Kind::Row)
 }
 
 /// The horizontal margins, borders and padding of an element in pixels, percentages as 0.
-fn horizontal_px(v: &Visual, k: Kind) -> i64 {
+pub fn horizontal_px(v: &Visual, k: Kind) -> i64 {
     if !styled(k) {
         return 0;
     }
@@ -65,7 +66,86 @@ fn picture(d: &Doc, node: usize) -> Option<(i64, i64)> {
             return Some((clamp(p.width.max(0).saturating_mul(64)), clamp(p.height.max(0).saturating_mul(64))));
         }
     }
+    if is_svg(d, node) {
+        return Some(svg_size(d, node));
+    }
     crate::control::content_size(d, node)
+}
+
+/// Whether node `n` is an `<svg>` element: laid out as an image whose content isn't drawn.
+pub fn is_svg(d: &Doc, n: usize) -> bool {
+    match d.dom.element(n) {
+        Some(e) => e.ns == html::Ns::Svg && e.tag == html::Tag::Svg,
+        None => false,
+    }
+}
+
+/// A length attribute of an `<svg>` (a number, perhaps in `px`), in 64ths of a pixel.
+fn svg_length(v: &[u8]) -> Option<i64> {
+    let n = if v.len() >= 2 && v[v.len() - 2] == b'p' && v[v.len() - 1] == b'x' { &v[0..v.len() - 2] } else { v };
+    match visual::values::number(n) {
+        Some(x) if x >= 0 => Some(clamp(x.min(1 << 40).saturating_mul(64) / 1_000_000)),
+        _ => None,
+    }
+}
+
+/// The last two numbers of a `viewBox`, its width and height, if both are above zero.
+fn view_box(v: &[u8]) -> Option<(i64, i64)> {
+    let mut nums: Vec<i64> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= v.len() {
+        let end = i == v.len() || v[i] == b' ' || v[i] == b',' || v[i] == b'\t' || v[i] == b'\n';
+        if end {
+            if start < i && i <= v.len() {
+                match visual::values::number(&v[start..i]) {
+                    Some(x) => nums.push(x),
+                    None => return None,
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if nums.len() != 4 || nums[2] <= 0 || nums[3] <= 0 {
+        return None;
+    }
+    Some((nums[2].min(1 << 40), nums[3].min(1 << 40)))
+}
+
+/// Whether an `<svg>` has a `viewBox` but neither a `width` nor a `height`.
+fn proportions_only(d: &Doc, n: usize) -> bool {
+    let has_box = match d.dom.attribute(n, b"viewBox") {
+        Some(v) => view_box(v).is_some(),
+        None => false,
+    };
+    has_box && d.dom.attribute(n, b"width").is_none() && d.dom.attribute(n, b"height").is_none()
+}
+
+/// An `<svg>`'s natural size, from its `width` and `height`, else its `viewBox`'s proportions,
+/// else 300 by 150 pixels.
+fn svg_size(d: &Doc, n: usize) -> (i64, i64) {
+    let w = match d.dom.attribute(n, b"width") {
+        Some(v) => svg_length(v),
+        None => None,
+    };
+    let h = match d.dom.attribute(n, b"height") {
+        Some(v) => svg_length(v),
+        None => None,
+    };
+    let ratio = match d.dom.attribute(n, b"viewBox") {
+        Some(v) => view_box(v),
+        None => None,
+    };
+    match (w, h, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((rw, rh))) => (w, clamp(w.saturating_mul(rh) / rw.max(1))),
+        (None, Some(h), Some((rw, rh))) => (clamp(h.saturating_mul(rw) / rh.max(1)), h),
+        (None, None, Some((rw, rh))) => (300 * 64, clamp((300 * 64i64).saturating_mul(rh) / rw.max(1))),
+        (Some(w), None, None) => (w, 150 * 64),
+        (None, Some(h), None) => (300 * 64, h),
+        (None, None, None) => (300 * 64, 150 * 64),
+    }
 }
 
 /// An image's content width and height, for a containing block `cw` wide.
@@ -77,6 +157,12 @@ pub fn image_size(d: &Doc, node: usize, cw: i64) -> (i64, i64) {
     let h = match v.height {
         Len::Px(x) => Some(clamp(x)),
         _ => None,
+    };
+    // An `<svg>` with proportions but no size fills its containing block's width.
+    let w = if w.is_none() && h.is_none() && is_svg(d, node) && proportions_only(d, node) {
+        Some(sub(cw, add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)))).max(0))
+    } else {
+        w
     };
     let extra_w = add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)));
     let extra_h = add(add(v.border_top.width, v.border_bottom.width), add(px(v.padding.top), px(v.padding.bottom)));
@@ -104,7 +190,7 @@ pub fn image_size(d: &Doc, node: usize, cw: i64) -> (i64, i64) {
     (w.max(0), h.max(0))
 }
 
-fn clamp_size(v: i64, min: i64, max: Option<i64>) -> i64 {
+pub fn clamp_size(v: i64, min: i64, max: Option<i64>) -> i64 {
     let v = match max {
         Some(m) => v.min(m),
         None => v,
@@ -122,7 +208,7 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
     let mut trailing: i64 = 0;
     for f in ifc.frags.as_slice() {
         let (a, b) = match f.kind {
-            FragKind::Atom => match get(boxes, f.node) {
+            FragKind::Atom | FragKind::Float => match get(boxes, f.node) {
                 Some(x) => (x.min_content, x.max_content),
                 None => (0, 0),
             },
@@ -132,7 +218,7 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
         // until the widths pass.
         let extra = match get(boxes, f.node) {
             Some(x) => {
-                if f.kind == FragKind::Atom {
+                if f.kind == FragKind::Atom || f.kind == FragKind::Float {
                     horizontal_px(&visual_of(d, x.node), x.kind)
                 } else {
                     0
@@ -142,7 +228,11 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
         };
         let a = clamp(a.saturating_add(extra));
         let b = clamp(b.saturating_add(extra));
-        if f.kind == FragKind::Space {
+        if f.kind == FragKind::Float {
+            // A float sits beside the line's content, and alone where it is narrowest.
+            min = min.max(a);
+            line = clamp(line.saturating_add(b));
+        } else if f.kind == FragKind::Space {
             line = clamp(line.saturating_add(b));
             trailing = clamp(trailing.saturating_add(b));
             if !f.wrap {
@@ -184,32 +274,49 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
             (w, w)
         } else if k == Kind::Table {
             crate::table::intrinsic(d, boxes, i)
+        } else if boxes[i].flex {
+            crate::flex::intrinsic(d, boxes.as_slice(), i)
         } else if let Some(f) = boxes[i].ifc {
             if f < ifcs.len() { ifc_intrinsic(d, boxes.as_slice(), &ifcs[f]) } else { (0, 0) }
         } else {
             let mut min: i64 = 0;
             let mut max: i64 = 0;
+            // Floats one after another sit side by side.
+            let mut floats: i64 = 0;
             for &c in boxes[i].children.as_slice() {
                 if let Some(b) = get(boxes.as_slice(), c) {
                     let extra = horizontal_px(&visual_of(d, b.node), b.kind);
+                    let wide = clamp(b.max_content.saturating_add(extra));
                     min = min.max(clamp(b.min_content.saturating_add(extra)));
-                    max = max.max(clamp(b.max_content.saturating_add(extra)));
+                    if b.float != visual::Float::None {
+                        floats = clamp(floats.saturating_add(wide));
+                        max = max.max(floats);
+                    } else {
+                        floats = 0;
+                        max = max.max(wide);
+                    }
                 }
             }
             (min, max.max(min))
         };
+        if i < boxes.len() {
+            boxes[i].content_min = clamp(min);
+        }
         if styled(k) && k != Kind::Image && k != Kind::Table {
+            // With `box-sizing: border-box`, lengths include the borders and padding.
+            let extra = if v.border_box { sub(horizontal_px(&v, k), add(px(v.margin.left), px(v.margin.right))) } else { 0 };
             if let Len::Px(w) = v.width {
-                let extra = if v.border_box { sub(horizontal_px(&v, k), add(px(v.margin.left), px(v.margin.right))) } else { 0 };
                 let w = sub(w, extra).max(0);
                 min = w;
                 max = w;
             }
             if let Len::Px(m) = v.max_width {
+                let m = sub(m, extra).max(0);
                 min = min.min(m);
                 max = max.min(m);
             }
             if let Len::Px(m) = v.min_width {
+                let m = sub(m, extra).max(0);
                 min = min.max(m);
                 max = max.max(m);
             }
@@ -270,12 +377,12 @@ fn aligned(a: Align, v: &Visual, cw: i64, extra: i64, used: (i64, i64, i64)) -> 
 }
 
 /// `width`, as a content width.
-fn specified_width(v: &Visual, cw: i64, extra: i64) -> Option<i64> {
+pub fn specified_width(v: &Visual, cw: i64, extra: i64) -> Option<i64> {
     let w = resolve(v.width, cw)?;
     Some(if v.border_box { sub(w, extra).max(0) } else { w.max(0) })
 }
 
-fn limits(v: &Visual, cw: i64, extra: i64) -> (i64, Option<i64>) {
+pub fn limits(v: &Visual, cw: i64, extra: i64) -> (i64, Option<i64>) {
     let min = or_zero(v.min_width, cw);
     let min = if v.border_box { sub(min, extra).max(0) } else { min };
     let max = match resolve(v.max_width, cw) {
@@ -286,7 +393,7 @@ fn limits(v: &Visual, cw: i64, extra: i64) -> (i64, Option<i64>) {
 }
 
 /// Sets a styled box's borders, padding and vertical margins for a containing block `cw` wide.
-fn edges(b: &mut Box, v: &Visual, cw: i64) {
+pub fn edges(b: &mut Box, v: &Visual, cw: i64) {
     b.border = [v.border_top.width, v.border_right.width, v.border_bottom.width, v.border_left.width];
     b.padding = [
         or_zero(v.padding.top, cw).max(0),
@@ -315,6 +422,17 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, _ifcs: &[Ifc]) {
         if i >= boxes.len() {
             break;
         }
+        width_of(d, boxes, i);
+        i += 1;
+    }
+}
+
+/// Box `i`'s width, margins and place across, from its parent's content box (CSS 2.1 §10.3).
+fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
+    if i >= boxes.len() {
+        return;
+    }
+    {
         let p = boxes[i].parent;
         let caption = boxes[i].kind != Kind::Row && get(boxes.as_slice(), p).map(|b| b.kind) == Some(Kind::Table);
         let (cw, cl, parent_height) = match get(boxes.as_slice(), p) {
@@ -330,12 +448,15 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, _ifcs: &[Ifc]) {
             edges(&mut boxes[i], &v, cw);
         }
         let extra = boxes[i].horizontal_extra();
+        // A flex item's width and place across come from its container (`flex::widths`).
+        let kept = (boxes[i].x, boxes[i].w, boxes[i].margin[1], boxes[i].margin[3]);
+        let floats = boxes[i].float != visual::Float::None;
         if k == Kind::Image {
             let (w, h) = image_size(d, node, cw);
             boxes[i].w = clamp(w.saturating_add(extra));
             boxes[i].fixed_height = Some(h);
             boxes[i].last_baseline = crate::control::baseline(d, node, &boxes[i], h);
-            if boxes[i].atom {
+            if boxes[i].atom || floats {
                 boxes[i].margin[3] = or_zero(v.margin.left, cw);
                 boxes[i].margin[1] = or_zero(v.margin.right, cw);
             } else {
@@ -345,7 +466,8 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, _ifcs: &[Ifc]) {
                 boxes[i].margin[1] = mr;
             }
             boxes[i].x = clamp(cl.saturating_add(boxes[i].margin[3]));
-        } else if k == Kind::InlineBlock {
+        } else if k == Kind::InlineBlock || (k == Kind::Block && floats) {
+            // An inline-block's or a float's width shrinks to fit (CSS 2.1 §10.3.9, §10.3.5).
             let ml = or_zero(v.margin.left, cw);
             let mr = or_zero(v.margin.right, cw);
             let avail = sub(cw, add(add(ml, mr), extra)).max(0);
@@ -391,12 +513,16 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, _ifcs: &[Ifc]) {
             if used.0 < min {
                 used = block_width(&v, cw, extra, Some(min));
             }
-            if k != Kind::Anonymous {
+            if k != Kind::Anonymous && !floats {
                 let parent_node = match get(boxes.as_slice(), p) {
                     Some(b) => b.node,
                     None => usize::MAX,
                 };
                 used = aligned(style_of(d, parent_node).block_align, &v, cw, extra, used);
+            }
+            if floats {
+                // A float's margins are as given: the room left over isn't a margin's.
+                used = (used.0, or_zero(v.margin.left, cw), or_zero(v.margin.right, cw));
             }
             boxes[i].margin[3] = used.1;
             boxes[i].margin[1] = used.2;
@@ -419,10 +545,26 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, _ifcs: &[Ifc]) {
                 None => None,
             };
         }
-        if k == Kind::Table {
-            crate::table::columns(d, boxes, i);
+        if i < boxes.len() && boxes[i].item {
+            boxes[i].x = kept.0;
+            boxes[i].w = kept.1;
+            boxes[i].margin[1] = kept.2;
+            boxes[i].margin[3] = kept.3;
         }
-        i += 1;
+        width_after(d, boxes, i);
+    }
+}
+
+/// What follows from box `i`'s width: its table's columns, or its flex items' widths.
+fn width_after(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
+    if i >= boxes.len() {
+        return;
+    }
+    if boxes[i].kind == Kind::Table {
+        crate::table::columns(d, boxes, i);
+    }
+    if i < boxes.len() && boxes[i].flex {
+        crate::flex::widths(d, boxes, i);
     }
 }
 
@@ -447,9 +589,45 @@ fn collapses(boxes: &[Box], i: usize) -> bool {
     }
 }
 
-/// Lays out the blocks in box `i` one below the other, collapsing margins (CSS 2.1 §8.3.1);
-/// returns the content height.
-fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
+/// The floats among box `c`'s children, which reach out of it into the context it is in, at
+/// their places in its parent with `c` at (`x`, `y`).
+fn escaping(boxes: &[Box], c: usize, x: i64, y: i64, ex: &mut Vec<Excl>) {
+    let Some(b) = get(boxes, c) else {
+        return
+    };
+    for &g in b.children.as_slice() {
+        if let Some(e) = crate::float::margin_box(boxes, g) {
+            ex.push(Excl { left: e.left, x0: add(e.x0, x), x1: add(e.x1, x), y0: add(e.y0, y), y1: add(e.y1, y) });
+        }
+    }
+}
+
+/// Whether box `i` holds its own floats.
+fn holds(d: &Doc, boxes: &[Box], i: usize) -> bool {
+    let contain = match get(boxes, i) {
+        Some(b) => b.kind == Kind::Block && visual_of(d, b.node).flow.contain,
+        None => false,
+    };
+    crate::float::contains(boxes, i, contain)
+}
+
+/// The bottom of the floats among box `i`'s children, from its border box's top.
+fn float_bottom(boxes: &[Box], i: usize) -> i64 {
+    let mut bottom: i64 = 0;
+    if let Some(b) = get(boxes, i) {
+        for &g in b.children.as_slice() {
+            if let Some(e) = crate::float::margin_box(boxes, g) {
+                bottom = bottom.max(e.y1);
+            }
+        }
+    }
+    bottom
+}
+
+/// Lays out the blocks in box `i` one below the other, collapsing margins (CSS 2.1 §8.3.1),
+/// with its floats where they go among them and lines beside them shortened; returns the content
+/// height.
+fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usize) -> i64 {
     let Some(b) = get(boxes.as_slice(), i) else {
         return 0
     };
@@ -458,6 +636,9 @@ fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
     let open_bottom =
         collapses(boxes.as_slice(), i) && b.border[2] == 0 && b.padding[2] == 0 && b.fixed_height.is_none();
     let content_top = b.content_top();
+    let cl = b.content_left();
+    let cr = add(cl, b.content_width());
+    let contain = holds(d, boxes.as_slice(), i);
     let mut own_top = pair(b.margin[0]);
     let own_bottom = pair(b.margin[2]);
     let mut y = content_top;
@@ -465,7 +646,41 @@ fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
     let mut seen = false;
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;
+    let mut ex: Vec<Excl> = Vec::new();
+    let mut floor = i64::MIN;
     for &c in kids.as_slice() {
+        if c >= boxes.len() {
+            continue;
+        }
+        if boxes[c].float != visual::Float::None {
+            let at = if !seen && open_top { y } else { clamp(y.saturating_add(sum(pending))) };
+            floor = crate::inline::put_float(d, boxes, c, &mut ex, cl, cr, at.max(floor));
+            continue;
+        }
+        let clear = if boxes[c].kind == Kind::Anonymous {
+            visual::Clear::None
+        } else {
+            visual_of(d, boxes[c].node).flow.clear
+        };
+        // Lines beside the floats so far are shortened.
+        if ex.len() > 0 && boxes[c].ifc.is_some() && !holds(d, boxes.as_slice(), c) {
+            let pos = if !seen && open_top {
+                y
+            } else {
+                clamp(y.saturating_add(sum(combine(pending, boxes[c].top))))
+            };
+            let cx = boxes[c].x;
+            let mut local: Vec<Excl> = Vec::new();
+            for e in ex.as_slice() {
+                if e.y1 > pos {
+                    local.push(Excl { left: e.left, x0: sub(e.x0, cx), x1: sub(e.x1, cx), y0: sub(e.y0, pos), y1: sub(e.y1, pos) });
+                }
+            }
+            if local.len() > 0 {
+                let h = ifc_height(d, boxes, ifcs, c, local.as_slice());
+                finish(d, boxes, c, h);
+            }
+        }
         if c >= boxes.len() {
             continue;
         }
@@ -473,6 +688,59 @@ fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
             let x = &boxes[c];
             (x.h, x.top, x.bottom, x.through, x.first_baseline, x.last_baseline)
         };
+        // Clearance puts the box's border edge below the floats it clears.
+        let below = crate::float::cleared(ex.as_slice(), clear, i64::MIN);
+        let pos = clamp(y.saturating_add(sum(combine(pending, top))));
+        // A box that holds its own floats goes beside the floats here, or below them.
+        let mut avoid = i64::MIN;
+        let mut h = h;
+        if ex.len() > 0 && !through && boxes[c].kind != Kind::Anonymous && holds(d, boxes.as_slice(), c) {
+            let v = visual_of(d, boxes[c].node);
+            let (ml, mr) = (boxes[c].margin[3], or_zero(v.margin.right, sub(cr, cl)));
+            // One as wide as it can be narrows to the room beside the floats, as Chromium's
+            // does, even below its content's narrowest; others keep their widths.
+            let auto = v.width == Len::Auto && boxes[c].kind == Kind::Block && boxes[c].float == visual::Float::None;
+            let need = if auto {
+                add(add(ml, mr), boxes[c].horizontal_extra()).max(64)
+            } else {
+                add(ml, boxes[c].w)
+            };
+            let (ny, ra) = crate::float::beside(ex.as_slice(), cl, cr, need, h, pos);
+            if auto {
+                let (_, rb) = crate::float::room(ex.as_slice(), cl, cr, ny, add(ny, h.max(1)));
+                let w = sub(sub(rb, ra), add(ml, mr));
+                if w < boxes[c].w && fuel > 0 {
+                    relayout(d, boxes, ifcs, c, w, fuel - 1);
+                    if c >= boxes.len() {
+                        continue;
+                    }
+                    h = boxes[c].h;
+                }
+                boxes[c].x = clamp(add(ra, ml));
+            } else {
+                boxes[c].x = clamp(boxes[c].x.max(add(ra, ml)));
+            }
+            if ny > pos {
+                avoid = ny;
+            }
+        }
+        let below = below.max(avoid);
+        if (clear != visual::Clear::None || avoid > i64::MIN) && ex.len() > 0 && below > pos {
+            y = below;
+            boxes[c].y = y;
+            if first.is_none() {
+                first = fb.map(|v| clamp(v.saturating_add(y)));
+            }
+            if let Some(v) = lb {
+                last = Some(clamp(v.saturating_add(y)));
+            }
+            let cx = boxes[c].x;
+            escaping(boxes.as_slice(), c, cx, y, &mut ex);
+            y = clamp(y.saturating_add(h));
+            pending = bottom;
+            seen = true;
+            continue;
+        }
         if through {
             if !seen && open_top {
                 own_top = combine(own_top, combine(pending, top));
@@ -482,6 +750,8 @@ fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
                 pending = combine(pending, top);
                 boxes[c].y = clamp(y.saturating_add(sum(pending)));
             }
+            let (cx, cy) = (boxes[c].x, boxes[c].y);
+            escaping(boxes.as_slice(), c, cx, cy, &mut ex);
             continue;
         }
         if !seen && open_top {
@@ -496,6 +766,10 @@ fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
         if let Some(v) = lb {
             last = Some(clamp(v.saturating_add(y)));
         }
+        if !holds(d, boxes.as_slice(), c) {
+            let cx = boxes[c].x;
+            escaping(boxes.as_slice(), c, cx, y, &mut ex);
+        }
         y = clamp(y.saturating_add(h));
         pending = bottom;
         seen = true;
@@ -505,6 +779,12 @@ fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
         if !(open_top && !seen) {
             height = clamp(height.saturating_add(sum(pending)));
             pending = (0, 0);
+        }
+    }
+    // A box that holds its floats is tall enough for them.
+    for e in ex.as_slice() {
+        if contain {
+            height = height.max(sub(e.y1, content_top));
         }
     }
     if i >= boxes.len() {
@@ -523,6 +803,63 @@ fn stack(boxes: &mut Vec<Box>, i: usize) -> i64 {
     height
 }
 
+/// Box `i`'s lines, beside the floats `outer`; returns their height, with its own floats if it
+/// holds them.
+fn ifc_height(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, outer: &[Excl]) -> i64 {
+    let mut h = crate::inline::lines(d, boxes, ifcs, i, outer);
+    if i >= boxes.len() {
+        return h;
+    }
+    if holds(d, boxes.as_slice(), i) {
+        h = h.max(sub(float_bottom(boxes.as_slice(), i), boxes[i].content_top()));
+    }
+    let k = boxes[i].kind;
+    let b = &mut boxes[i];
+    b.top = pair(b.margin[0]);
+    b.bottom = pair(b.margin[2]);
+    b.through = (k == Kind::Block || k == Kind::Anonymous) && h == 0 && b.vertical_extra() == 0
+        && b.fixed_height.is_none();
+    if b.through {
+        b.top = combine(b.top, b.bottom);
+        b.bottom = b.top;
+    }
+    h
+}
+
+/// Box `i`'s height from its content's.
+fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
+    if i >= boxes.len() {
+        return;
+    }
+    let k = boxes[i].kind;
+    let v = visual_of(d, boxes[i].node);
+    let b = &mut boxes[i];
+    let vextra = b.vertical_extra();
+    let mut h = if k == Kind::Image { content } else { b.fixed_height.unwrap_or(content) };
+    if styled(k) && k != Kind::Image {
+        if let Len::Px(m) = v.max_height {
+            h = h.min(if v.border_box { sub(m, vextra).max(0) } else { m });
+        }
+        if let Len::Px(m) = v.min_height {
+            h = h.max(if v.border_box { sub(m, vextra).max(0) } else { m });
+        }
+    }
+    if h != content && b.through {
+        // An empty box that has a height is not collapsed through.
+        b.through = false;
+        b.bottom = pair(b.margin[2]);
+        b.top = pair(b.margin[0]);
+    }
+    if k == Kind::Image || k == Kind::InlineBlock || k == Kind::Table || k == Kind::Cell || b.flex || b.item
+        || b.float != visual::Float::None
+    {
+        b.through = false;
+        b.top = pair(b.margin[0]);
+        b.bottom = pair(b.margin[2]);
+    }
+    b.h = clamp(h.max(0).saturating_add(vextra));
+}
+
 /// Heights, from the bottom up: each box's lines or blocks, then its own height.
 pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
     let mut i = boxes.len();
@@ -531,58 +868,16 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
         if i >= boxes.len() {
             break;
         }
-        let k = boxes[i].kind;
-        let v = visual_of(d, boxes[i].node);
-        let content = if k == Kind::Image {
-            boxes[i].fixed_height.unwrap_or(0)
-        } else if k == Kind::Table {
-            crate::table::heights(d, boxes, ifcs, i)
-        } else if k == Kind::Row {
-            0
-        } else if boxes[i].ifc.is_some() {
-            let h = crate::inline::lines(d, boxes, ifcs, i);
-            if i >= boxes.len() {
-                break;
-            }
-            let b = &mut boxes[i];
-            b.top = pair(b.margin[0]);
-            b.bottom = pair(b.margin[2]);
-            b.through = (k == Kind::Block || k == Kind::Anonymous) && h == 0 && b.vertical_extra() == 0
-                && b.fixed_height.is_none();
-            if b.through {
-                b.top = combine(b.top, b.bottom);
-                b.bottom = b.top;
-            }
-            h
-        } else {
-            stack(boxes, i)
-        };
-        if k == Kind::Row || i >= boxes.len() {
-            continue;
+        height_of(d, boxes, ifcs, i, RELAYOUTS);
+    }
+    // The root element holds the floats in it.
+    if boxes.len() > 1 {
+        let fb = crate::float::root_bottom(d, boxes.as_slice());
+        let b = &boxes[1];
+        let need = clamp(fb.saturating_add(b.padding[2]).saturating_add(b.border[2]));
+        if need > b.h && b.fixed_height.is_none() {
+            boxes[1].h = need;
         }
-        let b = &mut boxes[i];
-        let vextra = b.vertical_extra();
-        let mut h = if k == Kind::Image { content } else { b.fixed_height.unwrap_or(content) };
-        if styled(k) && k != Kind::Image {
-            if let Len::Px(m) = v.max_height {
-                h = h.min(if v.border_box { sub(m, vextra).max(0) } else { m });
-            }
-            if let Len::Px(m) = v.min_height {
-                h = h.max(if v.border_box { sub(m, vextra).max(0) } else { m });
-            }
-        }
-        if h != content && b.through {
-            // An empty box that has a height is not collapsed through.
-            b.through = false;
-            b.bottom = pair(b.margin[2]);
-            b.top = pair(b.margin[0]);
-        }
-        if k == Kind::Image || k == Kind::InlineBlock || k == Kind::Table || k == Kind::Cell {
-            b.through = false;
-            b.top = pair(b.margin[0]);
-            b.bottom = pair(b.margin[2]);
-        }
-        b.h = clamp(h.max(0).saturating_add(vextra));
     }
     // The root element in the viewport: its margins don't collapse.
     if boxes.len() > 1 {
@@ -591,6 +886,75 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
         let vh = boxes[0].fixed_height.unwrap_or(0);
         boxes[0].h = clamp(mt.saturating_add(h).saturating_add(mb)).max(vh);
     }
+}
+
+/// How deeply boxes beside floats are laid out again inside each other.
+const RELAYOUTS: usize = 4;
+
+/// Box `i`'s height and its content's places down, its children's being done. Boxes beside
+/// floats may be laid out again, `fuel` deep.
+fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usize) {
+    if i >= boxes.len() {
+        return;
+    }
+    let none: Vec<Excl> = Vec::new();
+    let k = boxes[i].kind;
+    let content = if k == Kind::Image {
+        boxes[i].fixed_height.unwrap_or(0)
+    } else if k == Kind::Table {
+        crate::table::heights(d, boxes, ifcs, i)
+    } else if k == Kind::Row {
+        0
+    } else if boxes[i].flex {
+        crate::flex::heights(d, boxes, i)
+    } else if boxes[i].ifc.is_some() {
+        ifc_height(d, boxes, ifcs, i, none.as_slice())
+    } else if fuel > 0 {
+        stack(d, boxes, ifcs, i, fuel - 1)
+    } else {
+        0
+    };
+    if k == Kind::Row || i >= boxes.len() {
+        return;
+    }
+    finish(d, boxes, i, content);
+}
+
+/// Lays box `c` out again `w` wide (its border box), with everything in it: for a box that
+/// holds its own floats, narrowed beside floats outside it.
+fn relayout(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, c: usize, w: i64, fuel: usize) {
+    if c >= boxes.len() {
+        return;
+    }
+    boxes[c].w = clamp(w.max(0));
+    width_after(d, boxes, c);
+    // Its descendants: each box comes after its parent.
+    let n = boxes.len();
+    let mut inside: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        if i >= boxes.len() {
+            break;
+        }
+        let p = boxes[i].parent;
+        inside.push(i > c && p < i && (p == c || (p < inside.len() && inside[p])));
+        i += 1;
+    }
+    let mut i: usize = c;
+    while i < n {
+        if i < inside.len() && inside[i] {
+            width_of(d, boxes, i);
+        }
+        i += 1;
+    }
+    let mut i = n;
+    while i > c {
+        i -= 1;
+        if i < inside.len() && inside[i] {
+            height_of(d, boxes, ifcs, i, fuel);
+        }
+    }
+    height_of(d, boxes, ifcs, c, fuel);
 }
 
 /// Moves every box from its parent's border box onto the page.

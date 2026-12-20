@@ -105,6 +105,6 @@ the copies. 20 cases, all passing:
 - One viewer at a time, and the window's size is fixed (no DesktopSize changes).
 - The text caret is at the end of a field (no moving it, no selection), and there is no copying
   out to the viewer's clipboard.
-- Layout's limits are `boxes`': no floats, positioning, `overflow` or italics.
+- Layout's limits are `boxes`': no positioning, `overflow` clipping, grid or italics.
 - Pages load while the viewer waits: a slow page freezes the window until it comes.
 - macOS Screen Sharing has not been tried with it (only vncdotool, and the Python client).

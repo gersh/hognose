@@ -212,7 +212,102 @@ fn declaration(toks: &[Tok], from: usize, to: usize, out: &mut Vec<Decl>) {
             }
         }
     }
+    if name.len() >= 2 && name[0] == b'-' && name[1] == b'-' {
+        // A custom property: kept as it is (nothing reads it yet).
+        out.push(Decl { name, value, important });
+        return;
+    }
+    let mut value = value;
+    let mut pass: usize = 0;
+    while pass < MAX_VARS {
+        match without_var(value.as_slice()) {
+            Substituted::Same => break,
+            Substituted::Changed(v) => value = v,
+            Substituted::Invalid => {
+                // Invalid at computed-value time: as `unset` (CSS Variables §3.1).
+                value = Vec::new();
+                value.push(Tok::Ident(b"unset".to_vec()));
+                break;
+            }
+        }
+        pass += 1;
+    }
+    if pass >= MAX_VARS {
+        return;
+    }
+    trim(&mut value);
     out.push(Decl { name, value, important });
+}
+
+/// The most `var()`s replaced in one declaration.
+const MAX_VARS: usize = 16;
+
+/// A value with its first `var()` replaced.
+enum Substituted {
+    /// It had none.
+    Same,
+    Changed(Vec<Tok>),
+    /// The `var()` has no fallback.
+    Invalid,
+}
+
+/// `value` with its first `var(--name, fallback)` replaced by the fallback. Custom properties
+/// aren't computed, so a `var()` always takes its fallback, and one without makes the declaration
+/// invalid at computed-value time.
+fn without_var(value: &[Tok]) -> Substituted {
+    let mut i: usize = 0;
+    while i < value.len() {
+        if let Tok::Function(f) = &value[i] {
+            if lower(f.as_slice()).as_slice() == b"var" {
+                let mut depth: usize = 1;
+                let mut comma: usize = 0;
+                let mut j = i + 1;
+                while j < value.len() {
+                    match &value[j] {
+                        Tok::Function(_) | Tok::OpenParen => depth = crate::syntax::add(depth, 1),
+                        Tok::CloseParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        Tok::Comma => {
+                            if depth == 1 && comma == 0 {
+                                comma = j;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if comma == 0 {
+                    return Substituted::Invalid;
+                }
+                let mut out: Vec<Tok> = Vec::new();
+                let mut k: usize = 0;
+                while k < i && k < value.len() {
+                    out.push(value[k].clone());
+                    k += 1;
+                }
+                k = comma + 1;
+                while k < j && k < value.len() {
+                    out.push(value[k].clone());
+                    k += 1;
+                }
+                k = if j < value.len() { j + 1 } else { value.len() };
+                while k < value.len() {
+                    out.push(value[k].clone());
+                    k += 1;
+                }
+                return Substituted::Changed(out);
+            }
+        }
+        i += 1;
+    }
+    Substituted::Same
 }
 
 /// Drops leading and trailing whitespace tokens.
@@ -273,8 +368,13 @@ fn qualified(toks: &[Tok], i: usize, rules: &mut Vec<Rule>) -> usize
     }
 }
 
-/// The rules of a style sheet.
+/// The rules of a style sheet, taking every `@media` query that names a screen to hold.
 pub fn stylesheet(css: &[u8]) -> Vec<Rule> {
+    stylesheet_on(css, None)
+}
+
+/// The rules of a style sheet, with `@media` queries evaluated on `screen` (see `media`).
+pub fn stylesheet_on(css: &[u8], screen: Option<crate::media::Screen>) -> Vec<Rule> {
     let toks = tokenize(css);
     let toks = toks.as_slice();
     let mut rules = Vec::new();
@@ -310,7 +410,7 @@ pub fn stylesheet(css: &[u8]) -> Vec<Rule> {
                 } else if let Tok::Semicolon = &toks[j] {
                     i = j + 1;
                 } else if lower(name.as_slice()).as_slice() == b"media"
-                    && media_matches(&toks[i + 1..j])
+                    && crate::media::matches(&toks[i + 1..j], screen)
                 {
                     media = crate::syntax::add(media, 1);
                     i = j + 1;
