@@ -27,6 +27,7 @@ below check that. There are no assumptions: nothing is `assume`d, admitted or tr
 | `underline`, `strike` | `text-decoration-line`, `text-decoration`, propagated from ancestors |
 | `transform` | `text-transform` |
 | `align` | `text-align` |
+| `block_align` | `text-align`: only `-webkit-center` and `-webkit-right` (from `<center>` and the `align` attribute) also move blocks |
 
 The CSS-wide keywords work: `inherit`, `initial`, and `unset` (also `revert`, which is treated as
 `unset`). The sources are applied in this order:

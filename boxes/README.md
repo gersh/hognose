@@ -18,6 +18,8 @@ control with the keyboard.
 
 ## What it lays out
 
+- `<center>`, `align` and `text-align: -webkit-center`/`-webkit-right`, which move blocks as
+  well as lines.
 - The box model: margins (with `auto` centering), borders, padding, `width`/`height` and
   `min-`/`max-`, `box-sizing`, percentages.
 - Block formatting with margin collapsing: siblings, parent and first or last child, empty
@@ -31,7 +33,8 @@ control with the keyboard.
 - `inline-block` and images as atoms on lines, sized from `width`/`height`, the image or both;
   block-level images.
 - Lists: markers (disc, circle, square, decimal, alpha, roman), `start`, `list-style: none`.
-- Tables: columns from the cells' minimum and maximum widths, `colspan` spread in proportion,
+- Tables: columns from the cells' minimum and maximum widths, percentage widths on cells (CSS
+  Tables 3's min-content, percentage and max-content guesses), `colspan` spread in proportion,
   `width` (as a border box), `border-spacing`, captions above the table's border, row groups,
   `vertical-align` in cells, nested tables, `border` and `cellpadding` attributes.
 - `display: none`, the canvas background propagated from the root or `<body>`, inset and outset
@@ -89,8 +92,9 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 7 hand-written pages (block margins, inline formatting, lists, tables, images, form
-    controls) at 800 and 360 px wide: 14/14 page layouts, 512/512 elements;
+  - 8 hand-written pages (block margins, inline formatting, lists, tables, images, form
+    controls, centering and percentage columns) at 800 and 360 px wide: 16/16 page layouts,
+    608/608 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly
