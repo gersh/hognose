@@ -50,6 +50,20 @@ control with the keyboard.
   center, baseline), auto margins, `gap`; a flex container's intrinsic widths.
 - `<svg>` as a replaced box sized by CSS, its `width`/`height`, or its `viewBox`'s proportions
   (filling the containing block's width when that is all it has). Its content isn't drawn.
+- Positioning (`position.rt`): `relative` (offsets, percentages of the parent's content box),
+  `absolute` and `fixed` (taken out of flow; the containing block is the nearest positioned
+  ancestor's padding box, or the viewport; `left`/`right`/`top`/`bottom` and `inset`,
+  stretching between two offsets, percentage heights, `auto` margins centring between offsets,
+  and the static place, inline or block, when there are none); a shrink-to-fit width.
+  `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
+- `transform` and `translate` as a translation (`translate`, `translate3d`, `translateX`/`Y`,
+  `matrix`'s), percentages of the box's own size; other transforms are ignored.
+- Painting order: positioned boxes after the flow, sorted by `z-index` (stable, tree order for
+  ties), each with its own positioned descendants; `overflow` other than `visible` clips its
+  content to the padding box, except absolute boxes whose containing block is outside it;
+  `visibility: hidden` (inherited, overridable) and `opacity: 0` draw nothing. Hit testing
+  follows the same order and clips.
+- `object-fit` (fill, contain, cover, none, scale-down) for images, clipped to the content box.
 - `display: none`, the canvas background propagated from the root or `<body>`, inset and outset
   border shading as Chromium computes it, underline and line-through, and scrolling the painted
   viewport.
@@ -76,11 +90,13 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.1% of 298,150 points agree. The points that
+hand-written pages without images and 40 random documents: 98.1% of 310,076 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
-Not done: positioning, clipping for `overflow`, grid, `order`, `align-content` and
+Not done: grid, partial opacity (drawn opaque), transforms other than translation, a negative
+`z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
+scrolling, `clip-path`, `order`, `align-content` and
 `wrap-reverse` (as `wrap`), floats painted in their own layer (they paint in tree order), floats
 from outside a block reaching the lines and boxes of its children (only its own children's lines
 and boxes go beside floats), `direction` and writing modes, `text-indent`,
@@ -94,14 +110,16 @@ Totality: no panic, no overflow, no index out of bounds, and termination, whatev
 and its styles hold. Huge, negative and percentage lengths are clamped to ±2^36 1/64 pixels, and
 every loop has a measure.
 
-Thirteen planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (two are in
+Seventeen planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (two are in
 `visual`): an inline atom's box placed without checking it exists, line breaking that stops
 moving on after a forced break, border shading that divides by a zero channel, a textarea's
 lines split one byte past its value, capping a table's percentages one column past the end,
 sharing a table's extra width over columns that want none, a `viewBox` of three numbers read as
 four, walking up from a float to the root with no bound, laying a box out again beside floats
-past its own index, and looking for room beside floats without counting the tries are all
-refused.
+past its own index, looking for room beside floats without counting the tries, finding a
+positioned box's containing block reading a box past the end, an offset added without
+saturating, the paint-order loop with a budget that may never run out, and walking up for the
+clips around a box reading an ancestor past the end are all refused.
 
 Not proved: that the layout is CSS's. The tests check that.
 
@@ -112,12 +130,13 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 11 hand-written pages (block margins, inline formatting, lists, tables, images, form
+  - 13 hand-written pages (block margins, inline formatting, lists, tables, images, form
     controls, centering and percentage columns, floats, flexbox, media queries with `var()` and
-    `<svg>` sizes) at 800 and 360 px wide: 22/22 page layouts, 840/840 elements;
+    `<svg>` sizes, positioning and transforms, stacking, clipping, `object-fit` and visibility)
+    at 800 and 360 px wide: 26/26 page layouts, 1,032/1,032 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly
+    575/600 pages with every box within 1 px; 41,845/42,844 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

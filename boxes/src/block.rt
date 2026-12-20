@@ -150,12 +150,19 @@ fn svg_size(d: &Doc, n: usize) -> (i64, i64) {
 
 /// An image's content width and height, for a containing block `cw` wide.
 pub fn image_size(d: &Doc, node: usize, cw: i64) -> (i64, i64) {
+    image_in(d, node, cw, None)
+}
+
+/// An image's content width and height, in a containing block `cw` wide and, if it is known,
+/// `ch` high (which a percentage height needs).
+pub fn image_in(d: &Doc, node: usize, cw: i64, ch: Option<i64>) -> (i64, i64) {
     let v = visual_of(d, node);
     let pic = picture(d, node);
     let control = crate::control::widget(d, node).is_some();
     let w = resolve(v.width, cw);
-    let h = match v.height {
-        Len::Px(x) => Some(clamp(x)),
+    let h = match (v.height, ch) {
+        (Len::Px(x), _) => Some(clamp(x)),
+        (Len::Pct(_), Some(c)) => resolve(v.height, c),
         _ => None,
     };
     // An `<svg>` with proportions but no size fills its containing block's width.
@@ -207,6 +214,9 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
     let mut line: i64 = 0;
     let mut trailing: i64 = 0;
     for f in ifc.frags.as_slice() {
+        if f.kind == FragKind::Float && crate::position::is_out(boxes, f.node) {
+            continue;
+        }
         let (a, b) = match f.kind {
             FragKind::Atom | FragKind::Float => match get(boxes, f.node) {
                 Some(x) => (x.min_content, x.max_content),
@@ -285,6 +295,9 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
             let mut floats: i64 = 0;
             for &c in boxes[i].children.as_slice() {
                 if let Some(b) = get(boxes.as_slice(), c) {
+                    if b.out {
+                        continue;
+                    }
                     let extra = horizontal_px(&visual_of(d, b.node), b.kind);
                     let wide = clamp(b.max_content.saturating_add(extra));
                     min = min.max(clamp(b.min_content.saturating_add(extra)));
@@ -441,6 +454,8 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             Some(b) => (b.content_width(), b.content_left(), b.fixed_height),
             None => (0, 0, None),
         };
+        // An absolutely positioned box's containing block is its positioned ancestor's.
+        let (cw, parent_height) = if boxes[i].out { crate::position::block_size(d, boxes.as_slice(), i) } else { (cw, parent_height) };
         let k = boxes[i].kind;
         let node = boxes[i].node;
         let v = visual_of(d, node);
@@ -450,9 +465,9 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         let extra = boxes[i].horizontal_extra();
         // A flex item's width and place across come from its container (`flex::widths`).
         let kept = (boxes[i].x, boxes[i].w, boxes[i].margin[1], boxes[i].margin[3]);
-        let floats = boxes[i].float != visual::Float::None;
+        let floats = boxes[i].float != visual::Float::None || boxes[i].out;
         if k == Kind::Image {
-            let (w, h) = image_size(d, node, cw);
+            let (w, h) = image_in(d, node, cw, parent_height);
             boxes[i].w = clamp(w.saturating_add(extra));
             boxes[i].fixed_height = Some(h);
             boxes[i].last_baseline = crate::control::baseline(d, node, &boxes[i], h);
@@ -474,7 +489,10 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             let b = &boxes[i];
             let w = match specified_width(&v, cw, extra) {
                 Some(w) => w,
-                None => avail.max(b.min_content).min(b.max_content),
+                None => match crate::position::stretched(&v, b.out, cw, add(add(ml, mr), extra)) {
+                    Some(w) => w,
+                    None => avail.max(b.min_content).min(b.max_content),
+                },
             };
             let (min, max) = limits(&v, cw, extra);
             let w = clamp_size(w, min, max);
@@ -652,6 +670,13 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         if c >= boxes.len() {
             continue;
         }
+        if boxes[c].out {
+            // Where it would be in flow, taking no room there.
+            let at = if !seen && open_top { y } else { clamp(y.saturating_add(sum(pending))) };
+            boxes[c].x = clamp(cl.saturating_add(boxes[c].margin[3]));
+            boxes[c].y = clamp(at.saturating_add(boxes[c].margin[0]));
+            continue;
+        }
         if boxes[c].float != visual::Float::None {
             let at = if !seen && open_top { y } else { clamp(y.saturating_add(sum(pending))) };
             floor = crate::inline::put_float(d, boxes, c, &mut ex, cl, cr, at.max(floor));
@@ -691,6 +716,8 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         // Clearance puts the box's border edge below the floats it clears.
         let below = crate::float::cleared(ex.as_slice(), clear, i64::MIN);
         let pos = clamp(y.saturating_add(sum(combine(pending, top))));
+        // Below the floats it clears, before it goes beside the others.
+        let at = if clear != visual::Clear::None { pos.max(below) } else { pos };
         // A box that holds its own floats goes beside the floats here, or below them.
         let mut avoid = i64::MIN;
         let mut h = h;
@@ -705,7 +732,7 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
             } else {
                 add(ml, boxes[c].w)
             };
-            let (ny, ra) = crate::float::beside(ex.as_slice(), cl, cr, need, h, pos);
+            let (ny, ra) = crate::float::beside(ex.as_slice(), cl, cr, need, h, at);
             if auto {
                 let (_, rb) = crate::float::room(ex.as_slice(), cl, cr, ny, add(ny, h.max(1)));
                 let w = sub(sub(rb, ra), add(ml, mr));
@@ -851,7 +878,7 @@ fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
         b.top = pair(b.margin[0]);
     }
     if k == Kind::Image || k == Kind::InlineBlock || k == Kind::Table || k == Kind::Cell || b.flex || b.item
-        || b.float != visual::Float::None
+        || b.float != visual::Float::None || b.out
     {
         b.through = false;
         b.top = pair(b.margin[0]);

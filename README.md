@@ -65,15 +65,15 @@ whose build fails unless the proofs check.
 | Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
 | Painting: a framebuffer with clipped, alpha-blended fills, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
-| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, form controls, borders and backgrounds, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 11 hand-written pages at two widths 22/22, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 298,150 points, 98.1% agree |
+| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 13 hand-written pages at two widths 26/26, 600 random documents 575/600 (41,845/42,844 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 310,076 points, 98.1% agree |
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
-| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 22 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
-| Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 311/311 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 3,522/3,523 values |
+| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 24 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
+| Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 313/313 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 4,277/4,278 values |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 74 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 78 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -217,6 +217,28 @@ bazel build -c opt //boxdump
 python3 tools/pagecheck.py https://example.com/ --width 1280 --png /tmp/check
 ```
 
+Whether real sites display correctly is tested by `tests/run_site_tests.py`. It keeps a copy of
+each site in `tests/sites.json` (fetched once into `tests/sites/cache/`, which isn't committed),
+lays it out with hognose and with Chromium, and scores two things: the share of elements whose
+boxes are within 2 px of Chromium's, and the share of 8×8 tiles whose colour matches Chromium's
+screenshot. A site fails when a score drops below its baseline; `--update` raises the baselines
+after a fix, `--show DIR` saves both pictures side by side, and `--gui` also loads each site in
+the running `gui` and scores its window. The scores today, at 1280×800 unless noted:
+
+| Site | Boxes | Tiles | What's missing |
+|---|---|---|---|
+| Hacker News | 94.4% | 99.7% | |
+| Hacker News at 390×844 | 6.5% | 78.8% | the vote arrows' `scale` transform; row heights |
+| Google | 96.5% | 99.9% | |
+| Tuck School (Dartmouth) | 100% | 99.9% | |
+| SF Public Works | 29.0% | 96.5% | icons; a float from an earlier block reaching later ones |
+| Wikipedia, an article | 0.6% | 65.8% | CSS grid (the page's columns) |
+| Wikipedia, the main page | 1.0% | 65.2% | the same |
+| WHATWG HTML standard | 0.0% | 81.9% | not looked into yet |
+
+A box score near 0 means an early box differs (often the page's grid columns) and moves
+everything after it; the tile score says how much of the picture still matches.
+
 ### Docker
 
 The [Dockerfile](Dockerfile) does all of the above in a container: Ubuntu 24.04, Bazelisk, rustup,
@@ -281,11 +303,13 @@ help.
 - **A graphical browser**, planned in [GUI_PLAN.md](GUI_PLAN.md). Done so far: images in the
   pager (I1, I2); fonts and painting (G1); layout in pixels (G2); and the browser over VNC, with
   form controls, clicks, typing and scripts (G3); floats, flexbox and media queries; developer
-  tools (view source, an inspector, and `tools/pagecheck.py` for finding layout bugs). Next: an
-  X11 window (G4), then positioning, zoom, find and `:hover` (G5).
+  tools (view source, an inspector, and `tools/pagecheck.py` for finding layout bugs);
+  positioning, `z-index`, `overflow` clipping and translations, with real sites scored against
+  Chromium (`tests/run_site_tests.py`). Next: grid, an X11 window (G4), then zoom, find and
+  `:hover` (G5).
 - **Forms without scripts**: with `--js` forms can be filled in and sent; without it they are
   only shown.
-- **More of the web**: positioning, grid, custom properties, `rowspan`, more encodings
+- **More of the web**: grid, partial opacity, other transforms, custom properties, `rowspan`, more encodings
   (Shift_JIS, GBK, UTF-16…), compression.
 
 ## Contributing

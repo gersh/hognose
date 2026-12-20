@@ -65,6 +65,9 @@ document.getElementById('box').style.background = c; };</script>""",
     '/navigate.html': STYLE + """<p><button id=b style='font-size:30px'>Away</button>
 <script>b.onclick = () => { location.href = '/blue.html'; };</script>""",
     '/image.html': STYLE + "<img src=/square.png width=80 height=40>",
+    '/noscript.html': STYLE + "<body><noscript>" + block('#ff0000', 50) + "</noscript>" + block('#0000ff', 50),
+    '/positioned.html': STYLE + "<div style='position:relative; height:100px'>" + block('#ff0000', 100)
+        + "<div style='position:absolute; left:0; top:0; width:200px; height:50px; background:#0000ff'></div></div>",
     '/boxes.html': STYLE + block('#ff0000', 50, id='a')
         + "<div id=b style='height:50px; margin:20px; padding:10px; border:5px solid #000000; background:#0000ff'></div>",
 }
@@ -537,6 +540,33 @@ def ctrl(c, ch, shift=False):
     if shift:
         c.key(0xffe1, False)
     c.key(0xffe3, False)
+
+def case_noscript(base):
+    """With scripts, <noscript> shows nothing; without them, its content."""
+    g = Gui(base + '/noscript.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 20, BLUE, 'the block after the noscript, with scripts')
+    finally:
+        g.close()
+    g = Gui(base + '/noscript.html', ['--no-js'])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 20, RED, 'the noscript content, without scripts')
+        expect(c, 100, BAR + 70, BLUE, 'the block after it')
+    finally:
+        g.close()
+
+def case_positioned(base):
+    """An absolutely positioned box is drawn over the block in flow beneath it."""
+    g = Gui(base + '/positioned.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 20, BLUE, 'the absolute box, on top')
+        expect(c, 100, BAR + 80, RED, 'the block below it')
+        expect(c, 300, BAR + 20, RED, 'the block beside it')
+    finally:
+        g.close()
 
 def case_view_source(base):
     """Ctrl+U shows the page's source, fetched again, as a page; back returns; a typed

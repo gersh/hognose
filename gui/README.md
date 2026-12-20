@@ -94,7 +94,7 @@ Not proved: that what is shown is what a browser would show. The tests check tha
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and
 what the site was asked for. After every step, the framebuffer built from incremental updates
 (CopyRect, ZRLE or Raw) must equal a full update of the same moment, which checks the damage and
-the copies. 22 cases, all passing (the vncdotool one is skipped without `--vncdo`):
+the copies. 24 cases, all passing (the vncdotool one is skipped without `--vncdo`):
 
 - the first frame; a link, back, forward, reload, Alt+Left; a link without scripts;
 - the wheel (with a CopyRect), Page Down, Home, End, and no update when nothing moved; a
@@ -109,6 +109,8 @@ the copies. 22 cases, all passing (the vncdotool one is skipped without `--vncdo
   address and reloading it; the inspector by F12: the body highlighted, the pointer picking an
   element whose margin, padding and content are checked pixel by pixel against the highlight's
   colours blended over the page, a click pinning it, Left to its sibling, Escape closing it;
+- a `<noscript>` in the body, hidden while scripts run and shown with `--no-js`; an absolutely
+  positioned box drawn over the block in flow beneath it;
 - 16-bit, 8-bit and big-endian pixel formats, Raw only; viewers one after another, and one that
   sends junk; a password, wrong and right;
 - with `--vncdo PATH`, [vncdotool](https://github.com/sibson/vncdotool), an independent client,
@@ -121,6 +123,10 @@ the copies. 22 cases, all passing (the vncdotool one is skipped without `--vncdo
 - One viewer at a time, and the window's size is fixed (no DesktopSize changes).
 - The text caret is at the end of a field (no moving it, no selection), and there is no copying
   out to the viewer's clipboard.
-- Layout's limits are `boxes`': no positioning, `overflow` clipping, grid or italics.
+- Layout's limits are `boxes`': no grid, partial opacity or italics, and `fixed` boxes scroll
+  with the page.
+- With scripts running, a `<noscript>` in `<body>` is hidden, but one in `<head>` isn't handled:
+  the parser, written for a browser without scripts, ends it at its first body element, which
+  then shows.
 - Pages load while the viewer waits: a slow page freezes the window until it comes.
 - macOS Screen Sharing has not been tried with it (only vncdotool, and the Python client).

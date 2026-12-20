@@ -1,0 +1,248 @@
+//! Positioned boxes (CSS 2.1 §9.3, §9.6, §10.3.7, §10.6.4).
+//!
+//! A relatively positioned box is laid out in flow, then moved by its offsets. An absolutely
+//! positioned one (`absolute`, `fixed`) takes no room in flow: it is laid out where it would be
+//! (its static position), shrinking to fit or stretched between its `left` and `right`, then
+//! moved to its offsets from its containing block's padding box: its nearest positioned
+//! ancestor's, or the viewport's. Everything in a box moves with it.
+//!
+//! A `transform`'s translation moves a box the same way, after layout; its other functions
+//! (scaling, rotation) are left out.
+//!
+//! `fixed` boxes are placed in the viewport as the page is before it scrolls, and `sticky` ones
+//! are laid out as `relative` with no offsets; neither moves as the page scrolls.
+
+use crate::block::{add, clamp, get, resolve, sub};
+use crate::{Box, Doc, Kind, visual_of};
+use visual::{Len, Position, Visual};
+
+/// Whether box `i` is absolutely positioned.
+pub fn is_out(boxes: &[Box], i: usize) -> bool {
+    match get(boxes, i) {
+        Some(b) => b.out,
+        None => false,
+    }
+}
+
+/// Whether box `b` is positioned, so it is the containing block of the absolutely positioned
+/// boxes in it.
+fn positioned(d: &Doc, b: &Box) -> bool {
+    b.kind != Kind::Anonymous && b.kind != Kind::Root && visual_of(d, b.node).flow.position != Position::Static
+}
+
+/// The containing block of absolutely positioned box `i`: its nearest positioned ancestor's
+/// box, or the root box (the viewport) for none or for a `fixed` box.
+pub fn containing(d: &Doc, boxes: &[Box], i: usize) -> usize {
+    let Some(b) = get(boxes, i) else {
+        return 0
+    };
+    if visual_of(d, b.node).flow.position == Position::Fixed {
+        return 0;
+    }
+    let mut p = b.parent;
+    let mut steps: usize = 0;
+    while p > 0 && p < boxes.len() && steps < boxes.len() {
+        if positioned(d, &boxes[p]) {
+            return p;
+        }
+        p = boxes[p].parent;
+        steps += 1;
+    }
+    0
+}
+
+/// The width and, if it is known yet, height of absolutely positioned box `i`'s containing
+/// block: its padding box.
+pub fn block_size(d: &Doc, boxes: &[Box], i: usize) -> (i64, Option<i64>) {
+    let c = containing(d, boxes, i);
+    let Some(b) = get(boxes, c) else {
+        return (0, None)
+    };
+    if c == 0 {
+        return (b.w, b.fixed_height);
+    }
+    let w = add(b.content_width(), add(b.padding[1], b.padding[3]));
+    let h = match b.fixed_height {
+        Some(h) => Some(add(h, add(b.padding[0], b.padding[2]))),
+        None => None,
+    };
+    (w, h)
+}
+
+/// The content width of an absolutely positioned box whose `width` is `auto` and whose `left`
+/// and `right` both resolve, in a containing block `cw` wide: what is left between them, less
+/// `extra` (its margins, borders and padding).
+pub fn stretched(v: &Visual, out: bool, cw: i64, extra: i64) -> Option<i64> {
+    if !out {
+        return None;
+    }
+    let l = resolve(v.flow.inset[3], cw)?;
+    let r = resolve(v.flow.inset[1], cw)?;
+    Some(sub(sub(cw, add(l, r)), extra).max(0))
+}
+
+/// A rectangle on the page.
+#[derive(Clone, Copy, Drop)]
+struct Area {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+/// The padding box of box `c` on the page, or the viewport for the root box.
+fn padding_box(d: &Doc, boxes: &[Box], c: usize) -> Area {
+    if c == 0 {
+        return Area { x: 0, y: 0, w: clamp(d.width.max(0).saturating_mul(64)), h: clamp(d.height.max(0).saturating_mul(64)) };
+    }
+    match get(boxes, c) {
+        Some(b) => Area {
+            x: add(b.x, b.border[3]),
+            y: add(b.y, b.border[0]),
+            w: sub(b.w, add(b.border[1], b.border[3])).max(0),
+            h: sub(b.h, add(b.border[0], b.border[2])).max(0),
+        },
+        None => Area { x: 0, y: 0, w: 0, h: 0 },
+    }
+}
+
+/// Where an absolutely positioned box `size` long (its border box) with margins `m0` and `m1`
+/// goes along one axis of its containing block (from `start`, `room` long), given its offsets
+/// from the two ends and where it is in flow; `auto0` and `auto1` are whether its margins are
+/// `auto`, which centre it between offsets that both resolve.
+fn along(start: i64, room: i64, near: Option<i64>, far: Option<i64>, size: i64, m0: i64, m1: i64, auto0: bool, auto1: bool, flow: i64) -> i64 {
+    match (near, far) {
+        (Some(a), Some(b)) => {
+            if auto0 && auto1 {
+                let free = sub(sub(room, add(a, b)), size).max(0);
+                add(add(start, a), free / 2)
+            } else {
+                add(add(start, a), m0)
+            }
+        }
+        (Some(a), None) => add(add(start, a), m0),
+        (None, Some(b)) => sub(sub(sub(add(start, room), b), m1), size),
+        (None, None) => flow,
+    }
+}
+
+/// Moves box `i` down and across by `dx` and `dy`.
+fn shift(boxes: &mut Vec<Box>, i: usize, dx: i64, dy: i64) {
+    if i < boxes.len() {
+        boxes[i].x = add(boxes[i].x, dx);
+        boxes[i].y = add(boxes[i].y, dy);
+    }
+}
+
+/// How far box `i`, already moved with its parent, moves of its own accord.
+fn offset(d: &Doc, boxes: &mut Vec<Box>, i: usize) -> (i64, i64) {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return (0, 0)
+    };
+    if b.kind == Kind::Anonymous || b.kind == Kind::Root {
+        return (0, 0);
+    }
+    let v = visual_of(d, b.node);
+    let inset = v.flow.inset;
+    if !b.out {
+        if v.flow.position != Position::Relative {
+            return (0, 0);
+        }
+        // Offsets from where it is, the percentages of its parent's content box.
+        let (cw, ch) = match get(boxes.as_slice(), b.parent) {
+            Some(p) => (p.content_width(), sub(p.h, p.vertical_extra()).max(0)),
+            None => (0, 0),
+        };
+        let dx = match (resolve(inset[3], cw), resolve(inset[1], cw)) {
+            (Some(l), _) => l,
+            (None, Some(r)) => 0 - r.max(-(1 << 40)).min(1 << 40),
+            _ => 0,
+        };
+        let dy = match (resolve(inset[0], ch), resolve(inset[2], ch)) {
+            (Some(t), _) => t,
+            (None, Some(btm)) => 0 - btm.max(-(1 << 40)).min(1 << 40),
+            _ => 0,
+        };
+        return (clamp(dx), clamp(dy));
+    }
+    let c = containing(d, boxes.as_slice(), i);
+    let a = padding_box(d, boxes.as_slice(), c);
+    let (l, r) = (resolve(inset[3], a.w), resolve(inset[1], a.w));
+    let (t, btm) = (resolve(inset[0], a.h), resolve(inset[2], a.h));
+    let margin = b.margin;
+    let vextra = b.vertical_extra();
+    // A height from the containing block's: a percentage of it, or what is left between `top`
+    // and `bottom`.
+    let mut h = b.h;
+    match v.height {
+        Len::Pct(_) => {
+            if b.fixed_height.is_none() {
+                if let Some(x) = resolve(v.height, a.h) {
+                    h = if v.border_box { x.max(vextra) } else { add(x.max(0), vextra) };
+                }
+            }
+        }
+        Len::Auto => {
+            if let (Some(tt), Some(bb)) = (t, btm) {
+                h = sub(sub(a.h, add(tt, bb)), add(margin[0], margin[2])).max(vextra);
+            }
+        }
+        _ => {}
+    }
+    let auto_x = v.margin.left == Len::Auto && v.margin.right == Len::Auto && v.width != Len::Auto;
+    let auto_y = v.margin.top == Len::Auto && v.margin.bottom == Len::Auto && v.height != Len::Auto;
+    let x = along(a.x, a.w, l, r, b.w, margin[3], margin[1], auto_x, auto_x, b.x);
+    let y = along(a.y, a.h, t, btm, h, margin[0], margin[2], auto_y, auto_y, b.y);
+    let (bx, by) = (b.x, b.y);
+    let bw = b.w;
+    if i < boxes.len() {
+        boxes[i].h = clamp(h.max(0));
+        // Auto margins that centre the box are what is left over, half each side.
+        if let (true, Some(ll), Some(rr)) = (auto_x, l, r) {
+            let free = sub(sub(a.w, add(ll, rr)), bw).max(0);
+            boxes[i].margin[3] = free / 2;
+            boxes[i].margin[1] = sub(free, free / 2);
+        }
+        if let (true, Some(tt), Some(bb)) = (auto_y, t, btm) {
+            let free = sub(sub(a.h, add(tt, bb)), h).max(0);
+            boxes[i].margin[0] = free / 2;
+            boxes[i].margin[2] = sub(free, free / 2);
+        }
+    }
+    (sub(x, bx), sub(y, by))
+}
+
+/// How far box `i`'s `transform` moves it: its translation, percentages of its own border box.
+fn translated(d: &Doc, boxes: &[Box], i: usize) -> (i64, i64) {
+    let Some(b) = get(boxes, i) else {
+        return (0, 0)
+    };
+    if b.kind == Kind::Anonymous || b.kind == Kind::Root {
+        return (0, 0);
+    }
+    let t = visual_of(d, b.node).flow.translate;
+    (resolve(t[0], b.w).unwrap_or(0), resolve(t[1], b.h).unwrap_or(0))
+}
+
+/// Moves the positioned boxes, on the page, to where their offsets put them, with everything
+/// in them.
+pub fn place(d: &Doc, boxes: &mut Vec<Box>) {
+    let n = boxes.len();
+    let mut moved: Vec<(i64, i64)> = Vec::new();
+    moved.push((0, 0));
+    let mut i: usize = 1;
+    while i < n {
+        if i >= boxes.len() {
+            break;
+        }
+        let p = boxes[i].parent;
+        let (px, py) = if p < i && p < moved.len() { moved[p] } else { (0, 0) };
+        shift(boxes, i, px, py);
+        let (ox, oy) = offset(d, boxes, i);
+        let (tx, ty) = translated(d, boxes.as_slice(), i);
+        let (ox, oy) = (add(ox, tx), add(oy, ty));
+        shift(boxes, i, ox, oy);
+        moved.push((add(px, ox), add(py, oy)));
+        i += 1;
+    }
+}

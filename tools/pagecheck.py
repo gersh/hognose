@@ -62,8 +62,9 @@ def load(page):
         try:
             css, cs = fetch(urllib.parse.urljoin(page, href.group(1).replace('&amp;', '&')))
         except Exception as e:
+            # Dropped, so that neither browser has it.
             print(f'(could not fetch the sheet {href.group(1)}: {e})', file=sys.stderr)
-            return tag
+            return ''
         m_attr = f' media="{media.group(1)}"' if media else ''
         return f'<style{m_attr}>{css.decode(cs, errors="replace")}</style>'
     html = re.sub(r'<link\b[^>]*>', sheet, html, flags=re.I)
@@ -89,8 +90,13 @@ def load(page):
 def prepare(html, keep_scripts, keep_fonts):
     if not keep_scripts:
         html = re.sub(r'<script\b.*?</script\s*>', '', html, flags=re.S | re.I)
+        # Chromium parses with scripting on, so <noscript> content is raw text that
+        # never renders; we parse with scripting off. Drop it so the trees match.
+        html = re.sub(r'<noscript\b.*?</noscript\s*>', '', html, flags=re.S | re.I)
     if not keep_fonts:
         force = "<style>*{font-family:'DejaVu Sans' !important}</style>"
+        if force in html:
+            return html
         if re.search(r'</head\s*>', html, re.I):
             html = re.sub(r'</head\s*>', force + '</head>', html, count=1, flags=re.I)
         else:

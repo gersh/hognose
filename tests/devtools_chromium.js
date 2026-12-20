@@ -15,7 +15,7 @@ const PROPS = ['display', 'float', 'margin-top', 'margin-right', 'margin-bottom'
   let current = null;
   await page.route('http://devtools.test/**', route => {
     const path = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
-    if (path === 'page.html') return route.fulfill({ contentType: 'text/html', body: current.html });
+    if (path === 'page.html') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: current.html });
     const data = (current.images || {})[path];
     if (data === undefined) return route.fulfill({ status: 404, body: '' });
     return route.fulfill({ body: Buffer.from(data, 'base64') });

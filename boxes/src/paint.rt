@@ -18,6 +18,10 @@ pub enum Item {
     Text { x: i64, y: i64, face: usize, size: i64, argb: u32, text: Vec<u8> },
     /// An image's content box.
     Picture { node: usize, x: i64, y: i64, w: i64, h: i64 },
+    /// What follows, until the matching `Unclip`, is drawn only inside this rectangle (and the
+    /// clips around it).
+    Clip { x: i64, y: i64, w: i64, h: i64 },
+    Unclip,
 }
 
 fn body_of(d: &Doc, root: usize) -> Option<usize> {
@@ -137,6 +141,9 @@ fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut 
             continue;
         }
         let v = visual_of(d, s.node);
+        if !v.flow.visible || v.flow.faded {
+            continue;
+        }
         fill(out, s.x, s.y, s.w, s.h, v.background);
         fill(out, s.x, s.y, s.w, v.border_top.width, v.border_top.color);
         fill(out, s.x, sub(add(s.y, s.h), v.border_bottom.width), s.w, v.border_bottom.width, v.border_bottom.color);
@@ -149,6 +156,9 @@ fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut 
     }
     for f in ifc.frags.as_slice() {
         if !f.shown || !(f.kind == FragKind::Word || f.kind == FragKind::Space) {
+            continue;
+        }
+        if !visual_of(d, f.node).flow.visible {
             continue;
         }
         let x = add(b.x, f.x);
@@ -168,44 +178,240 @@ fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut 
     }
 }
 
-/// The display list: each box's background and borders, then its content, in tree order.
-pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
-    let mut out: Vec<Item> = Vec::new();
-    let mut adv = Advances::new();
-    let body = body_of(d, root);
-    let propagated = visual_of(d, root).background >> 24 == 0;
-    let mut stack: Vec<usize> = Vec::new();
-    stack.push(0);
-    let mut budget = l.boxes.len().saturating_add(1);
+/// Where image `node` is drawn in its content box `area` with `object-fit` `fit`: stretched to
+/// fill it, or keeping its proportions, as large as fits (`contain`) or covers it (`cover`), at
+/// its own size (`none`) or the smaller of that and `contain` (`scale-down`); centred.
+fn fitted(d: &Doc, node: usize, fit: u8, area: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+    let (x, y, w, h) = area;
+    if fit == 0 {
+        return area;
+    }
+    let mut natural: Option<(i64, i64)> = None;
+    for p in d.pictures {
+        if p.node == node {
+            natural = Some((p.width.max(0).min(1 << 20).saturating_mul(64), p.height.max(0).min(1 << 20).saturating_mul(64)));
+        }
+    }
+    let Some((iw, ih)) = natural else {
+        return area
+    };
+    if iw <= 0 || ih <= 0 || w <= 0 || h <= 0 {
+        return area;
+    }
+    let w = w.min(1 << 36);
+    let h = h.min(1 << 36);
+    // The box is wider, for its height, than the image.
+    let wider = w.saturating_mul(ih) >= h.saturating_mul(iw);
+    let (cw, ch) = if wider { (h.saturating_mul(iw) / ih, h) } else { (w, w.saturating_mul(ih) / iw) };
+    let (vw, vh) = if wider { (w, w.saturating_mul(ih) / iw) } else { (h.saturating_mul(iw) / ih, h) };
+    let (dw, dh) = match fit {
+        1 => (cw, ch),
+        2 => (vw, vh),
+        3 => (iw, ih),
+        _ => if iw <= cw { (iw, ih) } else { (cw, ch) },
+    };
+    (add(x, sub(w, dw) / 2), add(y, sub(h, dh) / 2), dw, dh)
+}
+
+/// Box `b`'s padding box, which its `overflow` clips to.
+fn padding_area(b: &Box) -> (i64, i64, i64, i64) {
+    (add(b.x, b.border[3]), add(b.y, b.border[0]), sub(b.w, add(b.border[1], b.border[3])).max(0), sub(b.h, add(b.border[0], b.border[2])).max(0))
+}
+
+/// Whether box `b` is positioned, so it is drawn after the boxes in flow.
+fn positioned(d: &Doc, b: &Box) -> bool {
+    b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.position != visual::Position::Static
+}
+
+/// What clips box `i` from around it: the padding boxes of its ancestors whose `overflow`
+/// clips, where an absolutely positioned box is clipped only by its containing block and the
+/// boxes around that. None if nothing does.
+pub fn clip_around(d: &Doc, boxes: &[Box], i: usize) -> Option<(i64, i64, i64, i64)> {
+    let b = get(boxes, i)?;
+    let cb = if b.out { crate::position::containing(d, boxes, i) } else { usize::MAX };
+    let mut active = !b.out;
+    let mut clip: Option<(i64, i64, i64, i64)> = None;
+    let mut p = b.parent;
+    let mut steps: usize = 0;
+    while p > 0 && p < boxes.len() && steps < boxes.len() {
+        if p == cb {
+            active = true;
+        }
+        let a = &boxes[p];
+        if active && a.kind != Kind::Anonymous && visual_of(d, a.node).flow.clips {
+            let r = padding_area(a);
+            clip = Some(match clip {
+                Some(c) => intersect(c, r),
+                None => r,
+            });
+        }
+        p = a.parent;
+        steps += 1;
+    }
+    clip
+}
+
+fn intersect(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = add(a.0, a.2).min(add(b.0, b.2));
+    let y1 = add(a.1, a.3).min(add(b.1, b.3));
+    (x0, y0, sub(x1, x0).max(0), sub(y1, y0).max(0))
+}
+
+/// What box `b` draws itself, before its children: its background and borders, then (inside
+/// its clip, if its `overflow` clips, which is left open for its children) an image, a form
+/// control, its lines. Returns whether it opened a clip.
+fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, adv: &mut Advances) -> bool {
+    let Some(b) = get(l.boxes.as_slice(), i) else {
+        return false
+    };
+    let mut clipped = false;
+    // A hidden box draws nothing of its own; its lines are drawn word by word as theirs are.
+    let shown = b.kind == Kind::Anonymous || visual_of(d, b.node).flow.visible;
+    if b.kind != Kind::Root && b.kind != Kind::Anonymous && b.kind != Kind::Row {
+        let body = body_of(d, root);
+        let propagated = visual_of(d, root).background >> 24 == 0;
+        let skip = b.node == root || (propagated && Some(b.node) == body);
+        if shown {
+            decorate(d, out, b, skip);
+        }
+        if visual_of(d, b.node).flow.clips {
+            let (x, y, w, h) = padding_area(b);
+            out.push(Item::Clip { x, y, w, h });
+            clipped = true;
+        }
+    }
+    if !shown {
+    } else if b.kind == Kind::Image && crate::control::widget(d, b.node).is_some() {
+        crate::control::items(d, b, out);
+    } else if b.kind == Kind::Image {
+        let area = (add(b.x, b.content_left()), add(b.y, b.content_top()), b.content_width(), sub(b.h, b.vertical_extra()).max(0));
+        let fit = visual_of(d, b.node).flow.fit;
+        let (x, y, w, h) = fitted(d, b.node, fit, area);
+        // `cover` and `none` can reach outside the content box: they are clipped to it.
+        let spills = fit == 2 || fit == 3;
+        if spills {
+            out.push(Item::Clip { x: area.0, y: area.1, w: area.2, h: area.3 });
+        }
+        out.push(Item::Picture { node: b.node, x, y, w, h });
+        if spills {
+            out.push(Item::Unclip);
+        }
+    }
+    inline_content(d, l, out, i, adv);
+    clipped
+}
+
+/// The items of box `start` and the boxes in it, in tree order; with `deferring`, the
+/// positioned boxes in it are left out and added to `defer`, to be drawn after.
+fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, adv: &mut Advances, defer: &mut Vec<usize>, deferring: bool) {
+    // Boxes to visit, and (as `true`) where a box's clip ends.
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    stack.push((start, false));
+    let mut budget = l.boxes.len().saturating_mul(2).saturating_add(2);
     while budget > 0 {
         budget -= 1;
-        let Some(i) = stack.pop() else {
+        let Some((i, close)) = stack.pop() else {
             break
         };
+        if close {
+            out.push(Item::Unclip);
+            continue;
+        }
         let Some(b) = get(l.boxes.as_slice(), i) else {
             continue
         };
-        if b.kind != Kind::Root && b.kind != Kind::Anonymous && b.kind != Kind::Row {
-            let skip = b.node == root || (propagated && Some(b.node) == body);
-            decorate(d, &mut out, b, skip);
+        if b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.faded {
+            // `opacity: 0`: nothing in it is drawn.
+            continue;
         }
-        if b.kind == Kind::Image && crate::control::widget(d, b.node).is_some() {
-            crate::control::items(d, b, &mut out);
-        } else if b.kind == Kind::Image {
-            out.push(Item::Picture {
-                node: b.node,
-                x: add(b.x, b.content_left()),
-                y: add(b.y, b.content_top()),
-                w: b.content_width(),
-                h: sub(b.h, b.vertical_extra()).max(0),
-            });
+        if deferring && i != start && positioned(d, b) {
+            defer.push(i);
+            continue;
         }
-        inline_content(d, l, &mut out, i, &mut adv);
+        if own_items(d, l, out, i, root, adv) {
+            stack.push((i, true));
+        }
         let mut k = b.children.len();
         while k > 0 {
             k -= 1;
             if k < b.children.len() {
-                stack.push(b.children[k]);
+                stack.push((b.children[k], false));
+            }
+        }
+    }
+}
+
+/// The positioned boxes `defer` in the order they are drawn: by `z-index`, and in tree order
+/// among equals.
+fn stacked(d: &Doc, l: &Layout, defer: &[usize]) -> Vec<usize> {
+    let z = |i: usize| match get(l.boxes.as_slice(), i) {
+        Some(b) => visual_of(d, b.node).flow.z,
+        None => 0,
+    };
+    let mut order: Vec<usize> = Vec::new();
+    for &i in defer {
+        let zi = z(i);
+        let mut next: Vec<usize> = Vec::new();
+        let mut done = false;
+        for &j in order.as_slice() {
+            if !done && z(j) > zi {
+                next.push(i);
+                done = true;
+            }
+            next.push(j);
+        }
+        if !done {
+            next.push(i);
+        }
+        order = next;
+    }
+    order
+}
+
+/// Work left in drawing the boxes: a positioned box with what is in it, or the end of a clip.
+#[derive(Clone, Copy, Drop)]
+enum Layer {
+    Box(usize),
+    Unclip,
+}
+
+/// The display list: each box's background and borders, then its content, in tree order. A
+/// positioned box is drawn after the boxes in flow around it, with the boxes in it, among the
+/// other positioned boxes there by `z-index` (each is drawn as if it made a stacking context).
+pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let mut adv = Advances::new();
+    let mut work: Vec<Layer> = Vec::new();
+    work.push(Layer::Box(0));
+    let mut budget = l.boxes.len().saturating_mul(2).saturating_add(2);
+    while budget > 0 {
+        budget -= 1;
+        let Some(layer) = work.pop() else {
+            break
+        };
+        let i = match layer {
+            Layer::Unclip => {
+                out.push(Item::Unclip);
+                continue;
+            }
+            Layer::Box(i) => i,
+        };
+        if i != 0 {
+            if let Some((x, y, w, h)) = clip_around(d, l.boxes.as_slice(), i) {
+                out.push(Item::Clip { x, y, w, h });
+                work.push(Layer::Unclip);
+            }
+        }
+        let mut defer: Vec<usize> = Vec::new();
+        subtree(d, l, &mut out, i, root, &mut adv, &mut defer, true);
+        let order = stacked(d, l, defer.as_slice());
+        let mut k = order.len();
+        while k > 0 {
+            k -= 1;
+            if k < order.len() {
+                work.push(Layer::Box(order[k]));
             }
         }
     }
@@ -234,8 +440,29 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
     while caches.len() < FACES {
         caches.push(Cache::new());
     }
+    let base = c.clip_rect();
+    let mut clips: Vec<Rect> = Vec::new();
     for item in items {
         match item {
+            Item::Clip { x, y, w, h } => {
+                let top = if clips.len() > 0 { clips[clips.len() - 1] } else { base };
+                let x0 = round_px(*x);
+                let y0 = round_px(sub(*y, dy));
+                let x1 = round_px(add(*x, *w));
+                let y1 = round_px(sub(add(*y, *h), dy));
+                let r = Rect {
+                    x: x0.max(top.x),
+                    y: y0.max(top.y),
+                    w: sub(x1.min(add(top.x, top.w)), x0.max(top.x)).max(0),
+                    h: sub(y1.min(add(top.y, top.h)), y0.max(top.y)).max(0),
+                };
+                clips.push(r);
+                c.clip(r);
+            }
+            Item::Unclip => {
+                clips.pop();
+                c.clip(if clips.len() > 0 { clips[clips.len() - 1] } else { base });
+            }
             Item::Fill { x, y, w, h, argb } => {
                 let x0 = round_px(*x);
                 let y0 = round_px(sub(*y, dy));
@@ -263,4 +490,5 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
             }
         }
     }
+    c.clip(base);
 }
