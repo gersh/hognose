@@ -27,19 +27,17 @@
 
 #![never_panics]
 
-use css::{Sheet, sheet_sources};
-use html::{Dom, Tag, parse};
+use html::Dom;
 use layout::dump::page_text;
 use layout::layout_all;
-use net::{Failure, Fetched, describe};
+use loader::{
+    Doc, Fetcher, Form, Next, SCRIPT_FUEL, send_with, base_url, elapsed, fetch, image_sources, navigation, no_pictures, now_ns,
+    parse_fetched, pump, push_number, save_cookies, script_sources, sheets_of, uses_of, fetch_pictures,
+};
+use net::{Fetched, describe};
 use std::io::{Read, Write};
 use ui::{Action, Session};
-use tokenizer::normalize_newlines;
-use web::encoding::decode;
-use web::url::{Url, lowercase, serialize};
-
-/// The most style sheets fetched for a page.
-const MAX_SHEETS: usize = 32;
+use web::url::{Url, serialize};
 
 #[partial]
 #[unconfined]
@@ -157,7 +155,7 @@ fn main() -> u8 {
         complain(m.as_slice());
     }
     let output = page_text(&render(&fetched, &mut f, engine, true, width, ansi), ansi);
-    save_cookies(&f);
+    keep_cookies(&f);
     if std::io::stdout().write_all(output.as_slice()).is_err() {
         return 1;
     }
@@ -202,231 +200,6 @@ fn number(a: &[u8]) -> usize {
     v
 }
 
-#[total]
-fn push_number(out: &mut Vec<u8>, n: usize) {
-    let mut digits = Vec::new();
-    let mut m = n;
-    let mut budget: usize = 24;
-    while budget > 0 {
-        budget -= 1;
-        digits.push(b'0' + (m % 10) as u8);
-        m = m / 10;
-        if m == 0 {
-            break;
-        }
-    }
-    while digits.len() > 0 {
-        if let Some(d) = digits.pop() {
-            out.push(d);
-        }
-    }
-}
-
-/// Whether a content type is HTML: `text/html` or `application/xhtml+xml`, or none.
-#[total]
-fn is_html(content_type: &Option<Vec<u8>>) -> bool {
-    let Some(ct) = content_type else {
-        return true
-    };
-    let l = lowercase(ct.as_slice());
-    let s = l.as_slice();
-    (s.len() >= 9 && &s[..9] == b"text/html") || (s.len() >= 21 && &s[..21] == b"application/xhtml+xml")
-}
-
-/// Whether a content type is text that is not HTML, shown as it is.
-#[total]
-fn is_text(content_type: &Option<Vec<u8>>) -> bool {
-    let Some(ct) = content_type else {
-        return false
-    };
-    let l = lowercase(ct.as_slice());
-    let s = l.as_slice();
-    s.len() >= 5 && &s[..5] == b"text/"
-}
-
-/// A plain text document as HTML: in a `<pre>`, with `&` and `<` escaped.
-#[total]
-fn plain_html(text: &[u8]) -> Vec<u8> {
-    let mut out = b"<pre>".to_vec();
-    escape(&mut out, text);
-    out
-}
-
-/// `text` with `&` and `<` escaped for HTML.
-#[total]
-fn escape(out: &mut Vec<u8>, text: &[u8]) {
-    for &c in text {
-        if c == b'&' {
-            out.extend_from_slice(b"&amp;");
-        } else if c == b'<' {
-            out.extend_from_slice(b"&lt;");
-        } else {
-            out.push(c);
-        }
-    }
-}
-
-/// The document's base URL: the first `<base href>`'s, resolved against `url`, or `url`.
-#[total]
-fn base_url(dom: &Dom, url: &Url) -> Url {
-    let n = dom.len();
-    let mut i: usize = 0;
-    while i < n {
-        if dom.is_html(i, Tag::Base) {
-            if let Some(href) = dom.attribute(i, b"href") {
-                if let Some(b) = web::url::parse(href, Some(url)) {
-                    return b;
-                }
-            }
-        }
-        i += 1;
-    }
-    url.clone()
-}
-
-/// A fetched document, parsed: as HTML, as text in a `<pre>`, or a note that it isn't shown.
-#[derive(Drop)]
-struct Parsed {
-    dom: Dom,
-    root: usize,
-    html: bool,
-}
-
-#[partial]
-#[unconfined]
-fn parse_fetched(fetched: &Fetched) -> Parsed {
-    let ct = match &fetched.content_type {
-        Some(c) => Some(c.as_slice()),
-        None => None,
-    };
-    let text = decode(fetched.body.as_slice(), ct);
-    let html = is_html(&fetched.content_type);
-    let source = if html {
-        text
-    } else if is_text(&fetched.content_type) {
-        plain_html(text.as_slice())
-    } else {
-        let mut m = b"<p>(Not shown: ".to_vec();
-        if let Some(c) = ct {
-            escape(&mut m, c);
-        }
-        m.extend_from_slice(b")");
-        m
-    };
-    let input = normalize_newlines(source.as_slice());
-    let parsed = parse(input.as_slice());
-    Parsed { dom: parsed.dom, root: parsed.root, html }
-}
-
-/// The document's style sheets: its `<style>` elements and its linked sheets, in order.
-#[partial]
-#[unconfined]
-fn sheets_of(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher) -> Vec<Vec<u8>> {
-    let mut sheets: Vec<Vec<u8>> = Vec::new();
-    let mut fetches: usize = 0;
-    for s in sheet_sources(dom, root).as_slice() {
-        match s {
-            Sheet::Text(t) => sheets.push(t.clone()),
-            Sheet::Link(href) => {
-                if fetches < MAX_SHEETS {
-                    fetches += 1;
-                    if let Some(sheet) = fetch_sheet(href.as_slice(), base, f) {
-                        sheets.push(sheet);
-                    }
-                }
-            }
-        }
-    }
-    sheets
-}
-
-/// The most images fetched for a page.
-const MAX_IMAGES: usize = 32;
-
-/// Images fetched and decoded, by absolute URL: `urls[k]` is `pictures[k]` (empty if it could
-/// not be fetched or decoded).
-#[derive(Drop)]
-struct Pictures {
-    urls: Vec<Vec<u8>>,
-    pictures: Vec<layout::Picture>,
-}
-
-fn no_pictures() -> Pictures {
-    Pictures { urls: Vec::new(), pictures: Vec::new() }
-}
-
-/// The `<img>` elements under `root` with a `src`, and the `src` made absolute, in tree order.
-/// Those whose `width` or `height` says they are too small to draw are left out.
-#[partial]
-#[unconfined]
-fn image_sources(dom: &Dom, root: usize, base: &Url) -> Vec<(usize, Vec<u8>)> {
-    let mut out = Vec::new();
-    for &n in css::selector::tree(dom, root).order.as_slice() {
-        if !dom.is_html(n, Tag::Img) {
-            continue;
-        }
-        let small = |name: &[u8]| match layout::engine::pixels(dom, n, name) {
-            Some(v) => v < layout::picture::MIN_PIXELS,
-            None => false,
-        };
-        if small(b"width") || small(b"height") {
-            continue;
-        }
-        let Some(src) = dom.attribute(n, b"src") else {
-            continue
-        };
-        if let Some(u) = web::url::parse(src, Some(base)) {
-            out.push((n, serialize(&u, false)));
-        }
-    }
-    out
-}
-
-/// Fetches and decodes the images of `sources` not in `cache` yet, up to `MAX_IMAGES` in all.
-#[partial]
-#[unconfined]
-fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher, cache: &mut Pictures) {
-    for (_, url) in sources {
-        if cache.urls.len() >= MAX_IMAGES {
-            return;
-        }
-        if cache.urls.contains(url) {
-            continue;
-        }
-        let mut picture = layout::Picture { width: 0, height: 0, rgba: Vec::new() };
-        if let Some(u) = web::url::parse(url.as_slice(), None) {
-            let origin = net::Origin { initiator: Some(base.clone()), top_level: false };
-            if let Ok(got) = send_with(f, &u, b"GET", b"", b"", &origin) {
-                if got.status < 400 {
-                    if let Ok(im) = image::decode(got.body.as_slice()) {
-                        picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba };
-                    }
-                }
-            }
-        }
-        cache.urls.push(url.clone());
-        cache.pictures.push(picture);
-    }
-}
-
-/// Which picture in `cache` each of `sources` shows.
-#[partial]
-#[unconfined]
-fn uses_of(sources: &[(usize, Vec<u8>)], cache: &Pictures) -> Vec<(usize, usize)> {
-    let mut uses = Vec::new();
-    for (n, url) in sources {
-        let mut k: usize = 0;
-        while k < cache.urls.len() {
-            if &cache.urls[k] == url {
-                uses.push((*n, k));
-                break;
-            }
-            k += 1;
-        }
-    }
-    uses
-}
-
 /// The page's links, made absolute against `base`.
 #[partial]
 #[unconfined]
@@ -469,48 +242,6 @@ fn render(fetched: &Fetched, f: &mut Fetcher, engine: Option<&[u8]>, log: bool, 
     page
 }
 
-/// The most scripts fetched for a page.
-const MAX_SCRIPTS: usize = 64;
-/// How many WebAssembly instructions a page's scripts may take to load: about a minute.
-const SCRIPT_FUEL: u64 = 10_000_000_000;
-/// How many they may take for each thing that happens later (a click, a timer, a response):
-/// about six seconds. A script still busy after that goes on at the next.
-const SLICE_FUEL: u64 = 1_000_000_000;
-/// The most rounds of requests and responses after one thing happens.
-const MAX_ROUNDS: usize = 16;
-
-/// The page's scripts, inline ones and those fetched from their `src`.
-#[partial]
-#[unconfined]
-fn script_sources(dom: &Dom, base: &Url, f: &mut Fetcher) -> Vec<(usize, Vec<u8>)> {
-    let mut sources: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut fetches: usize = 0;
-    for s in jsdom::scripts(dom).as_slice() {
-        match &s.src {
-            Some(src) => {
-                if fetches < MAX_SCRIPTS {
-                    fetches += 1;
-                    if let Some(code) = fetch_sheet(src.as_slice(), base, f) {
-                        sources.push((s.node, code));
-                    }
-                }
-            }
-            None => sources.push((s.node, s.text.clone())),
-        }
-    }
-    sources
-}
-
-/// Now, in nanoseconds since 1970.
-#[partial]
-#[unconfined]
-fn now_ns() -> u64 {
-    match std::time::UNIX_EPOCH.try_elapsed() {
-        Ok(d) => d.as_secs().saturating_mul(1_000_000_000).saturating_add(d.subsec_nanos() as u64),
-        Err(_) => 0,
-    }
-}
-
 /// The document after its scripts ran to their end, with the timers on a virtual clock (a dump).
 #[partial]
 #[unconfined]
@@ -535,26 +266,6 @@ fn run_scripts(engine: &[u8], dom: Dom, fetched: &Fetched, f: &mut Fetcher, log:
         }
     }
     page.dom
-}
-
-/// A linked style sheet's (or script's) text, or `None` if it could not be fetched.
-#[partial]
-#[unconfined]
-fn fetch_sheet(href: &[u8], base: &Url, f: &mut Fetcher) -> Option<Vec<u8>> {
-    let url = web::url::parse(href, Some(base))?;
-    let origin = net::Origin { initiator: Some(base.clone()), top_level: false };
-    let fetched: Result<Fetched, Failure> = send_with(f, &url, b"GET", b"", b"", &origin);
-    let Ok(got) = fetched else {
-        return None
-    };
-    if got.status >= 400 {
-        return None;
-    }
-    let ct = match &got.content_type {
-        Some(c) => Some(c.as_slice()),
-        None => None,
-    };
-    Some(decode(got.body.as_slice(), ct))
 }
 
 /// Whether standard input (`fd` 0) or output (any other) is a terminal: whether it answers
@@ -656,154 +367,6 @@ fn write_out(bytes: &[u8]) {
     let _ = out.flush();
 }
 
-/// What fetching needs: the https helper's directory, the cookie jar, and the file the jar is
-/// kept in, if any.
-#[derive(Drop)]
-struct Fetcher {
-    helper: Option<Vec<u8>>,
-    jar: cookie::Jar,
-    cookie_file: Option<Vec<u8>>,
-}
-
-/// Sends a request with the fetcher's helper and cookies.
-#[partial]
-#[unconfined]
-fn send_with(f: &mut Fetcher, url: &Url, method: &[u8], content_type: &[u8], body: &[u8], origin: &net::Origin) -> Result<Fetched, Failure> {
-    let helper = match &f.helper {
-        Some(h) => Some(h.as_slice()),
-        None => None,
-    };
-    net::send(url, method, content_type, body, helper, &mut f.jar, origin)
-}
-
-/// Writes the jar's persistent cookies to the cookie file, if there is one.
-#[partial]
-#[unconfined]
-fn save_cookies(f: &Fetcher) {
-    let Some(path) = &f.cookie_file else {
-        return
-    };
-    let text = cookie::to_text(&f.jar, net::now_seconds());
-    if std::fs::write(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path.as_slice())), text.as_slice()).is_err() {
-        complain(b"browse: can't write the cookie file");
-    }
-}
-
-/// Runs the live page's scripts up to `t` ms, with the jar moved into the page meanwhile, so
-/// that `document.cookie` sees it.
-#[partial]
-#[unconfined]
-fn settle(doc: &mut Doc, f: &mut Fetcher, t: u64, fuel: u64) {
-    doc.session.page.jar = core::mem::replace(&mut f.jar, cookie::new_jar());
-    if let Some(c) = &mut doc.session.page.cookie_context {
-        c.now = net::now_seconds();
-    }
-    jsdom::settle(&mut doc.session, t, fuel);
-    f.jar = core::mem::replace(&mut doc.session.page.jar, cookie::new_jar());
-}
-
-/// A page in the pager whose scripts still run: its session, and what laying it out again needs.
-#[derive(Drop)]
-struct Doc {
-    session: jsdom::Session,
-    root: usize,
-    sheets: Vec<Vec<u8>>,
-    pictures: Pictures,
-    url: Url,
-    status: u16,
-    started: Option<std::time::Instant>,
-}
-
-/// Milliseconds since the page started.
-#[partial]
-#[unconfined]
-fn elapsed(doc: &Doc) -> u64 {
-    let Some(start) = doc.started else {
-        return 0
-    };
-    let Ok(now) = std::time::Instant::try_now() else {
-        return 0
-    };
-    let d = now.duration_since(start);
-    d.as_secs().saturating_mul(1000).saturating_add(d.subsec_millis() as u64)
-}
-
-/// Whether `a` and `b` have the same origin: scheme, host and port (any two `file:` URLs do).
-#[total]
-fn same_origin(a: &Url, b: &Url) -> bool {
-    if a.scheme != b.scheme {
-        return false;
-    }
-    if a.scheme.as_slice() == b"file" {
-        return true;
-    }
-    a.host == b.host && web::http::port_of(a) == web::http::port_of(b)
-}
-
-/// Sends the requests the page's scripts made (to its own origin only: others fail, as without
-/// CORS) and gives them the responses, then lets the scripts run, for `MAX_ROUNDS` rounds.
-#[partial]
-#[unconfined]
-fn serve(doc: &mut Doc, f: &mut Fetcher) {
-    let mut rounds: usize = 0;
-    while rounds < MAX_ROUNDS {
-        rounds += 1;
-        let requests = core::mem::take(&mut doc.session.page.requests);
-        if requests.len() == 0 {
-            break;
-        }
-        for r in requests {
-            let mut text: Vec<u8> = Vec::new();
-            let target = web::url::parse(r.url.as_slice(), None);
-            let fetched = match &target {
-                Some(u) => {
-                    if same_origin(u, &doc.url) {
-                        let origin = net::Origin { initiator: Some(doc.url.clone()), top_level: false };
-                        match send_with(f, u, r.method.as_slice(), r.content_type.as_slice(), r.body.as_slice(), &origin) {
-                            Ok(got) => Some(got),
-                            Err(_) => None,
-                        }
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            };
-            match fetched {
-                Some(got) => {
-                    push_number(&mut text, got.status as usize);
-                    text.push(0);
-                    let ct = match &got.content_type {
-                        Some(c) => c.clone(),
-                        None => Vec::new(),
-                    };
-                    text.extend_from_slice(ct.as_slice());
-                    text.push(0);
-                    text.extend_from_slice(serialize(&got.url, false).as_slice());
-                    text.push(0);
-                    let body = decode(got.body.as_slice(), if ct.len() > 0 { Some(ct.as_slice()) } else { None });
-                    text.extend_from_slice(body.as_slice());
-                }
-                None => text.extend_from_slice(b"0\0\0\0"),
-            }
-            jsdom::push_event(&mut doc.session.page, jsdom::RESPONSE, r.id, text);
-        }
-        let t = elapsed(doc);
-        settle(doc, f, t, SLICE_FUEL);
-    }
-}
-
-/// Runs the page's scripts up to now: the timers due, and the events queued.
-#[partial]
-#[unconfined]
-fn pump(doc: &mut Doc, f: &mut Fetcher) {
-    let t = elapsed(doc);
-    settle(doc, f, t, SLICE_FUEL);
-    serve(doc, f);
-    // What the scripts print goes nowhere in the pager.
-    let _ = jsdom::take_output(&mut doc.session);
-}
-
 /// The live page's layout additions.
 #[total]
 fn live_of(p: &jsdom::Page) -> layout::Live {
@@ -857,29 +420,16 @@ fn relayout(doc: &Doc, width: usize, ansi: bool) -> ui::Page {
     to_ui(&page, &doc.url, doc.status, ansi, !jsdom::ended(&doc.session))
 }
 
-/// A request to send for a page: its method, and its body's type and bytes.
-#[derive(Clone, Drop)]
-struct Form {
-    method: Vec<u8>,
-    content_type: Vec<u8>,
-    body: Vec<u8>,
-}
-
 /// Fetches `url` (with `form`, for a form's `POST`) and lays it out for the pager, running its
 /// scripts if there is an engine: then the page stays live. Or says why it could not.
 #[partial]
 #[unconfined]
 fn load(url: &Url, form: Option<&Form>, origin: &net::Origin, f: &mut Fetcher, engine: Option<&[u8]>, width: usize, ansi: bool) -> Result<(ui::Page, Option<Doc>), Vec<u8>> {
-    let got = match form {
-        Some(form) => send_with(f, url, form.method.as_slice(), form.content_type.as_slice(), form.body.as_slice(), origin),
-        None => send_with(f, url, b"GET", b"", b"", origin),
-    };
-    let fetched = match got {
+    let fetched = match fetch(url, form, origin, f) {
         Ok(g) => g,
         Err(e) => return Err(describe(&e)),
     };
     let parsed = parse_fetched(&fetched);
-    let root = parsed.root;
     let Some(e) = engine else {
         let page = render(&fetched, f, None, false, width, ansi);
         return Ok((to_ui(&page, &fetched.url, fetched.status, ansi, false), None))
@@ -888,25 +438,18 @@ fn load(url: &Url, form: Option<&Form>, origin: &net::Origin, f: &mut Fetcher, e
         let page = render(&fetched, f, None, false, width, ansi);
         return Ok((to_ui(&page, &fetched.url, fetched.status, ansi, false), None));
     }
-    let base = base_url(&parsed.dom, &fetched.url);
-    let sources = script_sources(&parsed.dom, &base, f);
-    let address = serialize(&fetched.url, false);
-    let mut page = jsdom::new_page(parsed.dom);
-    page.cookie_context = Some(cookie::context(&fetched.url, false, true, true, net::now_seconds()));
-    let session = jsdom::open(e, page, address.as_slice(), sources, now_ns());
-    let mut doc = Doc { session, root, sheets: Vec::new(), pictures: no_pictures(), url: fetched.url.clone(), status: fetched.status, started: std::time::Instant::try_now().ok() };
-    settle(&mut doc, f, 0, SCRIPT_FUEL);
-    serve(&mut doc, f);
-    let _ = jsdom::take_output(&mut doc.session);
-    let base = base_url(&doc.session.page.dom, &fetched.url);
-    doc.sheets = sheets_of(&doc.session.page.dom, root, &base, f);
-    if ansi {
-        let sources = image_sources(&doc.session.page.dom, root, &base);
-        fetch_pictures(sources.as_slice(), &base, f, &mut doc.pictures);
-    }
-    doc.session.page.changed = false;
+    let doc = loader::open(&fetched, parsed, f, e, ansi);
     let page = relayout(&doc, width, ansi);
     Ok((page, Some(doc)))
+}
+
+/// Writes the cookie file, saying so if it can't.
+#[partial]
+#[unconfined]
+fn keep_cookies(f: &Fetcher) {
+    if !save_cookies(f) {
+        complain(b"browse: can't write the cookie file");
+    }
 }
 
 /// Waits for standard input to have something to read, for at most `ms` milliseconds. Says
@@ -925,32 +468,6 @@ fn input_ready(ms: u64) -> bool {
 #[unconfined]
 fn sleep_ms(ms: u64) {
     let _ = std::thread::try_sleep(std::time::Duration::from_millis(ms));
-}
-
-/// What a step of the pager should do with the page it shows.
-#[derive(Clone, Drop)]
-enum Next {
-    Stay,
-    /// Show a new page: `url`, fetched with `form` if there is one.
-    Go(Url, Option<Form>),
-}
-
-/// After the scripts ran: where they asked to go, if anywhere. A fragment of this same page is a
-/// move within it, which `interactive` does itself.
-#[partial]
-#[unconfined]
-fn navigation(doc: &mut Doc) -> Next {
-    let Some(n) = core::mem::take(&mut doc.session.page.navigation) else {
-        return Next::Stay
-    };
-    let Some(url) = web::url::parse(n.url.as_slice(), Some(&doc.url)) else {
-        return Next::Stay
-    };
-    if n.method.as_slice() == b"GET" {
-        Next::Go(url, None)
-    } else {
-        Next::Go(url, Some(Form { method: n.method.clone(), content_type: n.content_type.clone(), body: n.body.clone() }))
-    }
 }
 
 /// The pager.
@@ -1099,7 +616,7 @@ fn interactive(start: &Url, f: &mut Fetcher, engine: Option<&[u8]>, width: Optio
         }
     }
     write_out(b"\n");
-    save_cookies(f);
+    keep_cookies(f);
     0
 }
 
@@ -1127,7 +644,7 @@ fn go(session: &mut Session, doc: &mut Option<Doc>, doc_at: &mut usize, url: &Ur
     write_out(m.as_slice());
     let origin = net::Origin { initiator: from, top_level: true };
     let loaded = load(url, form, &origin, f, engine, width, ansi);
-    save_cookies(f);
+    keep_cookies(f);
     match loaded {
         Ok((p, d)) => {
             if session.at < session.pages.len() {
