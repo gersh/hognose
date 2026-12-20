@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Drives `gui`, the graphical browser, over VNC with the Python RFB client in rfb.py, against a
+local site: clicks, typing, scrolling, the bar's buttons, live scripts and their timers.
+
+    python3 tests/run_gui_tests.py [--show DIR] [-k NAME] [--vncdo PATH]
+
+Each case connects (or keeps the connection), acts, asks for an incremental update and checks
+the pixels it gets (pages paint known colours at known places) and what the site was asked
+for. After every update the client's framebuffer, built from incremental updates (CopyRect
+for scrolls, ZRLE or Raw for the rest), must equal a full update of the same moment: so the
+damage the server finds and the copies it sends are checked on every step. With --show, each
+step's frame is saved as a PNG.
+"""
+import argparse, http.server, os, struct, subprocess, sys, threading, time, urllib.parse, zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rfb
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GUI = os.path.join(ROOT, 'bazel-bin/gui/gui')
+ENGINE = os.path.join(ROOT, 'jsdom/engine/engine.wasm')
+W, H, BAR = 640, 480, 36
+
+RED, GREEN, BLUE, WHITE = 0xff0000, 0x00aa00, 0x0000ff, 0xffffff
+
+def block(color, h=50, id=None):
+    i = f" id={id}" if id else ''
+    return f"<div{i} style='height:{h}px; background:{color}'></div>"
+
+def png(w, h, rgb):
+    """A w × h PNG of one colour."""
+    raw = b''.join(b'\0' + bytes(rgb) * w for _ in range(h))
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+
+STYLE = "<style>body{margin:0; font-family:'DejaVu Sans'} input,select,button,textarea{font-family:'DejaVu Sans'}</style>"
+SITE = {
+    '/red.html': STYLE + block('#ff0000') + "<p><a id=go href=green.html style='font-size:30px'>green</a>",
+    '/green.html': STYLE + block('#00aa00') + "<p><a href=red.html>red</a>",
+    '/blue.html': STYLE + block('#0000ff'),
+    '/long.html': STYLE + block('#ff0000', 400) + block('#00aa00', 400) + block('#0000ff', 400)
+        + "<p><a href=#bottom style='font-size:30px'>down</a>" + block('#ffffff', 300) + "<h1 id=bottom>bottom</h1>" + block('#00aa00', 600),
+    '/jump.html': STYLE + "<p><a href=#far style='font-size:30px'>far</a>" + block('#ffffff', 900) + block('#0000ff', 100, id='far')
+        + block('#ffffff', 900),
+    '/form.html': STYLE + """<form action=/echo>
+<p><input name=q value=old style='width:300px; font-size:20px'>
+<p><label><input type=checkbox name=all style='width:30px; height:30px'> all</label>
+<p><select name=sort style='font-size:20px'><option>new<option>top<option>old</select>
+<p><button style='font-size:20px'>Search</button></form>""",
+    '/post.html': STYLE + """<form action=/echo method=post>
+<p><input name=who style='width:300px; font-size:20px'>
+<p><textarea name=note rows=3 cols=30></textarea>
+<p><input type=submit value=Send style='font-size:20px'></form>""",
+    '/live.html': STYLE + block('#ff0000', 50, id='box') + """<p><button id=b style='font-size:30px'>Blue</button>
+<script>b.onclick = () => { document.getElementById('box').style.background = '#0000ff'; };</script>""",
+    '/timer.html': STYLE + block('#ff0000', 50, id='box') + """<script>
+setTimeout(() => { document.getElementById('box').style.background = '#00aa00'; }, 400);</script>""",
+    '/fetch.html': STYLE + block('#ff0000', 50, id='box') + """<p><button id=b style='font-size:30px'>Load</button>
+<script>b.onclick = async () => { const r = await fetch('/color'); const c = await r.text();
+document.getElementById('box').style.background = c; };</script>""",
+    '/keys.html': STYLE + block('#ff0000', 50, id='box') + """<p><input id=i style='font-size:20px'>
+<script>i.addEventListener('input', () => { if (i.value === 'go') document.getElementById('box').style.background = '#00aa00'; });</script>""",
+    '/navigate.html': STYLE + """<p><button id=b style='font-size:30px'>Away</button>
+<script>b.onclick = () => { location.href = '/blue.html'; };</script>""",
+    '/image.html': STYLE + "<img src=/square.png width=80 height=40>",
+}
+FILES = {'/square.png': (png(8, 4, (0, 0xaa, 0)), 'image/png'), '/color': (b'#00aa00', 'text/plain')}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    log = []
+    def reply(self, body, ctype='text/html'):
+        self.send_response(200 if body is not None else 404)
+        self.send_header('Content-Type', ctype)
+        body = body if body is not None else b'<p>not found'
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        Handler.log.append(('GET', self.path, ''))
+        path, _, query = self.path.partition('?')
+        if path == '/echo':
+            self.reply(f"{STYLE}{block('#0000ff')}<p>{query}".encode())
+        elif path in FILES:
+            self.reply(*FILES[path])
+        else:
+            page = SITE.get(path)
+            self.reply(page.encode() if page else None)
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', '0'))
+        body = self.rfile.read(n).decode()
+        Handler.log.append(('POST', self.path, body))
+        self.reply(f"{STYLE}{block('#00aa00')}<p>posted".encode())
+    def log_message(self, *a):
+        pass
+
+class Gui:
+    """A running gui, and a client of it."""
+    def __init__(self, url, args=(), env=None, port=None):
+        self.port = port or free_port()
+        cmd = [GUI, '--listen', f'127.0.0.1:{self.port}', '--size', f'{W}x{H}', *args]
+        if url:
+            cmd.append(url)
+        self.p = subprocess.Popen(cmd, cwd=ROOT, stderr=subprocess.PIPE, env=env)
+        line = b''
+        for _ in range(50):
+            line = self.p.stderr.readline()
+            if b'listening' in line or not line:
+                break
+        if b'listening' not in line:
+            raise RuntimeError(f'gui did not start: {line!r}')
+        self.c = None
+    def connect(self, password=None, encodings=(16, 1, 0), fmt=None):
+        self.c = rfb.socket_client('127.0.0.1', self.port, timeout=20)
+        self.c.handshake(password)
+        if fmt:
+            self.c.set_format(fmt)
+        self.c.set_encodings(list(encodings))
+        self.c.request(False)
+        self.c.message()
+        return self.c
+    def close(self):
+        if self.c:
+            self.c.sock.close()
+        self.p.kill()
+        self.p.wait()
+
+def free_port():
+    import socket
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+SHOW = None
+STEP = [0]
+
+def update(c, name=''):
+    """Asks for what changed, and checks that it adds up to the full frame. Returns the update's
+    encodings."""
+    c.request(True)
+    kind, rects = c.message()
+    assert kind == 'update', kind
+    built = list(c.fb)
+    c.request(False)
+    c.message()
+    if c.fb != built:
+        bad = sum(1 for a, b in zip(c.fb, built) if a != b)
+        raise AssertionError(f'the incremental frame differs from the full one in {bad} pixels')
+    if SHOW:
+        from PIL import Image
+        im = Image.new('RGB', (c.width, c.height))
+        im.putdata([((q >> 16) & 255, (q >> 8) & 255, q & 255) for q in (rfb.to_rgb(c.fmt, v) for v in c.fb)])
+        STEP[0] += 1
+        im.save(os.path.join(SHOW, f'{STEP[0]:03d}-{name}.png'))
+    return [r[4] if isinstance(r, tuple) and len(r) > 4 else r for r in rects]
+
+def at(c, x, y):
+    return rfb.to_rgb(c.fmt, c.fb[y * c.width + x])
+
+def near(a, b, tol=8):
+    return all(abs(((a >> s) & 255) - ((b >> s) & 255)) <= tol for s in (0, 8, 16))
+
+def expect(c, x, y, color, what):
+    got = at(c, x, y)
+    assert near(got, color), f'{what}: pixel {x},{y} is #{got:06x}, not #{color:06x}'
+
+def no_update(c, wait=0.6):
+    """Asks for an update and checks that none comes: nothing changed."""
+    c.request(True)
+    c.sock.settimeout(wait)
+    try:
+        m = c.message()
+    except (TimeoutError, OSError):
+        c.sock.settimeout(20)
+        return
+    raise AssertionError(f'an update came though nothing changed: {m[0]}')
+
+def requested(path_start, method='GET'):
+    return [l for l in Handler.log if l[0] == method and l[1].startswith(path_start)]
+
+# The cases. Each gets the site's base URL and returns nothing, or raises.
+
+def case_first_frame(base):
+    g = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        assert (c.width, c.height) == (W, H)
+        assert c.name == b'Hognose'
+        expect(c, 2, 2, 0xf1f3f4, 'the bar')
+        expect(c, 100, BAR + 20, RED, 'the red block')
+        update_none = no_update(c)
+    finally:
+        g.close()
+
+def case_link_back_forward_reload(base):
+    g = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        c.click(30, BAR + 50 + 16 + 15)
+        update(c, 'green')
+        expect(c, 100, BAR + 20, GREEN, 'after the link')
+        assert requested('/green.html'), 'the link was not fetched'
+        c.click(18, 18)
+        update(c, 'back')
+        expect(c, 100, BAR + 20, RED, 'after back')
+        c.click(50, 18)
+        update(c, 'forward')
+        expect(c, 100, BAR + 20, GREEN, 'after forward')
+        before = len(requested('/green.html'))
+        c.click(82, 18)
+        time.sleep(0.2)
+        assert len(requested('/green.html')) == before + 1, 'reload did not fetch again'
+        # Alt+Left is back too.
+        c.key(0xffe9, True); c.tap(0xff51); c.key(0xffe9, False)
+        update(c, 'alt-left')
+        expect(c, 100, BAR + 20, RED, 'after Alt+Left')
+    finally:
+        g.close()
+
+def case_still_link(base):
+    """Without scripts, a link is followed by the browser itself."""
+    g = Gui(base + '/red.html', ['--no-js'])
+    try:
+        c = g.connect()
+        c.click(30, BAR + 50 + 16 + 15)
+        update(c, 'green')
+        expect(c, 100, BAR + 20, GREEN, 'after the link')
+    finally:
+        g.close()
+
+def case_scroll(base):
+    g = Gui(base + '/long.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 10, RED, 'the top')
+        for _ in range(9):
+            c.pointer(300, 300, 16); c.pointer(300, 300, 0)
+        kinds = update(c, 'wheel')
+        assert 1 in kinds, f'no CopyRect for a scroll: {kinds}'
+        expect(c, 100, BAR + 10, GREEN, 'after the wheel (432 px)')
+        c.tap(0xff56)  # Page Down
+        update(c, 'pagedown')
+        expect(c, 100, BAR + 10, BLUE, 'after Page Down')
+        c.tap(0xff50)  # Home
+        update(c, 'home')
+        expect(c, 100, BAR + 10, RED, 'after Home')
+        c.tap(0xff57)  # End
+        update(c, 'end')
+        expect(c, 100, H - 5, GREEN, 'after End')
+        no_update(c)
+        c.tap(0xff54)  # Down at the bottom: nothing moves
+        no_update(c)
+    finally:
+        g.close()
+
+def case_fragment(base):
+    g = Gui(base + '/jump.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        before = len(requested('/jump.html'))
+        c.click(20, BAR + 16 + 15)
+        update(c, 'fragment')
+        expect(c, 100, BAR + 10, BLUE, 'after the fragment link')
+        assert len(requested('/jump.html')) == before, 'a fragment link fetched the page again'
+    finally:
+        g.close()
+
+def case_form_get(base):
+    g = Gui(base + '/form.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        y = BAR + 20 + 14
+        c.click(100, y)
+        for _ in range(3):
+            c.tap(0xff08)
+        for ch in b'new words':
+            c.tap(ch)
+        update(c, 'typed')
+        c.click(15, BAR + 70 + 15)   # the checkbox
+        update(c, 'checked')
+        c.click(30, BAR + 70 + 50 + 14)   # the select: its list opens
+        update(c, 'list')
+        c.click(30, BAR + 70 + 50 + 30 + 20 + 10)   # its second option
+        update(c, 'picked')
+        c.click(40, 210)   # Search
+        update(c, 'sent')
+        got = requested('/echo?')
+        assert got, 'the form was not sent'
+        q = urllib.parse.parse_qs(got[-1][1].partition('?')[2])
+        assert q == {'q': ['new words'], 'all': ['on'], 'sort': ['top']}, q
+        expect(c, 100, BAR + 20, BLUE, 'the result')
+    finally:
+        g.close()
+
+def case_enter_submits(base):
+    g = Gui(base + '/form.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        c.click(100, BAR + 20 + 14)
+        c.tap(ord('x'))
+        c.tap(0xff0d)
+        update(c, 'entered')
+        got = requested('/echo?')
+        assert got and 'q=oldx' in got[-1][1], got[-1:]
+    finally:
+        g.close()
+
+def case_form_post(base):
+    g = Gui(base + '/post.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        c.click(100, BAR + 20 + 14)
+        for ch in b'me':
+            c.tap(ch)
+        c.tap(0xff09)   # Tab: the textarea
+        for k in [ord('a'), 0xff0d, ord('b')]:
+            c.tap(k)
+        update(c, 'typed')
+        c.tap(0xff09)   # Tab: Send; Enter clicks it
+        c.tap(0xff0d)
+        update(c, 'posted')
+        got = requested('/echo', 'POST')
+        assert got, 'nothing was posted'
+        assert urllib.parse.parse_qs(got[-1][2]) == {'who': ['me'], 'note': ['a\r\nb']}, got[-1]
+        expect(c, 100, BAR + 20, GREEN, 'the result')
+    finally:
+        g.close()
+
+def case_live_click(base):
+    g = Gui(base + '/live.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 20, RED, 'before the click')
+        c.click(40, BAR + 50 + 16 + 18)
+        update(c, 'clicked')
+        expect(c, 100, BAR + 20, BLUE, 'after the click')
+    finally:
+        g.close()
+
+def case_timer(base):
+    """A timer fires with no input: the update the client asked for comes when it does."""
+    g = Gui(base + '/timer.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        start = time.time()
+        update(c, 'timer')
+        took = time.time() - start
+        expect(c, 100, BAR + 20, GREEN, 'after the timer')
+        assert took < 5, f'the timer took {took:.1f}s'
+    finally:
+        g.close()
+
+def case_fetch(base):
+    g = Gui(base + '/fetch.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        c.click(40, BAR + 50 + 16 + 18)
+        update(c, 'fetched')
+        expect(c, 100, BAR + 20, GREEN, 'after the fetch')
+        assert requested('/color')
+    finally:
+        g.close()
+
+def case_input_event(base):
+    g = Gui(base + '/keys.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        c.click(60, BAR + 50 + 16 + 14)
+        c.tap(ord('g'))
+        update(c, 'g')
+        expect(c, 100, BAR + 20, RED, 'after g')
+        c.tap(ord('o'))
+        update(c, 'go')
+        expect(c, 100, BAR + 20, GREEN, 'after go: the input event ran')
+    finally:
+        g.close()
+
+def case_script_navigates(base):
+    g = Gui(base + '/navigate.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        c.click(40, BAR + 16 + 18)
+        update(c, 'away')
+        expect(c, 100, BAR + 20, BLUE, 'after the script navigated')
+        c.click(18, 18)
+        update(c, 'back')
+        assert not near(at(c, 100, BAR + 20), BLUE), 'back did not leave the page'
+    finally:
+        g.close()
+
+def case_address_bar(base):
+    g = Gui(None, ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        c.click(300, 18)
+        for ch in (base + '/green.html').encode():
+            c.tap(ch)
+        update(c, 'typing')
+        c.tap(0xff0d)
+        update(c, 'went')
+        expect(c, 100, BAR + 20, GREEN, 'the typed address')
+        # Ctrl+L, a few keys, Escape: the address is the page's again, and nothing is fetched.
+        before = len(Handler.log)
+        c.key(0xffe3, True); c.tap(ord('l')); c.key(0xffe3, False)
+        for ch in b'nowhere':
+            c.tap(ch)
+        update(c, 'ctrl-l')
+        c.tap(0xff1b)
+        update(c, 'escape')
+        assert len(Handler.log) == before
+        # The address again, from the keyboard: a host and path without the scheme.
+        c.key(0xffe3, True); c.tap(ord('l')); c.key(0xffe3, False)
+        for ch in (base.replace('http://', '') + '/blue.html').encode():
+            c.tap(ch)
+        c.tap(0xff0d)
+        update(c, 'no-scheme')
+        expect(c, 100, BAR + 20, BLUE, 'a host and path')
+    finally:
+        g.close()
+
+def case_image(base):
+    g = Gui(base + '/image.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 40, BAR + 20, GREEN, 'the image')
+        assert requested('/square.png')
+    finally:
+        g.close()
+
+def case_error_page(base):
+    g = Gui('http://127.0.0.1:1/', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 2, 2, 0xf1f3f4, 'the bar')
+        c.click(300, 18)
+        for ch in (base + '/red.html').encode():
+            c.tap(ch)
+        c.tap(0xff0d)
+        update(c, 'recovered')
+        expect(c, 100, BAR + 20, RED, 'a page after the error')
+    finally:
+        g.close()
+
+def case_formats(base):
+    """16-bit and 8-bit colour, big-endian, Raw only: the same picture."""
+    g = Gui(base + '/live.html', ['--engine', ENGINE])
+    try:
+        for fmt, enc in [(dict(bpp=16, depth=16, big=1, true=1, rmax=31, gmax=63, bmax=31, rs=11, gs=5, bs=0), (0,)),
+                         (dict(bpp=8, depth=8, big=0, true=1, rmax=7, gmax=7, bmax=3, rs=0, gs=3, bs=6), (16, 0)),
+                         (dict(bpp=32, depth=24, big=1, true=1, rmax=255, gmax=255, bmax=255, rs=0, gs=8, bs=16), (1, 0))]:
+            c = g.connect(fmt=None, encodings=enc)
+            c.set_format(fmt)
+            c.fmt = fmt
+            c.request(False)
+            c.message()
+            expect(c, 100, BAR + 20, RED, f'{fmt["bpp"]}-bit')
+            c.sock.close()
+    finally:
+        g.close()
+
+def case_clients_in_turn(base):
+    """The window outlives a client: the next one sees the page the last one left."""
+    g = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        c.click(30, BAR + 50 + 16 + 15)
+        update(c, 'green')
+        c.sock.close()
+        c = g.connect()
+        expect(c, 100, BAR + 20, GREEN, 'the second client')
+        # A client that sends junk is dropped; the next is served.
+        c.sock.sendall(bytes([99]) * 20)
+        time.sleep(0.2)
+        c.sock.close()
+        c = g.connect()
+        expect(c, 100, BAR + 20, GREEN, 'after a client sent junk')
+    finally:
+        g.close()
+
+def case_password(base):
+    env = dict(os.environ, HOGNOSE_VNC_PASSWORD='sesame')
+    g = Gui(base + '/red.html', ['--engine', ENGINE], env=env)
+    try:
+        try:
+            g.connect(password=b'wrong')
+            raise AssertionError('a wrong password was let in')
+        except rfb.Refused:
+            pass
+        c = g.connect(password=b'sesame')
+        assert c.security == 2
+        expect(c, 100, BAR + 20, RED, 'with the password')
+    finally:
+        g.close()
+
+VNCDO = None
+
+def case_vncdotool(base):
+    """Another client, vncdotool (--vncdo PATH): it connects, clicks a link and captures."""
+    if not VNCDO:
+        print('      (skipped: no --vncdo)')
+        return
+    import tempfile
+    from PIL import Image
+    g = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        out = os.path.join(tempfile.mkdtemp(), 'shot.png')
+        subprocess.run([VNCDO, '-s', f'127.0.0.1::{g.port}', 'move', '30', str(BAR + 50 + 16 + 15), 'click', '1',
+                        'pause', '0.5', 'capture', out], check=True, timeout=60)
+        im = Image.open(out).convert('RGB')
+        assert im.size == (W, H), im.size
+        px = im.getpixel((100, BAR + 20))
+        assert near((px[0] << 16) | (px[1] << 8) | px[2], GREEN), f'vncdotool saw {px} after the link'
+    finally:
+        g.close()
+
+CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith('case_')]
+
+def main():
+    global SHOW
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--show')
+    ap.add_argument('-k')
+    ap.add_argument('--vncdo', help='vncdotool\'s vncdo, for a case with another client')
+    a = ap.parse_args()
+    global VNCDO
+    VNCDO = a.vncdo
+    if a.show:
+        SHOW = a.show
+        os.makedirs(SHOW, exist_ok=True)
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{server.server_address[1]}'
+    passed = 0
+    run = [(n, f) for n, f in CASES if not a.k or a.k in n]
+    for name, f in run:
+        t = time.time()
+        try:
+            f(base)
+            passed += 1
+            print(f'pass  {name}  ({time.time() - t:.1f}s)')
+        except Exception as e:
+            print(f'FAIL  {name}: {type(e).__name__}: {e}')
+    print(f'{passed}/{len(run)} GUI session tests passed')
+    sys.exit(0 if passed == len(run) else 1)
+
+if __name__ == '__main__':
+    main()

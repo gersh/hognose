@@ -4,14 +4,17 @@ The GUI's layout: a styled document laid out at a viewport width, in 1/64 pixels
 layout units are, then a display list painted on a `raster::Canvas`. The crate is `#![total]`.
 
 ```
-layout(&Doc { dom, styles, visuals, fonts, pictures, width, height }, root) -> Layout
+layout(&Doc { dom, styles, visuals, fonts, pictures, controls, focus, width, height }, root) -> Layout
 paint::display_list(&doc, &layout) -> Vec<Item>         // fills, text runs, pictures
 paint::paint(items, canvas, fonts, caches, bitmaps, scroll)
+control::hit(&doc, &layout, x, y) -> Option<usize>      // the element under a pixel
 ```
 
 `styles` come from the `css` crate's cascade, `visuals` from the `visual` crate (colors, font
 sizes and families, margins, borders, padding, widths, `line-height`, `vertical-align`),
-`fonts` are the six DejaVu faces, and `pictures` the intrinsic sizes of the page's images.
+`fonts` are the six DejaVu faces, `pictures` the intrinsic sizes of the page's images,
+`controls` the form controls' live values (a page's scripts', or what was typed) and `focus` the
+control with the keyboard.
 
 ## What it lays out
 
@@ -35,6 +38,32 @@ sizes and families, margins, borders, padding, widths, `line-height`, `vertical-
   border shading as Chromium computes it, underline and line-through, and scrolling the painted
   viewport.
 
+## Form controls
+
+`control.rt` lays out and paints `<input>` (text, password, search, email, number and the like,
+checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<textarea>` and
+`<select>` as atoms on lines, sized as Chromium sizes them with its default style sheet:
+
+- a text field's width from `size` (20) and the font's average character width and bounding box,
+  as Chromium measures them (exact at whole-pixel sizes);
+- checkboxes and radio buttons 13×13 with their margins; buttons from their label; a select from
+  its widest option plus the arrow; a textarea from `cols` and `rows` in the monospace face;
+- baselines where Chromium puts them (a text field's in its middle, a checkbox's at its bottom).
+
+They are painted with their values: the text (a password as bullets, a placeholder in gray), a
+caret in the focused field, checked boxes and radio buttons, a select's option and arrow, a
+textarea's lines, and Chromium's flat 1 px borders.
+
+## Hit testing
+
+`control::hit` finds the element under a pixel as `document.elementFromPoint` does: the last box
+painted that overlaps the pixel's square, with table cells taking half the border spacing
+around them and list items their marker; then the deepest inline element there. Outside every
+box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 4th pixel of the
+hand-written pages and 20 random documents: 98.0% of 780,000 points agree. The points that
+don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
+markers' and table cells'.
+
 Not done: floats, positioning, `overflow`, `direction` and writing modes, `text-indent`,
 `letter-spacing`, justification, hyphenation, row spans, fixed table layout, italic faces
 (the six faces are regular and bold of DejaVu Sans, Serif and Sans Mono), and text shaping
@@ -46,9 +75,10 @@ Totality: no panic, no overflow, no index out of bounds, and termination, whatev
 and its styles hold. Huge, negative and percentage lengths are clamped to ±2^36 1/64 pixels, and
 every loop has a measure.
 
-Five planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (two are in `visual`):
+Six planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (two are in `visual`):
 an inline atom's box placed without checking it exists, line breaking that stops moving on after
-a forced break, and border shading that divides by a zero channel are all refused.
+a forced break, border shading that divides by a zero channel, and a textarea's lines split one
+byte past its value are all refused.
 
 Not proved: that the layout is CSS's. The tests check that.
 
@@ -59,8 +89,8 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 6 hand-written pages (block margins, inline formatting, lists, tables, images) at 800 and
-    360 px wide: 12/12 page layouts, 436/436 elements;
+  - 7 hand-written pages (block margins, inline formatting, lists, tables, images, form
+    controls) at 800 and 360 px wide: 14/14 page layouts, 512/512 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly

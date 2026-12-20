@@ -115,3 +115,34 @@ written in Rattle and proved. Phases end with a check-in, as before.
   glyph made long monospace lines overflow), and `paint` keeps a glyph cache per face.
 - Not done: floats, positioning, `overflow`, italic faces, justification, row spans, fixed
   table layout. Not yet in a window: that is G3.
+
+**G3, the browser over VNC (done).**
+- `vnc`: the server side of RFB 3.3, 3.7 and 3.8: the handshake with no security or VNC
+  Authentication (DES), the client's messages buffered until whole and bounded, and updates in
+  Raw, CopyRect and ZRLE in any true-colour pixel format. Total, whatever a client sends.
+- `vncdump` plays a session from a script, and `tests/rfb.py` is a client written from RFC 6143:
+  901 cases with `--fuzz 600` (versions × passwords, 9 pixel formats × 4 encoding sets, refusals,
+  random scripts and junk), all passing.
+- `loader`: the page machinery (fetching, scripts, sheets, images) moved out of `browse`, so both
+  browsers share it. Every `browse` suite passes after the move.
+- `boxes` gained form controls (text fields, checkboxes, radio buttons, buttons, selects and
+  textareas, sized and painted as Chromium does, with live values and a caret) and hit testing
+  (`elementFromPoint`: 98.0% of 780,000 points agree with Chromium). The forms page joins the
+  hand-written ones: 14/14 layouts and 512/512 elements within 1 px; random documents unchanged.
+- `jsdom` gained two events for a graphical browser's typing: a keystroke's new value (an
+  `input` event, no submission) and Enter in a field (the form is sent).
+- `shell`: keysyms, editing a field's text, the bar (back, forward, reload, the address), and
+  the bands of rows that differ between two frames. Total.
+- `gui`: the browser. A bar and the page, clicks on links, buttons and controls, a select's
+  option list, typing, Tab, scrolling by wheel and keys, `#fragment` links, history, reload, the
+  address bar, live scripts with their timers running between events, and updates of only what
+  changed, with CopyRect for scrolls. `#![never_panics]`.
+- `tests/run_gui_tests.py` drives it over a socket: 20 sessions against a loopback site, checking
+  pixels and the site's requests, and that every incremental frame equals a full one. One case
+  uses vncdotool, an independent client.
+- 6 planted bugs (2 in `vnc`, 2 in `shell`, 1 in `boxes`, 1 in `gui`), all refused.
+- Docker: the image builds `gui` too, and `docker run -p 127.0.0.1:5900:5900 hognose gui URL`
+  starts it. Untested: there's no Docker daemon where this was written, and macOS Screen Sharing
+  hasn't been tried.
+- Not done: more than one viewer at a time, resizing, moving the caret within a field, copying
+  out, `fieldset`/`legend` layout. A slow page freezes the window while it loads.

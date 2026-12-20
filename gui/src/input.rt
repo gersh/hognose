@@ -1,0 +1,590 @@
+//! What the viewer's keys and pointer do.
+
+use boxes::control::{Control, Widget, hit, options, text_content, widget};
+use boxes::paint::{Bitmap, Item, display_list, paint};
+use boxes::{Doc as Boxes, Layout, Picture, layout};
+use font::{Cache, Font};
+use boxes::text::Advances;
+use html::Dom;
+use loader::{Doc, Fetcher, Form, Next, Pictures};
+use raster::Canvas;
+use shell::{BAR, Bar, Key, Part, key_of};
+use web::url::{Url, serialize};
+use crate::page::*;
+use crate::{STEP, ROW, run_scripts, start_url};
+
+pub const SHIFT: u8 = 1;
+pub const CONTROL: u8 = 2;
+pub const ALT: u8 = 4;
+pub const META: u8 = 8;
+
+#[partial]
+#[unconfined]
+pub fn key(b: &mut Browser, down: bool, sym: u32) {
+    let k = key_of(sym);
+    let bit = match k {
+        Key::Shift => SHIFT,
+        Key::Control => CONTROL,
+        Key::Alt => ALT,
+        Key::Meta => META,
+        _ => 0,
+    };
+    if bit != 0 {
+        if down {
+            b.modifiers |= bit;
+        } else {
+            b.modifiers &= !bit;
+        }
+        return;
+    }
+    if !down {
+        return;
+    }
+    let command = b.modifiers & (CONTROL | META) != 0;
+    let alt = b.modifiers & ALT != 0;
+    // The browser's own keys first.
+    match k {
+        Key::Char(c) if command && (c == 0x6c || c == 0x4c) => {
+            // Ctrl-L: the address, all selected.
+            b.bar.editing = true;
+            b.bar.selected = true;
+            blur(b);
+            return;
+        }
+        Key::Char(c) if command && (c == 0x72 || c == 0x52) => {
+            reload(b);
+            return;
+        }
+        Key::Reload => {
+            reload(b);
+            return;
+        }
+        Key::Left if alt => {
+            back(b);
+            return;
+        }
+        Key::Right if alt => {
+            forward(b);
+            return;
+        }
+        Key::Char(c) if command && (c == 0x5b) => {
+            back(b);
+            return;
+        }
+        Key::Char(c) if command && (c == 0x5d) => {
+            forward(b);
+            return;
+        }
+        _ => {}
+    }
+    if command {
+        return;
+    }
+    if b.popup.is_some() {
+        popup_key(b, k);
+        return;
+    }
+    if b.bar.editing {
+        address_key(b, k);
+        return;
+    }
+    if b.page.focus != usize::MAX {
+        field_key(b, k);
+        return;
+    }
+    match k {
+        Key::Up => scroll_by(b, -STEP),
+        Key::Down => scroll_by(b, STEP),
+        Key::PageUp => scroll_by(b, 0i64.saturating_sub(page_step(b))),
+        Key::PageDown => scroll_by(b, page_step(b)),
+        Key::Char(0x20) => {
+            let page = page_step(b);
+            scroll_by(b, if b.modifiers & SHIFT != 0 { 0i64.saturating_sub(page) } else { page });
+        }
+        Key::Home => scroll_by(b, -(1 << 40)),
+        Key::End => scroll_by(b, 1 << 40),
+        Key::Backspace => back(b),
+        _ => {}
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn scroll_by(b: &mut Browser, d: i64) {
+    b.page.scroll = b.page.scroll.saturating_add(d);
+    clamp(b);
+}
+
+#[partial]
+#[unconfined]
+pub fn address_key(b: &mut Browser, k: Key) {
+    match k {
+        Key::Char(c) => {
+            if b.bar.selected {
+                b.bar.address.clear();
+                b.bar.selected = false;
+            }
+            shell::push_char(&mut b.bar.address, c);
+        }
+        Key::Backspace => {
+            if b.bar.selected {
+                b.bar.address.clear();
+                b.bar.selected = false;
+            } else {
+                shell::pop_char(&mut b.bar.address);
+            }
+        }
+        Key::Enter => {
+            let text = b.bar.address.clone();
+            if let Some(u) = start_url(trim(text.as_slice())) {
+                go(b, u, None, &net::by_user(), true);
+            }
+        }
+        Key::Escape => {
+            b.bar.editing = false;
+            b.bar.selected = false;
+            b.bar.address = match &b.page.url {
+                Some(u) => serialize(u, false),
+                None => Vec::new(),
+            };
+        }
+        Key::Left | Key::Right | Key::Home | Key::End => b.bar.selected = false,
+        _ => {}
+    }
+}
+
+#[total]
+pub fn trim(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut z = s.len();
+    while a < z && s[a] <= b' ' {
+        a += 1;
+    }
+    while z > a && s[z - 1] <= b' ' {
+        z -= 1;
+    }
+    &s[a..z]
+}
+
+/// A key for the control with the keyboard.
+#[partial]
+#[unconfined]
+pub fn field_key(b: &mut Browser, k: Key) {
+    let n = b.page.focus;
+    let kind = widget_of(b, n);
+    let typed = match kind {
+        Some(Widget::Field) | Some(Widget::Password) | Some(Widget::Area) => true,
+        _ => false,
+    };
+    match k {
+        Key::Escape => {
+            blur(b);
+            return;
+        }
+        Key::Tab => {
+            next_control(b);
+            return;
+        }
+        _ => {}
+    }
+    if !typed {
+        // A checkbox, radio button, button or select: space or Enter clicks it.
+        match k {
+            Key::Char(0x20) | Key::Enter => activate(b, n),
+            _ => {}
+        }
+        return;
+    }
+    let mut value = value_of(b, n);
+    match k {
+        Key::Char(c) => shell::push_char(&mut value, c),
+        Key::Backspace => shell::pop_char(&mut value),
+        Key::Enter => {
+            if kind == Some(Widget::Area) {
+                value.push(b'\n');
+            } else {
+                enter(b, n);
+                return;
+            }
+        }
+        _ => return,
+    }
+    set_value(b, n, value);
+}
+
+#[partial]
+#[unconfined]
+pub fn widget_of(b: &Browser, n: usize) -> Option<Widget> {
+    let a = b.page.arranged.as_ref()?;
+    let d = boxes_of(b, a);
+    widget(&d, n)
+}
+
+#[partial]
+#[unconfined]
+pub fn boxes_of<'a>(b: &'a Browser, a: &'a Arranged) -> Boxes<'a> {
+    Boxes {
+        dom: dom_of(&b.page),
+        styles: a.styles.as_slice(),
+        visuals: a.visuals.as_slice(),
+        fonts: b.fonts.as_slice(),
+        pictures: a.pictures.as_slice(),
+        controls: a.controls.as_slice(),
+        focus: b.page.focus,
+        width: b.width.min(4096) as i64,
+        height: view_height(b),
+    }
+}
+
+/// A control's value as it shows now.
+#[partial]
+#[unconfined]
+pub fn value_of(b: &Browser, n: usize) -> Vec<u8> {
+    let Some(a) = &b.page.arranged else {
+        return Vec::new()
+    };
+    let d = boxes_of(b, a);
+    boxes::control::state(&d, n).0
+}
+
+/// Types `value` into control `n`: the page's scripts hear of it if it is live.
+#[partial]
+#[unconfined]
+pub fn set_value(b: &mut Browser, n: usize, value: Vec<u8>) {
+    let live = match &mut b.page.source {
+        Source::Live(d) => {
+            jsdom::push_event(&mut d.session.page, jsdom::EDIT, n, value.clone());
+            true
+        }
+        Source::Still(_) => false,
+    };
+    if live {
+        run_scripts(b);
+        // The scripts keep the value; until they report it, show it as typed.
+        arrange(b);
+    } else {
+        remember(&mut b.page.typed, n, value, 0);
+        arrange(b);
+    }
+}
+
+#[total]
+pub fn remember(typed: &mut Vec<Control>, n: usize, value: Vec<u8>, checked: u8) {
+    let mut k: usize = 0;
+    while k < typed.len() {
+        if typed[k].node == n {
+            typed[k].value = value;
+            typed[k].checked = checked;
+            return;
+        }
+        k += 1;
+    }
+    typed.push(Control { node: n, value, checked });
+}
+
+/// Enter in a field: the page's form is sent (by its scripts, which know the form).
+#[partial]
+#[unconfined]
+pub fn enter(b: &mut Browser, n: usize) {
+    let live = match &mut b.page.source {
+        Source::Live(d) => {
+            jsdom::push_event(&mut d.session.page, jsdom::ENTER, n, Vec::new());
+            true
+        }
+        Source::Still(_) => false,
+    };
+    if live {
+        run_scripts(b);
+    }
+}
+
+/// Takes the keyboard from the page's control.
+#[partial]
+#[unconfined]
+pub fn blur(b: &mut Browser) {
+    if b.page.focus != usize::MAX {
+        b.page.focus = usize::MAX;
+        arrange(b);
+    }
+}
+
+/// Moves the keyboard to the next control in the document.
+#[partial]
+#[unconfined]
+pub fn next_control(b: &mut Browser) {
+    let from = b.page.focus;
+    let total = dom_of(&b.page).len();
+    let mut n = if from == usize::MAX { 0 } else { from.saturating_add(1) };
+    while n < total {
+        if widget_of(b, n).is_some() {
+            b.page.focus = n;
+            arrange(b);
+            return;
+        }
+        n += 1;
+    }
+    blur(b);
+}
+
+#[partial]
+#[unconfined]
+pub fn popup_key(b: &mut Browser, k: Key) {
+    let Some(p) = &mut b.popup else {
+        return
+    };
+    match k {
+        Key::Up => p.lit = p.lit.saturating_sub(1),
+        Key::Down => {
+            if p.lit.saturating_add(1) < p.options.len() {
+                p.lit += 1;
+            }
+        }
+        Key::Enter | Key::Char(0x20) => {
+            let lit = p.lit;
+            pick(b, lit);
+        }
+        Key::Escape => b.popup = None,
+        _ => {}
+    }
+}
+
+/// Picks option `k` of the open list.
+#[partial]
+#[unconfined]
+pub fn pick(b: &mut Browser, k: usize) {
+    let Some(p) = core::mem::take(&mut b.popup) else {
+        return
+    };
+    if let Some(t) = p.options.get(k) {
+        set_value(b, p.select, t.clone());
+    }
+}
+
+/// A cut text from the client: typed into the field with the keyboard.
+#[partial]
+#[unconfined]
+pub fn paste(b: &mut Browser, text: &[u8]) {
+    // RFB's cut text is Latin-1.
+    let mut s: Vec<u8> = Vec::new();
+    for &c in text {
+        if c >= 0x20 && c != 0x7f {
+            shell::push_char(&mut s, c as u32);
+        }
+    }
+    if b.bar.editing {
+        if b.bar.selected {
+            b.bar.address.clear();
+            b.bar.selected = false;
+        }
+        b.bar.address.extend_from_slice(s.as_slice());
+    } else if b.page.focus != usize::MAX {
+        let n = b.page.focus;
+        match widget_of(b, n) {
+            Some(Widget::Field) | Some(Widget::Password) | Some(Widget::Area) => {
+                let mut v = value_of(b, n);
+                v.extend_from_slice(s.as_slice());
+                set_value(b, n, v);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
+    let pressed = buttons & !b.buttons;
+    b.buttons = buttons;
+    // The wheel: buttons 4 and 5 (bits 3 and 4).
+    if pressed & 8 != 0 {
+        scroll_by(b, -STEP);
+    }
+    if pressed & 16 != 0 {
+        scroll_by(b, STEP);
+    }
+    if pressed & 1 == 0 {
+        return;
+    }
+    if y < BAR as i64 {
+        b.popup = None;
+        match shell::part_at(x, y, b.width.min(4096) as i64) {
+            Part::Back => back(b),
+            Part::Forward => forward(b),
+            Part::Reload => reload(b),
+            Part::Address => {
+                if !b.bar.editing {
+                    b.bar.editing = true;
+                    b.bar.selected = true;
+                    blur(b);
+                } else {
+                    b.bar.selected = false;
+                }
+            }
+            Part::Nothing => {}
+        }
+        return;
+    }
+    if b.bar.editing {
+        b.bar.editing = false;
+        b.bar.selected = false;
+        b.bar.address = match &b.page.url {
+            Some(u) => serialize(u, false),
+            None => Vec::new(),
+        };
+    }
+    let px = x;
+    let py = y.saturating_sub(BAR as i64).saturating_add(b.page.scroll);
+    // A click in the open list picks an option; anywhere else closes it.
+    if let Some(p) = &b.popup {
+        let inside = px >= p.x && px < p.x.saturating_add(p.w.max(60)) && py > p.y;
+        let row = py.saturating_sub(p.y).saturating_sub(1) / ROW;
+        if inside && row >= 0 && (row as usize) < p.options.len() {
+            pick(b, row as usize);
+        } else {
+            b.popup = None;
+        }
+        return;
+    }
+    let target = match &b.page.arranged {
+        Some(a) => {
+            let d = boxes_of(b, a);
+            hit(&d, &a.layout, px.saturating_mul(64), py.saturating_mul(64))
+        }
+        None => None,
+    };
+    let Some(n) = target else {
+        blur(b);
+        return
+    };
+    match widget_of(b, n) {
+        Some(Widget::Field) | Some(Widget::Password) | Some(Widget::Area) => {
+            if b.page.focus != n {
+                b.page.focus = n;
+                arrange(b);
+            }
+            click(b, n);
+        }
+        Some(Widget::Select) => {
+            b.page.focus = n;
+            arrange(b);
+            open_list(b, n);
+        }
+        Some(_) => {
+            b.page.focus = n;
+            arrange(b);
+            activate(b, n);
+        }
+        None => {
+            blur(b);
+            click(b, n);
+        }
+    }
+}
+
+/// Opens control `n`'s option list, under it.
+#[partial]
+#[unconfined]
+pub fn open_list(b: &mut Browser, n: usize) {
+    let Some(a) = &b.page.arranged else {
+        return
+    };
+    let d = boxes_of(b, a);
+    let mut texts: Vec<Vec<u8>> = Vec::new();
+    for o in options(&d, n) {
+        texts.push(text_content(&d, o));
+    }
+    let current = boxes::control::state(&d, n).0;
+    let mut place: Option<(i64, i64, i64)> = None;
+    for bx in a.layout.boxes.as_slice() {
+        if bx.node == n && place.is_none() {
+            place = Some((bx.x / 64, bx.y.saturating_add(bx.h) / 64, bx.w / 64));
+        }
+    }
+    let Some((x, y, w)) = place else {
+        return
+    };
+    let mut lit: usize = 0;
+    let mut k: usize = 0;
+    while k < texts.len() {
+        if texts[k] == current {
+            lit = k;
+        }
+        k += 1;
+    }
+    b.popup = Some(Popup { select: n, options: texts, lit, x, y, w });
+}
+
+/// A click on a checkbox, radio button or button.
+#[partial]
+#[unconfined]
+pub fn activate(b: &mut Browser, n: usize) {
+    if let Some(Widget::Select) = widget_of(b, n) {
+        open_list(b, n);
+        return;
+    }
+    let still = match &b.page.source {
+        Source::Still(_) => true,
+        Source::Live(_) => false,
+    };
+    if still {
+        // Without scripts, a checkbox still checks (a form is not sent: that is the scripts').
+        if let Some(Widget::Check) = widget_of(b, n) {
+            let on = match &b.page.arranged {
+                Some(a) => {
+                    let d = boxes_of(b, a);
+                    boxes::control::state(&d, n).1
+                }
+                None => false,
+            };
+            remember(&mut b.page.typed, n, Vec::new(), if on { 1 } else { 2 });
+            arrange(b);
+        }
+        return;
+    }
+    click(b, n);
+}
+
+/// A click on node `n`: to the page's scripts if it is live (they follow links and send forms),
+/// else the link it is in, if any.
+#[partial]
+#[unconfined]
+pub fn click(b: &mut Browser, n: usize) {
+    let live = match &mut b.page.source {
+        Source::Live(d) => {
+            jsdom::push_event(&mut d.session.page, jsdom::CLICK, n, Vec::new());
+            true
+        }
+        Source::Still(_) => false,
+    };
+    if live {
+        run_scripts(b);
+        return;
+    }
+    let dom = dom_of(&b.page);
+    let mut m = n;
+    let mut href: Option<Vec<u8>> = None;
+    let mut budget: usize = 4096;
+    while budget > 0 && href.is_none() {
+        budget -= 1;
+        if dom.is_html(m, html::Tag::A) {
+            if let Some(h) = dom.attribute(m, b"href") {
+                href = Some(h.to_vec());
+            }
+        }
+        match dom.parent(m) {
+            Some(p) => m = p,
+            None => break,
+        }
+    }
+    let Some(h) = href else {
+        return
+    };
+    let Some(here) = &b.page.url else {
+        return
+    };
+    let base = loader::base_url(dom, here);
+    let origin = net::Origin { initiator: Some(here.clone()), top_level: true };
+    if let Some(u) = web::url::parse(h.as_slice(), Some(&base)) {
+        go(b, u, None, &origin, true);
+    }
+}

@@ -1,0 +1,423 @@
+//! The page shown: loading it, laying it out, drawing the window, and the history.
+
+use boxes::control::{Control, Widget, hit, options, text_content, widget};
+use boxes::paint::{Bitmap, Item, display_list, paint};
+use boxes::{Doc as Boxes, Layout, Picture, layout};
+use font::{Cache, Font};
+use boxes::text::Advances;
+use html::Dom;
+use loader::{Doc, Fetcher, Form, Next, Pictures};
+use raster::Canvas;
+use shell::{BAR, Bar, Key, Part, key_of};
+use web::url::{Url, serialize};
+use crate::{ROW, STEP, keep_cookies};
+
+/// Where a page came from, for going back to it.
+#[derive(Clone, Drop)]
+pub struct Entry {
+    pub url: Url,
+    pub form: Option<Form>,
+    pub scroll: i64,
+}
+
+/// A page's document: a live one, whose scripts run, or a still one.
+#[derive(Drop)]
+pub enum Source {
+    Live(Doc),
+    Still(Dom),
+}
+
+/// What laying a page out made, for painting it and for finding what a click hits.
+#[derive(Drop)]
+pub struct Arranged {
+    pub styles: Vec<css::cascade::Style>,
+    pub visuals: Vec<visual::Visual>,
+    pub pictures: Vec<Picture>,
+    pub bitmaps: Vec<Bitmap>,
+    pub controls: Vec<Control>,
+    pub layout: Layout,
+    pub items: Vec<Item>,
+}
+
+/// The page shown.
+#[derive(Drop)]
+pub struct Page {
+    pub source: Source,
+    pub root: usize,
+    pub sheets: Vec<Vec<u8>>,
+    pub images: Pictures,
+    pub url: Option<Url>,
+    /// The controls' values typed into a still page (a live one's are its scripts').
+    pub typed: Vec<Control>,
+    /// The control with the keyboard, or `usize::MAX`.
+    pub focus: usize,
+    pub scroll: i64,
+    pub arranged: Option<Arranged>,
+}
+
+/// A select's options, open over the page: the select, the options, which is lit, and where
+/// the list is (page pixels).
+#[derive(Drop)]
+pub struct Popup {
+    pub select: usize,
+    pub options: Vec<Vec<u8>>,
+    pub lit: usize,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+}
+
+#[derive(Drop)]
+pub struct Browser {
+    pub f: Fetcher,
+    pub engine: Option<Vec<u8>>,
+    pub fonts: Vec<Font>,
+    pub caches: Vec<Cache>,
+    pub adv: Advances,
+    pub width: usize,
+    pub height: usize,
+    pub history: Vec<Entry>,
+    pub at: usize,
+    pub page: Page,
+    pub bar: Bar,
+    /// Bit 0 Shift, 1 Control, 2 Alt, 3 Meta.
+    pub modifiers: u8,
+    pub buttons: u8,
+    pub popup: Option<Popup>,
+}
+
+#[partial]
+#[unconfined]
+pub fn still(html: &[u8], url: Option<Url>) -> Page {
+    let parsed = html::parse(html);
+    let dom = parsed.dom;
+    let root = root_of(&dom);
+    Page { source: Source::Still(dom), root, sheets: Vec::new(), images: loader::no_pictures(), url, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None }
+}
+
+#[partial]
+#[unconfined]
+pub fn blank() -> Page {
+    still(b"<!DOCTYPE html><title>Hognose</title><body style='font-family: DejaVu Sans; color: #5f6368; text-align: center; padding-top: 120px'><p>Type an address above.</p>", None)
+}
+
+#[total]
+pub fn root_of(dom: &Dom) -> usize {
+    for &c in dom.children(0) {
+        if dom.element(c).is_some() {
+            return c;
+        }
+    }
+    0
+}
+
+#[partial]
+#[unconfined]
+pub fn dom_of(p: &Page) -> &Dom {
+    match &p.source {
+        Source::Live(d) => &d.session.page.dom,
+        Source::Still(dom) => dom,
+    }
+}
+
+/// The view's height: the window's, less the bar.
+#[total]
+pub fn view_height(b: &Browser) -> i64 {
+    let h = b.height.min(4096) as i64;
+    if h > BAR as i64 + 1 { h - BAR as i64 } else { 1 }
+}
+
+/// A page of scrolling: the view, less a step, so that a line stays in sight.
+#[total]
+pub fn page_step(b: &Browser) -> i64 {
+    view_height(b).max(STEP).min(4096) - STEP / 2
+}
+
+/// Fetches and opens `url` (with `form`, a form's request) as the page shown. With `push`, it
+/// is a new step in the history; else the history's present one again.
+#[partial]
+#[unconfined]
+pub fn go(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Origin, push: bool) {
+    // A link to a fragment of this same page moves within it.
+    if form.is_none() && url.fragment.is_some() {
+        if let Some(here) = &b.page.url {
+            if serialize(here, true) == serialize(&url, true) {
+                let scroll = anchor(&b.page, &url);
+                b.page.url = Some(url.clone());
+                if let Some(s) = scroll {
+                    b.page.scroll = s;
+                    clamp(b);
+                }
+                b.bar.address = serialize(&url, false);
+                b.bar.editing = false;
+                return;
+            }
+        }
+    }
+    let scroll_now = b.page.scroll;
+    if b.at < b.history.len() {
+        b.history[b.at].scroll = scroll_now;
+    }
+    let mut page = match open(b, &url, form.as_ref(), origin) {
+        Ok(p) => p,
+        Err(message) => {
+            let mut html = b"<!DOCTYPE html><body style='font-family: DejaVu Sans; padding: 40px'><h2>Can't open this page</h2><p>".to_vec();
+            loader::escape(&mut html, serialize(&url, false).as_slice());
+            html.extend_from_slice(b"</p><p style='color: #5f6368'>");
+            loader::escape(&mut html, message.as_slice());
+            still(html.as_slice(), Some(url.clone()))
+        }
+    };
+    let shown = match &page.url {
+        Some(u) => u.clone(),
+        None => url.clone(),
+    };
+    if push {
+        b.history.truncate(b.at.saturating_add(1).min(b.history.len()));
+        b.history.push(Entry { url: shown.clone(), form, scroll: 0 });
+        b.at = b.history.len() - 1;
+    } else if b.at < b.history.len() {
+        page.scroll = b.history[b.at].scroll;
+    }
+    b.page = page;
+    b.popup = None;
+    b.bar.address = serialize(&shown, false);
+    b.bar.editing = false;
+    b.bar.selected = false;
+    arrange(b);
+    if push && shown.fragment.is_some() {
+        if let Some(s) = anchor(&b.page, &shown) {
+            b.page.scroll = s;
+        }
+    }
+    clamp(b);
+    keep_cookies(&b.f);
+}
+
+#[partial]
+#[unconfined]
+pub fn open(b: &mut Browser, url: &Url, form: Option<&Form>, origin: &net::Origin) -> Result<Page, Vec<u8>> {
+    let fetched = match loader::fetch(url, form, origin, &mut b.f) {
+        Ok(g) => g,
+        Err(e) => return Err(net::describe(&e)),
+    };
+    let parsed = loader::parse_fetched(&fetched);
+    let root = parsed.root;
+    let address = Some(fetched.url.clone());
+    if let Some(e) = &b.engine {
+        if parsed.html {
+            let doc = loader::open(&fetched, parsed, &mut b.f, e.as_slice(), true);
+            let sheets = doc.sheets.clone();
+            return Ok(Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None });
+        }
+    }
+    let base = loader::base_url(&parsed.dom, &fetched.url);
+    let sheets = loader::sheets_of(&parsed.dom, root, &base, &mut b.f);
+    let mut images = loader::no_pictures();
+    let sources = loader::image_sources(&parsed.dom, root, &base);
+    loader::fetch_pictures(sources.as_slice(), &base, &mut b.f, &mut images);
+    Ok(Page { source: Source::Still(parsed.dom), root, sheets, images, url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None })
+}
+
+/// Where the element a URL's fragment names starts, in page pixels.
+#[partial]
+#[unconfined]
+pub fn anchor(p: &Page, url: &Url) -> Option<i64> {
+    let Some(frag) = &url.fragment else {
+        return None
+    };
+    let dom = dom_of(p);
+    let name = web::url::percent_decode(frag.as_slice());
+    if name.len() == 0 {
+        return Some(0);
+    }
+    let mut target: Option<usize> = None;
+    let mut n: usize = 0;
+    while n < dom.len() && target.is_none() {
+        if dom.element(n).is_some() {
+            if dom.attribute(n, b"id") == Some(name.as_slice()) || (dom.is_html(n, html::Tag::A) && dom.attribute(n, b"name") == Some(name.as_slice())) {
+                target = Some(n);
+            }
+        }
+        n += 1;
+    }
+    let t = target?;
+    let a = p.arranged.as_ref()?;
+    for bx in a.layout.boxes.as_slice() {
+        if bx.node == t {
+            return Some(bx.y / 64);
+        }
+    }
+    for s in a.layout.spans.as_slice() {
+        if s.node == t {
+            return Some(s.y / 64);
+        }
+    }
+    None
+}
+
+/// Lays the page out again: its styles, its images, its controls' values.
+#[partial]
+#[unconfined]
+pub fn arrange(b: &mut Browser) {
+    let w = b.width.min(4096) as i64;
+    let vh = view_height(b);
+    // A live page's scripts may have added images: fetch the new ones.
+    if let Source::Live(d) = &b.page.source {
+        if let Some(u) = &b.page.url {
+            let base = loader::base_url(&d.session.page.dom, u);
+            let sources = loader::image_sources(&d.session.page.dom, b.page.root, &base);
+            loader::fetch_pictures(sources.as_slice(), &base, &mut b.f, &mut b.page.images);
+        }
+    }
+    let p = &b.page;
+    let dom = dom_of(p);
+    // The document's element: what `boxes` lays out (scripts may have replaced it).
+    let root = root_of(dom);
+    let styles = css::cascade::compute(dom, root, p.sheets.as_slice());
+    let visuals = visual::compute(dom, root, p.sheets.as_slice(), w, vh);
+    let mut pictures: Vec<Picture> = Vec::new();
+    let mut bitmaps: Vec<Bitmap> = Vec::new();
+    if let Some(u) = &p.url {
+        let base = loader::base_url(dom, u);
+        let sources = loader::image_sources(dom, root, &base);
+        for (node, k) in loader::uses_of(sources.as_slice(), &p.images) {
+            if let Some(im) = p.images.pictures.get(k) {
+                if im.width > 0 && im.height > 0 {
+                    pictures.push(Picture { node, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64 });
+                    bitmaps.push(Bitmap { node, width: im.width, height: im.height, rgba: im.rgba.clone() });
+                }
+            }
+        }
+    }
+    let controls: Vec<Control> = match &p.source {
+        Source::Live(d) => {
+            let mut v = Vec::new();
+            for c in d.session.page.controls.as_slice() {
+                v.push(Control { node: c.node, value: c.value.clone(), checked: c.checked });
+            }
+            v
+        }
+        Source::Still(_) => p.typed.clone(),
+    };
+    let d = Boxes {
+        dom,
+        styles: styles.as_slice(),
+        visuals: visuals.as_slice(),
+        fonts: b.fonts.as_slice(),
+        pictures: pictures.as_slice(),
+        controls: controls.as_slice(),
+        focus: p.focus,
+        width: w,
+        height: vh,
+    };
+    let l = layout(&d, root);
+    let items = display_list(&d, &l, root);
+    let a = Arranged { styles, visuals, pictures, bitmaps, controls, layout: l, items };
+    b.page.arranged = Some(a);
+}
+
+/// Keeps the page's scroll within it.
+#[partial]
+#[unconfined]
+pub fn clamp(b: &mut Browser) {
+    let tall = match &b.page.arranged {
+        Some(a) => a.layout.height / 64,
+        None => 0,
+    };
+    b.page.scroll = shell::clamp_scroll(b.page.scroll, tall, view_height(b));
+}
+
+/// Paints the window: the page, the option list if one is open, and the bar over the top.
+#[partial]
+#[unconfined]
+pub fn draw(b: &mut Browser) -> Vec<u32> {
+    let w = b.width;
+    let h = b.height;
+    let background = match &b.page.arranged {
+        Some(a) => a.layout.canvas & 0xffffff,
+        None => 0xffffff,
+    };
+    let Some(mut c) = Canvas::new(w, h, background) else {
+        return Vec::new()
+    };
+    let scroll = b.page.scroll.saturating_sub(BAR as i64);
+    if let Some(a) = &b.page.arranged {
+        paint(a.items.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, a.bitmaps.as_slice(), scroll);
+    }
+    if let Some(p) = &b.popup {
+        let items = list_items(p);
+        paint(items.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], scroll);
+    }
+    b.bar.can_back = b.at > 0;
+    b.bar.can_forward = b.at.saturating_add(1) < b.history.len();
+    if b.caches.len() == 0 {
+        b.caches.push(Cache::new());
+    }
+    if let Some(cache) = b.caches.get_mut(0) {
+        shell::draw(&mut c, b.fonts.as_slice(), cache, &mut b.adv, &b.bar);
+    }
+    c.pixels().to_vec()
+}
+
+/// The open option list's display list: a gray edge, a white inside, a row for each option,
+/// the lit one blue.
+#[total]
+pub fn list_items(p: &Popup) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    let rows = p.options.len().min(1000) as i64;
+    let x = p.x.max(-(1 << 30)).min(1 << 30) * 64;
+    let y = p.y.max(-(1 << 30)).min(1 << 30) * 64;
+    let wd = p.w.max(60).min(1 << 20) * 64;
+    items.push(Item::Fill { x, y, w: wd, h: (rows * ROW + 2) * 64, argb: 0xff767676 });
+    items.push(Item::Fill { x: x + 64, y: y + 64, w: wd - 128, h: rows * ROW * 64, argb: 0xffffffff });
+    let mut k: usize = 0;
+    while k < p.options.len() && k < 1000 {
+        let top = y + 64 + (k as i64) * ROW * 64;
+        let lit = k == p.lit;
+        if lit {
+            items.push(Item::Fill { x: x + 64, y: top, w: wd - 128, h: ROW * 64, argb: 0xff1a73e8 });
+        }
+        items.push(Item::Text { x: x + 5 * 64, y: top + 15 * 64, face: 0, size: 13 * 64, argb: if lit { 0xffffffff } else { 0xff000000 }, text: p.options[k].clone() });
+        k += 1;
+    }
+    items
+}
+
+
+#[partial]
+#[unconfined]
+pub fn reload(b: &mut Browser) {
+    if b.at < b.history.len() {
+        let e = b.history[b.at].clone();
+        let scroll = b.page.scroll;
+        b.history[b.at].scroll = scroll;
+        go(b, e.url, e.form, &net::by_user(), false);
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn back(b: &mut Browser) {
+    if b.at > 0 && b.at <= b.history.len() {
+        let scroll = b.page.scroll;
+        if b.at < b.history.len() {
+            b.history[b.at].scroll = scroll;
+        }
+        b.at -= 1;
+        let e = b.history[b.at].clone();
+        go(b, e.url, e.form, &net::by_user(), false);
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn forward(b: &mut Browser) {
+    if b.at.saturating_add(1) < b.history.len() {
+        let scroll = b.page.scroll;
+        b.history[b.at].scroll = scroll;
+        b.at += 1;
+        let e = b.history[b.at].clone();
+        go(b, e.url, e.form, &net::by_user(), false);
+    }
+}

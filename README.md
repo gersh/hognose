@@ -10,6 +10,10 @@ proved-safe code: HTML, CSS, layout, URLs (with international domain names), HTT
 decoding. The proofs rule out out-of-bounds access, overflow and panics on every input, and for
 most crates they also prove that every loop ends.
 
+And now a **graphical browser**, `gui`, shown over VNC: it lays pages out in pixels with real
+fonts, draws images and form controls, and takes clicks, typing and scrolling from any VNC
+viewer, with the page's scripts running. See [The graphical browser](#the-graphical-browser).
+
 There's a lot left to build, and **I need help: pull requests are welcome**. See
 [What's next](#whats-next) and [Contributing](#contributing).
 
@@ -58,15 +62,17 @@ whose build fails unless the proofs check.
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
 | Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does) | `image` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused); 30,000 fuzzed files |
 | Images in the pager with `--ansi`: half-block cells in 24-bit color, sized from `width`/`height` | `layout`, `browse` | total (scaling and drawing) | 16 loopback cases read back cell by cell |
-| Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the GUI, not yet used by the browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
+| Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
 | Painting: a framebuffer with clipped, alpha-blended fills, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
-| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, borders and backgrounds, painted on the canvas (for the GUI, not yet in a window) | `boxes` | total | every element's box against Chromium within 1 px: 6 hand-written pages at two widths 12/12, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them |
+| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, form controls, borders and backgrounds, painted on the canvas; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 7 hand-written pages at two widths 14/14, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 780,000 points, 98.0% agree |
+| VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
+| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 20 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite, and the prover refuses all 55.
+planted on purpose to check that the proofs bite, and the prover refuses all 61.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
@@ -176,6 +182,23 @@ change the page. Scripts can send requests back to the page's own site.
 bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm file://$PWD/jsdom/tests/pages/todo.html
 ```
 
+### The graphical browser
+
+`gui` lays pages out in pixels and shows them over VNC, so any VNC viewer is its window:
+
+```bash
+cd ~/hognose && bazel build -c opt //gui
+bazel-bin/gui/gui https://example.com/
+```
+
+Then connect a viewer to `localhost:5900` (on a Mac, Finder's Go, Connect to Server,
+`vnc://localhost:5900`; Screen Sharing asks for a password, so start `gui` with
+`HOGNOSE_VNC_PASSWORD` set). Click links and buttons, type into fields, scroll with the wheel or
+the keys; the bar has back, forward, reload and the address. Scripts run unless you say
+`--no-js`. [gui/README.md](gui/README.md) has the keys and options.
+
+![The graphical browser showing a page of form controls](docs/gui.png)
+
 ### Docker
 
 The [Dockerfile](Dockerfile) does all of the above in a container: Ubuntu 24.04, Bazelisk, rustup,
@@ -203,12 +226,20 @@ container** and hours of time. In Docker Desktop, the memory limit is under Sett
   stops with an illegal-instruction error, that's why, and a Linux cloud VM is the way out.
   Expect it to take much longer than on a native machine.
 
+For the graphical browser, publish its port and give it a password (macOS's Screen Sharing asks
+for one), then connect to `vnc://localhost:5900` (on a Mac: Finder, Go, Connect to Server):
+
+```bash
+docker run --rm -p 127.0.0.1:5900:5900 -e HOGNOSE_VNC_PASSWORD=pick-one hognose gui https://example.com/
+```
+
 What has been tested, on x86-64 Linux:
 - every step before `./bootstrap.sh`;
 - the `bazel build //browse` step, with a compiler built outside the container;
 - the image fetching an https page.
 
-The full build (with a 32 GiB bootstrap) has not been run in a container yet.
+The full build (with a 32 GiB bootstrap) has not been run in a container yet, nor has the
+`gui` command in one (`gui` itself is tested outside Docker, with two VNC clients).
 
 ## What's next
 
@@ -229,7 +260,10 @@ help.
   - cookies, [`cookie`](cookie/README.md), so scripts and forms can log in.
 
   Next: requests to other sites, with CORS; keyboard events and focus; and a faster interpreter.
-- **Images**, with decoders proved not to crash, drawn as terminal graphics.
+- **A graphical browser**, planned in [GUI_PLAN.md](GUI_PLAN.md). Done so far: images in the
+  pager (I1, I2); fonts and painting (G1); layout in pixels (G2); and the browser over VNC, with
+  form controls, clicks, typing and scripts (G3). Next: an X11 window (G4), then floats,
+  positioning, zoom, find and `:hover` (G5).
 - **Forms without scripts**: with `--js` forms can be filled in and sent; without it they are
   only shown.
 - **More of the web**: a CSS box model (margins, widths, floats), `rowspan`, more encodings
@@ -493,8 +527,12 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |
 | `font/`, `glyphdump/` | The TrueType reader and rasterizer, and a CLI that prints metrics and glyph bitmaps |
 | `raster/`, `paint/` | The framebuffer and painting, and a CLI that runs a drawing script and prints a PPM |
-| `visual/`, `boxes/`, `boxdump/` | CSS box properties, pixel layout and its display list, and a CLI that prints every element's box or paints the page |
+| `visual/`, `boxes/`, `boxdump/` | CSS box properties, pixel layout and its display list, form controls and hit testing, and a CLI that prints every element's box, paints the page or says what is under a point |
+| `vnc/`, `vncdump/` | The RFB (VNC) server protocol, and a CLI that plays a session from a script |
+| `loader/` | Loading a page, its scripts, sheets and images: shared by both browsers |
+| `shell/`, `gui/` | The graphical browser's bar, keys and frame differences, and the browser itself |
 | `third_party/dejavu/` | The DejaVu fonts, the GUI's defaults (Bitstream Vera license; DejaVu's changes are public domain) |
+| `docs/` | The README's screenshot |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |
 | `tools/` | The entity-table generator |

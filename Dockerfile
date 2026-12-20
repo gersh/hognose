@@ -3,6 +3,7 @@
 #
 #     docker build --platform linux/amd64 -t hognose .
 #     docker run --rm -it hognose https://news.ycombinator.com/
+#     docker run --rm -p 127.0.0.1:5900:5900 -e HOGNOSE_VNC_PASSWORD=pick-one hognose gui https://example.com/
 #
 # Rattle needs x86-64 Linux with AVX2, and building its compiler needs 32 GiB of memory and takes
 # hours; see "Docker" in README.md, which covers Macs.
@@ -40,15 +41,22 @@ RUN cd rattle/rattle && ./bootstrap.sh \
 COPY . /src/hognose
 WORKDIR /src/hognose
 # Bazel's cache is dropped in the same step, so the layer stays small.
-RUN bazel build //browse && cp bazel-bin/browse/browse /browse \
+RUN bazel build -c opt //browse //gui && cp bazel-bin/browse/browse /browse && cp bazel-bin/gui/gui /gui \
  && bazel shutdown && rm -rf /root/.cache/bazel
 
-# The browser is one static binary; curl is for the https helper.
+# The browsers are static binaries; curl is for the https helper. The page engine (JavaScript)
+# and the fonts are data files beside them.
 FROM --platform=linux/amd64 ubuntu:24.04
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /browse /usr/local/bin/browse
+COPY --from=build /gui /usr/local/bin/gui
+COPY jsdom/engine/engine.wasm /usr/local/share/hognose/engine.wasm
+COPY third_party/dejavu /usr/local/share/hognose/fonts
+ENV HOGNOSE_ENGINE=/usr/local/share/hognose/engine.wasm
+# The graphical browser's VNC port (`gui`).
+EXPOSE 5900
 COPY tools/https-helper.sh /usr/local/bin/https-helper.sh
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV TERM=xterm-256color

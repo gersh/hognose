@@ -1,0 +1,367 @@
+//! The graphical browser's own parts, apart from the page: what a key means, editing a field's
+//! text, the bar at the top (back, forward, reload and the address), and what changed between
+//! two frames. All of it is pure, and proved total: the `gui` binary does the sockets and the
+//! pages.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use boxes::text::{Advances, width};
+use font::{Cache, Font};
+use raster::text::text;
+use raster::{Canvas, Rect};
+
+/// What a key means to the browser.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Key {
+    /// A character to type: a Unicode scalar value.
+    Char(u32),
+    Backspace,
+    Delete,
+    Enter,
+    Tab,
+    Escape,
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Reload,
+    Shift,
+    Control,
+    Alt,
+    Meta,
+    Other,
+}
+
+/// Whether `c` is a Unicode scalar value one can type (not a control character or surrogate).
+pub fn typable(c: u32) -> bool {
+    c >= 0x20 && c != 0x7f && !(c >= 0x80 && c < 0xa0) && !(c >= 0xd800 && c < 0xe000) && c <= 0x10ffff
+}
+
+/// The meaning of X11 keysym `sym`, as RFB's KeyEvent carries it.
+pub fn key_of(sym: u32) -> Key {
+    if sym < 0x100 {
+        return if typable(sym) { Key::Char(sym) } else { Key::Other };
+    }
+    if sym >= 0x0100_0000 && sym <= 0x0110_ffff {
+        let c = sym - 0x0100_0000;
+        return if typable(c) { Key::Char(c) } else { Key::Other };
+    }
+    // The keypad's digits and signs.
+    if sym >= 0xffb0 && sym <= 0xffb9 {
+        return Key::Char(0x30 + (sym - 0xffb0));
+    }
+    match sym {
+        0xff08 => Key::Backspace,
+        0xff09 => Key::Tab,
+        0xff0d => Key::Enter,
+        0xff8d => Key::Enter,
+        0xff1b => Key::Escape,
+        0xffff => Key::Delete,
+        0xff9f => Key::Delete,
+        0xff50 => Key::Home,
+        0xff95 => Key::Home,
+        0xff51 => Key::Left,
+        0xff96 => Key::Left,
+        0xff52 => Key::Up,
+        0xff97 => Key::Up,
+        0xff53 => Key::Right,
+        0xff98 => Key::Right,
+        0xff54 => Key::Down,
+        0xff99 => Key::Down,
+        0xff55 => Key::PageUp,
+        0xff9a => Key::PageUp,
+        0xff56 => Key::PageDown,
+        0xff9b => Key::PageDown,
+        0xff57 => Key::End,
+        0xff9c => Key::End,
+        0xffc2 => Key::Reload,
+        0xff80 => Key::Char(0x20),
+        0xffaa => Key::Char(0x2a),
+        0xffab => Key::Char(0x2b),
+        0xffad => Key::Char(0x2d),
+        0xffae => Key::Char(0x2e),
+        0xffaf => Key::Char(0x2f),
+        0xffe1 => Key::Shift,
+        0xffe2 => Key::Shift,
+        0xffe3 => Key::Control,
+        0xffe4 => Key::Control,
+        0xffe7 => Key::Meta,
+        0xffe8 => Key::Meta,
+        0xffeb => Key::Meta,
+        0xffec => Key::Meta,
+        0xffe9 => Key::Alt,
+        0xffea => Key::Alt,
+        _ => Key::Other,
+    }
+}
+
+/// Appends `c` to `s` in UTF-8 (a value that isn't one, as U+FFFD).
+pub fn push_char(s: &mut Vec<u8>, c: u32) {
+    let c = if c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { 0xfffd } else { c };
+    if c < 0x80 {
+        s.push(low(c));
+    } else if c < 0x800 {
+        s.push(low(0xc0 | (c >> 6)));
+        s.push(low(0x80 | (c & 0x3f)));
+    } else if c < 0x10000 {
+        s.push(low(0xe0 | (c >> 12)));
+        s.push(low(0x80 | ((c >> 6) & 0x3f)));
+        s.push(low(0x80 | (c & 0x3f)));
+    } else {
+        s.push(low(0xf0 | ((c >> 18) & 0x07)));
+        s.push(low(0x80 | ((c >> 12) & 0x3f)));
+        s.push(low(0x80 | ((c >> 6) & 0x3f)));
+        s.push(low(0x80 | (c & 0x3f)));
+    }
+}
+
+fn low(v: u32) -> u8 {
+    (v & 0xff) as u8
+}
+
+/// Takes the last character off `s`: its continuation bytes and the byte that starts it.
+pub fn pop_char(s: &mut Vec<u8>) {
+    let mut budget: usize = 4;
+    while budget > 0 {
+        budget -= 1;
+        let Some(b) = s.pop() else {
+            return
+        };
+        if b < 0x80 || b >= 0xc0 {
+            return;
+        }
+    }
+}
+
+/// The bar's height, in pixels.
+pub const BAR: usize = 36;
+
+/// A part of the bar.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Part {
+    Back,
+    Forward,
+    Reload,
+    Address,
+    Nothing,
+}
+
+/// The buttons' left edges and their side.
+const BACK_X: i64 = 4;
+const FORWARD_X: i64 = 36;
+const RELOAD_X: i64 = 68;
+const BUTTON: i64 = 28;
+/// The address field's left edge, top and height; its right edge is `ADDRESS_RIGHT` from the
+/// window's.
+const ADDRESS_X: i64 = 104;
+const ADDRESS_RIGHT: i64 = 8;
+const FIELD_Y: i64 = 5;
+const FIELD_H: i64 = 26;
+/// The address's text: its inset, baseline and size (1/64 pixels per em).
+const INSET: i64 = 8;
+const BASELINE: i64 = 23;
+const TEXT_SIZE: i64 = 14 * 64;
+
+/// Which part of the bar the pixel at `x`, `y` is in, for a window `window` pixels wide.
+pub fn part_at(x: i64, y: i64, window: i64) -> Part {
+    if y < 0 || y >= BAR as i64 {
+        return Part::Nothing;
+    }
+    let inside = |left: i64| -> bool { x >= left && x < left.saturating_add(BUTTON) };
+    if inside(BACK_X) {
+        Part::Back
+    } else if inside(FORWARD_X) {
+        Part::Forward
+    } else if inside(RELOAD_X) {
+        Part::Reload
+    } else if x >= ADDRESS_X && x < window.saturating_sub(ADDRESS_RIGHT) {
+        Part::Address
+    } else {
+        Part::Nothing
+    }
+}
+
+/// What the bar shows.
+#[derive(Drop)]
+pub struct Bar {
+    /// The address field's text: the page's URL, or what is being typed.
+    pub address: Vec<u8>,
+    /// Whether the address field has the keyboard.
+    pub editing: bool,
+    /// Whether the text is all selected, so that typing replaces it.
+    pub selected: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
+    /// Whether a page is loading (the reload button shows a cross).
+    pub loading: bool,
+}
+
+const BACKGROUND: u32 = 0xfff1f3f4;
+const EDGE: u32 = 0xffdadce0;
+const INK: u32 = 0xff3c4043;
+const FADED: u32 = 0xffb0b4b8;
+const FOCUS: u32 = 0xff1a73e8;
+const SELECTION: u32 = 0xffc8ddf8;
+const WHITE: u32 = 0xffffffff;
+
+fn fill(c: &mut Canvas, x: i64, y: i64, w: i64, h: i64, argb: u32) {
+    c.fill(Rect { x, y, w, h }, argb);
+}
+
+/// Draws `s` centred in a button at `left`.
+fn button(c: &mut Canvas, font: &Font, cache: &mut Cache, adv: &mut Advances, fonts: &[Font], s: &[u8], left: i64, on: bool) {
+    let size: i64 = 18 * 64;
+    let w = width(fonts, adv, 0, size, s);
+    let x = left.saturating_mul(64).saturating_add((BUTTON.saturating_mul(64).saturating_sub(w)) / 2);
+    let _ = text(c, font, cache, s, x, 24, 18 * 64, if on { INK } else { FADED });
+}
+
+/// Draws the bar across the top `BAR` rows of `c`, in face 0 of `fonts`.
+pub fn draw(c: &mut Canvas, fonts: &[Font], cache: &mut Cache, adv: &mut Advances, bar: &Bar) {
+    let window = c.width().min(1 << 20) as i64;
+    fill(c, 0, 0, window, BAR as i64 - 1, BACKGROUND);
+    fill(c, 0, BAR as i64 - 1, window, 1, EDGE);
+    if fonts.len() == 0 {
+        return;
+    }
+    let font = &fonts[0];
+    // ← → ↻, or ✕ while loading.
+    button(c, font, cache, adv, fonts, b"\xe2\x86\x90", BACK_X, bar.can_back);
+    button(c, font, cache, adv, fonts, b"\xe2\x86\x92", FORWARD_X, bar.can_forward);
+    let reload: &[u8] = if bar.loading { b"\xe2\x9c\x95" } else { b"\xe2\x86\xbb" };
+    button(c, font, cache, adv, fonts, reload, RELOAD_X, true);
+    let right = window.saturating_sub(ADDRESS_RIGHT);
+    let fw = right.saturating_sub(ADDRESS_X);
+    if fw <= 2 * INSET {
+        return;
+    }
+    let ring = if bar.editing { FOCUS } else { EDGE };
+    fill(c, ADDRESS_X, FIELD_Y, fw, FIELD_H, ring);
+    let t: i64 = if bar.editing { 2 } else { 1 };
+    fill(c, ADDRESS_X + t, FIELD_Y + t, fw - 2 * t, FIELD_H - 2 * t, WHITE);
+    let room = fw.saturating_sub(2 * INSET).saturating_mul(64);
+    let w = width(fonts, adv, 0, TEXT_SIZE, bar.address.as_slice()).max(0).min(1 << 40);
+    // A long address shows its start, or while typing, its end.
+    let shift = if bar.editing && w > room { w - room } else { 0 };
+    let x = (ADDRESS_X + INSET).saturating_mul(64).saturating_sub(shift);
+    c.clip(Rect { x: ADDRESS_X + t, y: FIELD_Y + t, w: fw - 2 * t, h: FIELD_H - 2 * t });
+    if bar.editing && bar.selected && bar.address.len() > 0 {
+        let sx = x / 64;
+        fill(c, sx, FIELD_Y + 4, (w + 63) / 64, FIELD_H - 8, SELECTION);
+    }
+    let end = text(c, font, cache, bar.address.as_slice(), x, BASELINE, TEXT_SIZE as u32, INK);
+    if bar.editing && !bar.selected {
+        fill(c, end / 64, FIELD_Y + 5, 1, FIELD_H - 10, INK);
+    }
+    c.unclip();
+}
+
+/// The rows of `new` that differ from `old` (both `width` × `height`, row by row), as bands: runs
+/// of changed rows, each as wide as the changes in it.
+pub fn damage(old: &[u32], new: &[u32], width: usize, height: usize) -> Vec<Rect> {
+    let mut bands: Vec<Rect> = Vec::new();
+    if width == 0 || old.len() != new.len() {
+        return bands;
+    }
+    let mut open = false;
+    let mut top: usize = 0;
+    let mut left: usize = 0;
+    let mut right: usize = 0;
+    let mut y: usize = 0;
+    while y < height {
+        let start = y.saturating_mul(width);
+        let mut first = width;
+        let mut last: usize = 0;
+        let mut x: usize = 0;
+        while x < width {
+            let i = start.saturating_add(x);
+            if i < old.len() && i < new.len() && old[i] != new[i] {
+                if first == width {
+                    first = x;
+                }
+                last = x;
+            }
+            x += 1;
+        }
+        if first < width {
+            if !open {
+                open = true;
+                top = y;
+                left = first;
+                right = last;
+            } else {
+                left = left.min(first);
+                right = right.max(last);
+            }
+        } else if open {
+            open = false;
+            bands.push(band(left, right, top, y));
+        }
+        y += 1;
+    }
+    if open {
+        bands.push(band(left, right, top, height));
+    }
+    bands
+}
+
+/// The rectangle of columns `left..=right` and rows `top..bottom`.
+fn band(left: usize, right: usize, top: usize, bottom: usize) -> Rect {
+    let l = left.min(1_073_741_824);
+    let r = right.min(1_073_741_824).max(l);
+    let t = top.min(1_073_741_824);
+    let b = bottom.min(1_073_741_824).max(t);
+    Rect { x: l as i64, y: t as i64, w: (r - l + 1) as i64, h: (b - t) as i64 }
+}
+
+/// Moves the rows `top..bottom` of `frame` (`width` wide) up by `dy` rows (down, if it is less
+/// than 0), as a CopyRect would: the rows it uncovers keep what they had.
+pub fn shift(frame: &mut Vec<u32>, width: usize, top: usize, bottom: usize, dy: i64) {
+    if width == 0 || bottom <= top {
+        return;
+    }
+    let span = bottom - top;
+    let d = distance(dy);
+    if d == 0 || d >= span {
+        return;
+    }
+    let rows = span - d;
+    let mut k: usize = 0;
+    while k < rows {
+        // Up: row top+k takes top+k+d, first to last. Down: row bottom-1-k takes bottom-1-k-d,
+        // last to first, so that no row is read after it is written.
+        let (to, from) = if dy > 0 {
+            (top.saturating_add(k), top.saturating_add(k).saturating_add(d))
+        } else {
+            (bottom.saturating_sub(k + 1), bottom.saturating_sub(k + 1).saturating_sub(d))
+        };
+        let mut x: usize = 0;
+        while x < width {
+            let a = to.saturating_mul(width).saturating_add(x);
+            let b = from.saturating_mul(width).saturating_add(x);
+            if a < frame.len() && b < frame.len() {
+                frame[a] = frame[b];
+            }
+            x += 1;
+        }
+        k += 1;
+    }
+}
+
+/// How far `dy` is from 0, in rows (at most 2^30).
+fn distance(dy: i64) -> usize {
+    let d = dy.max(-1_073_741_824).min(1_073_741_824);
+    if d < 0 { (0 - d) as usize } else { d as usize }
+}
+
+/// The scroll offset kept between 0 and as far as shows the page's bottom: `page` tall, in a
+/// view `view` tall.
+pub fn clamp_scroll(scroll: i64, page: i64, view: i64) -> i64 {
+    let most = page.saturating_sub(view).max(0);
+    scroll.max(0).min(most)
+}

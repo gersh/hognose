@@ -1,0 +1,495 @@
+//! `gui`: the graphical browser, shown over VNC.
+//!
+//!     gui [--listen ADDRESS:PORT] [--size WxH] [--fonts DIR] [--helper DIR] [--cookies FILE]
+//!         [--engine FILE | --no-js] [URL]
+//!
+//! It listens for a VNC client (one at a time, 127.0.0.1:5900 unless told otherwise) and shows
+//! it a window: a bar with back, forward, reload and the address, and the page below, laid out
+//! and painted by `boxes`. The client's pointer clicks links, buttons and fields and scrolls
+//! with the wheel; its keyboard types into fields and the address, and scrolls. A page's
+//! scripts run in the page engine (`--engine`, or `HOGNOSE_ENGINE`, or
+//! `jsdom/engine/engine.wasm` if it is there), and their timers and requests keep running
+//! while the window waits. The browser and its pages outlive a client: the next one sees the
+//! same window.
+//!
+//! The VNC password, if any, is `HOGNOSE_VNC_PASSWORD` (VNC authentication: DES over a random
+//! challenge, which only keeps out the casual; the address it listens on is what keeps a
+//! session private).
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod input;
+mod page;
+
+use boxes::control::{Control, Widget, hit, options, text_content, widget};
+use boxes::paint::{Bitmap, Item, display_list, paint};
+use boxes::text::Advances;
+use boxes::{Doc as Boxes, Layout, Picture, layout};
+use font::{Cache, Font};
+use html::Dom;
+use loader::{Doc, Fetcher, Form, Next, Pictures};
+use raster::Canvas;
+use shell::{BAR, Bar, Key, Part, key_of};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use vnc::proto::{Event, Server};
+use web::url::{Url, serialize};
+use input::*;
+use page::*;
+
+/// The faces `boxes` lays text in, by number.
+const FACES: [&[u8]; 6] = [
+    b"DejaVuSans.ttf",
+    b"DejaVuSans-Bold.ttf",
+    b"DejaVuSerif.ttf",
+    b"DejaVuSerif-Bold.ttf",
+    b"DejaVuSansMono.ttf",
+    b"DejaVuSansMono-Bold.ttf",
+];
+
+/// How far a wheel step or an arrow key scrolls, in pixels.
+const STEP: i64 = 48;
+
+/// A select's option list, open over the page.
+const ROW: i64 = 20;
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    let _path = arguments.next_bytes();
+    let mut listen: Vec<u8> = b"127.0.0.1:5900".to_vec();
+    let mut width: usize = 1024;
+    let mut height: usize = 768;
+    let mut font_dir: Option<Vec<u8>> = None;
+    let mut helper: Option<Vec<u8>> = env(b"HOGNOSE_HELPER");
+    let mut cookie_file: Option<Vec<u8>> = None;
+    let mut engine_path: Option<Vec<u8>> = env(b"HOGNOSE_ENGINE");
+    let mut js = true;
+    let mut target: Vec<u8> = Vec::new();
+    let mut budget: usize = 64;
+    while budget > 0 {
+        budget -= 1;
+        let Some(a) = arguments.next_bytes() else {
+            break
+        };
+        if a == b"--listen" {
+            if let Some(d) = arguments.next_bytes() {
+                listen = d.to_vec();
+            }
+        } else if a == b"--size" {
+            if let Some(d) = arguments.next_bytes() {
+                let (w, h) = size_of(d);
+                width = w;
+                height = h;
+            }
+        } else if a == b"--fonts" {
+            if let Some(d) = arguments.next_bytes() {
+                font_dir = Some(d.to_vec());
+            }
+        } else if a == b"--helper" {
+            if let Some(d) = arguments.next_bytes() {
+                helper = Some(d.to_vec());
+            }
+        } else if a == b"--cookies" {
+            if let Some(d) = arguments.next_bytes() {
+                cookie_file = Some(d.to_vec());
+            }
+        } else if a == b"--engine" {
+            if let Some(d) = arguments.next_bytes() {
+                engine_path = Some(d.to_vec());
+            }
+        } else if a == b"--no-js" {
+            js = false;
+        } else {
+            target = a.to_vec();
+        }
+    }
+    if width < 200 || height < 100 {
+        complain(b"gui: --size is WxH, at least 200x100 and at most 4096x4096");
+        return 2;
+    }
+    let fonts = match load_fonts(font_dir) {
+        Some(f) => f,
+        None => {
+            complain(b"gui: can't read the DejaVu fonts: --fonts DIR (the directory with DejaVuSans.ttf)");
+            return 2
+        }
+    };
+    let mut engine: Option<Vec<u8>> = None;
+    if js {
+        let path = match engine_path {
+            Some(p) => p,
+            None => b"jsdom/engine/engine.wasm".to_vec(),
+        };
+        engine = read_file(path.as_slice());
+    }
+    let jar = match &cookie_file {
+        Some(p) => match read_file(p.as_slice()) {
+            Some(text) => cookie::from_text(text.as_slice(), net::now_seconds()),
+            None => cookie::new_jar(),
+        },
+        None => cookie::new_jar(),
+    };
+    let password = match env(b"HOGNOSE_VNC_PASSWORD") {
+        Some(p) => p,
+        None => Vec::new(),
+    };
+    let Ok(text) = core::str::from_utf8(listen.as_slice()) else {
+        complain(b"gui: --listen is ADDRESS:PORT");
+        return 2
+    };
+    let Ok(listener) = TcpListener::bind(text) else {
+        complain(b"gui: can't listen there");
+        return 1
+    };
+    let mut b = Browser {
+        f: Fetcher { helper, jar, cookie_file },
+        engine,
+        fonts,
+        caches: Vec::new(),
+        adv: Advances::new(),
+        width,
+        height,
+        history: Vec::new(),
+        at: 0,
+        page: blank(),
+        bar: Bar { address: Vec::new(), editing: true, selected: false, can_back: false, can_forward: false, loading: false },
+        modifiers: 0,
+        buttons: 0,
+        popup: None,
+    };
+    if let Some(u) = start_url(target.as_slice()) {
+        go(&mut b, u, None, &net::by_user(), true);
+    }
+    let mut line = b"gui: listening on ".to_vec();
+    line.extend_from_slice(listen.as_slice());
+    complain(line.as_slice());
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            continue
+        };
+        serve_client(&mut b, stream, password.as_slice());
+        keep_cookies(&b.f);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn env(name: &[u8]) -> Option<Vec<u8>> {
+    match std::env::var_bytes(name) {
+        Some(v) => Some(v.to_vec()),
+        None => None,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn complain(message: &[u8]) {
+    let mut line = message.to_vec();
+    line.push(b'\n');
+    let _ = std::io::stderr().write_all(line.as_slice());
+}
+
+#[partial]
+#[unconfined]
+fn read_file(path: &[u8]) -> Option<Vec<u8>> {
+    match std::fs::read(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path))) {
+        Ok(b) => Some(b),
+        Err(_) => None,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn keep_cookies(f: &Fetcher) {
+    if !loader::save_cookies(f) {
+        complain(b"gui: can't write the cookie file");
+    }
+}
+
+/// `WxH`, each kept between 1 and 4096 (0 if it isn't a number).
+#[total]
+fn size_of(s: &[u8]) -> (usize, usize) {
+    let mut w: usize = 0;
+    let mut h: usize = 0;
+    let mut second = false;
+    for &c in s {
+        if c == b'x' || c == b'X' {
+            second = true;
+        } else if c >= b'0' && c <= b'9' {
+            let d = (c - b'0') as usize;
+            if second {
+                h = h.saturating_mul(10).saturating_add(d).min(100_000);
+            } else {
+                w = w.saturating_mul(10).saturating_add(d).min(100_000);
+            }
+        }
+    }
+    if w > 4096 || h > 4096 {
+        return (0, 0);
+    }
+    (w, h)
+}
+
+/// The fonts, by face, from `dir` (or `third_party/dejavu`, or the system's DejaVu).
+#[partial]
+#[unconfined]
+fn load_fonts(dir: Option<Vec<u8>>) -> Option<Vec<Font>> {
+    let dirs: Vec<Vec<u8>> = match dir {
+        Some(d) => vec![d],
+        None => vec![b"third_party/dejavu".to_vec(), b"/usr/share/fonts/truetype/dejavu".to_vec()],
+    };
+    for d in dirs.as_slice() {
+        let mut fonts: Vec<Font> = Vec::new();
+        for name in FACES.as_slice() {
+            let mut path = d.clone();
+            path.push(b'/');
+            path.extend_from_slice(name);
+            if let Some(bytes) = read_file(path.as_slice()) {
+                if let Ok(f) = font::parse(bytes) {
+                    fonts.push(f);
+                }
+            }
+        }
+        if fonts.len() == FACES.len() {
+            return Some(fonts);
+        }
+    }
+    None
+}
+
+/// What the address bar's text means: a URL, a path (a `file:` URL), or a host and path.
+#[partial]
+#[unconfined]
+fn start_url(arg: &[u8]) -> Option<Url> {
+    if arg.len() == 0 {
+        return None;
+    }
+    if arg[0] == b'/' {
+        let mut u = b"file://".to_vec();
+        u.extend_from_slice(arg);
+        return web::url::parse(u.as_slice(), None);
+    }
+    if let Some(u) = web::url::parse(arg, None) {
+        return Some(u);
+    }
+    let mut u = b"http://".to_vec();
+    u.extend_from_slice(arg);
+    web::url::parse(u.as_slice(), None)
+}
+
+/// What the client and the window have agreed: what it shows, and whether it waits for more.
+#[derive(Drop)]
+struct Screen {
+    /// The frame the client was last sent (empty before the first).
+    sent: Vec<u32>,
+    /// Whether the client asked for an update not yet sent, and whether for all of it.
+    wanted: bool,
+    full: bool,
+    /// The scroll the client's frame shows.
+    scroll: i64,
+    /// The address the client's frame shows (a new page is no scroll of the old).
+    page: Vec<u8>,
+}
+
+#[partial]
+#[unconfined]
+fn serve_client(b: &mut Browser, mut stream: TcpStream, password: &[u8]) {
+    let _ = stream.set_nodelay(true);
+    let challenge = match random(16) {
+        Some(c) => c,
+        None => return,
+    };
+    let mut server = vnc::proto::new(b.width, b.height, b"Hognose", password, challenge.as_slice());
+    if stream.write_all(vnc::proto::greeting().as_slice()).is_err() {
+        return;
+    }
+    let mut screen = Screen { sent: Vec::new(), wanted: false, full: false, scroll: 0, page: Vec::new() };
+    let mut buffer: Vec<u8> = vec![0u8; 65536];
+    loop {
+        let wait = timer_wait(b);
+        let timeout = match wait {
+            Some(ms) => Some(std::time::Duration::from_millis(ms.max(1).min(3_600_000))),
+            None => None,
+        };
+        let _ = stream.set_read_timeout(timeout);
+        let mut out: Vec<u8> = Vec::new();
+        let mut events: Vec<Event> = Vec::new();
+        match stream.read(buffer.as_mut_slice()) {
+            Ok(0) => return,
+            Ok(n) => {
+                let got = buffer.get(..n).unwrap_or(&[]);
+                server.feed(got, &mut out, &mut events);
+            }
+            Err(e) => {
+                let k = e.kind();
+                if k != std::io::ErrorKind::WouldBlock && k != std::io::ErrorKind::TimedOut && k != std::io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+        }
+        if out.len() > 0 && stream.write_all(out.as_slice()).is_err() {
+            return;
+        }
+        if server.closed() {
+            return;
+        }
+        for e in events {
+            match e {
+                Event::Ready => {}
+                Event::Update { incremental, x: _, y: _, w: _, h: _ } => {
+                    screen.wanted = true;
+                    if !incremental {
+                        screen.full = true;
+                    }
+                }
+                Event::Key { down, sym } => key(b, down, sym),
+                Event::Pointer { buttons, x, y } => pointer(b, buttons, x.min(65535) as i64, y.min(65535) as i64),
+                Event::Cut(text) => paste(b, text.as_slice()),
+            }
+        }
+        tick(b);
+        if screen.wanted && server.ready() {
+            let mut update: Vec<u8> = Vec::new();
+            if frame(b, &mut screen, &mut server, &mut update) && stream.write_all(update.as_slice()).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn random(n: usize) -> Option<Vec<u8>> {
+    let Ok(mut file) = std::fs::File::open(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(b"/dev/urandom"))) else {
+        return None
+    };
+    let mut bytes = vec![0u8; n];
+    if file.read_exact(bytes.as_mut_slice()).is_err() {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// How long until the page's scripts next have something to do, in milliseconds: none if they
+/// wait for nothing but the user.
+#[partial]
+#[unconfined]
+fn timer_wait(b: &Browser) -> Option<u64> {
+    let Source::Live(d) = &b.page.source else {
+        return None
+    };
+    if d.session.how == jsdom::BUSY {
+        return Some(0);
+    }
+    if d.session.how == jsdom::WAITING && d.session.due != jsdom::NO_DUE {
+        let now = loader::elapsed(d);
+        return Some(if d.session.due > now { d.session.due - now } else { 0 });
+    }
+    None
+}
+
+/// Runs the scripts' timers that are due, and follows where they go.
+#[partial]
+#[unconfined]
+fn tick(b: &mut Browser) {
+    match timer_wait(b) {
+        Some(0) => {}
+        _ => return,
+    }
+    run_scripts(b);
+}
+
+/// Lets the live page's scripts run what is queued and due, then lays it out again if they
+/// changed it, or goes where they asked.
+#[partial]
+#[unconfined]
+fn run_scripts(b: &mut Browser) {
+    let mut next = Next::Stay;
+    let mut changed = false;
+    if let Source::Live(d) = &mut b.page.source {
+        loader::pump(d, &mut b.f);
+        next = loader::navigation(d);
+        changed = d.session.page.changed || jsdom::ended(&d.session);
+        d.session.page.changed = false;
+    }
+    match next {
+        Next::Go(url, form) => {
+            let origin = match &b.page.url {
+                Some(u) => net::Origin { initiator: Some(u.clone()), top_level: true },
+                None => net::by_user(),
+            };
+            go(b, url, form, &origin, true);
+        }
+        Next::Stay => {
+            if changed {
+                arrange(b);
+                clamp(b);
+            }
+        }
+    }
+}
+
+/// Sends the client what changed since its last frame, if anything did (all of it, if it asked
+/// for all). Says whether it wrote an update into `out`.
+#[partial]
+#[unconfined]
+fn frame(b: &mut Browser, screen: &mut Screen, server: &mut Server, out: &mut Vec<u8>) -> bool {
+    let pixels = draw(b);
+    let w = b.width;
+    let h = b.height;
+    if pixels.len() != w.saturating_mul(h) || pixels.len() == 0 {
+        return false;
+    }
+    let address = b.bar.address.clone();
+    let f = server.state.format;
+    let mut rects: Vec<(vnc::Rect, bool)> = Vec::new();
+    let mut copies: Vec<(vnc::Rect, usize, usize)> = Vec::new();
+    if screen.full || screen.sent.len() != pixels.len() {
+        rects.push((vnc::Rect { x: 0, y: 0, w, h }, true));
+    } else {
+        // A scroll of the same page: the client moves what it has, then gets what is new.
+        let dy = b.page.scroll.saturating_sub(screen.scroll);
+        if dy != 0 && server.state.copy_rect && address == screen.page {
+            let top = BAR;
+            let d = dy.max(-(h as i64)).min(h as i64);
+            let span = h.saturating_sub(top) as i64;
+            if d.abs() < span {
+                shell::shift(&mut screen.sent, w, top, h, d);
+                let rows = (span - d.abs()) as usize;
+                if d > 0 {
+                    copies.push((vnc::Rect { x: 0, y: top, w, h: rows }, 0, top + d as usize));
+                } else {
+                    copies.push((vnc::Rect { x: 0, y: top + (-d) as usize, w, h: rows }, 0, top));
+                }
+            }
+        }
+        for r in shell::damage(screen.sent.as_slice(), pixels.as_slice(), w, h) {
+            rects.push((vnc::Rect { x: r.x.max(0) as usize, y: r.y.max(0) as usize, w: r.w.max(0) as usize, h: r.h.max(0) as usize }, true));
+        }
+    }
+    if rects.len() == 0 && copies.len() == 0 {
+        return false;
+    }
+    vnc::update(out, rects.len() + copies.len());
+    for (r, sx, sy) in copies.as_slice() {
+        vnc::copy_rect(out, *r, *sx, *sy, w, h);
+    }
+    let mut started = server.state.zlib_started;
+    for (r, _) in rects.as_slice() {
+        if server.state.zrle {
+            vnc::zrle::zrle(out, pixels.as_slice(), w, h, *r, f, &mut started);
+        } else {
+            vnc::raw(out, pixels.as_slice(), w, h, *r, f);
+        }
+    }
+    server.state.zlib_started = started;
+    screen.sent = pixels;
+    screen.scroll = b.page.scroll;
+    screen.page = address;
+    screen.wanted = false;
+    screen.full = false;
+    true
+}
