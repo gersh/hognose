@@ -2834,6 +2834,29 @@
       if (!all.some(isSubmit) && fields.length === 1) submitForm(el.form, null, true);
     }
   }
+  // A graphical browser's typing, a key at a time: the control's new value and an input event
+  // (a select's option picked by its text, and change), but no submission.
+  function edit(el, text) {
+    if (!el || el.disabled || el.readOnly) return;
+    activeElement = el;
+    if (el instanceof HTMLSelectElement) { typeInto(el, text); return; }
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return;
+    el.value = text;
+    dispatch(el, new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+  }
+  // Enter in a text field (§4.10.21.2, implicit submission): change, then the form's default
+  // button is clicked, or, with none, a form with only this field is sent.
+  function enter(el) {
+    if (!el || el.disabled || !(el instanceof HTMLInputElement)) return;
+    dispatch(el, new Event('change', { bubbles: true }));
+    const form = el.form;
+    if (!form || ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'hidden'].includes(el.type)) return;
+    const all = Array.from(form.elements);
+    const button = all.find(isSubmit);
+    if (button) { if (!button.disabled) activate(button); return; }
+    const fields = all.filter((c) => c instanceof HTMLInputElement && !['hidden', 'checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file'].includes(c.type));
+    if (fields.length <= 1) submitForm(form, null, true);
+  }
   // A form's entries (§4.10.21.4), as [name, value] pairs.
   function formEntries(form, submitter) {
     const list = [];
@@ -2906,6 +2929,8 @@
       if (kind === 1) activate(wrap(x));
       else if (kind === 2) typeInto(wrap(x), text);
       else if (kind === 3) respond(x, text);
+      else if (kind === 4) edit(wrap(x), text);
+      else if (kind === 5) enter(wrap(x));
     } catch (e) { reportError(e); }
     return true;
   };
