@@ -1,0 +1,149 @@
+# Builds the macOS and Windows installers, and tests them as far as hosted runners can.
+#
+# The browser itself (gui, browse, the engine) is built with Rattle, which CI can't do (hours, and
+# 32 GB of memory), so packaging/upload-payload.sh puts a build on the branch installer-payload
+# and this reads it from there. The runtime job builds the Linux the apps carry and boots it in
+# QEMU; the macos job builds the app and DMG (hosted Macs can't run VMs, so it only validates the
+# VM's configuration); the windows job builds the app and installer and runs the app's selftest
+# under WSL 1. A tag v* also makes a draft release with the installers.
+name: installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+    paths: ['packaging/**', '.github/workflows/installers.yml']
+    branches: ['main', 'browser']
+
+permissions:
+  contents: read
+
+env:
+  LINUX_TAG: v6.18
+  ALPINE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
+  ALPINE_SHA256: d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa
+
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential flex bison bc libelf-dev libssl-dev cpio \
+            gcc-aarch64-linux-gnu qemu-system-x86 qemu-system-arm qemu-user-static python3-pil
+          # QEMU's x86_64 emulator built for arm64, for Macs whose Rosetta can't run AVX2.
+          v=$(dpkg-query -W -f '${Version}' qemu-user-static | sed 's/^[0-9]*://')
+          curl -fsSLo qemu.deb "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_${v}_arm64.deb"
+          dpkg-deb -x qemu.deb qemu-arm64
+          cp qemu-arm64/usr/bin/qemu-x86_64-static qemu-x86_64-arm64
+      - name: Payload
+        run: |
+          git fetch --depth 1 origin installer-payload
+          git show FETCH_HEAD:payload.tar.gz > payload.tar.gz
+          tar -xzOf payload.tar.gz usr/local/share/hognose/commit | tee rootfs.version
+      - uses: actions/cache@v4
+        id: kernels
+        with:
+          path: kernels
+          key: kernels-${{ env.LINUX_TAG }}-${{ hashFiles('packaging/linux/kernel.config', 'packaging/linux/build-kernel.sh') }}
+      - name: Kernels
+        if: steps.kernels.outputs.cache-hit != 'true'
+        run: |
+          git clone -q --depth 1 --branch "$LINUX_TAG" https://github.com/torvalds/linux.git linux
+          mkdir -p kernels
+          packaging/linux/build-kernel.sh linux x86_64 kernels/bzImage-x86_64
+          packaging/linux/build-kernel.sh linux arm64 kernels/Image-arm64
+      - name: Linux image
+        run: |
+          curl -fsSLo alpine.tar.gz "$ALPINE_URL"
+          echo "$ALPINE_SHA256  alpine.tar.gz" | sha256sum -c
+          gcc -static -Os -Wall -Wextra -o init-x86_64 packaging/linux/init.c
+          aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -o init-arm64 packaging/linux/init.c
+          gcc -static -O1 -Wall -o hognose-probe packaging/linux/probe.c
+          sudo INIT_X86_64=init-x86_64 INIT_ARM64=init-arm64 PROBE=hognose-probe QEMU_ARM64=qemu-x86_64-arm64 \
+            packaging/linux/build-rootfs.sh alpine.tar.gz payload.tar.gz runtime
+          cp kernels/* rootfs.version runtime/
+          mv runtime/rootfs.version runtime/hognose-rootfs.version
+          sudo chown -R "$(id -u)" runtime
+          ls -l runtime
+      - name: Boot test, x86_64
+        run: |
+          accel=tcg
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; accel=kvm; fi
+          python3 packaging/test/boot_test.py --arch x86_64 --accel $accel --kernel runtime/bzImage-x86_64 \
+            --initrd runtime/initramfs-x86_64.cpio.gz --https https://example.com/ --shot shots
+      - name: Boot test, arm64 (QEMU in place of Rosetta)
+        run: |
+          python3 packaging/test/boot_test.py --arch arm64 --kernel runtime/Image-arm64 \
+            --initrd runtime/initramfs-arm64.cpio.gz --timeout 1500 --shot shots
+      - uses: actions/upload-artifact@v4
+        with: { name: runtime, path: runtime, retention-days: 14 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: boot-test-frames, path: shots, if-no-files-found: ignore }
+
+  macos:
+    needs: runtime
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: runtime, path: runtime }
+      - name: App and DMG
+        run: |
+          version=$(echo "${GITHUB_REF_NAME}" | sed -n 's/^v//p'); version=${version:-0.1.0}
+          packaging/macos/build-app.sh runtime "$version" out
+      - uses: actions/upload-artifact@v4
+        with: { name: macos-installer, path: out/*.dmg }
+
+  windows:
+    needs: runtime
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: runtime, path: runtime }
+      - name: App
+        shell: pwsh
+        run: |
+          dotnet build packaging/windows/Hognose.csproj -c Release -o stage
+          Copy-Item runtime/hognose-rootfs.tar.gz, runtime/hognose-rootfs.version stage/
+          Copy-Item LICENSE stage/LICENSE.txt
+          Copy-Item packaging/windows/hognose.ico stage/
+      - name: Installer
+        shell: pwsh
+        run: |
+          $version = if ("$env:GITHUB_REF_NAME" -match '^v(.+)$') { $Matches[1] } else { '0.1.0' }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          & $iscc "/DAppVersion=$version" "/DStage=$pwd\stage" packaging/windows/installer/hognose.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem packaging/windows/out
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-installer, path: packaging/windows/out/*.exe }
+      - name: WSL
+        uses: Vampire/setup-wsl@v5
+        with: { distribution: Alpine }
+      - name: Selftest under WSL 1
+        shell: pwsh
+        run: |
+          stage\Hognose.exe --selftest --wsl1 https://example.com/ | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-log, path: ~/AppData/Local/Hognose/hognose.log, if-no-files-found: ignore }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, pattern: '*-installer', merge-multiple: true }
+      - name: Draft release
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --title "Hognose $GITHUB_REF_NAME" --notes "Installers for macOS and Windows. See packaging/README.md."

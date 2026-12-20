@@ -85,7 +85,12 @@ suffix list's data is under MPL-2.0. [cookie/README.md](cookie/README.md) has th
 
 ## Try it
 
-**You need x86-64 Linux.** Rattle only targets x86-64 Linux, and its compiler needs AVX2. It
+**On macOS or Windows, the installers are the easy way.** Each one is an app that runs the
+graphical browser in a small Linux of its own: a VM on macOS 13 or later, WSL on Windows 10 and
+11. They're new and not signed yet. [packaging/README.md](packaging/README.md) says how they work,
+how to open an unsigned app, and how to build them.
+
+**To build it, you need x86-64 Linux.** Rattle only targets x86-64 Linux, and its compiler needs AVX2. It
 won't build on macOS directly. On a Mac, use [Docker](#docker) or an x86-64 Linux machine (a
 cloud VM is fine).
 
@@ -452,6 +457,10 @@ Two choices of this project add nothing to that list:
 - The vendored `cli` crate is Rattle's own verified example, unchanged apart from its `BUILD.bazel`.
 - The vendored zlib (`third_party/zlib`) is Rattle's own verified example too, with its proofs.
   It was cut to decompression only, and its `BUILD` labels were changed; nothing in it is trusted.
+
+The macOS and Windows installers add parts that aren't proved: a Linux kernel, Alpine's
+userland, curl, the VM's startup code, Rosetta or QEMU on Apple silicon, and the apps
+themselves. [packaging/README.md](packaging/README.md#what-is-and-isnt-proved) lists them.
 
 Within those assumptions, one input is tested rather than proved: the correctness of the generated entity
 table.
