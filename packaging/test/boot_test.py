@@ -8,7 +8,7 @@ waits for the console's `HOGNOSE-READY`, connects to the VM's port 5900 (forward
 password from the kernel command line, and checks that the page's script ran (the page is green),
 then types a second address in the bar and checks that it loads (blue). An arm64 VM has no
 Rosetta here, so it also tests init's fallback to QEMU's x86_64 emulator. With --https URL, it
-also loads that page and checks that it is not the error page (needs the network, and curl in
+also loads that page and checks that it draws (needs the network, and curl in
 the image). --shot DIR saves the frames."""
 import argparse, http.server, os, socketserver, subprocess, sys, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tests'))
