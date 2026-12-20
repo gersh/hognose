@@ -102,7 +102,14 @@ installer with `signtool`, or use Inno Setup's `SignTool` directive.
 
 ## Tested so far
 
-- On Linux: the boot test passes on x86-64 (ready in 5 s under TCG) and on arm64 with the QEMU
-  fallback (45 s under TCG, which emulates the whole machine). The Windows app's VNC client passes
-  its 8 checks against `gui`, and the app compiles.
-- Not yet: the macOS app on a Mac with Rosetta, and either installer on a person's machine.
+- **CI, every job passing:**
+  - The boot test passes on x86-64 under KVM (ready in 1 s) and loads an https page. It also
+    passes on arm64 with the QEMU fallback, ready in 55 s under full emulation.
+  - The macOS app builds as a universal binary, signs ad hoc, passes `--check` and makes the DMG
+    (28 MB). Hosted Macs can't run VMs, so `--check` builds the VM's configuration there without
+    validating it.
+  - The Windows app and installer (10 MB) build. The app's selftest under WSL 1 imports the Linux,
+    starts `gui`, and draws https://example.com/.
+- **On Linux:** the Windows app's VNC client passes its 8 checks against `gui`.
+- **Not yet:** the macOS app running a VM on a Mac (with Rosetta), WSL 2, and either installer on a
+  person's machine.
