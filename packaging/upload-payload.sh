@@ -1,22 +1,29 @@
 #!/bin/sh
-# Uploads the payload (packaging/payload.sh) to the draft release that the installers' CI reads
-# it from, since CI can't build Rattle programs (that takes hours and 32 GB). A draft is seen
-# only by people with write access, so this publishes nothing.
-#     packaging/upload-payload.sh [TAG]       (TAG defaults to "payload"; needs gh, logged in)
+# Puts the payload (packaging/payload.sh) where the installers' CI reads it: payload.tar.gz on
+# the branch installer-payload, a branch of data alone (no shared history with the code). CI
+# can't build Rattle programs itself (that takes hours and 32 GB), so whoever changes the
+# browser runs this after building it:
+#     bazel build -c opt //gui //browse && packaging/upload-payload.sh
 set -eu
-tag=${1:-payload}
 here=$(cd "$(dirname "$0")" && pwd)
-repo=${GITHUB_REPOSITORY:-$(git -C "$here" remote get-url origin | sed -E 's#.*github.com[:/]##; s#\.git$##')}
-file=$(mktemp -d)/payload.tar.gz
-"$here/payload.sh" "$file" > /dev/null
-id=$(gh api "repos/$repo/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -n 1)
-if [ -z "$id" ]; then
-    id=$(gh api "repos/$repo/releases" -X POST -f tag_name="$tag" -f name="Installer payload ($tag), not a release" \
-        -F draft=true -f body="The Rattle-built programs the installers' CI packages. Not for download." --jq .id)
+root=$(cd "$here/.." && pwd)
+branch=installer-payload
+remote=$(git -C "$root" remote get-url origin)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+"$here/payload.sh" "$work/payload.tar.gz" > /dev/null
+commit=$(git -C "$root" rev-parse HEAD)
+git init -q "$work/repo"
+cd "$work/repo"
+if git fetch -q "$remote" "$branch" 2>/dev/null; then
+    git checkout -q -b "$branch" FETCH_HEAD
+else
+    git checkout -q --orphan "$branch"
 fi
-for old in $(gh api "repos/$repo/releases/$id/assets" --jq '.[] | select(.name == "payload.tar.gz") | .id'); do
-    gh api -X DELETE "repos/$repo/releases/assets/$old"
-done
-gh api -X POST "https://uploads.github.com/repos/$repo/releases/$id/assets?name=payload.tar.gz" \
-    -H "Content-Type: application/gzip" --input "$file" --jq '.name + " " + (.size | tostring) + " bytes"'
-echo "uploaded to the draft release $tag (id $id) of $repo, from $(git -C "$here" rev-parse --short HEAD)"
+cp "$work/payload.tar.gz" payload.tar.gz
+printf 'The programs the installers package, built from %s. See packaging/README.md.\n' "$commit" > README
+git add payload.tar.gz README
+git -c user.name="$(git -C "$root" config user.name)" -c user.email="$(git -C "$root" config user.email)" \
+    commit -q -m "payload from $commit"
+git push -q "$remote" "HEAD:refs/heads/$branch"
+echo "pushed payload.tar.gz to $branch (built from $(echo "$commit" | cut -c1-7))"
