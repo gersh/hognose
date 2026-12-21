@@ -1,10 +1,15 @@
--- RSASSA-PKCS1-v1_5 signature verification (RFC 8017, sections 8.2.2 and 9.2), on big-endian
--- byte strings: what `crypto/src/rsa.rt` accepts.
+-- RSASSA-PKCS1-v1_5 and RSASSA-PSS signature verification (RFC 8017, sections 8.1.2, 8.2.2, 9.1.2
+-- and 9.2), on big-endian byte strings: what `crypto/src/rsa.rt` accepts.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use ltb
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
-from native.List use length, replicate
-from std.List use List, ◌++◌, ◌∷◌
+from native.List use drop, get_or, length, replicate, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from Rattle.crypto.specs.Sha256 use sha256
+from Rattle.crypto.specs.Sha512 use sha384, sha512
+from Rattle.crypto.specs.Hmac use pick
+from Rattle.crypto.specs.ChaCha20 use xor_bytes
 from std.Path use ◌≡◌
 
 -- EMSA-PKCS1-v1_5 (section 9.2, step 5) of the DER DigestInfo t in k bytes.
@@ -16,3 +21,48 @@ abbrev pub Verifies : (n e s t : List ℕ) → Type 0
 Verifies n e s t =
   (length s ≡ length n) × (length t + 11 ≤ length n) × (of_big_endian s < of_big_endian n)
   × (big_endian (length n) (of_big_endian s ^ of_big_endian e % of_big_endian n) ≡ encoding (length n) t)
+
+-- RSASSA-PSS (sections 8.1.2 and 9.1.2), for moduli of a whole number of bytes (the top bit of
+-- the first byte set, so emBits = 8k − 1 and emLen = k), with the same hash for the message,
+-- for MGF1 and for M'. The hash is named by its length w: 32 for SHA-256, 48 for SHA-384 and
+-- 64 for SHA-512.
+abbrev pub digest : ℕ → List ℕ → List ℕ
+digest w m = pick (ltb w 48) (sha256 m) (pick (ltb w 64) (sha384 m) (sha512 m))
+
+-- MGF1 (appendix B.2.1): the hashes of seed ‖ C for the counters C from c on, n of them, and
+-- the first l bytes of the ⌈l / w⌉ hashes from 0.
+unfoldable pub mgf_blocks : ℕ → ℕ → List ℕ → ℕ → List ℕ
+mgf_blocks zero _ _ _ = []
+mgf_blocks (suc n) w seed c = digest w (seed ++ big_endian 4 c) ++ mgf_blocks n w seed (c + 1)
+
+abbrev pub mgf1 : ℕ → List ℕ → ℕ → List ℕ
+mgf1 w seed l = take l (mgf_blocks ((l + w - 1) / w) w seed 0)
+
+-- The encoded message EM = I2OSP(s ^ e mod n, k) (section 8.1.2, step 2).
+abbrev pub message : (n e s : List ℕ) → List ℕ
+message n e s = big_endian (length n) (of_big_endian s ^ of_big_endian e % of_big_endian n)
+
+-- DB (section 9.1.2, steps 5 to 9): maskedDB is the first dl = k − w − 1 bytes of EM, H the
+-- next w; DB is maskedDB ⊕ MGF1(H, dl) with its top bit cleared.
+abbrev pub db : (w dl : ℕ) → List ℕ → List ℕ
+db w dl em =
+  (get_or (xor_bytes (take dl em) (mgf1 w (take w (drop dl em)) dl)) 0 0 % 128)
+    ∷ take (dl - 1) (drop 1 (xor_bytes (take dl em) (mgf1 w (take w (drop dl em)) dl)))
+
+-- The checks of EMSA-PSS-VERIFY (section 9.1.2) on EM = em, emLen = k, salt length sl:
+-- steps 3, 4 and 6, PS is zeros then 0x01 (step 10), and H = Hash(00 × 8 ‖ Hash(M) ‖ salt)
+-- (steps 11 to 14), the salt being the last sl bytes of DB.
+abbrev pub Encodes : (w sl k : ℕ) → (em m : List ℕ) → Type 0
+Encodes w sl k em m =
+  (w + sl + 2 ≤ k) × (get_or em (k - 1) 0 ≡ 188) × (get_or em 0 0 < 128)
+  × (take (k - w - sl - 2) (db w (k - w - 1) em) ≡ replicate (k - w - sl - 2) 0)
+  × (get_or (db w (k - w - 1) em) (k - w - sl - 2) 0 ≡ 1)
+  × (digest w (replicate 8 0 ++ digest w m ++ take sl (drop (k - w - 1 - sl) (db w (k - w - 1) em)))
+      ≡ take w (drop (k - w - 1) em))
+
+-- Section 8.1.2: s is an RSASSA-PSS signature of the message m under the public key (n, e),
+-- with hash w and salt length sl.
+abbrev pub PssVerifies : (n e s m : List ℕ) → (w sl : ℕ) → Type 0
+PssVerifies n e s m w sl =
+  (length s ≡ length n) × (128 ≤ get_or n 0 0) × (of_big_endian s < of_big_endian n)
+  × Encodes w sl (length n) (message n e s) m

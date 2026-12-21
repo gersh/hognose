@@ -64,6 +64,7 @@ def main():
     failed += x25519(args.binary, rng)
     failed += modpow(args.binary, rng)
     failed += rsa_pkcs1(args.binary, rng)
+    failed += rsa_pss(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -438,6 +439,53 @@ def modpow(binary, rng):
     count = len(cases) + len(refusals)
     print(f"modpow: {count - bad}/{count} agree (Python's pow, and refusals; "
           f"{took / len(cases) * 1000:.1f} ms each with the process)")
+    return bad
+
+
+def rsa_pss(binary, rng):
+    """RSASSA-PSS verification against Wycheproof and keys made by cryptography."""
+    import json
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    width = {"SHA-256": 32, "SHA-384": 48, "SHA-512": 64}
+
+    def field(b):
+        return len(b).to_bytes(2, "big") + b
+
+    def run(n, e, sig, msg, w, sl):
+        params = bytes([w]) + sl.to_bytes(2, "big")
+        out = subprocess.run([binary, "rsa-pss"], input=field(n) + field(e) + field(sig) + field(msg) + field(params),
+                             capture_output=True, check=True).stdout.strip().decode()
+        return out == "valid"
+    bad = count = 0
+    for path in sorted((pathlib.Path(__file__).parent / "wycheproof").glob("rsa_pss_*_test.json")):
+        for g in json.loads(path.read_text())["testGroups"]:
+            n = bytes.fromhex(g["publicKey"]["modulus"]).lstrip(b"\0")
+            e = bytes.fromhex(g["publicKey"]["publicExponent"])
+            for t in g["tests"]:
+                got = run(n, e, bytes.fromhex(t["sig"]), bytes.fromhex(t["msg"]), width[g["sha"]], g["sLen"])
+                count += 1
+                if t["result"] != "acceptable" and got != (t["result"] == "valid"):
+                    bad += 1
+                    print(f"rsa-pss {path.name} case {t['tcId']}: got {got}, want {t['result']}")
+    made = 0
+    hs = {32: hashes.SHA256(), 48: hashes.SHA384(), 64: hashes.SHA512()}
+    for bits in [2048, 3072, 4096]:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+        pub = key.public_key().public_numbers()
+        n = pub.n.to_bytes(bits // 8, "big")
+        e = pub.e.to_bytes(3, "big")
+        for w in [32, 48, 64]:
+            msg = bytes(rng.randrange(256) for _ in range(rng.randrange(100)))
+            sig = key.sign(msg, padding.PSS(mgf=padding.MGF1(hs[w]), salt_length=w), hs[w])
+            flipped = bytearray(sig)
+            flipped[rng.randrange(len(sig))] ^= 1 << rng.randrange(8)
+            for s, m, sl, want in [(sig, msg, w, True), (bytes(flipped), msg, w, False), (sig, msg + b"x", w, False), (sig, msg, w + 1, False)]:
+                made += 1
+                if run(n, e, s, m, w, sl) != want:
+                    bad += 1
+                    print(f"rsa-pss made key {bits} w {w}: got {not want}, want {want}")
+    print(f"rsa-pss: {count + made - bad}/{count + made} agree (Wycheproof {count} and cryptography's keys)")
     return bad
 
 

@@ -215,8 +215,24 @@ skips the tag check, AES's xtime reducing by 0x1d, and GCM counting from the tag
   (518 cases) and keys of 2048, 3072 and 4096 bits made by `cryptography`, each with a good
   signature, a flipped bit and another message. Four more planted bugs are refused: the top bit
   of each exponent digit skipped, the final subtraction forgetting its borrow, a digit's bytes
-  taken in the wrong order, and FE in place of FF in the padding. Still to come in T3: RSA-PSS,
-  then ECDSA on P-256 and P-384.
+  taken in the wrong order, and FE in place of FF in the padding.
+- **RSASSA-PSS** (`crypto/src/rsa.rt`): a signature that `pss_verify(n, e, s, m, w, sl)` accepts
+  verifies by RFC 8017, sections 8.1.2 and 9.1.2, with SHA-256, SHA-384 or SHA-512 (w = 32, 48,
+  64) for the message, MGF1 and M', and salt length sl (`spec.PssVerifies`): s has as many bytes
+  as n and is below it, EM = s^e mod n ends in BC, its top bit is clear, DB = maskedDB ⊕
+  MGF1(H) with its top bit cleared is zeros then 01 then the salt, and H = Hash(00×8 ‖ Hash(m) ‖
+  salt). MGF1 is proved against its definition in appendix B.2.1. Only moduli that fill their first
+  byte (2048, 3072 and 4096 bits, every key on the web) are taken, so emLen = k; others are
+  refused. Soundness is proved, as for PKCS #1; acceptance of every valid signature is tested.
+
+  Tested through `cryptodump rsa-pss`: 799/799, Wycheproof's PSS files for 2048-, 3072- and
+  4096-bit keys with SHA-256, SHA-384 and SHA-512 and salts of 0, 32 and 48 bytes, the groups of
+  `rsa_pss_misc_test.json` with one hash throughout (763 cases), and keys made by `cryptography`
+  with each hash, each with a good signature, a flipped bit, another message and a wrong salt
+  length. Two more planted bugs are refused: MGF1 one block short, and the salt read a byte
+  early. A third, leaving DB's top bit set, was accepted by the prover, rightly: it only makes
+  `pss_verify` refuse good signatures, which the proof does not cover and the tests catch.
+  Still to come in T3: ECDSA on P-256 and P-384.
 
 Speed, through a pipe on 4 MiB: ChaCha20 about 120 MiB/s, Poly1305 140, ChaCha20-Poly1305 60,
 AES-128 20 and AES-128-GCM 7. GCM's bit-by-bit multiplication and the AES key schedule redone

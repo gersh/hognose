@@ -1,10 +1,13 @@
-//! RSASSA-PKCS1-v1_5 signature verification, proved against `specs/Rsa.antt`: a signature that
-//! `pkcs1_verify` accepts verifies by RFC 8017. Keys and signatures are public.
+//! RSASSA-PKCS1-v1_5 and RSASSA-PSS signature verification, proved against `specs/Rsa.antt`: a
+//! signature that `pkcs1_verify` or `pss_verify` accepts verifies by RFC 8017. Keys and signatures
+//! are public.
+
+use crate::hmac::concat;
 
 ghost { use Rattle.crypto.specs.Rsa as spec };
 ghost { use Rattle.crypto.specs.Bignum as N };
 ghost { from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian };
-ghost { from native.List use length, replicate };
+ghost { from native.List use drop, get_or, length, replicate, take };
 
 /// b with zero bytes in front to a multiple of 4 bytes.
 fn pad4(b: &[u8]) -> Vec<u8>
@@ -108,4 +111,150 @@ pub fn pkcs1_verify(n: &[u8], e: &[u8], s: &[u8], t: &[u8]) -> bool
     let em = to_bytes(&m, k);
     let want = encoding(k, t);
     same(&em, &want)
+}
+
+/// The l bytes of b from a.
+fn part(b: &[u8], a: usize, l: usize) -> Vec<u8>
+    requires { a + l ≤ length b.now }
+    ensures { result ≡ take l (drop a b.now) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < l {
+        out.push(b[a + i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether the first p bytes of b are zeros.
+fn zero_prefix(b: &[u8], p: usize) -> bool
+    requires { p ≤ length b.now }
+    ensures { (result ≡ true) → take p b.now ≡ replicate p 0 }
+{
+    let mut i = 0;
+    while i < p {
+        if b[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The hash of m with digest length w: SHA-256 below 48, SHA-384 below 64, else SHA-512.
+fn digest(w: usize, m: &[u8]) -> Vec<u8>
+    requires { length m.now < 2 ^ 61 }
+    ensures { result ≡ spec.digest w m.now }
+{
+    if w < 48 {
+        crate::sha256::sha256(m).to_vec()
+    } else if w < 64 {
+        crate::sha512::sha384(m).to_vec()
+    } else {
+        crate::sha512::sha512(m).to_vec()
+    }
+}
+
+/// The four big-endian bytes of c.
+fn be4(c: usize) -> Vec<u8>
+    requires { c < 2 ^ 32 }
+    ensures { result ≡ big_endian 4 c }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.push(((c / 0x100_0000) % 256) as u8);
+    out.push(((c / 0x1_0000) % 256) as u8);
+    out.push(((c / 0x100) % 256) as u8);
+    out.push((c % 256) as u8);
+    out
+}
+
+/// MGF1 with the hash of length w: the first l bytes of the hashes of seed and a counter.
+fn mgf1(w: usize, seed: &[u8], l: usize) -> Vec<u8>
+    requires { (1 ≤ w) × (w ≤ 64) × (length seed.now ≤ 64) × (l ≤ 65536) }
+    ensures { result ≡ spec.mgf1 w seed.now l }
+{
+    let n = (l + w - 1) / w;
+    let mut out: Vec<u8> = Vec::new();
+    let mut c: usize = 0;
+    while c < n {
+        let t = concat(seed, &be4(c));
+        out = concat(&out, &digest(w, &t));
+        c += 1;
+    }
+    out.truncate(l);
+    out
+}
+
+/// The encoded message s ^ e mod n in k = len n bytes, when s is below n.
+fn message(n: &[u8], e: &[u8], s: &[u8]) -> Option<Vec<u8>>
+    ensures {
+        elim result [
+          Some em ↦ (of_big_endian s.now < of_big_endian n.now) × (em ≡ spec.message n.now e.now s.now)
+        | None ↦ Unit ]
+    }
+{
+    let nd = from_bytes(&pad4(n));
+    let ed = from_bytes(&pad4(e));
+    let sd = from_bytes(&pad4(s));
+    let Some(m) = crate::bignum::pow(&sd, &ed, &nd) else {
+        return None;
+    };
+    Some(to_bytes(&m, n.len()))
+}
+
+/// Whether s is an RSASSA-PSS signature of the message m under the key (n, e), all big-endian,
+/// with the hash of length w (32, 48 or 64: SHA-256, SHA-384 or SHA-512, also for MGF1) and
+/// salt length sl. Moduli that do not fill their first byte, or above 131,072 bits, and even
+/// moduli are refused.
+pub fn pss_verify(n: &[u8], e: &[u8], s: &[u8], m: &[u8], w: usize, sl: usize) -> bool
+    requires { length m.now < 2 ^ 60 }
+    ensures { (result ≡ true) → spec.PssVerifies n.now e.now s.now m.now w sl }
+{
+    let k = n.len();
+    if w != 32 && w != 48 && w != 64 {
+        return false;
+    }
+    if k > 16384 || s.len() != k || sl > k {
+        return false;
+    }
+    if w + sl + 2 > k {
+        return false;
+    }
+    if n[0] < 128 {
+        return false;
+    }
+    let Some(em) = message(n, e, s) else {
+        return false;
+    };
+    if em.len() != k {
+        return false;
+    }
+    if em[k - 1] != 188 || em[0] >= 128 {
+        return false;
+    }
+    let dl = k - w - 1;
+    let h = part(&em, dl, w);
+    let x = crate::chacha20::xor(&part(&em, 0, dl), &mgf1(w, &h, dl));
+    if x.len() != dl {
+        return false;
+    }
+    let mut first: Vec<u8> = Vec::new();
+    first.push(x[0] % 128);
+    let db = concat(&first, &part(&x, 1, dl - 1));
+    let p = dl - sl - 1;
+    if !zero_prefix(&db, p) || db[p] != 1 {
+        return false;
+    }
+    let mut zeros: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 8 {
+        zeros.push(0);
+        i += 1;
+    }
+    let mp = concat(&concat(&zeros, &digest(w, m)), &part(&db, dl - sl, sl));
+    if mp.len() > 20000 {
+        return false;
+    }
+    same(&digest(w, &mp), &h)
 }

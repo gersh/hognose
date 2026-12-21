@@ -527,6 +527,16 @@ BUGS = [
      "out.push(255);",
      "out.push(254);",
      "//crypto"),
+    ("RSA-PSS's MGF1 makes one hash block too few when the mask is a whole number of blocks plus one byte",
+     "crypto/src/rsa.rt",
+     "let n = (l + w - 1) / w;",
+     "let n = (l + w - 2) / w;",
+     "//crypto"),
+    ("RSA-PSS reads the salt one byte early",
+     "crypto/src/rsa.rt",
+     "&part(&db, dl - sl, sl)",
+     "&part(&db, dl - sl - 1, sl)",
+     "//crypto"),
 ]
 
 def main():
