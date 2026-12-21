@@ -63,6 +63,7 @@ whose build fails unless the proofs check.
 | URLs (WHATWG URL Standard) with IDNA (UTS #46, NFC, bidi, Punycode) | `web` | total | WPT: 987/987 URL cases, 2,782/2,782 IDNA cases |
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan, UTF-8, windows-1252) | `web` | total | 12,000 fuzzed responses against a Python model |
 | Networking: `http:`, `file:`, and `https:` through a `curl` helper | `net` | never panics | 34 loopback cases |
+| Cryptography for HTTPS, under way ([TLS_PLAN.md](TLS_PLAN.md)): SHA-256, and multiplication modulo 2^255 − 19; not yet used by `net` | `crypto` | total, and equal to the FIPS 180-4 and modular-arithmetic specs | 246/246 digests agree with `hashlib`, 100,003/100,003 products with Python |
 | The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
 | WebAssembly 2.0 decoder, validator and interpreter (no SIMD), the sandbox for JavaScript | `wasm` | total; the interpreter always returns within its fuel | spec tests: 3,438/3,438 binary modules, 25,241/25,241 run checks; 83,500 fuzz cases agree with wasm-tools, 7,483 random modules run the same as on wasmtime |
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
@@ -82,7 +83,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 88 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 90 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.

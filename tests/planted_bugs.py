@@ -2,7 +2,7 @@
 """Plants bugs one at a time and checks that verification refuses each (test code).
 
 Each bug is a one-line edit. The script builds the bug's target (`//tokenizer` unless it says),
-expects the build to fail with an unproved goal, and restores the file. Run it from the repository root, on a clean tree.
+expects the build to fail with an unproved goal (or a hand proof of one that no longer follows), and restores the file. Run it from the repository root, on a clean tree.
 
 Usage: planted_bugs.py [BAZEL] [WORD]   (WORD: only the bugs whose description has it)
 """
@@ -447,6 +447,16 @@ BUGS = [
      "                let n = stack.len();\n                if n == 0 {\n                    return false;\n                }\n                let Some(top)",
      "                let n = stack.len();\n                let Some(top)",
      "//css"),
+    ("SHA-256's small sigma 0 shifts by 4 where FIPS 180-4 says 3",
+     "crypto/src/sha256.rt",
+     "x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)",
+     "x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 4)",
+     "//crypto"),
+    ("the field product folds a limb pair back times 18, where 2 ^ 255 is 19 modulo p",
+     "crypto/src/field.rt",
+     "19 * (m(a3, b4) + m(a4, b3))",
+     "18 * (m(a3, b4) + m(a4, b3))",
+     "//crypto"),
 ]
 
 def main():
@@ -468,8 +478,9 @@ def main():
             proc = subprocess.run([bazel, "build", target], capture_output=True, text=True)
         finally:
             file.write_text(text)
+        # An unproved goal, or a hand proof that no longer follows (where a goal has one).
         goals = [line.strip() for line in proc.stderr.splitlines() + proc.stdout.splitlines()
-                 if line.strip().startswith("goal ")]
+                 if line.strip().startswith("goal ") or "the goal does not follow" in line]
         if proc.returncode != 0 and goals:
             print(f"REFUSED  {what}\n         {goals[0][:110]}")
         else:
