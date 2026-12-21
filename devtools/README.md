@@ -32,7 +32,7 @@ Not proved: that what it says is what Chromium says. The tests check that.
   read back with Python's HTML parser (each `<div>`, less its number), must be the document's
   lines; the numbers must count from 1; every run coloured as a tag must start or end one.
   The 16 box test pages and 300 random documents of HTML-ish pieces (comments, `<script>`
-  with `<` in it, quotes, CRLF, tabs, UTF-8): **316/316** shown exactly.
+  with `<` in it, quotes, CRLF, tabs, UTF-8): **317/317** shown exactly.
 - **The inspector**: for every element of the box test pages at 800×600, what
   `boxdump inspect` says is compared with Chromium's `getBoundingClientRect` and
   `getComputedStyle`: the border box, the used margins, border widths and padding, `display`,

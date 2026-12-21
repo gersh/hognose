@@ -7,7 +7,7 @@ connection with a random password.
 
 | | macOS | Windows |
 |---|---|---|
-| Download | `Hognose-VERSION-macos.dmg` (one universal app) | `Hognose-VERSION-windows-x64-setup.exe` |
+| Download ([Releases](https://github.com/gersh/hognose/releases/latest)) | `Hognose-VERSION-macos.dmg` (one universal app) | `Hognose-VERSION-windows-x64-setup.exe` |
 | Needs | macOS 13 or later | Windows 10 2004 or later, or Windows 11, on x64, with WSL |
 | The Linux runs in | a VM made with Apple's Virtualization framework | WSL 2 (WSL 1 also works) |
 | x86-64 code on Apple silicon | Rosetta, or QEMU's emulator if Rosetta can't (see below) | — |
@@ -67,7 +67,8 @@ bazel build -c opt //gui //browse && packaging/upload-payload.sh
 ```
 
 Then run the workflow from the Actions tab, or push a tag `vX.Y.Z` to get a draft release with both
-installers. The workflow's jobs:
+installers. A run from the Actions tab skips the release job; its installers are the run's
+artifacts. Add the version to [CHANGELOG.md](../CHANGELOG.md) before tagging. The workflow's jobs:
 
 - **runtime** (Linux) builds the kernels for x86-64 and arm64, `init`, the probe and the images.
   It boots each image in QEMU with [`test/boot_test.py`](test/boot_test.py) and drives `gui` over

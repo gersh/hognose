@@ -49,7 +49,7 @@ whose build fails unless the proofs check.
 |---|---|---|---|
 | HTML tokenizer (WHATWG §13.2.5) | `tokenizer` | total | html5lib-tests: 7,042/7,046 runs on tokens |
 | HTML tree construction (§13.2.6), with quirks mode, adoption agency, foster parenting, templates, SVG/MathML | `html` | total | html5lib-tests tree construction: 1,777/1,784 |
-| CSS: syntax, selectors (every combinator and attribute operator, structural pseudo-classes, `:is`/`:where`/`:not`), cascade, `<style>`, `<link rel=stylesheet>`, `style=""`, media types | `css` | total | 1,858/1,858 selector cases against cssselect; 29 cascade cases |
+| CSS: syntax, selectors (every combinator and attribute operator, structural pseudo-classes, `:is`/`:where`/`:not`), cascade, `<style>`, `<link rel=stylesheet>`, `style=""`, media types | `css` | total | 1,858/1,858 selector cases against cssselect; 31 cascade cases |
 | Layout for a terminal: blocks, inline wrapping, lists, tables (`colspan`, CSS tables, captions), `white-space`, `display`, alignment, numbered links, `#fragment` anchors | `layout` | total | 34 render cases; property tests on 2,000 random documents |
 | URLs (WHATWG URL Standard) with IDNA (UTS #46, NFC, bidi, Punycode) | `web` | total | WPT: 987/987 URL cases, 2,782/2,782 IDNA cases |
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan, UTF-8, windows-1252) | `web` | total | 12,000 fuzzed responses against a Python model |
@@ -68,7 +68,7 @@ whose build fails unless the proofs check.
 | Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, `@supports`, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 17 hand-written pages at two widths 34/34, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 333,928 points, 98.1% agree |
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
 | The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 24 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
-| Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 313/313 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 4,277/4,278 values |
+| Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 317/317 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 5,649/5,650 values |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
@@ -87,9 +87,10 @@ suffix list's data is under MPL-2.0. [cookie/README.md](cookie/README.md) has th
 
 ## Try it
 
-**On macOS or Windows, the installers are the easy way.** Each one is an app that runs the
-graphical browser in a small Linux of its own: a VM on macOS 13 or later, WSL on Windows 10 and
-11. They're new and not signed yet. [packaging/README.md](packaging/README.md) says how they work,
+**On macOS or Windows, the installers are the easy way.** Download them from
+[Releases](https://github.com/gersh/hognose/releases/latest) (v0.2.0; [CHANGELOG.md](CHANGELOG.md)
+says what's in it). Each one is an app that runs the graphical browser in a small Linux of its
+own: a VM on macOS 13 or later, WSL on Windows 10 and 11. They're new and not signed yet. [packaging/README.md](packaging/README.md) says how they work,
 how to open an unsigned app, and how to build them.
 
 **To build it, you need x86-64 Linux.** Rattle only targets x86-64 Linux, and its compiler needs AVX2. It

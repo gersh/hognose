@@ -1,0 +1,35 @@
+# Changelog
+
+Releases are on [GitHub](https://github.com/gersh/hognose/releases). Each version lists what is
+new; the README has what is verified and how it is tested.
+
+## v0.2.0 (2026-12-21): the first browser release
+
+Installers for macOS (`Hognose-0.2.0-macos.dmg`, macOS 13 or later, one universal app) and
+Windows (`Hognose-0.2.0-windows-x64-setup.exe`, Windows 10 2004 or later or Windows 11, with
+WSL). Each runs the graphical browser in a small Linux of its own. They aren't signed:
+[packaging/README.md](packaging/README.md) says how to open them.
+
+New since v0.1.0, which had only the tokenizer:
+
+- **Parsing:** the HTML tree builder (§13.2.6), CSS syntax, selectors and cascade, the WHATWG URL
+  parser with IDNA, all proved total.
+- **Networking:** HTTP/1.1 with chunking, redirects and encodings, `https://` through a helper,
+  and cookies (RFC 6265bis) with their policy proved.
+- **JavaScript:** QuickJS-ng running on a WebAssembly interpreter proved never to panic, with DOM
+  bindings, events, timers, forms, `fetch` and XHR.
+- **Images:** PNG, GIF and JPEG decoders, proved total.
+- **Graphics:** a TrueType rasterizer that matches FreeType, layout in pixels checked against
+  Chromium (block and inline formatting, lists, tables, floats, flexbox, grid, `calc()`, custom
+  properties, `@supports`, media queries, positioning, stacking, clipping), painting, hit testing,
+  form controls, and a VNC server for the window.
+- **Two browsers:** `browse`, a text browser for the terminal, and `gui`, the graphical one.
+- **Developer tools:** view source, an inspector, and `pagecheck`.
+
+How close real sites come to Chromium (boxes within 1 px; tiles of the picture that match):
+Hacker News 94.4% / 99.7%, Google 96.5% / 99.9%, a Wikipedia article 3.0% / 84.6% (its table of
+contents now shows). The README's site table has the rest and what each is missing.
+
+## v0.1.0 (2026-12-19)
+
+A verified HTML5 tokenizer and `html5tok`, a static binary for x86-64-v3 Linux.
