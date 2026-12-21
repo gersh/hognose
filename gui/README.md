@@ -123,8 +123,9 @@ the copies. 24 cases, all passing (the vncdotool one is skipped without `--vncdo
 - One viewer at a time, and the window's size is fixed (no DesktopSize changes).
 - The text caret is at the end of a field (no moving it, no selection), and there is no copying
   out to the viewer's clipboard.
-- Layout's limits are `boxes`': no grid, partial opacity or italics, and `fixed` boxes scroll
-  with the page.
+- Layout's limits are `boxes`': no partial opacity, italics, rounded corners, shadows,
+  background images or generated content, and `fixed` boxes scroll with the page;
+  [ROADMAP.md](../ROADMAP.md) has the full list.
 - With scripts running, a `<noscript>` in `<body>` is hidden, but one in `<head>` isn't handled:
   the parser, written for a browser without scripts, ends it at its first body element, which
   then shows.

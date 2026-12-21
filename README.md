@@ -5,14 +5,23 @@ verified, Rust-like language. The goal is a fully featured browser, with JavaScr
 where every part that reads untrusted bytes comes with a machine-checked proof that it can't
 crash.
 
-This is the first step: a **text-mode browser**, like lynx. It already parses real pages with
-proved-safe code: HTML, CSS, layout, URLs (with international domain names), HTTP and character
-decoding. The proofs rule out out-of-bounds access, overflow and panics on every input, and for
-most crates they also prove that every loop ends.
+It is two browsers today, sharing one engine:
 
-And now a **graphical browser**, `gui`, shown over VNC: it lays pages out in pixels with real
-fonts, draws images and form controls, and takes clicks, typing and scrolling from any VNC
-viewer, with the page's scripts running. See [The graphical browser](#the-graphical-browser).
+- **`gui`, a graphical browser.** It lays pages out in pixels with real fonts, draws images and
+  form controls, runs the page's JavaScript, and takes clicks, typing and scrolling. On macOS and
+  Windows it comes as an app: [download the installers](https://github.com/gersh/hognose/releases/latest).
+  On Linux its window is any VNC viewer. See [The graphical browser](#the-graphical-browser).
+- **`browse`, a text browser** for the terminal, like lynx, which came first.
+
+The engine parses real pages with proved-safe code: HTML, CSS, layout, URLs (with international
+domain names), HTTP, character decoding, cookies, images and fonts. The proofs rule out
+out-of-bounds access, overflow and panics on every input, and for most crates they also prove
+that every loop ends. JavaScript runs in QuickJS inside a WebAssembly interpreter that is itself
+proved safe, so a bug in the engine stays in its sandbox.
+
+It isn't a full browser yet: large sites don't all look right, JavaScript is slow, and the window
+is basic. [ROADMAP.md](ROADMAP.md) says what is verified and what isn't, what is missing, and the
+plan to get there.
 
 There's a lot left to build, and **I need help: pull requests are welcome**. See
 [What's next](#whats-next) and [Contributing](#contributing).
@@ -284,34 +293,24 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 
 ## What's next
 
-The text browser is the base; these are the steps toward a full one. Each is a good place to
-help.
+[ROADMAP.md](ROADMAP.md) has the plan, in phases ordered by what users notice most:
 
-- **JavaScript, inside a verified WebAssembly sandbox.** A Wasm interpreter written in Rattle,
-  proved memory-safe, would run an existing JS engine compiled to Wasm. A bug in the engine then
-  stays inside the sandbox. DOM bindings come after that. The plan is in
-  [JS_PLAN.md](JS_PLAN.md). Done so far:
-  - QuickJS-ng builds for Wasm, and the speed is measured (W0);
-  - the decoder and validator, [`wasm`](wasm/README.md) (W1);
-  - the interpreter, in the same crate (W2);
-  - the WASI calls, [`wasi`](wasi/README.md), so QuickJS-ng runs on it: `jsrun` (W3);
-  - DOM bindings, [`jsdom`](jsdom/README.md), so page scripts can see and change the page:
-    `browse --js` (W4);
-  - the live page: timers as time passes, clicks, typing, forms, `fetch` and `XMLHttpRequest` (W5);
-  - cookies, [`cookie`](cookie/README.md), so scripts and forms can log in.
+1. **Pages look right:** backgrounds, rounded corners, shadows, generated content, `:hover`,
+   opacity and transforms, italics, web fonts, fallback fonts, `rowspan`, SVG.
+2. **Pages load quickly** without freezing the window: background loading, compression,
+   keep-alive, a cache.
+3. **Faster JavaScript:** it runs 60–100× slower than native QuickJS today. Tune the
+   interpreter, snapshot the engine, and later a verified compiler from WebAssembly.
+4. **More of the web platform for scripts:** CORS, keyboard events, `localStorage`, history,
+   canvas.
+5. **A real window:** native X11, resizing, zoom, find, selection, tabs, signed installers.
+6. **Security, with TLS inside the proofs:** the same-origin policy proved, TLS in Rattle
+   instead of curl.
+7. **Deeper verification:** layout invariants, memory bounds, conformance against spec models.
 
-  Next: requests to other sites, with CORS; keyboard events and focus; and a faster interpreter.
-- **A graphical browser**, planned in [GUI_PLAN.md](GUI_PLAN.md). Done so far: images in the
-  pager (I1, I2); fonts and painting (G1); layout in pixels (G2); and the browser over VNC, with
-  form controls, clicks, typing and scripts (G3); floats, flexbox and media queries; developer
-  tools (view source, an inspector, and `tools/pagecheck.py` for finding layout bugs);
-  positioning, `z-index`, `overflow` clipping and translations, with real sites scored against
-  Chromium (`tests/run_site_tests.py`); CSS grid; `calc()`; custom properties. Next: an X11 window (G4), then zoom, find and
-  `:hover` (G5).
-- **Forms without scripts**: with `--js` forms can be filled in and sent; without it they are
-  only shown.
-- **More of the web**: masks, partial opacity, other transforms, `rowspan`, more encodings
-  (Shift_JIS, GBK, UTF-16…), compression.
+The phases already done are in [BROWSER_PLAN.md](BROWSER_PLAN.md) (the text browser),
+[JS_PLAN.md](JS_PLAN.md) (JavaScript through WebAssembly) and [GUI_PLAN.md](GUI_PLAN.md) (the
+graphical browser). Each is a good place to help.
 
 ## Contributing
 

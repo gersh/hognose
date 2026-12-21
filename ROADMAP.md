@@ -1,0 +1,188 @@
+# Roadmap: from here to a full browser
+
+Hognose is two browsers today:
+
+- **`gui`, the graphical browser.** It lays pages out in pixels with real fonts, draws images and
+  form controls, runs the page's JavaScript, and takes clicks, typing and scrolling. Its window
+  is a VNC connection. On macOS and Windows the [installers](packaging/README.md) wrap that up as
+  an ordinary app: it boots a small Linux in the background and shows the browser in its own
+  window. On Linux you run `gui` and point any VNC viewer at it.
+- **`browse`, the text browser**, for the terminal, like lynx. It came first and is still the
+  quickest way to read a page.
+
+Both share one engine: the HTML parser, CSS, networking, cookies, images and the JavaScript
+sandbox. This page says what is verified, what isn't, what is missing, and the order the
+missing parts should come in. Each phase is a good place to help; [AGENTS.md](AGENTS.md) says
+how to contribute.
+
+## What is verified
+
+Every crate that reads bytes from the network or the page has a machine-checked proof, and its
+build fails if the proof doesn't check. There is no `assume`, axiom or `#[trusted]` function in
+the repository, and no foreign code in the verified crates.
+
+| Proof | Meaning | Crates |
+|---|---|---|
+| **total** | On every input: no panic, no out-of-bounds access, no overflow, no undefined behaviour, and every loop ends | `tokenizer`, `html`, `css`, `layout`, `web` (URLs, HTTP messages, encodings), `cookie`, `image` (PNG, GIF, JPEG), `font`, `raster`, `visual`, `boxes`, `vnc`, `wasm` (decoder, validator, interpreter), `wasi`, `jsdom`, `shell`, `ui`, `devtools` |
+| **never panics** | The same, except termination: the code waits on the network, the keyboard or the viewer | `net`, `loader`, `gui`, `browse`, and the command-line tools |
+
+A few crates prove more than safety:
+
+- **Cookies:** what is stored and sent keeps the policy (domain, path, `Secure`, `HttpOnly`,
+  `SameSite`, expiry).
+- **JavaScript:** every run of a script returns to the browser within its fuel. A script can't
+  hang the browser, and a bug in the JavaScript engine can't reach outside the Wasm sandbox.
+- **Images:** every decoded image is `width × height` RGBA under a pixel limit.
+- **Painting:** every write is inside the canvas.
+- **The tokenizer:** tag and attribute names have no uppercase letters, and termination comes
+  from the state machine itself, not from a cap.
+- **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
+
+88 bugs were planted on purpose across the crates, and the prover refused every one.
+`tests/planted_bugs.py` plants them again.
+
+## What is not verified
+
+- **Behaving like other browsers.** The proofs are about safety, not about matching the specs.
+  Conformance is tested: html5lib-tests, WPT, layout against Chromium element by element, and
+  real sites scored against Chromium's screenshots.
+- **The JavaScript engine.** QuickJS-ng is C compiled to WebAssembly. It isn't proved, but it
+  runs inside the verified interpreter, so its bugs stay in the sandbox. The same holds for the
+  DOM glue written in C and JavaScript (`jsdom/engine`).
+- **TLS.** `https:` goes through `curl` in a helper process. What comes back is treated as
+  untrusted bytes, but the TLS connection itself is outside the proofs.
+- **What the installers add:** a Linux kernel, Alpine's userland, the VM's startup code, Rosetta
+  or QEMU on Apple silicon, and the macOS and Windows apps with their VNC viewers.
+- **Time and memory.** "Total" means a loop ends, not that it ends quickly. Running out of
+  memory or stack can still stop the program.
+- **The trusted base:** Rattle's proof checker, compiler front end, standard library contracts,
+  and its models of x86-64 and Linux. The README's [Assumptions](README.md#assumptions) has the
+  list.
+
+## What could be verified next
+
+Roughly from cheapest to hardest:
+
+1. **The same-origin policy.** Prove in `jsdom` and `net` that a script's requests and cookie
+   reads follow it, as `cookie` already proves its own policy.
+2. **Layout invariants.** Turn what `tests/run_box_props.py` checks on random pages into
+   theorems: boxes are finite, children stay inside a clipping parent, hit testing returns a
+   box under the point.
+3. **Memory bounds.** Prove caps on what one page can allocate (DOM size, image pixels, style
+   data), so a hostile page can't exhaust memory.
+4. **TLS in Rattle.** Moving TLS 1.3 inside the proofs would remove `curl` from the trusted
+   path. It is the largest unverified piece that reads network bytes.
+5. **Conformance against spec models.** Write a spec algorithm a second time as a model, for
+   example the URL parser or the tokenizer's state machine, and prove the code agrees with it.
+   This takes weeks per component.
+
+## What is still missing
+
+**Pages don't all look right.** Simple sites are close: Hacker News, Google and the Tuck School
+site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wikipedia matches on
+85–93% and the WHATWG spec on 82%. The README's site table lists the causes. Missing CSS:
+
+- rounded corners, shadows, background images and gradients;
+- generated content (`::before`, `::after`), `:hover` and `:focus`;
+- partial opacity, scaling and rotation, masks;
+- italics, web fonts (`@font-face`), and fallback fonts for characters a font lacks (emoji,
+  CJK);
+- table cells spanning rows, and SVG images.
+
+**JavaScript is slow.** The interpreter takes about 5–6 ns per WebAssembly instruction. That
+makes QuickJS 60–100× slower than native, and a JIT browser is faster again. Menus and content
+scripts are fine; frameworks start in under half a second on small pages; heavy single-page apps
+are unusable. A busy script gets a slice of fuel (about six seconds) each time something
+happens.
+
+**Pages load while the window waits.** The loader fetches the page and its resources one at a
+time over fresh connections without compression, and the window freezes until the page is in.
+
+**The window is basic.** It is a fixed-size VNC framebuffer, with one tab and no zoom, find,
+text selection, copying out, bookmarks or downloads. The installers aren't signed.
+
+**Scripts are confined.** There are no cross-origin requests (CORS), no `localStorage`,
+History API, canvas or keyboard events, and `dom/nodes` in WPT passes 74%.
+
+## The plan
+
+Phases are ordered by what users notice most. Each one ends with numbers that can be checked:
+a test suite, site scores, or a benchmark.
+
+### R1. Pages look right
+
+The engine of most visible progress. For each feature: the property in `visual`, the layout or
+painting in `boxes`, a hand page checked against Chromium, a planted bug, and the site scores.
+
+- Backgrounds: `background-image` (with the image decoders already there), `linear-gradient`,
+  `border-radius`, `box-shadow`.
+- Generated content (`::before`, `::after`, `content`), and `:hover`/`:focus` once the window
+  tracks the pointer.
+- Partial opacity and transforms (`scale`, `rotate`), then masks.
+- Text: italics, `@font-face` with WOFF2 (which needs a verified Brotli decoder), fallback
+  fonts, `text-decoration` styles.
+- Tables: `rowspan`. Images: SVG, and failed images that keep their `width` and `height`.
+- More sites in `tests/run_site_tests.py`, so progress is measured on what people visit.
+
+**Done when** Wikipedia and the WHATWG spec reach 95% of tiles, and ten more popular sites are
+in the suite with their baselines.
+
+### R2. Pages load quickly, without freezing the window
+
+- Load in the background and draw as content arrives, with progress in the bar and a way to stop.
+- `gzip` and `deflate` through the verified zlib already in the repository; keep-alive; several
+  resources at once.
+- An HTTP cache in memory, then on disk.
+
+**Done when** the window answers input while a page loads, and a cached revisit of a site in the
+suite is twice as fast as today.
+
+### R3. Faster JavaScript
+
+- Tune the interpreter: a register-based internal code, fused common instruction pairs, and no
+  stack checks the validator has already proved unnecessary. The aim is 2–3× faster.
+- Snapshot QuickJS after it starts, so each page skips the start-up work.
+- Research: a verified compiler from WebAssembly to x86-64, so that compiled code inherits the
+  sandbox proof. This is a big project and what it would take for heavy apps.
+
+**Done when** the W0 benchmarks run within 20× of native QuickJS, and the page tests run twice as
+fast.
+
+### R4. More of the web platform for scripts
+
+- Cross-origin `fetch` and XHR with CORS; keyboard events and focus; `localStorage`; the History
+  API; `requestAnimationFrame`; `MutationObserver`.
+- Canvas 2D on top of `raster`.
+
+**Done when** WPT `dom/nodes` passes 90%, and the same suites in `dom/events` and `fetch` have a
+runner and a baseline.
+
+### R5. A real window and the everyday features
+
+- A native X11 window on Linux (G4 in [GUI_PLAN.md](GUI_PLAN.md)); a window that resizes.
+- Zoom, find in page, text selection and copying (G5); tabs; bookmarks; downloads.
+- Signed and notarized installers, and updates.
+
+**Done when** someone can use it for a day of ordinary reading without reaching for another
+browser.
+
+### R6. The security model, and TLS inside the proofs
+
+- Prove the same-origin policy (see "What could be verified next").
+- TLS 1.3 in Rattle, replacing the curl helper.
+- Content Security Policy, mixed content blocking, and one process per site.
+
+**Done when** no unverified code sits between the network and the page except the Wasm-sandboxed
+JavaScript engine.
+
+### R7. Deeper verification, alongside the rest
+
+Each phase above adds proofs for the code it writes. This phase is for the properties that cut
+across: layout invariants as theorems, memory bounds for a page, and conformance against spec
+models for the parsers.
+
+## How to help
+
+Pick an item, open an issue saying you're on it, and send a pull request with its tests and
+proofs. The quickest ways in are R1 items, since each is contained, and pages that render
+badly: `tools/pagecheck.py URL` shows where hognose and Chromium part.
