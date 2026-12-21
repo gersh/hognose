@@ -457,6 +457,21 @@ BUGS = [
      "19 * (m(a3, b4) + m(a4, b3))",
      "18 * (m(a3, b4) + m(a4, b3))",
      "//crypto"),
+    ("SHA-512's small sigma 1 rotates by 62 where FIPS 180-4 says 61",
+     "crypto/src/sha512.rt",
+     "x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6)",
+     "x.rotate_right(19) ^ x.rotate_right(62) ^ (x >> 6)",
+     "//crypto"),
+    ("HMAC's outer pad is 0x5d where RFC 2104 says 0x5c",
+     "crypto/src/hmac.rt",
+     "concat(&masked(&k0, 0x5c), &ih)",
+     "concat(&masked(&k0, 0x5d), &ih)",
+     "//crypto"),
+    ("HKDF-Expand numbers its first block 0 where RFC 5869 says 1",
+     "crypto/src/hkdf.rt",
+     "let mut i: usize = 1;",
+     "let mut i: usize = 0;",
+     "//crypto"),
 ]
 
 def main():

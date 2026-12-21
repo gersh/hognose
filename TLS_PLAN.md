@@ -103,3 +103,31 @@ at 2.5 million a second through a pipe. That would make an X25519 exchange take 
 multiplied-out polynomial identities, and the bounds prove themselves once each product names
 its bound. The risk moves to the size of RSA-4096 and P-384 (many limbs, loops over them) and to
 the protocol theorem in T5. T1 starts with SHA-512 and HMAC on the same pattern.
+
+## T1 results
+
+All proved, with no assumption:
+
+- **SHA-512 and SHA-384** (`crypto/src/sha512.rt`): `sha512(m) ≡ spec.sha512 m` and
+  `sha384(m) ≡ spec.sha384 m` for every input, against `crypto/specs/Sha512.antt` (FIPS 180-4
+  sections 4.1.3 to 6.5). The two share the compression function and differ in the initial value
+  and in keeping six words. The proofs port those of SHA-256. The 128-byte blocks went past a
+  depth limit of the default tactic, so the word split proves word by word through a
+  congruence lemma. About 15 builds.
+- **HMAC-SHA-256** (`crypto/src/hmac.rt`): `hmac(k, m) ≡ spec.hmac k m` (RFC 2104), with keys
+  longer than a block hashed first. About 10 builds.
+- **HKDF-SHA-256** (`crypto/src/hkdf.rt`): `extract` and `expand` equal RFC 5869's definitions
+  (`crypto/specs/Hmac.antt`) for outputs up to 255 blocks. The expansion loop's invariant
+  relates the output so far to the blocks still to come. About 5 builds.
+
+Only SHA-256 has HMAC and HKDF here, because both suites in scope (AES-128-GCM and
+ChaCha20-Poly1305) use it; SHA-384 and SHA-512 are for certificate signatures in T3 and T4.
+
+Tested through `cryptodump` (`tests/run_crypto_tests.py`): 445/445 digests for each of SHA-256,
+SHA-384 and SHA-512 agree with `hashlib` (lengths 0 to 399, the NIST messages, one million `a`s);
+306/306 HMACs agree with RFC 4231's cases and Python's `hmac`; 203/203 HKDF outputs agree with
+RFC 5869's cases 1 to 3 and RFC 5869 computed in Python, up to 8,160 bytes. Three more planted
+bugs, a rotation in SHA-512, HMAC's outer pad and HKDF's first counter, are each refused.
+
+Speed, through a pipe on 16 MiB, varies between runs: SHA-512 runs at about 130 MiB/s, SHA-256 at
+70 to 90.

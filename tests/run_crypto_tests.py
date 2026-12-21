@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Checks the proved primitives of `crypto` (through `cryptodump`) against Python (test code).
 
-SHA-256 against hashlib: the NIST FIPS 180-4 example messages, every length from 0 to 200 (every
-padding case), random inputs and one million `a`s. Multiplication modulo 2 ^ 255 - 19 against
-Python's integers: random limbs below 2 ^ 52, all-largest limbs, zeros and ones.
+SHA-256, SHA-384 and SHA-512 against hashlib: the NIST FIPS 180-4 example messages, every length
+from 0 to 399 (every padding case), random inputs and one million `a`s. Multiplication modulo 2 ^ 255 - 19 against
+Python's integers: random limbs below 2 ^ 52, all-largest limbs, zeros and ones. HMAC-SHA-256
+against RFC 4231's cases and Python's hmac; HKDF-SHA-256 against RFC 5869's cases 1-3 and
+RFC 5869 computed in Python.
 
 Usage: tests/run_crypto_tests.py [--binary PATH]
 """
 import argparse
 import hashlib
+import hmac
 import random
 import subprocess
 import sys
@@ -29,22 +32,30 @@ def main():
     ]
     cases += [bytes(rng.randrange(256) for _ in range(n)) for n in range(201)]
     cases += [bytes(rng.randrange(256) for _ in range(rng.randrange(1, 70_000))) for _ in range(40)]
-    failed = 0
-    started = time.monotonic()
-    for m in cases:
-        got = subprocess.run([args.binary, "sha256"], input=m, capture_output=True, check=True).stdout
-        want = (hashlib.sha256(m).hexdigest() + "\n").encode()
-        if got != want:
-            failed += 1
-            print(f"length {len(m)}: got {got!r}, want {want!r}")
-    # Speed: 16 MiB through one run.
+    # SHA-512 and SHA-384 blocks are 128 bytes: lengths around them too.
+    cases += [bytes(rng.randrange(256) for _ in range(n)) for n in range(201, 400)]
     big = bytes(rng.randrange(256) for _ in range(1 << 24))
-    t = time.monotonic()
-    subprocess.run([args.binary, "sha256"], input=big, capture_output=True, check=True)
-    speed = 16 / (time.monotonic() - t)
-    print(f"sha256: {len(cases) - failed}/{len(cases)} digests agree with hashlib "
-          f"({time.monotonic() - started:.1f} s); {speed:.0f} MiB/s on 16 MiB")
-    return 1 if failed or field(args.binary, rng) else 0
+    failed = 0
+    for name in ["sha256", "sha384", "sha512"]:
+        bad = 0
+        started = time.monotonic()
+        for m in cases:
+            got = subprocess.run([args.binary, name], input=m, capture_output=True, check=True).stdout
+            want = (hashlib.new(name, m).hexdigest() + "\n").encode()
+            if got != want:
+                bad += 1
+                print(f"{name} length {len(m)}: got {got!r}, want {want!r}")
+        took = time.monotonic() - started
+        # Speed: 16 MiB through one run.
+        t = time.monotonic()
+        subprocess.run([args.binary, name], input=big, capture_output=True, check=True)
+        speed = 16 / (time.monotonic() - t)
+        print(f"{name}: {len(cases) - bad}/{len(cases)} digests agree with hashlib "
+              f"({took:.1f} s); {speed:.0f} MiB/s on 16 MiB")
+        failed += bad
+    failed += field(args.binary, rng)
+    failed += macs(args.binary, rng)
+    return 1 if failed else 0
 
 
 P = 2 ** 255 - 19
@@ -80,6 +91,78 @@ def field(binary, rng):
     print(f"fmul: {len(pairs) - failed}/{len(pairs)} products agree with Python modulo 2^255-19 "
           f"({len(pairs) / took / 1e6:.2f} M/s including the pipe)")
     return failed
+
+
+
+def field2(b):
+    return len(b).to_bytes(2, "big") + b
+
+
+def hkdf(salt, ikm, info, l):
+    prk = hmac.new(salt, ikm, "sha256").digest()
+    okm, t, i = b"", b"", 1
+    while len(okm) < l:
+        t = hmac.new(prk, t + info + bytes([i]), "sha256").digest()
+        okm += t
+        i += 1
+    return prk, okm[:l]
+
+
+def macs(binary, rng):
+    h = bytes.fromhex
+    # RFC 4231, test cases 1-4, 6 and 7 (case 5 truncates its output).
+    rfc4231 = [
+        (b"\x0b" * 20, b"Hi There", "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
+        (b"Jefe", b"what do ya want for nothing?", "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"),
+        (b"\xaa" * 20, b"\xdd" * 50, "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"),
+        (h("0102030405060708090a0b0c0d0e0f10111213141516171819"), b"\xcd" * 50,
+         "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"),
+        (b"\xaa" * 131, b"Test Using Larger Than Block-Size Key - Hash Key First",
+         "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"),
+        (b"\xaa" * 131, b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
+         "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"),
+    ]
+    cases = [(k, m, w) for k, m, w in rfc4231]
+    for _ in range(300):
+        k = bytes(rng.randrange(256) for _ in range(rng.choice([0, 1, 31, 32, 63, 64, 65, 100, 128, 200])))
+        m = bytes(rng.randrange(256) for _ in range(rng.randrange(300)))
+        cases.append((k, m, hmac.new(k, m, "sha256").hexdigest()))
+    bad = 0
+    for k, m, want in cases:
+        got = subprocess.run([binary, "hmac"], input=field2(k) + m, capture_output=True, check=True).stdout
+        if got != (want + "\n").encode():
+            bad += 1
+            print(f"hmac key {k.hex()} message {m.hex()}: got {got!r}, want {want}")
+    print(f"hmac: {len(cases) - bad}/{len(cases)} agree (RFC 4231 and Python's hmac)")
+    # RFC 5869, test cases 1-3: (ikm, salt, info, L, PRK, OKM).
+    rfc5869 = [
+        (b"\x0b" * 22, h("000102030405060708090a0b0c"), h("f0f1f2f3f4f5f6f7f8f9"), 42,
+         "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+         "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"),
+        (bytes(range(0x00, 0x50)), bytes(range(0x60, 0xb0)), bytes(range(0xb0, 0x100)), 82,
+         "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+         "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"),
+        (b"\x0b" * 22, b"", b"", 42,
+         "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+         "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"),
+    ]
+    cases = [(salt, ikm, info, l, prk + "\n" + okm + "\n") for ikm, salt, info, l, prk, okm in rfc5869]
+    for _ in range(200):
+        salt = bytes(rng.randrange(256) for _ in range(rng.choice([0, 32, 64, 80])))
+        ikm = bytes(rng.randrange(256) for _ in range(rng.randrange(100)))
+        info = bytes(rng.randrange(256) for _ in range(rng.randrange(60)))
+        l = rng.choice([0, 1, 12, 16, 31, 32, 33, 64, 100, 255 * 32])
+        prk, okm = hkdf(salt, ikm, info, l)
+        cases.append((salt, ikm, info, l, prk.hex() + "\n" + okm.hex() + "\n"))
+    worse = 0
+    for salt, ikm, info, l, want in cases:
+        data = field2(salt) + field2(ikm) + field2(info) + l.to_bytes(2, "big")
+        got = subprocess.run([binary, "hkdf"], input=data, capture_output=True, check=True).stdout
+        if got != want.encode():
+            worse += 1
+            print(f"hkdf L={l}: got {got[:80]!r}, want {want[:80]!r}")
+    print(f"hkdf: {len(cases) - worse}/{len(cases)} agree (RFC 5869 and Python)")
+    return bad + worse
 
 
 if __name__ == "__main__":
