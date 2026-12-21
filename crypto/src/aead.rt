@@ -1,0 +1,75 @@
+//! ChaCha20-Poly1305 (RFC 8439, section 2.8), proved against `specs/Aead.antt`: `open` gives
+//! back a message only when its tag is right, and then gives its decryption.
+
+ghost { use Rattle.crypto.specs.Aead as spec };
+ghost { from native.List use get_or, replicate };
+
+use crate::chacha20;
+use crate::hmac::concat;
+use crate::poly1305;
+
+/// `a` and then zeros up to a multiple of 16 bytes.
+fn padded(a: &[u8]) -> Vec<u8>
+    ensures { result ≡ a.now ++ spec.pad16 a.now }
+{
+    let mut out = a.to_vec();
+    let z = (16 - a.len() % 16) % 16;
+    for _ in 0..z {
+        out.push(0);
+    }
+    out
+}
+
+/// The tag of ciphertext `c` with additional data `aad`.
+fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], c: &[u8]) -> [u8; 16]
+    ensures { result ≡ spec.tag key.now nonce.now aad.now c.now }
+{
+    let b = chacha20::block(key, 0, nonce);
+    let Some((otk, _)) = b.split_first_chunk::<32>() else {
+        return [0; 16];
+    };
+    let lengths = concat(&(aad.len() as u64).to_le_bytes(), &(c.len() as u64).to_le_bytes());
+    let data = concat(&concat(&padded(aad), &padded(c)), &lengths);
+    poly1305::mac(otk, &data)
+}
+
+/// The 16 bytes of `a` and `b` are the same; the time this takes doesn't depend on where they
+/// differ.
+fn same(a: &[u8; 16], b: &[u8; 16]) -> bool
+    ensures { result ≡ true ↔ a.now ≡ b.now }
+{
+    let mut d: u8 = 0;
+    for i in 0usize..16 {
+        d = d | (a[i] ^ b[i]);
+    }
+    d == 0
+}
+
+/// `m` encrypted and authenticated with `aad`: the ciphertext and then the 16-byte tag.
+pub fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], m: &[u8]) -> Vec<u8>
+    requires { 1 + (length m.now + 63) / 64 ≤ 2 ^ 32 }
+    ensures { result ≡ spec.seal key.now nonce.now aad.now m.now }
+{
+    let c = chacha20::encrypt(key, 1, nonce, m);
+    let t = tag(key, nonce, aad, &c);
+    concat(&c, &t)
+}
+
+/// The message sealed in `sealed` with `aad`, if its tag is right.
+pub fn open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>>
+    requires { 1 + (length sealed.now + 63) / 64 ≤ 2 ^ 32 }
+    ensures {
+        elim result [
+            Some m ↦ spec.Opens key.now nonce.now aad.now sealed.now m
+        | None ↦ spec.Refuses key.now nonce.now aad.now sealed.now ]
+    }
+{
+    let Some((c, t)) = sealed.split_last_chunk::<16>() else {
+        return None;
+    };
+    let want = tag(key, nonce, aad, c);
+    if !same(&want, t) {
+        return None;
+    }
+    Some(chacha20::encrypt(key, 1, nonce, c))
+}

@@ -472,6 +472,21 @@ BUGS = [
      "let mut i: usize = 1;",
      "let mut i: usize = 0;",
      "//crypto"),
+    ("ChaCha20's quarter round rotates by 15 where RFC 8439 says 16",
+     "crypto/src/chacha20.rt",
+     "let d = (d ^ a).rotate_left(16);",
+     "let d = (d ^ a).rotate_left(15);",
+     "//crypto"),
+    ("Poly1305 folds the part above 2^130 back times 4, where 2^130 is 5 modulo p",
+     "crypto/src/poly1305.rt",
+     "let h0 = h0 + 5 * (h2 / M42);",
+     "let h0 = h0 + 4 * (h2 / M42);",
+     "//crypto"),
+    ("ChaCha20-Poly1305 opens a message when its tag is wrong",
+     "crypto/src/aead.rt",
+     "    if !same(&want, t) {\n        return None;\n    }\n",
+     "",
+     "//crypto"),
 ]
 
 def main():

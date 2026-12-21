@@ -57,6 +57,7 @@ def main():
     failed += macs(args.binary, rng)
     failed += chacha(args.binary, rng)
     failed += poly(args.binary, rng)
+    failed += aead(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -225,6 +226,51 @@ def poly(binary, rng):
     subprocess.run([binary, "poly1305"], input=bytes(32) + big, capture_output=True, check=True)
     speed = 4 / (time.monotonic() - t)
     print(f"poly1305: {len(cases) - bad}/{len(cases)} agree (RFC 8439 and cryptography); {speed:.0f} MiB/s on 4 MiB")
+    return bad
+
+
+def aead(binary, rng):
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    def run(mode, k, n, a, m):
+        data = k + n + len(a).to_bytes(2, "big") + a + m
+        return subprocess.run([binary, mode], input=data, capture_output=True, check=True).stdout
+    # RFC 8439, section 2.8.2.
+    key = bytes(range(0x80, 0xa0))
+    nonce = bytes.fromhex("070000004041424344454647")
+    aad = bytes.fromhex("50515253c0c1c2c3c4c5c6c7")
+    text = (b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
+            b"sunscreen would be it.")
+    tag = bytes.fromhex("1ae10b594f09e26a7e902ecbd0600691")
+    cases = [(key, nonce, aad, text)]
+    for _ in range(200):
+        cases.append((bytes(rng.randrange(256) for _ in range(32)), bytes(rng.randrange(256) for _ in range(12)),
+                      bytes(rng.randrange(256) for _ in range(rng.choice([0, 1, 12, 16, 17, 100]))),
+                      bytes(rng.randrange(256) for _ in range(rng.choice([0, 1, 15, 16, 17, 64, 65, 300])))))
+    bad = 0
+    checks = 0
+    for k, n, a, m in cases:
+        want = ChaCha20Poly1305(k).encrypt(n, m, a)
+        got = run("seal", k, n, a, m)
+        checks += 1
+        if got != want or (m == text and got[-16:] != tag):
+            bad += 1
+            print(f"seal length {len(m)}: got {got[-16:].hex()}, want {want[-16:].hex()}")
+        checks += 1
+        if run("open", k, n, a, want) != b"opened:" + m:
+            bad += 1
+            print(f"open length {len(m)}: did not open")
+        # Any change to the ciphertext, the tag or the additional data is refused.
+        i = rng.randrange(len(want))
+        changed = want[:i] + bytes([want[i] ^ (1 << rng.randrange(8))]) + want[i + 1:]
+        a2 = a[:-1] + bytes([a[-1] ^ 1]) if a else b"x"
+        for kind, a3, c3 in [("ciphertext or tag", a, changed), ("additional data", a2, want),
+                             ("truncated", a, want[:rng.randrange(16)])]:
+            checks += 1
+            if run("open", k, n, a3, c3) != b"refused":
+                bad += 1
+                print(f"open accepted a changed message ({kind}), length {len(m)}")
+    print(f"chacha20-poly1305: {checks - bad}/{checks} seal/open checks agree (RFC 8439 and cryptography; "
+          f"changed messages refused)")
     return bad
 
 
