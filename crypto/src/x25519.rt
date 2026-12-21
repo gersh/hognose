@@ -1,0 +1,214 @@
+//! X25519 (RFC 7748, section 5), proved against `specs/X25519.antt`. Numbers modulo
+//! 2 ^ 255 − 19 are five limbs of 51 bits; every step takes the same time whatever the key.
+
+ghost { use Rattle.crypto.specs.X25519 as spec };
+ghost { use Rattle.crypto.specs.Field as fs };
+ghost { from native.List use get_or };
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
+
+use crate::field;
+use crate::hmac;
+use crate::poly1305;
+
+/// 2 ^ 51.
+const LOW: u64 = 0x8_0000_0000_0000;
+
+/// 2 ^ 51, for 128-bit numbers.
+const L: u128 = 0x8_0000_0000_0000;
+
+/// Limbs below 2 ^ 62 carried into limbs below 2 ^ 52, with the same value modulo p.
+fn carry(a: [u64; 5]) -> [u64; 5]
+    requires { fs.Limbs62 a }
+    ensures { fs.Limbs52 result × (get_or result 4 0 < 2 ^ 51) × (fs.value result % fs.p ≡ fs.value a % fs.p) }
+{
+    let [c0, c1, c2, c3, c4] = a;
+    let r0 = c0 % LOW;
+    let c1 = c1 + c0 / LOW;
+    let r1 = c1 % LOW;
+    let c2 = c2 + c1 / LOW;
+    let r2 = c2 % LOW;
+    let c3 = c3 + c2 / LOW;
+    let r3 = c3 % LOW;
+    let c4 = c4 + c3 / LOW;
+    let r4 = c4 % LOW;
+    // 2 ^ 255 ≡ 19.
+    let s0 = r0 + 19 * (c4 / LOW);
+    [s0 % LOW, r1 + s0 / LOW, r2, r3, r4]
+}
+
+fn add(a: [u64; 5], b: [u64; 5]) -> [u64; 5]
+    requires { fs.Limbs52 a × fs.Limbs52 b }
+    ensures { fs.Limbs52 result × (fs.value result % fs.p ≡ spec.fadd (fs.value a % fs.p) (fs.value b % fs.p)) }
+{
+    let [a0, a1, a2, a3, a4] = a;
+    let [b0, b1, b2, b3, b4] = b;
+    carry([a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4])
+}
+
+/// a − b, as a + 4p − b: each limb of 4p is above any limb of b.
+fn sub(a: [u64; 5], b: [u64; 5]) -> [u64; 5]
+    requires { fs.Limbs52 a × fs.Limbs52 b }
+    ensures { fs.Limbs52 result × (fs.value result % fs.p ≡ spec.fsub (fs.value a % fs.p) (fs.value b % fs.p)) }
+{
+    let [a0, a1, a2, a3, a4] = a;
+    let [b0, b1, b2, b3, b4] = b;
+    carry([
+        a0 + 0x1f_ffff_ffff_ffb4 - b0,
+        a1 + 0x1f_ffff_ffff_fffc - b1,
+        a2 + 0x1f_ffff_ffff_fffc - b2,
+        a3 + 0x1f_ffff_ffff_fffc - b3,
+        a4 + 0x1f_ffff_ffff_fffc - b4,
+    ])
+}
+
+fn mul(a: [u64; 5], b: [u64; 5]) -> [u64; 5]
+    requires { fs.Limbs52 a × fs.Limbs52 b }
+    ensures { fs.Limbs52 result × (fs.value result % fs.p ≡ spec.fmul (fs.value a % fs.p) (fs.value b % fs.p)) }
+{
+    field::mul(a, b)
+}
+
+/// `a` when s is 0 and `b` when it is 1, by arithmetic rather than a branch.
+fn sel(s: u64, a: [u64; 5], b: [u64; 5]) -> [u64; 5]
+    requires { (s ≤ 1) × fs.Limbs52 a × fs.Limbs52 b }
+    ensures { fs.Limbs52 result × (fs.value result % fs.p ≡ spec.pick s (fs.value a % fs.p) (fs.value b % fs.p)) }
+{
+    let [a0, a1, a2, a3, a4] = a;
+    let [b0, b1, b2, b3, b4] = b;
+    let r = 1 - s;
+    [r * a0 + s * b0, r * a1 + s * b1, r * a2 + s * b2, r * a3 + s * b3, r * a4 + s * b4]
+}
+
+/// z ^ (p − 2) by squaring and multiplying, from the top bit of p − 2 = 2 ^ 255 − 21 down.
+fn invert(z: [u64; 5]) -> [u64; 5]
+    requires { fs.Limbs52 z }
+    ensures { fs.Limbs52 result × (fs.value result % fs.p ≡ (fs.value z % fs.p) ^ (fs.p - 2) % fs.p) }
+{
+    let mut acc: [u64; 5] = [1, 0, 0, 0, 0];
+    for i in 0usize..255 {
+        let t = 254 - i;
+        // Every bit of p − 2 below 255 is set but bits 2 and 4.
+        let b: u64 = if t == 2 || t == 4 { 0 } else { 1 };
+        let sq = mul(acc, acc);
+        acc = sel(b, sq, mul(sq, z));
+    }
+    acc
+}
+
+/// The scalar k decoded and clamped, as its low and high 128 bits.
+fn scalar(k: &[u8; 32]) -> [u128; 2]
+    ensures { (get_or result 0 0 < 2 ^ 128) × (get_or result 0 0 + 2 ^ 128 * get_or result 1 0 ≡ spec.scalar k.now) }
+{
+    let lo = poly1305::le(&k[..16]);
+    let hi = poly1305::le(&k[16..]);
+    [lo - lo % 8, hi % 0x4000_0000_0000_0000_0000_0000_0000_0000 + 0x4000_0000_0000_0000_0000_0000_0000_0000]
+}
+
+/// Bit t of the number whose low and high 128 bits are n.
+fn bit(n: [u128; 2], t: usize) -> u64
+    requires { (get_or n 0 0 < 2 ^ 128) × (t < 256) }
+    ensures { result ≡ (get_or n 0 0 + 2 ^ 128 * get_or n 1 0) / 2 ^ t % 2 }
+{
+    let [lo, hi] = n;
+    if t < 128 { ((lo >> (t as u32)) % 2) as u64 } else { ((hi >> ((t - 128) as u32)) % 2) as u64 }
+}
+
+/// The u-coordinate decoded, in limbs.
+fn coordinate(u: &[u8; 32]) -> [u64; 5]
+    ensures { fs.Limbs52 result × (fs.value result ≡ spec.coordinate u.now) }
+{
+    let lo = poly1305::le(&u[..16]);
+    let hi = poly1305::le(&u[16..]) % 0x8000_0000_0000_0000_0000_0000_0000_0000;
+    [
+        (lo % L) as u64,
+        ((lo / L) % L) as u64,
+        (lo / L / L + (hi % 0x200_0000) * 0x400_0000) as u64,
+        ((hi / 0x200_0000) % L) as u64,
+        (hi / 0x200_0000 / L) as u64,
+    ]
+}
+
+/// The limbs of a modulo p, each below 2 ^ 51.
+fn freeze(a: [u64; 5]) -> [u64; 5]
+    requires { fs.Limbs52 a }
+    ensures { fs.Limbs51 result × (fs.value result ≡ fs.value a % fs.p) }
+{
+    // Below 2p.
+    let [a0, a1, a2, a3, a4] = carry(a);
+    let u0 = a0 % LOW;
+    let a1 = a1 + a0 / LOW;
+    let u1 = a1 % LOW;
+    let a2 = a2 + a1 / LOW;
+    let u2 = a2 % LOW;
+    let a3 = a3 + a2 / LOW;
+    let u3 = a3 % LOW;
+    let u4 = a4 + a3 / LOW;
+    // The same plus 19: it reaches 2 ^ 255 exactly when the number is p or more.
+    let w0 = u0 + 19;
+    let w1 = u1 + w0 / LOW;
+    let w2 = u2 + w1 / LOW;
+    let w3 = u3 + w2 / LOW;
+    let w4 = u4 + w3 / LOW;
+    let b = w4 / LOW;
+    let r = 1 - b;
+    [
+        r * u0 + b * (w0 % LOW),
+        r * u1 + b * (w1 % LOW),
+        r * u2 + b * (w2 % LOW),
+        r * u3 + b * (w3 % LOW),
+        r * u4 + b * (w4 % LOW),
+    ]
+}
+
+/// The 32 little-endian bytes of a modulo p.
+fn encode(a: [u64; 5]) -> Vec<u8>
+    requires { fs.Limbs52 a }
+    ensures { result ≡ little_endian 32 (fs.value a % fs.p) }
+{
+    let [u0, u1, u2, u3, u4] = freeze(a);
+    let lo = (u0 as u128) + (u1 as u128) * L + ((u2 as u128) % 0x400_0000) * L * L;
+    let hi = (u2 as u128) / 0x400_0000 + (u3 as u128) * 0x200_0000 + (u4 as u128) * 0x200_0000 * L;
+    hmac::concat(&lo.to_le_bytes(), &hi.to_le_bytes())
+}
+
+/// X25519(k, u): the u-coordinate of k times the point with u-coordinate u.
+pub fn x25519(k: &[u8; 32], u: &[u8; 32]) -> Vec<u8>
+    ensures { result ≡ spec.x25519 k.now u.now }
+{
+    let sk = scalar(k);
+    let x1 = coordinate(u);
+    let mut x2: [u64; 5] = [1, 0, 0, 0, 0];
+    let mut z2: [u64; 5] = [0, 0, 0, 0, 0];
+    let mut x3 = x1;
+    let mut z3: [u64; 5] = [1, 0, 0, 0, 0];
+    let mut swap: u64 = 0;
+    for i in 0usize..255 {
+        let t = 254 - i;
+        let kt = bit(sk, t);
+        let s = (swap + kt) % 2;
+        let sx2 = sel(s, x2, x3);
+        let sz2 = sel(s, z2, z3);
+        let sx3 = sel(s, x3, x2);
+        let sz3 = sel(s, z3, z2);
+        let a = add(sx2, sz2);
+        let aa = mul(a, a);
+        let b = sub(sx2, sz2);
+        let bb = mul(b, b);
+        let e = sub(aa, bb);
+        let c = add(sx3, sz3);
+        let d = sub(sx3, sz3);
+        let da = mul(d, a);
+        let cb = mul(c, b);
+        let dpc = add(da, cb);
+        let dmc = sub(da, cb);
+        let a24: [u64; 5] = [121665, 0, 0, 0, 0];
+        x2 = mul(aa, bb);
+        z2 = mul(e, add(aa, mul(a24, e)));
+        x3 = mul(dpc, dpc);
+        z3 = mul(x1, mul(dmc, dmc));
+        swap = kt;
+    }
+    let x = sel(swap, x2, x3);
+    let z = sel(swap, z2, z3);
+    encode(mul(x, invert(z)))
+}

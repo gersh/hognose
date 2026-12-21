@@ -497,6 +497,16 @@ BUGS = [
      "let mut c: u64 = 2;",
      "let mut c: u64 = 1;",
      "//crypto"),
+    ("X25519's ladder uses a24 = 121666 where RFC 7748 says 121665",
+     "crypto/src/x25519.rt",
+     "let a24: [u64; 5] = [121665, 0, 0, 0, 0];",
+     "let a24: [u64; 5] = [121666, 0, 0, 0, 0];",
+     "//crypto"),
+    ("X25519 clears two low bits of the scalar where RFC 7748 clears three",
+     "crypto/src/x25519.rt",
+     "[lo - lo % 8,",
+     "[lo - lo % 4,",
+     "//crypto"),
 ]
 
 def main():
@@ -518,9 +528,11 @@ def main():
             proc = subprocess.run([bazel, "build", target], capture_output=True, text=True)
         finally:
             file.write_text(text)
-        # An unproved goal, or a hand proof that no longer follows (where a goal has one).
+        # An unproved goal, or a hand proof that no longer follows (where a goal has one): omega
+        # says the goal does not follow, grind that it did not find the terms it needs.
         goals = [line.strip() for line in proc.stderr.splitlines() + proc.stdout.splitlines()
-                 if line.strip().startswith("goal ") or "the goal does not follow" in line]
+                 if line.strip().startswith("goal ") or "the goal does not follow" in line
+                 or "list a lemma about the terms that it did not look into" in line]
         if proc.returncode != 0 and goals:
             print(f"REFUSED  {what}\n         {goals[0][:110]}")
         else:

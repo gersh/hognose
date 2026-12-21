@@ -5,7 +5,8 @@ SHA-256, SHA-384 and SHA-512 against hashlib: the NIST FIPS 180-4 example messag
 from 0 to 399 (every padding case), random inputs and one million `a`s. Multiplication modulo 2 ^ 255 - 19 against
 Python's integers: random limbs below 2 ^ 52, all-largest limbs, zeros and ones. HMAC-SHA-256
 against RFC 4231's cases and Python's hmac; HKDF-SHA-256 against RFC 5869's cases 1-3 and
-RFC 5869 computed in Python.
+RFC 5869 computed in Python. X25519 against RFC 7748 (its vectors and 1,000 iterations),
+Wycheproof and cryptography.
 
 Usage: tests/run_crypto_tests.py [--binary PATH]
 """
@@ -60,6 +61,7 @@ def main():
     failed += poly(args.binary, rng)
     failed += aead(args.binary, rng)
     failed += aes(args.binary, rng)
+    failed += x25519(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -342,6 +344,60 @@ def aes(binary, rng):
     speed = 4 / (time.monotonic() - t)
     print(f"aes128: {len(cases) - bad}/{len(cases)} agree (FIPS 197 and cryptography); {speed:.0f} MiB/s on 4 MiB")
     return bad
+
+
+def x25519(binary, rng):
+    import json
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+
+    def run(k, u):
+        return bytes.fromhex(subprocess.run([binary, "x25519"], input=k + u, capture_output=True,
+                                            check=True).stdout.strip().decode())
+    h = bytes.fromhex
+    # RFC 7748, sections 5.2 and 6.1.
+    cases = [
+        (h("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
+         h("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"),
+         h("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")),
+        (h("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d"),
+         h("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"),
+         h("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")),
+        (h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"), (9).to_bytes(32, "little"),
+         h("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")),
+        (h("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"), (9).to_bytes(32, "little"),
+         h("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")),
+        (h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"),
+         h("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"),
+         h("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")),
+    ]
+    for _ in range(300):
+        k = bytes(rng.randrange(256) for _ in range(32))
+        u = bytes(rng.randrange(256) for _ in range(32))
+        # cryptography refuses a point of small order; a random u almost never is one.
+        want = X25519PrivateKey.from_private_bytes(k).exchange(X25519PublicKey.from_public_bytes(u))
+        cases.append((k, u, want))
+    path = pathlib.Path(__file__).parent / "wycheproof" / "x25519_test.json"
+    proof = [(h(t["private"]), h(t["public"]), h(t["shared"]))
+             for g in json.loads(path.read_text())["testGroups"] for t in g["tests"]]
+    bad = 0
+    started = time.monotonic()
+    for k, u, want in cases + proof:
+        got = run(k, u)
+        if got != want:
+            bad += 1
+            print(f"x25519 {k.hex()} {u.hex()}: got {got.hex()}, want {want.hex()}")
+    took = time.monotonic() - started
+    # RFC 7748, section 5.2: k and u become X25519(k, u) and k, 1,000 times.
+    k = u = (9).to_bytes(32, "little")
+    for _ in range(1000):
+        k, u = run(k, u), k
+    iterated = k == h("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")
+    if not iterated:
+        print(f"x25519 1,000 iterations: got {k.hex()}")
+    count = len(cases) + len(proof)
+    print(f"x25519: {count - bad}/{count} agree (RFC 7748, Wycheproof {len(proof)} and cryptography; "
+          f"{took / count * 1000:.1f} ms each with the process); 1,000 iterations {'right' if iterated else 'WRONG'}")
+    return bad + (0 if iterated else 1)
 
 
 if __name__ == "__main__":

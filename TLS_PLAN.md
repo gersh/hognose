@@ -173,6 +173,28 @@ ciphertext, tag, additional data and truncation refused; and Wycheproof's vector
 rotation in ChaCha20's quarter round, Poly1305's fold of 2^130 as 4 instead of 5, an `open` that
 skips the tag check, AES's xtime reducing by 0x1d, and GCM counting from the tag's counter block.
 
+## T3 results so far
+
+- **X25519** (`crypto/src/x25519.rt`), proved with no assumption: `x25519(k, u)` equals RFC 7748,
+  section 5 (`crypto/specs/X25519.antt`), for every 32-byte scalar and u-coordinate. The spec
+  is the section's own loop: decodeScalar25519 and decodeUCoordinate (the scalar's clamping is
+  written as arithmetic on the number its bytes spell, with the RFC's byte operations beside it),
+  the Montgomery ladder over the bits 254 down to 0 with its conditional swaps, and
+  x_2 · z_2^(p − 2) encoded in 32 bytes. Field elements are five limbs of 51 bits, kept below
+  2^52 between steps; each operation is proved to agree with the field's operation modulo p,
+  and the ladder's invariant says the state left to run equals the spec's state left to run.
+  The swaps and the final reduction are arithmetic, not branches, so the time taken doesn't
+  depend on the key; the inversion branches only on the bits of p − 2, which are public. About
+  20 builds. The default tactic proves the carries, subtraction and decoding by itself; the hand
+  proofs (about 320 lines) are the bit lemmas, the inversion's exponent, the final reduction and
+  the ladder step, which `grind` closes from the operations' contracts.
+
+  Tested through `cryptodump`: 823/823 agree with RFC 7748's vectors (sections 5.2 and 6.1),
+  Wycheproof's 518 X25519 cases and 300 random pairs through `cryptography`, and the section 5.2
+  test of 1,000 iterations. Two more planted bugs, a24 = 121666 and a scalar that keeps bit 2,
+  are each refused. Not yet done: refusing an all-zero shared secret, which RFC 8446 asks of the
+  handshake (T5).
+
 Speed, through a pipe on 4 MiB: ChaCha20 about 120 MiB/s, Poly1305 140, ChaCha20-Poly1305 60,
 AES-128 20 and AES-128-GCM 7. GCM's bit-by-bit multiplication and the AES key schedule redone
 for each block are the slow parts. 7 MiB/s is about 2 ms for a full 16 KiB record, enough for
