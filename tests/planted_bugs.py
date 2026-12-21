@@ -417,6 +417,21 @@ BUGS = [
      "    if a >= b || b > sizes.len() || a >= at.len() || b - 1 >= at.len() {",
      "    if a >= b || b > sizes.len() || a >= at.len() {",
      "//boxes"),
+    ("calc() divides without checking the divisor is not zero",
+     "css/src/calc.rt",
+     "    if b.length || b.num == 0 {",
+     "    if b.length {",
+     "//css"),
+    ("calc() divides the most negative product by -1",
+     "css/src/calc.rt",
+     "    out.num = cap(a.num.saturating_mul(MICRO).max(-FLOOR) / d);",
+     "    out.num = cap(a.num.saturating_mul(MICRO) / d);",
+     "//css"),
+    ("calc() reads an operator with no open parenthesis",
+     "css/src/calc.rt",
+     "            Tok::Delim(c) => {\n                let n = stack.len();\n                if n == 0 {\n                    return None;\n                }\n                operator(stack.get_mut(n - 1)?, *c)?;",
+     "            Tok::Delim(c) => {\n                let n = stack.len();\n                operator(stack.get_mut(n - 1)?, *c)?;",
+     "//css"),
 ]
 
 def main():

@@ -23,6 +23,13 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   color is used), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
   `grid-row`, `grid-column`.
 - `@media` is evaluated on the viewport (see `css/README.md`).
+- `calc()`, `min()`, `max()` and `clamp()` (`css::calc`) for lengths: margins, padding,
+  borders, sizes and their limits, `font-size`, `line-height`, flex bases, gaps, offsets and
+  grid tracks. One in a single unit becomes a plain length; one that mixes them is kept as
+  `Spec::Calc` and computed to pixels plus a percentage (`Len::Pct` has a pixel offset for it).
+  A negative result is clamped to 0 where the property can't be negative.
+- `mask-image` (and `-webkit-mask-image`, `mask`): masks aren't applied, so a box with one
+  doesn't paint its background (usually an icon's colour, which the mask would cut to shape).
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
   `in`, `cm`, `mm`, `q`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
   `transparent`, `currentcolor`); `inherit`, `initial`, `unset`; `!important`; quirks-mode

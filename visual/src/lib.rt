@@ -29,15 +29,15 @@ use html::{Dom, Quirks, Tag};
 pub use flow::{Clear, Float, Flow, Justify, Place, Position};
 pub use grid::{Area, Areas, Grid, Grids, Line, Size, Track, Tracks};
 pub use values::{BorderStyle, Family, VAlign};
-use values::{Basis, MAX_FONT, MICRO, Spec, len_of, to_px, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
+use values::{Basis, MAX_FONT, MICRO, Spec, len_of, length_in, calc_px, to_px, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
 
 /// A computed length: in 1/64 pixels, or a percentage (in millionths of a percent) of what
-/// layout resolves it against.
+/// layout resolves it against plus an offset in 1/64 pixels (from a `calc()`, else 0).
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub enum Len {
     Auto,
     Px(i64),
-    Pct(i64),
+    Pct(i64, i64),
     /// `none`, for the `max-` properties.
     Unlimited,
 }
@@ -125,8 +125,8 @@ const VERTICAL_ALIGN: usize = 33;
 /// The flow properties, numbered from here (`flow::COUNT` of them).
 const FLOW: usize = 34;
 /// The grid properties, numbered from here (`grid::COUNT` of them).
-const GRID: usize = 59;
-pub const PROPS: usize = 70;
+const GRID: usize = 60;
+pub const PROPS: usize = 71;
 
 
 const MEDIUM: i64 = 16 * 64;
@@ -175,6 +175,8 @@ fn non_negative(s: Spec) -> Option<Spec> {
         Spec::Percent(v) => {
             if v >= 0 { Some(Spec::Percent(v)) } else { None }
         }
+        // A `calc()` is clamped when it is used, not refused.
+        Spec::Calc(c, _) => Some(Spec::Calc(c, true)),
         _ => None,
     }
 }
@@ -218,7 +220,7 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         if let Some(k) = font_keyword(w) {
             return Some(k);
         }
-        return non_negative(length(one?, quirks)?);
+        return non_negative(length_in(v, quirks)?);
     }
     if p == FONT_FAMILY {
         return family(v);
@@ -227,20 +229,20 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         if w == b"normal" {
             return Some(Spec::Normal);
         }
-        if let Tok::Number(n) = one? {
+        if let Some(Tok::Number(n)) = one {
             let x = number(n.as_slice())?;
             return if x >= 0 { Some(Spec::Number(x)) } else { None };
         }
-        return non_negative(length(one?, false)?);
+        return non_negative(length_in(v, false)?);
     }
     if p >= MARGIN && p < MARGIN + 4 {
         if w == b"auto" {
             return Some(Spec::Auto);
         }
-        return length(one?, quirks);
+        return length_in(v, quirks);
     }
     if p >= PADDING && p < PADDING + 4 {
-        return non_negative(length(one?, quirks)?);
+        return non_negative(length_in(v, quirks)?);
     }
     if p >= BORDER_WIDTH && p < BORDER_WIDTH + 4 {
         return border_width(v, quirks);
@@ -252,13 +254,13 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         if w == b"auto" {
             return Some(Spec::Auto);
         }
-        return non_negative(length(one?, quirks)?);
+        return non_negative(length_in(v, quirks)?);
     }
     if p == MAX_WIDTH || p == MAX_HEIGHT {
         if w == b"none" {
             return Some(Spec::NoneValue);
         }
-        return non_negative(length(one?, quirks)?);
+        return non_negative(length_in(v, quirks)?);
     }
     if p == BOX_SIZING {
         return match w {
@@ -268,7 +270,7 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         };
     }
     if p == SPACING {
-        return non_negative(length(one?, quirks)?);
+        return non_negative(length_in(v, quirks)?);
     }
     if p == VERTICAL_ALIGN {
         if let Some(a) = valign(w) {
@@ -786,6 +788,11 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
                     v.font_size = parent.font_size.saturating_mul(x.max(0).min(1 << 30)) / (100 * MICRO);
                 }
             }
+            Spec::Calc(c, _) => {
+                let pct = c.v[css::calc::PCT].max(-(1 << 30)).min(1 << 30);
+                v.keyword = 0;
+                v.font_size = calc_px(c, &pb).saturating_add(parent.font_size.min(MAX_FONT).saturating_mul(pct) / (100 * MICRO));
+            }
             _ => {}
         },
     }
@@ -823,6 +830,10 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             Spec::Number(x) => LineHeight::Number(x.max(0).min(1 << 40)),
             Spec::Length(x, u) => LineHeight::Px(to_px(x, u, &b)),
             Spec::Percent(x) => LineHeight::Px(v.font_size.saturating_mul(x.max(0).min(1 << 30)) / (100 * MICRO)),
+            Spec::Calc(c, _) => {
+                let pct = c.v[css::calc::PCT].max(0).min(1 << 30);
+                LineHeight::Px(calc_px(c, &b).saturating_add(v.font_size.saturating_mul(pct) / (100 * MICRO)).max(0))
+            }
             _ => LineHeight::Normal,
         },
     };
@@ -851,6 +862,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         };
         let w = match own(BORDER_WIDTH + k) {
             Spec::Length(x, u) => to_px(x, u, &b),
+            Spec::Calc(c, _) => calc_px(c, &b).max(0),
             _ => 3 * 64,
         };
         let visible = style != BorderStyle::None && style != BorderStyle::Hidden;
@@ -894,7 +906,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         let s = if k < fs.len() { fs[k] } else { Spec::Initial };
         match s {
             Spec::Inherit => inherited,
-            Spec::Percent(_) | Spec::Length(_, _) | Spec::Auto => len_of(s, &b, init),
+            Spec::Percent(_) | Spec::Length(_, _) | Spec::Calc(_, _) | Spec::Auto => len_of(s, &b, init),
             _ => init,
         }
     };

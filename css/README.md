@@ -51,7 +51,18 @@ per CSS pixel), `color`, `monochrome`, `hover`, `pointer`, `prefers-color-scheme
 `prefers-reduced-motion` and `prefers-contrast` (no preference), `forced-colors` (none),
 `display-mode` (browser), `scripting`, `update`, `color-gamut`, `dynamic-range`, `grid` and
 `overflow-block`/`-inline`. A feature it doesn't know doesn't hold, as in browsers. Range forms
-are for `width`, `height` and `resolution` only.
+are for `width`, `height` and `resolution` only. A width or height can be a `calc()` (in a
+range form, on the right of the name only).
+
+**`calc()`** (`src/calc.rt`, CSS Values 4 §10). `eval` reads `calc()`, `min()`, `max()` and
+`clamp()`, nested and with parentheses, into a sum of terms, one per unit: absolute units become
+pixels, and `em`, `rem`, `ex`, `ch`, the viewport units and `%` stay apart for layout to
+resolve. A product needs a plain number on one side, a quotient a non-zero number on the right,
+and `+` and `-` need whitespace around them (`calc(10px+5px)` is invalid, as in browsers).
+`min()`, `max()` and `clamp()` need their arguments in one unit (`min(300px, 3in)` works,
+`min(300px, 50%)` doesn't), since comparing others takes the layout. `visual` uses it for
+lengths, and a media query for its bounds. The tokens are flat, so it keeps a stack of open
+parentheses, 32 deep at most, instead of recursing.
 
 **`var()`.** Custom properties aren't computed: a `var(--x, fallback)` takes its fallback (nested
 ones too), and a `var()` with no fallback makes the declaration `unset`, as one whose variable
@@ -105,13 +116,16 @@ python3 tests/run_cascade_tests.py
   - 150,000 rules: 0.17 s;
   - nesting depth 3,000: 0.07 s.
 
-Five planted bugs were refused by the prover:
+Eight planted bugs were refused by the prover:
 
 - an unchecked index in `selector::flag`;
 - a tokenizer loop that might not advance;
 - a media query's closing parenthesis searched for without moving on;
 - a media query number read one byte past its end;
-- the tokens after an unclosed `var()` copied from one past the end.
+- the tokens after an unclosed `var()` copied from one past the end;
+- `calc()` dividing without checking the divisor isn't zero;
+- `calc()` dividing the most negative product by -1;
+- `calc()` reading an operator with no open parenthesis.
 
 ## Layout
 
@@ -120,6 +134,7 @@ Five planted bugs were refused by the prover:
 | `src/syntax.rt` | the tokenizer (CSS Syntax §4), with input preprocessing |
 | `src/parse.rt` | style sheets, rules, declaration lists, `style` attributes, `var()` fallbacks |
 | `src/media.rt` | media queries evaluated on a screen |
+| `src/calc.rt` | `calc()`, `min()`, `max()` and `clamp()` as sums of terms by unit |
 | `src/selector.rt` | selector parsing, specificity, matching |
 | `src/cascade.rt` | property values, the cascade, inheritance |
 | `src/ua.rt` | the user-agent style sheet |
