@@ -195,6 +195,29 @@ skips the tag check, AES's xtime reducing by 0x1d, and GCM counting from the tag
   are each refused. Not yet done: refusing an all-zero shared secret, which RFC 8446 asks of the
   handshake (T5).
 
+- **Big numbers** (`crypto/src/bignum.rt`), proved with no assumption against plain arithmetic on
+  the numbers that lists of 32-bit digits spell (`crypto/specs/Bignum.antt`): Montgomery's
+  multiplication (HAC 14.36) for any odd n of any length, then add, subtract and multiply modulo n
+  (a product is two Montgomery passes; 2^(32 l) cancels because n is odd), 2^(64 l) mod n by
+  doubling, and x^e mod n one bit of e at a time. `bignum::pow` checks that n is odd and above 1
+  and that x is below n, works out −1/n_0 mod 2^32 by Newton's iteration and checks the answer at
+  run time, and proves that `Some r` means r = x^e mod n. What isn't proved: that it says `Some`
+  for every good input (that would need Newton's iteration proved); tests cover it. RSA-2048 with
+  e = 65537 takes about 4 ms.
+- **RSASSA-PKCS1-v1_5** (`crypto/src/rsa.rt`): a signature that `pkcs1_verify(n, e, s, t)` accepts
+  verifies by RFC 8017, section 8.2.2, for the DER DigestInfo t (`crypto/specs/Rsa.antt`): s has
+  as many bytes as n, s < n, and the k bytes of s^e mod n are 00 01 FF…FF 00 t. The proof is of
+  this direction, which is the one a connection's safety rests on; that every valid signature is
+  accepted is tested, not proved. Keys up to 131,072 bits.
+
+  Tested through `cryptodump`: x^e mod n 214/214 with Python's `pow`, and refusals of even n,
+  n = 1 and x ≥ n; PKCS #1 554/554: Wycheproof's 2048-bit SHA-256 and 3072-bit SHA-384 files
+  (518 cases) and keys of 2048, 3072 and 4096 bits made by `cryptography`, each with a good
+  signature, a flipped bit and another message. Four more planted bugs are refused: the top bit
+  of each exponent digit skipped, the final subtraction forgetting its borrow, a digit's bytes
+  taken in the wrong order, and FE in place of FF in the padding. Still to come in T3: RSA-PSS,
+  then ECDSA on P-256 and P-384.
+
 Speed, through a pipe on 4 MiB: ChaCha20 about 120 MiB/s, Poly1305 140, ChaCha20-Poly1305 60,
 AES-128 20 and AES-128-GCM 7. GCM's bit-by-bit multiplication and the AES key schedule redone
 for each block are the slow parts. 7 MiB/s is about 2 ms for a full 16 KiB record, enough for

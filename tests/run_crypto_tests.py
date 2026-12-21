@@ -63,6 +63,7 @@ def main():
     failed += aes(args.binary, rng)
     failed += x25519(args.binary, rng)
     failed += modpow(args.binary, rng)
+    failed += rsa_pkcs1(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -437,6 +438,61 @@ def modpow(binary, rng):
     count = len(cases) + len(refusals)
     print(f"modpow: {count - bad}/{count} agree (Python's pow, and refusals; "
           f"{took / len(cases) * 1000:.1f} ms each with the process)")
+    return bad
+
+
+def rsa_pkcs1(binary, rng):
+    """RSASSA-PKCS1-v1_5 verification against Wycheproof and keys made by cryptography."""
+    import hashlib
+    import json
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    prefix = {"SHA-256": bytes.fromhex("3031300d060960864801650304020105000420"),
+              "SHA-384": bytes.fromhex("3041300d060960864801650304020205000430")}
+    digest = {"SHA-256": hashlib.sha256, "SHA-384": hashlib.sha384}
+
+    def field(b):
+        return len(b).to_bytes(2, "big") + b
+
+    def run(n, e, sig, info):
+        out = subprocess.run([binary, "rsa-pkcs1"], input=field(n) + field(e) + field(sig) + field(info),
+                             capture_output=True, check=True).stdout.strip().decode()
+        return out == "valid"
+    bad = count = 0
+    for name in ["rsa_signature_2048_sha256_test.json", "rsa_signature_3072_sha384_test.json"]:
+        path = pathlib.Path(__file__).parent / "wycheproof" / name
+        for g in json.loads(path.read_text())["testGroups"]:
+            n = bytes.fromhex(g["publicKey"]["modulus"]).lstrip(b"\0")
+            e = bytes.fromhex(g["publicKey"]["publicExponent"])
+            for t in g["tests"]:
+                info = prefix[g["sha"]] + digest[g["sha"]](bytes.fromhex(t["msg"])).digest()
+                got = run(n, e, bytes.fromhex(t["sig"]), info)
+                count += 1
+                if t["result"] != "acceptable" and got != (t["result"] == "valid"):
+                    bad += 1
+                    print(f"rsa-pkcs1 {name} case {t['tcId']}: got {got}, want {t['result']}")
+    made = 0
+    started = time.monotonic()
+    for bits in [2048, 3072, 4096]:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+        pub = key.public_key().public_numbers()
+        n = pub.n.to_bytes((bits + 7) // 8, "big")
+        e = pub.e.to_bytes(3, "big")
+        for _ in range(4):
+            msg = bytes(rng.randrange(256) for _ in range(rng.randrange(100)))
+            sig = key.sign(msg, padding.PKCS1v15(), hashes.SHA256())
+            info = prefix["SHA-256"] + hashlib.sha256(msg).digest()
+            flipped = bytearray(sig)
+            flipped[rng.randrange(len(sig))] ^= 1 << rng.randrange(8)
+            other = prefix["SHA-256"] + hashlib.sha256(msg + b"x").digest()
+            for s, i, want in [(sig, info, True), (bytes(flipped), info, False), (sig, other, False)]:
+                made += 1
+                if run(n, e, s, i) != want:
+                    bad += 1
+                    print(f"rsa-pkcs1 {bits}-bit key: got {not want}, want {want}")
+    took = time.monotonic() - started
+    print(f"rsa-pkcs1: {count + made - bad}/{count + made} agree (Wycheproof {count} and cryptography's keys; "
+          f"{took / made * 1000:.1f} ms each with the process)")
     return bad
 
 

@@ -507,6 +507,26 @@ BUGS = [
      "[lo - lo % 8,",
      "[lo - lo % 4,",
      "//crypto"),
+    ("Modular power skips the top bit of each digit of the exponent",
+     "crypto/src/bignum.rt",
+     "let mut s: u64 = 32;",
+     "let mut s: u64 = 31;",
+     "//crypto"),
+    ("The final subtraction of Montgomery's method forgets the borrow from the digit below",
+     "crypto/src/bignum.rt",
+     "let x = (t[j] as u64) + 0x1_0000_0000 - nj - borrow;",
+     "let x = (t[j] as u64) + 0x1_0000_0000 - nj;",
+     "//crypto"),
+    ("RSA takes the bytes of each digit in the wrong order",
+     "crypto/src/rsa.rt",
+     "out.push(((m[p / 4] >> (8 * r)) % 256) as u8);",
+     "out.push(((m[p / 4] >> (8 * (3 - r))) % 256) as u8);",
+     "//crypto"),
+    ("RSA's PKCS #1 padding uses 0xfe bytes where RFC 8017 says 0xff",
+     "crypto/src/rsa.rt",
+     "out.push(255);",
+     "out.push(254);",
+     "//crypto"),
 ]
 
 def main():
@@ -529,10 +549,14 @@ def main():
         finally:
             file.write_text(text)
         # An unproved goal, or a hand proof that no longer follows (where a goal has one): omega
-        # says the goal does not follow, grind that it did not find the terms it needs.
-        goals = [line.strip() for line in proc.stderr.splitlines() + proc.stdout.splitlines()
+        # says the goal does not follow, grind that it did not find the terms it needs, and any
+        # other error is placed in a proof file (only the code changed, so the proof was refused).
+        lines = proc.stderr.splitlines() + proc.stdout.splitlines()
+        goals = [line.strip() for line in lines
                  if line.strip().startswith("goal ") or "the goal does not follow" in line
                  or "list a lemma about the terms that it did not look into" in line]
+        goals += [f"{lines[i - 1].strip()} {line.strip()}" for i, line in enumerate(lines)
+                  if line.strip().startswith("-->") and "/proofs/" in line and ".antt" in line and i > 0]
         if proc.returncode != 0 and goals:
             print(f"REFUSED  {what}\n         {goals[0][:110]}")
         else:
