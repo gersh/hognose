@@ -13,6 +13,7 @@ Usage: tests/run_crypto_tests.py [--binary PATH]
 import argparse
 import hashlib
 import hmac
+import os
 import random
 import pathlib
 import subprocess
@@ -65,6 +66,7 @@ def main():
     failed += modpow(args.binary, rng)
     failed += rsa_pkcs1(args.binary, rng)
     failed += rsa_pss(args.binary, rng)
+    failed += ecdsa(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -486,6 +488,64 @@ def rsa_pss(binary, rng):
                     bad += 1
                     print(f"rsa-pss made key {bits} w {w}: got {not want}, want {want}")
     print(f"rsa-pss: {count + made - bad}/{count + made} agree (Wycheproof {count} and cryptography's keys)")
+    return bad
+
+
+def ecdsa(binary, rng):
+    """ECDSA verification on P-256 and P-384 against Wycheproof and keys made by cryptography."""
+    import concurrent.futures
+    import json
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+    curves = [("ecdsa-p256", 32, "sha256", ec.SECP256R1(), hashes.SHA256(), "ecdsa_secp256r1_sha256_p1363_test.json"),
+              ("ecdsa-p384", 48, "sha384", ec.SECP384R1(), hashes.SHA384(), "ecdsa_secp384r1_sha384_p1363_test.json")]
+
+    def field(b):
+        return len(b).to_bytes(2, "big") + b
+
+    def run(job):
+        mode, qx, qy, h, r, s = job[:6]
+        out = subprocess.run([binary, mode], input=field(qx) + field(qy) + field(h) + field(r) + field(s),
+                             capture_output=True, check=True).stdout.strip().decode()
+        return out == "valid"
+    jobs = []
+    for mode, size, hname, curve, hh, name in curves:
+        data = json.loads((pathlib.Path(__file__).parent / "wycheproof" / name).read_text())
+        for g in data["testGroups"]:
+            key = bytes.fromhex(g["publicKey"]["uncompressed"])
+            qx, qy = key[1:1 + size], key[1 + size:]
+            for t in g["tests"]:
+                sig = bytes.fromhex(t["sig"])
+                h = hashlib.new(hname, bytes.fromhex(t["msg"])).digest()
+                if t["result"] != "acceptable":
+                    jobs.append((mode, qx, qy, h, sig[:len(sig) // 2], sig[len(sig) // 2:], t["result"] == "valid",
+                                 f"{name} case {t['tcId']}"))
+        for i in range(8):
+            k = ec.generate_private_key(curve)
+            pub = k.public_key().public_numbers()
+            qx, qy = pub.x.to_bytes(size, "big"), pub.y.to_bytes(size, "big")
+            msg = bytes(rng.randrange(256) for _ in range(rng.randrange(100)))
+            r, s = utils.decode_dss_signature(k.sign(msg, ec.ECDSA(hh)))
+            rb, sb = r.to_bytes(size, "big"), s.to_bytes(size, "big")
+            h = hashlib.new(hname, msg).digest()
+            other = hashlib.new(hname, msg + b"x").digest()
+            off = ((pub.y + 1) % 2 ** (8 * size)).to_bytes(size, "big")
+            bit = bytearray(sb)
+            bit[rng.randrange(size)] ^= 1 << rng.randrange(8)
+            for case, args, want in [("good", (qx, qy, h, rb, sb), True), ("other message", (qx, qy, other, rb, sb), False),
+                                     ("flipped s", (qx, qy, h, rb, bytes(bit)), False), ("r and s swapped", (qx, qy, h, sb, rb), False),
+                                     ("key off the curve", (qx, off, h, rb, sb), False)]:
+                jobs.append((mode,) + args + (want, f"made key {i} {case}"))
+    started = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 1) as pool:
+        got = list(pool.map(run, jobs))
+    bad = 0
+    for job, g in zip(jobs, got):
+        if g != job[6]:
+            bad += 1
+            print(f"{job[0]} {job[7]}: got {g}, want {job[6]}")
+    print(f"ecdsa: {len(jobs) - bad}/{len(jobs)} agree (Wycheproof P-256 and P-384, and cryptography's keys; "
+          f"{time.monotonic() - started:.0f} s)")
     return bad
 
 

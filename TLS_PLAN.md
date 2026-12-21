@@ -173,7 +173,7 @@ ciphertext, tag, additional data and truncation refused; and Wycheproof's vector
 rotation in ChaCha20's quarter round, Poly1305's fold of 2^130 as 4 instead of 5, an `open` that
 skips the tag check, AES's xtime reducing by 0x1d, and GCM counting from the tag's counter block.
 
-## T3 results so far
+## T3 results
 
 - **X25519** (`crypto/src/x25519.rt`), proved with no assumption: `x25519(k, u)` equals RFC 7748,
   section 5 (`crypto/specs/X25519.antt`), for every 32-byte scalar and u-coordinate. The spec
@@ -232,7 +232,26 @@ skips the tag check, AES's xtime reducing by 0x1d, and GCM counting from the tag
   length. Two more planted bugs are refused: MGF1 one block short, and the salt read a byte
   early. A third, leaving DB's top bit set, was accepted by the prover, rightly: it only makes
   `pss_verify` refuse good signatures, which the proof does not cover and the tests catch.
-  Still to come in T3: ECDSA on P-256 and P-384.
+- **ECDSA on P-256 and P-384** (`crypto/src/ecdsa.rt`): a signature that `p256_verify(qx, qy,
+  h, r, s)` or `p384_verify` accepts verifies by FIPS 186-5, section 6.4.2 (`spec.Verifies` in
+  `crypto/specs/Ecdsa.antt`): the key (qx, qy) is on the curve with both coordinates below p, r
+  and s are between 1 and n − 1, and the x of u₁G + u₂Q, which is not the point at infinity, is r
+  modulo n, for w = s⁻¹ mod n, u₁ = e w and u₂ = r w, e the leftmost bits of the digest h. The
+  spec's group law is SEC 1's affine one (section 2.2.1) and its scalar multiple goes one bit
+  at a time; the curves' constants (SP 800-186) are checked by computation against the spec's
+  decimal ones. The field inverse is x^(p−2) mod p in the spec as in the code. That this is the
+  inverse needs p prime (Fermat); it is a modeling choice written into the spec, not an
+  assumption the proof leans on: what is proved is that the code computes the spec's formulas.
+  Soundness is proved; that every valid signature is accepted is tested. The hash is the
+  caller's: the TLS layer will pass a digest made by the proved SHA-256 or SHA-384.
+
+  Tested through `cryptodump ecdsa-p256` and `ecdsa-p384`: 622/622, Wycheproof's P1363 files
+  for P-256 with SHA-256 and P-384 with SHA-384 (542 cases, the 'acceptable' ones skipped), and
+  keys made by `cryptography`, each with a good signature, another message, a flipped bit of s, r
+  and s swapped, and a key off the curve. Four more planted bugs are refused: the doubling slope's
+  3x² taken as 2x², r checked against p instead of n, a in place of b in the on-curve check, and
+  one wrong digit of P-256's b. Affine coordinates with a Fermat inversion per step are slow:
+  about 0.5 s for a P-256 verification and 2.8 s for P-384. Projective coordinates are for T6.
 
 Speed, through a pipe on 4 MiB: ChaCha20 about 120 MiB/s, Poly1305 140, ChaCha20-Poly1305 60,
 AES-128 20 and AES-128-GCM 7. GCM's bit-by-bit multiplication and the AES key schedule redone
