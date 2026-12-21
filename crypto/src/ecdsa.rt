@@ -1,0 +1,274 @@
+//! ECDSA signature verification on P-256 and P-384, proved against `specs/Ecdsa.antt`: a
+//! signature that `p256_verify` or `p384_verify` accepts verifies by FIPS 186-5, section 6.4.2.
+//! Points are affine, with one inversion (Fermat's, x ^ (p − 2)) for each addition and doubling,
+//! on the Montgomery arithmetic of `bignum.rt`. Keys and signatures are public.
+
+use crate::bignum::{add, below, mul, one, pow_digits, sub, zeros};
+
+ghost { use Rattle.crypto.specs.Ecdsa as spec };
+ghost { use Rattle.crypto.specs.Bignum as N };
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
+ghost { from native.List use drop, get_or, length, take };
+
+/// The l digits of v from a.
+fn digits(v: &[u32], a: usize, l: usize) -> Vec<u32>
+    requires { a + l ≤ length v.now }
+    ensures { result ≡ take l (drop a v.now) }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < l {
+        out.push(v[a + i]);
+        i += 1;
+    }
+    out
+}
+
+/// The point (x, y), or the point at infinity when f is 1.
+fn pack(x: &[u32], y: &[u32], f: u32) -> Vec<u32>
+    ensures { result ≡ x.now ++ y.now ++ [ f ] }
+{
+    let mut out: Vec<u32> = Vec::new();
+    out.extend_from_slice(x);
+    out.extend_from_slice(y);
+    out.push(f);
+    out
+}
+
+/// Whether the number x spells is 0.
+fn is_zero(x: &[u32]) -> bool
+    ensures { (result ≡ true) ↔ (N.num x.now ≡ 0) }
+{
+    let mut i = 0;
+    while i < x.len() {
+        if x[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// 2v on the curve with a, over the field modulo p.
+fn dbl(v: &[u32], a: &[u32], p: &[u32], pinv: u32, r2: &[u32], m2: &[u32]) -> Vec<u32>
+    requires {
+        spec.Modulus p.now pinv r2.now m2.now × (length a.now ≡ length p.now) × (N.num a.now < N.num p.now)
+        × spec.Point (N.num p.now) (length p.now) v.now
+    }
+    ensures {
+        spec.Point (N.num p.now) (length p.now) result
+        × (spec.point (length p.now) result ≡ spec.dbl (N.num p.now) (N.num a.now) (spec.point (length p.now) v.now))
+    }
+{
+    let l = p.len();
+    if v[2 * l] == 1 {
+        return pack(&zeros(l), &zeros(l), 1);
+    }
+    let x = digits(v, 0, l);
+    let y = digits(v, l, l);
+    if is_zero(&y) {
+        return pack(&zeros(l), &zeros(l), 1);
+    }
+    let xx = mul(&x, &x, p, pinv, r2);
+    let t = add(&add(&add(&xx, &xx, p), &xx, p), a, p);
+    let d = pow_digits(&add(&y, &y, p), m2, p, pinv, r2);
+    let m = mul(&t, &d, p, pinv, r2);
+    let x3 = sub(&mul(&m, &m, p, pinv, r2), &add(&x, &x, p), p);
+    let y3 = sub(&mul(&m, &sub(&x, &x3, p), p, pinv, r2), &y, p);
+    pack(&x3, &y3, 0)
+}
+
+/// v + u on the curve with a, over the field modulo p.
+fn plus(v: &[u32], u: &[u32], a: &[u32], p: &[u32], pinv: u32, r2: &[u32], m2: &[u32]) -> Vec<u32>
+    requires {
+        spec.Modulus p.now pinv r2.now m2.now × (length a.now ≡ length p.now) × (N.num a.now < N.num p.now)
+        × spec.Point (N.num p.now) (length p.now) v.now × spec.Point (N.num p.now) (length p.now) u.now
+    }
+    ensures {
+        spec.Point (N.num p.now) (length p.now) result
+        × (spec.point (length p.now) result
+            ≡ spec.add (N.num p.now) (N.num a.now) (spec.point (length p.now) v.now) (spec.point (length p.now) u.now))
+    }
+{
+    let l = p.len();
+    if v[2 * l] == 1 {
+        return u.to_vec();
+    }
+    if u[2 * l] == 1 {
+        return v.to_vec();
+    }
+    let x1 = digits(v, 0, l);
+    let y1 = digits(v, l, l);
+    let x2 = digits(u, 0, l);
+    let y2 = digits(u, l, l);
+    if is_zero(&sub(&x1, &x2, p)) {
+        if is_zero(&add(&y1, &y2, p)) {
+            return pack(&zeros(l), &zeros(l), 1);
+        }
+        return dbl(v, a, p, pinv, r2, m2);
+    }
+    let m = mul(&sub(&y2, &y1, p), &pow_digits(&sub(&x2, &x1, p), m2, p, pinv, r2), p, pinv, r2);
+    let x3 = sub(&sub(&mul(&m, &m, p, pinv, r2), &x1, p), &x2, p);
+    let y3 = sub(&mul(&m, &sub(&x1, &x3, p), p, pinv, r2), &y1, p);
+    pack(&x3, &y3, 0)
+}
+
+/// k v on the curve with a, by double-and-add from the top bit of k.
+fn times(k: &[u32], v: &[u32], a: &[u32], p: &[u32], pinv: u32, r2: &[u32], m2: &[u32]) -> Vec<u32>
+    requires {
+        spec.Modulus p.now pinv r2.now m2.now × (length a.now ≡ length p.now) × (N.num a.now < N.num p.now)
+        × spec.Point (N.num p.now) (length p.now) v.now
+    }
+    ensures {
+        spec.Point (N.num p.now) (length p.now) result
+        × (spec.point (length p.now) result
+            ≡ spec.smul (N.num p.now) (N.num a.now) (32 * length k.now) (N.num k.now) (spec.point (length p.now) v.now))
+    }
+{
+    let l = p.len();
+    let mut acc = pack(&zeros(l), &zeros(l), 1);
+    let mut q = k.len();
+    while q > 0 {
+        q -= 1;
+        let w = k[q] as u64;
+        let mut s: u64 = 32;
+        while s > 0 {
+            s -= 1;
+            acc = dbl(&acc, a, p, pinv, r2, m2);
+            if (w >> s) % 2 == 1 {
+                acc = plus(&acc, v, a, p, pinv, r2, m2);
+            }
+        }
+    }
+    acc
+}
+
+/// The k-byte big-endian b with zeros in front, for b of at most k bytes.
+fn widen(b: &[u8], k: usize) -> Vec<u8>
+    requires { length b.now ≤ k }
+    ensures { (length result ≡ k) × (of_big_endian result ≡ of_big_endian b.now) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < k - b.len() {
+        out.push(0);
+        i += 1;
+    }
+    out.extend_from_slice(b);
+    out
+}
+
+/// Whether (r, s) is a signature of the hash h under the public key (qx, qy) on the curve c of l
+/// digits a number; qx, qy, r and s are big-endian, 4l bytes each.
+fn verify(c: &[u32], l: usize, qx: &[u8], qy: &[u8], h: &[u8], r: &[u8], s: &[u8]) -> bool
+    requires { (1 ≤ l) × spec.Curve l c.now }
+    ensures {
+        (result ≡ true)
+        → spec.Verifies (spec.curve l c.now) (of_big_endian qx.now) (of_big_endian qy.now) h.now (of_big_endian r.now) (of_big_endian s.now)
+    }
+{
+    if qx.len() != 4 * l || qy.len() != 4 * l || r.len() != 4 * l || s.len() != 4 * l {
+        return false;
+    }
+    let p = digits(c, 0, l);
+    let n = digits(c, l, l);
+    let a = digits(c, 2 * l, l);
+    let b = digits(c, 3 * l, l);
+    let pr2 = digits(c, 6 * l, l);
+    let pm2 = digits(c, 7 * l, l);
+    let nr2 = digits(c, 8 * l, l);
+    let nm2 = digits(c, 9 * l, l);
+    let pinv = c[10 * l];
+    let ninv = c[10 * l + 1];
+    let x = crate::rsa::from_bytes(qx);
+    let y = crate::rsa::from_bytes(qy);
+    let rd = crate::rsa::from_bytes(r);
+    let sd = crate::rsa::from_bytes(s);
+    if !below(&x, &p) || !below(&y, &p) || !below(&rd, &n) || !below(&sd, &n) || is_zero(&rd) || is_zero(&sd) {
+        return false;
+    }
+    let lhs = mul(&y, &y, &p, pinv, &pr2);
+    let rhs = add(&add(&mul(&mul(&x, &x, &p, pinv, &pr2), &x, &p, pinv, &pr2), &mul(&a, &x, &p, pinv, &pr2), &p), &b, &p);
+    if !is_zero(&sub(&lhs, &rhs, &p)) {
+        return false;
+    }
+    let hl = if h.len() < 4 * l { h.len() } else { 4 * l };
+    let e = crate::rsa::from_bytes(&widen(&crate::rsa::part(h, 0, hl), 4 * l));
+    let w = pow_digits(&sd, &nm2, &n, ninv, &nr2);
+    let u1 = mul(&e, &w, &n, ninv, &nr2);
+    let u2 = mul(&rd, &w, &n, ninv, &nr2);
+    let g = pack(&digits(c, 4 * l, l), &digits(c, 5 * l, l), 0);
+    let q = pack(&x, &y, 0);
+    let pt = plus(&times(&u1, &g, &a, &p, pinv, &pr2, &pm2), &times(&u2, &q, &a, &p, pinv, &pr2, &pm2), &a, &p, pinv, &pr2, &pm2);
+    if pt[2 * l] == 1 {
+        return false;
+    }
+    let xm = mul(&digits(&pt, 0, l), &one(l), &n, ninv, &nr2);
+    is_zero(&sub(&xm, &rd, &n))
+}
+
+/// P-256: p, n, a, b, gx, gy, 2 ^ 512 mod p, p − 2, 2 ^ 512 mod n, n − 2, −1/p and −1/n mod 2 ^ 32.
+fn p256() -> Vec<u32>
+    ensures { spec.Curve 8 result × (spec.curve 8 result ≡ spec.p256) }
+{
+    let c: [u32; 82] = [
+        0xffffffff, 0xffffffff, 0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0xffffffff,
+        0xfc632551, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, 0xffffffff, 0xffffffff, 0x00000000, 0xffffffff,
+        0xfffffffc, 0xffffffff, 0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0xffffffff,
+        0x27d2604b, 0x3bce3c3e, 0xcc53b0f6, 0x651d06b0, 0x769886bc, 0xb3ebbd55, 0xaa3a93e7, 0x5ac635d8,
+        0xd898c296, 0xf4a13945, 0x2deb33a0, 0x77037d81, 0x63a440f2, 0xf8bce6e5, 0xe12c4247, 0x6b17d1f2,
+        0x37bf51f5, 0xcbb64068, 0x6b315ece, 0x2bce3357, 0x7c0f9e16, 0x8ee7eb4a, 0xfe1a7f9b, 0x4fe342e2,
+        0x00000003, 0x00000000, 0xffffffff, 0xfffffffb, 0xfffffffe, 0xffffffff, 0xfffffffd, 0x00000004,
+        0xfffffffd, 0xffffffff, 0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0xffffffff,
+        0xbe79eea2, 0x83244c95, 0x49bd6fa6, 0x4699799c, 0x2b6bec59, 0x2845b239, 0xf3d95620, 0x66e12d94,
+        0xfc63254f, 0xf3b9cac2, 0xa7179e84, 0xbce6faad, 0xffffffff, 0xffffffff, 0x00000000, 0xffffffff,
+        0x00000001, 0xee00bc4f,
+    ];
+    c.to_vec()
+}
+
+/// P-384, laid out as P-256.
+fn p384() -> Vec<u32>
+    ensures { spec.Curve 12 result × (spec.curve 12 result ≡ spec.p384) }
+{
+    let c: [u32; 122] = [
+        0xffffffff, 0x00000000, 0x00000000, 0xffffffff, 0xfffffffe, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xccc52973, 0xecec196a, 0x48b0a77a, 0x581a0db2,
+        0xf4372ddf, 0xc7634d81, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xfffffffc, 0x00000000, 0x00000000, 0xffffffff, 0xfffffffe, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xd3ec2aef, 0x2a85c8ed, 0x8a2ed19d, 0xc656398d,
+        0x5013875a, 0x0314088f, 0xfe814112, 0x181d9c6e, 0xe3f82d19, 0x988e056b, 0xe23ee7e4, 0xb3312fa7,
+        0x72760ab7, 0x3a545e38, 0xbf55296c, 0x5502f25d, 0x82542a38, 0x59f741e0, 0x8ba79b98, 0x6e1d3b62,
+        0xf320ad74, 0x8eb1c71e, 0xbe8b0537, 0xaa87ca22, 0x90ea0e5f, 0x7a431d7c, 0x1d7e819d, 0x0a60b1ce,
+        0xb5f0b8c0, 0xe9da3113, 0x289a147c, 0xf8f41dbd, 0x9292dc29, 0x5d9e98bf, 0x96262c6f, 0x3617de4a,
+        0x00000001, 0xfffffffe, 0x00000000, 0x00000002, 0x00000000, 0xfffffffe, 0x00000000, 0x00000002,
+        0x00000001, 0x00000000, 0x00000000, 0x00000000, 0xfffffffd, 0x00000000, 0x00000000, 0xffffffff,
+        0xfffffffe, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0x19b409a9, 0x2d319b24, 0xdf1aa419, 0xff3d81e5, 0xfcb82947, 0xbc3e483a, 0x4aab1cc5, 0xd40d4917,
+        0x28266895, 0x3fb05b7a, 0x2b39bf21, 0x0c84ee01, 0xccc52971, 0xecec196a, 0x48b0a77a, 0x581a0db2,
+        0xf4372ddf, 0xc7634d81, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0x00000001, 0xe88fdc45,
+    ];
+    c.to_vec()
+}
+
+/// Whether (r, s) is an ECDSA signature on P-256 of the hash h under the public key (qx, qy),
+/// each 32 bytes big-endian (h of any length; its first 32 bytes count).
+pub fn p256_verify(qx: &[u8], qy: &[u8], h: &[u8], r: &[u8], s: &[u8]) -> bool
+    ensures {
+        (result ≡ true)
+        → spec.Verifies spec.p256 (of_big_endian qx.now) (of_big_endian qy.now) h.now (of_big_endian r.now) (of_big_endian s.now)
+    }
+{
+    verify(&p256(), 8, qx, qy, h, r, s)
+}
+
+/// Whether (r, s) is an ECDSA signature on P-384, as `p256_verify` with 48 bytes.
+pub fn p384_verify(qx: &[u8], qy: &[u8], h: &[u8], r: &[u8], s: &[u8]) -> bool
+    ensures {
+        (result ≡ true)
+        → spec.Verifies spec.p384 (of_big_endian qx.now) (of_big_endian qy.now) h.now (of_big_endian r.now) (of_big_endian s.now)
+    }
+{
+    verify(&p384(), 12, qx, qy, h, r, s)
+}
