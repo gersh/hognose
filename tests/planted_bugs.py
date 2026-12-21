@@ -442,6 +442,11 @@ BUGS = [
      "            if e > 1 << 30 {\n                return;\n            }\n            let i = e * PROPS + p;\n            let Some(Some(w))",
      "            let i = e * PROPS + p;\n            let Some(Some(w))",
      "//visual"),
+    ("an @supports ')' with no '(' open reads the frame below the bottom of the stack",
+     "css/src/supports.rt",
+     "                let n = stack.len();\n                if n == 0 {\n                    return false;\n                }\n                let Some(top)",
+     "                let n = stack.len();\n                let Some(top)",
+     "//css"),
 ]
 
 def main():

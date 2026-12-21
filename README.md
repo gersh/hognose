@@ -65,7 +65,7 @@ whose build fails unless the proofs check.
 | Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
 | Painting: a framebuffer with clipped, alpha-blended fills, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
-| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 16 hand-written pages at two widths 32/32, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 327,965 points, 98.1% agree |
+| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, `@supports`, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 17 hand-written pages at two widths 34/34, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 333,928 points, 98.1% agree |
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
 | The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 24 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
 | Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 313/313 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 4,277/4,278 values |
@@ -73,7 +73,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 87 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 88 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -232,7 +232,7 @@ the running `gui` and scores its window. The scores today, at 1280×800 unless n
 | Google | 96.5% | 99.9% | |
 | Tuck School (Dartmouth) | 100% | 99.9% | |
 | SF Public Works | 86.5% | 96.5% | icons; a float from an earlier block reaching later ones |
-| Wikipedia, an article | 1.3% | 83.6% | the table of contents (hidden); an image that fails to load loses its `width` and `height` (Chromium keeps them), so the text beside the infobox wraps differently; masked icons aren't drawn |
+| Wikipedia, an article | 3.0% | 84.6% | an image that fails to load loses its `width` and `height` (Chromium keeps them), so the text beside the infobox wraps differently; masked icons aren't drawn |
 | Wikipedia, the main page | 4.1% | 93.4% | the same |
 | WHATWG HTML standard | 0.0% | 81.9% | not looked into yet |
 

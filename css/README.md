@@ -106,7 +106,7 @@ python3 tests/run_cascade_tests.py
 - decoration propagation;
 - shorthand resets;
 - invalid values and invalid selectors (which drop the whole rule);
-- `@media`, `@import` and other at-rules;
+- `@media`, `@supports`, `@import` and other at-rules;
 - `var()` fallbacks (the text cascade's);
 - comments, `<!--` and `-->`;
 - escapes;
@@ -123,7 +123,7 @@ python3 tests/run_cascade_tests.py
   - 150,000 rules: 0.17 s;
   - nesting depth 3,000: 0.07 s.
 
-Nine planted bugs were refused by the prover:
+Ten planted bugs were refused by the prover:
 
 - an unchecked index in `selector::flag`;
 - a tokenizer loop that might not advance;
@@ -132,7 +132,8 @@ Nine planted bugs were refused by the prover:
 - a custom property's value read, and one set, by the index of its name without a check;
 - `calc()` dividing without checking the divisor isn't zero;
 - `calc()` dividing the most negative product by -1;
-- `calc()` reading an operator with no open parenthesis.
+- `calc()` reading an operator with no open parenthesis;
+- `@supports` reading the frame below the bottom of its stack at a `)` with no `(` open.
 
 ## Layout
 
@@ -176,7 +177,13 @@ selector, and termination is plain loop counting.
 - **Rules:**
   - `@media` is evaluated by media type only: `all`, `screen` or none matches, and media features
     are taken to hold.
-  - `@supports`, `@layer`, `@container` and other block at-rules are skipped with their contents.
+  - `@supports` (`src/supports.rt`) applies its block when the condition holds: `not`, `and`,
+    `or`, parentheses, `selector(...)` (true if the selector parses here), and declarations. A
+    declaration is supported if Hognose reads its property and its value calls no function
+    Hognose doesn't evaluate; `display` also needs a value Hognose lays out. Masks are read only
+    to skip the background they cut out, so `mask-image` counts as unsupported. Chromium
+    supports properties Hognose doesn't, so some blocks Chromium applies are skipped here.
+  - `@layer`, `@container` and other block at-rules are skipped with their contents.
   - Nested style rules (CSS nesting) are skipped; the declarations around them still apply.
 - **Quadratic case:** `-of-type` pseudo-classes walk the siblings. 20,000 siblings that all have
   different tag names take 2.5 s.

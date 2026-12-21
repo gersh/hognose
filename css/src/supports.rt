@@ -1,0 +1,304 @@
+//! `@supports` conditions (CSS Conditional 3 §6): `not`, `and`, `or`, parentheses, a
+//! declaration `(property: value)`, and `selector(...)`. A
+//! selector is supported if this crate's selector parser reads it. Any other function, or
+//! anything that doesn't parse, is false, as unknown conditions are in browsers.
+//!
+//! A declaration is supported if its property is one Hognose reads (`property`) and its value
+//! uses no function Hognose doesn't evaluate. Masks are read (to skip the background they cut
+//! out) but not drawn, so they count as unsupported.
+//!
+//! The tokens are flat, so the evaluator keeps a stack of open parentheses instead of
+//! recursing.
+
+use crate::syntax::Tok;
+use crate::parse::lower;
+use crate::selector::parse_list;
+
+/// The deepest nesting of parentheses read.
+const MAX_DEPTH: usize = 32;
+
+/// An open parenthesis (or the whole condition): its value so far, the operator waiting for
+/// the next operand (0 none, 1 `and`, 2 `or`), the first operator used (a list can't mix them
+/// without parentheses), and whether the next operand is negated.
+#[derive(Clone, Copy, Drop)]
+struct Frame {
+    value: Option<bool>,
+    op: u8,
+    first: u8,
+    not: bool,
+}
+
+fn open() -> Frame {
+    Frame { value: None, op: 0, first: 0, not: false }
+}
+
+/// Operand `v` read into frame `f`; false if it can't go there.
+fn operand(f: &mut Frame, v: bool) -> bool {
+    let v = if f.not { !v } else { v };
+    f.not = false;
+    f.value = match (f.value, f.op) {
+        (None, 0) => Some(v),
+        (Some(a), 1) => Some(a && v),
+        (Some(a), 2) => Some(a || v),
+        _ => return false,
+    };
+    f.op = 0;
+    true
+}
+
+/// Whether the tokens after position `k` start a declaration: an identifier, then a colon.
+fn declaration_at(toks: &[Tok], k: usize) -> bool {
+    let mut seen_name = false;
+    for (j, t) in toks.iter().enumerate() {
+        if j <= k {
+            continue;
+        }
+        match t {
+            Tok::Whitespace => {}
+            Tok::Ident(_) if !seen_name => seen_name = true,
+            Tok::Colon => return seen_name,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// What a captured `(...)` or function is.
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Kind {
+    Declaration,
+    Selector,
+    Other,
+}
+
+/// A declaration's tokens (between its parentheses) as a name and a value, or `None`.
+fn split(toks: &[Tok]) -> Option<(Vec<u8>, Vec<Tok>)> {
+    let mut name: Option<Vec<u8>> = None;
+    let mut colon = false;
+    let mut value: Vec<Tok> = Vec::new();
+    for t in toks {
+        if colon {
+            value.push(t.clone());
+            continue;
+        }
+        match t {
+            Tok::Whitespace => {}
+            Tok::Ident(n) if name.is_none() => {
+                name = Some(if n.starts_with(b"--") { n.clone() } else { lower(n.as_slice()) });
+            }
+            Tok::Colon => colon = true,
+            _ => return None,
+        }
+    }
+    if !colon {
+        return None;
+    }
+    // The value without the whitespace around it.
+    let mut first: Option<usize> = None;
+    let mut last: usize = 0;
+    for (k, t) in value.iter().enumerate() {
+        match t {
+            Tok::Whitespace => {}
+            _ => {
+                if first.is_none() {
+                    first = Some(k);
+                }
+                last = k;
+            }
+        }
+    }
+    let a = first?;
+    let mut out: Vec<Tok> = Vec::new();
+    for (k, t) in value.iter().enumerate() {
+        if k >= a && k <= last {
+            out.push(t.clone());
+        }
+    }
+    Some((name?, out))
+}
+
+/// Whether the `@supports` prelude `toks` holds.
+pub fn holds(toks: &[Tok]) -> bool {
+    let mut stack: Vec<Frame> = [open()].to_vec();
+    // A `(declaration)` or function being read: its kind, depth and tokens.
+    let mut capture: Option<(Kind, usize)> = None;
+    let mut buffer: Vec<Tok> = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        if let Some((kind, depth)) = capture {
+            let depth = match t {
+                Tok::Function(_) | Tok::OpenParen => depth.saturating_add(1),
+                Tok::CloseParen => depth.saturating_sub(1),
+                _ => depth,
+            };
+            if depth > 0 {
+                buffer.push(t.clone());
+                capture = Some((kind, depth));
+                continue;
+            }
+            capture = None;
+            let v = match kind {
+                Kind::Declaration => match split(buffer.as_slice()) {
+                    Some((n, v)) => v.len() > 0 && declaration(n.as_slice(), v.as_slice()),
+                    None => false,
+                },
+                Kind::Selector => parse_list(buffer.as_slice()).is_some(),
+                Kind::Other => false,
+            };
+            buffer = Vec::new();
+            let n = stack.len();
+            if n == 0 {
+                return false;
+            }
+            let Some(f) = stack.get_mut(n - 1) else {
+                return false;
+            };
+            if !operand(f, v) {
+                return false;
+            }
+            continue;
+        }
+        match t {
+            Tok::Whitespace => {}
+            Tok::Ident(w) => {
+                let n = stack.len();
+                if n == 0 {
+                    return false;
+                }
+                let Some(f) = stack.get_mut(n - 1) else {
+                    return false;
+                };
+                match lower(w.as_slice()).as_slice() {
+                    b"not" => {
+                        if f.value.is_some() && f.op == 0 {
+                            return false;
+                        }
+                        f.not = !f.not;
+                    }
+                    b"and" | b"or" => {
+                        if f.value.is_none() || f.op != 0 {
+                            return false;
+                        }
+                        let op = if lower(w.as_slice()).as_slice() == b"and" { 1 } else { 2 };
+                        if f.first != 0 && f.first != op {
+                            return false;
+                        }
+                        f.first = op;
+                        f.op = op;
+                    }
+                    _ => return false,
+                }
+            }
+            Tok::Function(name) => {
+                let kind = if lower(name.as_slice()).as_slice() == b"selector" { Kind::Selector } else { Kind::Other };
+                capture = Some((kind, 1));
+            }
+            Tok::OpenParen => {
+                if declaration_at(toks, k) {
+                    capture = Some((Kind::Declaration, 1));
+                } else {
+                    if stack.len() >= MAX_DEPTH {
+                        return false;
+                    }
+                    stack.push(open());
+                }
+            }
+            Tok::CloseParen => {
+                let Some(f) = stack.pop() else {
+                    return false;
+                };
+                let (Some(v), 0, false) = (f.value, f.op, f.not) else {
+                    return false;
+                };
+                let n = stack.len();
+                if n == 0 {
+                    return false;
+                }
+                let Some(top) = stack.get_mut(n - 1) else {
+                    return false;
+                };
+                if !operand(top, v) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if capture.is_some() || stack.len() != 1 {
+        return false;
+    }
+    match stack.get(0) {
+        Some(f) => f.op == 0 && !f.not && f.value.unwrap_or(false),
+        None => false,
+    }
+}
+
+/// Whether Hognose reads property `name` (lowercase) at all.
+fn property(name: &[u8]) -> bool {
+    match name {
+        b"color" | b"background" | b"background-color" | b"font" | b"font-size" | b"font-family"
+        | b"font-weight" | b"font-style" | b"line-height" | b"margin" | b"margin-top"
+        | b"margin-right" | b"margin-bottom" | b"margin-left" | b"padding" | b"padding-top"
+        | b"padding-right" | b"padding-bottom" | b"padding-left" | b"border" | b"border-top"
+        | b"border-right" | b"border-bottom" | b"border-left" | b"border-width"
+        | b"border-style" | b"border-color" | b"border-top-width" | b"border-right-width"
+        | b"border-bottom-width" | b"border-left-width" | b"border-top-style"
+        | b"border-right-style" | b"border-bottom-style" | b"border-left-style"
+        | b"border-top-color" | b"border-right-color" | b"border-bottom-color"
+        | b"border-left-color" | b"width" | b"height" | b"min-width" | b"min-height"
+        | b"max-width" | b"max-height" | b"box-sizing" | b"border-spacing" | b"vertical-align"
+        | b"display" | b"float" | b"clear" | b"flex" | b"flex-flow" | b"flex-direction"
+        | b"flex-wrap" | b"flex-grow" | b"flex-shrink" | b"flex-basis" | b"justify-content"
+        | b"align-items" | b"align-self" | b"gap" | b"grid-gap" | b"column-gap" | b"row-gap"
+        | b"grid-column-gap" | b"grid-row-gap" | b"overflow" | b"overflow-x" | b"overflow-y"
+        | b"position" | b"inset" | b"top" | b"right" | b"bottom" | b"left" | b"z-index"
+        | b"object-fit" | b"visibility" | b"opacity" | b"transform" | b"translate" | b"grid"
+        | b"grid-template" | b"grid-template-columns" | b"grid-template-rows"
+        | b"grid-template-areas" | b"grid-auto-columns" | b"grid-auto-rows" | b"grid-area"
+        | b"grid-row" | b"grid-column" | b"grid-row-start" | b"grid-column-start"
+        | b"grid-row-end" | b"grid-column-end" | b"justify-items" | b"justify-self"
+        | b"text-align" | b"text-decoration" | b"text-decoration-line" | b"text-transform"
+        | b"white-space" | b"list-style" | b"list-style-type" => true,
+        _ => false,
+    }
+}
+
+/// Whether Hognose evaluates function `name` (lowercase) in a value.
+fn function(name: &[u8]) -> bool {
+    match name {
+        b"calc" | b"min" | b"max" | b"clamp" | b"var" | b"rgb" | b"rgba" | b"hsl" | b"hsla"
+        | b"repeat" | b"minmax" | b"translate" | b"translatex" | b"translatey" | b"url" => true,
+        _ => false,
+    }
+}
+
+/// Whether Hognose supports the declaration `name: value` (`name` lowercase, `value` trimmed
+/// and not empty).
+pub fn declaration(name: &[u8], value: &[Tok]) -> bool {
+    if name.starts_with(b"--") {
+        return true;
+    }
+    if !property(name) {
+        return false;
+    }
+    for t in value {
+        if let Tok::Function(f) = t {
+            if !function(lower(f.as_slice()).as_slice()) {
+                return false;
+            }
+        }
+    }
+    if name == b"display" {
+        let [Tok::Ident(w)] = value else {
+            return false;
+        };
+        return match lower(w.as_slice()).as_slice() {
+            b"block" | b"inline" | b"inline-block" | b"none" | b"flex" | b"inline-flex"
+            | b"grid" | b"inline-grid" | b"flow-root" | b"list-item" | b"contents" | b"table"
+            | b"inline-table" | b"table-row" | b"table-cell" | b"table-row-group"
+            | b"table-header-group" | b"table-footer-group" | b"table-caption"
+            | b"table-column" | b"table-column-group" => true,
+            _ => false,
+        };
+    }
+    true
+}
