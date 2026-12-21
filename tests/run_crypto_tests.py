@@ -56,6 +56,7 @@ def main():
     failed += field(args.binary, rng)
     failed += macs(args.binary, rng)
     failed += chacha(args.binary, rng)
+    failed += poly(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -199,6 +200,31 @@ def chacha(binary, rng):
     subprocess.run([binary, "chacha20"], input=bytes(48) + big, capture_output=True, check=True)
     speed = 4 / (time.monotonic() - t)
     print(f"chacha20: {len(cases) - bad}/{len(cases)} agree (RFC 8439 and cryptography); {speed:.0f} MiB/s on 4 MiB")
+    return bad
+
+
+def poly(binary, rng):
+    from cryptography.hazmat.primitives.poly1305 import Poly1305
+    # RFC 8439, section 2.5.2.
+    key = bytes.fromhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+    cases = [(key, b"Cryptographic Forum Research Group", bytes.fromhex("a8061dc1305136c6c22b8baf0c0127a9"))]
+    for i in range(400):
+        # Keys and messages at the edges as well: r and s all ones, blocks all 0xff.
+        k = bytes(rng.choice([0, 255]) if i % 4 == 0 else rng.randrange(256) for _ in range(32))
+        size = rng.choice([0, 1, 15, 16, 17, 31, 32, 33, 64, 100, 1000])
+        m = bytes(255 if i % 3 == 0 else rng.randrange(256) for _ in range(size))
+        cases.append((k, m, Poly1305.generate_tag(k, m)))
+    bad = 0
+    for k, m, want in cases:
+        got = subprocess.run([binary, "poly1305"], input=k + m, capture_output=True, check=True).stdout.strip()
+        if got != want.hex().encode():
+            bad += 1
+            print(f"poly1305 length {len(m)}: got {got.decode()}, want {want.hex()}")
+    big = bytes(rng.randrange(256) for _ in range(1 << 22))
+    t = time.monotonic()
+    subprocess.run([binary, "poly1305"], input=bytes(32) + big, capture_output=True, check=True)
+    speed = 4 / (time.monotonic() - t)
+    print(f"poly1305: {len(cases) - bad}/{len(cases)} agree (RFC 8439 and cryptography); {speed:.0f} MiB/s on 4 MiB")
     return bad
 
 

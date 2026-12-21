@@ -1,0 +1,117 @@
+//! Poly1305 (RFC 8439, section 2.5), proved against `specs/Poly1305.antt`.
+//!
+//! The accumulator is a number below p = 2 ^ 130 − 5 in three limbs of 44, 44 and 42 bits,
+//! fully reduced after every block.
+
+ghost { use Rattle.crypto.specs.Poly1305 as spec };
+ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+
+/// 2 ^ 44 and 2 ^ 42.
+const L44: u128 = 0x1000_0000_0000;
+const L42: u128 = 0x400_0000_0000;
+const M44: u64 = 0x1000_0000_0000;
+const M42: u64 = 0x400_0000_0000;
+
+/// A product of two limbs.
+fn m(x: u64, y: u64) -> u128
+    requires { x < 2 ^ 46 × y < 2 ^ 49 }
+    ensures { (result ≡ x * y) × (result < 2 ^ 95) }
+{
+    (x as u128) * (y as u128)
+}
+
+/// `h` times `r`, modulo p, with the limbs not quite reduced.
+fn mulmod(h: [u64; 3], r: [u64; 3]) -> [u64; 3]
+    requires { spec.Below h 46 46 46 × spec.Below r 44 44 42 }
+    ensures { spec.Below result 44 45 42 × (spec.value result % spec.p ≡ spec.value h * spec.value r % spec.p) }
+{
+    let [h0, h1, h2] = h;
+    let [r0, r1, r2] = r;
+    // The terms at 2 ^ 132 and above come back times 20, since 2 ^ 132 ≡ 20.
+    let s1 = r1 * 20;
+    let s2 = r2 * 20;
+    let d0 = m(h0, r0) + m(h1, s2) + m(h2, s1);
+    let d1 = m(h0, r1) + m(h1, r0) + m(h2, s2);
+    let d2 = m(h0, r2) + m(h1, r1) + m(h2, r0);
+    let d1 = d1 + d0 / L44;
+    let d2 = d2 + d1 / L44;
+    // The part at 2 ^ 130 and above comes back times 5.
+    let t0 = d0 % L44 + 5 * (d2 / L42);
+    let t1 = d1 % L44 + t0 / L44;
+    [(t0 % L44) as u64, t1 as u64, (d2 % L42) as u64]
+}
+
+/// The number below p that `h` stands for, in limbs below 2 ^ 44, 2 ^ 44 and 2 ^ 42.
+fn freeze(h: [u64; 3]) -> [u64; 3]
+    requires { spec.Below h 44 45 42 }
+    ensures { spec.Below result 44 44 42 × (spec.value result ≡ spec.value h % spec.p) }
+{
+    let [h0, h1, h2] = h;
+    let h2 = h2 + h1 / M44;
+    let h1 = h1 % M44;
+    let h0 = h0 + 5 * (h2 / M42);
+    let h2 = h2 % M42;
+    let h1 = h1 + h0 / M44;
+    let h0 = h0 % M44;
+    let h2 = h2 + h1 / M44;
+    let h1 = h1 % M44;
+    // h + 5 − 2 ^ 130, if that is not negative.
+    let g0 = h0 + 5;
+    let g1 = h1 + g0 / M44;
+    let g2 = h2 + g1 / M44;
+    if g2 >= M42 {
+        [g0 % M44, g1 % M44, g2 - M42]
+    } else {
+        [h0, h1, h2]
+    }
+}
+
+/// The bytes of `b`, at most 16, as a little-endian number.
+fn le(b: &[u8]) -> u128
+    requires { length b.now ≤ 16 }
+    ensures { (result ≡ of_little_endian b.now) × (result < 2 ^ (8 * length b.now)) }
+{
+    let mut v: u128 = 0;
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        v = v * 256 + (b[i] as u128);
+    }
+    v
+}
+
+/// `r` in limbs.
+fn limbs(r: u128) -> [u64; 3]
+    ensures { spec.Below result 44 44 42 × (spec.value result ≡ r) }
+{
+    [(r % L44) as u64, ((r / L44) % L44) as u64, (r / L44 / L44) as u64]
+}
+
+/// The Poly1305 tag of `m` under the one-time key `key`.
+pub fn mac(key: &[u8; 32], m: &[u8]) -> [u8; 16]
+    ensures { result ≡ spec.mac key.now m.now }
+{
+    let r = le(&key[..16]) & 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
+    let s = le(&key[16..]);
+    let rl = limbs(r);
+    let mut h: [u64; 3] = [0, 0, 0];
+    let mut rest = m;
+    while rest.len() > 0 {
+        let n = if rest.len() < 16 { rest.len() } else { 16 };
+        let block = &rest[..n];
+        // The block's number, below 2 ^ 129, as low 128 bits and the bit above.
+        let v = le(block);
+        let lo = if n < 16 { v + (1u128 << (8 * n)) } else { v };
+        let hi = (n / 16) as u64;
+        let [h0, h1, h2] = h;
+        let a = [h0 + (lo % L44) as u64, h1 + ((lo / L44) % L44) as u64, h2 + (lo / L44 / L44) as u64 + hi * 0x100_0000_0000];
+        h = freeze(mulmod(a, rl));
+        rest = &rest[n..];
+    }
+    let [h0, h1, h2] = h;
+    // (h + s) modulo 2 ^ 128.
+    let x = (h0 as u128) + (h1 as u128) * L44 + ((h2 % 0x100_0000_0000) as u128) * L44 * L44;
+    let room = 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff - x;
+    let t = if s > room { s - room - 1 } else { x + s };
+    t.to_le_bytes()
+}
