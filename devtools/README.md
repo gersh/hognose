@@ -31,12 +31,12 @@ Not proved: that what it says is what Chromium says. The tests check that.
 - **View source**: the page `boxdump source` makes must show the document exactly. Its lines,
   read back with Python's HTML parser (each `<div>`, less its number), must be the document's
   lines; the numbers must count from 1; every run coloured as a tag must start or end one.
-  The 11 box test pages and 300 random documents of HTML-ish pieces (comments, `<script>`
-  with `<` in it, quotes, CRLF, tabs, UTF-8): **311/311** shown exactly.
+  The 14 box test pages and 300 random documents of HTML-ish pieces (comments, `<script>`
+  with `<` in it, quotes, CRLF, tabs, UTF-8): **314/314** shown exactly.
 - **The inspector**: for every element of the box test pages at 800×600, what
   `boxdump inspect` says is compared with Chromium's `getBoundingClientRect` and
   `getComputedStyle`: the border box, the used margins, border widths and padding, `display`,
-  `float`, the font size, `color` and `background-color`. **3522/3523** values agree. The one
+  `float`, the font size, `color` and `background-color`. **5025/5026** values agree. The one
   that differs is a `<select>`'s background, `#efefef` to `getComputedStyle`, which Chromium
   paints white with its native look, as hognose does; it is listed as known.
 
@@ -48,8 +48,10 @@ input's background was white, not transparent (`visual`'s UA sheet).
 
 ## Limits
 
-- The display shown for an element is the cascade's, blockified for floats, flex items and the
-  root as `getComputedStyle` does it. Replaced elements (`img`, `video`, `iframe` and the like),
+- The display shown for an element is the cascade's (`flex`, `grid`, `flow-root` and their
+  inline forms by name), blockified for floats, flex and grid items and the root as
+  `getComputedStyle` does it. A grid item's `auto` margin is shown as 0, as Chromium shows it,
+  though it moved the item. Replaced elements (`img`, `video`, `iframe` and the like),
   which the UA sheet makes `inline-block`, are shown as `inline`, as Chromium has them: one an
   author made `inline-block` is shown as `inline` too.
 - Matching rules are the author sheets' (and `style` attributes'), not the UA sheet's, and

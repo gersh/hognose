@@ -16,6 +16,7 @@
 
 pub mod colors;
 pub mod flow;
+pub mod grid;
 mod hints;
 pub mod ua;
 pub mod values;
@@ -26,8 +27,9 @@ use css::selector::{Tree, parse_list, select, tree};
 use css::syntax::{Tok, tokenize};
 use html::{Dom, Quirks, Tag};
 pub use flow::{Clear, Float, Flow, Justify, Place, Position};
+pub use grid::{Area, Areas, Grid, Grids, Line, Size, Track, Tracks};
 pub use values::{BorderStyle, Family, VAlign};
-use values::{MICRO, Spec, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
+use values::{Basis, MAX_FONT, MICRO, Spec, len_of, to_px, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
 
 /// A computed length: in 1/64 pixels, or a percentage (in millionths of a percent) of what
 /// layout resolves it against.
@@ -96,6 +98,8 @@ pub struct Visual {
     pub valign: VAlign,
     /// Floats, clearance, flex layout and formatting contexts.
     pub flow: Flow,
+    /// Grid containers' tracks and areas, and grid items' places.
+    pub grid: Grid,
 }
 
 /// The properties, by index.
@@ -120,11 +124,10 @@ const SPACING: usize = 32;
 const VERTICAL_ALIGN: usize = 33;
 /// The flow properties, numbered from here (`flow::COUNT` of them).
 const FLOW: usize = 34;
-pub const PROPS: usize = 59;
+/// The grid properties, numbered from here (`grid::COUNT` of them).
+const GRID: usize = 59;
+pub const PROPS: usize = 70;
 
-/// The largest font size, in 1/64 pixels (16384 pixels), and the largest length kept.
-const MAX_FONT: i64 = 1 << 20;
-const MAX_LENGTH: i64 = 1 << 36;
 
 const MEDIUM: i64 = 16 * 64;
 
@@ -155,6 +158,7 @@ pub fn initial() -> Visual {
         spacing: 0,
         valign: VAlign::Baseline,
         flow: flow::initial(),
+        grid: grid::initial(),
     }
 }
 
@@ -478,7 +482,12 @@ fn index(name: &[u8]) -> Option<usize> {
         b"box-sizing" => BOX_SIZING,
         b"border-spacing" => SPACING,
         b"vertical-align" => VERTICAL_ALIGN,
-        _ => return Some(FLOW.saturating_add(flow::index(name)?)),
+        _ => {
+            return match flow::index(name) {
+                Some(p) => Some(FLOW.saturating_add(p)),
+                None => Some(GRID.saturating_add(grid::index(name)?)),
+            };
+        }
     };
     Some(p)
 }
@@ -506,6 +515,13 @@ fn longhands(name: &[u8]) -> Vec<usize> {
                 }
                 return out;
             }
+            None if grid::longhands(name).is_some() => {
+                let mut out: Vec<usize> = Vec::new();
+                for &p in grid::longhands(name).unwrap_or(Vec::new()).as_slice() {
+                    out.push(GRID.saturating_add(p));
+                }
+                return out;
+            }
             None => match index(name) {
                 Some(p) => [p].to_vec(),
                 None => Vec::new(),
@@ -514,8 +530,9 @@ fn longhands(name: &[u8]) -> Vec<usize> {
     }
 }
 
-/// The longhand values a declaration sets: none if it is invalid.
-pub fn expand(name: &[u8], v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
+/// The longhand values a declaration sets: none if it is invalid. Track lists and areas go in
+/// `table`.
+pub fn expand(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, out: &mut Vec<(usize, Spec)>) {
     if let Some(w) = ident(v) {
         let wide = match w.as_slice() {
             b"inherit" => Some(Spec::Inherit),
@@ -531,6 +548,9 @@ pub fn expand(name: &[u8], v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>
         }
     }
     if flow::shorthand(name, v, quirks, FLOW, out) {
+        return;
+    }
+    if grid::shorthand(name, v, GRID, table, out) {
         return;
     }
     match name {
@@ -557,7 +577,8 @@ pub fn expand(name: &[u8], v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>
         b"font" => font(v, quirks, out),
         _ => {
             if let Some(p) = index(name) {
-                if let Some(s) = longhand(p, v, quirks) {
+                let s = if p >= GRID { grid::longhand(p - GRID, v, table) } else { longhand(p, v, quirks) };
+                if let Some(s) = s {
                     out.push((p, s));
                 }
             }
@@ -588,6 +609,8 @@ fn rank(ua: bool, important: bool, specificity: usize) -> usize {
 #[derive(Drop)]
 struct Cascade {
     wins: Vec<Option<Win>>,
+    /// The track lists and areas the declarations give, which `Spec::Grid` numbers.
+    table: Vec<grid::Raw>,
 }
 
 impl Cascade {
@@ -624,11 +647,11 @@ impl Cascade {
     }
 }
 
-fn settings(decls: &[Decl], quirks: bool) -> Vec<(usize, Spec, bool)> {
+fn settings(decls: &[Decl], quirks: bool, table: &mut Vec<grid::Raw>) -> Vec<(usize, Spec, bool)> {
     let mut out = Vec::new();
     for d in decls {
         let mut sets = Vec::new();
-        expand(d.name.as_slice(), d.value.as_slice(), quirks, &mut sets);
+        expand(d.name.as_slice(), d.value.as_slice(), quirks, table, &mut sets);
         for &(p, s) in sets.as_slice() {
             out.push((p, s, d.important));
         }
@@ -641,7 +664,7 @@ fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: 
         let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
             continue
         };
-        let sets = settings(rule.decls.as_slice(), quirks);
+        let sets = settings(rule.decls.as_slice(), quirks, &mut c.table);
         if sets.len() == 0 {
             continue;
         }
@@ -655,43 +678,6 @@ fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: 
                 }
             }
         }
-    }
-}
-
-/// What relative lengths are resolved against, in 1/64 pixels.
-#[derive(Clone, Copy, Drop)]
-struct Basis {
-    em: i64,
-    rem: i64,
-    vw: i64,
-    vh: i64,
-    ch: i64,
-}
-
-/// `v` millionths of `unit`, in 1/64 pixels.
-fn to_px(v: i64, unit: Unit, b: &Basis) -> i64 {
-        let per = match unit {
-        Unit::Px => 64,
-        Unit::Em => b.em,
-        Unit::Rem => b.rem,
-        Unit::Ex => b.em / 2,
-        Unit::Ch => b.ch,
-        Unit::Vw => b.vw / 100,
-        Unit::Vh => b.vh / 100,
-        Unit::Vmin => b.vw.min(b.vh) / 100,
-        Unit::Vmax => b.vw.max(b.vh) / 100,
-    };
-    let per = per.max(0).min(MAX_FONT * 4);
-    (v.saturating_mul(per) / MICRO).max(-MAX_LENGTH).min(MAX_LENGTH)
-}
-
-fn len_of(s: Spec, b: &Basis, init: Len) -> Len {
-    match s {
-        Spec::Length(v, u) => Len::Px(to_px(v, u, b)),
-        Spec::Percent(v) => Len::Pct(v.max(-1_000_000_000_000).min(1_000_000_000_000)),
-        Spec::Auto => Len::Auto,
-        Spec::NoneValue => Len::Unlimited,
-        _ => init,
     }
 }
 
@@ -717,7 +703,7 @@ fn source(s: Spec, p: usize) -> From {
     }
 }
 
-fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: i64) -> Visual {
+fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: i64, out: &mut Grids) -> Visual {
     let init = initial();
     let mut v = init;
     let spec = |p: usize| c.get(e, p);
@@ -925,6 +911,22 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         flow_len(flow::TRANSLATE_X, Len::Px(0), parent.flow.translate[0]),
         flow_len(flow::TRANSLATE_Y, Len::Px(0), parent.flow.translate[1]),
     ];
+    let mut gs: Vec<Spec> = Vec::new();
+    for k in 0..grid::COUNT {
+        gs.push(spec(GRID + k));
+    }
+    v.grid = grid::resolve_lines(gs.as_slice(), &parent.grid);
+    // Only a grid container's tracks and areas are kept.
+    if v.flow.grid {
+        let table = c.table.as_slice();
+        let pg = parent.grid;
+        let at = |k: usize| if k < gs.len() { gs[k] } else { Spec::Initial };
+        v.grid.columns = grid::resolve_in(at(grid::TEMPLATE_COLUMNS), table, &b, pg.columns, out);
+        v.grid.rows = grid::resolve_in(at(grid::TEMPLATE_ROWS), table, &b, pg.rows, out);
+        v.grid.areas = grid::resolve_in(at(grid::TEMPLATE_AREAS), table, &b, pg.areas, out);
+        v.grid.auto_columns = grid::resolve_in(at(grid::AUTO_COLUMNS), table, &b, pg.auto_columns, out);
+        v.grid.auto_rows = grid::resolve_in(at(grid::AUTO_ROWS), table, &b, pg.auto_rows, out);
+    }
     v
 }
 
@@ -933,10 +935,16 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
 /// order) and the `style` attributes, for a viewport `vw` × `vh` pixels. A node that is not an
 /// element gets its parent's inherited values.
 pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> Vec<Visual> {
+    compute_grids(dom, root, sheets, vw, vh).0
+}
+
+/// `compute`'s values, and the track lists and areas of the grid containers among them.
+pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> (Vec<Visual>, Grids) {
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: Vec::new() };
+    let mut c = Cascade { wins: Vec::new(), table: Vec::new() };
+    let mut grids = grid::no_grids();
     let mut styles: Vec<Visual> = Vec::new();
     let mut i: usize = 0;
     while i < n {
@@ -960,7 +968,7 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> 
     }
     for &e in t.order.as_slice() {
         if let Some(css) = dom.attribute(e, b"style") {
-            for &(p, s, important) in settings(style_attribute(css).as_slice(), quirks).as_slice() {
+            for &(p, s, important) in settings(style_attribute(css).as_slice(), quirks, &mut c.table).as_slice() {
                 c.offer(e, p, Win { rank: rank(false, important, STYLE_ATTRIBUTE), spec: s });
             }
         }
@@ -977,7 +985,22 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> 
             None => initial(),
         };
         let v = if dom.element(e).is_some() {
-            let v = resolve(&c, e, &parent, root_size, vw64, vh64);
+            let mut v = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
+            // The body's `overflow` is the viewport's when the root's is `visible` (CSS Overflow
+            // 3 §3.3): it neither clips the body nor makes it a formatting context.
+            if dom.is_html(e, Tag::Body) && !parent.flow.clips && v.flow.clips {
+                if let Some(p) = dom.parent(e) {
+                    let root = match dom.parent(p) {
+                        Some(q) => dom.element(q).is_none(),
+                        None => true,
+                    };
+                    if dom.is_html(p, Tag::Html) && root {
+                        let out = v.flow.position == Position::Absolute || v.flow.position == Position::Fixed;
+                        v.flow.clips = false;
+                        v.flow.contain = v.flow.flow_root || out;
+                    }
+                }
+            }
             if first {
                 root_size = v.font_size;
                 first = false;
@@ -999,5 +1022,5 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> 
             styles[e] = v;
         }
     }
-    styles
+    (styles, grids)
 }

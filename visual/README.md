@@ -6,6 +6,7 @@ computes their values. It is `#![total]`.
 
 ```
 compute(dom, root, sheets, viewport_width, viewport_height) -> Vec<Visual>   // one per node
+compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual>, Grids)
 ```
 
 - Properties: `color`, `background-color`, `font-size`, `font-family`, `line-height`, margins,
@@ -13,9 +14,14 @@ compute(dom, root, sheets, viewport_width, viewport_height) -> Vec<Visual>   // 
   `border-spacing`, `vertical-align`; and for floats and flexbox (`flow.rt`): `float`, `clear`,
   `display: flex`/`-webkit-box`/`flow-root`, `flex-direction`, `flex-wrap`, `flex-grow`,
   `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`,
-  `row-gap`, and whether `overflow` makes a box hold its floats.
+  `row-gap`, and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):
+  `display: grid`/`inline-grid`, `grid-template-columns`/`-rows`/`-areas`,
+  `grid-auto-columns`/`-rows`, `grid-row-start`/`-end`, `grid-column-start`/`-end`,
+  `justify-items`, `justify-self`. Track lists and area maps don't fit in a `Visual` (it is
+  `Copy`), so `compute_grids` returns them in a side table that `Visual.grid` points into.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (only its
-  color is used), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`).
+  color is used), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
+  `grid-row`, `grid-column`.
 - `@media` is evaluated on the viewport (see `css/README.md`).
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
   `in`, `cm`, `mm`, `q`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,

@@ -48,6 +48,21 @@ control with the keyboard.
   `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
   automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
   center, baseline), auto margins, `gap`; a flex container's intrinsic widths.
+- Grid (`grid.rt`, CSS Grid 1): `display: grid` and `inline-grid`; `grid-template-columns`/`-rows`
+  with lengths, percentages, `fr`, `auto`, `min-content`, `max-content`, `minmax()`,
+  `fit-content()` and `repeat()` (a count, `auto-fill` and `auto-fit`, whose empty tracks
+  collapse); `grid-template-areas`; `grid-auto-columns`/`-rows`; the `grid-template`, `grid`,
+  `grid-area`, `grid-row` and `grid-column` shorthands; items placed by line numbers (negative
+  ones too), spans and area names (and their `-start`/`-end` lines), and the rest auto-placed row
+  by row; implicit tracks before and after the explicit grid. Track sizing is §12's: base sizes
+  and growth limits from single-span items, then from spanning ones, maximizing, `fr` with a
+  definite and an indefinite size, and stretching `auto` tracks. `justify-items`/`-self` and
+  `align-items`/`-self` (stretch, start, end, center, baseline as start), auto margins,
+  `gap`; a grid's intrinsic widths.
+- A box that starts a formatting context (the root, floats, inline-blocks, cells, `overflow`
+  other than `visible`, `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
+  children's margins inside it. The body's `overflow` goes to the viewport when the root's is
+  `visible`, so then the body is not one.
 - `<svg>` as a replaced box sized by CSS, its `width`/`height`, or its `viewBox`'s proportions
   (filling the containing block's width when that is all it has). Its content isn't drawn.
 - Positioning (`position.rt`): `relative` (offsets, percentages of the parent's content box),
@@ -90,11 +105,12 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.1% of 310,076 points agree. The points that
+hand-written pages without images and 40 random documents: 98.1% of 316,039 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
-Not done: grid, partial opacity (drawn opaque), transforms other than translation, a negative
+Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brackets, `order`,
+`justify-content`/`align-content` on a grid, subgrid and baselines shared across a row; partial opacity (drawn opaque), transforms other than translation, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `order`, `align-content` and
 `wrap-reverse` (as `wrap`), floats painted in their own layer (they paint in tree order), floats
@@ -110,8 +126,10 @@ Totality: no panic, no overflow, no index out of bounds, and termination, whatev
 and its styles hold. Huge, negative and percentage lengths are clamped to ±2^36 1/64 pixels, and
 every loop has a measure.
 
-Seventeen planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (two are in
-`visual`): an inline atom's box placed without checking it exists, line breaking that stops
+Twenty planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (three are in
+`visual`): a grid line's `-start` suffix cut from a shorter name, auto-repeat trusting its
+group to end inside the track list, auto-placement reading an item's flag without checking it
+is there, a grid area's size reading a track start past the end, an inline atom's box placed without checking it exists, line breaking that stops
 moving on after a forced break, border shading that divides by a zero channel, a textarea's
 lines split one byte past its value, capping a table's percentages one column past the end,
 sharing a table's extra width over columns that want none, a `viewBox` of three numbers read as
@@ -130,13 +148,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 13 hand-written pages (block margins, inline formatting, lists, tables, images, form
-    controls, centering and percentage columns, floats, flexbox, media queries with `var()` and
-    `<svg>` sizes, positioning and transforms, stacking, clipping, `object-fit` and visibility)
-    at 800 and 360 px wide: 26/26 page layouts, 1,032/1,032 elements;
+  - 14 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+    tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
+    media queries with `var()` and `<svg>` sizes, positioning and transforms, stacking,
+    clipping, `object-fit` and visibility) at 800 and 360 px wide: 28/28 page layouts,
+    1,200/1,200 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    575/600 pages with every box within 1 px; 41,845/42,844 elements. The rest are mostly
+    575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

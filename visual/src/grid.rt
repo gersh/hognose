@@ -1,0 +1,905 @@
+//! CSS Grid's properties (CSS Grid 1 §7, §8): the track lists, the named areas, the sizes of
+//! implicit tracks, where each item goes, and `justify-items`/`justify-self`.
+//!
+//! Track lists and areas have no fixed size, so the cascade keeps them in a table and a property's
+//! value is its number there (`Spec::Grid`); an element's computed value is a number in `Grids`,
+//! the tables `compute_grids` returns. Line names in brackets are skipped: a line is found by its
+//! number or by an area's name. `grid-auto-flow` is not read (items go row by row).
+
+use crate::Len;
+use crate::flow::{Place, place, place_of};
+use crate::values::{Basis, Spec, components, ident, len_of, length, number};
+use css::syntax::Tok;
+
+/// One end of a track's size: its minimum or its maximum sizing function.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Size {
+    /// A length or a percentage of the container's content box.
+    Len(Len),
+    /// A flexible size, in millionths of `fr` (a maximum only).
+    Fr(i64),
+    MinContent,
+    MaxContent,
+    Auto,
+    /// `fit-content(L)`: the max-content size, but no more than L (a maximum only).
+    Fit(Len),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Track {
+    pub min: Size,
+    pub max: Size,
+}
+
+/// A track list. `repeat(auto-fill, ...)` or `auto-fit` repeats `list[repeat_at..repeat_at +
+/// repeat_len]` as often as it fits (`repeat_len` is 0 if there is none).
+#[derive(Clone, Drop)]
+pub struct Tracks {
+    pub list: Vec<Track>,
+    pub repeat_at: usize,
+    pub repeat_len: usize,
+    /// `auto-fit` (which drops the empty repeated tracks), not `auto-fill`.
+    pub fit: bool,
+}
+
+/// A named area: its lines, from 0, the ends one past its last row and column.
+#[derive(Clone, Copy, Drop)]
+pub struct Area {
+    pub name: u64,
+    pub row0: u32,
+    pub row1: u32,
+    pub col0: u32,
+    pub col1: u32,
+}
+
+#[derive(Clone, Drop)]
+pub struct Areas {
+    pub list: Vec<Area>,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+/// One end of an item's place on an axis.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Line {
+    Auto,
+    /// A line by number, from 1 (negative from the end of the explicit grid).
+    At(i32),
+    /// `span N`.
+    Span(i32),
+    /// An area's line, by the hash of its name: `NAME` (0, the start or end by the side it is
+    /// on), `NAME-start` (1) or `NAME-end` (2).
+    Name(u64, u8),
+}
+
+/// An element's computed grid properties. The track lists and areas are numbers in `Grids`,
+/// from 1 (0 for none).
+#[derive(Clone, Copy, Drop)]
+pub struct Grid {
+    pub columns: u32,
+    pub rows: u32,
+    pub areas: u32,
+    pub auto_columns: u32,
+    pub auto_rows: u32,
+    /// `grid-row-start`, `grid-column-start`, `grid-row-end`, `grid-column-end`.
+    pub lines: [Line; 4],
+    pub justify_items: Place,
+    pub justify_self: Place,
+}
+
+/// The computed track lists and areas of a document's elements.
+#[derive(Clone, Drop)]
+pub struct Grids {
+    pub tracks: Vec<Tracks>,
+    pub areas: Vec<Areas>,
+}
+
+pub fn no_grids() -> Grids {
+    Grids { tracks: Vec::new(), areas: Vec::new() }
+}
+
+pub fn initial() -> Grid {
+    Grid {
+        columns: 0,
+        rows: 0,
+        areas: 0,
+        auto_columns: 0,
+        auto_rows: 0,
+        lines: [Line::Auto, Line::Auto, Line::Auto, Line::Auto],
+        justify_items: Place::Stretch,
+        justify_self: Place::Auto,
+    }
+}
+
+/// A track list's track before its lengths are resolved: lengths as specified.
+#[derive(Clone, Copy, Drop)]
+pub enum RawSize {
+    Spec(Spec),
+    Fr(i64),
+    MinContent,
+    MaxContent,
+    Auto,
+    Fit(Spec),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct RawTrack {
+    pub min: RawSize,
+    pub max: RawSize,
+}
+
+/// What the cascade's table holds.
+#[derive(Clone, Drop)]
+pub enum Raw {
+    Tracks(Vec<RawTrack>, usize, usize, bool),
+    Areas(Areas),
+}
+
+/// The properties, from 0; the cascade numbers them from its own base.
+pub const TEMPLATE_COLUMNS: usize = 0;
+pub const TEMPLATE_ROWS: usize = 1;
+pub const TEMPLATE_AREAS: usize = 2;
+pub const AUTO_COLUMNS: usize = 3;
+pub const AUTO_ROWS: usize = 4;
+pub const ROW_START: usize = 5;
+pub const COLUMN_START: usize = 6;
+pub const ROW_END: usize = 7;
+pub const COLUMN_END: usize = 8;
+pub const JUSTIFY_ITEMS: usize = 9;
+pub const JUSTIFY_SELF: usize = 10;
+pub const COUNT: usize = 11;
+
+/// The most tracks a list keeps, the most rows and columns of areas, and the largest line
+/// number or span.
+const MAX_TRACKS: usize = 1000;
+const MAX_CELLS: usize = 10000;
+pub const MAX_LINE: i32 = 1000;
+
+pub fn index(name: &[u8]) -> Option<usize> {
+    let p = match name {
+        b"grid-template-columns" => TEMPLATE_COLUMNS,
+        b"grid-template-rows" => TEMPLATE_ROWS,
+        b"grid-template-areas" => TEMPLATE_AREAS,
+        b"grid-auto-columns" => AUTO_COLUMNS,
+        b"grid-auto-rows" => AUTO_ROWS,
+        b"grid-row-start" => ROW_START,
+        b"grid-column-start" => COLUMN_START,
+        b"grid-row-end" => ROW_END,
+        b"grid-column-end" => COLUMN_END,
+        b"justify-items" => JUSTIFY_ITEMS,
+        b"justify-self" => JUSTIFY_SELF,
+        _ => return None,
+    };
+    Some(p)
+}
+
+/// The longhands a shorthand sets, for the CSS-wide keywords.
+pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
+    match name {
+        b"grid-template" | b"grid" => Some([TEMPLATE_ROWS, TEMPLATE_COLUMNS, TEMPLATE_AREAS].to_vec()),
+        b"grid-area" => Some([ROW_START, COLUMN_START, ROW_END, COLUMN_END].to_vec()),
+        b"grid-row" => Some([ROW_START, ROW_END].to_vec()),
+        b"grid-column" => Some([COLUMN_START, COLUMN_END].to_vec()),
+        _ => None,
+    }
+}
+
+/// A name's hash (64-bit FNV-1a): areas and lines are matched by it.
+pub fn hash(name: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &c in name {
+        h = (h ^ (c as u64)).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// The value's parts at the top level: each function call with its arguments, each bracketed
+/// group of line names, each comma and each other token.
+fn parts(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        let (opens, closes) = match t {
+            Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => (true, false),
+            Tok::CloseParen | Tok::CloseSquare => (false, true),
+            _ => (false, false),
+        };
+        if depth == 0 {
+            match t {
+                Tok::Whitespace => {
+                    if cur.len() > 0 {
+                        out.push(cur);
+                        cur = Vec::new();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        cur.push(t.clone());
+        if opens {
+            depth = depth.saturating_add(1);
+        } else if closes {
+            depth = depth.saturating_sub(1);
+        }
+        if depth == 0 {
+            out.push(cur);
+            cur = Vec::new();
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur);
+    }
+    out
+}
+
+/// A function call's arguments: its tokens between the name and the closing parenthesis, split
+/// at the commas outside nested calls, without white space at their ends.
+fn arguments(part: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    let n = part.len();
+    for (k, t) in part.iter().enumerate() {
+        if k == 0 || (k.saturating_add(1) == n && is_close(t)) {
+            continue;
+        }
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            Tok::Comma => {
+                if depth == 0 {
+                    out.push(trim(cur.as_slice()));
+                    cur = Vec::new();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    out.push(trim(cur.as_slice()));
+    out
+}
+
+fn is_close(t: &Tok) -> bool {
+    match t {
+        Tok::CloseParen => true,
+        _ => false,
+    }
+}
+
+fn is_space(t: &Tok) -> bool {
+    match t {
+        Tok::Whitespace => true,
+        _ => false,
+    }
+}
+
+/// The tokens without the white space at their ends.
+fn trim(v: &[Tok]) -> Vec<Tok> {
+    let mut start: usize = 0;
+    let mut end: usize = 0;
+    let mut seen = false;
+    for (k, t) in v.iter().enumerate() {
+        if !is_space(t) {
+            if !seen {
+                start = k;
+                seen = true;
+            }
+            end = k.saturating_add(1);
+        }
+    }
+    let mut out: Vec<Tok> = Vec::new();
+    for (k, t) in v.iter().enumerate() {
+        if k >= start && k < end {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+fn function_name(part: &[Tok]) -> Option<Vec<u8>> {
+    if part.len() == 0 {
+        return None;
+    }
+    match &part[0] {
+        Tok::Function(f) => Some(f.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// A track breadth: a length, a percentage, `fr`, or a keyword.
+fn breadth(v: &[Tok]) -> Option<RawSize> {
+    if v.len() != 1 {
+        return None;
+    }
+    if let Some(w) = ident(v) {
+        return match w.as_slice() {
+            b"auto" => Some(RawSize::Auto),
+            b"min-content" => Some(RawSize::MinContent),
+            b"max-content" => Some(RawSize::MaxContent),
+            _ => None,
+        };
+    }
+    if let Tok::Dimension(n, u) = &v[0] {
+        if u.to_ascii_lowercase().as_slice() == b"fr" {
+            let x = number(n.as_slice())?;
+            return if x >= 0 { Some(RawSize::Fr(x)) } else { None };
+        }
+    }
+    let s = length(&v[0], false)?;
+    match s {
+        Spec::Length(x, _) | Spec::Percent(x) => {
+            if x >= 0 { Some(RawSize::Spec(s)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// One track: a breadth, `minmax(MIN, MAX)` or `fit-content(L)`.
+fn track(part: &[Tok]) -> Option<RawTrack> {
+    match function_name(part) {
+        Some(f) => {
+            let a = arguments(part);
+            if f.as_slice() == b"minmax" && a.len() == 2 {
+                let min = breadth(a[0].as_slice())?;
+                let max = breadth(a[1].as_slice())?;
+                // A flexible minimum is invalid.
+                if let RawSize::Fr(_) = min {
+                    return None;
+                }
+                Some(RawTrack { min, max })
+            } else if f.as_slice() == b"fit-content" && a.len() == 1 {
+                match breadth(a[0].as_slice())? {
+                    RawSize::Spec(s) => Some(RawTrack { min: RawSize::Auto, max: RawSize::Fit(s) }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        None => {
+            let b = breadth(part)?;
+            match b {
+                // `1fr` is `minmax(auto, 1fr)`.
+                RawSize::Fr(_) => Some(RawTrack { min: RawSize::Auto, max: b }),
+                _ => Some(RawTrack { min: b, max: b }),
+            }
+        }
+    }
+}
+
+fn names(part: &[Tok]) -> bool {
+    if part.len() == 0 {
+        return false;
+    }
+    match &part[0] {
+        Tok::OpenSquare => true,
+        _ => false,
+    }
+}
+
+/// A track list without `repeat()`: tracks and line names.
+fn plain_list(v: &[Tok], out: &mut Vec<RawTrack>) -> Option<()> {
+    for part in parts(v).as_slice() {
+        if names(part.as_slice()) {
+            continue;
+        }
+        out.push(track(part.as_slice())?);
+    }
+    Some(())
+}
+
+/// `none` or a track list: (its tracks, where its automatic repetition is, how many tracks it
+/// repeats, and whether it is `auto-fit`).
+fn track_list(v: &[Tok]) -> Option<Raw> {
+    if let Some(w) = ident(v) {
+        if w.as_slice() == b"none" {
+            return Some(Raw::Tracks(Vec::new(), 0, 0, false));
+        }
+    }
+    let mut list: Vec<RawTrack> = Vec::new();
+    let mut at: usize = 0;
+    let mut len: usize = 0;
+    let mut fit = false;
+    let mut auto = false;
+    for part in parts(v).as_slice() {
+        let p = part.as_slice();
+        if names(p) {
+            continue;
+        }
+        match function_name(p) {
+            Some(f) => {
+                if f.as_slice() == b"repeat" {
+                    let a = arguments(p);
+                    if a.len() != 2 {
+                        return None;
+                    }
+                    let mut inner: Vec<RawTrack> = Vec::new();
+                    plain_list(a[1].as_slice(), &mut inner)?;
+                    if inner.len() == 0 {
+                        return None;
+                    }
+                    let count = ident(a[0].as_slice());
+                    match count {
+                        Some(w) => {
+                            // One automatic repetition at most, of fixed sizes only.
+                            if auto || (w.as_slice() != b"auto-fill" && w.as_slice() != b"auto-fit") {
+                                return None;
+                            }
+                            auto = true;
+                            fit = w.as_slice() == b"auto-fit";
+                            at = list.len();
+                            len = inner.len();
+                            for &t in inner.as_slice() {
+                                list.push(t);
+                            }
+                        }
+                        None => {
+                            let n = match a[0].as_slice() {
+                                [Tok::Number(n)] => number(n.as_slice())?,
+                                _ => return None,
+                            };
+                            if n < 1_000_000 || n % 1_000_000 != 0 {
+                                return None;
+                            }
+                            let n = (n / 1_000_000).min(MAX_TRACKS as i64) as usize;
+                            for _ in 0..n {
+                                for &t in inner.as_slice() {
+                                    if list.len() < MAX_TRACKS {
+                                        list.push(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    list.push(track(p)?);
+                }
+            }
+            None => list.push(track(p)?),
+        }
+        if list.len() > MAX_TRACKS {
+            return None;
+        }
+    }
+    if list.len() == 0 {
+        return None;
+    }
+    Some(Raw::Tracks(list, at, len, fit))
+}
+
+/// One string of `grid-template-areas`: its cells' names (0 for a `.` cell).
+fn row_names(s: &[u8]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut dots = false;
+    for &c in s {
+        let space = c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 12;
+        if space || (c == b'.') != dots && cur.len() > 0 {
+            if cur.len() > 0 {
+                out.push(if dots { 0 } else { hash(cur.as_slice()) });
+                cur = Vec::new();
+            }
+        }
+        if space {
+            dots = false;
+            continue;
+        }
+        dots = c == b'.';
+        cur.push(c);
+    }
+    if cur.len() > 0 {
+        out.push(if dots { 0 } else { hash(cur.as_slice()) });
+    }
+    out
+}
+
+/// The areas the strings make, or None if the rows aren't all as long or a name's cells are
+/// not a rectangle.
+fn areas_of(rows: &[Vec<u64>]) -> Option<Areas> {
+    let n = rows.len();
+    if n == 0 {
+        return None;
+    }
+    let m = rows[0].len();
+    if m == 0 || n.saturating_mul(m) > MAX_CELLS {
+        return None;
+    }
+    let mut list: Vec<Area> = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        if row.len() != m {
+            return None;
+        }
+        for (c, &h) in row.iter().enumerate() {
+            if h == 0 {
+                continue;
+            }
+            let (r32, c32) = (r.min(MAX_CELLS) as u32, c.min(MAX_CELLS) as u32);
+            let mut found = false;
+            for a in list.iter_mut() {
+                if a.name == h {
+                    a.row0 = a.row0.min(r32);
+                    a.row1 = a.row1.max(r32.saturating_add(1));
+                    a.col0 = a.col0.min(c32);
+                    a.col1 = a.col1.max(c32.saturating_add(1));
+                    found = true;
+                }
+            }
+            if !found {
+                list.push(Area { name: h, row0: r32, row1: r32.saturating_add(1), col0: c32, col1: c32.saturating_add(1) });
+            }
+        }
+    }
+    // Every cell of each area's rectangle has its name, and its name is nowhere else.
+    for a in list.as_slice() {
+        let mut count: usize = 0;
+        for (r, row) in rows.iter().enumerate() {
+            for (c, &h) in row.iter().enumerate() {
+                let (r32, c32) = (r.min(MAX_CELLS) as u32, c.min(MAX_CELLS) as u32);
+                let inside = r32 >= a.row0 && r32 < a.row1 && c32 >= a.col0 && c32 < a.col1;
+                if inside && h != a.name {
+                    return None;
+                }
+                if h == a.name {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        let size = (a.row1.saturating_sub(a.row0) as usize).saturating_mul(a.col1.saturating_sub(a.col0) as usize);
+        if count != size {
+            return None;
+        }
+    }
+    Some(Areas { list, rows: n.min(MAX_CELLS) as u32, cols: m.min(MAX_CELLS) as u32 })
+}
+
+/// `grid-template-areas`: `none` or strings.
+fn template_areas(v: &[Tok]) -> Option<Raw> {
+    if let Some(w) = ident(v) {
+        if w.as_slice() == b"none" {
+            return Some(Raw::Areas(Areas { list: Vec::new(), rows: 0, cols: 0 }));
+        }
+    }
+    let mut rows: Vec<Vec<u64>> = Vec::new();
+    for t in v {
+        match t {
+            Tok::Str(s) => rows.push(row_names(s.as_slice())),
+            Tok::Whitespace => {}
+            _ => return None,
+        }
+    }
+    Some(Raw::Areas(areas_of(rows.as_slice())?))
+}
+
+/// A grid line: `auto`, an integer, `span N`, `span NAME`, or a name.
+fn line(v: &[Tok]) -> Option<Line> {
+    let c = components(v);
+    let mut span = false;
+    let mut num: Option<i64> = None;
+    let mut name: Option<Vec<u8>> = None;
+    for part in c.as_slice() {
+        match part.as_slice() {
+            [Tok::Number(n)] => {
+                let x = number(n.as_slice())?;
+                if x % 1_000_000 != 0 || num.is_some() {
+                    return None;
+                }
+                num = Some(x / 1_000_000);
+            }
+            [Tok::Ident(w)] => {
+                let lw = w.to_ascii_lowercase();
+                if lw.as_slice() == b"span" {
+                    if span {
+                        return None;
+                    }
+                    span = true;
+                } else if lw.as_slice() == b"auto" {
+                    if c.len() != 1 {
+                        return None;
+                    }
+                    return Some(Line::Auto);
+                } else {
+                    if name.is_some() {
+                        return None;
+                    }
+                    name = Some(w.clone());
+                }
+            }
+            _ => return None,
+        }
+    }
+    let clip = |x: i64| -> i32 { x.max(-(MAX_LINE as i64)).min(MAX_LINE as i64) as i32 };
+    if span {
+        return match num {
+            Some(x) if x > 0 => Some(Line::Span(clip(x))),
+            Some(_) => None,
+            // `span NAME` spans one track here: named lines aren't kept.
+            None => if name.is_some() { Some(Line::Span(1)) } else { None },
+        };
+    }
+    match (num, name) {
+        (Some(0), _) => None,
+        // `N NAME` is the Nth line of that name; with no named lines kept, the Nth line.
+        (Some(x), _) => Some(Line::At(clip(x))),
+        (None, Some(w)) => Some(name_line(w.as_slice())),
+        (None, None) => None,
+    }
+}
+
+/// A line named `NAME`, `NAME-start` or `NAME-end`.
+fn name_line(w: &[u8]) -> Line {
+    let n = w.len();
+    if n > 6 && &w[n - 6..] == b"-start" {
+        return Line::Name(hash(&w[..n - 6]), 1);
+    }
+    if n > 4 && &w[n - 4..] == b"-end" {
+        return Line::Name(hash(&w[..n - 4]), 2);
+    }
+    Line::Name(hash(w), 0)
+}
+
+/// Splits a value at its top-level slashes.
+fn slashes(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => depth = depth.saturating_add(1),
+            Tok::CloseParen | Tok::CloseSquare => depth = depth.saturating_sub(1),
+            Tok::Delim(b'/') => {
+                if depth == 0 {
+                    out.push(trim(cur.as_slice()));
+                    cur = Vec::new();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    out.push(trim(cur.as_slice()));
+    out
+}
+
+fn table_push(table: &mut Vec<Raw>, r: Raw) -> Spec {
+    let k = table.len().min(u32::MAX as usize) as u32;
+    table.push(r);
+    Spec::Grid(k)
+}
+
+/// Property `p`'s value from its tokens, or None if they are invalid; a track list or areas go
+/// in `table`.
+pub fn longhand(p: usize, v: &[Tok], table: &mut Vec<Raw>) -> Option<Spec> {
+    match p {
+        TEMPLATE_COLUMNS | TEMPLATE_ROWS => {
+            let r = track_list(v)?;
+            Some(table_push(table, r))
+        }
+        AUTO_COLUMNS | AUTO_ROWS => {
+            let mut list: Vec<RawTrack> = Vec::new();
+            plain_list(v, &mut list)?;
+            if list.len() == 0 {
+                return None;
+            }
+            Some(table_push(table, Raw::Tracks(list, 0, 0, false)))
+        }
+        TEMPLATE_AREAS => {
+            let r = template_areas(v)?;
+            Some(table_push(table, r))
+        }
+        ROW_START | COLUMN_START | ROW_END | COLUMN_END => Some(Spec::Line(line(v)?)),
+        JUSTIFY_ITEMS | JUSTIFY_SELF => {
+            let w = ident(components(v).last()?.as_slice())?;
+            let w = if w.as_slice() == b"legacy" { b"normal".to_vec() } else { w };
+            Some(Spec::Key(place(w.as_slice(), p == JUSTIFY_SELF)?))
+        }
+        _ => None,
+    }
+}
+
+/// The other end of a line given alone: the same name, or `auto`.
+fn other_end(l: Line) -> Line {
+    match l {
+        Line::Name(h, k) => Line::Name(h, k),
+        _ => Line::Auto,
+    }
+}
+
+/// `grid-template` (and `grid`, of which only the template is read): `none`, `ROWS / COLUMNS`,
+/// or area strings, each with an optional row size, then `/ COLUMNS`.
+fn template(v: &[Tok], base: usize, table: &mut Vec<Raw>, out: &mut Vec<(usize, Spec)>) -> Option<()> {
+    let s = slashes(v);
+    if s.len() > 2 {
+        return None;
+    }
+    let first = s.get(0)?.as_slice();
+    let mut strings = false;
+    for t in first {
+        if let Tok::Str(_) = t {
+            strings = true;
+        }
+    }
+    if !strings {
+        if s.len() == 1 {
+            // `none` alone; anything else needs both lists.
+            let w = ident(first)?;
+            if w.as_slice() != b"none" {
+                return None;
+            }
+        }
+        let rows = track_list(first)?;
+        let cols = match s.get(1) {
+            Some(c) => track_list(c.as_slice())?,
+            None => Raw::Tracks(Vec::new(), 0, 0, false),
+        };
+        let none = Raw::Areas(Areas { list: Vec::new(), rows: 0, cols: 0 });
+        out.push((base.saturating_add(TEMPLATE_ROWS), table_push(table, rows)));
+        out.push((base.saturating_add(TEMPLATE_COLUMNS), table_push(table, cols)));
+        out.push((base.saturating_add(TEMPLATE_AREAS), table_push(table, none)));
+        return Some(());
+    }
+    // Strings, each followed by its row's size (auto if none).
+    let mut rows: Vec<Vec<u64>> = Vec::new();
+    let mut sizes: Vec<RawTrack> = Vec::new();
+    for part in parts(first).as_slice() {
+        let p = part.as_slice();
+        if names(p) {
+            continue;
+        }
+        if let [Tok::Str(x)] = p {
+            if rows.len() > sizes.len() {
+                sizes.push(RawTrack { min: RawSize::Auto, max: RawSize::Auto });
+            }
+            rows.push(row_names(x.as_slice()));
+            continue;
+        }
+        if rows.len() != sizes.len().saturating_add(1) {
+            return None;
+        }
+        sizes.push(track(p)?);
+    }
+    if rows.len() > sizes.len() {
+        sizes.push(RawTrack { min: RawSize::Auto, max: RawSize::Auto });
+    }
+    let areas = areas_of(rows.as_slice())?;
+    let cols = match s.get(1) {
+        Some(c) => track_list(c.as_slice())?,
+        None => Raw::Tracks(Vec::new(), 0, 0, false),
+    };
+    out.push((base.saturating_add(TEMPLATE_ROWS), table_push(table, Raw::Tracks(sizes, 0, 0, false))));
+    out.push((base.saturating_add(TEMPLATE_COLUMNS), table_push(table, cols)));
+    out.push((base.saturating_add(TEMPLATE_AREAS), table_push(table, Raw::Areas(areas))));
+    Some(())
+}
+
+/// The longhands of a grid shorthand, numbered from `base`; false if `name` isn't one.
+pub fn shorthand(name: &[u8], v: &[Tok], base: usize, table: &mut Vec<Raw>, out: &mut Vec<(usize, Spec)>) -> bool {
+    match name {
+        b"grid-template" | b"grid" => {
+            let mut sets: Vec<(usize, Spec)> = Vec::new();
+            if template(v, base, table, &mut sets).is_some() {
+                for &s in sets.as_slice() {
+                    out.push(s);
+                }
+            }
+            true
+        }
+        b"grid-area" | b"grid-row" | b"grid-column" => {
+            let s = slashes(v);
+            let mut ls: Vec<Line> = Vec::new();
+            for part in s.as_slice() {
+                match line(part.as_slice()) {
+                    Some(l) => ls.push(l),
+                    None => return true,
+                }
+            }
+            let ps: Vec<usize> = match name {
+                b"grid-area" => [ROW_START, COLUMN_START, ROW_END, COLUMN_END].to_vec(),
+                b"grid-row" => [ROW_START, ROW_END].to_vec(),
+                _ => [COLUMN_START, COLUMN_END].to_vec(),
+            };
+            if ls.len() > ps.len() || ls.len() == 0 {
+                return true;
+            }
+            // A missing end is the start's name if it has one (`grid-area: a` is `a / a / a /
+            // a`), else auto; for `grid-area`, a missing column end copies the column start.
+            let mut all: Vec<Line> = Vec::new();
+            for (k, _) in ps.iter().enumerate() {
+                let l = if k < ls.len() {
+                    ls[k]
+                } else if ps.len() == 4 && k >= 1 {
+                    let from = if k == 1 { 0 } else { k.saturating_sub(2) };
+                    if from < all.len() { other_end(all[from]) } else { Line::Auto }
+                } else if k >= 1 && k.saturating_sub(1) < all.len() {
+                    other_end(all[k.saturating_sub(1)])
+                } else {
+                    Line::Auto
+                };
+                all.push(l);
+            }
+            for (k, &p) in ps.iter().enumerate() {
+                if k < all.len() {
+                    out.push((base.saturating_add(p), Spec::Line(all[k])));
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn size_of(s: RawSize, b: &Basis) -> Size {
+    match s {
+        RawSize::Spec(x) => Size::Len(len_of(x, b, Len::Auto)),
+        RawSize::Fr(x) => Size::Fr(x.min(1 << 40)),
+        RawSize::MinContent => Size::MinContent,
+        RawSize::MaxContent => Size::MaxContent,
+        RawSize::Auto => Size::Auto,
+        RawSize::Fit(x) => Size::Fit(len_of(x, b, Len::Auto)),
+    }
+}
+
+/// Resolves the element's track list or areas `spec` into `out`: its number there, from 1, or
+/// 0 for none (or the parent's, `inherited`, for `inherit`).
+pub fn resolve_in(spec: Spec, table: &[Raw], b: &Basis, inherited: u32, out: &mut Grids) -> u32 {
+    let k = match spec {
+        Spec::Grid(k) => k as usize,
+        Spec::Inherit => return inherited,
+        _ => return 0,
+    };
+    if k >= table.len() {
+        return 0;
+    }
+    match &table[k] {
+        Raw::Tracks(list, at, len, fit) => {
+            if list.len() == 0 {
+                return 0;
+            }
+            let mut tracks: Vec<Track> = Vec::new();
+            for &t in list.as_slice() {
+                tracks.push(Track { min: size_of(t.min, b), max: size_of(t.max, b) });
+            }
+            out.tracks.push(Tracks { list: tracks, repeat_at: *at, repeat_len: *len, fit: *fit });
+            out.tracks.len().min(u32::MAX as usize) as u32
+        }
+        Raw::Areas(a) => {
+            if a.list.len() == 0 && a.rows == 0 {
+                return 0;
+            }
+            out.areas.push(a.clone());
+            out.areas.len().min(u32::MAX as usize) as u32
+        }
+    }
+}
+
+/// The computed grid properties other than the tables' (which `resolve_in` resolves).
+pub fn resolve_lines(specs: &[Spec], parent: &Grid) -> Grid {
+    let mut g = initial();
+    let get = |p: usize| if p < specs.len() { specs[p] } else { Spec::Initial };
+    let one = |p: usize, k: usize| -> Line {
+        match get(p) {
+            Spec::Line(l) => l,
+            Spec::Inherit => if k < 4 { parent.lines[k] } else { Line::Auto },
+            _ => Line::Auto,
+        }
+    };
+    g.lines = [one(ROW_START, 0), one(COLUMN_START, 1), one(ROW_END, 2), one(COLUMN_END, 3)];
+    g.justify_items = match get(JUSTIFY_ITEMS) {
+        Spec::Key(k) => place_of(k),
+        Spec::Inherit => parent.justify_items,
+        _ => Place::Stretch,
+    };
+    if g.justify_items == Place::Auto {
+        g.justify_items = Place::Stretch;
+    }
+    g.justify_self = match get(JUSTIFY_SELF) {
+        Spec::Key(k) => place_of(k),
+        Spec::Inherit => parent.justify_self,
+        _ => Place::Auto,
+    };
+    g
+}
