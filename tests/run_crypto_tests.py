@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import hmac
 import random
+import pathlib
 import subprocess
 import sys
 import time
@@ -231,26 +232,67 @@ def poly(binary, rng):
 
 
 def aead(binary, rng):
-    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+    bad = sealing(binary, rng, "", 32, ChaCha20Poly1305, "chacha20-poly1305", "RFC 8439")
+    bad += wycheproof(binary, "", "chacha20_poly1305_test.json", "chacha20-poly1305")
+    bad += sealing(binary, rng, "gcm-", 16, AESGCM, "aes-128-gcm", "SP 800-38D")
+    return bad + wycheproof(binary, "gcm-", "aes_gcm_test.json", "aes-128-gcm")
+
+
+def wycheproof(binary, prefix, file, name):
+    import json
+    path = pathlib.Path(__file__).parent / "wycheproof" / file
+    bad = 0
+    count = 0
+    for group in json.loads(path.read_text())["testGroups"]:
+        for t in group["tests"]:
+            k, n, a, m, c, tag = (bytes.fromhex(t[f]) for f in ("key", "iv", "aad", "msg", "ct", "tag"))
+            data = k + n + len(a).to_bytes(2, "big") + a
+            opened = subprocess.run([binary, prefix + "open"], input=data + c + tag, capture_output=True,
+                                    check=True).stdout
+            sealed = subprocess.run([binary, prefix + "seal"], input=data + m, capture_output=True,
+                                    check=True).stdout
+            count += 1
+            if t["result"] == "invalid":
+                ok = opened == b"refused" and sealed != c + tag
+            else:
+                ok = opened == b"opened:" + m and sealed == c + tag
+            if not ok:
+                bad += 1
+                print(f"{name} Wycheproof {t['tcId']} ({t['result']}, {t['comment']}): opened {opened[:20]!r}")
+    print(f"{name}: {count - bad}/{count} Wycheproof cases right")
+    return bad
+
+
+def sealing(binary, rng, prefix, size, Cipher, name, standard):
     def run(mode, k, n, a, m):
         data = k + n + len(a).to_bytes(2, "big") + a + m
-        return subprocess.run([binary, mode], input=data, capture_output=True, check=True).stdout
-    # RFC 8439, section 2.8.2.
-    key = bytes(range(0x80, 0xa0))
-    nonce = bytes.fromhex("070000004041424344454647")
-    aad = bytes.fromhex("50515253c0c1c2c3c4c5c6c7")
-    text = (b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
-            b"sunscreen would be it.")
-    tag = bytes.fromhex("1ae10b594f09e26a7e902ecbd0600691")
+        return subprocess.run([binary, prefix + mode], input=data, capture_output=True, check=True).stdout
+    if prefix == "":
+        # RFC 8439, section 2.8.2.
+        key = bytes(range(0x80, 0xa0))
+        nonce = bytes.fromhex("070000004041424344454647")
+        aad = bytes.fromhex("50515253c0c1c2c3c4c5c6c7")
+        text = (b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
+                b"sunscreen would be it.")
+        tag = bytes.fromhex("1ae10b594f09e26a7e902ecbd0600691")
+    else:
+        # The GCM specification's test case 4.
+        key = bytes.fromhex("feffe9928665731c6d6a8f9467308308")
+        nonce = bytes.fromhex("cafebabefacedbaddecaf888")
+        aad = bytes.fromhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+        text = bytes.fromhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e24"
+                             "49a6b525b16aedf5aa0de657ba637b39")
+        tag = bytes.fromhex("5bc94fbc3221a5db94fae95ae7121a47")
     cases = [(key, nonce, aad, text)]
     for _ in range(200):
-        cases.append((bytes(rng.randrange(256) for _ in range(32)), bytes(rng.randrange(256) for _ in range(12)),
+        cases.append((bytes(rng.randrange(256) for _ in range(size)), bytes(rng.randrange(256) for _ in range(12)),
                       bytes(rng.randrange(256) for _ in range(rng.choice([0, 1, 12, 16, 17, 100]))),
                       bytes(rng.randrange(256) for _ in range(rng.choice([0, 1, 15, 16, 17, 64, 65, 300])))))
     bad = 0
     checks = 0
     for k, n, a, m in cases:
-        want = ChaCha20Poly1305(k).encrypt(n, m, a)
+        want = Cipher(k).encrypt(n, m, a)
         got = run("seal", k, n, a, m)
         checks += 1
         if got != want or (m == text and got[-16:] != tag):
@@ -270,8 +312,12 @@ def aead(binary, rng):
             if run("open", k, n, a3, c3) != b"refused":
                 bad += 1
                 print(f"open accepted a changed message ({kind}), length {len(m)}")
-    print(f"chacha20-poly1305: {checks - bad}/{checks} seal/open checks agree (RFC 8439 and cryptography; "
-          f"changed messages refused)")
+    big = bytes(rng.randrange(256) for _ in range(1 << 22))
+    t = time.monotonic()
+    run("seal", bytes(size), bytes(12), b"", big)
+    speed = 4 / (time.monotonic() - t)
+    print(f"{name}: {checks - bad}/{checks} seal/open checks agree ({standard} and cryptography; "
+          f"changed messages refused); seal {speed:.0f} MiB/s on 4 MiB")
     return bad
 
 

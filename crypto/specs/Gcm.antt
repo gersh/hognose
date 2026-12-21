@@ -1,0 +1,70 @@
+-- AES-128-GCM (NIST SP 800-38D) with 96-bit IVs, on lists of bytes and numbers below 2 ^ 128.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.List use drop, length, replicate, take
+from std.List use List, [], zip_with, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ◌⊎◌
+use Rattle.crypto.specs.Aes as A
+use Rattle.crypto.specs.Aead as Ae
+use Rattle.crypto.specs.ChaCha20 as C
+
+-- R = 11100001 ‖ 0 ^ 120.
+abbrev pub r : ℕ
+r = 225 * 2 ^ 120
+
+-- Algorithm 1 (section 6.3) with n of the 128 bits of x left, the highest first.
+unfoldable pub product : ℕ → ℕ → ℕ → ℕ → ℕ
+product zero _ z _ = z
+product (suc n) x z v = product n x (bit_xor z (v * (x / 2 ^ n % 2))) (bit_xor (v / 2) (r * (v % 2)))
+
+-- X • Y in GF(2 ^ 128).
+abbrev pub mul : ℕ → ℕ → ℕ
+mul x y = product 128 x 0 y
+
+-- GHASH (algorithm 2) over n more blocks of `x`, from y.
+unfoldable pub ghash_blocks : ℕ → ℕ → ℕ → List ℕ → ℕ
+ghash_blocks zero _ y _ = y
+ghash_blocks (suc n) h y x = ghash_blocks n h (mul (bit_xor y (of_big_endian (take 16 x))) h) (drop 16 x)
+
+abbrev pub ghash : ℕ → List ℕ → ℕ
+ghash h x = ghash_blocks (length x / 16) h 0 x
+
+abbrev pub xor_bytes : List ℕ → List ℕ → List ℕ
+xor_bytes a k = C.xor_bytes a k
+
+-- The counter block for counter c: the IV and then c in four bytes (inc32 wraps modulo 2 ^ 32).
+abbrev pub counter_block : List ℕ → ℕ → List ℕ
+counter_block iv c = iv ++ big_endian 4 (c % 2 ^ 32)
+
+-- GCTR (algorithm 3) over n more blocks of `m`, from counter c.
+unfoldable pub gctr : ℕ → List ℕ → List ℕ → ℕ → List ℕ → List ℕ
+gctr zero _ _ _ _ = []
+gctr (suc n) key iv c m = xor_bytes (take 16 m) (A.encrypt key (counter_block iv c)) ++ gctr n key iv (c + 1) (drop 16 m)
+
+-- The ciphertext (algorithm 4, step 3): GCTR from inc32 (J0), J0 being the IV and counter 1.
+abbrev pub encrypt : List ℕ → List ℕ → List ℕ → List ℕ
+encrypt key iv m = gctr ((length m + 15) / 16) key iv 2 m
+
+-- What GHASH is over (step 5): the additional data and the ciphertext, each padded, and their
+-- lengths in bits.
+abbrev pub hash_data : List ℕ → List ℕ → List ℕ
+hash_data aad c = aad ++ Ae.pad16 aad ++ c ++ Ae.pad16 c ++ big_endian 8 (8 * length aad) ++ big_endian 8 (8 * length c)
+
+-- The tag (step 6): GCTR of the hash from J0, all 16 bytes of it.
+abbrev pub tag : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+tag key iv aad c =
+    xor_bytes (A.encrypt key (counter_block iv 1)) (big_endian 16 (ghash (of_big_endian (A.encrypt key (replicate 16 0))) (hash_data aad c)))
+
+abbrev pub seal : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+seal key iv aad m = encrypt key iv m ++ tag key iv aad (encrypt key iv m)
+
+-- Opening (algorithm 5) gives `m` only for a sealed message whose tag is right, and `m` is its
+-- decryption; it gives nothing only when the message is too short or its tag is wrong.
+abbrev pub Opens : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Opens key iv aad sealed m = (16 ≤ length sealed) × (Ae.tail sealed ≡ tag key iv aad (Ae.body sealed))
+    × (m ≡ encrypt key iv (Ae.body sealed))
+
+abbrev pub Refuses : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Refuses key iv aad sealed = (length sealed < 16) ⊎ (Ae.tail sealed ≡ tag key iv aad (Ae.body sealed) → ⊥)

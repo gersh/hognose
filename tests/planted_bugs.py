@@ -487,6 +487,16 @@ BUGS = [
      "    if !same(&want, t) {\n        return None;\n    }\n",
      "",
      "//crypto"),
+    ("AES's xtime reduces by 0x1d where FIPS 197 says 0x1b",
+     "crypto/src/aes.rt",
+     "^ (27 * (b / 128))",
+     "^ (29 * (b / 128))",
+     "//crypto"),
+    ("AES-GCM encrypts from counter 1, the tag's block, where SP 800-38D starts at inc32(J0) = 2",
+     "crypto/src/gcm.rt",
+     "let mut c: u64 = 2;",
+     "let mut c: u64 = 1;",
+     "//crypto"),
 ]
 
 def main():

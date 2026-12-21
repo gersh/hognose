@@ -47,7 +47,10 @@ TLS 1.2. A server that offers nothing in this set fails to connect with an error
 - **Timing side channels.** Rattle's proofs say nothing about time. The code is written to be
   constant time (no secret-dependent branches or indices), and that is checked by review and by
   a timing test, not proved. The client only verifies signatures with public keys; the secrets
-  are its X25519 key and the traffic keys.
+  are its X25519 key and the traffic keys. **One exception for now:** AES looks its S-box up in
+  a table, by bytes of the state and key, so its timing can depend on them through the cache.
+  ChaCha20-Poly1305, which is constant time, will come first in the client's offer; a constant-time
+  S-box is on the list for T6.
 - **That the AnTT specifications say what the standards say.** They are transcribed by hand.
   The code is also run against the standards' test vectors and Wycheproof, so a spec that is
   wrong and code that matches it would show up there.
@@ -64,7 +67,7 @@ Each phase ends with its tests, planted bugs, docs and a commit, and a check-in.
 |---|---|---|---|
 | T0 | Spike: SHA-256 proved against FIPS 180-4, and multiplication mod 2^255 − 19 on limbs proved against ℕ. Measures how long such proofs take, and the speed | functional | NIST vectors |
 | T1 | `crypto`: SHA-256/384/512, HMAC, HKDF | functional | NIST CAVP, RFC 4231, RFC 5869, Wycheproof |
-| T2 | ChaCha20-Poly1305, AES-128-GCM; decryption returns nothing unless the tag verifies | functional | RFC 8439, NIST GCM, Wycheproof |
+| T2 | ChaCha20-Poly1305, AES-128-GCM; decryption returns nothing unless the tag verifies | functional | RFC 8439, FIPS 197, the GCM test cases, Wycheproof, `cryptography` |
 | T3 | Big numbers and curves: X25519, P-256 and P-384 ECDSA verification, RSA verification | functional | RFC 7748, Wycheproof, vectors from `cryptography` |
 | T4 | `x509`: DER, certificates, chain validation, host names; the root store | the `Valid` predicate | the BetterTLS/x509-limbo cases, real chains, fuzzing |
 | T5 | `tls`: records, key schedule, handshake; the protocol theorem | state machine and theorem | OpenSSL `s_server` on loopback with every suite and key type, broken servers |
@@ -131,3 +134,46 @@ bugs, a rotation in SHA-512, HMAC's outer pad and HKDF's first counter, are each
 
 Speed, through a pipe on 16 MiB, varies between runs: SHA-512 runs at about 130 MiB/s, SHA-256 at
 70 to 90.
+
+## T2 results
+
+All proved, with no assumption:
+
+- **ChaCha20** (`crypto/src/chacha20.rt`): `block` and `encrypt` equal RFC 8439's sections 2.3
+  and 2.4 (`crypto/specs/ChaCha20.antt`) for every key, nonce, counter and message, as long as
+  the block counter doesn't pass 2^32.
+- **Poly1305** (`crypto/src/poly1305.rt`): `mac` equals section 2.5 (`crypto/specs/Poly1305.antt`):
+  the accumulator modulo 2^130 − 5 and the tag modulo 2^128. The code keeps the accumulator in
+  three limbs of 44, 44 and 42 bits and reduces it fully after every block, so the loop's
+  invariant is an equation, not a congruence.
+- **ChaCha20-Poly1305** (`crypto/src/aead.rt`): `seal` equals section 2.8
+  (`crypto/specs/Aead.antt`). `open` returns `Some(m)` only if the sealed message has at least
+  16 bytes and its last 16 are the tag the spec computes, and then `m` is the decryption; it
+  returns `None` only if the message is shorter or the tag is wrong. The tags are compared in
+  time that doesn't depend on where they differ, and that comparison is proved to be list
+  equality.
+- **AES-128** (`crypto/src/aes.rt`): `encrypt` equals FIPS 197's cipher (sections 5.1 and 5.2,
+  `crypto/specs/Aes.antt`); the S-box is the standard's table (figure 7).
+- **AES-128-GCM** (`crypto/src/gcm.rt`): `seal` and `open` as for ChaCha20-Poly1305, against
+  SP 800-38D (`crypto/specs/Gcm.antt`): GF(2^128) multiplication by algorithm 1 (bit by bit, in
+  constant time), GHASH, GCTR from inc32(J0), and the tag, for 96-bit IVs and messages up to
+  SP 800-38D's limit of 2^36 − 32 bytes.
+
+About 45 builds in all. Most of the proofs are short: the 16-byte AES steps prove by spelling
+the state out element by element and one congruence lemma, `open` proves by the default tactic
+from the contracts of the tag and the comparison, and the loops follow ChaCha20's pattern.
+
+Tested through `cryptodump` (`tests/run_crypto_tests.py`): ChaCha20 295/295 against RFC 8439
+2.4.2 and the `cryptography` package; Poly1305 401/401 against RFC 8439 2.5.2 and `cryptography`,
+among them all-ones keys and blocks; AES-128 301/301 against FIPS 197 appendix C.1 and
+`cryptography`; ChaCha20-Poly1305 and AES-128-GCM 1,005/1,005 seal and open checks each, against
+RFC 8439 2.8.2, the GCM specification's test case 4 and `cryptography`, with every changed
+ciphertext, tag, additional data and truncation refused; and Wycheproof's vectors in scope,
+316/316 for ChaCha20-Poly1305 and 67/67 for AES-GCM. Five more planted bugs are each refused: a
+rotation in ChaCha20's quarter round, Poly1305's fold of 2^130 as 4 instead of 5, an `open` that
+skips the tag check, AES's xtime reducing by 0x1d, and GCM counting from the tag's counter block.
+
+Speed, through a pipe on 4 MiB: ChaCha20 about 120 MiB/s, Poly1305 140, ChaCha20-Poly1305 60,
+AES-128 20 and AES-128-GCM 7. GCM's bit-by-bit multiplication and the AES key schedule redone
+for each block are the slow parts. 7 MiB/s is about 2 ms for a full 16 KiB record, enough for
+pages; faster GHASH and a key schedule kept between blocks are for T6.
