@@ -1,0 +1,255 @@
+//! Custom properties and `var()` (CSS Variables 1). A custom property's value is its tokens; a
+//! `var(--name)` in a value is replaced by them, or by the `var()`'s fallback when the property
+//! has no valid value. A value whose `var()` has neither is invalid at computed-value time.
+//!
+//! Substitution replaces one `var()` a pass, so a value that refers to itself (or a cycle of
+//! them) runs out of passes and is invalid, as a cycle is in browsers. A value that grows past
+//! `MAX_TOKENS` is invalid too, which bounds what nested references can build.
+
+use crate::syntax::Tok;
+use crate::parse::lower;
+
+/// The most `var()`s replaced in one value.
+pub const MAX_PASSES: usize = 64;
+/// The longest value substitution may build.
+pub const MAX_TOKENS: usize = 4096;
+
+/// Custom properties by name: each one's tokens, or `None` for the guaranteed-invalid value.
+#[derive(Clone, Drop)]
+pub struct Vars {
+    names: Vec<Vec<u8>>,
+    values: Vec<Option<Vec<Tok>>>,
+}
+
+impl Vars {
+    pub fn new() -> Vars {
+        Vars { names: Vec::new(), values: Vec::new() }
+    }
+
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        for (k, n) in self.names.iter().enumerate() {
+            if n.as_slice() == name {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    /// The value of `name`, if it has a valid one.
+    pub fn get(&self, name: &[u8]) -> Option<&Vec<Tok>> {
+        let k = self.find(name)?;
+        match self.values.get(k)? {
+            Some(v) => Some(v),
+            None => None,
+        }
+    }
+
+    pub fn set(&mut self, name: &[u8], value: Option<Vec<Tok>>) {
+        if let Some(k) = self.find(name) {
+            if let Some(slot) = self.values.get_mut(k) {
+                *slot = value;
+                return;
+            }
+        }
+        self.names.push(name.to_vec());
+        self.values.push(value);
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+}
+
+/// Whether `t` opens a `var()`.
+pub fn is_var(t: &Tok) -> bool {
+    match t {
+        Tok::Function(f) => lower(f.as_slice()).as_slice() == b"var",
+        _ => false,
+    }
+}
+
+pub fn has_var(value: &[Tok]) -> bool {
+    for t in value {
+        if is_var(t) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a declaration's name is a custom property's (`--` and more).
+pub fn is_custom(name: &[u8]) -> bool {
+    name.len() > 2 && name.starts_with(b"--")
+}
+
+/// A value after one pass.
+enum Step {
+    /// It has no `var()`.
+    Same,
+    Changed(Vec<Tok>),
+    Invalid,
+}
+
+fn trimmed(v: Vec<Tok>) -> Vec<Tok> {
+    let mut first: Option<usize> = None;
+    let mut last: usize = 0;
+    for (k, t) in v.iter().enumerate() {
+        match t {
+            Tok::Whitespace => {}
+            _ => {
+                if first.is_none() {
+                    first = Some(k);
+                }
+                last = k;
+            }
+        }
+    }
+    let Some(a) = first else {
+        return Vec::new();
+    };
+    let mut out: Vec<Tok> = Vec::new();
+    for (k, t) in v.iter().enumerate() {
+        if k >= a && k <= last {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+/// `value` with its first `var()` replaced.
+fn step(value: &[Tok], vars: &Vars) -> Step {
+    let mut at: Option<usize> = None;
+    for (k, t) in value.iter().enumerate() {
+        if is_var(t) {
+            at = Some(k);
+            break;
+        }
+    }
+    let Some(i) = at else {
+        return Step::Same;
+    };
+    // The `var()`'s parts: its name, its fallback after the first comma, and where it ends (an
+    // unclosed one ends with the value).
+    let mut depth: usize = 1;
+    let mut comma = false;
+    let mut end = value.len();
+    let mut name: Vec<Tok> = Vec::new();
+    let mut fallback: Vec<Tok> = Vec::new();
+    for (k, t) in value.iter().enumerate() {
+        if k <= i {
+            continue;
+        }
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            end = k;
+            break;
+        }
+        let top_comma = match t {
+            Tok::Comma => depth == 1 && !comma,
+            _ => false,
+        };
+        if top_comma {
+            comma = true;
+        } else if comma {
+            fallback.push(t.clone());
+        } else {
+            match t {
+                Tok::Whitespace => {}
+                _ => name.push(t.clone()),
+            }
+        }
+    }
+    let key = match name.as_slice() {
+        [Tok::Ident(n)] if is_custom(n.as_slice()) => n.clone(),
+        _ => return Step::Invalid,
+    };
+    let with: Vec<Tok> = match vars.get(key.as_slice()) {
+        Some(v) => v.clone(),
+        None => {
+            if !comma {
+                return Step::Invalid;
+            }
+            trimmed(fallback)
+        }
+    };
+    let mut out: Vec<Tok> = Vec::new();
+    for (k, t) in value.iter().enumerate() {
+        if k < i {
+            out.push(t.clone());
+        }
+    }
+    for t in with.as_slice() {
+        out.push(t.clone());
+    }
+    for (k, t) in value.iter().enumerate() {
+        if k > end {
+            out.push(t.clone());
+        }
+    }
+    Step::Changed(out)
+}
+
+/// `value` with every `var()` replaced from `vars`, or `None` if it is invalid at computed-value
+/// time.
+pub fn substitute(value: &[Tok], vars: &Vars) -> Option<Vec<Tok>> {
+    let mut v: Vec<Tok> = value.to_vec();
+    for _ in 0..MAX_PASSES {
+        match step(v.as_slice(), vars) {
+            Step::Same => return Some(trimmed(v)),
+            Step::Changed(n) => {
+                if n.len() > MAX_TOKENS {
+                    return None;
+                }
+                v = n;
+            }
+            Step::Invalid => return None,
+        }
+    }
+    None
+}
+
+/// `value` with each `var()` replaced by its fallback, as where custom properties aren't
+/// computed; `unset` if one has none.
+pub fn fallbacks(value: &[Tok]) -> Vec<Tok> {
+    match substitute(value, &Vars::new()) {
+        Some(v) => v,
+        None => [Tok::Ident(b"unset".to_vec())].to_vec(),
+    }
+}
+
+/// The custom properties an element ends with: `parent`'s, then `own`, the winning custom
+/// declarations in cascade order (name and raw tokens), set and then resolved against each
+/// other. `inherit` and `unset` keep the parent's value; `initial` and a cycle make it invalid.
+pub fn cascade(parent: &Vars, own: &[(Vec<u8>, Vec<Tok>)]) -> Vars {
+    let mut out = parent.clone();
+    for (n, v) in own {
+        let word = match v.as_slice() {
+            [Tok::Ident(w)] => lower(w.as_slice()),
+            _ => Vec::new(),
+        };
+        match word.as_slice() {
+            b"inherit" | b"unset" | b"revert" | b"revert-layer" => {
+                let keep = parent.get(n.as_slice()).cloned();
+                out.set(n.as_slice(), keep);
+            }
+            b"initial" => out.set(n.as_slice(), None),
+            _ => out.set(n.as_slice(), Some(v.clone())),
+        }
+    }
+    // Resolve the element's own values, each against the others as they stand.
+    for (n, _) in own {
+        let raw = match out.get(n.as_slice()) {
+            Some(v) => v.clone(),
+            None => continue,
+        };
+        if has_var(raw.as_slice()) {
+            let r = substitute(raw.as_slice(), &out);
+            out.set(n.as_slice(), r);
+        }
+    }
+    out
+}

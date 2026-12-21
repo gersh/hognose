@@ -31,12 +31,12 @@ Not proved: that what it says is what Chromium says. The tests check that.
 - **View source**: the page `boxdump source` makes must show the document exactly. Its lines,
   read back with Python's HTML parser (each `<div>`, less its number), must be the document's
   lines; the numbers must count from 1; every run coloured as a tag must start or end one.
-  The 15 box test pages and 300 random documents of HTML-ish pieces (comments, `<script>`
-  with `<` in it, quotes, CRLF, tabs, UTF-8): **315/315** shown exactly.
+  The 16 box test pages and 300 random documents of HTML-ish pieces (comments, `<script>`
+  with `<` in it, quotes, CRLF, tabs, UTF-8): **316/316** shown exactly.
 - **The inspector**: for every element of the box test pages at 800×600, what
   `boxdump inspect` says is compared with Chromium's `getBoundingClientRect` and
   `getComputedStyle`: the border box, the used margins, border widths and padding, `display`,
-  `float`, the font size, `color` and `background-color`. **5278/5279** values agree. The one
+  `float`, the font size, `color` and `background-color`. **5495/5496** values agree. The one
   that differs is a `<select>`'s background, `#efefef` to `getComputedStyle`, which Chromium
   paints white with its native look, as hognose does; it is listed as known.
 

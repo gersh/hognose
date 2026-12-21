@@ -64,10 +64,17 @@ and `+` and `-` need whitespace around them (`calc(10px+5px)` is invalid, as in 
 lengths, and a media query for its bounds. The tokens are flat, so it keeps a stack of open
 parentheses, 32 deep at most, instead of recursing.
 
-**`var()`.** Custom properties aren't computed: a `var(--x, fallback)` takes its fallback (nested
-ones too), and a `var()` with no fallback makes the declaration `unset`, as one whose variable
-is missing is (CSS Variables §3.1). Pages that set a custom property and use it without a
-fallback get the property's inherited or initial value instead.
+**Custom properties and `var()`** (`src/vars.rt`, CSS Variables 1). The parser keeps a value
+with a `var()` as it is, and a custom property's name as written (it is case-sensitive).
+`vars::cascade` gives an element its custom properties: its parent's, then its own winning
+declarations (`inherit` and `unset` keep the parent's value, `initial` none), each resolved
+against the others. `substitute` replaces each `var(--name, fallback)` with the property's
+tokens, or the fallback when it has no valid value; with neither the value is invalid at
+computed-value time, and the declaration acts as `unset` (§3.1). One `var()` is replaced a pass,
+at most 64 of them, and a value may grow to 4,096 tokens, so a cycle (`--a: var(--b); --b:
+var(--a)`) runs out and is invalid, as in browsers. `visual` computes custom properties for the
+graphical browser; this crate's own cascade, for the text browser, takes each `var()`'s
+fallback (`vars::fallbacks`).
 
 ## Tests
 
@@ -100,7 +107,7 @@ python3 tests/run_cascade_tests.py
 - shorthand resets;
 - invalid values and invalid selectors (which drop the whole rule);
 - `@media`, `@import` and other at-rules;
-- `var()` fallbacks;
+- `var()` fallbacks (the text cascade's);
 - comments, `<!--` and `-->`;
 - escapes;
 - unbalanced brackets;
@@ -116,13 +123,13 @@ python3 tests/run_cascade_tests.py
   - 150,000 rules: 0.17 s;
   - nesting depth 3,000: 0.07 s.
 
-Eight planted bugs were refused by the prover:
+Nine planted bugs were refused by the prover:
 
 - an unchecked index in `selector::flag`;
 - a tokenizer loop that might not advance;
 - a media query's closing parenthesis searched for without moving on;
 - a media query number read one byte past its end;
-- the tokens after an unclosed `var()` copied from one past the end;
+- a custom property's value read, and one set, by the index of its name without a check;
 - `calc()` dividing without checking the divisor isn't zero;
 - `calc()` dividing the most negative product by -1;
 - `calc()` reading an operator with no open parenthesis.
@@ -132,7 +139,8 @@ Eight planted bugs were refused by the prover:
 | File | What |
 |---|---|
 | `src/syntax.rt` | the tokenizer (CSS Syntax §4), with input preprocessing |
-| `src/parse.rt` | style sheets, rules, declaration lists, `style` attributes, `var()` fallbacks |
+| `src/parse.rt` | style sheets, rules, declaration lists, `style` attributes |
+| `src/vars.rt` | custom properties: their cascade per element and `var()` substitution |
 | `src/media.rt` | media queries evaluated on a screen |
 | `src/calc.rt` | `calc()`, `min()`, `max()` and `clamp()` as sums of terms by unit |
 | `src/selector.rt` | selector parsing, specificity, matching |

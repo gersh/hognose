@@ -28,6 +28,11 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   grid tracks. One in a single unit becomes a plain length; one that mixes them is kept as
   `Spec::Calc` and computed to pixels plus a percentage (`Len::Pct` has a pixel offset for it).
   A negative result is clamped to 0 where the property can't be negative.
+- Custom properties (`css::vars`). The cascade keeps each element's custom declarations, and a
+  declaration whose value has a `var()` wins its longhands as `Spec::Pending`. Going down the
+  tree, an element gets its custom properties (an element that declares none shares its
+  parent's), and then its pending values are substituted, parsed and put in their place (as
+  `unset` if they're invalid).
 - `mask-image` (and `-webkit-mask-image`, `mask`): masks aren't applied, so a box with one
   doesn't paint its background (usually an icon's colour, which the mask would cut to shape).
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,

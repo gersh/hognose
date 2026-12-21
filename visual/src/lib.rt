@@ -23,6 +23,7 @@ pub mod values;
 
 use css::media::Screen;
 use css::parse::{Decl, lower, style_attribute, stylesheet_on};
+use css::vars::{self, Vars, has_var, is_custom, substitute};
 use css::selector::{Tree, parse_list, select, tree};
 use css::syntax::{Tok, tokenize};
 use html::{Dom, Quirks, Tag};
@@ -613,6 +614,12 @@ struct Cascade {
     wins: Vec<Option<Win>>,
     /// The track lists and areas the declarations give, which `Spec::Grid` numbers.
     table: Vec<grid::Raw>,
+    /// The declarations whose values have a `var()`, which `Spec::Pending` numbers.
+    pending: Vec<Decl>,
+    /// The custom property declarations (name and tokens), in cascade order.
+    customs: Vec<(Vec<u8>, Vec<Tok>)>,
+    /// Per element, the custom declarations that apply to it: rank and number in `customs`.
+    matched: Vec<Vec<(usize, usize)>>,
 }
 
 impl Cascade {
@@ -649,16 +656,110 @@ impl Cascade {
     }
 }
 
-fn settings(decls: &[Decl], quirks: bool, table: &mut Vec<grid::Raw>) -> Vec<(usize, Spec, bool)> {
+/// What declarations set: longhand values (with `!important`), and the custom properties they
+/// declare (their numbers in `c.customs`, with `!important`). A value with a `var()` sets its
+/// longhands to `Spec::Pending`.
+fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec, bool)>, Vec<(usize, bool)>) {
     let mut out = Vec::new();
+    let mut customs = Vec::new();
     for d in decls {
+        if is_custom(d.name.as_slice()) {
+            customs.push((c.customs.len(), d.important));
+            c.customs.push((d.name.clone(), d.value.clone()));
+            continue;
+        }
+        if has_var(d.value.as_slice()) {
+            let k = c.pending.len().min(u32::MAX as usize) as u32;
+            c.pending.push(d.clone());
+            for &p in longhands(d.name.as_slice()).as_slice() {
+                out.push((p, Spec::Pending(k), d.important));
+            }
+            continue;
+        }
         let mut sets = Vec::new();
-        expand(d.name.as_slice(), d.value.as_slice(), quirks, table, &mut sets);
+        expand(d.name.as_slice(), d.value.as_slice(), quirks, &mut c.table, &mut sets);
         for &(p, s) in sets.as_slice() {
             out.push((p, s, d.important));
         }
     }
-    out
+    (out, customs)
+}
+
+impl Cascade {
+    /// Custom declarations `customs` (numbers in `self.customs`, with `!important`) apply to
+    /// element `e`.
+    fn offer_customs(&mut self, e: usize, customs: &[(usize, bool)], ua: bool, specificity: usize) {
+        if let Some(m) = self.matched.get_mut(e) {
+            for &(k, important) in customs {
+                m.push((rank(ua, important, specificity), k));
+            }
+        }
+    }
+
+    /// Element `e`'s custom properties, from its parent's `parent`.
+    fn custom_properties(&self, e: usize, parent: &Vars) -> Option<Vars> {
+        let m = self.matched.get(e)?;
+        if m.len() == 0 {
+            return None;
+        }
+        // For each name the declaration with the highest rank, the later on a tie.
+        let mut own: Vec<(Vec<u8>, Vec<Tok>)> = Vec::new();
+        for &(r, k) in m.as_slice() {
+            let Some((name, value)) = self.customs.get(k) else {
+                continue
+            };
+            let mut beaten = false;
+            for &(r2, k2) in m.as_slice() {
+                if r2 > r || (r2 == r && k2 > k) {
+                    if let Some((n2, _)) = self.customs.get(k2) {
+                        if n2.as_slice() == name.as_slice() {
+                            beaten = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !beaten {
+                own.push((name.clone(), value.clone()));
+            }
+        }
+        Some(vars::cascade(parent, own.as_slice()))
+    }
+
+    /// Element `e`'s pending values substituted from `vars` and parsed: what they set, or
+    /// `unset` if a `var()` is invalid or the value it makes is (CSS Variables §3.1).
+    fn settle(&mut self, e: usize, vars: &Vars, quirks: bool) {
+        for p in 0..PROPS {
+            if e > 1 << 30 {
+                return;
+            }
+            let i = e * PROPS + p;
+            let Some(Some(w)) = self.wins.get(i) else {
+                continue
+            };
+            let w = *w;
+            let Spec::Pending(k) = w.spec else {
+                continue
+            };
+            let Some(d) = self.pending.get(k as usize) else {
+                continue
+            };
+            let d = d.clone();
+            let mut spec = Spec::Unset;
+            if let Some(v) = substitute(d.value.as_slice(), vars) {
+                let mut sets = Vec::new();
+                expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
+                for &(q, s) in sets.as_slice() {
+                    if q == p {
+                        spec = s;
+                    }
+                }
+            }
+            if let Some(slot) = self.wins.get_mut(i) {
+                *slot = Some(Win { rank: w.rank, spec });
+            }
+        }
+    }
 }
 
 fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: Screen, c: &mut Cascade) {
@@ -666,8 +767,8 @@ fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: 
         let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
             continue
         };
-        let sets = settings(rule.decls.as_slice(), quirks, &mut c.table);
-        if sets.len() == 0 {
+        let (sets, customs) = settings(rule.decls.as_slice(), quirks, c);
+        if sets.len() == 0 && customs.len() == 0 {
             continue;
         }
         for sel in selectors.as_slice() {
@@ -677,6 +778,7 @@ fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: 
                     for &(p, s, important) in sets.as_slice() {
                         c.offer(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s });
                     }
+                    c.offer_customs(e, customs.as_slice(), ua, sel.specificity);
                 }
             }
         }
@@ -955,9 +1057,10 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: Vec::new(), table: Vec::new() };
+    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), pending: Vec::new(), customs: Vec::new(), matched: Vec::new() };
     let mut grids = grid::no_grids();
     let mut styles: Vec<Visual> = Vec::new();
+    let mut map_of: Vec<usize> = Vec::new();
     let mut i: usize = 0;
     while i < n {
         let mut k: usize = 0;
@@ -966,6 +1069,8 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             k += 1;
         }
         styles.push(initial());
+        c.matched.push(Vec::new());
+        map_of.push(0);
         i += 1;
     }
     let screen = Screen { width: vw, height: vh };
@@ -980,15 +1085,20 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
     }
     for &e in t.order.as_slice() {
         if let Some(css) = dom.attribute(e, b"style") {
-            for &(p, s, important) in settings(style_attribute(css).as_slice(), quirks, &mut c.table).as_slice() {
+            let (sets, customs) = settings(style_attribute(css).as_slice(), quirks, &mut c);
+            for &(p, s, important) in sets.as_slice() {
                 c.offer(e, p, Win { rank: rank(false, important, STYLE_ATTRIBUTE), spec: s });
             }
+            c.offer_customs(e, customs.as_slice(), false, STYLE_ATTRIBUTE);
         }
     }
     let vw64 = vw.max(0).min(1 << 20) * 64;
     let vh64 = vh.max(0).min(1 << 20) * 64;
     let mut root_size = MEDIUM;
     let mut first = true;
+    // Each element's custom properties, by number in `maps`: an element that declares none
+    // shares its parent's.
+    let mut maps: Vec<Vars> = [Vars::new()].to_vec();
     for &e in t.order.as_slice() {
         let parent = match dom.parent(e) {
             Some(p) => {
@@ -996,6 +1106,29 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             }
             None => initial(),
         };
+        let inherited = match dom.parent(e) {
+            Some(p) => map_of.get(p).copied().unwrap_or(0),
+            None => 0,
+        };
+        let mut mine = inherited;
+        if dom.element(e).is_some() {
+            let own = match maps.get(inherited) {
+                Some(pv) => c.custom_properties(e, pv),
+                None => None,
+            };
+            if let Some(v) = own {
+                maps.push(v);
+                mine = maps.len() - 1;
+            }
+            if c.pending.len() > 0 {
+                if let Some(vars) = maps.get(mine) {
+                    c.settle(e, vars, quirks);
+                }
+            }
+        }
+        if let Some(slot) = map_of.get_mut(e) {
+            *slot = mine;
+        }
         let v = if dom.element(e).is_some() {
             let mut v = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
             // The body's `overflow` is the viewport's when the root's is `visible` (CSS Overflow
