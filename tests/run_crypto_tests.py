@@ -62,6 +62,7 @@ def main():
     failed += aead(args.binary, rng)
     failed += aes(args.binary, rng)
     failed += x25519(args.binary, rng)
+    failed += modpow(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -398,6 +399,45 @@ def x25519(binary, rng):
     print(f"x25519: {count - bad}/{count} agree (RFC 7748, Wycheproof {len(proof)} and cryptography; "
           f"{took / count * 1000:.1f} ms each with the process); 1,000 iterations {'right' if iterated else 'WRONG'}")
     return bad + (0 if iterated else 1)
+
+
+def modpow(binary, rng):
+    """x ^ e modulo n on big numbers, against Python's pow, and the refusals."""
+    def field(b):
+        return len(b).to_bytes(2, "big") + b
+
+    def run(x, e, n, size, esize):
+        data = field(x.to_bytes(4 * size, "little")) + field(e.to_bytes(4 * esize, "little")) \
+            + field(n.to_bytes(4 * size, "little"))
+        out = subprocess.run([binary, "modpow"], input=data, capture_output=True, check=True).stdout.strip()
+        return None if out == b"none" else int.from_bytes(bytes.fromhex(out.decode()), "little")
+    cases = []
+    for size in [1, 2, 3, 8, 12, 64, 96]:
+        for _ in range(40 if size < 64 else 5):
+            n = rng.getrandbits(32 * size) | 1
+            if n < 3:
+                continue
+            e = rng.choice([65537, 3, 0, 1, rng.getrandbits(32 * size)])
+            cases.append((rng.randrange(n), e, n, size, None))
+    bad = 0
+    started = time.monotonic()
+    for x, e, n, size, _ in cases:
+        esize = max(1, (e.bit_length() + 31) // 32)
+        got = run(x, e, n, size, esize)
+        if got != pow(x, e, n):
+            bad += 1
+            print(f"modpow {x:x} ^ {e:x} mod {n:x}: got {got}, want {pow(x, e, n):x}")
+    took = time.monotonic() - started
+    # n even, n = 1, x not below n: refused.
+    refusals = [(5, 3, 10), (1, 3, 1), (9, 3, 7), (7, 3, 7)]
+    for x, e, n in refusals:
+        if run(x, e, n, 1, 1) is not None:
+            bad += 1
+            print(f"modpow {x} ^ {e} mod {n}: not refused")
+    count = len(cases) + len(refusals)
+    print(f"modpow: {count - bad}/{count} agree (Python's pow, and refusals; "
+          f"{took / len(cases) * 1000:.1f} ms each with the process)")
+    return bad
 
 
 if __name__ == "__main__":
