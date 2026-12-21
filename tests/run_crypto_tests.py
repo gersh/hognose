@@ -55,6 +55,7 @@ def main():
         failed += bad
     failed += field(args.binary, rng)
     failed += macs(args.binary, rng)
+    failed += chacha(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -163,6 +164,42 @@ def macs(binary, rng):
             print(f"hkdf L={l}: got {got[:80]!r}, want {want[:80]!r}")
     print(f"hkdf: {len(cases) - worse}/{len(cases)} agree (RFC 5869 and Python)")
     return bad + worse
+
+
+def chacha(binary, rng):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+    # RFC 8439, section 2.4.2.
+    key = bytes(range(32))
+    nonce = bytes.fromhex("000000000000004a00000000")
+    text = (b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
+            b"sunscreen would be it.")
+    want = bytes.fromhex(
+        "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b357"
+        "1639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736"
+        "5af90bbf74a35be6b40b8eedf2785e42874d")
+    cases = [(key, nonce, 1, text, want)]
+    for _ in range(300):
+        k = bytes(rng.randrange(256) for _ in range(32))
+        n = bytes(rng.randrange(256) for _ in range(12))
+        c = rng.choice([0, 1, 7, 2 ** 32 - 3])
+        m = bytes(rng.randrange(256) for _ in range(rng.choice([0, 1, 63, 64, 65, 127, 128, 129, 1000])))
+        if c + (len(m) + 63) // 64 > 2 ** 32:
+            continue
+        enc = Cipher(algorithms.ChaCha20(k, c.to_bytes(4, "little") + n), None).encryptor()
+        cases.append((k, n, c, m, enc.update(m)))
+    bad = 0
+    for k, n, c, m, want in cases:
+        got = subprocess.run([binary, "chacha20"], input=k + n + c.to_bytes(4, "little") + m,
+                             capture_output=True, check=True).stdout
+        if got != want:
+            bad += 1
+            print(f"chacha20 counter {c} length {len(m)}: got {got[:16].hex()}, want {want[:16].hex()}")
+    big = bytes(rng.randrange(256) for _ in range(1 << 22))
+    t = time.monotonic()
+    subprocess.run([binary, "chacha20"], input=bytes(48) + big, capture_output=True, check=True)
+    speed = 4 / (time.monotonic() - t)
+    print(f"chacha20: {len(cases) - bad}/{len(cases)} agree (RFC 8439 and cryptography); {speed:.0f} MiB/s on 4 MiB")
+    return bad
 
 
 if __name__ == "__main__":
