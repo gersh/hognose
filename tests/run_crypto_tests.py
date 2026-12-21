@@ -58,6 +58,7 @@ def main():
     failed += chacha(args.binary, rng)
     failed += poly(args.binary, rng)
     failed += aead(args.binary, rng)
+    failed += aes(args.binary, rng)
     return 1 if failed else 0
 
 
@@ -271,6 +272,29 @@ def aead(binary, rng):
                 print(f"open accepted a changed message ({kind}), length {len(m)}")
     print(f"chacha20-poly1305: {checks - bad}/{checks} seal/open checks agree (RFC 8439 and cryptography; "
           f"changed messages refused)")
+    return bad
+
+
+def aes(binary, rng):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    # FIPS 197, appendix C.1.
+    cases = [(bytes(range(16)), bytes.fromhex("00112233445566778899aabbccddeeff"),
+              bytes.fromhex("69c4e0d86a7b0430d8cdb78070b4c55a"))]
+    for _ in range(300):
+        k = bytes(rng.randrange(256) for _ in range(16))
+        m = bytes(rng.randrange(256) for _ in range(16 * rng.randrange(1, 5)))
+        cases.append((k, m, Cipher(algorithms.AES(k), modes.ECB()).encryptor().update(m)))
+    bad = 0
+    for k, m, want in cases:
+        got = subprocess.run([binary, "aes128"], input=k + m, capture_output=True, check=True).stdout
+        if got != want:
+            bad += 1
+            print(f"aes128: got {got[:16].hex()}, want {want[:16].hex()}")
+    big = bytes(rng.randrange(256) for _ in range(1 << 22))
+    t = time.monotonic()
+    subprocess.run([binary, "aes128"], input=bytes(16) + big, capture_output=True, check=True)
+    speed = 4 / (time.monotonic() - t)
+    print(f"aes128: {len(cases) - bad}/{len(cases)} agree (FIPS 197 and cryptography); {speed:.0f} MiB/s on 4 MiB")
     return bad
 
 
