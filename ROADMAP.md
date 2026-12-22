@@ -142,6 +142,8 @@ in the suite with their baselines.
   response ends. sfpublicworks.org, with its style sheets and images, loads in 1.7 s, not 6.4 s.
 - Done: an HTTP cache in memory (`cache`), with freshness and revalidation (RFC 9111); a stored
   response is reused without asking only for its own URL while fresh, which is proved.
+  Visiting sfpublicworks.org again in a session costs almost nothing (the first visit, 1.9 s);
+  Hacker News, 0.04 s; Wikipedia, which asks for revalidation every time, 0.38 s, not 0.48 s.
 - The cache on disk.
 
 **Done when** the window answers input while a page loads, and a cached revisit of a site in the
