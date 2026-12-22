@@ -1,0 +1,113 @@
+-- The content codings of HTTP (RFC 9110, section 8.4.1): `gzip` is a gzip member (RFC 1952) and
+-- `deflate` a zlib stream (RFC 1950), or, as browsers also take it, a raw DEFLATE stream
+-- (RFC 1951). The DEFLATE data is what the vendored zlib's spec, `Rattle.format.specs.Deflate`,
+-- decodes; the zlib format is `Rattle.format.specs.Zlib`'s.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌%◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from Rattle.format.specs.Deflate use inflate
+use Rattle.format.specs.Zlib as zlib
+
+-- ---- CRC-32 (RFC 1952, section 8): the reflected polynomial 0xEDB88320, a bit at a time.
+
+abbrev pub crc_bit : ℕ → ℕ
+crc_bit c = cond (eqb (c % 2) 1) (bit_xor (c / 2) 3988292384) (c / 2)
+
+unfoldable pub crc_bits : ℕ → ℕ → ℕ
+crc_bits zero c = c
+crc_bits (suc n) c = crc_bits n (crc_bit c)
+
+abbrev pub crc_byte : ℕ → ℕ → ℕ
+crc_byte c b = crc_bits 8 (bit_xor c b)
+
+unfoldable pub crc_run : ℕ → List ℕ → ℕ
+crc_run c [] = c
+crc_run c (b ∷ bs) = crc_run (crc_byte c b) bs
+
+abbrev pub crc32 : List ℕ → ℕ
+crc32 d = bit_xor (crc_run 4294967295 d) 4294967295
+
+-- ---- A gzip member (RFC 1952, section 2.3), read by position.
+
+-- Byte i of b (0 past its end).
+abbrev pub at : List ℕ → ℕ → ℕ
+at b i = get_or b i 0
+
+-- The 32-bit little-endian number at i.
+abbrev pub le32 : List ℕ → ℕ → ℕ
+le32 b i = at b i + 256 * at b (i + 1) + 65536 * at b (i + 2) + 16777216 * at b (i + 3)
+
+-- Where a zero-terminated field (FNAME, FCOMMENT) at p ends, just after its zero, looking at
+-- no more than n bytes.
+unfoldable pub after_zero : ℕ → List ℕ → ℕ → Option ℕ
+after_zero zero _ _ = none
+after_zero (suc n) b p =
+  cond (leb (length b) p) none (cond (eqb (at b p) 0) (some (p + 1)) (after_zero n b (p + 1)))
+
+abbrev pub field_end : List ℕ → ℕ → Option ℕ
+field_end b p = after_zero (length b - p) b p
+
+-- Where the FEXTRA field at p ends: two bytes of length, then that many.
+abbrev pub extra_end : List ℕ → ℕ → Option ℕ
+extra_end b p =
+  cond (leb (p + 2 + at b p + 256 * at b (p + 1)) (length b))
+    (some (p + 2 + at b p + 256 * at b (p + 1))) none
+
+-- Whether FLG has the bit k (a power of two) set.
+abbrev pub flag : ℕ → ℕ → Bool
+flag f k = eqb (f / k % 2) 1
+
+abbrev pub then : Option ℕ → (ℕ → Option ℕ) → Option ℕ
+then o k = elim o [ | some p ↦ k p | none ↦ none ]
+
+-- Where the compressed data starts: after ID1 ID2 (31, 139), CM (8, deflate), FLG (no reserved
+-- bit set), MTIME, XFL and OS, then FEXTRA, FNAME, FCOMMENT and FHCRC if their flags say so. The
+-- header's CRC-16 is skipped, not checked, as RFC 1952 allows.
+abbrev pub start : List ℕ → Option ℕ
+start b =
+  cond (leb 10 (length b) && eqb (at b 0) 31 && eqb (at b 1) 139 && eqb (at b 2) 8 && ltb (at b 3) 32)
+    (then (cond (flag (at b 3) 4) (extra_end b 10) (some 10)) λ p1.
+     then (cond (flag (at b 3) 8) (field_end b p1) (some p1)) λ p2.
+     then (cond (flag (at b 3) 16) (field_end b p2) (some p2)) λ p3.
+     cond (flag (at b 3) 2) (cond (leb (p3 + 2) (length b)) (some (p3 + 2)) none) (some p3))
+    none
+
+-- Whether the member's trailer, all that follows the compressed data, is the CRC-32 and the
+-- length modulo 2^32 of what it decoded to.
+abbrev pub trailer_ok : (out rest : List ℕ) → Bool
+trailer_ok out rest =
+  eqb (length rest) 8 && eqb (le32 rest 0) (crc32 out) && eqb (le32 rest 4) (length out % 4294967296)
+
+-- What DEFLATE data with the gzip trailer after it decodes to.
+abbrev pub checked : Option (List ℕ × List ℕ) → Option (List ℕ)
+checked d = elim d [
+  | some r ↦ cond (trailer_ok r.0 r.1) (some r.0) none
+  | none ↦ none
+]
+
+-- What DEFLATE data with nothing after it decodes to.
+abbrev pub only : Option (List ℕ × List ℕ) → Option (List ℕ)
+only d = elim d [
+  | some r ↦ cond (eqb (length r.1) 0) (some r.0) none
+  | none ↦ none
+]
+
+-- What a body in the `gzip` coding decodes to: one member, and nothing after it.
+unfoldable pub gzip : List ℕ → Option (List ℕ)
+gzip b = elim (start b) [
+  | some h ↦ checked (inflate (drop h b))
+  | none ↦ none
+]
+
+-- A raw DEFLATE stream, and nothing after it.
+unfoldable pub raw : List ℕ → Option (List ℕ)
+raw b = only (inflate b)
+
+-- What a body in the `deflate` coding decodes to: a zlib stream if it starts with a zlib
+-- header, and a raw DEFLATE stream if not.
+unfoldable pub deflate : List ℕ → Option (List ℕ)
+deflate b = cond (leb 2 (length b) && zlib.is_header (at b 0) (at b 1)) (zlib.decode b) (raw b)

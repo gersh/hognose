@@ -35,7 +35,7 @@ overflow, or loop forever, on any input. There are no assumptions.
   wrong table can give a wrong host but never a crash.
 - **`http`: HTTP/1.1 messages** (RFC 9110/9112).
   - `request(url)` builds a `GET` with `Host`, `Connection: keep-alive` and
-    `Accept-Encoding: identity`.
+    `Accept-Encoding: gzip, deflate` (`net` undoes the codings, with the `gzip` crate).
   - `message_end(raw, head)` says where the response at the start of `raw` ends, once it has all
     come, and whether the connection can carry another request: after the headers for `HEAD`,
     204 and 304, after the last chunk and its trailers for chunked bodies, after
@@ -120,6 +120,6 @@ Five planted bugs were refused by the prover (`tests/planted_bugs.py`):
   not speed, and the URL Standard sets no length limit.
 - No Shift_JIS, GBK, EUC, ISO-8859-2… or UTF-16: such documents decode as
   UTF-8, so their non-ASCII text shows as U+FFFD.
-- No compression (`Accept-Encoding: identity` is sent), no cookies, no authentication, no
-  caching. HTTP/1.0 keep-alive is not asked for.
+- No cookies, no authentication, no caching here (cookies are in `cookie`, and compression in
+  `gzip`). HTTP/1.0 keep-alive is not asked for.
 - What is proved is safety and termination. Conformance comes from the tests above.

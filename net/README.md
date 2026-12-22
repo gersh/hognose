@@ -23,6 +23,12 @@ scripts and the pages after it share it.
 
 Every response is parsed by `web::http`, which is proved total.
 
+**Compression.** Requests say `Accept-Encoding: gzip, deflate`. The body of a response with a
+`Content-Encoding` has its codings undone, the last applied first: `gzip` and `x-gzip`, and
+`deflate` (zlib or raw), by the proved `gzip` crate, to at most 32 MiB; `identity` as it is. A
+coding it doesn't know, such as `br`, or a body that doesn't decode, fails the fetch with
+`Failure::Coding`.
+
 **Cookies.** `send(url, method, content_type, body, jar, origin, pool)` takes the cookie jar
 and where the request comes from (`Origin`: the page that started it, if any, and whether it is a
 top-level navigation). On each hop, including after a redirect, it sends the `Cookie` header that

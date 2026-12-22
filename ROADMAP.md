@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-145 bugs were planted on purpose across the crates, and the prover refused every one.
+153 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -96,7 +96,7 @@ are unusable. A busy script gets a slice of fuel (about six seconds) each time s
 happens.
 
 **Pages load while the window waits.** The loader fetches the page and its resources one at a
-time over fresh connections without compression, and the window freezes until the page is in.
+time (over kept connections, compressed), and the window freezes until the page is in.
 
 **The window is basic.** It is a fixed-size VNC framebuffer, with one tab and no zoom, find,
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
@@ -130,8 +130,10 @@ in the suite with their baselines.
 ### R2. Pages load quickly, without freezing the window
 
 - Load in the background and draw as content arrives, with progress in the bar and a way to stop.
-- `gzip` and `deflate` through the verified zlib already in the repository; several resources at
-  once.
+- Several resources at once.
+- Done: `gzip` and `deflate` (the `gzip` crate, proved against RFC 1952 and 1950 over the verified
+  inflate). Requests say `Accept-Encoding: gzip, deflate`; Wikipedia's article page loads in 0.39 s,
+  not 0.55 s.
 - Done: keep-alive. `net` keeps up to 8 connections open (TCP, or TLS with its session) and sends
   the next request to the same origin over one of them; `web::http::message_end` says where a
   response ends. sfpublicworks.org, with its style sheets and images, loads in 1.7 s, not 6.4 s.

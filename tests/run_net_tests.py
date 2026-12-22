@@ -5,7 +5,7 @@ A second server keeps connections open, and counts them, for the tests of connec
 
 Usage: run_net_tests.py [BINARY] [-v]
 """
-import socket, subprocess, sys, threading
+import gzip, socket, subprocess, sys, threading, zlib
 
 def chunked(*parts, trailer=b""):
     out = b""
@@ -53,6 +53,17 @@ ROUTES = {
     "/css": resp(b'<link rel=stylesheet href="/style.css"><link rel="alternate stylesheet" href="/alt.css"><p class=u>Upper</p><p class=h>hidden</p>'),
     "/style.css": resp(b".u { text-transform: uppercase } .h { display: none }", b"Content-Type: text/css\r\n"),
     "/alt.css": resp(b".u { display: none }", b"Content-Type: text/css\r\n"),
+    "/gzip": resp(gzip.compress(b"<p>Squeezed " + b"<!-- very -->" * 50 + b"small."), b"Content-Type: text/html\r\nContent-Encoding: gzip\r\n"),
+    "/x-gzip": resp(gzip.compress(b"<p>Old name."), b"Content-Encoding: X-Gzip\r\n"),
+    "/deflate": resp(zlib.compress(b"<p>Deflated."), b"Content-Encoding: deflate\r\n"),
+    "/deflate-raw": resp(zlib.compress(b"<p>Raw deflate.")[2:-4], b"Content-Encoding: deflate\r\n"),
+    "/gzip-chunked": resp(chunked(*[gzip.compress(b"<p>Chunks of gzip.")[i:i + 7] for i in range(0, 40, 7)]),
+                          b"Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"),
+    "/gzip-twice": resp(gzip.compress(zlib.compress(b"<p>Two codings.")), b"Content-Encoding: deflate, gzip\r\n"),
+    "/identity": resp(b"<p>Plain.", b"Content-Encoding: identity\r\n"),
+    "/gzip-bad": resp(gzip.compress(b"<p>x")[:-3] + b"zzz", b"Content-Encoding: gzip\r\n"),
+    "/brotli": resp(b"\x1b\x03\x00", b"Content-Encoding: br\r\n"),
+    "/gzip-empty": resp(b"", b"Content-Encoding: gzip\r\n", b"204 No Content"),
 }
 
 CASES = [
@@ -90,6 +101,16 @@ CASES = [
     ("/no-content", 0, ""),
     ("/links", 0, "A[1] B[2] C[3] D[4]\n\nReferences\n\n   1. http://127.0.0.1:{port}/sub/dir/a\n   2. http://127.0.0.1:{port}/sub/b?x#y\n   3. http://other.example/c\n   4. mailto:me@example.com"),
     ("/css", 0, "UPPER"),
+    ("/gzip", 0, "Squeezed small."),
+    ("/x-gzip", 0, "Old name."),
+    ("/deflate", 0, "Deflated."),
+    ("/deflate-raw", 0, "Raw deflate."),
+    ("/gzip-chunked", 0, "Chunks of gzip."),
+    ("/gzip-twice", 0, "Two codings."),
+    ("/identity", 0, "Plain."),
+    ("/gzip-bad", 1, None),
+    ("/brotli", 1, None),
+    ("/gzip-empty", 0, ""),
 ]
 
 def serve(listener):

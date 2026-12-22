@@ -12,6 +12,8 @@ new; the README has what is verified and how it is tested.
 - **Connections are kept open.** A page's style sheets, images and scripts, and the next pages,
   reuse the connection (and the TLS session) to their origin, instead of a handshake each. A page
   with many subresources loads three to four times as fast.
+- **Compressed responses.** Pages and their resources come in `gzip` or `deflate`, decoded by a
+  new crate, `gzip`, proved against RFC 1952 and 1950 over the verified inflate.
 
 ## v0.2.0 (2026-12-21): the first browser release
 

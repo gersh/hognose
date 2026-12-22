@@ -49,6 +49,8 @@ pub enum Failure {
     Method,
     /// The TLS connection failed.
     Tls(https::TlsFailure),
+    /// A body in a content coding that this browser doesn't know, or that didn't decode.
+    Coding(Vec<u8>),
 }
 
 /// What a fetch got.
@@ -111,6 +113,10 @@ pub fn describe(f: &Failure) -> Vec<u8> {
         Failure::File => out.extend_from_slice(b"could not read the file"),
         Failure::Method => out.extend_from_slice(b"that request can't be sent this way"),
         Failure::Tls(t) => out.extend_from_slice(https::describe(*t)),
+        Failure::Coding(c) => {
+            out.extend_from_slice(b"could not decode the body's content coding: ");
+            out.extend_from_slice(c.as_slice());
+        }
     }
     out
 }
@@ -347,6 +353,58 @@ fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: 
     Ok(raw)
 }
 
+/// Whether `a`, in any case, is `b`, in lowercase.
+fn is_token(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].to_ascii_lowercase() != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The body of a response with its content codings (`Content-Encoding`) undone: `gzip` (or
+/// `x-gzip`) and `deflate` by the proved `gzip` crate, `identity` as it is. The codings are listed
+/// in the order they were applied, so the last is undone first. An empty body, as `HEAD`, 204 and
+/// 304 have, stays empty.
+fn decoded(r: &Response) -> Result<Vec<u8>, Failure> {
+    let mut body = r.body.clone();
+    let Some(list) = header(r, b"content-encoding") else {
+        return Ok(body)
+    };
+    if body.len() == 0 {
+        return Ok(body);
+    }
+    let mut codings: Vec<Vec<u8>> = Vec::new();
+    for part in list.split(|c| *c == b',') {
+        codings.push(part.trim_ascii().to_vec());
+    }
+    let mut k = codings.len();
+    while k > 0 {
+        k -= 1;
+        let Some(coding) = codings.get(k) else {
+            break
+        };
+        let c = coding.as_slice();
+        if c.len() == 0 || is_token(c, b"identity") {
+            continue;
+        }
+        let deflate = is_token(c, b"deflate");
+        if !deflate && !is_token(c, b"gzip") && !is_token(c, b"x-gzip") {
+            return Err(Failure::Coding(c.to_vec()));
+        }
+        body = match gzip::decode(body.as_slice(), deflate, MAX_RESPONSE) {
+            Ok(b) => b,
+            Err(gzip::Failure::TooLarge) => return Err(Failure::TooLarge),
+            Err(gzip::Failure::Invalid) => return Err(Failure::Coding(c.to_vec())),
+        };
+    }
+    Ok(body)
+}
+
 /// Fetches `url`, following up to `MAX_REDIRECTS` redirects.
 #[partial]
 #[unconfined]
@@ -416,11 +474,12 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
             Some(v) => Some(v.to_vec()),
             None => None,
         };
+        let body = decoded(&response)?;
         return Ok(Fetched {
             url: current,
             status: response.status,
             content_type,
-            body: response.body,
+            body,
             truncated: response.truncated,
         });
     }

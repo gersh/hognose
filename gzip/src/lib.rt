@@ -1,0 +1,221 @@
+//! The content codings of HTTP that browsers ask for: `gzip` (RFC 1952) and `deflate` (RFC 1950,
+//! or raw RFC 1951). Each decoder is proved to give what `specs/Gzip.antt` says the body decodes
+//! to, through the vendored zlib's proved `inflate`; the CRC-32 is proved against the bitwise
+//! definition of RFC 1952.
+
+#![total]
+
+pub use common::Error;
+use inflate::inflate;
+
+ghost { use Rattle.gzip.specs.Gzip as spec };
+ghost { use Rattle.format.specs.Zlib as zlib };
+ghost { from Rattle.common.types use Error };
+
+/// One bit of the CRC-32 register.
+fn crc_bit(c: u32) -> u32
+    ensures { result ≡ spec.crc_bit c }
+{
+    if c & 1 == 1 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 }
+}
+
+/// The CRC-32 register after the byte b.
+fn crc_byte(c: u32, b: u8) -> u32
+    ensures { result ≡ spec.crc_byte c b }
+{
+    let x = c ^ (b as u32);
+    crc_bit(crc_bit(crc_bit(crc_bit(crc_bit(crc_bit(crc_bit(crc_bit(x))))))))
+}
+
+/// The CRC-32 of data (RFC 1952, section 8).
+pub fn crc32(data: &[u8]) -> u32
+    ensures { result ≡ spec.crc32 data.now }
+{
+    let mut c: u32 = 0xffff_ffff;
+    let mut i: usize = 0;
+    while i < data.len() {
+        c = crc_byte(c, data[i]);
+        i += 1;
+    }
+    c ^ 0xffff_ffff
+}
+
+/// The 32-bit little-endian number at i.
+fn le32(b: &[u8], i: usize) -> usize
+    requires { i + 3 < length b.now }
+    ensures { result ≡ spec.le32 b.now i }
+{
+    b[i] as usize + 256 * b[i + 1] as usize + 65536 * b[i + 2] as usize + 16777216 * b[i + 3] as usize
+}
+
+/// Where the zero-terminated field at p ends, just after its zero.
+fn field_end(b: &[u8], p: usize) -> Option<usize>
+    ensures { result ≡ spec.field_end b.now p }
+    ensures { (e : ℕ) → result ≡ Some e → e ≤ length b.now }
+{
+    let mut i = p;
+    while i < b.len() {
+        if b[i] == 0 {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the FEXTRA field at p ends.
+fn extra_end(b: &[u8], p: usize) -> Option<usize>
+    ensures { result ≡ spec.extra_end b.now p }
+    ensures { (e : ℕ) → result ≡ Some e → e ≤ length b.now }
+{
+    if p >= b.len() || b.len() - p < 2 {
+        return None;
+    }
+    let e = p + 2 + b[p] as usize + 256 * b[p + 1] as usize;
+    if e <= b.len() { Some(e) } else { None }
+}
+
+/// Where a gzip member's compressed data starts.
+fn start(b: &[u8]) -> Option<usize>
+    ensures { result ≡ spec.start b.now }
+    ensures { (h : ℕ) → result ≡ Some h → h ≤ length b.now }
+{
+    if b.len() < 10 || b[0] != 31 || b[1] != 139 || b[2] != 8 || b[3] >= 32 {
+        return None;
+    }
+    let f = b[3];
+    let p1 = if f / 4 % 2 == 1 { extra_end(b, 10)? } else { 10 };
+    let p2 = if f / 8 % 2 == 1 { field_end(b, p1)? } else { p1 };
+    let p3 = if f / 16 % 2 == 1 { field_end(b, p2)? } else { p2 };
+    if f / 2 % 2 == 1 {
+        if p3 + 2 <= b.len() { Some(p3 + 2) } else { None }
+    } else {
+        Some(p3)
+    }
+}
+
+/// Whether rest, all that follows a member's compressed data, is the CRC-32 and the length modulo
+/// 2^32 of out, what it decoded to.
+fn trailer_ok(out: &[u8], rest: &[u8]) -> bool
+    ensures { result ≡ spec.trailer_ok out.now rest.now }
+{
+    if rest.len() != 8 {
+        return false;
+    }
+    le32(rest, 0) == crc32(out) as usize && le32(rest, 4) == out.len() % 4294967296
+}
+
+/// Decodes a body in the `gzip` coding into the start of `out`, and gives its length. It may
+/// change the rest of `out`. `TooSmall` asks for more room.
+pub fn gunzip(stream: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≤ length out.new) × (spec.gzip stream.now ≡ Some (take n out.new))
+          | Err Error.Invalid ↦ spec.gzip stream.now ≡ None
+          | Err Error.TooSmall ↦ (all : List ℕ) → spec.gzip stream.now ≡ Some all → length out.new < length all
+        ]
+    }
+{
+    let Some(h) = start(stream) else {
+        return Err(Error::Invalid)
+    };
+    let body = &stream[h..];
+    let (len, used) = inflate(body, out)?;
+    if !trailer_ok(&out[..len], &body[used..]) {
+        return Err(Error::Invalid);
+    }
+    Ok(len)
+}
+
+/// Decodes a raw DEFLATE stream with nothing after it.
+fn raw(stream: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≤ length out.new) × (spec.raw stream.now ≡ Some (take n out.new))
+          | Err Error.Invalid ↦ spec.raw stream.now ≡ None
+          | Err Error.TooSmall ↦ (all : List ℕ) → spec.raw stream.now ≡ Some all → length out.new < length all
+        ]
+    }
+{
+    let (len, used) = inflate(stream, out)?;
+    if used != stream.len() {
+        return Err(Error::Invalid);
+    }
+    Ok(len)
+}
+
+/// Whether cmf and flg start a zlib stream (RFC 1950, section 2.2).
+fn is_zlib_header(cmf: u8, flg: u8) -> bool
+    ensures { result ≡ zlib.is_header cmf flg }
+{
+    cmf % 16 == 8 && cmf / 16 <= 7 && (cmf as u32 * 256 + flg as u32) % 31 == 0 && flg / 32 % 2 == 0
+}
+
+/// Whether the stream starts with a zlib header.
+fn zlib_first(stream: &[u8]) -> bool
+    ensures { result ≡ (leb 2 (length stream.now) && zlib.is_header (spec.at stream.now 0) (spec.at stream.now 1)) }
+{
+    if stream.len() < 2 {
+        return false;
+    }
+    is_zlib_header(stream[0], stream[1])
+}
+
+/// Decodes a body in the `deflate` coding: a zlib stream, or a raw DEFLATE stream if it doesn't
+/// start with a zlib header.
+pub fn inflate_body(stream: &[u8], out: &mut [u8]) -> Result<usize, Error>
+    ensures {
+        elim result [
+          | Ok n ↦ (n ≤ length out.new) × (spec.deflate stream.now ≡ Some (take n out.new))
+          | Err Error.Invalid ↦ spec.deflate stream.now ≡ None
+          | Err Error.TooSmall ↦ (all : List ℕ) → spec.deflate stream.now ≡ Some all → length out.new < length all
+        ]
+    }
+{
+    if zlib_first(stream) {
+        return zip::decompress(stream, out);
+    }
+    raw(stream, out)
+}
+
+/// How a whole body decoded, or why it didn't.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Failure {
+    /// Not in the coding.
+    Invalid,
+    /// It decodes to more than the limit, or isn't in the coding.
+    TooLarge,
+}
+
+/// Decodes a whole body in the `gzip` coding (`deflate` false) or the `deflate` coding (`deflate`
+/// true), to at most `limit` bytes.
+pub fn decode(body: &[u8], deflate: bool, limit: usize) -> Result<Vec<u8>, Failure>
+    ensures {
+        elim result [
+          | Ok v ↦ cond deflate (spec.deflate body.now) (spec.gzip body.now) ≡ Some v
+          | Err e ↦ ⊤
+        ]
+    }
+{
+    let mut room: usize = if body.len() < 1024 { 4096 } else if body.len() < limit / 4 { body.len() * 4 } else { limit };
+    let mut tries: usize = 0;
+    while tries < 40 {
+        tries += 1;
+        if room > limit {
+            room = limit;
+        }
+        let mut out = vec![0u8; room];
+        let got = if deflate { inflate_body(body, &mut out) } else { gunzip(body, &mut out) };
+        match got {
+            Ok(n) => return Ok(out[..n].to_vec()),
+            Err(Error::Invalid) => return Err(Failure::Invalid),
+            Err(Error::TooSmall) => {
+                if room >= limit {
+                    return Err(Failure::TooLarge);
+                }
+                room = if room < limit / 2 { room * 2 } else { limit };
+            }
+        }
+    }
+    Err(Failure::TooLarge)
+}
