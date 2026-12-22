@@ -96,7 +96,8 @@ are unusable. A busy script gets a slice of fuel (about six seconds) each time s
 happens.
 
 **Pages load while the window waits.** The loader fetches the page and its resources one at a
-time (over kept connections, compressed, through a cache in memory), and the window freezes until the page is in.
+time (over kept connections, compressed, through a cache in memory), in the background, but
+nothing shows until all of it is in.
 
 **The window is basic.** It is a fixed-size VNC framebuffer, with one tab and no zoom, find,
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
@@ -129,7 +130,9 @@ in the suite with their baselines.
 
 ### R2. Pages load quickly, without freezing the window
 
-- Load in the background and draw as content arrives, with progress in the bar and a way to stop.
+- Done: load in the background (the GUI's window answers input meanwhile), with a strip moving
+  under the bar and a way to stop (the reload button, or Escape).
+- Draw as content arrives.
 - Several resources at once.
 - Done: `gzip` and `deflate` (the `gzip` crate, proved against RFC 1952 and 1950 over the verified
   inflate). Requests say `Accept-Encoding: gzip, deflate`; Wikipedia's article page loads in 0.39 s,

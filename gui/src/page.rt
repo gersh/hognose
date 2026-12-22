@@ -11,6 +11,8 @@ use raster::Canvas;
 use shell::{BAR, Bar, Key, Part, key_of};
 use web::url::{Url, serialize};
 use crate::{ROW, STEP, keep_cookies};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// Where a page came from, for going back to it.
 #[derive(Clone, Drop)]
@@ -74,8 +76,10 @@ pub struct Popup {
 
 #[derive(Drop)]
 pub struct Browser {
+    /// The fetcher: its connections, cache and cookies. While a page loads, the loading thread
+    /// has it, and this one has none of them.
     pub f: Fetcher,
-    pub engine: Option<Vec<u8>>,
+    pub engine: Option<Arc<Vec<u8>>>,
     pub fonts: Vec<Font>,
     pub caches: Vec<Cache>,
     pub adv: Advances,
@@ -91,6 +95,47 @@ pub struct Browser {
     pub popup: Option<Popup>,
     /// The developer tools' inspector, while it is open.
     pub inspector: Option<crate::tools::Inspector>,
+    /// The page being loaded, by another thread.
+    pub loading: Option<Loading>,
+    /// Where to go once the page being loaded has come back, stopped.
+    pub queued: Option<Going>,
+}
+
+/// A navigation: where, with what form, from where, whether it is a new step in the history,
+/// and whether to show the page's source.
+#[derive(Drop)]
+pub struct Going {
+    pub url: Url,
+    pub form: Option<Form>,
+    pub origin: net::Origin,
+    pub push: bool,
+    pub view: bool,
+}
+
+/// What the loading thread sends back: the fetcher, and the page or why there is none.
+#[derive(Drop)]
+pub struct Loaded {
+    pub f: Fetcher,
+    pub page: Result<Page, Vec<u8>>,
+}
+
+/// A page loading in another thread, which puts what it made into `slot`.
+#[derive(Drop)]
+pub struct Loading {
+    pub going: Going,
+    pub slot: Arc<Mutex<Option<Loaded>>>,
+    pub worker: Option<JoinHandle<()>>,
+    /// Whether the user stopped it: what comes back is dropped.
+    pub stopped: bool,
+    pub started: Option<std::time::Instant>,
+}
+
+/// A fetcher with no connections, cookies or cache, for the window while the loading thread has
+/// the real one. It writes no cookie file.
+#[partial]
+#[unconfined]
+fn stand_in() -> Fetcher {
+    Fetcher { pool: net::new_pool(), jar: cookie::new_jar(), cookie_file: None }
 }
 
 #[partial]
@@ -181,10 +226,121 @@ pub fn go_view(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Orig
         }
     }
     let scroll_now = b.page.scroll;
-    if b.at < b.history.len() {
+    if b.at < b.history.len() && b.loading.is_none() {
         b.history[b.at].scroll = scroll_now;
     }
-    let mut page = match open(b, &url, form.as_ref(), origin, view) {
+    let going = Going { url, form, origin: origin.clone(), push, view };
+    if let Some(l) = &mut b.loading {
+        // One load at a time: this one goes once the one under way comes back, which is dropped.
+        l.stopped = true;
+        b.queued = Some(going);
+        return;
+    }
+    start(b, going);
+}
+
+/// Starts loading in another thread, which takes the fetcher; `poll` takes it back.
+#[partial]
+#[unconfined]
+fn start(b: &mut Browser, going: Going) {
+    let mut f = core::mem::replace(&mut b.f, stand_in());
+    let engine = b.engine.clone();
+    let slot: Arc<Mutex<Option<Loaded>>> = Arc::new(Mutex::new(None));
+    let theirs = slot.clone();
+    let url = going.url.clone();
+    let form = going.form.clone();
+    let origin = going.origin.clone();
+    let view = going.view;
+    let worker = std::thread::spawn(move || {
+        let page = open(&mut f, &engine, &url, form.as_ref(), &origin, view);
+        let mut g = theirs.lock();
+        *g = Some(Loaded { f, page });
+    });
+    b.bar.address = address_of(&going.url, going.view);
+    b.bar.editing = false;
+    b.bar.selected = false;
+    b.bar.loading = true;
+    b.loading = Some(Loading { going, slot, worker: Some(worker), stopped: false, started: std::time::Instant::try_now().ok() });
+}
+
+/// Whether a page is loading.
+#[total]
+pub fn is_loading(b: &Browser) -> bool {
+    b.loading.is_some()
+}
+
+/// Stops the page being loaded: what it brings is dropped, and the bar shows the page shown.
+#[partial]
+#[unconfined]
+pub fn stop(b: &mut Browser) {
+    if let Some(l) = &mut b.loading {
+        l.stopped = true;
+    }
+    b.queued = None;
+    b.bar.loading = false;
+    b.bar.address = match &b.page.url {
+        Some(u) => address_of(u, b.page.view),
+        None => Vec::new(),
+    };
+}
+
+/// Takes back what the loading thread made, if it is done, and shows the page (or goes where
+/// was asked meanwhile). Says whether anything changed.
+#[partial]
+#[unconfined]
+pub fn poll(b: &mut Browser) -> bool {
+    let done = match &b.loading {
+        Some(l) => {
+            let mut g = l.slot.lock();
+            g.take()
+        }
+        None => return false,
+    };
+    let Some(loaded) = done else {
+        return false
+    };
+    let Some(mut l) = b.loading.take() else {
+        return false
+    };
+    if let Some(w) = l.worker.take() {
+        w.join();
+    }
+    b.f = loaded.f;
+    b.bar.loading = false;
+    if let Some(next) = b.queued.take() {
+        start(b, next);
+        return true;
+    }
+    if l.stopped {
+        // Stopped: the page shown stays, and so does the frame.
+        return false;
+    }
+    let going = l.going;
+    show(b, going.url, going.form, going.push, going.view, loaded.page);
+    true
+}
+
+/// Waits for the page being loaded, and shows it.
+#[partial]
+#[unconfined]
+pub fn wait(b: &mut Browser) {
+    let mut n: u64 = 0;
+    while b.loading.is_some() && n < 64 {
+        if let Some(l) = &mut b.loading {
+            if let Some(w) = l.worker.take() {
+                w.join();
+            }
+        }
+        poll(b);
+        n += 1;
+    }
+}
+
+/// Shows a page that was loaded (or the error page for why it couldn't be).
+#[partial]
+#[unconfined]
+fn show(b: &mut Browser, url: Url, form: Option<Form>, push: bool, view: bool, opened: Result<Page, Vec<u8>>) {
+    let mut page = match opened {
         Ok(p) => p,
         Err(message) => {
             let mut html = b"<!DOCTYPE html><body style='font-family: DejaVu Sans; padding: 40px'><h2>Can't open this page</h2><p>".to_vec();
@@ -224,8 +380,8 @@ pub fn go_view(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Orig
 
 #[partial]
 #[unconfined]
-pub fn open(b: &mut Browser, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool) -> Result<Page, Vec<u8>> {
-    let fetched = match loader::fetch(url, form, origin, &mut b.f) {
+pub fn open(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool) -> Result<Page, Vec<u8>> {
+    let fetched = match loader::fetch(url, form, origin, f) {
         Ok(g) => g,
         Err(e) => return Err(net::describe(&e)),
     };
@@ -241,9 +397,9 @@ pub fn open(b: &mut Browser, url: &Url, form: Option<&Form>, origin: &net::Origi
     let parsed = loader::parse_fetched(&fetched);
     let root = parsed.root;
     let address = Some(fetched.url.clone());
-    if let Some(e) = &b.engine {
+    if let Some(e) = engine {
         if parsed.html {
-            let doc = loader::open(&fetched, parsed, &mut b.f, e.as_slice(), true);
+            let doc = loader::open(&fetched, parsed, f, e.as_slice(), true);
             // Scripts run, so `<noscript>` shows nothing (the parser, scripting off, made
             // elements of its content). A `<noscript>` in `<head>` is not covered: there the
             // parser, scripting off, ends it at its first body element, which then shows.
@@ -254,10 +410,10 @@ pub fn open(b: &mut Browser, url: &Url, form: Option<&Form>, origin: &net::Origi
         }
     }
     let base = loader::base_url(&parsed.dom, &fetched.url);
-    let sheets = loader::sheets_of(&parsed.dom, root, &base, &mut b.f);
+    let sheets = loader::sheets_of(&parsed.dom, root, &base, f);
     let mut images = loader::no_pictures();
     let sources = loader::image_sources(&parsed.dom, root, &base);
-    loader::fetch_pictures(sources.as_slice(), &base, &mut b.f, &mut images);
+    loader::fetch_pictures(sources.as_slice(), &base, f, &mut images);
     Ok(Page { source: Source::Still(parsed.dom), root, sheets, images, url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false })
 }
 
@@ -403,6 +559,20 @@ pub fn draw(b: &mut Browser) -> Vec<u32> {
     }
     if let Some(cache) = b.caches.get_mut(0) {
         shell::draw(&mut c, b.fonts.as_slice(), cache, &mut b.adv, &b.bar);
+    }
+    if let Some(l) = &b.loading {
+        // While a page loads, a blue strip runs along the bar's lower edge.
+        let ms: u64 = match (l.started, std::time::Instant::try_now()) {
+            (Some(a), Ok(now)) => {
+                let d = now.duration_since(a);
+                d.as_secs().saturating_mul(1000).saturating_add(d.subsec_millis() as u64)
+            }
+            _ => 0,
+        };
+        let span = w.min(65536).max(1) as i64;
+        let len = (span / 4).max(8);
+        let x = ((ms % 1200) as i64) * (span + len) / 1200 - len;
+        c.fill(raster::Rect { x, y: BAR as i64 - 3, w: len, h: 3 }, 0xff1a73e8);
     }
     c.pixels().to_vec()
 }

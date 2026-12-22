@@ -81,7 +81,7 @@ whose build fails unless the proofs check.
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
 | Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, `@supports`, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 17 hand-written pages at two widths 34/34, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.9% of pixels as Chromium paints them; `elementFromPoint` at 333,928 points, 98.1% agree |
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
-| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 25 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
+| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, pages loading in the background with a stop, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 28 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
 | Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 317/317 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 5,649/5,650 values |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
@@ -301,9 +301,9 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 
 1. **Pages look right:** backgrounds, rounded corners, shadows, generated content, `:hover`,
    opacity and transforms, italics, web fonts, fallback fonts, `rowspan`, SVG.
-2. **Pages load quickly** without freezing the window: background loading, and a cache on
-   disk. (Connections are already kept open, responses come compressed, and a cache in memory
-   reuses them.)
+2. **Pages load quickly:** drawing as content arrives, resources in parallel, and a cache on
+   disk. (Pages already load in the background, connections are kept open, responses come
+   compressed, and a cache in memory reuses them.)
 3. **Faster JavaScript:** it runs 60–100× slower than native QuickJS today. Tune the
    interpreter, snapshot the engine, and later a verified compiler from WebAssembly.
 4. **More of the web platform for scripts:** CORS, keyboard events, `localStorage`, history,

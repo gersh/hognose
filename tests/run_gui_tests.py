@@ -88,7 +88,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         Handler.log.append(('GET', self.path, ''))
         path, _, query = self.path.partition('?')
-        if path == '/echo':
+        if path == '/slow.html':
+            time.sleep(SLOW)
+            self.reply(f"{STYLE}{block('#00aa00')}<p>slow".encode())
+        elif path == '/echo':
             self.reply(f"{STYLE}{block('#0000ff')}<p>{query}".encode())
         elif path in FILES:
             self.reply(*FILES[path])
@@ -143,6 +146,10 @@ def free_port():
     return p
 
 SHOW = None
+# How long without an update counts as settled, in seconds.
+SETTLE = 0.4
+# How long /slow.html takes, in seconds.
+SLOW = 2.5
 STEP = [0]
 
 def update(c, name=''):
@@ -151,6 +158,19 @@ def update(c, name=''):
     c.request(True)
     kind, rects = c.message()
     assert kind == 'update', kind
+    # Pages load in the background: take updates until none comes for a moment, so the page
+    # that was going to load is in.
+    while True:
+        c.request(True)
+        c.sock.settimeout(SETTLE)
+        try:
+            kind, more = c.message()
+        except (TimeoutError, OSError):
+            break
+        finally:
+            c.sock.settimeout(20)
+        assert kind == 'update', kind
+        rects = rects + more
     built = list(c.fb)
     c.request(False)
     c.message()
@@ -616,11 +636,14 @@ def case_view_source(base):
         expect(c, 600, BAR + 200, WHITE, 'the typed view-source: address')
         assert not near(at(c, 100, BAR + 20), GREEN), 'the typed view-source: address shows the page'
         assert requested('/green.html'), 'the typed address was not fetched'
-        # Reload fetches it again and shows the source again: the same frame, so no update.
+        # Reload fetches it again and shows the source again: once it is in, the same frame.
         before = len(requested('/green.html'))
+        shown = list(c.fb)
         c.click(82, 18)
         time.sleep(0.3)
         assert len(requested('/green.html')) == before + 1, 'reload did not fetch again'
+        update(c, 'reloaded source')
+        assert c.fb == shown, 'the reloaded source looks different'
         no_update(c)
     finally:
         g.close()
@@ -660,6 +683,77 @@ def case_inspector(base):
         update(c, 'closed')
         expect(c, 100, BAR + 20, RED, 'closed')
         expect(c, 4, H - 6, WHITE, 'no panel')
+    finally:
+        g.close()
+
+def go_to(c, url):
+    """Types `url` into the address bar and presses Enter."""
+    c.click(300, 18)
+    c.key(0xffe3, True); c.tap(ord('a')); c.key(0xffe3, False)
+    for ch in url.encode():
+        c.tap(ch)
+    c.tap(0xff0d)
+
+def strip_shown(c):
+    """Whether the loading strip is along the bar's lower edge."""
+    return any(near(at(c, x, BAR - 2), 0x1a73e8, 24) for x in range(0, c.width, 4))
+
+def case_background_load(base):
+    """A slow page loads while the window goes on: frames come, the page shown stays, the strip
+    runs, and the page comes in when it is ready."""
+    g = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        t = time.time()
+        go_to(c, base + '/slow.html')
+        time.sleep(0.3)
+        c.request(True)
+        c.message()
+        assert time.time() - t < SLOW - 1, 'the window waited for the page'
+        expect(c, 100, BAR + 20, RED, 'while the slow page loads')
+        assert strip_shown(c), 'no loading strip'
+        # The keyboard works meanwhile: Ctrl+L selects the address.
+        c.key(0xffe3, True); c.tap(ord('l')); c.key(0xffe3, False)
+        c.tap(0xff1b)
+        update(c, 'slow page')
+        assert time.time() - t >= SLOW, 'the slow page came too soon'
+        expect(c, 100, BAR + 20, GREEN, 'the slow page')
+        assert not strip_shown(c), 'the strip stayed'
+    finally:
+        g.close()
+
+def case_stop_load(base):
+    """Escape stops a load: the page shown stays, and what comes back later is dropped. Then
+    links work again, over the fetcher the loading thread gave back."""
+    g = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        go_to(c, base + '/slow.html')
+        time.sleep(0.3)
+        c.tap(0xff1b)
+        update(c, 'stopped')
+        expect(c, 100, BAR + 20, RED, 'after Escape')
+        assert not strip_shown(c), 'the strip stayed after Escape'
+        time.sleep(SLOW)
+        no_update(c)
+        expect(c, 100, BAR + 20, RED, 'after the stopped page came back')
+        c.click(30, BAR + 50 + 16 + 15)
+        update(c, 'green')
+        expect(c, 100, BAR + 20, GREEN, 'a link after the stop')
+    finally:
+        g.close()
+
+def case_go_while_loading(base):
+    """A new address while a page loads wins: the slow page is dropped when it comes."""
+    g = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        go_to(c, base + '/slow.html')
+        time.sleep(0.3)
+        go_to(c, base + '/blue.html')
+        update(c, 'blue')
+        expect(c, 100, BAR + 20, 0x0000ff, 'the second address')
+        assert requested('/blue.html'), 'the second address was not fetched'
     finally:
         g.close()
 

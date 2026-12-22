@@ -12,6 +12,8 @@ new; the README has what is verified and how it is tested.
 - **Connections are kept open.** A page's style sheets, images and scripts, and the next pages,
   reuse the connection (and the TLS session) to their origin, instead of a handshake each. A page
   with many subresources loads three to four times as fast.
+- **Pages load in the background.** The graphical browser's window keeps answering while a page
+  loads, shows a strip moving under the bar, and stops the load on Escape or the reload button.
 - **A cache.** Responses are kept in memory and reused while fresh, or revalidated with
   `If-None-Match` and `If-Modified-Since` (RFC 9111), so pages visited again and repeated
   resources come without a download. That a stored response is reused unasked only for its own

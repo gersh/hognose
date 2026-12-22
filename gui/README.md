@@ -64,6 +64,14 @@ controls' values from the page's scripts (or what was typed, without them).
 Pages load through `loader`, the crate `browse` uses too: it fetches, parses, runs the scripts
 until they wait, answers their requests, and fetches the style sheets and images.
 
+**Pages load in the background.** A navigation hands the fetcher (its connections, cache and
+cookies) to a new thread, which opens the page and puts it, with the fetcher, into a slot the
+window's loop looks at every 20 ms. Meanwhile the page shown stays and answers scrolling and the
+keyboard, a blue strip runs along the bar's lower edge, and the reload button is a cross: it, or
+Escape, stops the load (what comes back is dropped). Going somewhere else while a page loads
+drops it too, and goes there once the thread has given the fetcher back. The page shown keeps
+its scripts paused until then.
+
 What goes to the viewer is what changed. The server keeps the frame it last sent and compares the
 new one with it, row by row, and sends the bands of rows that differ, each as wide as its
 changes. A scroll of the same page is a CopyRect first, the rows that stay moved within the
@@ -94,7 +102,7 @@ Not proved: that what is shown is what a browser would show. The tests check tha
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and
 what the site was asked for. After every step, the framebuffer built from incremental updates
 (CopyRect, ZRLE or Raw) must equal a full update of the same moment, which checks the damage and
-the copies. 24 cases, all passing (the vncdotool one is skipped without `--vncdo`):
+the copies. 27 cases, all passing (the vncdotool one is skipped without `--vncdo`):
 
 - the first frame; a link, back, forward, reload, Alt+Left; a link without scripts;
 - the wheel (with a CopyRect), Page Down, Home, End, and no update when nothing moved; a
@@ -113,6 +121,9 @@ the copies. 24 cases, all passing (the vncdotool one is skipped without `--vncdo
   positioned box drawn over the block in flow beneath it;
 - 16-bit, 8-bit and big-endian pixel formats, Raw only; viewers one after another, and one that
   sends junk; a password, wrong and right;
+- a page that takes 2.5 s: frames keep coming with the strip and the old page meanwhile, and the
+  keyboard works; Escape stops it, and it is dropped when it comes; a new address while it loads
+  wins;
 - with `--vncdo PATH`, [vncdotool](https://github.com/sibson/vncdotool), an independent client,
   clicks a link and captures the screen.
 
@@ -129,5 +140,6 @@ the copies. 24 cases, all passing (the vncdotool one is skipped without `--vncdo
 - With scripts running, a `<noscript>` in `<body>` is hidden, but one in `<head>` isn't handled:
   the parser, written for a browser without scripts, ends it at its first body element, which
   then shows.
-- Pages load while the viewer waits: a slow page freezes the window until it comes.
+- A page shows once it has all come, with its style sheets and images, not as it arrives; and
+  one page loads at a time (its resources one after another).
 - macOS Screen Sharing has not been tried with it (only vncdotool, and the Python client).
