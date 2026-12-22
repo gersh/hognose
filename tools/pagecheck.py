@@ -84,6 +84,7 @@ def load(page):
                 pass
         return m.group(1) + (seen[src] or src) + m.group(3)
     html = re.sub(r'(<img\b[^>]*?\bsrc=["\']?)([^"\' >]+)(["\']?)', image, html, flags=re.I)
+    html = re.sub(r'(<video\b[^>]*?\bposter=["\']?)([^"\' >]+)(["\']?)', image, html, flags=re.I)
     return html, page, images
 
 

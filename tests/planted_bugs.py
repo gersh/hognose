@@ -287,6 +287,14 @@ BUGS = [
      "                            depth = depth.saturating_sub(1);",
      "                            depth -= 1;",
      "//css"),
+    ("the walk up from a piece to the culled elements around it doesn't count its steps",
+     "boxes/src/inline.rt",
+     """        while depth < 64 {
+            depth += 1;
+            let Some(p) = a else {""",
+     """        while depth < 64 {
+            let Some(p) = a else {""",
+     "//boxes"),
     ("a word is cut where a line may break at an offset that may be past its end",
      "boxes/src/build.rt",
      """                if from < to && to <= word.len() {""",

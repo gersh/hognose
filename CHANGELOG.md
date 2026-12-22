@@ -20,6 +20,13 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Video, canvas, frames and audio.** They take their room (300 by 150 by default, or as
+  their attributes and CSS say, a video's and canvas's attributes giving their proportions);
+  a video shows its poster, or a dark player with a play mark; `<audio controls>` is a bar.
+  Nothing plays yet. Wikipedia's article went from 19.4% to 27.5% of boxes in place.
+- **Culled inline elements.** An inline element without a border, padding or background
+  reports the rectangle Chromium gives it: its own text at its font's height, with the boxes in
+  it that have the same font metrics.
 - **Chinese, Japanese and Korean.** Characters DejaVu lacks fall back to WenQuanYi Zen Hei
   where it is installed (the Docker image and installers include it), as in Chromium; the font
   crate reads the first font of a TrueType collection (`.ttc`). Lines break between CJK

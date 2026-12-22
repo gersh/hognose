@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-181 bugs were planted on purpose across the crates, and the prover refused every one.
+182 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -88,7 +88,9 @@ site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wiki
 - italics, web fonts (`@font-face`), shaping for Indic conjuncts (Arabic letters join now),
   the order of words on right-to-left lines (bidi), and a fallback font for emoji (FreeSans, FreeSerif and WenQuanYi Zen Hei are the
   fallbacks now);
-- table cells spanning rows, and SVG images.
+- table cells spanning rows, and SVG images;
+- playing video and audio, and loading frames (`<iframe>`): they take their room, and a
+  video shows its poster, but nothing plays and a frame stays empty.
 
 **JavaScript is slow.** The interpreter takes about 5–6 ns per WebAssembly instruction. That
 makes QuickJS 60–100× slower than native, and a JIT browser is faster again. Menus and content

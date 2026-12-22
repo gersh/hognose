@@ -141,6 +141,10 @@ def compare(ours, theirs):
     """The values that differ: [(name, ours, Chromium's)], and how many were compared."""
     bad, n = [], 0
     st = theirs['style']
+    if not st.get('font-size'):
+        # Chromium computes no style for an element inside a replaced one (a video's
+        # <source>): there is nothing to compare.
+        return bad, n
     if theirs['rect'] is not None or ours.get('rect') is not None:
         n += 1
         a, b = ours.get('rect'), theirs['rect']

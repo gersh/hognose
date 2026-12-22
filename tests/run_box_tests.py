@@ -60,7 +60,7 @@ def ours(html, w, h, images=(), with_parents=False):
 def page_images(html, folder):
     """The images a test page names that are in `folder`, as (src, bytes)."""
     out = []
-    for src in sorted(set(re.findall(r'src="([^"]+)"', html))):
+    for src in sorted(set(re.findall(r'(?:src|poster)="([^"]+)"', html))):
         path = os.path.join(folder, src)
         if os.path.isfile(path):
             out.append((src, open(path, 'rb').read()))

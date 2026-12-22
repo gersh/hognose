@@ -135,7 +135,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.2% of 405,484 points agree. The points that
+hand-written pages without images and 40 random documents: 98.2% of 411,447 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -160,6 +160,17 @@ hyphen or en dash between a letter and anything but a digit, around an em dash, 
 and after CJK characters (not before closing punctuation or iteration marks, nor after opening
 brackets; small kana and ー may start a line, as `line-break: normal` allows). Other UAX #14
 classes (slashes, quotes, emoji) and `word-break`, `line-break` and `overflow-wrap` aren't read.
+
+`<video>`, `<canvas>` and `<iframe>` are replaced elements of 300 by 150 unless their `width`
+and `height` (attributes or CSS) say otherwise, a video's or canvas's attributes giving its
+proportions; `<audio controls>` is 300 by 54 and `<audio>` without controls isn't shown. A
+video's `poster` is its picture (its size and what it draws); a player without one is drawn as
+a dark frame (a light bar for audio) with a play mark. Nothing plays, a canvas isn't drawn on
+and a frame's page isn't loaded. `<embed>` and `<object>` aren't sized this way.
+
+An inline element with no border, padding or background is culled, as Chromium culls it: its
+rectangle (in boxdump and the inspector) is its own text at its own font's height, with the
+boxes in it whose font has the same ascent, descent and line gap.
 
 ## What is proved
 
@@ -189,11 +200,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 29 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+  - 31 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 58/58 page layouts, 2,142/2,142 elements;
+    800 and 360 px wide: 62/62 page layouts, 2,252/2,252 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly
