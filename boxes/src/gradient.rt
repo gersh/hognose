@@ -1,0 +1,166 @@
+//! Background gradients: a `linear-gradient`'s direction and stops in pixels, for
+//! `raster::Canvas::gradient` (CSS Images §3.1).
+
+use crate::block::{add, clamp, resolve};
+use crate::paint::Item;
+use raster::Shape;
+use raster::gradient::Stop;
+use visual::decor::{Dir, Gradient, STOPS};
+
+/// sin(d°) for d from 0 to 90, in 1/65536ths.
+const SIN: [i64; 91] = [
+    0, 1144, 2287, 3430, 4572, 5712, 6850, 7987, 9121, 10252, 11380, 12505, 13626, 14742, 15855,
+    16962, 18064, 19161, 20252, 21336, 22415, 23486, 24550, 25607, 26656, 27697, 28729, 29753,
+    30767, 31772, 32768, 33754, 34729, 35693, 36647, 37590, 38521, 39441, 40348, 41243, 42126,
+    42995, 43852, 44695, 45525, 46341, 47143, 47930, 48703, 49461, 50203, 50931, 51643, 52339,
+    53020, 53684, 54332, 54963, 55578, 56175, 56756, 57319, 57865, 58393, 58903, 59396, 59870,
+    60326, 60764, 61183, 61584, 61966, 62328, 62672, 62997, 63303, 63589, 63856, 64104, 64332,
+    64540, 64729, 64898, 65048, 65177, 65287, 65376, 65446, 65496, 65526, 65536,
+];
+
+/// sin of `r` millidegrees, 0 to 90000, in 1/65536ths: the table, linearly between degrees.
+fn quarter(r: i64) -> i64 {
+    let r = r.max(0).min(90_000);
+    let d = (r / 1000).min(89) as usize;
+    let f = r - (d as i64) * 1000;
+    let a = SIN[d];
+    let b = SIN[d + 1];
+    a + (b - a) * f / 1000
+}
+
+/// sin of `m` millidegrees, in 1/65536ths.
+pub fn sine(m: i64) -> i64 {
+    let m = m.rem_euclid(360_000);
+    let r = m % 90_000;
+    match m / 90_000 {
+        0 => quarter(r),
+        1 => quarter(90_000 - r),
+        2 => 0 - quarter(r).max(0).min(65536),
+        _ => 0 - quarter(90_000 - r).max(0).min(65536),
+    }
+}
+
+/// The whole square root of `n` (0 to 2^50), by bisection in 27 steps.
+fn root(n: i64) -> i64 {
+    let n = n.max(0).min(1 << 50);
+    let mut lo: i64 = 0;
+    let mut hi: i64 = 1 << 26;
+    let mut k: usize = 0;
+    while k < 27 {
+        let a = lo.max(0).min(1 << 26);
+        let b = hi.max(a).min(1 << 26);
+        let mid = (a + (b - a) / 2).max(0).min(1 << 26);
+        // mid² ≤ n exactly when mid ≤ n / mid.
+        if mid == 0 || mid <= n / mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        k += 1;
+    }
+    lo
+}
+
+/// The direction of a gradient over a box `w` × `h`, a unit vector in 1/65536ths.
+pub fn direction(dir: Dir, w: i64, h: i64) -> (i64, i64) {
+    match dir {
+        Dir::Angle(m) => (sine(m), 0 - sine(m.saturating_add(90_000)).max(-65536).min(65536)),
+        Dir::Corner(top, right) => {
+            // Perpendicular to the diagonal between the other two corners.
+            let w = (w / 16).max(0).min(1 << 24);
+            let h = (h / 16).max(0).min(1 << 24);
+            let n = root(w * w + h * h);
+            if n == 0 {
+                return (0, 65536);
+            }
+            let dx = h * 65536 / n;
+            let dy = w * 65536 / n;
+            (if right { dx } else { 0 - dx }, if top { 0 - dy } else { dy })
+        }
+    }
+}
+
+/// `a × |d| / 65536`, for a size `a` and `d` within ±65536, as `raster` computes the line.
+fn along(a: i64, d: i64) -> i64 {
+    let a = a.max(0).min(1 << 30);
+    let d = d.max(-65536).min(65536);
+    let d = if d < 0 { 0 - d } else { d };
+    a * d.max(0).min(65536) / 65536
+}
+
+/// The gradient `g` over `area`: its stops placed along its line (CSS Images §3.4.3: a first
+/// stop without a place is at 0, a last one at the end, one before an earlier one moves to it,
+/// and those between are spread evenly).
+pub fn item(g: &Gradient, area: Shape) -> Option<Item> {
+    let (dx, dy) = direction(g.dir, area.w, area.h);
+    let length = clamp(along(area.w, dx)).saturating_add(clamp(along(area.h, dy)));
+    let n = g.count.min(STOPS);
+    if n < 2 {
+        return None;
+    }
+    // Each stop's place, if it has one, at least the one before it.
+    let mut at: [Option<i64>; 8] = [None; 8];
+    let mut most = i64::MIN;
+    let mut k: usize = 0;
+    while k < n && k < 8 {
+        let given = match g.stops.get(k) {
+            Some(s) => match s.at {
+                Some(l) => resolve(l, length),
+                None => None,
+            },
+            None => None,
+        };
+        let given = if k == 0 && given.is_none() {
+            Some(0)
+        } else if k + 1 == n && given.is_none() {
+            Some(length)
+        } else {
+            given
+        };
+        if let Some(x) = given {
+            let x = clamp(x).max(most);
+            most = x;
+            at[k] = Some(x);
+        }
+        k += 1;
+    }
+    // Those without one, spread evenly between the ones around them.
+    let mut stops: Vec<Stop> = Vec::new();
+    let mut last: i64 = 0;
+    let mut last_k: usize = 0;
+    let mut k: usize = 0;
+    while k < n && k < 8 {
+        let x = match at[k] {
+            Some(x) => {
+                last = x;
+                last_k = k;
+                x
+            }
+            None => {
+                let (next, j) = next_place(&at, k, n, last);
+                let steps = j.saturating_sub(last_k).max(1).min(8) as i64;
+                let step = k.saturating_sub(last_k).min(8) as i64;
+                add(last, clamp(next.saturating_sub(last)).saturating_mul(step) / steps)
+            }
+        };
+        let argb = match g.stops.get(k) {
+            Some(s) => s.argb,
+            None => 0,
+        };
+        stops.push(Stop { argb, at: x });
+        k += 1;
+    }
+    Some(Item::Gradient { shape: area, dx, dy, stops })
+}
+
+/// The next stop after `k` (of `n`) with a place: its place and number (`last` and `n` if none).
+fn next_place(at: &[Option<i64>; 8], k: usize, n: usize, last: i64) -> (i64, usize) {
+    let mut j = k.saturating_add(1);
+    while j < n && j < 8 {
+        if let Some(x) = at[j] {
+            return (x, j);
+        }
+        j += 1;
+    }
+    (last, n)
+}

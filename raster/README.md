@@ -13,6 +13,7 @@ canvas.image(rgba, iw, ih, rect)                    // scaled bilinearly to fill
 canvas.rounded(shape, inner, argb)                  // a rectangle with elliptical corners,
                                                     // less `inner` if given (a border)
 canvas.image_in(rgba, iw, ih, rect, shape)          // an image clipped to such a shape
+canvas.gradient(shape, dx, dy, stops)               // a linear gradient over such a shape
 text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
 ```
 
@@ -27,14 +28,16 @@ text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
 Not proved: that drawing stays inside the clip, and that the arithmetic is the one below. The
 tests check both.
 
-Six planted bugs check the proofs. The build refuses all six:
+Eight planted bugs check the proofs. The build refuses all eight:
 
 - a pixel written one past the end of the canvas;
 - an image texel's alpha read past the end of the pixels;
 - a glyph's row loop that never moves on;
 - text that trusts the UTF-8 decoder to move on, which nothing proves;
 - a rounded pixel's coverage that counts a 17th sample point;
-- a corner's ellipse test that squares an unbounded ratio (it can overflow).
+- a corner's ellipse test that squares an unbounded ratio (it can overflow);
+- a gradient that divides by the distance between two stops in the same place;
+- a gradient whose offset from the center isn't clamped before it is multiplied.
 
 They are in `tests/planted_bugs.py`.
 
@@ -57,6 +60,13 @@ They are in `tests/planted_bugs.py`.
   corner's ellipse when `(dx·1024/rx)² + (dy·1024/ry)² ≤ 1024²`. The color goes over the pixel
   at alpha `(alpha × coverage + 8) / 16`; an image clipped to a shape has its premultiplied
   channels and alpha scaled by `coverage / 16` first.
+- Gradients (`gradient.rt`): the line runs through the shape's center along `(dx, dy)` (in
+  1/65536ths), `w·|dx|/65536 + h·|dy|/65536` long. A pixel's place on it is
+  `(ex·dx)/65536 + (ey·dy)/65536 + length/2` from its center's offset `(ex, ey)`, both
+  products truncated toward 0. Its color is mixed, premultiplied, from the stops either side
+  (a stop before an earlier one moves to it) with weight `(t − a) × 256 / (b − a)`:
+  `(p × (256 − f) + q × f + 128) >> 8` a channel. It goes over the pixel as an image does, times
+  the shape's coverage.
 
 ## How it is tested
 
@@ -66,7 +76,7 @@ each with a numpy model of the arithmetic above too, using FreeType for the glyp
 are often off the canvas or the clip, some sizes are negative or 2^41, and the text includes
 malformed UTF-8.
 
-- 400 scripts (620,366 pixels), with rounded fills, rings and images clipped to shapes among
-  them: every pixel matches.
+- 400 scripts (645,291 pixels), with rounded fills, rings, images clipped to shapes and
+  gradients (up to 19 stops, any direction) among them: every pixel matches.
 
 A 1280×800 page with 45 lines of text over a blended fill paints in 35 ms.

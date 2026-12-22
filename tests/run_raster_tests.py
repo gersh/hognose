@@ -157,6 +157,35 @@ class Model:
                 if c:
                     self.put(px, py, argb, (alpha * c + 8) // 16)
 
+    def gradient(self, area, dx, dy, stops):
+        s = normal(area)
+        dx = max(-65536, min(65536, dx))
+        dy = max(-65536, min(65536, dy))
+        x, y, w, h = s[0], s[1], s[2], s[3]
+        length = w * abs(dx) // 65536 + h * abs(dy) // 65536
+        cx, cy = x + w // 2, y + h // 2
+        cx0, cy0, cx1, cy1 = self.clip
+        x0 = min(max(x // 64, cx0), cx1)
+        x1 = min(max((x + w + 63) // 64, x0), cx1)
+        y0 = min(max(y // 64, cy0), cy1)
+        y1 = min(max((y + h + 63) // 64, y0), cy1)
+        for py in range(y0, y1):
+            for px in range(x0, x1):
+                cov = shape_coverage(s, None, px * 64, py * 64)
+                if not cov:
+                    continue
+                t = trunc_div(product(px * 64 + 32 - cx, dx), 65536) + trunc_div(product(py * 64 + 32 - cy, dy), 65536) + length // 2
+                c = pick(stops, t)
+                a = (c >> 24) * cov // 16
+                if a == 0:
+                    continue
+                d = int(self.canvas[py, px])
+                out = 0
+                for sh in (16, 8, 0):
+                    p = ((c >> sh) & 255) * cov // 16
+                    out |= min(p + (((d >> sh) & 255) * (255 - a) + 127) // 255, 255) << sh
+                self.canvas[py, px] = out
+
     def text(self, s, x, y, size, argb):
         scale = ((size << 16) + self.upem // 2) // self.upem
         pen = x
@@ -239,6 +268,55 @@ def shape_coverage(o, i, px, py):
     return n
 
 
+def trunc_div(a, b):
+    q = abs(a) // abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+def product(e, d):
+    e = max(-(1 << 31), min(1 << 31, e))
+    d = max(-65536, min(65536, d))
+    p = abs(e) * abs(d)
+    return -p if (e < 0) != (d < 0) else p
+
+
+def premultiplied(c):
+    a = c >> 24
+    out = a << 24
+    for sh in (16, 8, 0):
+        out |= ((((c >> sh) & 255) * a + 127) // 255) << sh
+    return out
+
+
+def mix(p, q, f):
+    f = max(0, min(256, f))
+    out = 0
+    for sh in (24, 16, 8, 0):
+        out |= min((((p >> sh) & 255) * (256 - f) + ((q >> sh) & 255) * f + 128) >> 8, 255) << sh
+    return out
+
+
+def pick(stops, t):
+    FAR = 1 << 40
+    stops = stops[:16]
+    if not stops:
+        return 0
+    t = max(-FAR, min(FAR, t))
+    at = max(-FAR, min(FAR, stops[0][1]))
+    color = premultiplied(stops[0][0])
+    if t <= at:
+        return color
+    for argb, pos in stops[1:]:
+        nxt = max(max(-FAR, min(FAR, pos)), at)
+        c = premultiplied(argb)
+        if t < nxt:
+            span = max(nxt - at, 1)
+            f = trunc_div(max(0, min(span, t - at)) * 256, span)
+            return mix(color, c, f)
+        at, color = nxt, c
+    return color
+
+
 def shape_span(a, n):
     return cap(a) // 64, (cap(a) + max(cap(n), 0) + 63) // 64
 
@@ -253,7 +331,7 @@ def case(rng, font_bytes):
     ops = [("canvas", w, h, int(script[0].split(b"#")[1], 16))]
     script += [f"data {len(font_bytes)}".encode() + b"\n" + font_bytes + b"font"]
     for _ in range(rng.randrange(1, 12)):
-        k = rng.randrange(9)
+        k = rng.randrange(10)
         coord = lambda m: rng.choice([rng.randrange(-20, m + 20), rng.randrange(-1 << 41, 1 << 41), 0])
         size = lambda m: rng.choice([rng.randrange(-5, m + 10), rng.randrange(0, 1 << 41), 0, 1])
         color = rng.choice([rng.randrange(1 << 32), rng.randrange(1 << 24) | 0xFF000000, rng.randrange(1 << 24)])
@@ -277,6 +355,20 @@ def case(rng, font_bytes):
             raw = px.tobytes()
             script.append(f"data {len(raw)}".encode() + b"\n" + raw + f"image {r[0]} {r[1]} {r[2]} {r[3]} {iw} {ih}".encode())
             ops.append(("image", px, iw, ih) + r)
+        elif k == 9:
+            sx, sy = rng.randrange(-10 * 64, w * 64), rng.randrange(-10 * 64, h * 64)
+            sw, sh = rng.randrange(-64, (w + 4) * 64), rng.randrange(-64, (h + 4) * 64)
+            radius = lambda: rng.choice([0, 0, rng.randrange(0, 30 * 64)])
+            area = (sx, sy, sw, sh) + tuple(radius() for _ in range(8))
+            dx, dy = rng.choice([(0, 65536), (65536, 0), (0, -65536), (46341, 46341), (-30000, 58000),
+                                 (rng.randrange(-70000, 70000), rng.randrange(-70000, 70000))])
+            stops = [(rng.choice([rng.randrange(1 << 32), rng.randrange(1 << 24) | 0xFF000000]),
+                      rng.choice([rng.randrange(-200 * 64, 200 * 64), rng.randrange(0, 60 * 64)]))
+                     for _ in range(rng.randrange(0, 20))]
+            words = " ".join(str(v) for v in area)
+            st = " ".join(f"#{c:08x} {p}" for c, p in stops)
+            script.append(f"gradient {words} {dx} {dy} {st}".encode())
+            ops.append(("gradient", area, dx, dy, stops))
         elif k in (6, 7, 8):
             def shape():
                 big = rng.random() < 0.1
@@ -330,6 +422,8 @@ def run_model(model, ops):
         elif k == "unclip":
             H, W = model.canvas.shape
             model.clip = (0, 0, W, H)
+        elif k == "gradient":
+            model.gradient(*op[1:])
         elif k == "rounded":
             model.rounded(*op[1:])
         elif k == "imagein":

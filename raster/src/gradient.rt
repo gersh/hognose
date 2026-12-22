@@ -1,0 +1,155 @@
+//! Linear gradients: colors along a line across a shape, as CSS's `linear-gradient` draws them.
+//! Colors are interpolated premultiplied, 8-bit weights out of 256, and drawn as images are
+//! (`p × coverage / 16 + d × (255 − a) / 255`), so a gradient over a rounded shape is
+//! anti-aliased at its corners.
+
+use crate::shape::{Shape, coverage, normal};
+use crate::{Canvas, MAX_SIDE, within};
+
+/// A color stop: `0xAARRGGBB` at `at` 1/64 pixels along the gradient line from its start.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Stop {
+    pub argb: u32,
+    pub at: i64,
+}
+
+/// Positions along the line are clamped to ±2^40.
+const FAR: i64 = 1 << 40;
+/// The shape's coordinates are within ±2^30 (as `normal` leaves them).
+const LIMIT: i64 = 1 << 30;
+/// A pixel's offset from the center, at most 2^31 either way (it is at most 2^30 + 2^20).
+const SPAN: i64 = 1 << 31;
+/// At most this many stops are used.
+pub const MAX_STOPS: usize = 16;
+
+/// `argb` premultiplied: each channel times alpha over 255.
+fn premultiplied(argb: u32) -> u32 {
+    let a = argb >> 24;
+    let r = (((argb >> 16) & 255) * a + 127) / 255;
+    let g = (((argb >> 8) & 255) * a + 127) / 255;
+    let b = ((argb & 255) * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// The channel at `shift` of `p` and `q` mixed, `q`'s weight `f` of 256.
+fn channel(p: u32, q: u32, shift: u32, f: i64) -> u32 {
+    let f = f.max(0).min(256) as u32;
+    let s = shift.min(24);
+    let a = (p >> s) & 255;
+    let b = (q >> s) & 255;
+    ((a * (256 - f) + b * f + 128) >> 8).min(255)
+}
+
+fn mix(p: u32, q: u32, f: i64) -> u32 {
+    (channel(p, q, 24, f) << 24) | (channel(p, q, 16, f) << 16) | (channel(p, q, 8, f) << 8) | channel(p, q, 0, f)
+}
+
+/// The premultiplied color at `t` along the line. A stop before an earlier one is moved to it;
+/// past the last stop, its color goes on, and before the first, the first's.
+pub fn pick(stops: &[Stop], t: i64) -> u32 {
+    let n = stops.len().min(MAX_STOPS);
+    if n == 0 {
+        return 0;
+    }
+    let t = t.max(-FAR).min(FAR);
+    let mut at = stops[0].at.max(-FAR).min(FAR);
+    let mut color = premultiplied(stops[0].argb);
+    if t <= at {
+        return color;
+    }
+    let mut k: usize = 1;
+    while k < n {
+        let here = at.max(-FAR).min(FAR);
+        let next = stops[k].at.max(-FAR).min(FAR).max(here);
+        let c = premultiplied(stops[k].argb);
+        if t < next {
+            let span = (next - here).max(1);
+            let f = (t - here).max(0).min(span) * 256 / span;
+            return mix(color, c, f);
+        }
+        at = next;
+        color = c;
+        k += 1;
+    }
+    color
+}
+
+impl Canvas {
+    /// Fills `area` with a linear gradient. The line runs through the area's center along
+    /// `(dx, dy)` (a unit vector, in 1/65536ths; it is clamped to ±65536 a part), as long as the
+    /// area's extent along it, `(|w·dx| + |h·dy|) / 65536`, and `stops` are along it from its
+    /// start.
+    pub fn gradient(&mut self, area: Shape, dx: i64, dy: i64, stops: &[Stop]) {
+        let s = normal(area);
+        let sx = s.x.max(-LIMIT).min(LIMIT);
+        let sy = s.y.max(-LIMIT).min(LIMIT);
+        let sw = s.w.max(0).min(LIMIT);
+        let sh = s.h.max(0).min(LIMIT);
+        let dx = dx.max(-65536).min(65536);
+        let dy = dy.max(-65536).min(65536);
+        let length = extent(sw, dx) / 65536 + extent(sh, dy) / 65536;
+        let cx = sx + sw / 2;
+        let cy = sy + sh / 2;
+        let x0 = within(sx.div_euclid(64), self.cx0, self.cx1);
+        let x1 = within((sx + sw + 63).div_euclid(64), x0, self.cx1);
+        let y0 = within(sy.div_euclid(64), self.cy0, self.cy1);
+        let y1 = within((sy + sh + 63).div_euclid(64), y0, self.cy1);
+        let mut y = y0;
+        while y < y1 {
+            let py = (y.min(MAX_SIDE) as i64) * 64;
+            let mut x = x0;
+            while x < x1 {
+                let px = (x.min(MAX_SIDE) as i64) * 64;
+                let cov = coverage(&s, None, px, py);
+                if cov > 0 {
+                    let t = product(px + 32 - cx, dx) / 65536 + product(py + 32 - cy, dy) / 65536 + length / 2;
+                    let c = pick(stops, t);
+                    self.over(x, y, c, cov);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// The premultiplied color `c`, times `cov` of 16, over pixel `(x, y)`.
+    fn over(&mut self, x: usize, y: usize, c: u32, cov: u32) {
+        let cov = cov.min(16);
+        let a = (c >> 24) * cov / 16;
+        if a == 0 || x >= self.width {
+            return;
+        }
+        let i = y.saturating_mul(self.width).saturating_add(x);
+        if i >= self.pixels.len() {
+            return;
+        }
+        let d = self.pixels[i];
+        let a = a.min(255);
+        self.pixels[i] = (part(c, d, 16, cov, a) << 16) | (part(c, d, 8, cov, a) << 8) | part(c, d, 0, cov, a);
+    }
+}
+
+/// One channel of the premultiplied `c` times `cov` of 16 over `d`, at alpha `a`.
+fn part(c: u32, d: u32, shift: u32, cov: u32, a: u32) -> u32 {
+    let s = shift.min(24);
+    let cov = cov.min(16);
+    let a = a.min(255);
+    let p = ((c >> s) & 255) * cov / 16;
+    (p + (((d >> s) & 255) * (255 - a) + 127) / 255).min(255)
+}
+
+/// `a × |d|` for `a` from 0 to 2^31 and `d` within ±65536.
+fn extent(a: i64, d: i64) -> i64 {
+    let a = a.max(0).min(SPAN);
+    let d = d.max(-65536).min(65536);
+    let d = (if d < 0 { 0 - d } else { d }).max(0).min(65536);
+    a * d
+}
+
+/// `e × d` for an offset `e` (clamped to ±2^31) and `d` within ±65536.
+fn product(e: i64, d: i64) -> i64 {
+    let e = e.max(-SPAN).min(SPAN);
+    let ae = if e < 0 { 0 - e } else { e };
+    let p = extent(ae, d).max(0);
+    if (e < 0) != (d < 0) { 0 - p } else { p }
+}

@@ -20,6 +20,7 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Gradients.** `linear-gradient` backgrounds, at any angle or toward a side or corner.
 - **Compressed responses.** Pages and their resources come in `gzip` or `deflate`, decoded by a
   new crate, `gzip`, proved against RFC 1952 and 1950 over the verified inflate.
 

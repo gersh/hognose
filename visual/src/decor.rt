@@ -1,14 +1,44 @@
-//! Decoration properties: `border-radius` and its longhands. They are numbered from `lib`'s
-//! `DECOR`, as `flow`'s and `grid`'s are.
+//! Decoration properties: `border-radius` and its longhands, and `background-image` (a
+//! `linear-gradient`). They are numbered from `lib`'s `DECOR`, as `flow`'s and `grid`'s are.
 
 use css::syntax::Tok;
 use crate::Len;
-use crate::values::{Basis, Spec, components, len_of, length_in};
+use crate::grid::{Raw, table_push};
+use crate::values::{Basis, Spec, color, components, len_of, length_in, number};
 
 /// The corner radii, each a horizontal and a vertical one: top left, top right, bottom right,
 /// bottom left, in the order `raster::Shape` takes them.
 pub const RADIUS: usize = 0;
-pub const COUNT: usize = 8;
+pub const IMAGE: usize = 8;
+pub const COUNT: usize = 9;
+
+/// The most color stops a gradient keeps.
+pub const STOPS: usize = 8;
+
+/// Which way a gradient goes.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Dir {
+    /// An angle in millidegrees, clockwise from up (`to top` is 0, `to right` 90000).
+    Angle(i64),
+    /// Toward a corner (`to top right` and the like): whether it is a top one and a right one.
+    Corner(bool, bool),
+}
+
+/// A color stop: its color and where it is along the line, if given (a length or a percentage
+/// of the line).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Stop {
+    pub argb: u32,
+    pub at: Option<Len>,
+}
+
+/// A `linear-gradient` (or `repeating-` one, drawn once).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Gradient {
+    pub dir: Dir,
+    pub stops: [Stop; 8],
+    pub count: usize,
+}
 
 /// An element's computed decorations.
 #[derive(Clone, Copy, Drop, PartialEq)]
@@ -16,10 +46,12 @@ pub struct Decor {
     /// In 1/64 pixels, or a percentage of the border box's width (horizontal radii) or height
     /// (vertical radii).
     pub radii: [Len; 8],
+    /// The background image, when it is a gradient (`url()` images aren't drawn yet).
+    pub gradient: Option<Gradient>,
 }
 
 pub fn initial() -> Decor {
-    Decor { radii: [Len::Px(0); 8] }
+    Decor { radii: [Len::Px(0); 8], gradient: None }
 }
 
 /// The horizontal and vertical radius numbers of the corner a longhand names.
@@ -35,6 +67,9 @@ fn corner(name: &[u8]) -> Option<(usize, usize)> {
 
 /// The longhands a property sets, for the CSS-wide keywords.
 pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
+    if name == b"background-image" {
+        return Some([IMAGE].to_vec());
+    }
     if name == b"border-radius" || name == b"-webkit-border-radius" {
         return Some([0, 1, 2, 3, 4, 5, 6, 7].to_vec());
     }
@@ -98,7 +133,11 @@ fn four(v: &[Tok]) -> Option<[Spec; 4]> {
 
 /// The longhand values a declaration of `name` sets, numbered from `base`; false if `name` is
 /// not one of these properties. An invalid value sets nothing.
-pub fn shorthand(name: &[u8], v: &[Tok], base: usize, out: &mut Vec<(usize, Spec)>) -> bool {
+pub fn shorthand(name: &[u8], v: &[Tok], base: usize, table: &mut Vec<Raw>, out: &mut Vec<(usize, Spec)>) -> bool {
+    if name == b"background-image" {
+        out.push((base.saturating_add(IMAGE), image(v, table)));
+        return true;
+    }
     if name == b"border-radius" || name == b"-webkit-border-radius" {
         let (a, b) = halves(v);
         let Some(h) = four(a.as_slice()) else {
@@ -144,14 +183,223 @@ pub fn shorthand(name: &[u8], v: &[Tok], base: usize, out: &mut Vec<(usize, Spec
     true
 }
 
+/// The value of `background-image`, or of the image in a `background` shorthand: its tokens
+/// kept in `table` if it has a gradient, else `none`.
+pub fn image(v: &[Tok], table: &mut Vec<Raw>) -> Spec {
+    for t in v {
+        if let Tok::Function(f) = t {
+            if gradient_name(f.as_slice()) {
+                return table_push(table, Raw::Image(v.to_vec()));
+            }
+        }
+    }
+    Spec::NoneValue
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if lower(a[i]) != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn gradient_name(f: &[u8]) -> bool {
+    same(f, b"linear-gradient") || same(f, b"repeating-linear-gradient")
+}
+
+/// The arguments of the first gradient in `v`, split at its top-level commas.
+fn arguments(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut args: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut inside = false;
+    let mut depth: usize = 0;
+    for t in v {
+        if !inside {
+            if let Tok::Function(f) = t {
+                if gradient_name(f.as_slice()) {
+                    inside = true;
+                }
+            }
+            continue;
+        }
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Tok::Comma => {
+                if depth == 0 {
+                    args.push(cur);
+                    cur = Vec::new();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    if inside {
+        args.push(cur);
+    }
+    args
+}
+
+/// An angle (`deg`, `rad`, `grad`, `turn`), in millidegrees.
+fn angle(t: &Tok) -> Option<i64> {
+    let Tok::Dimension(n, u) = t else {
+        return None
+    };
+    let x = number(n.as_slice())?.max(-1_000_000_000_000).min(1_000_000_000_000);
+    let u = u.as_slice();
+    if same(u, b"deg") {
+        Some(x / 1000)
+    } else if same(u, b"grad") {
+        Some(x * 9 / 10_000)
+    } else if same(u, b"turn") {
+        Some(x * 360 / 1000)
+    } else if same(u, b"rad") {
+        // 180 / π degrees a radian.
+        Some(x / 1000 * 572_958 / 10_000)
+    } else {
+        None
+    }
+}
+
+/// `to` and its sides: an angle for one side, a corner for two.
+fn sides(c: &[Vec<Tok>]) -> Option<Dir> {
+    let mut top = false;
+    let mut bottom = false;
+    let mut left = false;
+    let mut right = false;
+    let mut k: usize = 1;
+    while k < c.len() {
+        let w = match c[k].as_slice() {
+            [Tok::Ident(w)] => w.clone(),
+            _ => return None,
+        };
+        let w = w.as_slice();
+        if same(w, b"top") { top = true } else if same(w, b"bottom") { bottom = true } else if same(w, b"left") { left = true } else if same(w, b"right") { right = true } else { return None }
+        k += 1;
+    }
+    if (top && bottom) || (left && right) {
+        return None;
+    }
+    let vertical = top || bottom;
+    let horizontal = left || right;
+    if vertical && horizontal {
+        return Some(Dir::Corner(top, right));
+    }
+    if top { Some(Dir::Angle(0)) } else if right { Some(Dir::Angle(90_000)) } else if bottom { Some(Dir::Angle(180_000)) } else if left { Some(Dir::Angle(270_000)) } else { None }
+}
+
+/// The gradient in a `background-image`'s tokens, with `current` for `currentColor`.
+pub fn gradient(v: &[Tok], b: &Basis, current: u32) -> Option<Gradient> {
+    let args = arguments(v);
+    let mut g = Gradient { dir: Dir::Angle(180_000), stops: [Stop { argb: 0, at: None }; 8], count: 0 };
+    let mut first = true;
+    for a in args.as_slice() {
+        let c = components(a.as_slice());
+        if c.len() == 0 {
+            return None;
+        }
+        if first {
+            first = false;
+            if let [Tok::Ident(w)] = c[0].as_slice() {
+                if same(w.as_slice(), b"to") {
+                    g.dir = sides(c.as_slice())?;
+                    continue;
+                }
+            }
+            if c.len() == 1 {
+                if let [t] = c[0].as_slice() {
+                    if let Some(x) = angle(t) {
+                        g.dir = Dir::Angle(x);
+                        continue;
+                    }
+                }
+            }
+        }
+        // A stop: a color and up to two positions, in either order; or a lone hint, skipped.
+        let mut argb: Option<u32> = None;
+        let mut at: Vec<Len> = Vec::new();
+        for part in c.as_slice() {
+            let p = part.as_slice();
+            if argb.is_none() {
+                if let Some(s) = color(p) {
+                    argb = Some(match s {
+                        Spec::Color(x) => x,
+                        _ => current,
+                    });
+                    continue;
+                }
+            }
+            match length_in(p, false) {
+                Some(s) => at.push(len_of(s, b, Len::Px(0))),
+                None => return None,
+            }
+        }
+        let Some(argb) = argb else {
+            if at.len() == 1 {
+                continue;
+            }
+            return None
+        };
+        if at.len() > 2 {
+            return None;
+        }
+        if at.len() == 0 {
+            push_stop(&mut g, Stop { argb, at: None });
+        }
+        for &l in at.as_slice() {
+            push_stop(&mut g, Stop { argb, at: Some(l) });
+        }
+    }
+    if g.count < 2 {
+        return None;
+    }
+    Some(g)
+}
+
+fn push_stop(g: &mut Gradient, s: Stop) {
+    if g.count < STOPS {
+        g.stops[g.count] = s;
+        g.count += 1;
+    } else if STOPS > 0 {
+        // Past the last kept stop, the last color goes on: keep the latest as the last.
+        g.stops[STOPS - 1] = s;
+    }
+}
+
 /// The computed decorations from the cascaded values `specs` (`COUNT` of them, by number; a
-/// missing one is `initial`). None of them inherits.
-pub fn resolve(specs: &[Spec], b: &Basis) -> Decor {
+/// missing one is `initial`), the table of token lists and the element's color. None of them
+/// inherits.
+pub fn resolve(specs: &[Spec], b: &Basis, table: &[Raw], current: u32) -> Decor {
     let r = |k: usize| radius_of(match specs.get(RADIUS.saturating_add(k)) {
         Some(s) => *s,
         None => Spec::Initial,
     }, b);
-    Decor { radii: [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)] }
+    let image = match specs.get(IMAGE) {
+        Some(Spec::Grid(k)) => match table.get(*k as usize) {
+            Some(Raw::Image(v)) => gradient(v.as_slice(), b, current),
+            _ => None,
+        },
+        _ => None,
+    };
+    Decor { radii: [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)], gradient: image }
 }
 
 fn radius_of(s: Spec, b: &Basis) -> Len {
