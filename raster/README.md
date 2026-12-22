@@ -14,6 +14,7 @@ canvas.rounded(shape, inner, argb)                  // a rectangle with elliptic
                                                     // less `inner` if given (a border)
 canvas.image_in(rgba, iw, ih, rect, shape)          // an image clipped to such a shape
 canvas.gradient(shape, dx, dy, stops)               // a linear gradient over such a shape
+canvas.shadow(shape, sigma, argb, hole, inside)     // a blurred shadow outside (or inside) hole
 text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
 ```
 
@@ -28,7 +29,7 @@ text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
 Not proved: that drawing stays inside the clip, and that the arithmetic is the one below. The
 tests check both.
 
-Eight planted bugs check the proofs. The build refuses all eight:
+Ten planted bugs check the proofs. The build refuses all ten:
 
 - a pixel written one past the end of the canvas;
 - an image texel's alpha read past the end of the pixels;
@@ -37,7 +38,9 @@ Eight planted bugs check the proofs. The build refuses all eight:
 - a rounded pixel's coverage that counts a 17th sample point;
 - a corner's ellipse test that squares an unbounded ratio (it can overflow);
 - a gradient that divides by the distance between two stops in the same place;
-- a gradient whose offset from the center isn't clamped before it is multiplied.
+- a gradient whose offset from the center isn't clamped before it is multiplied;
+- a shadow's normal-distribution table read one past its end;
+- a shadow that divides by a blur deviation that may be 0.
 
 They are in `tests/planted_bugs.py`.
 
@@ -67,6 +70,12 @@ They are in `tests/planted_bugs.py`.
   (a stop before an earlier one moves to it) with weight `(t − a) × 256 / (b − a)`:
   `(p × (256 − f) + q × f + 128) >> 8` a channel. It goes over the pixel as an image does, times
   the shape's coverage.
+- Shadows (`shadow.rt`): without blur, the shape's coverage. With a deviation σ, the alpha is
+  the Gaussian blur of the shape's rectangle (its corners aren't rounded by the blur):
+  `Φ((x1 − p)/σ) − Φ((x0 − p)/σ)` across times the same down, at the pixel's center, with Φ
+  from a table at σ/16 steps over ±4σ in 1/65536ths, linearly between them, all products
+  `a × b / 65536`. An outer shadow is scaled by the part of the pixel outside the hole, an inset
+  one is `1 −` that blur, inside the hole.
 
 ## How it is tested
 
@@ -76,7 +85,8 @@ each with a numpy model of the arithmetic above too, using FreeType for the glyp
 are often off the canvas or the clip, some sizes are negative or 2^41, and the text includes
 malformed UTF-8.
 
-- 400 scripts (645,291 pixels), with rounded fills, rings, images clipped to shapes and
-  gradients (up to 19 stops, any direction) among them: every pixel matches.
+- 400 scripts (650,057 pixels), with rounded fills, rings, images clipped to shapes,
+  gradients (up to 19 stops, any direction) and shadows (outer and inset, blurred or not) among
+  them: every pixel matches.
 
 A 1280×800 page with 45 lines of text over a blended fill paints in 35 ms.

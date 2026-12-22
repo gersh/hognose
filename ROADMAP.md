@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-162 bugs were planted on purpose across the crates, and the prover refused every one.
+164 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -82,7 +82,7 @@ Roughly from cheapest to hardest:
 site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wikipedia matches on
 85–93% and the WHATWG spec on 82%. The README's site table lists the causes. Missing CSS:
 
-- shadows and background images (rounded corners and linear gradients are done);
+- background images (rounded corners, linear gradients and shadows are done);
 - generated content (`::before`, `::after`), `:hover` and `:focus`;
 - partial opacity, scaling and rotation, masks;
 - italics, web fonts (`@font-face`), and fallback fonts for characters a font lacks (emoji,
@@ -116,9 +116,9 @@ The engine of most visible progress. For each feature: the property in `visual`,
 painting in `boxes`, a hand page checked against Chromium, a planted bug, and the site scores.
 
 - Backgrounds: `background-image` with `url()` (with the image decoders already there), lists
-  of several layers, `radial-gradient`, `box-shadow`. (Done: `border-radius`, anti-aliased in
-  `raster`, 99.8% of the hand page's pixels as Chromium paints them; `linear-gradient`, 98.3%;
-  the site scores didn't move.)
+  of several layers, `radial-gradient`. (Done: `border-radius`, anti-aliased in `raster`, 99.8%
+  of the hand page's pixels as Chromium paints them; `linear-gradient`, 98.3%; `box-shadow`,
+  outer and inset, 100.0%; the site scores didn't move.)
 - Generated content (`::before`, `::after`, `content`), and `:hover`/`:focus` once the window
   tracks the pointer.
 - Partial opacity and transforms (`scale`, `rotate`), then masks.

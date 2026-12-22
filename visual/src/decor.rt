@@ -1,5 +1,5 @@
-//! Decoration properties: `border-radius` and its longhands, and `background-image` (a
-//! `linear-gradient`). They are numbered from `lib`'s `DECOR`, as `flow`'s and `grid`'s are.
+//! Decoration properties: `border-radius` and its longhands, `background-image` (a
+//! `linear-gradient`) and `box-shadow`. They are numbered from `lib`'s `DECOR`, as `flow`'s and `grid`'s are.
 
 use css::syntax::Tok;
 use crate::Len;
@@ -10,7 +10,23 @@ use crate::values::{Basis, Spec, color, components, len_of, length_in, number};
 /// bottom left, in the order `raster::Shape` takes them.
 pub const RADIUS: usize = 0;
 pub const IMAGE: usize = 8;
-pub const COUNT: usize = 9;
+pub const SHADOW: usize = 9;
+pub const COUNT: usize = 10;
+
+/// The most shadows a box keeps (the top ones of its list).
+pub const SHADOWS: usize = 4;
+
+/// A box shadow: its offset, blur radius and spread in 1/64 pixels, its color, and whether it
+/// is drawn inside the box.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Shadow {
+    pub x: i64,
+    pub y: i64,
+    pub blur: i64,
+    pub spread: i64,
+    pub argb: u32,
+    pub inset: bool,
+}
 
 /// The most color stops a gradient keeps.
 pub const STOPS: usize = 8;
@@ -48,10 +64,15 @@ pub struct Decor {
     pub radii: [Len; 8],
     /// The background image, when it is a gradient (`url()` images aren't drawn yet).
     pub gradient: Option<Gradient>,
+    /// `box-shadow`, top first: `count` of them.
+    pub shadows: [Shadow; 4],
+    pub count: usize,
 }
 
+const NO_SHADOW: Shadow = Shadow { x: 0, y: 0, blur: 0, spread: 0, argb: 0, inset: false };
+
 pub fn initial() -> Decor {
-    Decor { radii: [Len::Px(0); 8], gradient: None }
+    Decor { radii: [Len::Px(0); 8], gradient: None, shadows: [NO_SHADOW; 4], count: 0 }
 }
 
 /// The horizontal and vertical radius numbers of the corner a longhand names.
@@ -69,6 +90,9 @@ fn corner(name: &[u8]) -> Option<(usize, usize)> {
 pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
     if name == b"background-image" {
         return Some([IMAGE].to_vec());
+    }
+    if name == b"box-shadow" || name == b"-webkit-box-shadow" {
+        return Some([SHADOW].to_vec());
     }
     if name == b"border-radius" || name == b"-webkit-border-radius" {
         return Some([0, 1, 2, 3, 4, 5, 6, 7].to_vec());
@@ -138,6 +162,15 @@ pub fn shorthand(name: &[u8], v: &[Tok], base: usize, table: &mut Vec<Raw>, out:
         out.push((base.saturating_add(IMAGE), image(v, table)));
         return true;
     }
+    if name == b"box-shadow" || name == b"-webkit-box-shadow" {
+        let none = match v {
+            [Tok::Ident(w)] => same(w.as_slice(), b"none"),
+            _ => false,
+        };
+        let value = if none { Spec::NoneValue } else { table_push(table, Raw::Tokens(v.to_vec())) };
+        out.push((base.saturating_add(SHADOW), value));
+        return true;
+    }
     if name == b"border-radius" || name == b"-webkit-border-radius" {
         let (a, b) = halves(v);
         let Some(h) = four(a.as_slice()) else {
@@ -189,7 +222,7 @@ pub fn image(v: &[Tok], table: &mut Vec<Raw>) -> Spec {
     for t in v {
         if let Tok::Function(f) = t {
             if gradient_name(f.as_slice()) {
-                return table_push(table, Raw::Image(v.to_vec()));
+                return table_push(table, Raw::Tokens(v.to_vec()));
             }
         }
     }
@@ -374,6 +407,84 @@ pub fn gradient(v: &[Tok], b: &Basis, current: u32) -> Option<Gradient> {
     Some(g)
 }
 
+/// The shadows a `box-shadow`'s tokens give, top first (at most `SHADOWS`), and how many;
+/// none if any is invalid.
+pub fn shadows(v: &[Tok], b: &Basis, current: u32) -> ([Shadow; 4], usize) {
+    let mut out = [NO_SHADOW; 4];
+    let mut n: usize = 0;
+    let mut parts: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            Tok::Comma => {
+                if depth == 0 {
+                    parts.push(cur);
+                    cur = Vec::new();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    parts.push(cur);
+    for p in parts.as_slice() {
+        let Some(s) = shadow(p.as_slice(), b, current) else {
+            return ([NO_SHADOW; 4], 0)
+        };
+        if n < SHADOWS {
+            out[n] = s;
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+/// One shadow: `inset`, two to four lengths and a color, the lengths together.
+fn shadow(v: &[Tok], b: &Basis, current: u32) -> Option<Shadow> {
+    let mut s = Shadow { argb: current, ..NO_SHADOW };
+    let mut lengths: Vec<i64> = Vec::new();
+    let mut colored = false;
+    for c in components(v).as_slice() {
+        let c = c.as_slice();
+        if let [Tok::Ident(w)] = c {
+            if same(w.as_slice(), b"inset") && !s.inset {
+                s.inset = true;
+                continue;
+            }
+        }
+        if !colored {
+            if let Some(x) = color(c) {
+                s.argb = match x {
+                    Spec::Color(x) => x,
+                    _ => current,
+                };
+                colored = true;
+                continue;
+            }
+        }
+        match len_of(length_in(c, false)?, b, Len::Auto) {
+            Len::Px(x) => lengths.push(x),
+            _ => return None,
+        }
+    }
+    let at = |k: usize| match lengths.get(k) {
+        Some(x) => *x,
+        None => 0,
+    };
+    if lengths.len() < 2 || lengths.len() > 4 || at(2) < 0 {
+        return None;
+    }
+    s.x = at(0);
+    s.y = at(1);
+    s.blur = at(2);
+    s.spread = at(3);
+    Some(s)
+}
+
 fn push_stop(g: &mut Gradient, s: Stop) {
     if g.count < STOPS {
         g.stops[g.count] = s;
@@ -394,12 +505,19 @@ pub fn resolve(specs: &[Spec], b: &Basis, table: &[Raw], current: u32) -> Decor 
     }, b);
     let image = match specs.get(IMAGE) {
         Some(Spec::Grid(k)) => match table.get(*k as usize) {
-            Some(Raw::Image(v)) => gradient(v.as_slice(), b, current),
+            Some(Raw::Tokens(v)) => gradient(v.as_slice(), b, current),
             _ => None,
         },
         _ => None,
     };
-    Decor { radii: [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)], gradient: image }
+    let (shadows, count) = match specs.get(SHADOW) {
+        Some(Spec::Grid(k)) => match table.get(*k as usize) {
+            Some(Raw::Tokens(v)) => shadows(v.as_slice(), b, current),
+            _ => ([NO_SHADOW; 4], 0),
+        },
+        _ => ([NO_SHADOW; 4], 0),
+    };
+    Decor { radii: [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)], gradient: image, shadows, count }
 }
 
 fn radius_of(s: Spec, b: &Basis) -> Len {

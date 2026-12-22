@@ -1,0 +1,140 @@
+//! Box shadows: a rounded shape blurred by a Gaussian, drawn outside another shape (CSS
+//! Backgrounds §7.1, where the blur radius is twice the standard deviation).
+//!
+//! A blurred shadow's alpha at a pixel is the Gaussian blur of the shape's rectangle there,
+//! which is a product: `Φ((x1 − x)/σ) − Φ((x0 − x)/σ)` across times the same down, with Φ the
+//! normal distribution, from a table at sixteenths of σ, linearly between them. A shadow without
+//! blur is the shape itself, anti-aliased. The blur doesn't round the corners.
+
+use crate::shape::{Shape, coverage, normal};
+use crate::{Canvas, MAX_SIDE, within};
+
+/// Φ(k/16) for k from −64 to 64, in 1/65536ths (0 and 65536 at the ends).
+const PHI: [i64; 129] = [
+    0, 3, 3, 5, 6, 7, 9, 12, 15, 19, 24, 30, 38, 47, 58, 72, 88, 108, 132, 161, 195, 236, 284,
+    341, 407, 485, 575, 680, 801, 941, 1101, 1283, 1491, 1726, 1992, 2291, 2625, 2999, 3413,
+    3872, 4378, 4934, 5542, 6205, 6924, 7701, 8539, 9437, 10398, 11420, 12503, 13648, 14852,
+    16114, 17432, 18801, 20220, 21684, 23189, 24729, 26299, 27894, 29508, 31135, 32768, 34401,
+    36028, 37642, 39237, 40807, 42347, 43852, 45316, 46735, 48104, 49422, 50684, 51888, 53033,
+    54116, 55138, 56099, 56997, 57835, 58612, 59331, 59994, 60602, 61158, 61664, 62123, 62537,
+    62911, 63245, 63544, 63810, 64045, 64253, 64435, 64595, 64735, 64856, 64961, 65051, 65129,
+    65195, 65252, 65300, 65341, 65375, 65404, 65428, 65448, 65464, 65478, 65489, 65498, 65506,
+    65512, 65517, 65521, 65524, 65527, 65529, 65530, 65531, 65533, 65533, 65536,
+];
+
+/// Φ(t) for `t` in 1/1024ths of σ, in 1/65536ths.
+fn phi(t: i64) -> i64 {
+    // The table runs from −4σ to 4σ, a step every 64 (σ/16).
+    let t = t.max(-4096).min(4095) + 4096;
+    let k = (t / 64).min(127) as usize;
+    let f = (t - (k as i64) * 64).max(0).min(64);
+    let a = PHI[k].max(0).min(65536);
+    let d = (PHI[k + 1].max(0).min(65536) - a).max(0).min(65536);
+    a + times(d, f * 1024).max(0).min(65536)
+}
+
+/// How much of a Gaussian of deviation `sigma` around `p` falls in `lo..hi` (all in 1/64
+/// pixels), in 1/65536ths.
+fn within_edges(lo: i64, hi: i64, p: i64, sigma: i64) -> i64 {
+    let s = sigma.max(1).min(1 << 30);
+    let a = lo.saturating_sub(p).max(-(1 << 31)).min(1 << 31) * 1024 / s;
+    let b = hi.saturating_sub(p).max(-(1 << 31)).min(1 << 31) * 1024 / s;
+    (phi(b).max(0).min(65536) - phi(a).max(0).min(65536)).max(0)
+}
+
+/// `a × b / 65536` for `a` and `b` from 0 to 65536.
+fn times(a: i64, b: i64) -> i64 {
+    let a = a.max(0).min(65536);
+    let b = b.max(0).min(65536);
+    a * b / 65536
+}
+
+impl Canvas {
+    /// Draws `shape` blurred by a Gaussian of deviation `sigma` (1/64 pixels; 0 or less for
+    /// none) in `argb`, except where it is covered by `hole`. With `inside`, an inset shadow:
+    /// everything but the blurred `shape`, only inside `hole`.
+    pub fn shadow(&mut self, shape: Shape, sigma: i64, argb: u32, hole: Shape, inside: bool) {
+        let s = normal(shape);
+        let h = normal(hole);
+        let alpha = (argb >> 24).min(255) as i64;
+        if alpha == 0 {
+            return;
+        }
+        let sx = s.x.max(-(1 << 30)).min(1 << 30);
+        let sy = s.y.max(-(1 << 30)).min(1 << 30);
+        let sw = s.w.max(0).min(1 << 30);
+        let sh = s.h.max(0).min(1 << 30);
+        let m = if sigma > 0 { sigma.max(0).min(1 << 28) * 3 } else { 0 };
+        // An inset shadow is drawn over the hole, an outer one around the shape.
+        let (bx, by, bw, bh, bm) = if inside {
+            (h.x.max(-(1 << 30)).min(1 << 30), h.y.max(-(1 << 30)).min(1 << 30), h.w.max(0).min(1 << 30), h.h.max(0).min(1 << 30), 0)
+        } else {
+            (sx, sy, sw, sh, m)
+        };
+        let x0 = within((bx - bm).div_euclid(64), self.cx0, self.cx1);
+        let x1 = within((bx + bw + bm + 63).div_euclid(64), x0, self.cx1);
+        let y0 = within((by - bm).div_euclid(64), self.cy0, self.cy1);
+        let y1 = within((by + bh + bm + 63).div_euclid(64), y0, self.cy1);
+        // The blur across each column and down each row.
+        let mut across: Vec<i64> = Vec::new();
+        let mut down: Vec<i64> = Vec::new();
+        if sigma > 0 {
+            let mut x = x0;
+            while x < x1 {
+                let p = (x.min(MAX_SIDE) as i64) * 64 + 32;
+                across.push(within_edges(sx, sx + sw, p, sigma));
+                x += 1;
+            }
+            let mut y = y0;
+            while y < y1 {
+                let p = (y.min(MAX_SIDE) as i64) * 64 + 32;
+                down.push(within_edges(sy, sy + sh, p, sigma));
+                y += 1;
+            }
+        }
+        let mut y = y0;
+        while y < y1 {
+            let py = (y.min(MAX_SIDE) as i64) * 64;
+            let mut x = x0;
+            while x < x1 {
+                let px = (x.min(MAX_SIDE) as i64) * 64;
+                let covered = coverage(&h, None, px, py).min(16) as i64;
+                let shown = if inside { covered } else { 16 - covered };
+                let a = if shown == 0 {
+                    0
+                } else if inside && sigma > 0 {
+                    let fx = match across.get(x.saturating_sub(x0)) {
+                        Some(v) => *v,
+                        None => 0,
+                    };
+                    let fy = match down.get(y.saturating_sub(y0)) {
+                        Some(v) => *v,
+                        None => 0,
+                    };
+                    times(times(65536 - times(fx, fy).max(0).min(65536), alpha * 256), shown * 4096) / 256
+                } else if inside {
+                    let open = 16 - coverage(&s, None, px, py).min(16) as i64;
+                    times(times(open * 4096, alpha * 256), shown * 4096) / 256
+                } else if sigma > 0 {
+                    let fx = match across.get(x.saturating_sub(x0)) {
+                        Some(v) => *v,
+                        None => 0,
+                    };
+                    let fy = match down.get(y.saturating_sub(y0)) {
+                        Some(v) => *v,
+                        None => 0,
+                    };
+                    times(times(times(fx, fy), alpha * 256), shown * 4096) / 256
+                } else {
+                    let cov = coverage(&s, None, px, py).min(16) as i64;
+                    times(times(cov * 4096, alpha * 256), shown * 4096) / 256
+                };
+                if a > 0 {
+                    self.put(x, y, argb, a.min(255) as u32);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+}

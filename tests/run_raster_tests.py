@@ -9,7 +9,7 @@ byte), fontTools' kerning, and FreeType's scaling of the kerning. Every pixel mu
 
     python3 tests/run_raster_tests.py [FONT.ttf] [--cases N] [--seed N] [--binary PATH]
 """
-import os, random, subprocess, sys
+import math, os, random, subprocess, sys
 
 import freetype
 import numpy as np
@@ -186,6 +186,41 @@ class Model:
                     out |= min(p + (((d >> sh) & 255) * (255 - a) + 127) // 255, 255) << sh
                 self.canvas[py, px] = out
 
+    def shadow(self, shape, sigma, argb, hole, inside):
+        s, h = normal(shape), normal(hole)
+        alpha = min(argb >> 24, 255)
+        if alpha == 0:
+            return
+        sx, sy, sw, sh = s[0], s[1], s[2], s[3]
+        m = min(max(sigma, 0), 1 << 28) * 3 if sigma > 0 else 0
+        cx0, cy0, cx1, cy1 = self.clip
+        bx, by, bw, bh, bm = (h[0], h[1], h[2], h[3], 0) if inside else (sx, sy, sw, sh, m)
+        x0 = min(max((bx - bm) // 64, cx0), cx1)
+        x1 = min(max((bx + bw + bm + 63) // 64, x0), cx1)
+        y0 = min(max((by - bm) // 64, cy0), cy1)
+        y1 = min(max((by + bh + bm + 63) // 64, y0), cy1)
+        times = lambda a, b: max(0, min(65536, a)) * max(0, min(65536, b)) // 65536
+        for py in range(y0, y1):
+            for px in range(x0, x1):
+                covered = shape_coverage(h, None, px * 64, py * 64)
+                shown = covered if inside else 16 - covered
+                if shown == 0:
+                    a = 0
+                elif inside and sigma > 0:
+                    fx = within_edges(sx, sx + sw, px * 64 + 32, sigma)
+                    fy = within_edges(sy, sy + sh, py * 64 + 32, sigma)
+                    a = times(times(65536 - times(fx, fy), alpha * 256), shown * 4096) // 256
+                elif inside:
+                    a = times(times((16 - shape_coverage(s, None, px * 64, py * 64)) * 4096, alpha * 256), shown * 4096) // 256
+                elif sigma > 0:
+                    fx = within_edges(sx, sx + sw, px * 64 + 32, sigma)
+                    fy = within_edges(sy, sy + sh, py * 64 + 32, sigma)
+                    a = times(times(times(fx, fy), alpha * 256), shown * 4096) // 256
+                else:
+                    a = times(times(shape_coverage(s, None, px * 64, py * 64) * 4096, alpha * 256), shown * 4096) // 256
+                if a > 0:
+                    self.put(px, py, argb, min(a, 255))
+
     def text(self, s, x, y, size, argb):
         scale = ((size << 16) + self.upem // 2) // self.upem
         pen = x
@@ -268,6 +303,26 @@ def shape_coverage(o, i, px, py):
     return n
 
 
+PHI = [round(0.5 * (1 + math.erf(k / 16 / math.sqrt(2))) * 65536) for k in range(-64, 65)]
+PHI[0], PHI[-1] = 0, 65536
+
+
+def phi(t):
+    t = max(-4096, min(4095, t)) + 4096
+    k = min(t // 64, 127)
+    f = max(0, min(64, t - k * 64))
+    a = PHI[k]
+    d = max(0, min(65536, PHI[k + 1] - a))
+    return a + d * min(f * 1024, 65536) // 65536
+
+
+def within_edges(lo, hi, p, sigma):
+    s = max(1, min(1 << 30, sigma))
+    a = trunc_div(max(-(1 << 31), min(1 << 31, lo - p)) * 1024, s)
+    b = trunc_div(max(-(1 << 31), min(1 << 31, hi - p)) * 1024, s)
+    return max(phi(b) - phi(a), 0)
+
+
 def trunc_div(a, b):
     q = abs(a) // abs(b)
     return q if (a < 0) == (b < 0) else -q
@@ -331,7 +386,7 @@ def case(rng, font_bytes):
     ops = [("canvas", w, h, int(script[0].split(b"#")[1], 16))]
     script += [f"data {len(font_bytes)}".encode() + b"\n" + font_bytes + b"font"]
     for _ in range(rng.randrange(1, 12)):
-        k = rng.randrange(10)
+        k = rng.randrange(11)
         coord = lambda m: rng.choice([rng.randrange(-20, m + 20), rng.randrange(-1 << 41, 1 << 41), 0])
         size = lambda m: rng.choice([rng.randrange(-5, m + 10), rng.randrange(0, 1 << 41), 0, 1])
         color = rng.choice([rng.randrange(1 << 32), rng.randrange(1 << 24) | 0xFF000000, rng.randrange(1 << 24)])
@@ -355,6 +410,18 @@ def case(rng, font_bytes):
             raw = px.tobytes()
             script.append(f"data {len(raw)}".encode() + b"\n" + raw + f"image {r[0]} {r[1]} {r[2]} {r[3]} {iw} {ih}".encode())
             ops.append(("image", px, iw, ih) + r)
+        elif k == 10:
+            def box():
+                bx, by = rng.randrange(-10 * 64, w * 64), rng.randrange(-10 * 64, h * 64)
+                bw, bh = rng.randrange(-64, (w + 4) * 64), rng.randrange(-64, (h + 4) * 64)
+                return (bx, by, bw, bh) + tuple(rng.choice([0, 0, rng.randrange(0, 20 * 64)]) for _ in range(8))
+            o = box()
+            hole = rng.choice([box(), (o[0] - rng.randrange(0, 300), o[1] - rng.randrange(0, 300)) + o[2:], (0, 0, 0, 0) + (0,) * 8])
+            sigma = rng.choice([0, rng.randrange(1, 64), rng.randrange(64, 12 * 64), rng.randrange(-100, 0)])
+            words = lambda t: " ".join(str(v) for v in t)
+            inside = rng.random() < 0.4
+            script.append(f"shadow {words(o)} {sigma} #{color:08x} {words(hole)} {int(inside)}".encode())
+            ops.append(("shadow", o, sigma, color, hole, inside))
         elif k == 9:
             sx, sy = rng.randrange(-10 * 64, w * 64), rng.randrange(-10 * 64, h * 64)
             sw, sh = rng.randrange(-64, (w + 4) * 64), rng.randrange(-64, (h + 4) * 64)
@@ -422,6 +489,8 @@ def run_model(model, ops):
         elif k == "unclip":
             H, W = model.canvas.shape
             model.clip = (0, 0, W, H)
+        elif k == "shadow":
+            model.shadow(*op[1:])
         elif k == "gradient":
             model.gradient(*op[1:])
         elif k == "rounded":
