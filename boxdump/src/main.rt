@@ -157,7 +157,7 @@ fn run(input: &[u8]) -> Vec<u8> {
         return devtools::source::source_page(page.as_slice(), b"test");
     }
     let parsed = html::parse(page.as_slice());
-    let dom = parsed.dom;
+    let mut dom = parsed.dom;
     let Some(root) = root_of(&dom) else {
         return b"no root\n".to_vec()
     };
@@ -167,6 +167,7 @@ fn run(input: &[u8]) -> Vec<u8> {
     let width = number(args.as_slice(), 1).max(1).min(16384);
     let height = number(args.as_slice(), 2).max(1).min(16384);
     let sheets = css::cascade::style_elements(&dom, root);
+    css::generated::generate(&mut dom, root, sheets.as_slice(), Some(css::media::Screen { width, height }));
     let styles = css::cascade::compute_on(&dom, root, sheets.as_slice(), Some(css::media::Screen { width, height }));
     let (visuals, grids) = visual::compute_grids(&dom, root, sheets.as_slice(), width, height);
     let mut pictures: Vec<Picture> = Vec::new();
@@ -251,7 +252,7 @@ fn run(input: &[u8]) -> Vec<u8> {
             let x = number(args.as_slice(), k).max(-(1 << 30)).min(1 << 30) * 64;
             let y = number(args.as_slice(), k + 1).max(-(1 << 30)).min(1 << 30) * 64;
             let n = match boxes::control::hit(&d, &l, x, y) {
-                Some(n) if n < numbers.len() => numbers[n],
+                Some(n) => page_number(&dom, numbers.as_slice(), n),
                 _ => 0,
             };
             decimal(&mut out, n);
@@ -261,6 +262,47 @@ fn run(input: &[u8]) -> Vec<u8> {
         return out;
     }
     dump(&dom, &l)
+}
+
+/// The number of node `n`'s element: of `n`, or for a stand-in for a pseudo-element, of the
+/// element it belongs to.
+#[total]
+fn page_number(dom: &Dom, numbers: &[i64], n: usize) -> i64 {
+    let mut m = n;
+    let mut budget: usize = 64;
+    while budget > 0 {
+        budget -= 1;
+        if m < numbers.len() && numbers[m] >= 0 {
+            return numbers[m];
+        }
+        match dom.parent(m) {
+            Some(p) => m = p,
+            None => return 0,
+        }
+    }
+    0
+}
+
+/// The element a stand-in for a pseudo-element (or a node in one) belongs to, or `n`.
+#[total]
+fn owner(dom: &Dom, n: usize) -> usize {
+    let mut cur = n;
+    let mut budget: usize = 64;
+    while budget > 0 {
+        budget -= 1;
+        let up = dom.parent(cur);
+        if css::selector::generated(dom, cur) > 0 {
+            return match up {
+                Some(p) => p,
+                None => n,
+            };
+        }
+        match up {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    n
 }
 
 /// Each node's number among the elements in tree order (-1 for other nodes).
@@ -275,7 +317,7 @@ fn element_numbers(dom: &Dom) -> Vec<i64> {
     }
     let mut k: i64 = 0;
     for &n in preorder(dom).as_slice() {
-        if dom.element(n).is_some() && n < index.len() {
+        if dom.element(n).is_some() && css::selector::generated(dom, n) == 0 && n < index.len() {
             index[n] = k;
             k = k.saturating_add(1);
         }
@@ -308,12 +350,23 @@ fn dump(dom: &Dom, l: &Layout) -> Vec<u8> {
         rects.push(None);
         i += 1;
     }
+    let mut boxed: Vec<bool> = Vec::new();
+    for _ in rects.as_slice() {
+        boxed.push(false);
+    }
     for b in l.boxes.as_slice() {
         if b.kind != Kind::Root && b.kind != Kind::Anonymous && b.node < rects.len() && rects[b.node].is_none() {
             rects[b.node] = Some((b.x, b.y, b.w, b.h));
+            if b.node < boxed.len() {
+                boxed[b.node] = true;
+            }
         }
     }
     for s in l.spans.as_slice() {
+        // A pseudo-element's text counts toward its inline element's rectangle.
+        let o = owner(dom, s.node);
+        let node = if o != s.node && o < boxed.len() && !boxed[o] { o } else { s.node };
+        let s = boxes::Span { node, ..*s };
         if s.node < rects.len() {
             // Like getBoundingClientRect (gfx::RectF::Union): an empty rect so far is replaced,
             // and an empty fragment is otherwise left out.
@@ -351,6 +404,9 @@ fn dump(dom: &Dom, l: &Layout) -> Vec<u8> {
         let Some(e) = dom.element(n) else {
             continue
         };
+        if css::selector::generated(dom, n) > 0 {
+            continue;
+        }
         if n < index.len() {
             index[n] = k;
         }

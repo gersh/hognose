@@ -4,8 +4,14 @@
 //! `i`/`s` flags, the four combinators, the structural pseudo-classes `:first-child`,
 //! `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:root`,
 //! `:empty`, the link pseudo-classes, and `:not()`, `:is()`, `:where()` over compound selectors.
-//! User-action and form-state pseudo-classes, and pseudo-elements, never match. Any other
-//! pseudo-class (such as `:nth-child()`) makes the selector invalid, which drops its rule.
+//! User-action and form-state pseudo-classes, and pseudo-elements other than `::before` and
+//! `::after`, never match. Any other pseudo-class (such as `:nth-child()`) makes the selector
+//! invalid, which drops its rule.
+//!
+//! `::before` and `::after` match stand-in elements: an element named `::before` or `::after`
+//! (no parser makes such a name) that `css::generated` adds to a copy of the document, as its
+//! element's first or last child. Nothing else matches them, and they aren't elements to the
+//! other selectors: not siblings, not children for `:empty`.
 //!
 //! Matching is by sets: for a selector `A > B C` it marks every element matching `A`, then every
 //! element matching `B` whose parent is marked, and so on, each step one pass over the document
@@ -51,6 +57,8 @@ pub enum Simple {
     Pseudo(Pseudo),
     /// A pseudo-class or pseudo-element no element of a static page has.
     Never,
+    /// `::before` (1) or `::after` (2), which `complex` takes off the end of a selector.
+    Generated(u8),
 }
 
 /// A compound selector: simple selectors, plus `:not()`s and `:is()`s, each a list of
@@ -77,6 +85,38 @@ pub struct Selector {
     pub combs: Vec<Comb>,
     /// (ids, classes, types) packed as `a * 65536 + b * 256 + c`, each capped at 255.
     pub specificity: usize,
+    /// The pseudo-element the selector picks out: 0 none, `BEFORE` or `AFTER`.
+    pub pseudo: u8,
+}
+
+pub const BEFORE: u8 = 1;
+pub const AFTER: u8 = 2;
+
+/// Which stand-in for a pseudo-element node `n` is: `BEFORE`, `AFTER` or 0 (none).
+pub fn generated(dom: &Dom, n: usize) -> u8 {
+    match dom.element(n) {
+        Some(el) => {
+            if el.name.as_slice() == b"::before" {
+                BEFORE
+            } else if el.name.as_slice() == b"::after" {
+                AFTER
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+/// `::before` or `::after` (lowercase, without colons).
+fn generated_name(name: &[u8]) -> u8 {
+    if name == b"before" {
+        BEFORE
+    } else if name == b"after" {
+        AFTER
+    } else {
+        0
+    }
 }
 
 /// Specificity counts.
@@ -247,7 +287,7 @@ fn pseudo_class(name: &[u8]) -> Option<Option<Pseudo>> {
         | b"read-write" | b"disabled" | b"enabled" | b"fullscreen" | b"modal" | b"popover-open"
         | b"playing" | b"paused" | b"local-link" | b"open" | b"closed" => Some(None),
         // The pseudo-elements that may be written with one colon.
-        b"before" | b"after" | b"first-line" | b"first-letter" => Some(None),
+        b"first-line" | b"first-letter" => Some(None),
         _ => None,
     }
 }
@@ -377,8 +417,9 @@ fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts
                     }
                     n.c = add(n.c, 1);
                     match &t[k] {
-                        Tok::Ident(_) => {
-                            out.push(Simple::Never);
+                        Tok::Ident(name) => {
+                            let g = generated_name(lower(name.as_slice()).as_slice());
+                            out.push(if g > 0 { Simple::Generated(g) } else { Simple::Never });
                             Some(k + 1)
                         }
                         Tok::Function(_) => {
@@ -387,6 +428,11 @@ fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts
                         }
                         _ => None,
                     }
+                }
+                Tok::Ident(name) if generated_name(lower(name.as_slice()).as_slice()) > 0 => {
+                    out.push(Simple::Generated(generated_name(lower(name.as_slice()).as_slice())));
+                    n.c = add(n.c, 1);
+                    Some(j + 1)
                 }
                 Tok::Ident(name) => match pseudo_class(lower(name.as_slice()).as_slice()) {
                     Some(Some(p)) => {
@@ -503,7 +549,18 @@ fn complex(t: &[Tok], from: usize, to: usize) -> Option<Selector> {
     if parts.len() == 0 {
         return None;
     }
-    Some(Selector { parts, combs, specificity: pack(n) })
+    // A `::before` or `::after` at the very end picks out the pseudo-element; anywhere else it
+    // matches nothing (`matches_simple`).
+    let mut pseudo: u8 = 0;
+    if let Some(last) = parts.last_mut() {
+        if let Some(Simple::Generated(g)) = last.simples.last() {
+            pseudo = *g;
+        }
+        if pseudo > 0 {
+            last.simples.pop();
+        }
+    }
+    Some(Selector { parts, combs, specificity: pack(n), pseudo })
 }
 
 /// Parses a selector list, such as a style rule's prelude. Any invalid selector in it makes the
@@ -574,8 +631,9 @@ fn get(v: &[Option<usize>], i: usize) -> Option<usize> {
     if i < v.len() { v[i] } else { None }
 }
 
+/// Whether node `n` is an element to selectors: a stand-in for a pseudo-element isn't.
 pub fn is_element(dom: &Dom, n: usize) -> bool {
-    dom.element(n).is_some()
+    dom.element(n).is_some() && generated(dom, n) == 0
 }
 
 /// The nodes under `root`, in tree order. Each node is visited at most once even if the arena
@@ -753,7 +811,12 @@ fn matches_pseudo(dom: &Dom, tree: &Tree, p: Pseudo, e: usize) -> bool {
             for &c in dom.children(e) {
                 if let Some(node) = dom.node(c) {
                     match &node.data {
-                        Data::Element(_) | Data::Text(_) => return false,
+                        Data::Element(_) => {
+                            if generated(dom, c) == 0 {
+                                return false;
+                            }
+                        }
+                        Data::Text(_) => return false,
                         _ => {}
                     }
                 }
@@ -804,7 +867,7 @@ fn matches_simple(dom: &Dom, tree: &Tree, s: &Simple, e: usize) -> bool {
             None => false,
         },
         Simple::Pseudo(p) => matches_pseudo(dom, tree, *p, e),
-        Simple::Never => false,
+        Simple::Never | Simple::Generated(_) => false,
     }
 }
 
@@ -889,5 +952,19 @@ pub fn select(dom: &Dom, tree: &Tree, sel: &Selector) -> Vec<bool> {
         cur = nxt;
         k += 1;
     }
-    cur
+    if sel.pseudo == 0 {
+        return cur;
+    }
+    // The stand-ins of that kind whose elements match.
+    let mut out = falses(n);
+    for &e in order {
+        if generated(dom, e) == sel.pseudo {
+            if let Some(p) = dom.parent(e) {
+                if flag(cur.as_slice(), p) && e < out.len() {
+                    out[e] = true;
+                }
+            }
+        }
+    }
+    out
 }

@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-164 bugs were planted on purpose across the crates, and the prover refused every one.
+166 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -83,7 +83,7 @@ site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wiki
 85–93% and the WHATWG spec on 82%. The README's site table lists the causes. Missing CSS:
 
 - background images (rounded corners, linear gradients and shadows are done);
-- generated content (`::before`, `::after`), `:hover` and `:focus`;
+- `:hover` and `:focus` (generated content is done);
 - partial opacity, scaling and rotation, masks;
 - italics, web fonts (`@font-face`), and fallback fonts for characters a font lacks (emoji,
   CJK);
@@ -119,8 +119,11 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   of several layers, `radial-gradient`. (Done: `border-radius`, anti-aliased in `raster`, 99.8%
   of the hand page's pixels as Chromium paints them; `linear-gradient`, 98.3%; `box-shadow`,
   outer and inset, 100.0%; the site scores didn't move.)
-- Generated content (`::before`, `::after`, `content`), and `:hover`/`:focus` once the window
-  tracks the pointer.
+- `:hover`/`:focus` once the window tracks the pointer. (Done: generated content, `::before`
+  and `::after` with strings, `attr()` and quotes, every box within 1 px of Chromium's on the
+  hand page and 99.9% of its pixels; Wikipedia's main page went from 4.2% to 6.2% of boxes in
+  place, and sfpw from 86.5% to 86.7%. Not yet: counters, images in `content`, and the text
+  browser.)
 - Partial opacity and transforms (`scale`, `rotate`), then masks.
 - Text: italics, `@font-face` with WOFF2 (which needs a verified Brotli decoder), fallback
   fonts, `text-decoration` styles.

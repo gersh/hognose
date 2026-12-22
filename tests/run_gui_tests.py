@@ -56,6 +56,8 @@ SITE = {
 <p><input name=who style='width:300px; font-size:20px'>
 <p><textarea name=note rows=3 cols=30></textarea>
 <p><input type=submit value=Send style='font-size:20px'></form>""",
+    '/before.html': STYLE + "<style>a.go::before{content:'GO GO GO'}</style>" + block('#ff0000')
+        + "<p><a class=go href=green.html style='font-size:30px'></a>",
     '/live.html': STYLE + block('#ff0000', 50, id='box') + """<p><button id=b style='font-size:30px'>Blue</button>
 <script>b.onclick = () => { document.getElementById('box').style.background = '#0000ff'; };</script>""",
     '/timer.html': STYLE + block('#ff0000', 50, id='box') + """<script>
@@ -258,6 +260,20 @@ def case_still_link(base):
         expect(c, 100, BAR + 20, GREEN, 'after the link')
     finally:
         g.close()
+
+def case_generated_link(base):
+    """Clicking a link's ::before text follows the link, with scripts and without (the text is
+    a stand-in node that only the drawn copy of the document has)."""
+    for args in (['--no-js'], ['--engine', ENGINE]):
+        g = Gui(base + '/before.html', args)
+        try:
+            c = g.connect()
+            expect(c, 100, BAR + 20, RED, 'before the click')
+            c.click(30, BAR + 50 + 16 + 15)
+            update(c, 'green')
+            expect(c, 100, BAR + 20, GREEN, 'after the click (%s)' % args[0])
+        finally:
+            g.close()
 
 def case_scroll(base):
     g = Gui(base + '/long.html', ['--engine', ENGINE])

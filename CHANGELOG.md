@@ -20,6 +20,8 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Generated content.** `::before` and `::after` with strings, `attr()` and quotes: icons,
+  separators, badges, clearfixes and quotation marks now show.
 - **Shadows.** `box-shadow`, blurred or not, outer and inset, several to a box.
 - **Gradients.** `linear-gradient` backgrounds, at any angle or toward a side or corner.
 - **Compressed responses.** Pages and their resources come in `gzip` or `deflate`, decoded by a

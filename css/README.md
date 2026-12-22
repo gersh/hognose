@@ -170,8 +170,17 @@ selector, and termination is plain loop counting.
     Any of these makes the selector invalid, which drops the rule.
   - `:is()`, `:where()` and `:not()` take compound selectors only. A complex argument is dropped
     from `:is()`/`:where()` (they are forgiving) and makes `:not()` invalid.
-  - User-action, form-state and other dynamic pseudo-classes never match. So do pseudo-elements;
-    there is no generated content.
+  - User-action, form-state and other dynamic pseudo-classes never match. So do pseudo-elements
+    other than `::before` and `::after` (and those anywhere but at the end of a selector).
+- **Generated content** (`generated.rt`, for the graphical browser): `generate` adds to a copy
+  of the document a stand-in element for each `::before` and `::after` whose `content` isn't
+  `none` or `normal`, named `::before` or `::after` (a name no parser makes), as its element's
+  first or last child, with the text. Selectors match a stand-in only through its
+  pseudo-element, and aren't otherwise aware of it (it isn't a sibling or a child to them), so
+  both cascades style it as the pseudo-element, inheriting from its element, and layout treats
+  it as any element. `content` takes strings, `attr()` and the quotes; counters and images in
+  it give nothing, and quotes don't nest (always curly double quotes). The text browser doesn't
+  show generated content.
   - Type selectors on SVG and MathML elements are compared ignoring case.
   - Quirks mode's case-insensitive classes and ids aren't implemented.
 - **Rules:**

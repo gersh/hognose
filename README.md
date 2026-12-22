@@ -79,15 +79,15 @@ whose build fails unless the proofs check.
 | Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
 | Painting: a framebuffer with clipped, alpha-blended fills, anti-aliased rounded rectangles, linear gradients, blurred shadows, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
-| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, `@supports`, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds with rounded corners, linear gradients and box shadows, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 20 hand-written pages at two widths 40/40, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.8% of pixels as Chromium paints them; `elementFromPoint` at 351,817 points, 98.2% agree |
+| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, `@supports`, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds with rounded corners, linear gradients and box shadows, generated content (`::before`, `::after`), painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 21 hand-written pages at two widths 42/42, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.8% of pixels as Chromium paints them; `elementFromPoint` at 357,780 points, 98.1% agree |
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
-| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, pages loading in the background with a stop, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 28 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
+| The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, pages loading in the background with a stop, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 29 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
 | Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 317/317 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 6,246/6,247 values |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 164 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 166 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -299,7 +299,7 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 
 [ROADMAP.md](ROADMAP.md) has the plan, in phases ordered by what users notice most:
 
-1. **Pages look right:** background images, generated content, `:hover`,
+1. **Pages look right:** background images, `:hover`,
    opacity and transforms, italics, web fonts, fallback fonts, `rowspan`, SVG.
 2. **Pages load quickly:** drawing as content arrives, resources in parallel, and a cache on
    disk. (Pages already load in the background, connections are kept open, responses come
