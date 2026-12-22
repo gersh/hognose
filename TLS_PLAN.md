@@ -250,7 +250,7 @@ skips the tag check, AES's xtime reducing by 0x1d, and GCM counting from the tag
   and s swapped, and a key off the curve. Four more planted bugs are refused: the doubling slope's
   3x² taken as 2x², r checked against p instead of n, a in place of b in the on-curve check, and
   one wrong digit of P-256's b. Affine coordinates with a Fermat inversion per step are slow:
-  about 0.5 s for a P-256 verification and 2.8 s for P-384. Projective coordinates are for T6.
+  about 0.5 s for a P-256 verification and 2.8 s for P-384 (0.2 s and 0.8 s after T6).
 
 Speed, through a pipe on 4 MiB: ChaCha20 about 120 MiB/s, Poly1305 140, ChaCha20-Poly1305 60,
 AES-128 20 and AES-128-GCM 7. GCM's bit-by-bit multiplication and the AES key schedule redone
@@ -354,5 +354,42 @@ Against a production TLS 1.3 server (this sandbox's egress gateway, with its CA 
 root), `tlsget` fetched github.com and news.ycombinator.com in about 0.3 s. Through Mozilla's
 roots the same servers are refused, as they should be: the gateway's CA isn't among them.
 
-A handshake takes 0.8–2 s with P-256 or RSA, and about 5 s with P-384, almost all of it in
-ECDSA verification (the chain's signatures and CertificateVerify). T6 makes it faster.
+A handshake took 0.8–2 s with P-256 or RSA, and about 5 s with P-384, almost all of it in
+ECDSA verification (the chain's signatures and CertificateVerify). T6 made that 0.2–1.2 s.
+
+## T6 results
+
+`https:` goes over `tls` in both browsers, and curl is gone: from `net` (its helper path and
+error cases), from `browse` and `gui` (`--helper`, `HOGNOSE_HELPER`), from the Docker image and
+from the installers' Linux, which now installs nothing beyond Alpine's minirootfs. A network
+whose proxy inspects TLS needs its CA trusted: `HOGNOSE_EXTRA_ROOTS` names a PEM file of more
+roots (`net/src/pem.rt`). With this sandbox's egress CA in it, `browse` loads
+news.ycombinator.com in 0.6 s; without it, the same server is refused, as it should be.
+
+Speed. The big numbers were slow for two reasons, each fixed without touching a spec:
+
+- **Division.** The digit loops took `% 2^32` and `/ 2^32` of `u128` and `u64` values, which the
+  compiler emits as divisions (a call, for `u128`). They now take masks and shifts. A loop that
+  did 50 million of each took 1.5 s with divisions and 0.14 s with masks. The proofs needed one
+  rewrite each, `bit_and-two-pow-sub-one` (`bit_and x (2^32 − 1) ≡ x % 2^32`).
+- **Montgomery's form.** `mul` is two passes of Montgomery's method, to get back to ordinary
+  form, and the Fermat inversions in `pow_digits` did hundreds of them in a row. `pow_digits` now
+  keeps its accumulator and base as R times their values (R = 2^(32 l)) and converts once at each
+  end: one pass per product. Three lemmas in `proofs/Modn.antt` (`mont-step`, `mont-in`,
+  `mont-out`) carry the invariant, from `cancel-pow` (R is invertible modulo an odd n).
+
+| | before | after |
+|---|---|---|
+| ECDSA P-256 verification | 0.78 s | 0.2 s |
+| ECDSA P-384 verification | 4.6 s | 0.8 s |
+| handshake, P-256 leaf (loopback) | 1.9 s | 0.4–0.5 s |
+| handshake, P-384 leaf | 4.8 s | 1.2 s |
+| handshake, RSA-2048 PSS | 0.9 s | 0.2–0.3 s |
+
+Each with the process, on a loaded 4-core machine. Two more planted bugs are refused:
+`pow_digits` multiplying by x instead of x in Montgomery's form, and a 31-bit mask in a pass.
+
+Left for later, in [ROADMAP.md](ROADMAP.md): projective coordinates (they need Fermat's little
+theorem for p, which the proofs don't have yet: the field inverse would no longer be one
+exponentiation, so the spec's affine formulas would have to be shown equal by field algebra),
+constant-time AES and the curves, and keeping connections open between requests.
