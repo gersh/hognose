@@ -8,14 +8,17 @@
 //! them out as it would any element. Run it on a copy of the document, for drawing: scripts must
 //! not see the stand-ins.
 //!
-//! `content` can be strings, `attr()`, and the quotes (curly double quotes, not nested), each in
-//! any order. `counter()`, `counters()` and images give nothing, and a value with anything else
-//! is invalid. Alternative text after a `/` is skipped.
+//! `content` can be strings, `attr()`, `counter()`, `counters()` and the quotes (curly double
+//! quotes, not nested), each in any order. Images give nothing, and a value with anything else
+//! (`var()` among them) is invalid. Alternative text after a `/` is skipped. The counters are
+//! `counters::Counters`, with `counter-reset`, `counter-increment` and `counter-set` from the
+//! style sheets and `style` attributes, on elements and on these pseudo-elements.
 
 use html::{Attribute, Data, Dom, Element, Ns, Quirks};
 use html::tags::Tag;
+use crate::counters::{ALL, Changes, Counters, list, no_changes};
 use crate::media::Screen;
-use crate::parse::{lower, stylesheet_on};
+use crate::parse::{lower, style_attribute, stylesheet_on};
 use crate::selector::{AFTER, BEFORE, Tree, parse_list, select, tree};
 use crate::syntax::Tok;
 
@@ -25,6 +28,39 @@ enum Part {
     Text(Vec<u8>),
     /// `attr(name)`, the lowercase name.
     Attr(Vec<u8>),
+    /// `counter(name, style)`.
+    Counter(Vec<u8>, Vec<u8>),
+    /// `counters(name, separator, style)`.
+    Counters(Vec<u8>, Vec<u8>, Vec<u8>),
+}
+
+/// The part `counter()` or `counters()` gives, from its arguments (without white space), or
+/// `None` if they are not a name, then (for `counters()`) a string, then perhaps a style.
+fn counter_part(plural: bool, args: &[Tok]) -> Option<Part> {
+    let name = match args.first() {
+        Some(Tok::Ident(n)) => n.clone(),
+        _ => return None,
+    };
+    let mut k: usize = 1;
+    let mut sep: Vec<u8> = Vec::new();
+    if plural {
+        match (args.get(1), args.get(2)) {
+            (Some(Tok::Comma), Some(Tok::Str(x))) => sep = x.clone(),
+            _ => return None,
+        }
+        k = 3;
+    }
+    let style = match (args.get(k), args.get(k + 1)) {
+        (None, _) => b"decimal".to_vec(),
+        (Some(Tok::Comma), Some(Tok::Ident(w))) => {
+            if args.len() != k + 2 {
+                return None;
+            }
+            lower(w.as_slice())
+        }
+        _ => return None,
+    };
+    Some(if plural { Part::Counters(name, sep, style) } else { Part::Counter(name, style) })
 }
 
 /// The value a `content` declaration gives: `None` for `none` or `normal` (no box), else the
@@ -60,10 +96,20 @@ fn content(v: &[Tok]) -> Option<Option<Vec<Part>>> {
                 let f = f.as_slice();
                 // The function's arguments, up to its closing parenthesis.
                 let mut name: Option<Vec<u8>> = None;
+                let mut args: Vec<Tok> = Vec::new();
+                let mut nested = false;
                 let mut j = k + 1;
                 let mut depth: usize = 1;
                 while j < v.len() {
-                    match &v[j] {
+                    let t = &v[j];
+                    if depth == 1 {
+                        match t {
+                            Tok::Whitespace | Tok::CloseParen => {}
+                            Tok::Function(_) | Tok::OpenParen => nested = true,
+                            _ => args.push(t.clone()),
+                        }
+                    }
+                    match t {
                         Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
                         Tok::CloseParen => {
                             depth = depth.saturating_sub(1);
@@ -82,7 +128,12 @@ fn content(v: &[Tok]) -> Option<Option<Vec<Part>>> {
                 }
                 if f == b"attr" {
                     parts.push(Part::Attr(name?));
-                } else if f != b"counter" && f != b"counters" && f != b"url" && f != b"image-set"
+                } else if f == b"counter" || f == b"counters" {
+                    if nested {
+                        return None;
+                    }
+                    parts.push(counter_part(f == b"counters", args.as_slice())?);
+                } else if f != b"url" && f != b"image-set"
                     && f != b"linear-gradient" && f != b"radial-gradient" && f != b"image"
                 {
                     return None;
@@ -138,12 +189,16 @@ fn nones(n: usize) -> Vec<Option<Best>> {
     v
 }
 
-/// The text of `parts` for element `e`.
-fn text(dom: &Dom, e: usize, parts: &[Part]) -> Vec<u8> {
+/// The text of `parts` for a pseudo-element of element `e`, the counters as `c` has them.
+fn text(dom: &Dom, e: usize, parts: &[Part], c: &mut Counters) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for p in parts {
         match p {
             Part::Text(s) => out.extend_from_slice(s.as_slice()),
+            Part::Counter(name, style) => c.counter(name.as_slice(), style.as_slice(), e, &mut out),
+            Part::Counters(name, sep, style) => {
+                c.counters(name.as_slice(), sep.as_slice(), style.as_slice(), e, &mut out)
+            }
             Part::Attr(name) => {
                 if let Some(el) = dom.element(e) {
                     for a in el.attrs.as_slice() {
@@ -174,6 +229,76 @@ fn mark(marked: &[bool], values: &[(bool, Option<Vec<Part>>)], specificity: usiz
     }
 }
 
+/// The winning value of one counter property of one element or pseudo-element.
+#[derive(Clone, Drop)]
+struct ListBest {
+    rank: usize,
+    value: Vec<(Vec<u8>, i64)>,
+}
+
+/// The counter properties, in the order they apply, with the amount a name alone gets.
+const COUNTER_PROPS: [&[u8]; 3] = [b"counter-reset", b"counter-increment", b"counter-set"];
+const COUNTER_DEFAULTS: [i64; 3] = [0, 1, 0];
+
+/// The counter declarations of a list: (property, important, value).
+fn counter_values(decls: &[crate::parse::Decl]) -> Vec<(usize, bool, Vec<(Vec<u8>, i64)>)> {
+    let mut out: Vec<(usize, bool, Vec<(Vec<u8>, i64)>)> = Vec::new();
+    for d in decls {
+        let name = lower(d.name.as_slice());
+        for k in 0..3 {
+            if name.as_slice() == COUNTER_PROPS[k] {
+                if let Some(v) = list(d.value.as_slice(), COUNTER_DEFAULTS[k]) {
+                    out.push((k, d.important, v));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Offers counter declarations of specificity `specificity` to `target` (0 the element, 1 its
+/// `::before`, 2 its `::after`) of the `marked` elements.
+fn mark_counters(marked: &[bool], values: &[(usize, bool, Vec<(Vec<u8>, i64)>)], specificity: usize, target: usize, slots: &mut Vec<Option<ListBest>>) {
+    for e in 0..marked.len() {
+        if marked[e] {
+            for (prop, important, v) in values {
+                offer_list(slots, e, target, *prop, rank(*important, specificity), v.clone());
+            }
+        }
+    }
+}
+
+fn offer_list(slots: &mut Vec<Option<ListBest>>, e: usize, target: usize, prop: usize, r: usize, value: Vec<(Vec<u8>, i64)>) {
+    let at = e.saturating_mul(9).saturating_add(target.min(2) * 3).saturating_add(prop.min(2));
+    if let Some(slot) = slots.get_mut(at) {
+        let wins = match slot {
+            Some(b) => r >= b.rank,
+            None => true,
+        };
+        if wins {
+            *slot = Some(ListBest { rank: r, value });
+        }
+    }
+}
+
+/// What `target` of element `e` does to the counters, as the cascade decided.
+fn changes(slots: &[Option<ListBest>], e: usize, target: usize) -> Changes {
+    let mut ch = no_changes();
+    let base = e.saturating_mul(9).saturating_add(target.min(2) * 3);
+    for prop in 0..3 {
+        if let Some(Some(b)) = slots.get(base.saturating_add(prop)) {
+            if prop == 0 {
+                ch.reset = b.value.clone();
+            } else if prop == 1 {
+                ch.increment = b.value.clone();
+            } else {
+                ch.set = b.value.clone();
+            }
+        }
+    }
+    ch
+}
+
 /// Adds the stand-ins for the `::before` and `::after` pseudo-elements that the author style
 /// sheets `sheets` (with `@media` on `screen`) give content, under `root`. Existing nodes keep
 /// their indices; the stand-ins and their text come after them.
@@ -182,6 +307,12 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
     let t: Tree = tree(dom, root);
     let mut before = nones(n);
     let mut after = nones(n);
+    let mut lists: Vec<Option<ListBest>> = Vec::new();
+    let mut slot: usize = 0;
+    while slot < n.saturating_mul(9) {
+        lists.push(None);
+        slot += 1;
+    }
     for css in sheets {
         for rule in stylesheet_on(css.as_slice(), screen) {
             let mut values: Vec<(bool, Option<Vec<Part>>)> = Vec::new();
@@ -192,14 +323,15 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
                     }
                 }
             }
-            if values.len() == 0 {
+            let counts = counter_values(rule.decls.as_slice());
+            if values.len() == 0 && counts.len() == 0 {
                 continue;
             }
             let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
                 continue
             };
             for sel in selectors.as_slice() {
-                if sel.pseudo == 0 {
+                if sel.pseudo == 0 && counts.len() == 0 {
                     continue;
                 }
                 // The elements, by the selector without its pseudo-element.
@@ -210,20 +342,91 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
                     pseudo: 0,
                 };
                 let marked = select(dom, &t, &plain);
-                if sel.pseudo == BEFORE {
+                if sel.pseudo == 0 {
+                    mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, 0, &mut lists);
+                } else if sel.pseudo == BEFORE {
                     mark(marked.as_slice(), values.as_slice(), sel.specificity, &mut before);
+                    mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, 1, &mut lists);
                 } else {
                     mark(marked.as_slice(), values.as_slice(), sel.specificity, &mut after);
+                    mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, 2, &mut lists);
                 }
             }
+        }
+    }
+    // The elements in tree order, with their parents; `style` attributes' counter declarations,
+    // which outrank every selector.
+    let mut order: Vec<usize> = Vec::new();
+    let mut parents: Vec<usize> = Vec::new();
+    for &e in t.order.as_slice() {
+        if dom.element(e).is_some() {
+            order.push(e);
+            parents.push(match dom.parent(e) {
+                Some(p) => if dom.element(p).is_some() { p } else { ALL },
+                None => ALL,
+            });
+            if let Some(css) = dom.attribute(e, b"style") {
+                let decls = style_attribute(css);
+                for (prop, important, v) in counter_values(decls.as_slice()).as_slice() {
+                    offer_list(&mut lists, e, 0, *prop, rank(*important, LEVEL - 1), v.clone());
+                }
+            }
+        }
+    }
+    // The walk: each element's changes, then its `::before`'s and its text; its `::after`'s once
+    // its descendants are done.
+    let mut c = Counters::new(n, order.as_slice(), parents.as_slice());
+    let mut before_text: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut after_text: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut f: usize = 0;
+    while f < n {
+        before_text.push(None);
+        after_text.push(None);
+        f += 1;
+    }
+    let mut pending: Vec<usize> = Vec::new();
+    for i in 0..order.len().saturating_add(1) {
+        let x = match order.get(i) {
+            Some(&x) => x,
+            None => ALL,
+        };
+        while pending.len() > 0 {
+            let p = pending[pending.len() - 1];
+            if x != ALL && c.inside(x, p) {
+                break;
+            }
+            pending.pop();
+            if let Some(Some(Best { value: Some(parts), .. })) = after.get(p) {
+                c.enter(p);
+                c.apply(p, &changes(lists.as_slice(), p, 2));
+                let words = text(dom, p, parts.as_slice(), &mut c);
+                if p < after_text.len() {
+                    after_text[p] = Some(words);
+                }
+            }
+        }
+        if x == ALL {
+            break;
+        }
+        c.enter(x);
+        c.apply(parents.get(i).copied().unwrap_or(ALL), &changes(lists.as_slice(), x, 0));
+        if let Some(Some(Best { value: Some(parts), .. })) = before.get(x) {
+            c.apply(x, &changes(lists.as_slice(), x, 1));
+            let words = text(dom, x, parts.as_slice(), &mut c);
+            if x < before_text.len() {
+                before_text[x] = Some(words);
+            }
+        }
+        if let Some(Some(Best { value: Some(_), .. })) = after.get(x) {
+            pending.push(x);
         }
     }
     let mut e: usize = 0;
     while e < n {
         for kind in [BEFORE, AFTER] {
-            let slot = if kind == BEFORE { before.get(e) } else { after.get(e) };
-            if let Some(Some(Best { value: Some(parts), .. })) = slot {
-                let words = text(dom, e, parts.as_slice());
+            let slot = if kind == BEFORE { before_text.get(e) } else { after_text.get(e) };
+            if let Some(Some(words)) = slot {
+                let words = words.clone();
                 let name: &[u8] = if kind == BEFORE { b"::before" } else { b"::after" };
                 let g = dom.add(Data::Element(Element {
                     ns: Ns::Html,

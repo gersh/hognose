@@ -1,0 +1,358 @@
+//! CSS counters (CSS Lists 3 §4): `counter-reset`, `counter-increment` and `counter-set`, and
+//! the values `counter()` and `counters()` give in generated content.
+//!
+//! `Counters` keeps the counters in scope while the elements are visited in tree order. A
+//! counter made on an element (by `counter-reset`, or by an increment, a set or a use with no
+//! counter of that name in scope) belongs to the element's parent: it is seen by the element,
+//! its descendants and its following siblings with theirs, and a later sibling's reset replaces
+//! it. One made on a `::before` or `::after` belongs to its element. Values saturate at
+//! ±1,000,000,000.
+//!
+//! Not here: the implicit `list-item` counter (list markers count their own items), and
+//! elements with `display: none`, which still count.
+
+use crate::parse::lower;
+use crate::syntax::Tok;
+
+/// The scope of a counter made on an element with no parent element: the whole document.
+pub const ALL: usize = usize::MAX;
+
+const LIMIT: i64 = 1_000_000_000;
+
+/// A counter in scope: its name, value and the element it belongs to (or `ALL`).
+#[derive(Clone, Drop)]
+struct Counter {
+    name: Vec<u8>,
+    value: i64,
+    owner: usize,
+}
+
+/// What one element or pseudo-element does to the counters: the names it resets, increments
+/// and sets, with the amounts.
+#[derive(Clone, Drop)]
+pub struct Changes {
+    pub reset: Vec<(Vec<u8>, i64)>,
+    pub increment: Vec<(Vec<u8>, i64)>,
+    pub set: Vec<(Vec<u8>, i64)>,
+}
+
+pub fn no_changes() -> Changes {
+    Changes { reset: Vec::new(), increment: Vec::new(), set: Vec::new() }
+}
+
+/// An integer token's value, clamped to the limit; `None` for a number that is not an integer.
+fn integer(text: &[u8]) -> Option<i64> {
+    let mut k: usize = 0;
+    let mut negative = false;
+    if let Some(&c) = text.first() {
+        if c == b'-' || c == b'+' {
+            negative = c == b'-';
+            k = 1;
+        }
+    }
+    if k >= text.len() {
+        return None;
+    }
+    let mut n: i64 = 0;
+    while k < text.len() {
+        let c = text[k];
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add((c - b'0') as i64).min(LIMIT);
+        k += 1;
+    }
+    Some(if negative { 0i64.saturating_sub(n) } else { n })
+}
+
+/// A `counter-reset`, `counter-increment` or `counter-set` value: names, each with an optional
+/// integer (`default` without one); `none` is the empty list. `None` if invalid.
+pub fn list(v: &[Tok], default: i64) -> Option<Vec<(Vec<u8>, i64)>> {
+    let mut out: Vec<(Vec<u8>, i64)> = Vec::new();
+    let mut none = false;
+    let mut k: usize = 0;
+    while k < v.len() {
+        match &v[k] {
+            Tok::Whitespace => {}
+            Tok::Ident(w) => {
+                let w = lower(w.as_slice());
+                let s = w.as_slice();
+                if s == b"none" {
+                    none = true;
+                } else if s == b"inherit" || s == b"initial" || s == b"unset" || s == b"revert" || s == b"default" {
+                    return None;
+                } else {
+                    out.push((w.clone(), default));
+                }
+            }
+            Tok::Number(n) => {
+                let x = integer(n.as_slice())?;
+                let at = out.len();
+                if at == 0 {
+                    return None;
+                }
+                if let Some(last) = out.get_mut(at - 1) {
+                    last.1 = x;
+                }
+            }
+            _ => return None,
+        }
+        k += 1;
+    }
+    if none && out.len() > 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// The counters in scope at one point of a walk in tree order.
+#[derive(Drop)]
+pub struct Counters {
+    stack: Vec<Counter>,
+    /// Each node's place in tree order, and the place of the last node in its subtree.
+    pos: Vec<usize>,
+    end: Vec<usize>,
+}
+
+impl Counters {
+    /// For a walk over `order`, the nodes of a document of `n` nodes in tree order, with
+    /// `parents[i]` the parent of `order[i]` (or `ALL`).
+    pub fn new(n: usize, order: &[usize], parents: &[usize]) -> Counters {
+        let mut pos: Vec<usize> = Vec::new();
+        let mut end: Vec<usize> = Vec::new();
+        let mut i: usize = 0;
+        while i < n {
+            pos.push(ALL);
+            end.push(0);
+            i += 1;
+        }
+        for j in 0..order.len() {
+            let i = j;
+            if let Some(&x) = order.get(i) {
+                if x < pos.len() && x < end.len() {
+                    pos[x] = i;
+                    end[x] = i;
+                }
+            }
+        }
+        // Each subtree's end, from the last node back: a node's descendants come after it.
+        for k in 0..order.len() {
+            let i = order.len() - 1 - k;
+            if let (Some(&x), Some(&p)) = (order.get(i), parents.get(i)) {
+                if x < end.len() && p < end.len() {
+                    let e = end[x];
+                    if e > end[p] {
+                        end[p] = e;
+                    }
+                }
+            }
+        }
+        Counters { stack: Vec::new(), pos, end }
+    }
+
+    /// Whether `x` is `owner` or inside it (always, for `ALL`).
+    pub fn inside(&self, x: usize, owner: usize) -> bool {
+        if owner == ALL {
+            return true;
+        }
+        match (self.pos.get(x), self.pos.get(owner), self.end.get(owner)) {
+            (Some(&a), Some(&p), Some(&e)) => p != ALL && p <= a && a <= e,
+            _ => false,
+        }
+    }
+
+    /// Keeps the counters seen at `x`: those whose owner is `x` or an ancestor of it.
+    pub fn enter(&mut self, x: usize) {
+        let mut kept: Vec<Counter> = Vec::new();
+        for c in self.stack.as_slice() {
+            if self.inside(x, c.owner) {
+                kept.push(c.clone());
+            }
+        }
+        self.stack = kept;
+    }
+
+    /// The innermost counter named `name`, making one of 0 for `owner` if there is none.
+    fn find(&mut self, name: &[u8], owner: usize) -> usize {
+        let mut k = self.stack.len();
+        while k > 0 {
+            k -= 1;
+            if let Some(c) = self.stack.get(k) {
+                if c.name.as_slice() == name {
+                    return k;
+                }
+            }
+        }
+        self.stack.push(Counter { name: name.to_vec(), value: 0, owner });
+        self.stack.len() - 1
+    }
+
+    /// Applies an element's (or pseudo-element's) changes, its new counters owned by `owner`:
+    /// the resets, then the increments, then the sets.
+    pub fn apply(&mut self, owner: usize, ch: &Changes) {
+        for (name, v) in ch.reset.as_slice() {
+            // A reset replaces the counter of that name a preceding sibling made.
+            let mut k = self.stack.len();
+            while k > 0 {
+                k -= 1;
+                let same = match self.stack.get(k) {
+                    Some(c) => c.owner == owner && c.name.as_slice() == name.as_slice(),
+                    None => false,
+                };
+                if same {
+                    self.stack.remove(k);
+                    break;
+                }
+            }
+            self.stack.push(Counter { name: name.clone(), value: *v, owner });
+        }
+        for (name, v) in ch.increment.as_slice() {
+            let k = self.find(name.as_slice(), owner);
+            if let Some(c) = self.stack.get_mut(k) {
+                c.value = c.value.saturating_add(*v).max(0 - LIMIT).min(LIMIT);
+            }
+        }
+        for (name, v) in ch.set.as_slice() {
+            let k = self.find(name.as_slice(), owner);
+            if let Some(c) = self.stack.get_mut(k) {
+                c.value = *v;
+            }
+        }
+    }
+
+    /// `counter(name, style)` for a pseudo-element of `owner`.
+    pub fn counter(&mut self, name: &[u8], style: &[u8], owner: usize, out: &mut Vec<u8>) {
+        let k = self.find(name, owner);
+        if let Some(c) = self.stack.get(k) {
+            format(c.value, style, out);
+        }
+    }
+
+    /// `counters(name, separator, style)` for a pseudo-element of `owner`: every counter of
+    /// that name in scope, outermost first.
+    pub fn counters(&mut self, name: &[u8], sep: &[u8], style: &[u8], owner: usize, out: &mut Vec<u8>) {
+        let _ = self.find(name, owner);
+        let mut first = true;
+        for c in self.stack.as_slice() {
+            if c.name.as_slice() == name {
+                if !first {
+                    out.extend_from_slice(sep);
+                }
+                format(c.value, style, out);
+                first = false;
+            }
+        }
+    }
+}
+
+fn decimal(n: i64, out: &mut Vec<u8>) {
+    if n < 0 {
+        out.push(b'-');
+    }
+    let m = if n < 0 { 0i64.saturating_sub(n) } else { n };
+    crate::dump::push_number(out, m.max(0).min(LIMIT) as usize);
+}
+
+/// `n` (≥ 1) in letters: a..z, aa..
+fn alphabetic(n: i64, upper: bool, out: &mut Vec<u8>) {
+    let mut v: i64 = n.min(LIMIT);
+    let mut letters: Vec<u8> = Vec::new();
+    let mut budget: usize = 16;
+    while budget > 0 && v > 0 {
+        budget -= 1;
+        v -= 1;
+        let c = (v % 26) as u8;
+        letters.push(if upper { b'A' + c } else { b'a' + c });
+        v /= 26;
+    }
+    while letters.len() > 0 {
+        if let Some(c) = letters.pop() {
+            out.push(c);
+        }
+    }
+}
+
+/// The `k`th Roman numeral from the largest (of 13): its value and its letters.
+fn numeral(k: usize, upper: bool) -> (i64, &'static [u8]) {
+    match (k, upper) {
+        (0, false) => (1000, b"m"),
+        (1, false) => (900, b"cm"),
+        (2, false) => (500, b"d"),
+        (3, false) => (400, b"cd"),
+        (4, false) => (100, b"c"),
+        (5, false) => (90, b"xc"),
+        (6, false) => (50, b"l"),
+        (7, false) => (40, b"xl"),
+        (8, false) => (10, b"x"),
+        (9, false) => (9, b"ix"),
+        (10, false) => (5, b"v"),
+        (11, false) => (4, b"iv"),
+        (_, false) => (1, b"i"),
+        (0, true) => (1000, b"M"),
+        (1, true) => (900, b"CM"),
+        (2, true) => (500, b"D"),
+        (3, true) => (400, b"CD"),
+        (4, true) => (100, b"C"),
+        (5, true) => (90, b"XC"),
+        (6, true) => (50, b"L"),
+        (7, true) => (40, b"XL"),
+        (8, true) => (10, b"X"),
+        (9, true) => (9, b"IX"),
+        (10, true) => (5, b"V"),
+        (11, true) => (4, b"IV"),
+        (_, true) => (1, b"I"),
+    }
+}
+
+/// `n` (1 to 3999) in Roman numerals.
+fn roman(n: i64, upper: bool, out: &mut Vec<u8>) {
+    let mut v = n;
+    let mut k: usize = 0;
+    let mut budget: usize = 64;
+    while budget > 0 && k < 13 {
+        budget -= 1;
+        let (value, letters) = numeral(k, upper);
+        if v >= value && value > 0 {
+            out.extend_from_slice(letters);
+            v -= value;
+        } else {
+            k += 1;
+        }
+    }
+}
+
+/// Counter value `n` in counter style `style` (CSS Counter Styles 3's predefined ones; an
+/// unknown style is `decimal`, and a value outside a style's range falls back to it).
+pub fn format(n: i64, style: &[u8], out: &mut Vec<u8>) {
+    match style {
+        b"none" => {}
+        b"disc" => out.extend_from_slice(&[0xe2, 0x80, 0xa2]),
+        b"circle" => out.extend_from_slice(&[0xe2, 0x97, 0xa6]),
+        b"square" => out.extend_from_slice(&[0xe2, 0x96, 0xaa]),
+        b"decimal-leading-zero" => {
+            if n >= 0 && n < 10 {
+                out.push(b'0');
+            } else if n < 0 && n > -10 {
+                out.extend_from_slice(b"-0");
+                decimal(0 - n, out);
+                return;
+            }
+            decimal(n, out);
+        }
+        b"lower-alpha" | b"lower-latin" | b"upper-alpha" | b"upper-latin" => {
+            if n >= 1 {
+                alphabetic(n, style == b"upper-alpha" || style == b"upper-latin", out);
+            } else {
+                decimal(n, out);
+            }
+        }
+        b"lower-roman" | b"upper-roman" => {
+            if n >= 1 && n <= 3999 {
+                roman(n, style == b"upper-roman", out);
+            } else {
+                decimal(n, out);
+            }
+        }
+        _ => decimal(n, out),
+    }
+}

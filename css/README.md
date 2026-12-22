@@ -178,9 +178,19 @@ selector, and termination is plain loop counting.
   first or last child, with the text. Selectors match a stand-in only through its
   pseudo-element, and aren't otherwise aware of it (it isn't a sibling or a child to them), so
   both cascades style it as the pseudo-element, inheriting from its element, and layout treats
-  it as any element. `content` takes strings, `attr()` and the quotes; counters and images in
-  it give nothing, and quotes don't nest (always curly double quotes). The text browser doesn't
-  show generated content.
+  it as any element. `content` takes strings, `attr()`, `counter()`, `counters()` and the
+  quotes; images in it give nothing, `var()` in it makes it invalid, and quotes don't nest
+  (always curly double quotes). The text browser doesn't show generated content.
+- **Counters** (`counters.rt`, CSS Lists 3 §4): `counter-reset`, `counter-increment` and
+  `counter-set`, from style sheets and `style` attributes, on elements and on `::before` and
+  `::after`, applied in tree order (an element's, then its `::before`'s, its descendants', its
+  `::after`'s). A counter belongs to its element's parent: it is seen by the element, its
+  descendants and its following siblings, and a sibling's reset replaces it. `counters()`
+  joins the nested ones, outermost first. Styles: `decimal`, `decimal-leading-zero`,
+  `lower-`/`upper-alpha` and `-latin`, `lower-`/`upper-roman`, `disc`, `circle`, `square`,
+  `none`; others count as `decimal`, as do values outside a style's range. Values stop at
+  ±10⁹. Not done: the implicit `list-item` counter, and elements with `display: none` still
+  count. Tested in `tests/boxes/counters.html`, boxes and pixels against Chromium.
   - Type selectors on SVG and MathML elements are compared ignoring case.
   - Quirks mode's case-insensitive classes and ids aren't implemented.
 - **Rules:**

@@ -20,6 +20,9 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **CSS counters.** `counter-reset`, `counter-increment`, `counter-set`, `counter()` and
+  `counters()` with the usual counter styles, so numbered headings, nested outline numbers and
+  Wikipedia's reference back-links (a b c) appear as in Chromium.
 - **Collapsed table borders.** `border-collapse: collapse` shares borders between a table and
   its cells, half each, with no spacing; Wikipedia's tables are drawn with single lines and the
   right size. Wikipedia's article 29.3% -> 42.6% of boxes.
