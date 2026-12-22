@@ -184,7 +184,8 @@ def check_rendering(binary, path, data, tt, count, rng, verbose):
 
 
 def main():
-    paths = [a for a in sys.argv[1:] if a.endswith((".ttf", ".otf"))]
+    # A collection (.ttc) is read as its first font, by us and by both references.
+    paths = [a for a in sys.argv[1:] if a.endswith((".ttf", ".otf", ".ttc"))]
     binary = arg("--binary", BINARY)
     count = int(arg("--glyphs", "200"))
     verbose = "-v" in sys.argv
@@ -192,7 +193,7 @@ def main():
     ok = True
     for path in paths:
         data = open(path, "rb").read()
-        tt = TTFont(path)
+        tt = TTFont(path, fontNumber=0) if path.endswith(".ttc") else TTFont(path)
         refused = dump(binary, ["metrics"], data).decode()
         if refused.startswith("error"):
             # Only a font without TrueType outlines may be refused.

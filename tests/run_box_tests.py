@@ -20,6 +20,11 @@ FACES = ['DejaVuSans.ttf', 'DejaVuSans-Bold.ttf', 'DejaVuSerif.ttf', 'DejaVuSeri
 FONTS = [open(os.path.join(ROOT, 'third_party/dejavu', f), 'rb').read() for f in FACES]
 # The fallbacks, for characters the faces lack, as Chromium finds them installed.
 FONTS += [open(os.path.join(ROOT, 'third_party/freefont', f), 'rb').read() for f in ['FreeSans.ttf', 'FreeSerif.ttf']]
+# WenQuanYi Zen Hei (Chinese, Japanese, Korean) isn't vendored: it is used where it is installed,
+# as it is beside Chromium on the test machine.
+WQY = '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'
+if os.path.isfile(WQY):
+    FONTS.append(open(WQY, 'rb').read())
 SIZES = [(800, 600), (360, 640)]
 
 

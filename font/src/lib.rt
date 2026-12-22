@@ -88,14 +88,14 @@ pub fn u32_at(d: &[u8], i: usize) -> u64
 }
 
 /// The table `tag`'s offset and length, if it is there and inside the file.
-fn table(d: &[u8], tag: &[u8]) -> Option<(u32, u32)> {
-    let n = u16_at(d, 4) as usize;
+fn table(d: &[u8], dir: usize, tag: &[u8]) -> Option<(u32, u32)> {
+    let n = u16_at(d, dir.saturating_add(4)) as usize;
     let mut i: usize = 0;
     while i < n {
-        let r = 12 + 16 * i;
-        if byte(d, r) == byte(tag, 0) && byte(d, r + 1) == byte(tag, 1) && byte(d, r + 2) == byte(tag, 2) && byte(d, r + 3) == byte(tag, 3) {
-            let off = u32_at(d, r + 8);
-            let len = u32_at(d, r + 12);
+        let r = dir.saturating_add(12 + 16 * i);
+        if byte(d, r) == byte(tag, 0) && byte(d, r.saturating_add(1)) == byte(tag, 1) && byte(d, r.saturating_add(2)) == byte(tag, 2) && byte(d, r.saturating_add(3)) == byte(tag, 3) {
+            let off = u32_at(d, r.saturating_add(8));
+            let len = u32_at(d, r.saturating_add(12));
             if off <= d.len() as u64 && len <= d.len() as u64 - off {
                 return Some((off as u32, len as u32));
             }
@@ -109,30 +109,41 @@ fn table(d: &[u8], tag: &[u8]) -> Option<(u32, u32)> {
 /// Reads a font's tables.
 pub fn parse(data: Vec<u8>) -> Result<Font, Error> {
     let d = data.as_slice();
-    let version = u32_at(d, 0);
-    if version == 0x4f54_544f || version == 0x7474_6366 {
-        // `OTTO` (CFF outlines) or `ttcf` (a collection).
+    // A collection (`ttcf`) is read as its first font: its table directory is where the
+    // collection's header says, and its tables' offsets are from the start of the file too.
+    let dir = if u32_at(d, 0) == 0x7474_6366 && u32_at(d, 8) >= 1 {
+        let at = u32_at(d, 12);
+        if at >= d.len() as u64 {
+            return Err(Error::Invalid);
+        }
+        at as usize
+    } else {
+        0
+    };
+    let version = u32_at(d, dir);
+    if version == 0x4f54_544f {
+        // `OTTO`: CFF outlines.
         return Err(Error::Unsupported);
     }
     if version != 0x0001_0000 && version != 0x7472_7565 {
         return Err(Error::Invalid);
     }
-    let Some((head, head_len)) = table(d, b"head") else {
+    let Some((head, head_len)) = table(d, dir, b"head") else {
         return Err(Error::Invalid)
     };
-    let Some((maxp, _)) = table(d, b"maxp") else {
+    let Some((maxp, _)) = table(d, dir, b"maxp") else {
         return Err(Error::Invalid)
     };
-    let Some((hhea, hhea_len)) = table(d, b"hhea") else {
+    let Some((hhea, hhea_len)) = table(d, dir, b"hhea") else {
         return Err(Error::Invalid)
     };
-    let Some((hmtx, hmtx_len)) = table(d, b"hmtx") else {
+    let Some((hmtx, hmtx_len)) = table(d, dir, b"hmtx") else {
         return Err(Error::Invalid)
     };
-    let Some((loca, loca_len)) = table(d, b"loca") else {
+    let Some((loca, loca_len)) = table(d, dir, b"loca") else {
         return Err(Error::Unsupported)
     };
-    let Some((glyf, glyf_len)) = table(d, b"glyf") else {
+    let Some((glyf, glyf_len)) = table(d, dir, b"glyf") else {
         return Err(Error::Unsupported)
     };
     if head_len < 54 || hhea_len < 36 {
@@ -146,14 +157,14 @@ pub fn parse(data: Vec<u8>) -> Result<Font, Error> {
     let long_loca = i16_at(d, head + 50) == 1;
     let glyphs = u16_at(d, maxp + 4) as usize;
     let metrics_count = u16_at(d, hhea + 34);
-    let (cmap, cmap_format) = choose_cmap(d);
-    let (kern_pairs, kern_count) = kern_table(d);
-    let average_width = match table(d, b"OS/2") {
+    let (cmap, cmap_format) = choose_cmap(d, dir);
+    let (kern_pairs, kern_count) = kern_table(d, dir);
+    let average_width = match table(d, dir, b"OS/2") {
         Some((os2, len)) if len >= 4 => i16_at(d, (os2 as usize).saturating_add(2)),
         _ => 0,
     };
     let bbox_width = i16_at(d, head + 40).saturating_sub(i16_at(d, head + 36));
-    let (ascender, descender, line_gap) = match table(d, b"OS/2") {
+    let (ascender, descender, line_gap) = match table(d, dir, b"OS/2") {
         Some((os2, len)) if len >= 74 && u16_at(d, (os2 as usize).saturating_add(62)) & 0x80 != 0 => {
             let o = os2 as usize;
             (i16_at(d, o.saturating_add(68)), i16_at(d, o.saturating_add(70)), i16_at(d, o.saturating_add(72)))
@@ -186,8 +197,8 @@ pub fn parse(data: Vec<u8>) -> Result<Font, Error> {
 
 /// The best Unicode `cmap` subtable: full Unicode (format 12) first, then the BMP (format 4),
 /// then anything else readable. Its offset and format, or format 0 with no table... (0, 0).
-fn choose_cmap(d: &[u8]) -> (u32, u32) {
-    let Some((cmap, len)) = table(d, b"cmap") else {
+fn choose_cmap(d: &[u8], dir: usize) -> (u32, u32) {
+    let Some((cmap, len)) = table(d, dir, b"cmap") else {
         return (0, 0)
     };
     let (cmap, len) = (cmap as usize, len as usize);
@@ -230,8 +241,8 @@ fn choose_cmap(d: &[u8]) -> (u32, u32) {
 
 /// The pairs of the font's first horizontal format 0 `kern` subtable: where they start and how
 /// many there are (both 0 if there is none).
-fn kern_table(d: &[u8]) -> (u32, u32) {
-    let Some((kern, len)) = table(d, b"kern") else {
+fn kern_table(d: &[u8], dir: usize) -> (u32, u32) {
+    let Some((kern, len)) = table(d, dir, b"kern") else {
         return (0, 0)
     };
     let (kern, len) = (kern as usize, len as usize);

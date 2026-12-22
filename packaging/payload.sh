@@ -12,6 +12,12 @@ cp "$root/jsdom/engine/engine.wasm" "$stage/usr/local/share/hognose/"
 cp "$root"/third_party/dejavu/*.ttf "$root/third_party/dejavu/LICENSE" "$stage/usr/local/share/hognose/fonts/"
 cp "$root"/third_party/freefont/*.ttf "$stage/usr/local/share/hognose/fonts/"
 cp "$root/third_party/freefont/LICENSE" "$stage/usr/local/share/hognose/fonts/LICENSE.freefont"
+# WenQuanYi Zen Hei (CJK) where it is installed (Debian and Ubuntu: fonts-wqy-zenhei).
+wqy=/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc
+if [ -f "$wqy" ]; then
+  cp "$wqy" "$stage/usr/local/share/hognose/fonts/"
+  cp /usr/share/doc/fonts-wqy-zenhei/copyright "$stage/usr/local/share/hognose/fonts/LICENSE.wqy-zenhei"
+fi
 chmod 755 "$stage"/usr/local/bin/*
 git -C "$root" rev-parse HEAD > "$stage/usr/local/share/hognose/commit"
 tar -C "$stage" --owner=0 --group=0 -czf "$out" usr

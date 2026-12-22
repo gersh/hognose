@@ -287,6 +287,20 @@ BUGS = [
      "                            depth = depth.saturating_sub(1);",
      "                            depth -= 1;",
      "//css"),
+    ("a word is cut where a line may break at an offset that may be past its end",
+     "boxes/src/build.rt",
+     """                if from < to && to <= word.len() {""",
+     """                if from < to {""",
+     "//boxes"),
+    ("the search for line breaks in a word steps to the next character without moving on",
+     "boxes/src/text.rt",
+     """        before_prev = prev;
+        prev = c;
+        i = next.max(i + 1);""",
+     """        before_prev = prev;
+        prev = c;
+        i = next;""",
+     "//boxes"),
     ("an Arabic word is reversed from a piece that may not end before the last one did",
      "boxes/src/arabic.rt",
      """            let mut start = end - 1;""",
