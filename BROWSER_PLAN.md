@@ -25,14 +25,10 @@ bazel-bin/browse/browse http://example.com/
 
 On a terminal it is a pager: Enter for the next screen, a number to follow a link, `u` to go
 back, `g URL`, `/text`, `?` for the rest, `q` to quit. With output to a pipe, or `--dump`, it
-prints the page and its links. For `https:`, start the helper first (see `net/README.md`):
+prints the page and its links. `https:` goes over the proved TLS 1.3 client (see `net/README.md`):
 
 ```bash
-tools/https-helper.sh "$XDG_RUNTIME_DIR/hognose" &
-```
-
-```bash
-HOGNOSE_HELPER="$XDG_RUNTIME_DIR/hognose" bazel-bin/browse/browse https://en.wikipedia.org/wiki/Rattlesnake
+bazel-bin/browse/browse https://en.wikipedia.org/wiki/Rattlesnake
 ```
 
 ## Phases
@@ -56,7 +52,7 @@ HOGNOSE_HELPER="$XDG_RUNTIME_DIR/hognose" bazel-bin/browse/browse https://en.wik
 | `web` (B4): URLs, HTTP messages, encodings | yes | total |
 | `net` (B4): `file:`, `http:` over TCP, redirects | yes | `never_panics`: no panic. I/O can't be total, since a socket can block; timeouts and a 32 MiB cap bound it |
 | `browse` (B4) | yes | `never_panics` |
-| `https://` helper: `tools/https-helper.sh` and `curl` (B4) | **no** | a separate process; what it sends back is untrusted bytes to the verified parser |
+| `https://` helper: `tools/https-helper.sh` and `curl` (B4; replaced by `tls` in [TLS_PLAN.md](TLS_PLAN.md) T6) | **no** | a separate process; what it sent back was untrusted bytes to the verified parser |
 | `ui` (B5): the pager | yes | total |
 | Terminal I/O in `browse` (B5) | yes | `never_panics` |
 
