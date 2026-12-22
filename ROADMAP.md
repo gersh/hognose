@@ -80,7 +80,7 @@ Roughly from cheapest to hardest:
 
 **Pages don't all look right.** Simple sites are close: Hacker News, Google and the Tuck School
 site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wikipedia matches on
-85–93% and the WHATWG spec on 82%. The README's site table lists the causes. Missing CSS:
+85–94% and the WHATWG spec on 82%. The README's site table lists the causes. Missing CSS:
 
 - background images (rounded corners, linear gradients and shadows are done);
 - `:hover` and `:focus` (generated content is done);

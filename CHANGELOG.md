@@ -20,6 +20,11 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Sizing.** `width: min-content`, `max-content` and `fit-content`; `min-height` now sets a
+  flex container's room for aligning its items; `min-` and `max-` sizes of controls and images
+  under `box-sizing: border-box`; percentage heights of absolutely positioned controls.
+  Wikipedia's header and menus are now laid out as Chromium does (an article went from 3% to
+  7.5% of boxes in place, the main page from 4% to 13.5%).
 - **Generated content.** `::before` and `::after` with strings, `attr()` and quotes: icons,
   separators, badges, clearfixes and quotation marks now show.
 - **Shadows.** `box-shadow`, blurred or not, outer and inset, several to a box.
