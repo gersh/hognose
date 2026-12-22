@@ -8,11 +8,14 @@
 //! them out as it would any element. Run it on a copy of the document, for drawing: scripts must
 //! not see the stand-ins.
 //!
-//! `content` can be strings, `attr()`, `counter()`, `counters()` and the quotes (curly double
-//! quotes, not nested), each in any order. Images give nothing, and a value with anything else
-//! (`var()` among them) is invalid. Alternative text after a `/` is skipped. The counters are
-//! `counters::Counters`, with `counter-reset`, `counter-increment` and `counter-set` from the
-//! style sheets and `style` attributes, on elements and on these pseudo-elements.
+//! `content` can be strings, `attr()`, `counter()`, `counters()` and the quotes, each in any
+//! order. Images give nothing, and a value with anything else (`var()` among them) is invalid.
+//! Alternative text after a `/` is skipped. The counters are `counters::Counters`, with
+//! `counter-reset`, `counter-increment` and `counter-set` from the style sheets and `style`
+//! attributes, on elements and on these pseudo-elements. The quotes nest (§3.2): the depth goes
+//! up at each open quote and down at each close one, in document order, and `quotes` (inherited;
+//! `auto` taken as English's “ ” ‘ ’, `none`, or pairs of strings) says what each depth draws.
+//! The user agent's rules give `<q>` its quotes, below every author rule.
 
 use html::{Attribute, Data, Dom, Element, Ns, Quirks};
 use html::tags::Tag;
@@ -32,6 +35,78 @@ enum Part {
     Counter(Vec<u8>, Vec<u8>),
     /// `counters(name, separator, style)`.
     Counters(Vec<u8>, Vec<u8>, Vec<u8>),
+    /// `open-quote` (0), `close-quote` (1), `no-open-quote` (2) or `no-close-quote` (3).
+    Quote(u8),
+}
+
+/// The value a `quotes` declaration gives: the strings, the open and close quote of each depth
+/// in turn, empty for `none`, `auto`'s English quotes for `auto`; `None` if invalid.
+fn quotes_value(v: &[Tok]) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut word: Option<Vec<u8>> = None;
+    for t in v {
+        match t {
+            Tok::Whitespace => {}
+            Tok::Str(x) => {
+                if word.is_some() {
+                    return None;
+                }
+                out.push(x.clone());
+            }
+            Tok::Ident(w) => {
+                if word.is_some() || out.len() > 0 {
+                    return None;
+                }
+                word = Some(lower(w.as_slice()));
+            }
+            _ => return None,
+        }
+    }
+    match word {
+        Some(w) => {
+            if w.as_slice() == b"none" {
+                Some(Vec::new())
+            } else if w.as_slice() == b"auto" || w.as_slice() == b"initial" {
+                Some(english())
+            } else {
+                None
+            }
+        }
+        None => if out.len() > 0 && out.len() % 2 == 0 { Some(out) } else { None },
+    }
+}
+
+/// English's quotes, what `auto` gives: “ ” then ‘ ’.
+fn english() -> Vec<Vec<u8>> {
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    v.push([0xe2, 0x80, 0x9c].to_vec());
+    v.push([0xe2, 0x80, 0x9d].to_vec());
+    v.push([0xe2, 0x80, 0x98].to_vec());
+    v.push([0xe2, 0x80, 0x99].to_vec());
+    v
+}
+
+/// A quote of kind `kind` (as `Part::Quote`) at quote depth `depth`, drawn from `quotes`; moves
+/// the depth. A close quote at depth 0 draws nothing and leaves it (§3.2).
+fn quote(kind: u8, depth: &mut usize, quotes: &[Vec<u8>], out: &mut Vec<u8>) {
+    let pairs = quotes.len() / 2;
+    if kind == 0 || kind == 2 {
+        if kind == 0 && pairs > 0 {
+            let k = (*depth).min(pairs - 1);
+            if let Some(q) = quotes.get(k.saturating_mul(2)) {
+                out.extend_from_slice(q.as_slice());
+            }
+        }
+        *depth = depth.saturating_add(1);
+    } else if *depth > 0 {
+        *depth -= 1;
+        if kind == 1 && pairs > 0 {
+            let k = (*depth).min(pairs - 1);
+            if let Some(q) = quotes.get(k.saturating_mul(2).saturating_add(1)) {
+                out.extend_from_slice(q.as_slice());
+            }
+        }
+    }
 }
 
 /// The part `counter()` or `counters()` gives, from its arguments (without white space), or
@@ -82,10 +157,13 @@ fn content(v: &[Tok]) -> Option<Option<Vec<Part>>> {
                 if w == b"none" || w == b"normal" {
                     none = true;
                 } else if w == b"open-quote" {
-                    parts.push(Part::Text([0xe2, 0x80, 0x9c].to_vec()));
+                    parts.push(Part::Quote(0));
                 } else if w == b"close-quote" {
-                    parts.push(Part::Text([0xe2, 0x80, 0x9d].to_vec()));
-                } else if w == b"no-open-quote" || w == b"no-close-quote" {
+                    parts.push(Part::Quote(1));
+                } else if w == b"no-open-quote" {
+                    parts.push(Part::Quote(2));
+                } else if w == b"no-close-quote" {
+                    parts.push(Part::Quote(3));
                 } else {
                     return None;
                 }
@@ -160,12 +238,15 @@ struct Best {
 
 const LEVEL: usize = 16777217;
 
-/// The rank of a declaration: importance, then specificity (origins: the user agent has no
-/// rules for these pseudo-elements).
+/// The rank of an author declaration: importance, then specificity. The user agent's rules
+/// rank 0, below every author one.
 fn rank(important: bool, specificity: usize) -> usize {
-    let s = specificity.min(LEVEL - 1);
-    if important { LEVEL + s } else { s }
+    let s = specificity.min(LEVEL - 2);
+    if important { LEVEL + s } else { s + 1 }
 }
+
+/// The user agent's rules for generated content (HTML §15.3.6).
+const UA: &[u8] = b"q::before{content:open-quote}q::after{content:close-quote}";
 
 /// Offers declaration value `value` of rank `r` to `slot`, which keeps the highest rank, and
 /// among equal ones the last.
@@ -189,12 +270,14 @@ fn nones(n: usize) -> Vec<Option<Best>> {
     v
 }
 
-/// The text of `parts` for a pseudo-element of element `e`, the counters as `c` has them.
-fn text(dom: &Dom, e: usize, parts: &[Part], c: &mut Counters) -> Vec<u8> {
+/// The text of `parts` for a pseudo-element of element `e`, the counters as `c` has them, the
+/// quotes `quotes` at quote depth `depth`.
+fn text(dom: &Dom, e: usize, parts: &[Part], c: &mut Counters, depth: &mut usize, quotes: &[Vec<u8>]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for p in parts {
         match p {
             Part::Text(s) => out.extend_from_slice(s.as_slice()),
+            Part::Quote(k) => quote(*k, depth, quotes, &mut out),
             Part::Counter(name, style) => c.counter(name.as_slice(), style.as_slice(), e, &mut out),
             Part::Counters(name, sep, style) => {
                 c.counters(name.as_slice(), sep.as_slice(), style.as_slice(), e, &mut out)
@@ -214,18 +297,52 @@ fn text(dom: &Dom, e: usize, parts: &[Part], c: &mut Counters) -> Vec<u8> {
     out
 }
 
-/// Offers the `content` values of a rule to the pseudo-elements of the `marked` elements.
-fn mark(marked: &[bool], values: &[(bool, Option<Vec<Part>>)], specificity: usize, slots: &mut Vec<Option<Best>>) {
+/// Offers the `content` values of a rule to the pseudo-elements of the `marked` elements, the
+/// user agent's (`ua`) at rank 0.
+fn mark(marked: &[bool], values: &[(bool, Option<Vec<Part>>)], specificity: usize, ua: bool, slots: &mut Vec<Option<Best>>) {
     let mut e: usize = 0;
     while e < marked.len() {
         if marked[e] {
             for (important, v) in values {
                 if let Some(slot) = slots.get_mut(e) {
-                    offer(slot, rank(*important, specificity), v.clone());
+                    offer(slot, if ua { 0 } else { rank(*important, specificity) }, v.clone());
                 }
             }
         }
         e += 1;
+    }
+}
+
+/// Offers `quotes` values (indices in the table of values) of a rule to `target` (0 the
+/// element, 1 its `::before`, 2 its `::after`) of the `marked` elements.
+fn mark_quotes(marked: &[bool], values: &[(bool, usize)], specificity: usize, target: usize, slots: &mut Vec<Option<(usize, usize)>>) {
+    for e in 0..marked.len() {
+        if marked[e] {
+            for (important, v) in values {
+                offer_quotes(slots, e, target, rank(*important, specificity), *v);
+            }
+        }
+    }
+}
+
+fn offer_quotes(slots: &mut Vec<Option<(usize, usize)>>, e: usize, target: usize, r: usize, value: usize) {
+    let at = e.saturating_mul(3).saturating_add(target.min(2));
+    if let Some(slot) = slots.get_mut(at) {
+        let wins = match slot {
+            Some((b, _)) => r >= *b,
+            None => true,
+        };
+        if wins {
+            *slot = Some((r, value));
+        }
+    }
+}
+
+/// The `quotes` declared for `target` of element `e`, as an index in the table, if any.
+fn declared_quotes(slots: &[Option<(usize, usize)>], e: usize, target: usize) -> Option<usize> {
+    match slots.get(e.saturating_mul(3).saturating_add(target.min(2))) {
+        Some(Some((_, v))) => Some(*v),
+        _ => None,
     }
 }
 
@@ -313,25 +430,50 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
         lists.push(None);
         slot += 1;
     }
-    for css in sheets {
-        for rule in stylesheet_on(css.as_slice(), screen) {
+    // The `quotes` values met, `auto` first, and what each element and pseudo-element declares.
+    let mut table: Vec<Vec<Vec<u8>>> = Vec::new();
+    table.push(english());
+    let mut quoted: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut q: usize = 0;
+    while q < n.saturating_mul(3) {
+        quoted.push(None);
+        q += 1;
+    }
+    for s in 0..sheets.len().saturating_add(1) {
+        let ua = s == 0;
+        let css: &[u8] = if ua {
+            UA
+        } else {
+            match sheets.get(s - 1) {
+                Some(c) => c.as_slice(),
+                None => continue,
+            }
+        };
+        for rule in stylesheet_on(css, screen) {
             let mut values: Vec<(bool, Option<Vec<Part>>)> = Vec::new();
+            let mut qs: Vec<(bool, usize)> = Vec::new();
             for d in rule.decls.as_slice() {
-                if lower(d.name.as_slice()).as_slice() == b"content" {
+                let name = lower(d.name.as_slice());
+                if name.as_slice() == b"content" {
                     if let Some(v) = content(d.value.as_slice()) {
                         values.push((d.important, v));
+                    }
+                } else if name.as_slice() == b"quotes" {
+                    if let Some(v) = quotes_value(d.value.as_slice()) {
+                        qs.push((d.important, table.len()));
+                        table.push(v);
                     }
                 }
             }
             let counts = counter_values(rule.decls.as_slice());
-            if values.len() == 0 && counts.len() == 0 {
+            if values.len() == 0 && counts.len() == 0 && qs.len() == 0 {
                 continue;
             }
             let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
                 continue
             };
             for sel in selectors.as_slice() {
-                if sel.pseudo == 0 && counts.len() == 0 {
+                if sel.pseudo == 0 && counts.len() == 0 && qs.len() == 0 {
                     continue;
                 }
                 // The elements, by the selector without its pseudo-element.
@@ -342,15 +484,14 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
                     pseudo: 0,
                 };
                 let marked = select(dom, &t, &plain);
-                if sel.pseudo == 0 {
-                    mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, 0, &mut lists);
-                } else if sel.pseudo == BEFORE {
-                    mark(marked.as_slice(), values.as_slice(), sel.specificity, &mut before);
-                    mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, 1, &mut lists);
-                } else {
-                    mark(marked.as_slice(), values.as_slice(), sel.specificity, &mut after);
-                    mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, 2, &mut lists);
+                let target = if sel.pseudo == 0 { 0 } else if sel.pseudo == BEFORE { 1 } else { 2 };
+                if target == 1 {
+                    mark(marked.as_slice(), values.as_slice(), sel.specificity, ua, &mut before);
+                } else if target == 2 {
+                    mark(marked.as_slice(), values.as_slice(), sel.specificity, ua, &mut after);
                 }
+                mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, target, &mut lists);
+                mark_quotes(marked.as_slice(), qs.as_slice(), sel.specificity, target, &mut quoted);
             }
         }
     }
@@ -370,6 +511,14 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
                 for (prop, important, v) in counter_values(decls.as_slice()).as_slice() {
                     offer_list(&mut lists, e, 0, *prop, rank(*important, LEVEL - 1), v.clone());
                 }
+                for d in decls.as_slice() {
+                    if lower(d.name.as_slice()).as_slice() == b"quotes" {
+                        if let Some(v) = quotes_value(d.value.as_slice()) {
+                            offer_quotes(&mut quoted, e, 0, rank(d.important, LEVEL - 1), table.len());
+                            table.push(v);
+                        }
+                    }
+                }
             }
         }
     }
@@ -384,6 +533,14 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
         after_text.push(None);
         f += 1;
     }
+    // Each element's `quotes` (an index in the table), inherited from its parent's.
+    let mut inherited: Vec<usize> = Vec::new();
+    let mut h: usize = 0;
+    while h < n {
+        inherited.push(0);
+        h += 1;
+    }
+    let mut depth: usize = 0;
     let mut pending: Vec<usize> = Vec::new();
     for i in 0..order.len().saturating_add(1) {
         let x = match order.get(i) {
@@ -399,7 +556,11 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
             if let Some(Some(Best { value: Some(parts), .. })) = after.get(p) {
                 c.enter(p);
                 c.apply(p, &changes(lists.as_slice(), p, 2));
-                let words = text(dom, p, parts.as_slice(), &mut c);
+                let own = inherited.get(p).copied().unwrap_or(0);
+                let qi = declared_quotes(quoted.as_slice(), p, 2).unwrap_or(own);
+                let empty: Vec<Vec<u8>> = Vec::new();
+                let qv = table.get(qi).unwrap_or(&empty);
+                let words = text(dom, p, parts.as_slice(), &mut c, &mut depth, qv.as_slice());
                 if p < after_text.len() {
                     after_text[p] = Some(words);
                 }
@@ -409,10 +570,19 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
             break;
         }
         c.enter(x);
-        c.apply(parents.get(i).copied().unwrap_or(ALL), &changes(lists.as_slice(), x, 0));
+        let parent = parents.get(i).copied().unwrap_or(ALL);
+        c.apply(parent, &changes(lists.as_slice(), x, 0));
+        let from_parent = inherited.get(parent).copied().unwrap_or(0);
+        let own = declared_quotes(quoted.as_slice(), x, 0).unwrap_or(from_parent);
+        if x < inherited.len() {
+            inherited[x] = own;
+        }
         if let Some(Some(Best { value: Some(parts), .. })) = before.get(x) {
             c.apply(x, &changes(lists.as_slice(), x, 1));
-            let words = text(dom, x, parts.as_slice(), &mut c);
+            let qi = declared_quotes(quoted.as_slice(), x, 1).unwrap_or(own);
+            let empty: Vec<Vec<u8>> = Vec::new();
+            let qv = table.get(qi).unwrap_or(&empty);
+            let words = text(dom, x, parts.as_slice(), &mut c, &mut depth, qv.as_slice());
             if x < before_text.len() {
                 before_text[x] = Some(words);
             }

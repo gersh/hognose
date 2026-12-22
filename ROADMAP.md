@@ -125,8 +125,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
 - `:hover`/`:focus` once the window tracks the pointer. (Done: generated content, `::before`
   and `::after` with strings, `attr()` and quotes, every box within 1 px of Chromium's on the
   hand page and 99.9% of its pixels; Wikipedia's main page went from 4.2% to 6.2% of boxes in
-  place, and sfpw from 86.5% to 86.7%. Not yet: counters, images in `content`, and the text
-  browser.)
+  place, and sfpw from 86.5% to 86.7%. Since: counters, nested quotes with `quotes` and
+  `<q>`'s own. Not yet: images in `content`, quotes by language, and the text browser.)
 - Partial opacity, `rotate` and text drawn at a `scale`, then masks. (`scale` sizes boxes.)
 - Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder), GSUB/GPOS
   shaping (Indic), bidi, an emoji fallback, `text-decoration` styles. (Fallback to

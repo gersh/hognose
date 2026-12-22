@@ -179,8 +179,16 @@ selector, and termination is plain loop counting.
   pseudo-element, and aren't otherwise aware of it (it isn't a sibling or a child to them), so
   both cascades style it as the pseudo-element, inheriting from its element, and layout treats
   it as any element. `content` takes strings, `attr()`, `counter()`, `counters()` and the
-  quotes; images in it give nothing, `var()` in it makes it invalid, and quotes don't nest
-  (always curly double quotes). The text browser doesn't show generated content.
+  quotes; images in it give nothing and `var()` in it makes it invalid. The text browser
+  doesn't show generated content.
+- **Quotes** (CSS Generated Content 3 §3): `<q>` draws its quotes from the user agent's
+  rules (`q::before{content:open-quote}`, `q::after{content:close-quote}`), below every author
+  rule. The quotes nest: the depth goes up at each `open-quote` and `no-open-quote` and down at
+  each close one, in document order; a close quote at depth 0 draws nothing. `quotes`
+  (inherited, on elements and on the pseudo-elements, from style sheets and `style`
+  attributes) is pairs of strings, a depth past the last pair taking the last, `none`, or
+  `auto`, taken as English's “ ” ‘ ’ whatever the language. Tested in
+  `tests/boxes/quotes.html`, boxes and pixels against Chromium.
 - **Counters** (`counters.rt`, CSS Lists 3 §4): `counter-reset`, `counter-increment` and
   `counter-set`, from style sheets and `style` attributes, on elements and on `::before` and
   `::after`, applied in tree order (an element's, then its `::before`'s, its descendants', its

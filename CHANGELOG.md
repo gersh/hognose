@@ -26,6 +26,8 @@ new; the README has what is verified and how it is tested.
 - **Collapsed table borders.** `border-collapse: collapse` shares borders between a table and
   its cells, half each, with no spacing; Wikipedia's tables are drawn with single lines and the
   right size. Wikipedia's article 29.3% -> 42.6% of boxes.
+- **Quotes.** `<q>` draws its quotes, and they nest (“ ‘ ’ ”); `quotes` says which, so
+  Wikipedia's citations quote titles with straight quotes as in Chromium.
 - **Lines break where Chromium's do, to the last fraction of a pixel.** A run of text is
   measured unrounded and snapped up once at its end, as Blink does, instead of rounding each
   word down, and a line may pass its edge by one layout unit (1/64 px) as Blink's line breaker
