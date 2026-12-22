@@ -20,6 +20,9 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Kerning across inline elements.** `the <span>body</span>.` kerns the y with the period, as
+  Chromium shapes a run of one font as one across element edges that have no margin, border
+  or padding.
 - **Line breaks inside words, as Chromium's table has them.** Between ASCII characters a line
   may break before `(`, `<`, `[` and `{` after most punctuation, and after `-` and `?` before
   most letters and symbols (after `-` before a digit only following a letter or digit), also

@@ -287,6 +287,17 @@ BUGS = [
      "                            depth = depth.saturating_sub(1);",
      "                            depth -= 1;",
      "//css"),
+    ("the word kerned with the next may be one past the last piece",
+     "boxes/src/build.rt",
+     """    if at >= p.frags.len() {
+        return;
+    }
+    let g = &p.frags[at];""",
+     """    if at > p.frags.len() {
+        return;
+    }
+    let g = &p.frags[at];""",
+     "//boxes"),
     ("a line may break between the words of two texts where the run of their letters is short",
      "boxes/src/build.rt",
      """    if head <= word.len() {
