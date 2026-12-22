@@ -20,6 +20,14 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Quirks mode.** The line height quirk (a line without text of the block's own has no
+  strut, so an image alone in a cell has no gap under it) and the body filling the viewport.
+  A table cell with a set width is still as wide as its content, and columns of a set width
+  don't take a table's spare width while others can. Hacker News went from 94.4% to 99.0% of
+  boxes in place, and from 6.5% to 36.2% (79% to 95% of its picture) on a phone.
+- The site tests fail every request Chromium makes outside the snapshot at once, and load lazy
+  images as the others, so images from hosts the test machine can't reach no longer show
+  as loading in one run and failed in the next.
 - **Tables and images that fail to load.** A table's children that aren't rows go in
   anonymous rows and cells (CSS 2.1 §17.2.1); `caption-side: bottom`; a table is at least as
   wide as its captions' narrowest. An image that fails to load shows its alt text after

@@ -90,6 +90,9 @@ control with the keyboard.
   `width` and `height` attributes; without, a box of their size, or 16 pixels square. One
   limit: an image with only a `width` attribute takes it, where Chromium shows the 16-pixel
   icon.
+- Quirks mode (a page without a DOCTYPE): the line height quirk, for the block's strut and
+  for inline boxes without text of their own or vertical borders and padding, in limited
+  quirks mode too; the root element and body fill the viewport (quirks mode only).
 - Anonymous table parts: a table's children that aren't rows, row groups, columns or captions
   go in anonymous rows, each cell among them its own and each run of other content an
   anonymous cell; children of rows that aren't cells are still dropped. Captions go above or
@@ -130,7 +133,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.1% of 375,669 points agree. The points that
+hand-written pages without images and 40 random documents: 98.2% of 381,632 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -173,11 +176,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 24 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+  - 25 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
-    transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions) at
-    800 and 360 px wide: 48/48 page layouts, 1,866/1,866 elements;
+    transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
+    800 and 360 px wide: 50/50 page layouts, 1,934/1,934 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly

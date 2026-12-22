@@ -11,9 +11,13 @@ const fs = require('fs');
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
   // Pages are served from a made-up origin, with their images from the JSON.
   let current = null;
+  // Anything from elsewhere fails at once, as it does for Hognose here: otherwise an image from
+  // a host the test machine can't reach is still loading, or has failed, by chance.
+  await page.route('**/*', route => route.abort());
   await page.route('http://boxes.test/**', route => {
     const path = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
-    if (path === 'page.html') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: current.html });
+    // Lazy images start loading (and so fail) as the others do: Hognose loads every image.
+    if (path === 'page.html') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: current.html.replace(/\sloading=("lazy"|'lazy'|lazy\b)/gi, '') });
     const data = (current.images || {})[path];
     if (data === undefined) return route.fulfill({ status: 404, body: '' });
     return route.fulfill({ body: Buffer.from(data, 'base64') });

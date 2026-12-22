@@ -287,6 +287,18 @@ BUGS = [
      "                            depth = depth.saturating_sub(1);",
      "                            depth -= 1;",
      "//css"),
+    ("the quirks-mode body takes its margins off the html element's height with a subtraction that may overflow",
+     "boxes/src/block.rt",
+     """        let need = sub(inner, add(mt, mb));""",
+     """        let need = inner - (mt + mb);""",
+     "//boxes"),
+    ("a table's spare width is shared by the auto columns' widest sum, which may be 0",
+     "boxes/src/table.rt",
+     """            if auto_hi > 0 {
+                if is_fixed { max[j] } else { add(max[j], clamp(sub(avail, hi).saturating_mul(max[j]) / auto_hi)) }""",
+     """            if auto_hi >= 0 {
+                if is_fixed { max[j] } else { add(max[j], clamp(sub(avail, hi).saturating_mul(max[j]) / auto_hi)) }""",
+     "//boxes"),
     ("an anonymous table row reads children past the table's last",
      "boxes/src/build.rt",
      """    let kids = d.dom.children(t);
