@@ -1,0 +1,110 @@
+//! The TLS 1.3 key schedule (RFC 8446, section 7.1), proved to compute `spec`'s secrets.
+
+use crypto::hkdf::{expand, extract};
+use crypto::hmac::hmac;
+use crypto::sha256::sha256;
+
+ghost { use Rattle.tls.specs.Schedule as spec };
+ghost { from native.List use length };
+ghost { from Rattle.crypto.specs.Sha256 use sha256 as sha256_spec };
+
+/// HkdfLabel for a secret of l bytes.
+fn hkdf_label(l: usize, label: &[u8], ctx: &[u8]) -> Vec<u8>
+    requires { l < 65536 × length label.now < 200 × length ctx.now < 256 }
+    ensures { result ≡ spec.hkdf_label l label.now ctx.now }
+    ensures { length result < 600 }
+{
+    let mut v = Vec::new();
+    v.push((l / 256) as u8);
+    v.push((l % 256) as u8);
+    v.push((6 + label.len()) as u8);
+    v.extend_from_slice(b"tls13 ");
+    v.extend_from_slice(label);
+    v.push(ctx.len() as u8);
+    v.extend_from_slice(ctx);
+    v
+}
+
+/// HKDF-Expand-Label.
+pub fn expand_label(secret: &[u8], label: &[u8], ctx: &[u8], l: usize) -> Vec<u8>
+    requires { length secret.now < 2 ^ 40 × l ≤ 8160 × length label.now < 200 × length ctx.now < 256 }
+    ensures { result ≡ spec.expand_label secret.now label.now ctx.now l }
+{
+    expand(secret, &hkdf_label(l, label, ctx), l)
+}
+
+/// Derive-Secret, given the transcript's hash.
+pub fn derive(secret: &[u8], label: &[u8], th: &[u8]) -> Vec<u8>
+    requires { length secret.now < 2 ^ 40 × length label.now < 200 × length th.now < 256 }
+    ensures { result ≡ spec.derive secret.now label.now th.now }
+{
+    expand_label(secret, label, th, 32)
+}
+
+/// 32 zero bytes.
+fn zeros() -> Vec<u8>
+    ensures { result ≡ spec.zeros }
+{
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 {
+        v.push(0);
+        i += 1;
+    }
+    v
+}
+
+/// The Early Secret, with no PSK.
+fn early() -> [u8; 32]
+    ensures { result ≡ spec.early }
+{
+    extract(&zeros(), &zeros())
+}
+
+/// The hash of nothing.
+fn empty_hash() -> [u8; 32]
+    ensures { result ≡ sha256_spec [] }
+{
+    sha256(b"")
+}
+
+/// The Handshake Secret from the shared secret.
+pub fn handshake_secret(shared: &[u8]) -> [u8; 32]
+    requires { length shared.now < 2 ^ 40 }
+    ensures { result ≡ spec.handshake_secret shared.now }
+{
+    extract(&derive(&early(), b"derived", &empty_hash()), shared)
+}
+
+/// The Master Secret from the shared secret.
+pub fn master(shared: &[u8]) -> [u8; 32]
+    requires { length shared.now < 2 ^ 40 }
+    ensures { result ≡ spec.master shared.now }
+{
+    let hs = handshake_secret(shared);
+    extract(&derive(&hs, b"derived", &empty_hash()), &zeros())
+}
+
+/// A traffic secret's write key of n bytes.
+pub fn key(secret: &[u8], n: usize) -> Vec<u8>
+    requires { length secret.now < 2 ^ 40 × n ≤ 32 }
+    ensures { result ≡ spec.key secret.now n }
+{
+    expand_label(secret, b"key", b"", n)
+}
+
+/// A traffic secret's IV.
+pub fn iv(secret: &[u8]) -> Vec<u8>
+    requires { length secret.now < 2 ^ 40 }
+    ensures { result ≡ spec.iv secret.now }
+{
+    expand_label(secret, b"iv", b"", 12)
+}
+
+/// Finished's verify_data under a traffic secret, over the transcript's hash.
+pub fn finished(secret: &[u8], th: &[u8]) -> [u8; 32]
+    requires { length secret.now < 2 ^ 40 × length th.now < 256 }
+    ensures { result ≡ spec.finished secret.now th.now }
+{
+    hmac(&expand_label(secret, b"finished", b"", 32), th)
+}

@@ -1,0 +1,72 @@
+-- TLS 1.3 records (RFC 8446, section 5): the per-record nonce, sealing a TLSInnerPlaintext and
+-- what opening a record means. What `src/record.rt` is proved to do.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.crypto.specs.Aead as Ch
+use Rattle.crypto.specs.Gcm as G
+
+abbrev pub at : List ℕ → ℕ → ℕ
+at b i = get_or b i 0
+
+-- TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256.
+abbrev pub aes : ℕ
+aes = 4865
+
+abbrev pub chacha : ℕ
+chacha = 4867
+
+-- The key's length for a suite.
+abbrev pub key_length : ℕ → ℕ
+key_length suite = cond (eqb suite aes) 16 32
+
+-- The nonce: the IV with the 64-bit sequence number XORed into its last 8 bytes (section 5.3).
+abbrev pub nonce : List ℕ → ℕ → List ℕ
+nonce iv seq = [ at iv 0, at iv 1, at iv 2, at iv 3,
+  bit_xor (at iv 4) (seq / 72057594037927936 % 256), bit_xor (at iv 5) (seq / 281474976710656 % 256),
+  bit_xor (at iv 6) (seq / 1099511627776 % 256), bit_xor (at iv 7) (seq / 4294967296 % 256),
+  bit_xor (at iv 8) (seq / 16777216 % 256), bit_xor (at iv 9) (seq / 65536 % 256),
+  bit_xor (at iv 10) (seq / 256 % 256), bit_xor (at iv 11) (seq % 256) ]
+
+-- A record's header: application_data, legacy version 3.3, and the length.
+abbrev pub header : ℕ → List ℕ
+header n = [ 23, 3, 3, n / 256, n % 256 ]
+
+abbrev pub aead_seal : ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+aead_seal suite k n a m = cond (eqb suite aes) (G.seal (take 16 k) n a m) (Ch.seal (take 32 k) n a m)
+
+-- The record carrying content of type ty (no padding), as sequence number seq.
+abbrev pub seal : ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+seal suite k iv seq ty c =
+  header (length c + 17) ++ aead_seal suite k (nonce iv seq) (header (length c + 17)) (c ++ [ ty ])
+
+-- The last byte of the first n of b that is not zero: where TLSInnerPlaintext's padding starts.
+unfoldable pub last_nonzero : ℕ → List ℕ → Option ℕ
+last_nonzero zero _ = none
+last_nonzero (suc n) b = cond (eqb (at b n) 0) (last_nonzero n b) (some n)
+
+abbrev pub AeadOpens : ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+AeadOpens suite k n a s m = cond (eqb suite aes) (G.Opens (take 16 k) n a s m) (Ch.Opens (take 32 k) n a s m)
+
+-- The record r's header says application_data, 3.3 and r's length.
+abbrev pub header_ok : List ℕ → Bool
+header_ok r = ltb 4 (length r) && eqb (at r 0) 23 && eqb (at r 1) 3 && eqb (at r 2) 3
+  && eqb (at r 3 * 256 + at r 4 + 5) (length r)
+
+-- The TLSInnerPlaintext inner is c, then ty (not zero), then zeros.
+abbrev pub Unpads : List ℕ → ℕ → List ℕ → Type 0
+Unpads inner ty c = (last_nonzero (length inner) inner ≡ some (length c)) × (c ≡ take (length c) inner)
+  × (ty ≡ at inner (length c))
+
+-- The record r, as sequence number seq, holds content c of type ty: its header is right, its
+-- body opens under the key and the nonce with the header as additional data, and the plaintext
+-- unpads to c and ty.
+abbrev pub Opens : ℕ → List ℕ → List ℕ → ℕ → List ℕ → ℕ → List ℕ → Type 0
+Opens suite k iv seq r ty c =
+  (inner : List ℕ) × AeadOpens suite k (nonce iv seq) (take 5 r) (drop 5 r) inner
+  × (header_ok r ≡ true) × Unpads inner ty c

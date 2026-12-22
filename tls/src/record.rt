@@ -1,0 +1,133 @@
+//! TLS 1.3 records (RFC 8446, section 5), proved against `specs/Record.antt`.
+
+use crypto::aead;
+use crypto::gcm;
+
+ghost { use Rattle.tls.specs.Record as spec };
+ghost { from native.List use length };
+
+/// The suites this offers.
+pub const AES: u16 = 0x1301;
+pub const CHACHA: u16 = 0x1303;
+
+/// The largest content a record carries (section 5.1).
+pub const MAX_CONTENT: usize = 16384;
+
+/// The nonce for record seq (section 5.3).
+pub fn nonce(iv: &[u8], seq: u64) -> [u8; 12]
+    requires { length iv.now ≡ 12 }
+    ensures { result ≡ spec.nonce iv.now seq }
+{
+    [
+        iv[0], iv[1], iv[2], iv[3],
+        iv[4] ^ ((seq / 72057594037927936 % 256) as u8),
+        iv[5] ^ ((seq / 281474976710656 % 256) as u8),
+        iv[6] ^ ((seq / 1099511627776 % 256) as u8),
+        iv[7] ^ ((seq / 4294967296 % 256) as u8),
+        iv[8] ^ ((seq / 16777216 % 256) as u8),
+        iv[9] ^ ((seq / 65536 % 256) as u8),
+        iv[10] ^ ((seq / 256 % 256) as u8),
+        iv[11] ^ ((seq % 256) as u8),
+    ]
+}
+
+/// A record's header for a body of n bytes.
+fn header(n: usize) -> [u8; 5]
+    requires { n < 65536 }
+    ensures { result ≡ spec.header n }
+{
+    [23, 3, 3, (n / 256) as u8, (n % 256) as u8]
+}
+
+/// The suite's AEAD sealing m.
+fn aead_seal(suite: u16, key: &[u8], n: &[u8; 12], a: &[u8], m: &[u8]) -> Vec<u8>
+    requires { length key.now ≡ spec.key_length suite × length m.now ≤ 16385 × length a.now ≡ 5 }
+    ensures { result ≡ spec.aead_seal suite key.now n.now a.now m.now }
+{
+    if suite == AES {
+        let Some((k, _)) = key.split_first_chunk::<16>() else {
+            return Vec::new();
+        };
+        gcm::seal(k, n, a, m)
+    } else {
+        let Some((k, _)) = key.split_first_chunk::<32>() else {
+            return Vec::new();
+        };
+        aead::seal(k, n, a, m)
+    }
+}
+
+/// The record carrying c, of type ty, as sequence number seq under the suite's key and IV.
+pub fn seal(suite: u16, key: &[u8], iv: &[u8], seq: u64, ty: u8, c: &[u8]) -> Vec<u8>
+    requires { length iv.now ≡ 12 × length key.now ≡ spec.key_length suite × length c.now ≤ 16384 }
+    ensures { result ≡ spec.seal suite key.now iv.now seq ty c.now }
+{
+    let h = header(c.len() + 17);
+    let n = nonce(iv, seq);
+    let mut inner = c.to_vec();
+    inner.push(ty);
+    let mut out = h.to_vec();
+    out.extend_from_slice(&aead_seal(suite, key, &n, &h, &inner));
+    out
+}
+
+/// Where the padding of a TLSInnerPlaintext starts: its last byte that isn't zero.
+fn last_nonzero(b: &[u8]) -> Option<usize>
+    ensures { result ≡ spec.last_nonzero (length b.now) b.now }
+    ensures { (p : ℕ) → result ≡ Some p → p < length b.now }
+{
+    let mut n = b.len();
+    while n > 0 {
+        n -= 1;
+        if b[n] != 0 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// The suite's AEAD opening s.
+fn aead_open(suite: u16, key: &[u8], n: &[u8; 12], a: &[u8], s: &[u8]) -> Option<Vec<u8>>
+    requires { length key.now ≡ spec.key_length suite × length s.now ≤ 16384 + 256 × length a.now ≡ 5 }
+    ensures { (m : List ℕ) → result ≡ Some m → spec.AeadOpens suite key.now n.now a.now s.now m }
+{
+    if suite == AES {
+        let Some((k, _)) = key.split_first_chunk::<16>() else {
+            return None;
+        };
+        gcm::open(k, n, a, s)
+    } else {
+        let Some((k, _)) = key.split_first_chunk::<32>() else {
+            return None;
+        };
+        aead::open(k, n, a, s)
+    }
+}
+
+/// Whether the record r's header says application_data, 3.3 and r's length.
+fn header_ok(r: &[u8]) -> bool
+    ensures { result ≡ spec.header_ok r.now }
+{
+    r.len() > 4 && r[0] == 23 && r[1] == 3 && r[2] == 3 && (r[3] as usize) * 256 + (r[4] as usize) + 5 == r.len()
+}
+
+/// The content type and content of a TLSInnerPlaintext.
+fn unpad(inner: &[u8]) -> Option<(u8, Vec<u8>)>
+    ensures { (ty : ℕ) (c : List ℕ) → result ≡ Some (ty, c) → spec.Unpads inner.now ty c }
+{
+    let p = last_nonzero(inner)?;
+    Some((inner[p], inner[..p].to_vec()))
+}
+
+/// The content type and content of the record r, if it opens as sequence number seq.
+pub fn open(suite: u16, key: &[u8], iv: &[u8], seq: u64, r: &[u8]) -> Option<(u8, Vec<u8>)>
+    requires { length iv.now ≡ 12 × length key.now ≡ spec.key_length suite × length r.now ≤ 16384 + 256 + 5 }
+    ensures { (ty : ℕ) (c : List ℕ) → result ≡ Some (ty, c) → spec.Opens suite key.now iv.now seq r.now ty c }
+{
+    if !header_ok(r) {
+        return None;
+    }
+    let n = nonce(iv, seq);
+    let inner = aead_open(suite, key, &n, &r[..5], &r[5..])?;
+    unpad(&inner)
+}
