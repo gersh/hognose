@@ -23,6 +23,11 @@ scripts and the pages after it share it.
 
 Every response is parsed by `web::http`, which is proved total.
 
+**A cache.** The `Pool` also holds a `cache::Cache`. A `GET` whose stored response is fresh
+gets it with no request; a stale one goes out with `If-None-Match` and `If-Modified-Since`, and a
+304 answer reuses the stored body. What is stored, and for how long, is `cache`'s
+([cache/README.md](../cache/README.md)). Stored responses don't set cookies.
+
 **Compression.** Requests say `Accept-Encoding: gzip, deflate`. The body of a response with a
 `Content-Encoding` has its codings undone, the last applied first: `gzip` and `x-gzip`, and
 `deflate` (zlib or raw), by the proved `gzip` crate, to at most 32 MiB; `identity` as it is. A

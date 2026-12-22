@@ -63,6 +63,7 @@ whose build fails unless the proofs check.
 | URLs (WHATWG URL Standard) with IDNA (UTS #46, NFC, bidi, Punycode) | `web` | total | WPT: 987/987 URL cases, 2,782/2,782 IDNA cases |
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan, UTF-8, windows-1252) | `web` | total | 12,000 fuzzed responses against a Python model |
 | Networking: `http:`, `file:`, and `https:` over TLS 1.3 in Rattle (`net::https` moves records; every check is `tls`'s), with kept connections | `net` | never panics | 48 loopback cases |
+| An HTTP cache in memory (RFC 9111): freshness, `ETag` and `Last-Modified` revalidation | `cache`, `net` | total; a stored response is reused unasked only for its own URL while fresh, and a 304 only refreshes the URL's entry | 19 sessions against a logging server |
 | Content codings: `gzip` (RFC 1952: header fields, CRC-32, length) and `deflate` (zlib or raw) over the verified inflate | `gzip` | total; the decoding is the spec's, and the CRC-32 is the polynomial's | 52 cases and 2,000 fuzzed bodies against Python's zlib |
 | Cryptography for HTTPS ([TLS_PLAN.md](TLS_PLAN.md)): SHA-256, SHA-384, SHA-512, HMAC-SHA-256, HKDF, ChaCha20, Poly1305, ChaCha20-Poly1305, AES-128, AES-128-GCM, X25519, big-number arithmetic modulo n and RSASSA-PKCS1-v1_5, RSASSA-PSS and ECDSA (P-256, P-384) verification | `crypto` | total, and equal to specs written from FIPS 180-4, RFC 2104, RFC 5869, RFC 8439, FIPS 197, SP 800-38D, RFC 7748, RFC 8017 and FIPS 186-5; the AEADs' `open` gives a message only when its tag is right; `bignum::pow` gives x^e mod n; a signature `rsa::pkcs1_verify` or `rsa::pss_verify` accepts verifies by RFC 8017, and one `ecdsa::p256_verify` or `p384_verify` accepts by FIPS 186-5 | 445/445 digests of each hash agree with `hashlib`; 306/306 HMACs (RFC 4231) and 203/203 HKDF outputs (RFC 5869) with Python; ChaCha20 295/295, Poly1305 401/401 and AES-128 301/301 with the standards' vectors and `cryptography`; 1,005/1,005 seal and open checks for each AEAD, every changed message refused; Wycheproof 316/316 (ChaCha20-Poly1305), 67/67 (AES-GCM) and 518/518 (X25519); X25519 823/823 with RFC 7748, Wycheproof and `cryptography`, and RFC 7748's 1,000 iterations; 100,003/100,003 field products; x^e mod n 214/214 with Python's `pow`; RSA PKCS #1 554/554 (Wycheproof 518 and `cryptography`'s keys); RSA-PSS 799/799 (Wycheproof 763 and `cryptography`'s keys); ECDSA 622/622 (Wycheproof 542 and `cryptography`'s keys) |
 | X.509 for HTTPS ([TLS_PLAN.md](TLS_PLAN.md)): DER, certificates and their extensions, host names, signatures, path validation up to Mozilla's roots | `x509` | total, and a path that `chain::check` or `chain::validate` accepts is valid by `specs/Valid.antt`, written from RFC 5280, RFC 6125 and the Baseline Requirements: the leaf names the host, every signature verifies by the proved `crypto`, validity periods, CA, path length, key usage and key sizes hold | all 113 Mozilla roots and 82 generated certificates agree with `cryptography` field by field; host names 315/315 (RFC 6125); 55/55 generated chains; x509-limbo: 4,845/5,316 agree, no case it expects to fail accepted beyond 35 lint-level rules left out on purpose, 404 of the 436 refused for nameConstraints; 2,000 mutated certificates, no crash |
@@ -86,7 +87,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 153 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 158 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -300,8 +301,9 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 
 1. **Pages look right:** backgrounds, rounded corners, shadows, generated content, `:hover`,
    opacity and transforms, italics, web fonts, fallback fonts, `rowspan`, SVG.
-2. **Pages load quickly** without freezing the window: background loading and a cache.
-   (Connections are already kept open and reused, and responses come compressed.)
+2. **Pages load quickly** without freezing the window: background loading, and a cache on
+   disk. (Connections are already kept open, responses come compressed, and a cache in memory
+   reuses them.)
 3. **Faster JavaScript:** it runs 60–100× slower than native QuickJS today. Tune the
    interpreter, snapshot the engine, and later a verified compiler from WebAssembly.
 4. **More of the web platform for scripts:** CORS, keyboard events, `localStorage`, history,
@@ -578,6 +580,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `tokenizer/` | The verified tokenizer library: `src/` holds the code, `specs/` the definitions its contracts use, `proofs/` the loop invariants and two short hand proofs |
 | `html5tok/` | The verified CLI |
 | `cli/` | Verified stdin/stdout helpers, vendored from Rattle's `examples/zlib/cli` (Apache-2.0) |
+| `cache/` | The HTTP cache's rules and store, with its reuse proved safe |
 | `gzip/` | The `gzip` and `deflate` content codings, proved against RFC 1952 and 1950; `zdump` is its test CLI |
 | `third_party/zlib/` | Rattle's verified zlib, decompression only (Apache-2.0; its `NOTICE` and `licenses/` cover the code it derives from) |
 | `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |

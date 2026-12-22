@@ -36,6 +36,7 @@ overflow, or loop forever, on any input. There are no assumptions.
 - **`http`: HTTP/1.1 messages** (RFC 9110/9112).
   - `request(url)` builds a `GET` with `Host`, `Connection: keep-alive` and
     `Accept-Encoding: gzip, deflate` (`net` undoes the codings, with the `gzip` crate).
+    `request_conditional` adds `If-None-Match` and `If-Modified-Since`, for the cache.
   - `message_end(raw, head)` says where the response at the start of `raw` ends, once it has all
     come, and whether the connection can carry another request: after the headers for `HEAD`,
     204 and 304, after the last chunk and its trailers for chunked bodies, after

@@ -12,7 +12,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::RefPath;
 use std::time::Duration;
 use cookie::Jar;
-use web::http::{self, Response, header, is_method, message_end, parse_response, port_of, redirect, request_with};
+use web::http::{self, Response, header, is_method, message_end, parse_response, port_of, redirect, request_conditional};
 use web::url::{Url, percent_decode, path_text, serialize};
 
 pub mod https;
@@ -204,6 +204,8 @@ fn read_response<R: Read>(from: &mut R, head: bool) -> Result<(Vec<u8>, bool), F
 #[derive(Drop)]
 pub struct Pool {
     open: Vec<Kept>,
+    /// Responses kept for reuse (see `cache`).
+    pub cache: cache::Cache,
 }
 
 /// An open connection: over TLS for `https:`.
@@ -221,7 +223,7 @@ const MAX_KEPT: usize = 8;
 
 /// A pool with no connection in it.
 pub fn new_pool() -> Pool {
-    Pool { open: Vec::new() }
+    Pool { open: Vec::new(), cache: cache::new_cache() }
 }
 
 /// Takes a kept connection to the origin out of the pool, if there is one.
@@ -319,14 +321,14 @@ fn roots() -> Vec<Vec<u8>> {
 /// a new one.
 #[partial]
 #[unconfined]
-fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &[u8], pool: &mut Pool) -> Result<Vec<u8>, Failure> {
+fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &[u8], tag: &[u8], modified: &[u8], pool: &mut Pool) -> Result<Vec<u8>, Failure> {
     let secure = url.scheme.as_slice() == b"https";
     let host = match &url.host {
         Some(h) => h.clone(),
         None => Vec::new(),
     };
     let port = port_of(url);
-    let request = request_with(url, method, content_type, body, cookie);
+    let request = request_conditional(url, method, content_type, body, cookie, tag, modified);
     let head = method == b"HEAD";
     if let Some(mut k) = take(pool, secure, host.as_slice(), port) {
         if let Ok((raw, keep)) = attempt(&mut k, request.as_slice(), head) {
@@ -405,6 +407,59 @@ fn decoded(r: &Response) -> Result<Vec<u8>, Failure> {
     Ok(body)
 }
 
+/// One request, through the cache: a fresh stored response is used as it is; a stale one is
+/// revalidated, and kept if the server answers 304; any other response is stored if the cache
+/// allows. Only responses from the network set cookies.
+#[partial]
+#[unconfined]
+fn cached_send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], sending: &[u8], jar: &mut Jar, r: &cookie::Context, pool: &mut Pool) -> Result<Response, Failure> {
+    let k = cache::key(url);
+    let now = now_seconds();
+    let get = method == b"GET";
+    let mut stale: Option<usize> = None;
+    let mut tag: Vec<u8> = Vec::new();
+    let mut modified: Vec<u8> = Vec::new();
+    if get {
+        if let Some(i) = cache::find(&pool.cache, k.as_slice()) {
+            if let Some(e) = pool.cache.entries.get(i) {
+                if cache::fresh(e, k.as_slice(), now) {
+                    return Ok(cache::served(e, k.as_slice(), now));
+                }
+                let (t, m) = cache::validators(e);
+                tag = t;
+                modified = m;
+                stale = Some(i);
+            }
+        }
+    }
+    let raw = exchange(url, method, content_type, body, sending, tag.as_slice(), modified.as_slice(), pool)?;
+    let response: Response = match parse_response(raw.as_slice()) {
+        Ok(r) => r,
+        Err(e) => return Err(Failure::Http(e)),
+    };
+    for h in response.headers.as_slice() {
+        if h.name.as_slice() == b"set-cookie" {
+            let _ = cookie::store(jar, h.value.as_slice(), r);
+        }
+    }
+    if response.status == 304 {
+        if let Some(i) = stale {
+            if let Some(e) = pool.cache.entries.get_mut(i) {
+                if cache::same(e.key.as_slice(), k.as_slice()) {
+                    return Ok(cache::revalidated(e, k.as_slice(), &response, now));
+                }
+            }
+        }
+    }
+    if get {
+        cache::store(&mut pool.cache, k.as_slice(), method, &response, now);
+    } else if method != b"HEAD" {
+        // An unsafe method invalidates what is stored for its URL (RFC 9111 §4.4).
+        cache::forget(&mut pool.cache, k.as_slice());
+    }
+    Ok(response)
+}
+
 /// Fetches `url`, following up to `MAX_REDIRECTS` redirects.
 #[partial]
 #[unconfined]
@@ -443,21 +498,11 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
         };
         let safe = method.as_slice() == b"GET" || method.as_slice() == b"HEAD";
         let r = cookie::context(&current, true, same, origin.top_level && safe, now_seconds());
-        let sending = cookie::cookie_string(jar, &r);
-        let raw = if scheme == b"http" || scheme == b"https" {
-            exchange(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice(), pool)?
-        } else {
+        if scheme != b"http" && scheme != b"https" {
             return Err(Failure::Scheme(current.scheme.clone()));
-        };
-        let response: Response = match parse_response(raw.as_slice()) {
-            Ok(r) => r,
-            Err(e) => return Err(Failure::Http(e)),
-        };
-        for h in response.headers.as_slice() {
-            if h.name.as_slice() == b"set-cookie" {
-                let _ = cookie::store(jar, h.value.as_slice(), &r);
-            }
         }
+        let sending = cookie::cookie_string(jar, &r);
+        let response = cached_send(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice(), jar, &r, pool)?;
         if let Some(next) = redirect(&response, &current) {
             if redirects >= MAX_REDIRECTS {
                 return Err(Failure::Redirects);

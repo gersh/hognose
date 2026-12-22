@@ -1,0 +1,369 @@
+//! An HTTP cache in memory, as RFC 9111 describes a private (browser) cache.
+//!
+//! - **Stored:** responses to `GET` with a status that is cacheable by default (200, 203, 204,
+//!   300, 301, 308, 404, 405, 410, 414, 501), or 302 and 307 with an explicit lifetime; not with
+//!   `no-store`, a `Vary` on anything but `Accept-Encoding`, or a body cut short; and only if
+//!   fresh for some time or with a validator (`ETag`, `Last-Modified`) to revalidate with.
+//! - **Fresh for:** `max-age`, else `Expires` less `Date`, else a tenth of the time since
+//!   `Last-Modified` (at most a day), less `Age`; `no-cache` (and `Pragma: no-cache`) for none.
+//! - **Used:** a fresh entry as it is; a stale one with `If-None-Match` and `If-Modified-Since`,
+//!   kept (with the 304's headers) if the server answers 304, replaced otherwise.
+//! - **Bounded:** 512 entries, 64 MiB of bodies, 8 MiB each; the oldest go first.
+//!
+//! **Proved**, besides totality: `served`, the one function that hands back a stored response
+//! without asking the server, requires that the entry was stored for the request's URL and is
+//! still fresh at `now`; `revalidated`, which takes a 304 as leave to reuse an entry, requires that
+//! the entry is for the URL that was asked. Which responses are stored and for how long is tested.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { use Rattle.cache.specs as specs };
+
+use web::http::{Header, Response, header};
+use web::url::{Url, serialize};
+
+pub const MAX_ENTRIES: usize = 512;
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ENTRY: usize = 8 * 1024 * 1024;
+/// The longest heuristic lifetime, in seconds.
+pub const HEURISTIC_MAX: u64 = 86400;
+
+/// A stored response.
+#[derive(Clone, Drop)]
+pub struct Entry {
+    /// The URL it answers, without its fragment.
+    pub key: Vec<u8>,
+    pub response: Response,
+    /// When it was stored or last revalidated, in seconds since 1970.
+    pub stored: u64,
+    /// How long after `stored` it stays fresh, in seconds.
+    pub lifetime: u64,
+}
+
+#[derive(Clone, Drop)]
+pub struct Cache {
+    /// Oldest first.
+    pub entries: Vec<Entry>,
+    pub bytes: usize,
+}
+
+pub fn new_cache() -> Cache {
+    Cache { entries: Vec::new(), bytes: 0 }
+}
+
+/// The key of a URL: the URL, serialized without its fragment.
+pub fn key(url: &Url) -> Vec<u8> {
+    serialize(url, true)
+}
+
+/// What `Cache-Control` says.
+#[derive(Clone, Copy, Drop)]
+pub struct Control {
+    pub no_store: bool,
+    pub no_cache: bool,
+    pub max_age: Option<u64>,
+}
+
+fn lower_is(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i].to_ascii_lowercase() != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A run of digits, as a number (capped at 2^40), or None if `v` is not digits.
+fn delta_seconds(v: &[u8]) -> Option<u64> {
+    if v.len() == 0 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < v.len() {
+        let c = v[i];
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        if n < 1099511627776 {
+            n = n * 10 + (c - b'0') as u64;
+        }
+        i += 1;
+    }
+    Some(n)
+}
+
+/// The directives of every `Cache-Control` header of `r`.
+pub fn control(r: &Response) -> Control {
+    let mut out = Control { no_store: false, no_cache: false, max_age: None };
+    let mut any = false;
+    for h in r.headers.as_slice() {
+        if h.name.as_slice() != b"cache-control" {
+            continue;
+        }
+        any = true;
+        for part in h.value.split(|c| *c == b',') {
+            let d = part.trim_ascii();
+            let (name, value) = match d.iter().position(|c| *c == b'=') {
+                Some(e) => (d[..e].trim_ascii(), Some(d[e + 1..].trim_ascii())),
+                None => (d, None),
+            };
+            if lower_is(name, b"no-store") {
+                out.no_store = true;
+            } else if lower_is(name, b"no-cache") {
+                // `no-cache="field"` only limits what may be reused: take it as `no-cache`.
+                out.no_cache = true;
+            } else if lower_is(name, b"max-age") {
+                let v = match value {
+                    Some(v) => {
+                        if v.len() >= 2 && v[0] == b'"' && v[v.len() - 1] == b'"' { &v[1..v.len() - 1] } else { v }
+                    }
+                    None => b"" as &[u8],
+                };
+                // A malformed max-age makes the response stale (RFC 9111 §4.2.1).
+                let age = match delta_seconds(v) {
+                    Some(n) => n,
+                    None => 0,
+                };
+                if out.max_age.is_none() {
+                    out.max_age = Some(age);
+                }
+            }
+        }
+    }
+    if !any {
+        if let Some(p) = header(r, b"pragma") {
+            for part in p.split(|c| *c == b',') {
+                if lower_is(part.trim_ascii(), b"no-cache") {
+                    out.no_cache = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `status` may be stored with a heuristic lifetime (RFC 9110 §15.1).
+fn heuristic_status(status: u16) -> bool {
+    status == 200 || status == 203 || status == 204 || status == 300 || status == 301 || status == 308
+        || status == 404 || status == 405 || status == 410 || status == 414 || status == 501
+}
+
+/// Whether `Vary` lists anything but `Accept-Encoding`, which every request sends the same.
+fn varies(r: &Response) -> bool {
+    for h in r.headers.as_slice() {
+        if h.name.as_slice() != b"vary" {
+            continue;
+        }
+        for part in h.value.split(|c| *c == b',') {
+            let p = part.trim_ascii();
+            if p.len() > 0 && !lower_is(p, b"accept-encoding") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// How long `r`, received at `now`, stays fresh, in seconds, and whether that is explicit (from
+/// `max-age` or `Expires`) rather than a heuristic.
+pub fn lifetime(r: &Response, now: u64) -> (u64, bool) {
+    let c = control(r);
+    if c.no_cache {
+        return (0, true);
+    }
+    let date = match header(r, b"date") {
+        Some(d) => match cookie::date::parse(d) {
+            Some(t) => t,
+            None => now,
+        },
+        None => now,
+    };
+    let age = match header(r, b"age") {
+        Some(a) => match delta_seconds(a.trim_ascii()) {
+            Some(n) => n,
+            None => 0,
+        },
+        None => 0,
+    };
+    let (life, explicit) = if let Some(m) = c.max_age {
+        (m, true)
+    } else if let Some(e) = header(r, b"expires") {
+        match cookie::date::parse(e) {
+            Some(t) => (if t > date { t - date } else { 0 }, true),
+            None => (0, true),
+        }
+    } else if let Some(lm) = header(r, b"last-modified") {
+        match cookie::date::parse(lm) {
+            Some(t) if t < date => {
+                let h = (date - t) / 10;
+                (if h > HEURISTIC_MAX { HEURISTIC_MAX } else { h }, false)
+            }
+            _ => (0, false),
+        }
+    } else {
+        (0, false)
+    };
+    (if life > age { life - age } else { 0 }, explicit)
+}
+
+/// Whether `r` has a validator: an `ETag` or a `Last-Modified`.
+fn has_validator(r: &Response) -> bool {
+    header(r, b"etag").is_some() || header(r, b"last-modified").is_some()
+}
+
+/// The response's lifetime if it may be stored, or None.
+pub fn storable(method: &[u8], r: &Response, now: u64) -> Option<u64> {
+    if method != b"GET" || r.truncated || r.body.len() > MAX_ENTRY || varies(r) {
+        return None;
+    }
+    if control(r).no_store {
+        return None;
+    }
+    let (life, explicit) = lifetime(r, now);
+    let status_ok = heuristic_status(r.status) || (explicit && (r.status == 302 || r.status == 307));
+    if !status_ok {
+        return None;
+    }
+    if life == 0 && !has_validator(r) {
+        return None;
+    }
+    Some(life)
+}
+
+/// Where the entry for `key` is.
+pub fn find(c: &Cache, key: &[u8]) -> Option<usize>
+    ensures { elim result [ Some i ↦ i < length c.now.entries | None ↦ ⊤ ] }
+{
+    let mut i: usize = 0;
+    while i < c.entries.len() {
+        if let Some(e) = c.entries.get(i) {
+            if e.key.as_slice() == key {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `a` and `b` are the same bytes.
+pub fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → specs.Same a.now b.now }
+{
+    a.len() == b.len() && cookie::matches_at(a, b, 0)
+}
+
+/// Whether `e` is for `key` and still fresh at `now`.
+pub fn fresh(e: &Entry, key: &[u8], now: u64) -> bool
+    ensures { result ≡ true → specs.Same e.now.key key.now }
+    ensures { result ≡ true → (e.now.stored ≤ now) × (now - e.now.stored < e.now.lifetime) }
+{
+    if !same(e.key.as_slice(), key) {
+        return false;
+    }
+    e.stored <= now && now - e.stored < e.lifetime
+}
+
+/// The stored response, to be used without asking the server.
+pub fn served(e: &Entry, key: &[u8], now: u64) -> Response
+    requires { specs.Same e.now.key key.now }
+    requires { (e.now.stored ≤ now) × (now - e.now.stored < e.now.lifetime) }
+{
+    e.response.clone()
+}
+
+/// The `ETag` and `Last-Modified` to revalidate `e` with (empty if it has none).
+pub fn validators(e: &Entry) -> (Vec<u8>, Vec<u8>) {
+    let tag = match header(&e.response, b"etag") {
+        Some(t) => t.to_vec(),
+        None => Vec::new(),
+    };
+    let modified = match header(&e.response, b"last-modified") {
+        Some(t) => t.to_vec(),
+        None => Vec::new(),
+    };
+    (tag, modified)
+}
+
+/// Whether a 304's header `name` replaces the stored one: all but the framing.
+fn updates(name: &[u8]) -> bool {
+    name != b"content-length" && name != b"content-encoding" && name != b"transfer-encoding" && name != b"content-type"
+}
+
+/// The entry `e` updated by a 304, `answer`, received at `now`: the stored response, with the
+/// 304's headers in place of its own, fresh again. This is what the request gets.
+pub fn revalidated(e: &mut Entry, key: &[u8], answer: &Response, now: u64) -> Response
+    requires { specs.Same e.old.key key.now }
+{
+    let mut headers: Vec<Header> = Vec::new();
+    for h in e.response.headers.as_slice() {
+        let mut replaced = false;
+        if updates(h.name.as_slice()) {
+            for n in answer.headers.as_slice() {
+                if n.name.as_slice() == h.name.as_slice() {
+                    replaced = true;
+                }
+            }
+        }
+        if !replaced {
+            headers.push(h.clone());
+        }
+    }
+    for n in answer.headers.as_slice() {
+        if updates(n.name.as_slice()) {
+            headers.push(n.clone());
+        }
+    }
+    e.response.headers = headers;
+    e.stored = now;
+    e.lifetime = lifetime(&e.response, now).0;
+    e.response.clone()
+}
+
+/// Takes the entry at `i` out, if there is one.
+fn remove(c: &mut Cache, i: usize) {
+    if i < c.entries.len() {
+        let e = c.entries.remove(i);
+        c.bytes = if c.bytes >= e.response.body.len() { c.bytes - e.response.body.len() } else { 0 };
+    }
+}
+
+/// Forgets the entry for `key` (after a request that changed it, or a failed revalidation).
+pub fn forget(c: &mut Cache, key: &[u8]) {
+    if let Some(i) = find(c, key) {
+        remove(c, i);
+    }
+}
+
+/// Stores `r` for `key`, if `storable` allows, in place of any entry for `key`, dropping the
+/// oldest entries to stay within the bounds.
+pub fn store(c: &mut Cache, key: &[u8], method: &[u8], r: &Response, now: u64) {
+    let Some(life) = storable(method, r, now) else {
+        if method == b"GET" {
+            forget(c, key);
+        }
+        return
+    };
+    forget(c, key);
+    let size = r.body.len();
+    if size > MAX_ENTRY {
+        return;
+    }
+    let mut guard: usize = 0;
+    while guard < 1024 && c.entries.len() > 0 && (c.entries.len() >= MAX_ENTRIES || c.bytes > MAX_BYTES - size) {
+        remove(c, 0);
+        guard += 1;
+    }
+    if c.entries.len() >= MAX_ENTRIES || c.bytes > MAX_BYTES - size {
+        return;
+    }
+    c.bytes += size;
+    c.entries.push(Entry { key: key.to_vec(), response: r.clone(), stored: now, lifetime: life });
+}
