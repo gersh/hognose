@@ -27,7 +27,8 @@ control with the keyboard.
 - Inline formatting: white space collapsing and `white-space` (`pre`, `nowrap`, `pre-wrap`,
   `pre-line`), greedy line breaking at spaces and `<br>`, `text-align`, `line-height` (normal,
   numbers, lengths) with half-leading as Chromium rounds it, `vertical-align` (baseline, sub,
-  super, middle, top, bottom, text-top, text-bottom), inline padding, borders and backgrounds.
+  super, middle, top, bottom, text-top, text-bottom, a length, and a percentage of the line
+  height, `normal` taken as 1.164 em), inline padding, borders and backgrounds.
 - Text measured with the fonts' advances and `kern` pairs, summed unrounded as browsers sum
   them, and line heights from the fonts' rounded ascent, descent and line gap.
 - `inline-block` and images as atoms on lines, sized from `width`/`height`, the image or both;
@@ -135,7 +136,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.2% of 423,373 points agree. The points that
+hand-written pages without images and 40 random documents: 98.2% of 429,336 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -208,11 +209,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 33 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+  - 34 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 66/66 page layouts, 2,406/2,406 elements;
+    800 and 360 px wide: 68/68 page layouts, 2,460/2,460 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly

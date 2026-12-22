@@ -287,6 +287,11 @@ BUGS = [
      "                            depth = depth.saturating_sub(1);",
      "                            depth -= 1;",
      "//css"),
+    ("a vertical-align percentage is multiplied out unchecked",
+     "visual/src/lib.rt",
+     """            let r = lh.max(0).min(MAX_FONT).saturating_mul(x.max(-(1 << 30)).min(1 << 30)) / (100 * MICRO);""",
+     """            let r = lh * x / (100 * MICRO);""",
+     "//visual"),
     ("the word kerned with the next may be one past the last piece",
      "boxes/src/build.rt",
      """    if at >= p.frags.len() {

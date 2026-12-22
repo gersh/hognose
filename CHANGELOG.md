@@ -20,6 +20,8 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **`vertical-align` lengths and percentages.** `vertical-align: 3px` raises a box by 3px,
+  `-25%` lowers it by a quarter of its line height, and the line grows to hold it.
 - **Kerning across inline elements.** `the <span>body</span>.` kerns the y with the period, as
   Chromium shapes a run of one font as one across element edges that have no margin, border
   or padding.
