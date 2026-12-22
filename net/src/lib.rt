@@ -1,18 +1,12 @@
-//! Fetching: `file:` from the file system, `http:` over TCP, and `https:` through a helper
-//! process, following redirects. Each response is parsed by `web::http`, which is proved total;
-//! this crate does the I/O, and is proved only never to panic.
-//!
-//! Rattle's standard library has no way to start a process, so the browser cannot run curl for
-//! `https:` itself. A helper (`tools/https-helper.sh`) runs alongside it instead, and serves
-//! requests through two named pipes in its directory: the browser writes a URL and a newline to
-//! `request`, and reads the raw HTTP response, as curl received it, from `response`. The helper
-//! and curl are outside what is proved.
+//! Fetching: `file:` from the file system, `http:` over TCP, and `https:` over TLS 1.3 with the
+//! proved `tls` crate (see `https`), following redirects. Each response is parsed by `web::http`,
+//! which is proved total; this crate does the I/O, and is proved only never to panic.
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
 use std::ffi::RefOsStr;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::RefPath;
@@ -22,6 +16,7 @@ use web::http::{self, Response, header, is_method, parse_response, port_of, redi
 use web::url::{Url, percent_decode, path_text, serialize};
 
 pub mod https;
+pub mod pem;
 
 /// The most a response may have, in bytes.
 pub const MAX_RESPONSE: usize = 32 * 1024 * 1024;
@@ -36,10 +31,6 @@ pub const TIMEOUT_SECONDS: u64 = 15;
 pub enum Failure {
     /// A scheme this browser does not fetch.
     Scheme(Vec<u8>),
-    /// An `https:` URL, but no helper.
-    NoHelper,
-    /// The helper's pipes could not be used.
-    Helper,
     /// A host that is not text, or that the resolver did not find.
     Lookup,
     /// No address of the host took the connection.
@@ -54,7 +45,7 @@ pub enum Failure {
     Redirects,
     /// A file that could not be read, or a `file:` URL with a host.
     File,
-    /// A method the helper can't send (it only sends `GET`), or that is no method.
+    /// A method that is no method.
     Method,
     /// The TLS connection failed.
     Tls(https::TlsFailure),
@@ -106,8 +97,6 @@ pub fn describe(f: &Failure) -> Vec<u8> {
             out.extend_from_slice(b"unsupported scheme: ");
             out.extend_from_slice(s.as_slice());
         }
-        Failure::NoHelper => out.extend_from_slice(b"https needs the helper: run tools/https-helper.sh and set HOGNOSE_HELPER"),
-        Failure::Helper => out.extend_from_slice(b"the https helper did not answer"),
         Failure::Lookup => out.extend_from_slice(b"host not found"),
         Failure::Connect => out.extend_from_slice(b"could not connect"),
         Failure::Send => out.extend_from_slice(b"could not send the request"),
@@ -243,6 +232,22 @@ fn exchange_tcp(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cook
 }
 
 /// Sends a request for an `https:` URL over TLS 1.3, trusting the compiled-in roots, and reads
+/// The roots `https:` trusts: Mozilla's, compiled in, and the certificates in the PEM file named
+/// by `HOGNOSE_EXTRA_ROOTS`, if it is set (for a network whose proxy inspects TLS, or for tests).
+#[partial]
+#[unconfined]
+fn roots() -> Vec<Vec<u8>> {
+    let mut all = x509::roots::roots();
+    if let Some(p) = std::env::var_bytes(b"HOGNOSE_EXTRA_ROOTS") {
+        if let Ok(text) = fs::read(RefPath::new(RefOsStr::from_bytes(p))) {
+            for c in pem::certificates(text.as_slice()) {
+                all.push(c);
+            }
+        }
+    }
+    all
+}
+
 /// the response.
 #[partial]
 #[unconfined]
@@ -253,66 +258,30 @@ fn exchange_tls(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cook
         None => Vec::new(),
     };
     let request = request_with(url, method, content_type, body, cookie);
-    match https::exchange(&mut stream, host.as_slice(), request.as_slice(), &x509::roots::roots(), now_seconds()) {
+    match https::exchange(&mut stream, host.as_slice(), request.as_slice(), &roots(), now_seconds()) {
         Ok(raw) => Ok(raw),
         Err(e) => Err(Failure::Tls(e)),
     }
 }
 
-/// Asks the helper in the directory `helper` for an `https:` URL, with `cookie` as its `Cookie`
-/// header if it isn't empty. The line is the URL, then a tab and the cookie (without control
-/// characters, so the line stays one): a serialized URL has no tab.
+/// Fetches `url`, following up to `MAX_REDIRECTS` redirects.
 #[partial]
 #[unconfined]
-fn exchange_helper(url: &Url, helper: &[u8], cookie: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut request_path = helper.to_vec();
-    request_path.extend_from_slice(b"/request");
-    let mut response_path = helper.to_vec();
-    response_path.extend_from_slice(b"/response");
-    let mut line = serialize(url, true);
-    if cookie.len() > 0 {
-        line.push(b'\t');
-        for &c in cookie {
-            if c >= 0x20 && c != 0x7f {
-                line.push(c);
-            }
-        }
-    }
-    line.push(b'\n');
-    {
-        let Ok(mut pipe) = OpenOptions::new().write(true).open(RefPath::new(RefOsStr::from_bytes(request_path.as_slice())))
-        else {
-            return Err(Failure::Helper)
-        };
-        if pipe.write_all(line.as_slice()).is_err() {
-            return Err(Failure::Helper);
-        }
-    }
-    let Ok(mut pipe) = OpenOptions::new().read(true).open(RefPath::new(RefOsStr::from_bytes(response_path.as_slice())))
-    else {
-        return Err(Failure::Helper)
-    };
-    read_all(&mut pipe)
-}
-
-/// Fetches `url`, following up to `MAX_REDIRECTS` redirects. `helper` is the helper's directory.
-#[partial]
-#[unconfined]
-pub fn fetch(url: &Url, helper: Option<&[u8]>) -> Result<Fetched, Failure> {
+pub fn fetch(url: &Url) -> Result<Fetched, Failure> {
     let mut jar = cookie::new_jar();
-    send(url, b"GET", b"", b"", helper, &mut jar, &by_user())
+    send(url, b"GET", b"", b"", &mut jar, &by_user())
 }
 
 /// Sends a `method` request for `url`, with `body` of `content_type` (for any method but `GET`
 /// and `HEAD`), following redirects as `fetch` does. A 303, or a 301 or 302 after a `POST`, is
-/// followed with a `GET`, as browsers do. Only `http:` sends a body: the helper only sends `GET`.
+/// followed with a `GET`, as browsers do.
 ///
 /// Each request, redirects included, carries the cookies of `jar` that may go with it, and each
 /// response's `Set-Cookie` headers go into `jar`. A request is same-site, for `SameSite`, if
 /// `origin` has no initiator or its initiator is same-site with the request's URL.
 #[partial]
 #[unconfined]
-pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], helper: Option<&[u8]>, jar: &mut Jar, origin: &Origin) -> Result<Fetched, Failure> {
+pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mut Jar, origin: &Origin) -> Result<Fetched, Failure> {
     if !is_method(method) {
         return Err(Failure::Method);
     }
@@ -335,11 +304,7 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], helper: 
         let raw = if scheme == b"http" {
             exchange_tcp(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice())?
         } else if scheme == b"https" {
-            match helper {
-                // The helper is still there for a comparison; TLS in Rattle is the default.
-                Some(dir) if method.as_slice() == b"GET" => exchange_helper(&current, dir, sending.as_slice())?,
-                _ => exchange_tls(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice())?,
-            }
+            exchange_tls(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice())?
         } else {
             return Err(Failure::Scheme(current.scheme.clone()));
         };

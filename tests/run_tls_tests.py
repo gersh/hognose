@@ -14,6 +14,7 @@ intermediate, leaves), runs `tlsget 127.0.0.1 PORT HOST root.der`, and checks wh
   untrusted root, an expired leaf, a leaf not for servers, a CA as the leaf, a server whose key
   is not its certificate's, and a proxy that changes one byte of the server's flight or of a
   record of the response.
+- the browser: `browse --dump https://localhost:PORT/` loads a page when the test root is in `HOGNOSE_EXTRA_ROOTS`, and refuses the server without it.
 """
 import datetime, os, shutil, socket, subprocess, sys, tempfile, threading, time
 from cryptography import x509
@@ -23,6 +24,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TLSGET = os.path.join(HERE, '..', 'bazel-bin', 'tlsget', 'tlsget')
+BROWSE = os.path.join(HERE, '..', 'bazel-bin', 'browse', 'browse')
 HOST = 'hognose.test'
 NOW = datetime.datetime.now(datetime.timezone.utc)
 
@@ -140,6 +142,46 @@ def tlsget(port, root, host=HOST, path='/'):
     return r.returncode, r.stdout, r.stderr.decode(errors='replace').strip()
 
 
+def browse(url, roots=None):
+    env = dict(os.environ)
+    env.pop('HOGNOSE_EXTRA_ROOTS', None)
+    if roots:
+        env['HOGNOSE_EXTRA_ROOTS'] = roots
+    r = subprocess.run([BROWSE, '--dump', url], capture_output=True, timeout=120, env=env)
+    return r.returncode, r.stdout.decode(errors='replace'), r.stderr.decode(errors='replace').strip()
+
+
+def browser(d, root, root_key):
+    """The whole browser over https, on loopback: a page, a redirect, and a root it lacks."""
+    if not os.path.exists(BROWSE):
+        print('FAIL browser: build first: bazel build -c opt //browse')
+        return 1
+    failures = 0
+    roots = os.path.join(d, 'roots.pem')
+    open(roots, 'wb').write(pem(root))
+    www = os.path.join(d, 'site')
+    os.mkdir(www)
+    open(os.path.join(www, 'index.html'), 'w').write(
+        '<!DOCTYPE html><title>Over TLS</title><h1>Proved all the way</h1><p>This page came over TLS 1.3.</p>'
+        '<a href="/second.html">second</a>')
+    k = ec.generate_private_key(ec.SECP256R1())
+    cert = make('localhost', k, 'Test Root', root_key, host='localhost')
+    srv = Server(d, cert, k, www=www)
+    url = f'https://localhost:{srv.port}/index.html'
+    code, out, err = browse(url, roots)
+    srv.stop()
+    ok = code == 0 and 'Proved all the way' in out and f'https://localhost:{srv.port}/second.html' in out
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} browser: a page over https{'' if ok else ': ' + str(code) + ' ' + err + out[:300]}")
+    srv = Server(d, cert, k, www=www)
+    code, out, err = browse(f'https://localhost:{srv.port}/index.html')
+    srv.stop()
+    ok = code == 1 and 'TLS' in (err + out)
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} browser: refused without the test root: {code} {(err + out).strip()[:120]}")
+    return failures
+
+
 def main():
     if not os.path.exists(TLSGET):
         sys.exit('build first: bazel build -c opt //tlsget')
@@ -234,6 +276,7 @@ def main():
         ok = code == 1
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} refused: byte {at} from the server changed: {err}")
+    failures += browser(d, root, root_key)
     shutil.rmtree(d)
     print(f'{failures} failures')
     sys.exit(1 if failures else 0)

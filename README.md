@@ -185,6 +185,9 @@ goes over TLS 1.3 in Rattle, checked against Mozilla's roots:
 bazel-bin/browse/browse https://news.ycombinator.com/
 ```
 
+On a network whose proxy inspects TLS, the proxy's CA has to be trusted too: set
+`HOGNOSE_EXTRA_ROOTS` to a PEM file of extra roots (both browsers read it).
+
 Scripts are off by default. With `--js` the browser runs a page's scripts in the sandboxed
 engine (checked in at `jsdom/engine/engine.wasm`), and then lays out the page as they leave it.
 You can also give the engine's path in `HOGNOSE_ENGINE`.
@@ -251,8 +254,8 @@ everything after it; the tile score says how much of the picture still matches.
 ### Docker
 
 The [Dockerfile](Dockerfile) does all of the above in a container: Ubuntu 24.04, Bazelisk, rustup,
-Rattle at 3237c1496 and its compiler, then `bazel build //browse`. It keeps only the browser and
-curl, for the https helper, which the container starts for you:
+Rattle at 3237c1496 and its compiler, then `bazel build //browse`. It keeps only the browsers,
+which are static, with TLS compiled in:
 
 ```bash
 docker build --platform linux/amd64 -t hognose .
@@ -303,8 +306,8 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 4. **More of the web platform for scripts:** CORS, keyboard events, `localStorage`, history,
    canvas.
 5. **A real window:** native X11, resizing, zoom, find, selection, tabs, signed installers.
-6. **Security, with TLS inside the proofs:** the same-origin policy proved, TLS in Rattle
-   instead of curl.
+6. **Security:** the same-origin policy proved, Content Security Policy, constant-time crypto
+   (TLS is now in Rattle, inside the proofs).
 7. **Deeper verification:** layout invariants, memory bounds, conformance against spec models.
 
 The phases already done are in [BROWSER_PLAN.md](BROWSER_PLAN.md) (the text browser),
@@ -496,11 +499,12 @@ Two choices of this project add nothing to that list:
   It was cut to decompression only, and its `BUILD` labels were changed; nothing in it is trusted.
 
 Data taken on trust: **which roots `x509` trusts** (Mozilla's, from certifi, compiled in by
-`tools/gen_roots.py`) and the Public Suffix List for cookies. The proofs treat both as plain
+`tools/gen_roots.py`, and any the user adds with `HOGNOSE_EXTRA_ROOTS`) and the Public Suffix
+List for cookies. The proofs treat both as plain
 bytes: a wrong entry can't break memory safety or the checks, but a bad root would be trusted.
 
 The macOS and Windows installers add parts that aren't proved: a Linux kernel, Alpine's
-userland, curl, the VM's startup code, Rosetta or QEMU on Apple silicon, and the apps
+userland, the VM's startup code, Rosetta or QEMU on Apple silicon, and the apps
 themselves. [packaging/README.md](packaging/README.md#what-is-and-isnt-proved) lists them.
 
 Within those assumptions, one input is tested rather than proved: the correctness of the generated entity

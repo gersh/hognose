@@ -3,6 +3,13 @@
 Releases are on [GitHub](https://github.com/gersh/hognose/releases). Each version lists what is
 new; the README has what is verified and how it is tested.
 
+## Unreleased
+
+- **HTTPS with proofs.** `https:` goes over a TLS 1.3 client written in Rattle (`tls`), with the
+  cryptography (`crypto`), certificate validation (`x509`) and the protocol proved against specs
+  written from the RFCs. curl and the https helper are gone, from the browsers, the Docker image
+  and the installers' Linux. `HOGNOSE_EXTRA_ROOTS` adds roots, for a proxy that inspects TLS.
+
 ## v0.2.0 (2026-12-21): the first browser release
 
 Installers for macOS (`Hognose-0.2.0-macos.dmg`, macOS 13 or later, one universal app) and

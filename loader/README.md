@@ -13,7 +13,7 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
   the scripts asked to go.
 - `sheets_of`, `image_sources`, `fetch_pictures`, `uses_of`: style sheets, and images by URL,
   cached and decoded (up to `MAX_IMAGES`).
-- `Fetcher` holds the https helper, the cookie jar and the file it is kept in (`save_cookies`).
+- `Fetcher` holds the cookie jar and the file it is kept in (`save_cookies`).
 
 Tested through the browsers: `browse`'s suites (`run_ui_tests`, `run_render_tests`,
 `run_live_tests`, `run_image_page_tests`, `run_cookie_live_tests`, `run_net_tests`) all passed

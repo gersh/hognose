@@ -29,7 +29,7 @@ None of this directory is proved. Proofs cover the browser's own code, and its
 VNC viewer and the operating system did before:
 
 - **The Linux:** the kernel (Linux 6.18, the version Rattle's proofs assume, built from
-  [`linux/kernel.config`](linux/kernel.config)), Alpine's userland, and curl for the https helper.
+  [`linux/kernel.config`](linux/kernel.config)), and Alpine's userland. The browsers are static; TLS is compiled in, and proved.
 - **Startup:** [`linux/init.c`](linux/init.c) (the VM's first process),
   [`linux/probe.c`](linux/probe.c), and the shell scripts in [`linux/root`](linux/root).
 - **The translators:** Rosetta or QEMU, on Apple silicon.
@@ -44,7 +44,7 @@ with proofs. A wrong or hostile client can't make `gui` crash or read out of bou
 networking, a virtio console, and two shared folders, one for cookies and one for Rosetta. `init`
 mounts the usual filesystems. It sets the clock from the kernel command line and registers a
 translator for x86-64 programs. Then it runs `hognose-boot`, which gets an address by DHCP and
-starts the https helper and `gui`. When `gui` listens, `hognose-boot` prints
+starts `gui`. When `gui` listens, `hognose-boot` prints
 `HOGNOSE-READY ADDRESS:5900` on the console. The app connects to that address, which only the
 Mac can reach, with the password it put on the kernel command line. Closing the window stops the
 VM. Startup takes a few seconds.

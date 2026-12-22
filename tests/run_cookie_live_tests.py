@@ -100,7 +100,6 @@ def statuses(out):
 
 def run(binary, engine, args, commands=None):
     env = dict(os.environ, LINES="24", COLUMNS="80")
-    env.pop("HOGNOSE_HELPER", None)
     if commands is None:
         argv = [binary, "--dump"] + args
         stdin = b""

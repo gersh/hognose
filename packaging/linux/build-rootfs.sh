@@ -9,8 +9,7 @@
 # built static for x86_64), and the arm64 one QEMU_ARM64, a static qemu-x86_64 built for arm64,
 # for a Mac whose Rosetta lacks AVX2.
 #
-# It runs as root, since it installs curl (for the https helper) into the tree with apk in a
-# chroot; NO_CURL=1 skips that, for a test without the network (https then fails). EXTRA=DIR
+# Nothing is installed into the tree: the browsers are static, with TLS compiled in. EXTRA=DIR
 # copies DIR's files over the tree too, for tests.
 set -eu
 alpine=$(realpath "$1") payload=$(realpath "$2")
@@ -26,12 +25,6 @@ tar -C "$tree" -xzf "$payload"
 cp -R "$here/root/." "$tree/"
 chmod 755 "$tree/usr/local/bin/"*
 
-if [ "${NO_CURL:-}" != 1 ]; then
-    cp /etc/resolv.conf "$tree/etc/resolv.conf"
-    chroot "$tree" /sbin/apk add --no-cache --quiet curl
-    rm -f "$tree/etc/resolv.conf"
-    chroot "$tree" /usr/bin/curl --version | head -n 1
-fi
 [ -n "${EXTRA:-}" ] && cp -R "$EXTRA/." "$tree/"
 echo hognose > "$tree/etc/hostname"
 rm -rf "$tree/var/cache/apk/"*

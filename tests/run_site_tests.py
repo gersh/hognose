@@ -16,7 +16,7 @@ snapshot is laid out as tools/pagecheck.py does it, scripts out and every font D
   two rasterizers matches, while a box in the wrong place, a missing image or a wrong colour
   doesn't.
 
-With --gui each site is also opened live in `gui` (scripts and all, through the https helper)
+With --gui each site is also opened live in `gui` (scripts and all, over TLS in Rattle)
 and its first screen is read over VNC: it must load (not the error page) and is scored in tiles
 against Chromium's live screenshot, with the page's own fonts, so the number is lower.
 
@@ -147,12 +147,8 @@ def gui_score(site, show):
     from PIL import Image
     from run_gui_tests import free_port
     W, H, BAR = site['width'], site['height'], 36
-    helper = tempfile.mkdtemp()
-    hp = subprocess.Popen(['sh', os.path.join(ROOT, 'tools/https-helper.sh'), helper],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     port = free_port()
-    env = dict(os.environ, HOGNOSE_HELPER=helper)
-    time.sleep(0.5)
+    env = dict(os.environ)
     g = subprocess.Popen([os.path.join(ROOT, 'bazel-bin/gui/gui'), '--listen', f'127.0.0.1:{port}',
                           '--size', f'{W}x{H + BAR}', '--engine', os.path.join(ROOT, 'jsdom/engine/engine.wasm'),
                           site['url']], cwd=ROOT, stderr=subprocess.PIPE, env=env)
@@ -183,8 +179,6 @@ def gui_score(site, show):
     finally:
         g.kill()
         g.wait()
-        hp.kill()
-        shutil.rmtree(helper, ignore_errors=True)
 
 
 def main():

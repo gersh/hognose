@@ -44,12 +44,9 @@ WORKDIR /src/hognose
 RUN bazel build -c opt //browse //gui && cp bazel-bin/browse/browse /browse && cp bazel-bin/gui/gui /gui \
  && bazel shutdown && rm -rf /root/.cache/bazel
 
-# The browsers are static binaries; curl is for the https helper. The page engine (JavaScript)
-# and the fonts are data files beside them.
+# The browsers are static binaries, with TLS and the roots they trust compiled in. The page
+# engine (JavaScript) and the fonts are data files beside them.
 FROM --platform=linux/amd64 ubuntu:24.04
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
- && rm -rf /var/lib/apt/lists/*
 COPY --from=build /browse /usr/local/bin/browse
 COPY --from=build /gui /usr/local/bin/gui
 COPY jsdom/engine/engine.wasm /usr/local/share/hognose/engine.wasm
@@ -57,7 +54,6 @@ COPY third_party/dejavu /usr/local/share/hognose/fonts
 ENV HOGNOSE_ENGINE=/usr/local/share/hognose/engine.wasm
 # The graphical browser's VNC port (`gui`).
 EXPOSE 5900
-COPY tools/https-helper.sh /usr/local/bin/https-helper.sh
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV TERM=xterm-256color
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

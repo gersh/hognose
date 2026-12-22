@@ -36,7 +36,6 @@ def statuses(out):
 
 def session(binary, port, commands, start="/index.html"):
     env = dict(os.environ, LINES="8", COLUMNS="60")
-    env.pop("HOGNOSE_HELPER", None)
     p = subprocess.run([binary, "--interactive", "--plain", f"http://127.0.0.1:{port}{start}"],
                        input="".join(c + "\n" for c in commands).encode(), capture_output=True, env=env, timeout=60)
     return p.returncode, p.stdout.decode("utf-8", "replace")
@@ -91,7 +90,6 @@ def pty_check(binary, port):
     pid, fd = pty.fork()
     if pid == 0:
         env = dict(os.environ)
-        env.pop("HOGNOSE_HELPER", None)
         os.execve(binary, [binary, f"http://127.0.0.1:{port}/index.html"], env)
     import fcntl, termios
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 50, 0, 0))

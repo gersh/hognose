@@ -134,8 +134,7 @@ Where the remaining failures are:
 ## What's missing
 
 - **Requests go only to the page's own origin.** A request to another one fails, as if no
-  server allowed it by CORS. `https:` goes through the helper, which only sends
-  `GET`, so a `POST` works over `http:` only. The browser sends requests when the scripts wait,
+  server allowed it by CORS. The browser sends requests when the scripts wait,
   one at a time.
 - **Input is coarse**: a click, or a whole value typed into a field, then `input` and `change`.
   There are no key events, no focus moves, and no mouse movement. Enter at the end of `N TEXT`

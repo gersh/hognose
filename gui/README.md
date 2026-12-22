@@ -14,7 +14,7 @@ Then connect a VNC viewer to `127.0.0.1:5900`: on a Mac, Finder's Go, Connect to
 | `--size WxH` | the window, 1024×768 unless told (at least 200×100, at most 4096×4096) |
 | `--fonts DIR` | the DejaVu fonts: `third_party/dejavu` or `/usr/share/fonts/truetype/dejavu` unless told |
 | `--engine FILE` / `--no-js` | the page engine for scripts (`HOGNOSE_ENGINE`, else `jsdom/engine/engine.wasm`), or none |
-| `--helper DIR`, `--cookies FILE` | as `browse` has them: the https helper, and a file to keep cookies in |
+| `--cookies FILE` | as `browse` has it: a file to keep cookies in |
 | `HOGNOSE_VNC_PASSWORD` | a password, with VNC Authentication (macOS's Screen Sharing asks for one) |
 
 One client is served at a time; the window and its pages outlive a client, so the next one sees

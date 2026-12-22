@@ -106,7 +106,6 @@ def screens(out):
 
 def session(binary, engine, port, start, commands, rows=24):
     env = dict(os.environ, LINES=str(rows), COLUMNS="80")
-    env.pop("HOGNOSE_HELPER", None)
     t = time.time()
     p = subprocess.run([binary, "--js", "--engine", engine, "--interactive", "--plain", f"http://127.0.0.1:{port}{start}"],
                        input="".join(c + "\n" for c in commands).encode(), capture_output=True, env=env, timeout=120)
@@ -154,7 +153,6 @@ def pty_check(binary, engine, port):
     pid, fd = pty.fork()
     if pid == 0:
         os.environ.update(LINES="10", COLUMNS="60")
-        os.environ.pop("HOGNOSE_HELPER", None)
         os.execv(binary, [binary, "--js", "--engine", engine, f"http://127.0.0.1:{port}/timer.html"])
     out = b""
     end = time.time() + 4

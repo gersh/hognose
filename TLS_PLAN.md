@@ -1,7 +1,6 @@
 # Plan: HTTPS with proofs (TLS 1.3 in Rattle)
 
-Today `https:` goes through `curl` in a helper process, outside the proofs (see
-[net/README.md](net/README.md#https-and-the-helper)). This plan replaces it with a TLS 1.3 client
+`https:` went through `curl` in a helper process, outside the proofs, until T6. This plan replaced it with a TLS 1.3 client
 written in Rattle, with the cryptography and the protocol proved, not just their safety.
 
 ## The claim
