@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-171 bugs were planted on purpose across the crates, and the prover refused every one.
+174 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -124,7 +124,7 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   hand page and 99.9% of its pixels; Wikipedia's main page went from 4.2% to 6.2% of boxes in
   place, and sfpw from 86.5% to 86.7%. Not yet: counters, images in `content`, and the text
   browser.)
-- Partial opacity and transforms (`scale`, `rotate`), then masks.
+- Partial opacity, `rotate` and text drawn at a `scale`, then masks. (`scale` sizes boxes.)
 - Text: italics, `@font-face` with WOFF2 (which needs a verified Brotli decoder), fallback
   fonts, `text-decoration` styles.
 - Tables: `rowspan`. Images: SVG, and failed images that keep their `width` and `height`.

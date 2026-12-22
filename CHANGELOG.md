@@ -20,6 +20,12 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Scaling.** `transform: scale()` (and `scaleX`/`Y`, `scale3d`, the `scale` property) makes
+  a box and the boxes in it larger or smaller about its center, and a translation after a
+  scaling is scaled with it; text inside is still drawn at its own size. A space hidden at the
+  end of a line no longer makes the line taller. Hacker News on a phone went from 36.2% to
+  98.8% of boxes in place (94.7% to 99.8% of its picture). The inspector's rectangle for an
+  inline element leaves out empty pieces, as `getBoundingClientRect` does.
 - **Quirks mode.** The line height quirk (a line without text of the block's own has no
   strut, so an image alone in a cell has no gap under it) and the body filling the viewport.
   A table cell with a set width is still as wide as its content, and columns of a set width

@@ -72,7 +72,9 @@ control with the keyboard.
   and the static place, inline or block, when there are none); a shrink-to-fit width.
   `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
 - `transform` and `translate` as a translation (`translate`, `translate3d`, `translateX`/`Y`,
-  `matrix`'s), percentages of the box's own size; other transforms are ignored.
+  `matrix`'s), percentages of the box's own size, scaled by the scalings before it.
+- `transform`'s scalings (`scale`, `scale3d`, `scaleX`/`Y`) and the `scale` property: the box
+  and the boxes in it, about its center, after layout. Text in them is drawn at its own size.
 - Painting order: positioned boxes after the flow, sorted by `z-index` (stable, tree order for
   ties), each with its own positioned descendants; `overflow` other than `visible` clips its
   content to the padding box, except absolute boxes whose containing block is outside it;
@@ -133,12 +135,12 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.2% of 381,632 points agree. The points that
+hand-written pages without images and 40 random documents: 98.2% of 387,595 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
 Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brackets, `order`,
-`justify-content`/`align-content` on a grid, subgrid and baselines shared across a row; partial opacity (drawn opaque), transforms other than translation, a negative
+`justify-content`/`align-content` on a grid, subgrid and baselines shared across a row; partial opacity (drawn opaque), rotation and skewing, text at a scale, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `order`, `align-content` and
 `wrap-reverse` (as `wrap`), floats painted in their own layer (they paint in tree order), floats
@@ -176,11 +178,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 25 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+  - 26 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 50/50 page layouts, 1,934/1,934 elements;
+    800 and 360 px wide: 52/52 page layouts, 1,976/1,976 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly

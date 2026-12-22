@@ -91,9 +91,11 @@ pub struct Flow {
     pub z: i64,
     /// `object-fit`: 0 `fill`, 1 `contain`, 2 `cover`, 3 `none`, 4 `scale-down`.
     pub fit: u8,
-    /// How far `transform` (its translations; it does nothing else) moves the box across and
-    /// down, after layout.
+    /// How far `transform` (its translations) moves the box across and down, after layout.
     pub translate: [Len; 2],
+    /// How much `transform` (its scalings) makes the box wider and taller, in millionths,
+    /// about its center, after layout. Rotation and skewing are left out.
+    pub scale: [i64; 2],
     /// `visibility: visible` (it inherits): a hidden box isn't drawn, though what is in it may be.
     pub visible: bool,
     /// `opacity: 0`: the box and everything in it are not drawn. Other opacities draw it opaque.
@@ -128,6 +130,7 @@ pub fn initial() -> Flow {
         z: 0,
         fit: 0,
         translate: [Len::Px(0), Len::Px(0)],
+        scale: [1_000_000, 1_000_000],
         visible: true,
         faded: false,
         masked: false,
@@ -161,7 +164,9 @@ pub const TRANSLATE_Y: usize = 22;
 pub const VISIBILITY: usize = 23;
 pub const OPACITY: usize = 24;
 pub const MASK: usize = 25;
-pub const COUNT: usize = 26;
+pub const SCALE_X: usize = 26;
+pub const SCALE_Y: usize = 27;
+pub const COUNT: usize = 28;
 
 pub fn index(name: &[u8]) -> Option<usize> {
     let p = match name {
@@ -201,7 +206,9 @@ pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
         b"flex-flow" => Some([DIRECTION, WRAP].to_vec()),
         b"gap" | b"grid-gap" => Some([ROW_GAP, COLUMN_GAP].to_vec()),
         b"inset" => Some([TOP, RIGHT, BOTTOM, LEFT].to_vec()),
-        b"transform" | b"translate" => Some([TRANSLATE_X, TRANSLATE_Y].to_vec()),
+        b"transform" => Some([TRANSLATE_X, TRANSLATE_Y, SCALE_X, SCALE_Y].to_vec()),
+        b"translate" => Some([TRANSLATE_X, TRANSLATE_Y].to_vec()),
+        b"scale" => Some([SCALE_X, SCALE_Y].to_vec()),
         _ => None,
     }
 }
@@ -312,6 +319,11 @@ pub fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
             _ => None,
         },
         TRANSLATE_X | TRANSLATE_Y => length_in(v, false),
+        SCALE_X | SCALE_Y => match single(v)? {
+            Tok::Number(n) => Some(Spec::Number(number(n.as_slice())?)),
+            Tok::Percentage(n) => Some(Spec::Number(number(n.as_slice())? / 100)),
+            _ => None,
+        },
         VISIBILITY => match w {
             b"visible" => key(0),
             b"hidden" | b"collapse" => key(1),
@@ -440,6 +452,24 @@ pub fn shorthand(name: &[u8], v: &[Tok], quirks: bool, base: usize, out: &mut Ve
             let (tx, ty) = if name == b"translate" { translate_property(c.as_slice()) } else { transform(c.as_slice()) };
             out.push((base.saturating_add(TRANSLATE_X), tx.unwrap_or(zero)));
             out.push((base.saturating_add(TRANSLATE_Y), ty.unwrap_or(zero)));
+            if name == b"transform" {
+                let (sx, sy) = scaling(c.as_slice());
+                out.push((base.saturating_add(SCALE_X), Spec::Number(sx)));
+                out.push((base.saturating_add(SCALE_Y), Spec::Number(sy)));
+            }
+            true
+        }
+        b"scale" => {
+            let one = |i: usize| -> Option<i64> {
+                if i < c.len() && c[i].len() == 1 { scale_factor(&c[i][0]) } else { None }
+            };
+            let (sx, sy) = match (one(0), one(1)) {
+                (Some(x), Some(y)) => (x, y),
+                (Some(x), None) => (x, x),
+                _ => (1_000_000, 1_000_000),
+            };
+            out.push((base.saturating_add(SCALE_X), Spec::Number(sx)));
+            out.push((base.saturating_add(SCALE_Y), Spec::Number(sy)));
             true
         }
         b"inset" => {
@@ -514,7 +544,10 @@ fn arg(a: &[Option<Spec>], i: usize) -> Option<Spec> {
 fn transform(c: &[Vec<Tok>]) -> (Option<Spec>, Option<Spec>) {
     let mut tx: Option<Spec> = None;
     let mut ty: Option<Spec> = None;
-    for part in c {
+    for at in 0..c.len() {
+        let Some(part) = c.get(at) else {
+            continue
+        };
         if part.len() == 0 {
             continue;
         }
@@ -523,21 +556,85 @@ fn transform(c: &[Vec<Tok>]) -> (Option<Spec>, Option<Spec>) {
             _ => continue,
         };
         let a = arguments(part.as_slice());
+        // A translation after a scaling is scaled with it.
+        let (fx, fy) = scaling(&c[..at.min(c.len())]);
         match name.as_slice() {
             b"translate" | b"translate3d" => {
-                tx = arg(a.as_slice(), 0);
-                ty = arg(a.as_slice(), 1);
+                tx = scaled(arg(a.as_slice(), 0), fx);
+                ty = scaled(arg(a.as_slice(), 1), fy);
             }
-            b"translatex" => tx = arg(a.as_slice(), 0),
-            b"translatey" => ty = arg(a.as_slice(), 0),
+            b"translatex" => tx = scaled(arg(a.as_slice(), 0), fx),
+            b"translatey" => ty = scaled(arg(a.as_slice(), 0), fy),
             b"matrix" => {
-                tx = arg(a.as_slice(), 4);
-                ty = arg(a.as_slice(), 5);
+                tx = scaled(arg(a.as_slice(), 4), fx);
+                ty = scaled(arg(a.as_slice(), 5), fy);
             }
             _ => {}
         }
     }
     (tx, ty)
+}
+
+/// A scale factor, a number or a percentage, in millionths, from 0 to 1000.
+fn scale_factor(t: &Tok) -> Option<i64> {
+    let x = match t {
+        Tok::Number(n) => number(n.as_slice())?,
+        Tok::Percentage(n) => number(n.as_slice())? / 100,
+        _ => return None,
+    };
+    Some(x.max(0).min(1_000_000_000))
+}
+
+/// The scaling a `transform` list makes, its `scale` functions' (and a `matrix`'s, when it
+/// neither rotates nor skews) multiplied, in millionths.
+fn scaling(c: &[Vec<Tok>]) -> (i64, i64) {
+    let mut sx: i64 = 1_000_000;
+    let mut sy: i64 = 1_000_000;
+    for part in c {
+        if part.len() == 0 {
+            continue;
+        }
+        let name = match &part[0] {
+            Tok::Function(f) => f.to_ascii_lowercase(),
+            _ => continue,
+        };
+        let mut nums: Vec<i64> = Vec::new();
+        for t in part.as_slice() {
+            if let Some(x) = scale_factor(t) {
+                nums.push(x);
+            }
+        }
+        let n0 = if nums.len() > 0 { nums[0] } else { 1_000_000 };
+        let n1 = if nums.len() > 1 { nums[1] } else { n0 };
+        match name.as_slice() {
+            b"scale" | b"scale3d" => {
+                sx = times(sx, n0);
+                sy = times(sy, n1);
+            }
+            b"scalex" => sx = times(sx, n0),
+            b"scaley" => sy = times(sy, n0),
+            _ => {}
+        }
+    }
+    (sx, sy)
+}
+
+/// Length or percentage `s` scaled by `f` millionths.
+fn scaled(s: Option<Spec>, f: i64) -> Option<Spec> {
+    match s {
+        Some(Spec::Length(x, u)) => Some(Spec::Length(times_signed(x, f), u)),
+        Some(Spec::Percent(x)) => Some(Spec::Percent(times_signed(x, f))),
+        other => other,
+    }
+}
+
+fn times_signed(x: i64, f: i64) -> i64 {
+    x.max(-(1 << 50)).min(1 << 50).saturating_mul(f.max(0).min(1_000_000_000)) / 1_000_000
+}
+
+/// Two scale factors multiplied, in millionths.
+fn times(a: i64, b: i64) -> i64 {
+    a.max(0).min(1_000_000_000).saturating_mul(b.max(0).min(1_000_000_000)) / 1_000_000
 }
 
 /// The `translate` property: one or two lengths.
@@ -612,6 +709,14 @@ pub fn resolve(specs: &[Spec], parent: &Flow) -> Flow {
         _ => false,
     };
     f.masked = own(MASK) == Some(1);
+    let scale = |p: usize, inherited: i64| -> i64 {
+        match get(p) {
+            Spec::Number(x) => x.max(0).min(1_000_000_000),
+            Spec::Inherit => inherited,
+            _ => 1_000_000,
+        }
+    };
+    f.scale = [scale(SCALE_X, parent.scale[0]), scale(SCALE_Y, parent.scale[1])];
     f.fit = if inherit(OBJECT_FIT) { parent.fit } else { own(OBJECT_FIT).unwrap_or(0) };
     f.z = match get(Z_INDEX) {
         Spec::Number(x) => (x / 1_000_000).max(-1_000_000_000).min(1_000_000_000),
