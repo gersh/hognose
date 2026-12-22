@@ -246,7 +246,7 @@ the running `gui` and scores its window. The scores today, at 1280×800 unless n
 | Google | 96.5% | 99.9% | |
 | Tuck School (Dartmouth) | 100% | 99.9% | |
 | SF Public Works | 90.9% | 96.5% | icons; a float from an earlier block reaching later ones |
-| Wikipedia, an article | 43.0% | 96.1% | the sidebar's table of contents is taller; masked icons aren't drawn; Indic conjuncts aren't formed |
+| Wikipedia, an article | 43.7% | 96.1% | the sidebar's table of contents is taller; masked icons aren't drawn; Indic conjuncts aren't formed |
 | Wikipedia, the main page | 96.5% | 99.7% | the same |
 | WHATWG HTML standard | 57.4% | 99.0% | not looked into yet |
 
