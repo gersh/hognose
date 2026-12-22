@@ -1,0 +1,255 @@
+//! Rounded rectangles: a box with elliptical corners, as `border-radius` makes them, filled or as
+//! a ring (a border), and images drawn inside one. Positions and radii are in 1/64 pixels.
+//! Edges are anti-aliased: a pixel near one is covered by as many of 16 points on a 4 × 4 grid
+//! in it as fall inside.
+
+use crate::{Canvas, MAX_SIDE, Rect, within};
+
+/// A rectangle with elliptical corners: `radii` are the horizontal and vertical radii of the
+/// top-left, top-right, bottom-right and bottom-left corners, in that order.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Shape {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub radii: [i64; 8],
+}
+
+/// Coordinates are clamped to ±2^30 (of 1/64 pixels) here, so the arithmetic below stays far
+/// from overflow.
+const LIMIT: i64 = 1 << 30;
+
+fn cap(v: i64) -> i64 {
+    v.max(-LIMIT).min(LIMIT)
+}
+
+/// The scale, out of 65536, that fits corners whose radii add up to `sum` along a side `side`
+/// long: 65536 if they fit already, else at most `limit`.
+fn fit(side: i64, sum: i64, limit: i64) -> i64 {
+    let side = side.max(0).min(LIMIT);
+    let sum = sum.max(0).min(2 * LIMIT);
+    let limit = limit.max(0).min(65536);
+    if sum <= side || sum == 0 {
+        return limit;
+    }
+    (side * 65536 / sum).min(limit)
+}
+
+/// `r` scaled by `f` out of 65536.
+fn scaled(r: i64, f: i64) -> i64 {
+    let r = r.max(0).min(LIMIT);
+    let f = f.max(0).min(65536);
+    r * f / 65536
+}
+
+/// `s` with its coordinates clamped, no negative size, and its radii scaled down together until
+/// the corners on each side fit along it (CSS Backgrounds §5.5).
+pub fn normal(s: Shape) -> Shape {
+    let w = s.w.max(0).min(LIMIT);
+    let h = s.h.max(0).min(LIMIT);
+    let r = s.radii;
+    let a = r[0].max(0).min(LIMIT);
+    let b = r[1].max(0).min(LIMIT);
+    let c = r[2].max(0).min(LIMIT);
+    let d = r[3].max(0).min(LIMIT);
+    let e = r[4].max(0).min(LIMIT);
+    let f = r[5].max(0).min(LIMIT);
+    let g = r[6].max(0).min(LIMIT);
+    let k = r[7].max(0).min(LIMIT);
+    // Along the top, right, bottom and left sides.
+    let mut q = fit(w, a + c, 65536);
+    q = fit(h, d + f, q);
+    q = fit(w, e + g, q);
+    q = fit(h, k + b, q);
+    Shape {
+        x: cap(s.x),
+        y: cap(s.y),
+        w,
+        h,
+        radii: [scaled(a, q), scaled(b, q), scaled(c, q), scaled(d, q), scaled(e, q), scaled(f, q), scaled(g, q), scaled(k, q)],
+    }
+}
+
+/// Whether `(dx, dy)`, from an ellipse's center, is inside the ellipse of radii `rx`, `ry`.
+fn in_ellipse(dx: i64, dy: i64, rx: i64, ry: i64) -> bool {
+    if rx <= 0 || ry <= 0 {
+        return false;
+    }
+    let dx = dx.max(0).min(LIMIT);
+    let dy = dy.max(0).min(LIMIT);
+    let a = dx * 1024 / rx;
+    let b = dy * 1024 / ry;
+    if a > 1024 || b > 1024 || a < 0 || b < 0 {
+        return false;
+    }
+    a * a + b * b <= 1024 * 1024
+}
+
+fn plus(a: i64, b: i64) -> i64 {
+    a.saturating_add(b)
+}
+
+fn minus(a: i64, b: i64) -> i64 {
+    a.saturating_sub(b)
+}
+
+/// Whether the point `(px, py)` is inside `s` (normalized).
+pub fn inside(s: &Shape, px: i64, py: i64) -> bool {
+    let r = s.radii;
+    let x1 = plus(s.x, s.w);
+    let y1 = plus(s.y, s.h);
+    if px < s.x || px >= x1 || py < s.y || py >= y1 {
+        return false;
+    }
+    if px < plus(s.x, r[0]) && py < plus(s.y, r[1]) {
+        return in_ellipse(minus(plus(s.x, r[0]), px), minus(plus(s.y, r[1]), py), r[0], r[1]);
+    }
+    if px >= minus(x1, r[2]) && py < plus(s.y, r[3]) {
+        return in_ellipse(minus(px, minus(x1, r[2])), minus(plus(s.y, r[3]), py), r[2], r[3]);
+    }
+    if px >= minus(x1, r[4]) && py >= minus(y1, r[5]) {
+        return in_ellipse(minus(px, minus(x1, r[4])), minus(py, minus(y1, r[5])), r[4], r[5]);
+    }
+    if px < plus(s.x, r[6]) && py >= minus(y1, r[7]) {
+        return in_ellipse(minus(plus(s.x, r[6]), px), minus(py, minus(y1, r[7])), r[6], r[7]);
+    }
+    true
+}
+
+/// Whether the square of side 64 at `(px, py)` is all inside `s`: inside its rectangle and
+/// clear of every corner's box.
+fn all_inside(s: &Shape, px: i64, py: i64) -> bool {
+    let r = s.radii;
+    let x1 = plus(s.x, s.w);
+    let y1 = plus(s.y, s.h);
+    let qx1 = plus(px, 64);
+    let qy1 = plus(py, 64);
+    if px < s.x || qx1 > x1 || py < s.y || qy1 > y1 {
+        return false;
+    }
+    clear(px, py, s.x, s.y, plus(s.x, r[0]), plus(s.y, r[1]))
+        && clear(px, py, minus(x1, r[2]), s.y, x1, plus(s.y, r[3]))
+        && clear(px, py, minus(x1, r[4]), minus(y1, r[5]), x1, y1)
+        && clear(px, py, s.x, minus(y1, r[7]), plus(s.x, r[6]), y1)
+}
+
+/// Whether the square of side 64 at `(px, py)` misses the box `cx0..cx1 × cy0..cy1`.
+fn clear(px: i64, py: i64, cx0: i64, cy0: i64, cx1: i64, cy1: i64) -> bool {
+    plus(px, 64) <= cx0 || px >= cx1 || plus(py, 64) <= cy0 || py >= cy1
+}
+
+/// Whether the square of side 64 at `(px, py)` is all outside `s`'s rectangle.
+fn all_outside(s: &Shape, px: i64, py: i64) -> bool {
+    plus(px, 64) <= s.x || px >= plus(s.x, s.w) || plus(py, 64) <= s.y || py >= plus(s.y, s.h)
+}
+
+/// How much of the pixel whose top left is `(px, py)` (in 1/64 pixels) is inside `outer` and
+/// not inside `inner`, out of 16.
+pub fn coverage(outer: &Shape, inner: Option<&Shape>, px: i64, py: i64) -> u32
+    ensures { result ≤ 16 }
+{
+    if all_outside(outer, px, py) {
+        return 0;
+    }
+    let full_outer = all_inside(outer, px, py);
+    match inner {
+        Some(i) => {
+            if all_inside(i, px, py) {
+                return 0;
+            }
+            if full_outer && all_outside(i, px, py) {
+                return 16;
+            }
+        }
+        None => {
+            if full_outer {
+                return 16;
+            }
+        }
+    }
+    let mut n: u32 = 0;
+    let mut k: u32 = 0;
+    while k < 16 {
+        let sx = plus(px, 8 + 16 * (k % 4) as i64);
+        let sy = plus(py, 8 + 16 * (k / 4) as i64);
+        let hit = inside(outer, sx, sy) && match inner {
+            Some(i) => !inside(i, sx, sy),
+            None => true,
+        };
+        if hit {
+            n += 1;
+        }
+        k += 1;
+    }
+    n
+}
+
+/// The pixel columns or rows a span `a..a + n` (in 1/64 pixels) touches.
+fn span(a: i64, n: i64) -> (i64, i64) {
+    let lo = cap(a).div_euclid(64);
+    let hi = plus(plus(cap(a), cap(n).max(0)), 63).div_euclid(64);
+    (lo, hi)
+}
+
+impl Canvas {
+    /// Fills `outer`, less `inner` if there is one (a ring), with `argb`, anti-aliased.
+    pub fn rounded(&mut self, outer: Shape, inner: Option<Shape>, argb: u32) {
+        let o = normal(outer);
+        let i = match inner {
+            Some(s) => Some(normal(s)),
+            None => None,
+        };
+        let alpha = (argb >> 24).min(255);
+        if alpha == 0 {
+            return;
+        }
+        let (cx0, cx1) = span(o.x, o.w);
+        let (cy0, cy1) = span(o.y, o.h);
+        let x0 = within(cx0, self.cx0, self.cx1);
+        let x1 = within(cx1, x0, self.cx1);
+        let y0 = within(cy0, self.cy0, self.cy1);
+        let y1 = within(cy1, y0, self.cy1);
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                let c = coverage(&o, i.as_ref(), at(x), at(y));
+                if c > 0 {
+                    self.put(x, y, argb, (alpha * c + 8) / 16);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// Draws an image (`iw × ih` pixels, RGBA) scaled to fill `r`, only inside `clip` (in 1/64
+    /// pixels): an image with rounded corners.
+    pub fn image_in(&mut self, rgba: &[u8], iw: usize, ih: usize, r: Rect, clip: Shape) {
+        self.image_shaped(rgba, iw, ih, r, Some(normal(clip)));
+    }
+}
+
+/// The coverage, out of 16, of pixel `(x, y)` by `clip`, or 16 without one.
+pub fn clip_coverage(clip: &Option<Shape>, x: usize, y: usize) -> u32
+    ensures { result ≤ 16 }
+{
+    match clip {
+        Some(s) => coverage(s, None, at(x), at(y)),
+        None => 16,
+    }
+}
+
+/// Where pixel column or row `x` starts, in 1/64 pixels.
+fn at(x: usize) -> i64 {
+    if x < MAX_SIDE { (x as i64) * 64 } else { (MAX_SIDE as i64) * 64 }
+}
+
+/// The pixel rectangle a shape covers, for a caller that needs one.
+pub fn bounds(s: &Shape) -> Rect {
+    let n = normal(*s);
+    let (x0, x1) = span(n.x, n.w);
+    let (y0, y1) = span(n.y, n.h);
+    Rect { x: x0, y: y0, w: minus(x1, x0), h: minus(y1, y0) }
+}

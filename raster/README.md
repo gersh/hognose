@@ -10,6 +10,9 @@ canvas.clip(rect), canvas.unclip()
 canvas.fill(rect, argb)
 canvas.glyph(coverage, w, h, x, y, argb)
 canvas.image(rgba, iw, ih, rect)                    // scaled bilinearly to fill rect
+canvas.rounded(shape, inner, argb)                  // a rectangle with elliptical corners,
+                                                    // less `inner` if given (a border)
+canvas.image_in(rgba, iw, ih, rect, shape)          // an image clipped to such a shape
 text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
 ```
 
@@ -19,16 +22,19 @@ text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
   coordinates and sizes (negative, huge, or past the canvas), and whatever the image or glyph
   buffers hold (too short is drawn as transparent).
 - So every write is to a pixel of the canvas.
+- A rounded pixel's coverage is at most 16 of its 16 sample points.
 
 Not proved: that drawing stays inside the clip, and that the arithmetic is the one below. The
 tests check both.
 
-Four planted bugs check the proofs. The build refuses all four:
+Six planted bugs check the proofs. The build refuses all six:
 
 - a pixel written one past the end of the canvas;
 - an image texel's alpha read past the end of the pixels;
 - a glyph's row loop that never moves on;
-- text that trusts the UTF-8 decoder to move on, which nothing proves.
+- text that trusts the UTF-8 decoder to move on, which nothing proves;
+- a rounded pixel's coverage that counts a 17th sample point;
+- a corner's ellipse test that squares an unbounded ratio (it can overflow).
 
 They are in `tests/planted_bugs.py`.
 
@@ -44,6 +50,13 @@ They are in `tests/planted_bugs.py`.
 - Text: UTF-8, with each malformed byte or cut-off sequence drawn as U+FFFD. Each glyph comes
   from the font's cache at the pen's 1/64-pixel shift, the pen moves by the glyph's advance and
   by the `kern` pair, scaled as FreeType scales kerning.
+- Rounded shapes (`shape.rt`) are in 1/64 pixels. The radii are first scaled down together, by
+  the smallest side over the sum of its two corners' radii (in 1/65536ths), until they fit
+  (CSS Backgrounds §5.5). A pixel's coverage is how many of 16 points, on a 4 × 4 grid at
+  `8 + 16k` 64ths across and down, fall inside the shape and outside `inner`; a point is inside a
+  corner's ellipse when `(dx·1024/rx)² + (dy·1024/ry)² ≤ 1024²`. The color goes over the pixel
+  at alpha `(alpha × coverage + 8) / 16`; an image clipped to a shape has its premultiplied
+  channels and alpha scaled by `coverage / 16` first.
 
 ## How it is tested
 
@@ -53,6 +66,7 @@ each with a numpy model of the arithmetic above too, using FreeType for the glyp
 are often off the canvas or the clip, some sizes are negative or 2^41, and the text includes
 malformed UTF-8.
 
-- 400 scripts (613,556 pixels): every pixel matches.
+- 400 scripts (620,366 pixels), with rounded fills, rings and images clipped to shapes among
+  them: every pixel matches.
 
 A 1280×800 page with 45 lines of text over a blended fill paints in 35 ms.

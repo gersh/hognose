@@ -19,9 +19,12 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `grid-auto-columns`/`-rows`, `grid-row-start`/`-end`, `grid-column-start`/`-end`,
   `justify-items`, `justify-self`. Track lists and area maps don't fit in a `Visual` (it is
   `Copy`), so `compute_grids` returns them in a side table that `Visual.grid` points into.
+  And for decorations (`decor.rt`): `border-top-left-radius` and the other three corners, each
+  a horizontal and a vertical radius.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (only its
   color is used), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
-  `grid-row`, `grid-column`.
+  `grid-row`, `grid-column`, `border-radius` (with `/` for elliptical corners, and
+  `-webkit-border-radius`).
 - `@media` is evaluated on the viewport (see `css/README.md`).
 - `calc()`, `min()`, `max()` and `clamp()` (`css::calc`) for lengths: margins, padding,
   borders, sizes and their limits, `font-size`, `line-height`, flex bases, gaps, offsets and

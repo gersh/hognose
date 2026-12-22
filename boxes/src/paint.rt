@@ -7,7 +7,7 @@ use crate::{Box, Doc, FragKind, Kind, Layout, face_of, style_of, visual_of};
 use font::{Cache, Font};
 use html::Tag;
 use raster::text::text;
-use raster::{Canvas, Rect};
+use raster::{Canvas, Rect, Shape};
 use visual::{Border, BorderStyle};
 
 /// Something to draw, in 1/64 pixels on the page.
@@ -22,6 +22,10 @@ pub enum Item {
     /// clips around it).
     Clip { x: i64, y: i64, w: i64, h: i64 },
     Unclip,
+    /// A rectangle with rounded corners, less `inner` if there is one (a rounded border).
+    Round { shape: Shape, inner: Option<Shape>, argb: u32 },
+    /// An image's content box, drawn only inside a rounded shape.
+    Framed { node: usize, x: i64, y: i64, w: i64, h: i64, clip: Shape },
 }
 
 fn body_of(d: &Doc, root: usize) -> Option<usize> {
@@ -93,10 +97,21 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool) {
     let v = visual_of(d, b.node);
     // A table's captions sit above its border.
     let (y, h) = if b.kind == Kind::Table { (add(b.y, b.shift), sub(b.h, b.shift).max(0)) } else { (b.y, b.h) };
+    let [t, r, bo, l] = b.border;
+    if let Some(radii) = crate::round::radii(&v, b.w, h) {
+        let bg = if !skip_background && !v.flow.masked { v.background } else { 0 };
+        let colors = [
+            side_color(&v.border_top, false),
+            side_color(&v.border_right, true),
+            side_color(&v.border_bottom, true),
+            side_color(&v.border_left, false),
+        ];
+        crate::round::decorate(out, Shape { x: b.x, y, w: b.w, h, radii }, bg, b.border, colors);
+        return;
+    }
     if !skip_background && !v.flow.masked {
         fill(out, b.x, y, b.w, h, v.background);
     }
-    let [t, r, bo, l] = b.border;
     let inner = sub(h, add(t, bo));
     fill(out, b.x, y, b.w, t, side_color(&v.border_top, false));
     fill(out, b.x, sub(add(y, h), bo), b.w, bo, side_color(&v.border_bottom, true));
@@ -142,6 +157,30 @@ fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut 
         }
         let v = visual_of(d, s.node);
         if !v.flow.visible || v.flow.faded {
+            continue;
+        }
+        // A span split over lines is rounded only where it starts and ends.
+        if let Some(radii) = crate::round::radii(&v, s.w, s.h) {
+            let [a, bb, c, dd, e, f, g, k] = radii;
+            let radii = [
+                if s.first { a } else { 0 },
+                if s.first { bb } else { 0 },
+                if s.last { c } else { 0 },
+                if s.last { dd } else { 0 },
+                if s.last { e } else { 0 },
+                if s.last { f } else { 0 },
+                if s.first { g } else { 0 },
+                if s.first { k } else { 0 },
+            ];
+            let bg = if v.flow.masked { 0 } else { v.background };
+            let widths = [
+                v.border_top.width,
+                if s.last { v.border_right.width } else { 0 },
+                v.border_bottom.width,
+                if s.first { v.border_left.width } else { 0 },
+            ];
+            let colors = [v.border_top.color, v.border_right.color, v.border_bottom.color, v.border_left.color];
+            crate::round::decorate(out, Shape { x: s.x, y: s.y, w: s.w, h: s.h, radii }, bg, widths, colors);
             continue;
         }
         if !v.flow.masked {
@@ -296,7 +335,14 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
         if spills {
             out.push(Item::Clip { x: area.0, y: area.1, w: area.2, h: area.3 });
         }
-        out.push(Item::Picture { node: b.node, x, y, w, h });
+        let v = visual_of(d, b.node);
+        match crate::round::radii(&v, b.w, b.h) {
+            Some(radii) => {
+                let clip = crate::round::inset(Shape { x: b.x, y: b.y, w: b.w, h: b.h, radii }, b.border);
+                out.push(Item::Framed { node: b.node, x, y, w, h, clip });
+            }
+            None => out.push(Item::Picture { node: b.node, x, y, w, h }),
+        }
         if spills {
             out.push(Item::Unclip);
         }
@@ -437,6 +483,24 @@ pub struct Bitmap {
 
 /// Draws the display list on `c`, the page scrolled down `scroll` pixels. `caches` keeps drawn
 /// glyphs, one cache per face (a cache serves one font); it grows to `FACES` as needed.
+/// Image `node` drawn scaled to `(x, y, w, h)` on the canvas (in 1/64 pixels), only inside
+/// `clip` if there is one.
+fn picture(c: &mut Canvas, images: &[Bitmap], node: usize, at: (i64, i64, i64, i64), clip: Option<Shape>) {
+    let (x, y, w, h) = at;
+    for b in images {
+        if b.node == node {
+            let x0 = round_px(x);
+            let y0 = round_px(y);
+            let r = Rect { x: x0, y: y0, w: sub(round_px(add(x, w)), x0), h: sub(round_px(add(y, h)), y0) };
+            match clip {
+                Some(s) => c.image_in(b.rgba.as_slice(), b.width, b.height, r, s),
+                None => c.image(b.rgba.as_slice(), b.width, b.height, r),
+            }
+            break;
+        }
+    }
+}
+
 pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Cache>, images: &[Bitmap], scroll: i64) {
     let dy = clamp(scroll).saturating_mul(64);
     while caches.len() < FACES {
@@ -479,16 +543,18 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                     }
                 }
             }
+            Item::Round { shape, inner, argb } => {
+                let up = |s: &Shape| Shape { y: sub(s.y, dy), ..*s };
+                c.rounded(up(shape), match inner {
+                    Some(i) => Some(up(i)),
+                    None => None,
+                }, *argb);
+            }
+            Item::Framed { node, x, y, w, h, clip } => {
+                picture(c, images, *node, (*x, sub(*y, dy), *w, *h), Some(Shape { y: sub(clip.y, dy), ..*clip }));
+            }
             Item::Picture { node, x, y, w, h } => {
-                for b in images {
-                    if b.node == *node {
-                        let x0 = round_px(*x);
-                        let y0 = round_px(sub(*y, dy));
-                        let r = Rect { x: x0, y: y0, w: sub(round_px(add(*x, *w)), x0), h: sub(round_px(sub(add(*y, *h), dy)), y0) };
-                        c.image(b.rgba.as_slice(), b.width, b.height, r);
-                        break;
-                    }
-                }
+                picture(c, images, *node, (*x, sub(*y, dy), *w, *h), None);
             }
         }
     }

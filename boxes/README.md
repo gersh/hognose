@@ -79,6 +79,12 @@ control with the keyboard.
   `visibility: hidden` (inherited, overridable) and `opacity: 0` draw nothing. Hit testing
   follows the same order and clips.
 - `object-fit` (fill, contain, cover, none, scale-down) for images, clipped to the content box.
+- Rounded corners (`round.rt`): `border-radius` rounds a box's background and borders, an
+  inline element's where it starts and ends, and clips an image to its rounded padding box,
+  percentages against the border box. Each border side is the ring between the border box and
+  the box less that side's width, so where two colors meet at a corner the later side covers
+  the earlier (browsers split the corner along a diagonal). Not yet: `overflow` clipping to the
+  rounded corners (it clips to the rectangle), and form controls keep their square look.
 - `display: none`, the canvas background propagated from the root or `<body>`, inset and outset
   border shading as Chromium computes it, underline and line-through, and scrolling the painted
   viewport.
@@ -105,7 +111,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.1% of 333,928 points agree. The points that
+hand-written pages without images and 40 random documents: 98.1% of 339,891 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -148,11 +154,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 17 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+  - 18 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
-    transforms, stacking, clipping, `object-fit` and visibility) at 800 and 360 px wide: 34/34
-    page layouts, 1,344/1,344 elements;
+    transforms, stacking, clipping, `object-fit` and visibility, rounded corners) at 800 and 360 px wide:
+    36/36 page layouts, 1,396/1,396 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly

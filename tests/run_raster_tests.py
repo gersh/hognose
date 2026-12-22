@@ -110,7 +110,8 @@ class Model:
         a = at >> 8
         return a, min(a + 1, size - 1), at & 255
 
-    def image(self, rgba, iw, ih, x, y, w, h):
+    def image(self, rgba, iw, ih, x, y, w, h, clip=None):
+        clip = normal(clip) if clip else None
         if w <= 0 or h <= 0 or w > 1 << 20 or h > 1 << 20:
             return
         a = rgba[:, :, 3].astype(np.int64)
@@ -125,6 +126,9 @@ class Model:
                     top = int(p[ya, xa]) * (256 - fx) + int(p[ya, xb]) * fx
                     bot = int(p[yb, xa]) * (256 - fx) + int(p[yb, xb]) * fx
                     v.append((top * (256 - fy) + bot * fy + 32768) >> 16)
+                if clip:
+                    cov = shape_coverage(clip, None, px * 64, py * 64)
+                    v = [min(t, 255) * cov // 16 for t in v]
                 al = v[3]
                 if al == 0:
                     continue
@@ -133,6 +137,25 @@ class Model:
                 for k, sh in enumerate((16, 8, 0)):
                     out |= min(v[k] + (((d >> sh) & 255) * (255 - al) + 127) // 255, 255) << sh
                 self.canvas[py, px] = out
+
+    def rounded(self, outer, inner, argb):
+        o = normal(outer)
+        i = normal(inner) if inner else None
+        alpha = min(argb >> 24, 255)
+        if alpha == 0:
+            return
+        cx0, cy0, cx1, cy1 = self.clip
+        lo_x, hi_x = shape_span(o[0], o[2])
+        lo_y, hi_y = shape_span(o[1], o[3])
+        x0 = min(max(lo_x, cx0), cx1)
+        x1 = min(max(hi_x, x0), cx1)
+        y0 = min(max(lo_y, cy0), cy1)
+        y1 = min(max(hi_y, y0), cy1)
+        for py in range(y0, y1):
+            for px in range(x0, x1):
+                c = shape_coverage(o, i, px * 64, py * 64)
+                if c:
+                    self.put(px, py, argb, (alpha * c + 8) // 16)
 
     def text(self, s, x, y, size, argb):
         scale = ((size << 16) + self.upem // 2) // self.upem
@@ -157,6 +180,69 @@ class Model:
         return pen
 
 
+LIMIT = 1 << 30
+
+
+def cap(v):
+    return max(-LIMIT, min(LIMIT, v))
+
+
+def normal(s):
+    """raster::shape::normal: clamped, radii scaled (out of 65536) until each side's corners fit."""
+    x, y, w, h, r = s[0], s[1], s[2], s[3], s[4:]
+    w = min(max(w, 0), LIMIT)
+    h = min(max(h, 0), LIMIT)
+    r = [min(max(v, 0), LIMIT) for v in r]
+
+    def fit(side, total, limit):
+        if total <= side or total == 0:
+            return limit
+        return min(side * 65536 // total, limit)
+    q = fit(w, r[0] + r[2], 65536)
+    q = fit(h, r[3] + r[5], q)
+    q = fit(w, r[4] + r[6], q)
+    q = fit(h, r[7] + r[1], q)
+    return (cap(x), cap(y), w, h) + tuple(v * q // 65536 for v in r)
+
+
+def in_ellipse(dx, dy, rx, ry):
+    if rx <= 0 or ry <= 0:
+        return False
+    a = min(max(dx, 0), LIMIT) * 1024 // rx
+    b = min(max(dy, 0), LIMIT) * 1024 // ry
+    return a <= 1024 and b <= 1024 and a * a + b * b <= 1024 * 1024
+
+
+def inside(s, px, py):
+    x, y, w, h, r = s[0], s[1], s[2], s[3], s[4:]
+    x1, y1 = x + w, y + h
+    if px < x or px >= x1 or py < y or py >= y1:
+        return False
+    if px < x + r[0] and py < y + r[1]:
+        return in_ellipse(x + r[0] - px, y + r[1] - py, r[0], r[1])
+    if px >= x1 - r[2] and py < y + r[3]:
+        return in_ellipse(px - (x1 - r[2]), y + r[3] - py, r[2], r[3])
+    if px >= x1 - r[4] and py >= y1 - r[5]:
+        return in_ellipse(px - (x1 - r[4]), py - (y1 - r[5]), r[4], r[5])
+    if px < x + r[6] and py >= y1 - r[7]:
+        return in_ellipse(x + r[6] - px, py - (y1 - r[7]), r[6], r[7])
+    return True
+
+
+def shape_coverage(o, i, px, py):
+    """The pixel at (px, py) (1/64 pixels): how many of its 16 sample points are in o and not i."""
+    n = 0
+    for k in range(16):
+        sx, sy = px + 8 + 16 * (k % 4), py + 8 + 16 * (k // 4)
+        if inside(o, sx, sy) and not (i and inside(i, sx, sy)):
+            n += 1
+    return n
+
+
+def shape_span(a, n):
+    return cap(a) // 64, (cap(a) + max(cap(n), 0) + 63) // 64
+
+
 def number(v):
     return str(v)
 
@@ -167,7 +253,7 @@ def case(rng, font_bytes):
     ops = [("canvas", w, h, int(script[0].split(b"#")[1], 16))]
     script += [f"data {len(font_bytes)}".encode() + b"\n" + font_bytes + b"font"]
     for _ in range(rng.randrange(1, 12)):
-        k = rng.randrange(6)
+        k = rng.randrange(9)
         coord = lambda m: rng.choice([rng.randrange(-20, m + 20), rng.randrange(-1 << 41, 1 << 41), 0])
         size = lambda m: rng.choice([rng.randrange(-5, m + 10), rng.randrange(0, 1 << 41), 0, 1])
         color = rng.choice([rng.randrange(1 << 32), rng.randrange(1 << 24) | 0xFF000000, rng.randrange(1 << 24)])
@@ -191,6 +277,37 @@ def case(rng, font_bytes):
             raw = px.tobytes()
             script.append(f"data {len(raw)}".encode() + b"\n" + raw + f"image {r[0]} {r[1]} {r[2]} {r[3]} {iw} {ih}".encode())
             ops.append(("image", px, iw, ih) + r)
+        elif k in (6, 7, 8):
+            def shape():
+                big = rng.random() < 0.1
+                sw = rng.randrange(-64, (w + 4) * 64) if not big else rng.randrange(-1 << 41, 1 << 41)
+                sh = rng.randrange(-64, (h + 4) * 64) if not big else rng.randrange(-1 << 41, 1 << 41)
+                sx = rng.randrange(-10 * 64, w * 64)
+                sy = rng.randrange(-10 * 64, h * 64)
+                radius = lambda: rng.choice([0, rng.randrange(0, 40 * 64), rng.randrange(-64, 64), rng.randrange(0, 1 << 41)])
+                return (sx, sy, sw, sh) + tuple(radius() for _ in range(8))
+            words = lambda t: " ".join(str(v) for v in t)
+            if k == 6:
+                o = shape()
+                script.append(f"round {words(o)} #{color:08x}".encode())
+                ops.append(("rounded", o, None, color))
+            elif k == 7:
+                o = shape()
+                d = [rng.randrange(0, 6 * 64) for _ in range(4)]
+                i = (o[0] + d[3], o[1] + d[0], o[2] - d[1] - d[3], o[3] - d[0] - d[2]) + tuple(max(v - d[0], 0) for v in o[4:])
+                if rng.random() < 0.3:
+                    i = shape()
+                script.append(f"ring {words(o)} {words(i)} #{color:08x}".encode())
+                ops.append(("rounded", o, i, color))
+            else:
+                iw, ih = rng.randrange(1, 8), rng.randrange(1, 8)
+                px = np.array([[[rng.randrange(256), rng.randrange(256), rng.randrange(256),
+                                 rng.choice([0, 255, rng.randrange(256)])] for _ in range(iw)] for _ in range(ih)], np.uint8)
+                r = (rng.randrange(-10, w), rng.randrange(-10, h), rng.randrange(1, 2 * w + 2), rng.randrange(1, 2 * h + 2))
+                c = shape()
+                raw = px.tobytes()
+                script.append(f"data {len(raw)}".encode() + b"\n" + raw + f"imagein {words(r)} {iw} {ih} {words(c)}".encode())
+                ops.append(("imagein", px, iw, ih, r, c))
         else:
             s = b" ".join(rng.choice(WORDS) for _ in range(rng.randrange(1, 4)))
             x, y = rng.randrange(-200, w * 64), rng.randrange(-5, h + 20)
@@ -213,6 +330,11 @@ def run_model(model, ops):
         elif k == "unclip":
             H, W = model.canvas.shape
             model.clip = (0, 0, W, H)
+        elif k == "rounded":
+            model.rounded(*op[1:])
+        elif k == "imagein":
+            px, iw, ih, r, c = op[1:]
+            model.image(px, iw, ih, *r, clip=c)
         elif k == "image":
             px, iw, ih, x, y, w, h = op[1:]
             model.image(px, iw, ih, x, y, w, h)

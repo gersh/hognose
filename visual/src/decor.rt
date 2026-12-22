@@ -1,0 +1,163 @@
+//! Decoration properties: `border-radius` and its longhands. They are numbered from `lib`'s
+//! `DECOR`, as `flow`'s and `grid`'s are.
+
+use css::syntax::Tok;
+use crate::Len;
+use crate::values::{Basis, Spec, components, len_of, length_in};
+
+/// The corner radii, each a horizontal and a vertical one: top left, top right, bottom right,
+/// bottom left, in the order `raster::Shape` takes them.
+pub const RADIUS: usize = 0;
+pub const COUNT: usize = 8;
+
+/// An element's computed decorations.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Decor {
+    /// In 1/64 pixels, or a percentage of the border box's width (horizontal radii) or height
+    /// (vertical radii).
+    pub radii: [Len; 8],
+}
+
+pub fn initial() -> Decor {
+    Decor { radii: [Len::Px(0); 8] }
+}
+
+/// The horizontal and vertical radius numbers of the corner a longhand names.
+fn corner(name: &[u8]) -> Option<(usize, usize)> {
+    match name {
+        b"border-top-left-radius" => Some((0, 1)),
+        b"border-top-right-radius" => Some((2, 3)),
+        b"border-bottom-right-radius" => Some((4, 5)),
+        b"border-bottom-left-radius" => Some((6, 7)),
+        _ => None,
+    }
+}
+
+/// The longhands a property sets, for the CSS-wide keywords.
+pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
+    if name == b"border-radius" || name == b"-webkit-border-radius" {
+        return Some([0, 1, 2, 3, 4, 5, 6, 7].to_vec());
+    }
+    let (x, y) = corner(name)?;
+    Some([x, y].to_vec())
+}
+
+/// A radius: a length or percentage, not negative.
+fn radius(v: &[Tok]) -> Option<Spec> {
+    match length_in(v, false)? {
+        Spec::Length(x, u) => if x >= 0 { Some(Spec::Length(x, u)) } else { None },
+        Spec::Percent(x) => if x >= 0 { Some(Spec::Percent(x)) } else { None },
+        Spec::Calc(c, _) => Some(Spec::Calc(c, true)),
+        _ => None,
+    }
+}
+
+/// The tokens before and after a top-level `/`, if there is one.
+fn halves(v: &[Tok]) -> (Vec<Tok>, Option<Vec<Tok>>) {
+    let mut first: Vec<Tok> = Vec::new();
+    let mut second: Vec<Tok> = Vec::new();
+    let mut seen = false;
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            Tok::Delim(b'/') => {
+                if depth == 0 && !seen {
+                    seen = true;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if seen {
+            second.push(t.clone());
+        } else {
+            first.push(t.clone());
+        }
+    }
+    (first, if seen { Some(second) } else { None })
+}
+
+/// One to four radii, for the corners top left, top right, bottom right, bottom left.
+fn four(v: &[Tok]) -> Option<[Spec; 4]> {
+    let c = components(v);
+    let mut got: Vec<Spec> = Vec::new();
+    for t in c.as_slice() {
+        got.push(radius(t.as_slice())?);
+    }
+    let at = |k: usize| if k < got.len() { got[k] } else { Spec::Initial };
+    match got.len() {
+        1 => Some([at(0), at(0), at(0), at(0)]),
+        2 => Some([at(0), at(1), at(0), at(1)]),
+        3 => Some([at(0), at(1), at(2), at(1)]),
+        4 => Some([at(0), at(1), at(2), at(3)]),
+        _ => None,
+    }
+}
+
+/// The longhand values a declaration of `name` sets, numbered from `base`; false if `name` is
+/// not one of these properties. An invalid value sets nothing.
+pub fn shorthand(name: &[u8], v: &[Tok], base: usize, out: &mut Vec<(usize, Spec)>) -> bool {
+    if name == b"border-radius" || name == b"-webkit-border-radius" {
+        let (a, b) = halves(v);
+        let Some(h) = four(a.as_slice()) else {
+            return true
+        };
+        let w = match b {
+            Some(b) => match four(b.as_slice()) {
+                Some(w) => w,
+                None => return true,
+            },
+            None => h,
+        };
+        let [h0, h1, h2, h3] = h;
+        let [w0, w1, w2, w3] = w;
+        out.push((base.saturating_add(0), h0));
+        out.push((base.saturating_add(1), w0));
+        out.push((base.saturating_add(2), h1));
+        out.push((base.saturating_add(3), w1));
+        out.push((base.saturating_add(4), h2));
+        out.push((base.saturating_add(5), w2));
+        out.push((base.saturating_add(6), h3));
+        out.push((base.saturating_add(7), w3));
+        return true;
+    }
+    let Some((cx, cy)) = corner(name) else {
+        return false
+    };
+    let parts = components(v);
+    let first = match parts.get(0) {
+        Some(t) => radius(t.as_slice()),
+        None => None,
+    };
+    let second = match parts.get(1) {
+        Some(t) => radius(t.as_slice()),
+        None => first,
+    };
+    if let (Some(x), Some(y)) = (first, second) {
+        if parts.len() <= 2 {
+            out.push((base.saturating_add(cx), x));
+            out.push((base.saturating_add(cy), y));
+        }
+    }
+    true
+}
+
+/// The computed decorations from the cascaded values `specs` (`COUNT` of them, by number; a
+/// missing one is `initial`). None of them inherits.
+pub fn resolve(specs: &[Spec], b: &Basis) -> Decor {
+    let r = |k: usize| radius_of(match specs.get(RADIUS.saturating_add(k)) {
+        Some(s) => *s,
+        None => Spec::Initial,
+    }, b);
+    Decor { radii: [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)] }
+}
+
+fn radius_of(s: Spec, b: &Basis) -> Len {
+    match len_of(s, b, Len::Px(0)) {
+        Len::Px(x) => Len::Px(x.max(0)),
+        Len::Pct(p, x) => Len::Pct(p.max(0), x),
+        _ => Len::Px(0),
+    }
+}
