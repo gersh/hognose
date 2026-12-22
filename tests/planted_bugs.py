@@ -287,6 +287,18 @@ BUGS = [
      "                            depth = depth.saturating_sub(1);",
      "                            depth -= 1;",
      "//css"),
+    ("an Arabic word is reversed from a piece that may not end before the last one did",
+     "boxes/src/arabic.rt",
+     """            let mut start = end - 1;""",
+     """            let mut start = end;""",
+     "//boxes"),
+    ("a letter's neighbour before it is looked for past the start of the word",
+     "boxes/src/arabic.rt",
+     """    let mut j = at.min(cs.len());
+    while j > 0 {""",
+     """    let mut j = at.min(cs.len());
+    while j < cs.len() {""",
+     "//boxes"),
     ("a run of text in a fallback font is sliced from the run before without checking it",
      "boxes/src/paint.rt",
      """                        if j < caches.len() && from <= to && to <= s.len() {""",

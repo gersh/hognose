@@ -1,0 +1,197 @@
+//! Arabic joining: each letter takes its isolated, final, initial or medial presentation form
+//! by whether its neighbours join to it, lam and alef make their ligature, and a word wholly in
+//! Arabic is reversed (its pieces kept with their marks) so that it is drawn right to left.
+//! The forms come from Unicode's presentation-form blocks (`arabic_data.rt`), which DejaVu Sans
+//! covers, so this is the shaping its `init`, `medi`, `fina` and `rlig` features give.
+
+use crate::arabic_data::{FORMS, LAM_ALEF};
+use raster::text::next_char;
+
+/// Letter `c`'s four forms (isolated, final, initial, medial; 0 where there is none).
+fn forms(c: u32) -> Option<(u32, u32, u32, u32)> {
+    if c < 0x600 || c >= 0x780 {
+        return None;
+    }
+    for k in 0..FORMS.len() {
+        let Some(&(b, i, f, n, m)) = FORMS.get(k) else {
+            return None
+        };
+        if b == c {
+            return Some((i, f, n, m));
+        }
+    }
+    None
+}
+
+/// Whether `c` is an Arabic mark, which is skipped when looking for a letter's neighbours.
+fn mark(c: u32) -> bool {
+    (c >= 0x610 && c <= 0x61a) || (c >= 0x64b && c <= 0x65f) || c == 0x670
+        || (c >= 0x6d6 && c <= 0x6dc) || (c >= 0x6df && c <= 0x6e4) || c == 0x6e7 || c == 0x6e8
+        || (c >= 0x6ea && c <= 0x6ed)
+}
+
+/// Whether `c` is drawn right to left: Arabic, its supplement, or its presentation forms.
+fn arabic(c: u32) -> bool {
+    (c >= 0x600 && c < 0x700) || (c >= 0x750 && c < 0x780) || (c >= 0xfb50 && c < 0xfe00)
+        || (c >= 0xfe70 && c < 0xff00)
+}
+
+/// The ligature of lam with alef `c`: its isolated and final forms.
+fn lam_alef(c: u32) -> Option<(u32, u32)> {
+    for k in 0..LAM_ALEF.len() {
+        let Some(&(a, i, f)) = LAM_ALEF.get(k) else {
+            return None
+        };
+        if a == c {
+            return Some((i, f));
+        }
+    }
+    None
+}
+
+/// Whether the letter before `cs[at]`, past marks, joins to the letter after it (has an
+/// initial form, so a medial one too).
+fn joins_before(cs: &[u32], at: usize) -> bool {
+    let mut j = at.min(cs.len());
+    while j > 0 {
+        j -= 1;
+        let Some(&c) = cs.get(j) else {
+            return false
+        };
+        if !mark(c) {
+            return match forms(c) {
+                Some((_, _, n, _)) => n != 0,
+                None => false,
+            };
+        }
+    }
+    false
+}
+
+/// Whether the letter after `cs[at]`, past marks, joins to the one before it (has a final
+/// form).
+fn joins_after(cs: &[u32], at: usize) -> bool {
+    for j in at.saturating_add(1)..cs.len() {
+        let Some(&c) = cs.get(j) else {
+            return false
+        };
+        if !mark(c) {
+            return match forms(c) {
+                Some((_, f, _, _)) => f != 0,
+                None => false,
+            };
+        }
+    }
+    false
+}
+
+/// `s` (UTF-8) with its Arabic letters in their joining forms, in drawing order. Text without
+/// Arabic comes back as it is.
+pub fn shape(s: &[u8]) -> Vec<u8> {
+    let mut any = false;
+    for k in 0..s.len() {
+        let Some(&b) = s.get(k) else {
+            break
+        };
+        if b >= 0xd8 && b <= 0xdd {
+            any = true;
+        }
+    }
+    if !any {
+        return s.to_vec();
+    }
+    let mut cs: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() {
+        let (c, next) = next_char(s, i);
+        cs.push(c);
+        i = next.max(i + 1);
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut all = true;
+    for k in 0..cs.len() {
+        let Some(&c) = cs.get(k) else {
+            break
+        };
+        if !arabic(c) && !mark(c) {
+            all = false;
+        }
+        // Lam then an alef is one ligature, put in place of the lam; the alef is dropped.
+        if c == 0x644 {
+            if let Some(&a) = cs.get(k.saturating_add(1)) {
+                if let Some((iso, fin)) = lam_alef(a) {
+                    out.push(if joins_before(cs.as_slice(), k) { fin } else { iso });
+                    continue;
+                }
+            }
+        }
+        if k > 0 && c >= 0x622 && c <= 0x627 {
+            if let Some(&0x644) = cs.get(k - 1) {
+                if lam_alef(c).is_some() {
+                    continue;
+                }
+            }
+        }
+        let Some((iso, fin, ini, med)) = forms(c) else {
+            out.push(c);
+            continue
+        };
+        let before = joins_before(cs.as_slice(), k);
+        let after = ini != 0 && joins_after(cs.as_slice(), k);
+        let form = if before && after && med != 0 {
+            med
+        } else if before && fin != 0 {
+            fin
+        } else if after {
+            ini
+        } else {
+            iso
+        };
+        out.push(if form != 0 { form } else { c });
+    }
+    let mut text: Vec<u8> = Vec::new();
+    if all {
+        // Right to left: each letter with the marks after it, last first.
+        let mut end = out.len();
+        while end > 0 {
+            let mut start = end - 1;
+            while start > 0 {
+                let Some(&c) = out.get(start) else {
+                    break
+                };
+                if !mark(c) {
+                    break;
+                }
+                start -= 1;
+            }
+            for k in start..end {
+                if let Some(&c) = out.get(k) {
+                    push_char(&mut text, c);
+                }
+            }
+            end = start;
+        }
+    } else {
+        for k in 0..out.len() {
+            if let Some(&c) = out.get(k) {
+                push_char(&mut text, c);
+            }
+        }
+    }
+    text
+}
+
+/// Appends `c` (a code point below U+10000) to `s` in UTF-8.
+fn push_char(s: &mut Vec<u8>, c: u32) {
+    let c = c.min(0xffff);
+    if c < 0x80 {
+        s.push(c as u8);
+    } else if c < 0x800 {
+        s.push((0xc0 | (c >> 6)) as u8);
+        s.push((0x80 | (c & 0x3f)) as u8);
+    } else {
+        s.push((0xe0 | (c >> 12)) as u8);
+        s.push((0x80 | ((c >> 6) & 0x3f)) as u8);
+        s.push((0x80 | (c & 0x3f)) as u8);
+    }
+}

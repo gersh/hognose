@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-177 bugs were planted on purpose across the crates, and the prover refused every one.
+179 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -85,8 +85,8 @@ site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wiki
 - background images (rounded corners, linear gradients and shadows are done);
 - `:hover` and `:focus` (generated content is done);
 - partial opacity, scaling and rotation, masks;
-- italics, web fonts (`@font-face`), shaping for scripts that need it (Arabic joining, Indic
-  conjuncts), and fallback fonts for emoji and CJK (FreeSans and FreeSerif are the fallbacks
+- italics, web fonts (`@font-face`), shaping for Indic conjuncts (Arabic letters join now),
+  the order of words on right-to-left lines (bidi), and fallback fonts for emoji and CJK (FreeSans and FreeSerif are the fallbacks
   now);
 - table cells spanning rows, and SVG images.
 
@@ -127,8 +127,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   browser.)
 - Partial opacity, `rotate` and text drawn at a `scale`, then masks. (`scale` sizes boxes.)
 - Text: italics, `@font-face` with WOFF2 (which needs a verified Brotli decoder), GSUB/GPOS
-  shaping (Arabic, Indic), CJK and emoji fallbacks, `text-decoration` styles. (Fallback to
-  FreeSans and FreeSerif is done.)
+  shaping (Indic), bidi, CJK and emoji fallbacks, `text-decoration` styles. (Fallback to
+  FreeSans and FreeSerif, and Arabic joining, are done.)
 - Tables: `rowspan`. Images: SVG, and failed images that keep their `width` and `height`.
 - More sites in `tests/run_site_tests.py`, so progress is measured on what people visit.
 

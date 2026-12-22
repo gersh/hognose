@@ -20,6 +20,10 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Arabic joining.** Arabic letters take their isolated, initial, medial and final forms
+  and lam-alef its ligature, as DejaVu Sans's own shaping gives them, and a word wholly in
+  Arabic is drawn right to left. Serif and mono text falls back to DejaVu Sans first, as in
+  Chromium. (Words on a right-to-left line are still in source order: no bidi yet.)
 - **Fallback fonts.** A character none of the DejaVu faces has (Bengali, Devanagari, many
   more) is measured and drawn in GNU FreeFont's FreeSans, or FreeSerif for serif text, as
   Chromium falls back to them; with `line-height: normal` its line is as tall as that font's.
