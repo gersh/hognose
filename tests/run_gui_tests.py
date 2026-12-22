@@ -42,6 +42,9 @@ SITE = {
     '/blue.html': STYLE + block('#0000ff'),
     '/long.html': STYLE + block('#ff0000', 400) + block('#00aa00', 400) + block('#0000ff', 400)
         + "<p><a href=#bottom style='font-size:30px'>down</a>" + block('#ffffff', 300) + "<h1 id=bottom>bottom</h1>" + block('#00aa00', 600),
+    # The root as tall as the window, and the content running past it, as Wikipedia's skin has it.
+    '/full.html': "<style>html, body {height: 100%} body {margin: 0}</style>" + block('#ff0000', 400) + block('#00aa00', 400)
+        + block('#0000ff', 400),
     '/jump.html': STYLE + "<p><a href=#far style='font-size:30px'>far</a>" + block('#ffffff', 900) + block('#0000ff', 100, id='far')
         + block('#ffffff', 900),
     '/form.html': STYLE + """<form action=/echo>
@@ -258,6 +261,23 @@ def case_scroll(base):
         no_update(c)
         c.tap(0xff54)  # Down at the bottom: nothing moves
         no_update(c)
+    finally:
+        g.close()
+
+def case_scroll_past_root(base):
+    # html and body are 100% tall, so the root box is the window's height; the page must still
+    # scroll to the content below it, as browsers scroll the root's overflow.
+    g = Gui(base + '/full.html', ['--no-js'])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 10, RED, 'the top')
+        for _ in range(9):
+            c.pointer(300, 300, 16); c.pointer(300, 300, 0)
+        update(c, 'wheel')
+        expect(c, 100, BAR + 10, GREEN, 'after the wheel (432 px)')
+        c.tap(0xff57)  # End
+        update(c, 'end')
+        expect(c, 100, H - 5, BLUE, 'after End')
     finally:
         g.close()
 
