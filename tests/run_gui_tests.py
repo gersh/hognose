@@ -59,7 +59,7 @@ SITE = {
     '/live.html': STYLE + block('#ff0000', 50, id='box') + """<p><button id=b style='font-size:30px'>Blue</button>
 <script>b.onclick = () => { document.getElementById('box').style.background = '#0000ff'; };</script>""",
     '/timer.html': STYLE + block('#ff0000', 50, id='box') + """<script>
-setTimeout(() => { document.getElementById('box').style.background = '#00aa00'; }, 400);</script>""",
+setTimeout(() => { document.getElementById('box').style.background = '#00aa00'; }, 1500);</script>""",
     '/fetch.html': STYLE + block('#ff0000', 50, id='box') + """<p><button id=b style='font-size:30px'>Load</button>
 <script>b.onclick = async () => { const r = await fetch('/color'); const c = await r.text();
 document.getElementById('box').style.background = c; };</script>""",
@@ -370,6 +370,8 @@ def case_timer(base):
     g = Gui(base + '/timer.html', ['--engine', ENGINE])
     try:
         c = g.connect()
+        # The timer counts from the load, so it has not fired yet: the update has to wait for it.
+        expect(c, 100, BAR + 20, RED, 'before the timer')
         start = time.time()
         update(c, 'timer')
         took = time.time() - start

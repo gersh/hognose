@@ -1,5 +1,5 @@
-//! HTTP/1.1 messages (RFC 9110, 9112): the request a browser sends, and the parsing of the response
-//! it reads back over a connection that the server closes (`Connection: close`).
+//! HTTP/1.1 messages (RFC 9110, 9112): the request a browser sends, where the response it reads
+//! back ends (`message_end`, so that the connection can carry the next), and its parsing.
 //!
 //! The parser is lenient where browsers are: a line may end in LF alone, a folded header line
 //! continues the one before, and a body may be cut short. It refuses what would make the body's
@@ -96,7 +96,7 @@ pub fn request_with(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], 
         push_decimal(&mut out, port as usize);
     }
     out.extend_from_slice(b"\r\nUser-Agent: hognose/0.1\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.5\r\n");
-    out.extend_from_slice(b"Accept-Encoding: identity\r\nConnection: close\r\n");
+    out.extend_from_slice(b"Accept-Encoding: identity\r\nConnection: keep-alive\r\n");
     if cookie.len() > 0 {
         push_header(&mut out, b"Cookie: ", cookie);
     }
@@ -125,7 +125,7 @@ pub fn port_of(url: &Url) -> u16 {
     }
 }
 
-fn push_decimal(out: &mut Vec<u8>, n: usize) {
+pub fn push_decimal(out: &mut Vec<u8>, n: usize) {
     let mut digits = Vec::new();
     let mut m = n;
     let mut budget: usize = 24;
@@ -270,8 +270,8 @@ fn status_line(l: &[u8]) -> Option<(u16, Vec<u8>)> {
     Some((code as u16, reason))
 }
 
-/// Parses a whole response, as read until the server closed the connection. Interim (1xx)
-/// responses before the final one are skipped.
+/// Parses a whole response: cut where `message_end` says, or as read until the server closed the
+/// connection. Interim (1xx) responses before the final one are skipped.
 pub fn parse_response(raw: &[u8]) -> Result<Response, Error> {
     let mut i: usize = 0;
     let mut budget: usize = 32;
@@ -377,6 +377,190 @@ pub fn parse_response(raw: &[u8]) -> Result<Response, Error> {
         return Ok(r);
     }
     Err(Error::NotHttp)
+}
+
+/// Whether the comma-separated list `value` has `token`, in any case.
+fn has_token(value: &[u8], token: &[u8]) -> bool {
+    for part in split_commas(value).as_slice() {
+        if eq_lower(trim(part.as_slice()), token) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `a` is `b` (in lowercase) in any case.
+fn eq_lower(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < a.len() && k < b.len() {
+        if lower(a[k]) != b[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Where a chunked body that starts at `p` ends, after its last chunk and trailers, if all of it
+/// is in `s`.
+fn chunked_end(s: &[u8], start: usize) -> Option<usize>
+    ensures { (e : ℕ) → result ≡ Some e → e ≤ length s.now }
+{
+    let mut p = start;
+    while p < s.len() {
+        let e = line_end(s, p);
+        if e >= s.len() {
+            return None;
+        }
+        let l = line(s, p, e);
+        let mut size: usize = 0;
+        let mut digits: usize = 0;
+        let mut k: usize = 0;
+        while k < l.len() {
+            match hex_digit(l[k]) {
+                Some(d) => {
+                    if size >= 0x100000000000 {
+                        return None;
+                    }
+                    size = size * 16 + d;
+                    digits += 1;
+                }
+                None => break,
+            }
+            k += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        p = e + 1;
+        if size == 0 {
+            // Trailers, up to an empty line.
+            while p < s.len() {
+                let te = line_end(s, p);
+                if te >= s.len() {
+                    return None;
+                }
+                let t = line(s, p, te);
+                p = te + 1;
+                if t.len() == 0 {
+                    return Some(p);
+                }
+            }
+            return None;
+        }
+        if p > s.len() || size >= s.len() - p {
+            return None;
+        }
+        p += size;
+        // The line end after the data.
+        if s[p] == b'\r' {
+            p += 1;
+        }
+        if p < s.len() && s[p] == b'\n' {
+            p += 1;
+        } else if p >= s.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Where the response at the start of `raw` ends, once all of it has come, and whether the
+/// connection can carry another request after it. `None` while it may go on: its headers or its
+/// body are not all there, or it has no length and ends when the server closes. `head` is for
+/// a response to `HEAD`, which has no body. Interim (1xx) responses before it are counted in.
+pub fn message_end(raw: &[u8], head: bool) -> Option<(usize, bool)>
+    ensures { elim result [ Some f ↦ f.0 ≤ length raw.now | None ↦ ⊤ ] }
+{
+    let mut i: usize = 0;
+    let mut budget: usize = 32;
+    while budget > 0 {
+        budget -= 1;
+        let end = line_end(raw, i);
+        if end >= raw.len() {
+            return None;
+        }
+        let first = line(raw, i, end);
+        let (status, _) = status_line(first)?;
+        // HTTP/1.0 closes unless asked not to, and this client doesn't ask.
+        let mut keep = first.len() > 7 && first[7] == b'1';
+        let mut length: Option<usize> = None;
+        let mut chunked = false;
+        let mut seen_encoding = false;
+        let mut p = end + 1;
+        let mut ended = false;
+        while p < raw.len() {
+            let e = line_end(raw, p);
+            if e >= raw.len() {
+                return None;
+            }
+            let l = line(raw, p, e);
+            p = e + 1;
+            if l.len() == 0 {
+                ended = true;
+                break;
+            }
+            if is_space(l[0]) {
+                // A folded line could continue a header that frames the body: read until close.
+                return None;
+            }
+            let mut colon = l.len();
+            let mut k: usize = 0;
+            while k < l.len() {
+                if l[k] == b':' {
+                    colon = k;
+                    break;
+                }
+                k += 1;
+            }
+            if colon >= l.len() {
+                continue;
+            }
+            let name = trim(&l[..colon]);
+            let value = trim(&l[colon + 1..]);
+            if eq_lower(name, b"content-length") {
+                // A length that is not one number makes the parser refuse the response anyway.
+                let n = decimal(value)?;
+                if let Some(m) = length {
+                    if m != n {
+                        return None;
+                    }
+                }
+                length = Some(n);
+            } else if eq_lower(name, b"transfer-encoding") && !seen_encoding {
+                // The first, as `parse_response` takes it.
+                seen_encoding = true;
+                chunked = last_token_is(value, b"chunked");
+            } else if eq_lower(name, b"connection") {
+                if has_token(value, b"close") {
+                    keep = false;
+                }
+            }
+        }
+        if !ended {
+            return None;
+        }
+        if status >= 100 && status < 200 {
+            i = p;
+            continue;
+        }
+        if head || status == 204 || status == 304 {
+            return Some((p, keep));
+        }
+        if chunked {
+            let e = chunked_end(raw, p)?;
+            return Some((e, keep));
+        }
+        let n = length?;
+        if p > raw.len() || n > raw.len() - p {
+            return None;
+        }
+        return Some((p + n, keep));
+    }
+    None
 }
 
 fn split_commas(s: &[u8]) -> Vec<Vec<u8>> {

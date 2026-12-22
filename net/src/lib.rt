@@ -12,7 +12,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::RefPath;
 use std::time::Duration;
 use cookie::Jar;
-use web::http::{self, Response, header, is_method, parse_response, port_of, redirect, request_with};
+use web::http::{self, Response, header, is_method, message_end, parse_response, port_of, redirect, request_with};
 use web::url::{Url, percent_decode, path_text, serialize};
 
 pub mod https;
@@ -164,15 +164,17 @@ fn read_file(url: &Url) -> Result<Fetched, Failure> {
     })
 }
 
-/// Reads from `from` until it ends, fails, or passes `MAX_RESPONSE`.
+/// Reads a response from `from`: until `message_end` says it is whole (`head` for a `HEAD`
+/// request), or it ends, fails, or passes `MAX_RESPONSE`. Also says whether the connection can
+/// carry another request.
 #[partial]
 #[unconfined]
-fn read_all<R: Read>(from: &mut R) -> Result<Vec<u8>, Failure> {
+fn read_response<R: Read>(from: &mut R, head: bool) -> Result<(Vec<u8>, bool), Failure> {
     let mut raw = Vec::new();
     let mut buffer = [0u8; 16384];
     loop {
         match from.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => return Ok((raw, false)),
             Ok(n) => {
                 if n <= buffer.len() {
                     raw.extend_from_slice(&buffer[..n]);
@@ -180,12 +182,80 @@ fn read_all<R: Read>(from: &mut R) -> Result<Vec<u8>, Failure> {
                 if raw.len() > MAX_RESPONSE {
                     return Err(Failure::TooLarge);
                 }
+                if let Some((e, keep)) = message_end(raw.as_slice(), head) {
+                    // Anything past the response would be a reply to no request.
+                    let whole = e == raw.len();
+                    return Ok((raw, keep && whole));
+                }
             }
             // A timeout or a reset ends the response; the parser says if it is whole.
-            Err(_) => break,
+            Err(_) => return Ok((raw, false)),
         }
     }
-    Ok(raw)
+}
+
+/// Connections kept open after a response, for the next request to the same origin.
+#[derive(Drop)]
+pub struct Pool {
+    open: Vec<Kept>,
+}
+
+/// An open connection: over TLS for `https:`.
+#[derive(Drop)]
+struct Kept {
+    https: bool,
+    host: Vec<u8>,
+    port: u16,
+    stream: TcpStream,
+    tls: Option<https::Connection>,
+}
+
+/// At most this many connections stay open.
+const MAX_KEPT: usize = 8;
+
+/// A pool with no connection in it.
+pub fn new_pool() -> Pool {
+    Pool { open: Vec::new() }
+}
+
+/// Takes a kept connection to the origin out of the pool, if there is one.
+#[unconfined]
+fn take(pool: &mut Pool, https: bool, host: &[u8], port: u16) -> Option<Kept> {
+    let mut i: usize = 0;
+    while i < pool.open.len() {
+        if pool.open[i].https == https && pool.open[i].port == port && pool.open[i].host.as_slice() == host {
+            return Some(pool.open.remove(i));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Puts a connection back, closing the oldest if there are too many.
+#[unconfined]
+fn put(pool: &mut Pool, k: Kept) {
+    if pool.open.len() >= MAX_KEPT {
+        let _ = pool.open.remove(0);
+    }
+    pool.open.push(k);
+}
+
+/// Sends a request over a connection and reads its response.
+#[partial]
+#[unconfined]
+fn attempt(k: &mut Kept, request: &[u8], head: bool) -> Result<(Vec<u8>, bool), Failure> {
+    match &mut k.tls {
+        Some(c) => match https::request(&mut k.stream, c, request, head) {
+            Ok(got) => Ok(got),
+            Err(e) => Err(Failure::Tls(e)),
+        },
+        None => {
+            if k.stream.write_all(request).is_err() {
+                return Err(Failure::Send);
+            }
+            read_response(&mut k.stream, head)
+        }
+    }
 }
 
 /// A connection to the URL's host and port.
@@ -220,18 +290,6 @@ fn connect(url: &Url) -> Result<TcpStream, Failure> {
     Ok(stream)
 }
 
-/// Sends a request for an `http:` URL, and reads the response until the server closes.
-#[partial]
-#[unconfined]
-fn exchange_tcp(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut stream = connect(url)?;
-    if stream.write_all(request_with(url, method, content_type, body, cookie).as_slice()).is_err() {
-        return Err(Failure::Send);
-    }
-    read_all(&mut stream)
-}
-
-/// Sends a request for an `https:` URL over TLS 1.3, trusting the compiled-in roots, and reads
 /// The roots `https:` trusts: Mozilla's, compiled in, and the certificates in the PEM file named
 /// by `HOGNOSE_EXTRA_ROOTS`, if it is set (for a network whose proxy inspects TLS, or for tests).
 #[partial]
@@ -248,20 +306,45 @@ fn roots() -> Vec<Vec<u8>> {
     all
 }
 
-/// the response.
+/// Sends a request for an `http:` or `https:` URL (over TLS 1.3, see `https`) and reads the
+/// response, over a connection from the pool if one to the origin is open, and puts the
+/// connection back if it can carry another request. A kept connection that fails before any of
+/// a response comes (the server may have closed it) is dropped, and the request goes again over
+/// a new one.
 #[partial]
 #[unconfined]
-fn exchange_tls(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut stream = connect(url)?;
+fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &[u8], pool: &mut Pool) -> Result<Vec<u8>, Failure> {
+    let secure = url.scheme.as_slice() == b"https";
     let host = match &url.host {
         Some(h) => h.clone(),
         None => Vec::new(),
     };
+    let port = port_of(url);
     let request = request_with(url, method, content_type, body, cookie);
-    match https::exchange(&mut stream, host.as_slice(), request.as_slice(), &roots(), now_seconds()) {
-        Ok(raw) => Ok(raw),
-        Err(e) => Err(Failure::Tls(e)),
+    let head = method == b"HEAD";
+    if let Some(mut k) = take(pool, secure, host.as_slice(), port) {
+        if let Ok((raw, keep)) = attempt(&mut k, request.as_slice(), head) {
+            if raw.len() > 0 {
+                if keep {
+                    put(pool, k);
+                }
+                return Ok(raw);
+            }
+        }
     }
+    let stream = connect(url)?;
+    let mut k = Kept { https: secure, host: host.clone(), port, stream, tls: None };
+    if secure {
+        match https::handshake(&mut k.stream, host.as_slice(), &roots(), now_seconds()) {
+            Ok(c) => k.tls = Some(c),
+            Err(e) => return Err(Failure::Tls(e)),
+        }
+    }
+    let (raw, keep) = attempt(&mut k, request.as_slice(), head)?;
+    if keep {
+        put(pool, k);
+    }
+    Ok(raw)
 }
 
 /// Fetches `url`, following up to `MAX_REDIRECTS` redirects.
@@ -269,7 +352,8 @@ fn exchange_tls(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cook
 #[unconfined]
 pub fn fetch(url: &Url) -> Result<Fetched, Failure> {
     let mut jar = cookie::new_jar();
-    send(url, b"GET", b"", b"", &mut jar, &by_user())
+    let mut pool = new_pool();
+    send(url, b"GET", b"", b"", &mut jar, &by_user(), &mut pool)
 }
 
 /// Sends a `method` request for `url`, with `body` of `content_type` (for any method but `GET`
@@ -278,10 +362,11 @@ pub fn fetch(url: &Url) -> Result<Fetched, Failure> {
 ///
 /// Each request, redirects included, carries the cookies of `jar` that may go with it, and each
 /// response's `Set-Cookie` headers go into `jar`. A request is same-site, for `SameSite`, if
-/// `origin` has no initiator or its initiator is same-site with the request's URL.
+/// `origin` has no initiator or its initiator is same-site with the request's URL. Connections
+/// come from `pool` and go back to it (see `exchange`).
 #[partial]
 #[unconfined]
-pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mut Jar, origin: &Origin) -> Result<Fetched, Failure> {
+pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mut Jar, origin: &Origin, pool: &mut Pool) -> Result<Fetched, Failure> {
     if !is_method(method) {
         return Err(Failure::Method);
     }
@@ -301,10 +386,8 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
         let safe = method.as_slice() == b"GET" || method.as_slice() == b"HEAD";
         let r = cookie::context(&current, true, same, origin.top_level && safe, now_seconds());
         let sending = cookie::cookie_string(jar, &r);
-        let raw = if scheme == b"http" {
-            exchange_tcp(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice())?
-        } else if scheme == b"https" {
-            exchange_tls(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice())?
+        let raw = if scheme == b"http" || scheme == b"https" {
+            exchange(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice(), pool)?
         } else {
             return Err(Failure::Scheme(current.scheme.clone()));
         };

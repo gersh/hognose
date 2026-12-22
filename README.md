@@ -85,7 +85,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 143 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 145 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -299,8 +299,8 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 
 1. **Pages look right:** backgrounds, rounded corners, shadows, generated content, `:hover`,
    opacity and transforms, italics, web fonts, fallback fonts, `rowspan`, SVG.
-2. **Pages load quickly** without freezing the window: background loading, compression,
-   keep-alive, a cache.
+2. **Pages load quickly** without freezing the window: background loading, compression, a
+   cache. (Connections are already kept open and reused.)
 3. **Faster JavaScript:** it runs 60–100× slower than native QuickJS today. Tune the
    interpreter, snapshot the engine, and later a verified compiler from WebAssembly.
 4. **More of the web platform for scripts:** CORS, keyboard events, `localStorage`, history,

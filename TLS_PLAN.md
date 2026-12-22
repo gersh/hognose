@@ -392,4 +392,10 @@ Each with the process, on a loaded 4-core machine. Two more planted bugs are ref
 Left for later, in [ROADMAP.md](ROADMAP.md): projective coordinates (they need Fermat's little
 theorem for p, which the proofs don't have yet: the field inverse would no longer be one
 exponentiation, so the spec's affine formulas would have to be shown equal by field algebra),
-constant-time AES and the curves, and keeping connections open between requests.
+constant-time AES and the curves.
+
+Since then, connections are kept open between requests (`net::Pool`): `https::handshake` makes a
+`Connection`, and `https::request` sends each request under its `Session`, whose sequence numbers
+go on across requests (each direction refuses past 2^64 − 1, so no nonce repeats however long a
+connection is kept). A page and its style sheet over TLS come over one connection
+(`tests/run_tls_tests.py` counts them), and sfpublicworks.org loads in 1.7 s instead of 6.4 s.

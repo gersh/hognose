@@ -123,7 +123,7 @@ tests (html5lib-tests for HTML).
   `net/README.md`). It runs curl with `--raw --include` and no `-L`. TLS is all that stays
   outside the boundary: status, headers, chunking and redirects are parsed by the verified code.
 - **Read until close.** Every request says `Connection: close`, so a response is whole when the
-  connection ends. Framing still matters: chunked bodies are decoded, `Content-Length` cuts the
+  connection ends. (Since replaced by keep-alive: see `net/README.md`.) Framing still matters: chunked bodies are decoded, `Content-Length` cuts the
   body, and conflicting lengths are an error rather than a guess.
 - **Encoding sniffing, simplified.** BOM, then `charset`, then `<meta>`, then "valid UTF-8 or
   windows-1252". There are only two decoders. See `web/README.md`.

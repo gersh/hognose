@@ -14,9 +14,11 @@ intermediate, leaves), runs `tlsget 127.0.0.1 PORT HOST root.der`, and checks wh
   untrusted root, an expired leaf, a leaf not for servers, a CA as the leaf, a server whose key
   is not its certificate's, and a proxy that changes one byte of the server's flight or of a
   record of the response.
-- the browser: `browse --dump https://localhost:PORT/` loads a page when the test root is in `HOGNOSE_EXTRA_ROOTS`, and refuses the server without it.
+- the browser: `browse --dump https://localhost:PORT/` loads a page when the test root is in
+  `HOGNOSE_EXTRA_ROOTS`, and refuses the server without it; and a page and its stylesheet, from
+  a server (Python's `ssl`) that keeps connections open, come over one connection.
 """
-import datetime, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import datetime, ssl, os, shutil, socket, subprocess, sys, tempfile, threading, time
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -147,8 +149,57 @@ def browse(url, roots=None):
     env.pop('HOGNOSE_EXTRA_ROOTS', None)
     if roots:
         env['HOGNOSE_EXTRA_ROOTS'] = roots
-    r = subprocess.run([BROWSE, '--dump', url], capture_output=True, timeout=120, env=env)
+    r = subprocess.run([BROWSE, '--dump', url], capture_output=True, timeout=60, env=env)
     return r.returncode, r.stdout.decode(errors='replace'), r.stderr.decode(errors='replace').strip()
+
+
+class KeepServer:
+    """A TLS 1.3 server (Python's `ssl`, over OpenSSL) that answers any number of HTTP/1.1
+    requests on a connection, and counts connections and requests."""
+    ROUTES = {
+        '/kept.html': (b'text/html', b'<link rel=stylesheet href="/k.css"><p class=u>one connection'),
+        '/k.css': (b'text/css', b'.u { text-transform: uppercase }'),
+    }
+    def __init__(self, d, cert, key):
+        open(os.path.join(d, 'keep.pem'), 'wb').write(pem(cert))
+        open(os.path.join(d, 'keep.key'), 'wb').write(key_pem(key))
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.ctx.load_cert_chain(os.path.join(d, 'keep.pem'), os.path.join(d, 'keep.key'))
+        self.connections = 0
+        self.requests = 0
+        self.listener = socket.socket()
+        self.listener.bind(('127.0.0.1', 0))
+        self.listener.listen(8)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self.answer, args=(conn,), daemon=True).start()
+    def answer(self, raw):
+        try:
+            with self.ctx.wrap_socket(raw, server_side=True) as conn:
+                data = b''
+                while True:
+                    while b'\r\n\r\n' not in data:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            return
+                        data += chunk
+                    head, data = data.split(b'\r\n\r\n', 1)
+                    self.requests += 1
+                    path = head.split(b' ')[1].decode()
+                    ty, body = self.ROUTES.get(path, (b'text/plain', b'no route'))
+                    conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: ' + ty + b'\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+        except (OSError, ssl.SSLError):
+            return
+    def stop(self):
+        self.listener.close()
 
 
 def browser(d, root, root_key):
@@ -179,6 +230,16 @@ def browser(d, root, root_key):
     ok = code == 1 and 'TLS' in (err + out)
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} browser: refused without the test root: {code} {(err + out).strip()[:120]}")
+    keep = KeepServer(d, cert, k)
+    try:
+        code, out, err = browse(f'https://localhost:{keep.port}/kept.html', roots)
+    except subprocess.TimeoutExpired:
+        code, out, err = -1, '', 'timed out'
+    keep.stop()
+    ok = code == 0 and 'ONE CONNECTION' in out and keep.connections == 1 and keep.requests == 2
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} browser: a page and its stylesheet over one TLS connection: "
+          f"{keep.connections} connections, {keep.requests} requests{'' if ok else ': ' + str(code) + ' ' + err + out[:300]}")
     return failures
 
 

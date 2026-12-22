@@ -9,6 +9,9 @@ new; the README has what is verified and how it is tested.
   cryptography (`crypto`), certificate validation (`x509`) and the protocol proved against specs
   written from the RFCs. curl and the https helper are gone, from the browsers, the Docker image
   and the installers' Linux. `HOGNOSE_EXTRA_ROOTS` adds roots, for a proxy that inspects TLS.
+- **Connections are kept open.** A page's style sheets, images and scripts, and the next pages,
+  reuse the connection (and the TLS session) to their origin, instead of a handshake each. A page
+  with many subresources loads three to four times as fast.
 
 ## v0.2.0 (2026-12-21): the first browser release
 

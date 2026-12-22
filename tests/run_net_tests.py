@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end tests of `browse` over HTTP: a server on loopback answers each path with a raw,
 hand-written response, and the test checks what `browse --width 60` prints and its exit status.
+A second server keeps connections open, and counts them, for the tests of connection reuse.
 
 Usage: run_net_tests.py [BINARY] [-v]
 """
@@ -108,6 +109,78 @@ def answer(conn):
         r = ROUTES.get(path, resp(b"<p>No route.", b"", b"404 Not Found"))
         conn.sendall(r)
 
+KEEP_ROUTES = {
+    "/page": resp(b'<link rel=stylesheet href="/s.css"><p class=u>kept', b"Content-Length: 50\r\n"),
+    "/s.css": resp(b".u { text-transform: uppercase }", b"Content-Type: text/css\r\nContent-Length: 32\r\n"),
+    "/hop": resp(b"", b"Location: /page\r\nContent-Length: 0\r\n", b"302 Found"),
+    "/chunked-page": resp(chunked(b'<link rel=stylesheet href="/s.css">', b"<p class=u>chunks"), b"Transfer-Encoding: chunked\r\n"),
+}
+
+class Keep:
+    """A server that answers any number of requests on a connection, and counts connections. With
+    `drop`, it closes each connection after its first response, without saying so."""
+    def __init__(self, drop=False):
+        self.drop = drop
+        self.connections = 0
+        self.requests = 0
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(16)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+    def serve(self):
+        while True:
+            conn, _ = self.listener.accept()
+            self.connections += 1
+            threading.Thread(target=self.answer, args=(conn,), daemon=True).start()
+    def answer(self, conn):
+        with conn:
+            data = b""
+            while True:
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                head, data = data.split(b"\r\n\r\n", 1)
+                self.requests += 1
+                path = head.split(b" ")[1].decode()
+                conn.sendall(KEEP_ROUTES.get(path, resp(b"<p>No route.", b"Content-Length: 12\r\n", b"404 Not Found")))
+                if self.drop:
+                    # Wait for the next request, then close without answering it, as a server
+                    # does whose idle timeout ran out just as the request came.
+                    if conn.recv(4096):
+                        self.requests += 1
+                    return
+
+# (path, server option, output, connections, requests)
+KEEP_CASES = [
+    ("/page", False, "KEPT", 1, 2),
+    ("/hop", False, "KEPT", 1, 3),
+    ("/chunked-page", False, "CHUNKS", 1, 2),
+    ("/page", True, "KEPT", 2, 3),
+]
+
+def keep_cases(binary, verbose):
+    passed = 0
+    for path, drop, want, connections, requests in KEEP_CASES:
+        k = Keep(drop)
+        try:
+            p = subprocess.run([binary, "--width", "60", f"http://127.0.0.1:{k.port}{path}"], capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            # Waiting for the server to close a connection it keeps open.
+            print(f"FAIL keep-alive {path}: timed out")
+            continue
+        got = p.stdout.decode("utf-8", "replace").strip("\n")
+        ok = p.returncode == 0 and got == want and k.connections == connections and k.requests == requests
+        passed += ok
+        if not ok or verbose:
+            print(f"{'ok  ' if ok else 'FAIL'} keep-alive {path}{' (dropped)' if drop else ''}: "
+                  f"{k.connections} connections (want {connections}), {k.requests} requests (want {requests})")
+            if not ok:
+                print(f"    got  {got!r}\n    want {want!r}\n    stderr {p.stderr.decode(errors='replace').strip()!r}")
+    return passed
+
 def main():
     global PORT
     args = [a for a in sys.argv[1:] if a != "-v"]
@@ -130,7 +203,9 @@ def main():
             print(f"{'ok  ' if ok else 'FAIL'} {path}: exit {p.returncode} (want {status})")
             if not ok:
                 print(f"    got  {got!r}\n    want {want!r}\n    stderr {p.stderr.decode(errors='replace').strip()!r}")
-    print(f"{passed}/{len(CASES)} network tests passed")
-    sys.exit(0 if passed == len(CASES) else 1)
+    passed += keep_cases(binary, verbose)
+    total = len(CASES) + len(KEEP_CASES)
+    print(f"{passed}/{total} network tests passed")
+    sys.exit(0 if passed == total else 1)
 
 main()

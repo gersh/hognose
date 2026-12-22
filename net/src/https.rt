@@ -6,7 +6,8 @@
 
 use std::io::{Read, Write};
 
-use tls::client::{client_hello, establish, handshake_keys, public_key, Keys};
+use tls::client::{client_hello, establish, handshake_keys, public_key, Keys, Session};
+use web::http::message_end;
 
 /// Why a TLS connection failed.
 #[derive(Clone, Copy, Drop)]
@@ -134,11 +135,19 @@ fn record<S: Read>(s: &mut S, inbuf: &mut Vec<u8>) -> Result<Vec<u8>, TlsFailure
     }
 }
 
-/// Sends request to host over the stream s with TLS 1.3, trusting roots at the time now, and
-/// reads the response until the server closes or says close_notify.
+/// A TLS 1.3 connection that a handshake made: the session's keys, and what has been read past
+/// the last record.
+#[derive(Drop)]
+pub struct Connection {
+    session: Session,
+    inbuf: Vec<u8>,
+}
+
+/// Makes a TLS 1.3 connection to host over the stream s, trusting roots at the time now: the
+/// handshake, up to and with the client's Finished.
 #[partial]
 #[unconfined]
-pub fn exchange<S: Read + Write>(s: &mut S, host: &[u8], request: &[u8], roots: &[Vec<u8>], now: u64) -> Result<Vec<u8>, TlsFailure> {
+pub fn handshake<S: Read + Write>(s: &mut S, host: &[u8], roots: &[Vec<u8>], now: u64) -> Result<Connection, TlsFailure> {
     let Some(seed) = random() else {
         return Err(TlsFailure::Random)
     };
@@ -210,54 +219,78 @@ pub fn exchange<S: Read + Write>(s: &mut S, host: &[u8], request: &[u8], roots: 
             break;
         }
     }
-    let Some((mut session, fin)) = establish(&ch, priv_key, &sh, &f, host, now, roots) else {
+    let Some((session, fin)) = establish(&ch, priv_key, &sh, &f, host, now, roots) else {
         return Err(TlsFailure::Authenticate)
     };
 
-    // The client's Finished, then the request.
+    // The client's Finished.
     let mut m = vec![20, 0, 0, 32];
     m.extend_from_slice(&fin);
-    let mut out = keys.seal(22, &m);
+    if s.write_all(&keys.seal(22, &m)).is_err() {
+        return Err(TlsFailure::Closed);
+    }
+    Ok(Connection { session, inbuf })
+}
+
+/// Sends request over the connection, and reads the response: until `message_end` says it is
+/// whole (`head` for a `HEAD` request), or the server closes or says close_notify. Also says
+/// whether the connection can carry another request.
+#[partial]
+#[unconfined]
+pub fn request<S: Read + Write>(s: &mut S, c: &mut Connection, request: &[u8], head: bool) -> Result<(Vec<u8>, bool), TlsFailure> {
+    let mut out = Vec::new();
     let mut p: usize = 0;
     while p < request.len() {
         let e = if request.len() - p > 16384 { p + 16384 } else { request.len() };
-        out.extend_from_slice(&session.seal(23, &request[p..e]));
+        out.extend_from_slice(&c.session.seal(23, &request[p..e]));
         p = e;
     }
     if s.write_all(&out).is_err() {
         return Err(TlsFailure::Closed);
     }
-
-    // The response: application data until close_notify or the end of the stream.
     let mut response = Vec::new();
     loop {
-        let Some(r) = next_record(s, &mut inbuf)? else {
-            break;
+        let Some(r) = next_record(s, &mut c.inbuf)? else {
+            return Ok((response, false));
         };
         if r.len() < 5 || r[0] != 23 {
             return Err(TlsFailure::Unexpected);
         }
-        let Some((ty, c)) = session.open(&r) else {
+        let Some((ty, d)) = c.session.open(&r) else {
             return Err(TlsFailure::Decrypt)
         };
         if ty == 23 {
-            response.extend_from_slice(&c);
+            response.extend_from_slice(&d);
             if response.len() > MAX_RESPONSE {
                 return Err(TlsFailure::Unexpected);
             }
+            if let Some((n, keep)) = message_end(&response, head) {
+                // Anything past the response would be a reply to no request.
+                let whole = n == response.len();
+                return Ok((response, keep && whole));
+            }
         } else if ty == 21 {
-            if c.len() == 2 && c[1] == 0 {
-                break;
+            if d.len() == 2 && d[1] == 0 {
+                return Ok((response, false));
             }
             return Err(TlsFailure::Alert);
         } else if ty == 22 {
             // NewSessionTicket is ignored; KeyUpdate is refused.
-            if c.len() > 0 && c[0] == 24 {
+            if d.len() > 0 && d[0] == 24 {
                 return Err(TlsFailure::KeyUpdate);
             }
         } else {
             return Err(TlsFailure::Unexpected);
         }
     }
+}
+
+/// Sends request to host over the stream s with TLS 1.3, trusting roots at the time now, and
+/// reads the response.
+#[partial]
+#[unconfined]
+pub fn exchange<S: Read + Write>(s: &mut S, host: &[u8], request: &[u8], roots: &[Vec<u8>], now: u64) -> Result<Vec<u8>, TlsFailure> {
+    let mut c = handshake(s, host, roots, now)?;
+    let (response, _) = self::request(s, &mut c, request, false)?;
     Ok(response)
 }

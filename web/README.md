@@ -34,8 +34,17 @@ overflow, or loop forever, on any input. There are no assumptions.
   `src/idna_data.rt`, as byte strings that the verified code reads like any other input, so a
   wrong table can give a wrong host but never a crash.
 - **`http`: HTTP/1.1 messages** (RFC 9110/9112).
-  - `request(url)` builds a `GET` with `Host`, `Connection: close` and `Accept-Encoding: identity`.
-  - `parse_response(raw)` reads a whole response, as received until the server closed. It
+  - `request(url)` builds a `GET` with `Host`, `Connection: keep-alive` and
+    `Accept-Encoding: identity`.
+  - `message_end(raw, head)` says where the response at the start of `raw` ends, once it has all
+    come, and whether the connection can carry another request: after the headers for `HEAD`,
+    204 and 304, after the last chunk and its trailers for chunked bodies, after
+    `Content-Length` bytes otherwise. A response with no length, a folded header line, or
+    lengths that don't agree ends when the server closes (`None`). It is proved total, and the
+    end it gives within `raw`. `tests/run_http_fuzz.py` checks it against a model, and that
+    `parse_response` reads the response cut there as it reads the whole input, not truncated.
+  - `parse_response(raw)` reads a whole response, cut where `message_end` says or as received
+    until the server closed. It
     skips interim 1xx responses, accepts lines ending in LF alone, and joins folded header
     lines. Header names are lowercased.
   - The body is framed by `Transfer-Encoding: chunked` (when it is the last coding; chunk
@@ -112,5 +121,5 @@ Five planted bugs were refused by the prover (`tests/planted_bugs.py`):
 - No Shift_JIS, GBK, EUC, ISO-8859-2… or UTF-16: such documents decode as
   UTF-8, so their non-ASCII text shows as U+FFFD.
 - No compression (`Accept-Encoding: identity` is sent), no cookies, no authentication, no
-  caching, no keep-alive.
+  caching. HTTP/1.0 keep-alive is not asked for.
 - What is proved is safety and termination. Conformance comes from the tests above.

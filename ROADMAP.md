@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-143 bugs were planted on purpose across the crates, and the prover refused every one.
+145 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -130,8 +130,11 @@ in the suite with their baselines.
 ### R2. Pages load quickly, without freezing the window
 
 - Load in the background and draw as content arrives, with progress in the bar and a way to stop.
-- `gzip` and `deflate` through the verified zlib already in the repository; keep-alive; several
-  resources at once.
+- `gzip` and `deflate` through the verified zlib already in the repository; several resources at
+  once.
+- Done: keep-alive. `net` keeps up to 8 connections open (TCP, or TLS with its session) and sends
+  the next request to the same origin over one of them; `web::http::message_end` says where a
+  response ends. sfpublicworks.org, with its style sheets and images, loads in 1.7 s, not 6.4 s.
 - An HTTP cache in memory, then on disk.
 
 **Done when** the window answers input while a page loads, and a cached revisit of a site in the
