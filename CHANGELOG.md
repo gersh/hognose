@@ -20,6 +20,9 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Italics.** Italic and oblique text is drawn slanted, as Chromium draws DejaVu Sans and
+  Serif italics (a synthetic italic: each row moved right by a quarter of its height above
+  the baseline). The italic test page went from 98.8% to 99.8% of pixels like Chromium's.
 - **`vertical-align` lengths and percentages.** `vertical-align: 3px` raises a box by 3px,
   `-25%` lowers it by a quarter of its line height, and the line grows to hold it.
 - **Kerning across inline elements.** `the <span>body</span>.` kerns the y with the period, as

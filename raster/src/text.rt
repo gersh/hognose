@@ -42,6 +42,58 @@ pub fn next_char(s: &[u8], i: usize) -> (u32, usize) {
 /// Draws `s` with its pen starting at `x` (26.6) on baseline `y` (pixels), at `size` (1/64
 /// pixels per em), in `argb`. Returns where the pen ends, in 26.6.
 pub fn text(c: &mut Canvas, font: &Font, cache: &mut Cache, s: &[u8], x: i64, y: i64, size: u32, argb: u32) -> i64 {
+    text_in(c, font, cache, s, x, y, size, argb, false)
+}
+
+/// The glyph coverage `cov` (`w` by `h`, its top row `top` pixels above the baseline) slanted as
+/// a synthetic italic is, as Skia slants it: each row moved right by a quarter of its height
+/// above the baseline, a fraction of a pixel shared between the two pixels it falls across.
+/// Returns the new coverage, its width, and how far its left edge moved, in pixels.
+pub fn slant(cov: &[u8], w: usize, h: usize, top: i64) -> (Vec<u8>, usize, i64) {
+    if w > 4096 || h > 4096 || cov.len() < w.saturating_mul(h) {
+        return (cov.to_vec(), w, 0);
+    }
+    let top = top.max(-(1 << 20)).min(1 << 20);
+    // A row's offset in 1/64 pixels: its middle's height above the baseline, over four.
+    let lowest = (top.saturating_mul(64).saturating_sub((h as i64).saturating_mul(64)).saturating_add(32)) / 4;
+    let base = lowest.div_euclid(64).saturating_mul(64);
+    let extra = ((h as i64).saturating_add(4) / 4).saturating_add(2) as usize;
+    let w2 = w.saturating_add(extra);
+    let mut out: Vec<u32> = Vec::new();
+    out.resize(w2.saturating_mul(h), 0);
+    for r in 0..h {
+        let off = (top.saturating_mul(64).saturating_sub((r as i64).saturating_mul(64)).saturating_sub(32)) / 4;
+        let sft = off.saturating_sub(base).max(0).min(1 << 20);
+        let whole = (sft / 64) as usize;
+        let frac = (sft % 64) as u32;
+        for x in 0..w {
+            let v = match cov.get(r.saturating_mul(w).saturating_add(x)) {
+                Some(&v) => v as u32,
+                None => 0,
+            };
+            let at = r.saturating_mul(w2).saturating_add(x).saturating_add(whole);
+            if at < out.len() && x.saturating_add(whole) < w2 {
+                out[at] = out[at].saturating_add(v.saturating_mul(64 - frac.min(64)));
+            }
+            let next = at.saturating_add(1);
+            if next < out.len() && x.saturating_add(whole).saturating_add(1) < w2 {
+                out[next] = out[next].saturating_add(v.saturating_mul(frac.min(64)));
+            }
+        }
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    for k in 0..out.len() {
+        let v = match out.get(k) {
+            Some(&v) => v,
+            None => 0,
+        };
+        bytes.push(((v.saturating_add(32)) / 64).min(255) as u8);
+    }
+    (bytes, w2, base.div_euclid(64))
+}
+
+/// `text`, slanted as a synthetic italic when `italic`.
+pub fn text_in(c: &mut Canvas, font: &Font, cache: &mut Cache, s: &[u8], x: i64, y: i64, size: u32, argb: u32, italic: bool) -> i64 {
     let mut pen = x.max(-(1 << 40)).min(1 << 40);
     let y = y.max(-(1 << 40)).min(1 << 40);
     let mut previous: Option<usize> = None;
@@ -58,7 +110,12 @@ pub fn text(c: &mut Canvas, font: &Font, cache: &mut Cache, s: &[u8], x: i64, y:
         let b = cache.glyph(font, g, size, shift);
         let left = pen.wrapping_shr(6).saturating_add(b.left as i64);
         let top = y.saturating_sub(b.top as i64);
-        c.glyph(b.coverage.as_slice(), b.width, b.height, left, top, argb);
+        if italic {
+            let (cov, w2, moved) = slant(b.coverage.as_slice(), b.width, b.height, b.top as i64);
+            c.glyph(cov.as_slice(), w2, b.height, left.saturating_add(moved), top, argb);
+        } else {
+            c.glyph(b.coverage.as_slice(), b.width, b.height, left, top, argb);
+        }
         pen = pen.saturating_add(b.advance).max(-(1 << 40)).min(1 << 40);
     }
     pen

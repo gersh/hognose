@@ -136,7 +136,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.2% of 429,336 points agree. The points that
+hand-written pages without images and 40 random documents: 98.2% of 435,299 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -148,7 +148,10 @@ scrolling, `clip-path`, `order`, `align-content` and
 own placement against floats from outside the block it is in (lines and blocks nested in a
 block do go beside them), `direction` and writing modes, `text-indent`,
 `letter-spacing`, justification, hyphenation, row spans, fixed table layout, italic faces
-(the six faces are regular and bold of DejaVu Sans, Serif and Sans Mono), and text shaping
+(the six faces are regular and bold of DejaVu Sans, Serif and Sans Mono; italic text is
+drawn slanted, as Chromium draws DejaVu Sans and Serif italics where no italic face is
+installed, a quarter of each point's height above the baseline, and monospace the same,
+where Chromium has DejaVu Sans Mono Oblique), and text shaping
 beyond `kern` (GPOS kerning, ligatures and Indic conjuncts are G5's), and the order of words on a
 right-to-left line (bidi). Arabic letters take their joining forms (isolated, initial,
 medial, final, and lam-alef), from Unicode's presentation-form blocks (`arabic_data.rt`,
@@ -209,11 +212,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 34 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+  - 35 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 68/68 page layouts, 2,460/2,460 elements;
+    800 and 360 px wide: 70/70 page layouts, 2,498/2,498 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly
@@ -227,7 +230,7 @@ border box, or paints the page as a PPM (its header comment has the format).
   nests left to right and nothing passes the page's right edge. 0 failures.
 - `tests/run_box_goldens.py` paints each hand-written page at 800×600 and compares it with
   `tests/boxes/golden/` pixel for pixel (`--update` rewrites them). With `--chromium` it also
-  scores the paint against a Chromium screenshot: 99.8% of pixels within a tolerance of 48 on
-  average (the gradient page 98.3%, for its one list of two gradients) (the differences are anti-aliasing, hinting and the missing italics).
+  scores the paint against a Chromium screenshot: 99.7% of pixels within a tolerance of 48 on
+  average (the gradient page 98.3%, for its one list of two gradients) (the differences are anti-aliasing and hinting).
 
 Laying out and painting a 1280×800 page of text takes about 15 ms, the process start included.
