@@ -20,6 +20,12 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Chinese, Japanese and Korean.** Characters DejaVu lacks fall back to WenQuanYi Zen Hei
+  where it is installed (the Docker image and installers include it), as in Chromium; the font
+  crate reads the first font of a TrueType collection (`.ttc`). Lines break between CJK
+  characters (not before closing punctuation, nor after opening brackets).
+- **Line breaks after hyphens.** A line may break after a hyphen or en dash inside a word
+  (`long-hyphenated-word`), and around an em dash, as Chromium's breaker allows.
 - **Arabic joining.** Arabic letters take their isolated, initial, medial and final forms
   and lam-alef its ligature, as DejaVu Sans's own shaping gives them, and a word wholly in
   Arabic is drawn right to left. Serif and mono text falls back to DejaVu Sans first, as in
