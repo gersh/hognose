@@ -30,7 +30,10 @@ control with the keyboard.
   super, middle, top, bottom, text-top, text-bottom, a length, and a percentage of the line
   height, `normal` taken as 1.164 em), inline padding, borders and backgrounds.
 - Text measured with the fonts' advances and `kern` pairs, summed unrounded as browsers sum
-  them, and line heights from the fonts' rounded ascent, descent and line gap.
+  them, each text node's run snapped up to 1/64 px once at its end as Blink snaps a text item
+  (each piece's width is how much the snapped total grows), and line heights from the fonts'
+  rounded ascent, descent and line gap. What fits on a line may pass its edge by one layout
+  unit, as Blink's line breaker allows.
 - `inline-block` and images as atoms on lines, sized from `width`/`height`, the image or both;
   block-level images. An inline-block sits on its last line's baseline, an inline flex or grid
   container on its first (its first item's, or that item's bottom when it has no line).
@@ -141,7 +144,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.2% of 453,188 points agree. The points that
+hand-written pages without images and 40 random documents: 98.3% of 465,114 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -222,11 +225,11 @@ border box, or paints the page as a PPM (its header comment has the format).
   - 37 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
-    transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, collapsed table borders, inline flex baselines, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 74/74 page layouts, 2,724/2,724 elements;
+    transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, collapsed table borders, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
+    800 and 360 px wide: 78/78 page layouts, 2,840/2,840 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly
+    586/600 pages with every box within 1 px; 42,115/42,836 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
@@ -237,7 +240,7 @@ border box, or paints the page as a PPM (its header comment has the format).
   nests left to right and nothing passes the page's right edge. 0 failures.
 - `tests/run_box_goldens.py` paints each hand-written page at 800×600 and compares it with
   `tests/boxes/golden/` pixel for pixel (`--update` rewrites them). With `--chromium` it also
-  scores the paint against a Chromium screenshot: 99.7% of pixels within a tolerance of 48 on
+  scores the paint against a Chromium screenshot: 99.8% of pixels within a tolerance of 48 on
   average (the gradient page 98.3%, for its one list of two gradients) (the differences are anti-aliasing and hinting).
 
 Laying out and painting a 1280×800 page of text takes about 15 ms, the process start included.

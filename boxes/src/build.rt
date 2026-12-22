@@ -1,7 +1,7 @@
 //! The box tree: which elements make which boxes, and the pieces of each inline formatting
 //! context.
 
-use crate::text::{Advances, width};
+use crate::text::{Advances, FINE, width, width_fine};
 use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, face_of, new_box, style_of, visual_of};
 use css::cascade::{Display, ListStyle, Transform, WhiteSpace};
 use html::{Data, Ns, Tag};
@@ -966,6 +966,18 @@ fn text_pieces(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize) {
     pieces_of(d, adv, p, t, text_of(d, t));
 }
 
+/// Adds `more` to a run's width `fine` (in `width_fine`'s units), and gives the width the piece
+/// adds in 1/64 pixels: how much the run's width rounded up grows, `snapped` keeping it.
+fn advance(fine: &mut i64, snapped: &mut i64, more: i64) -> i64 {
+    *fine = fine.saturating_add(more.max(0)).min(1 << 60);
+    let n = *fine;
+    let q = n / FINE;
+    let up = if q.saturating_mul(FINE) < n { q.saturating_add(1) } else { q };
+    let w = up.saturating_sub(*snapped).max(0);
+    *snapped = up;
+    crate::block::clamp(w)
+}
+
 /// The pieces of `text`, in node `t`'s style, its white space collapsed as that says.
 fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8]) {
     let s = style_of(d, t);
@@ -975,7 +987,12 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
     let keep = s.white_space == WhiteSpace::Pre || s.white_space == WhiteSpace::PreWrap;
     let lines = keep || s.white_space == WhiteSpace::PreLine;
     let wrap = wraps(s.white_space);
-    let space_width = width(d.fonts, adv, face, size, b" ");
+    let space_fine = width_fine(d.fonts, face, size, b" ");
+    // The text's width so far, in `width_fine`'s units, and rounded up to 1/64 pixels: each
+    // piece is the difference the rounded total makes, so the run's end is snapped up once, as
+    // Blink snaps a text item's, and not each word.
+    let mut fine: i64 = 0;
+    let mut snapped: i64 = 0;
     let mut word: Vec<u8> = Vec::new();
     let mut i: usize = 0;
     while i <= text.len() {
@@ -1005,7 +1022,7 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
                 if from < to && to <= word.len() {
                     let part = &word[from..to];
                     let w = crate::arabic::shape(transformed(s.transform, part).as_slice());
-                    let wd = width(d.fonts, adv, face, size, w.as_slice());
+                    let wd = advance(&mut fine, &mut snapped, width_fine(d.fonts, face, size, w.as_slice()));
                     let mut f = piece(FragKind::Word, t, w, wd, face, size, v.color);
                     f.wrap = to < word.len();
                     if k > 0 || !p.space {
@@ -1026,12 +1043,13 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
             p.space = true;
         } else if b == b'\r' && lines {
         } else if keep {
-            let w = if b == b'\t' { space_width.saturating_mul(8) } else { space_width };
+            let w = advance(&mut fine, &mut snapped, if b == b'\t' { space_fine.saturating_mul(8) } else { space_fine });
             let mut f = piece(FragKind::Space, t, b" ".to_vec(), w, face, size, v.color);
             f.wrap = wrap;
             push_piece(p, f);
         } else if !p.space {
-            let mut f = piece(FragKind::Space, t, b" ".to_vec(), space_width, face, size, v.color);
+            let w = advance(&mut fine, &mut snapped, space_fine);
+            let mut f = piece(FragKind::Space, t, b" ".to_vec(), w, face, size, v.color);
             f.wrap = wrap;
             push_piece(p, f);
             p.space = true;
