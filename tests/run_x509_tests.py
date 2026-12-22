@@ -9,13 +9,17 @@
 - refusals: certificates that must be refused (an unknown critical extension, a v2 unique
   identifier, a bad time, trailing bytes, a non-minimal length, an algorithm not supported).
 - hosts: dNSNames against host names, compared with RFC 6125 written out in Python.
+- chains: generated paths (leaf, intermediates, root) through `certcheck verify`, which runs
+  `x509::chain::validate`, compared with cryptography's own verifier (`x509.verification`), and
+  cases where this is stricter on purpose, with what each must give.
 - fuzz: mutated certificates must not crash certcheck.
 """
-import argparse, datetime, os, random, subprocess, sys
+import argparse, datetime, os, random, struct, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.x509 import verification
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,7 +75,7 @@ def key(kind, rng):
         return ec.generate_private_key(ec.SECP256R1())
     if kind == 'p384':
         return ec.generate_private_key(ec.SECP384R1())
-    return rsa.generate_private_key(public_exponent=65537, key_size={'rsa2048': 2048, 'rsa3072': 3072, 'rsa4096': 4096}[kind])
+    return rsa.generate_private_key(public_exponent=65537, key_size={'rsa1024': 1024, 'rsa2048': 2048, 'rsa3072': 3072, 'rsa4096': 4096}[kind])
 
 
 def name(cn):
@@ -191,6 +195,165 @@ def hosts(rng, keys):
     return cases
 
 
+# ---- Chains
+
+UTC = datetime.timezone.utc
+NOW = datetime.datetime(2026, 6, 1, tzinfo=UTC)
+
+
+class CA:
+    """A key and a name that issues certificates."""
+
+    def __init__(self, rng, kind, cn):
+        self.key, self.name, self.rng = key(kind, rng), name(cn), rng
+        self.cert = None
+
+
+def issue(rng, subject, issuer, *, ca=False, path=None, hosts=None, ku=True, eku=True, nc=False, days=(-30, 365),
+          signer=None, hash_=None, ku_sign=None, bc=True):
+    """subject (a CA or a leaf key and name) issued by issuer; signer signs in place of issuer's key."""
+    b = (x509.CertificateBuilder().subject_name(subject.name).issuer_name(issuer.name)
+         .public_key(subject.key.public_key()).serial_number(rng.getrandbits(120) + 1)
+         .not_valid_before(NOW + datetime.timedelta(days=days[0])).not_valid_after(NOW + datetime.timedelta(days=days[1])))
+    b = b.add_extension(x509.SubjectKeyIdentifier.from_public_key(subject.key.public_key()), critical=False)
+    if subject is not issuer:
+        b = b.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer.key.public_key()), critical=False)
+    if hosts:
+        b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in hosts]), critical=False)
+    if bc:
+        b = b.add_extension(x509.BasicConstraints(ca=ca, path_length=path if ca else None), critical=True)
+    if ku:
+        cs = ca if ku_sign is None else ku_sign
+        b = b.add_extension(x509.KeyUsage(digital_signature=not ca, content_commitment=False, key_encipherment=False,
+                                          data_encipherment=False, key_agreement=False, key_cert_sign=cs, crl_sign=ca,
+                                          encipher_only=False, decipher_only=False), critical=True)
+    if eku:
+        b = b.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH] if eku is True else [ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+    if nc:
+        b = b.add_extension(x509.NameConstraints(permitted_subtrees=[x509.DNSName('example.com')], excluded_subtrees=None), critical=True)
+    k = (signer or issuer).key
+    h = hash_ or (hashes.SHA384() if isinstance(k, ec.EllipticCurvePrivateKey) and k.curve.name == 'secp384r1' else hashes.SHA256())
+    return b.sign(k, h).public_bytes(serialization.Encoding.DER)
+
+
+def verify_input(chain, roots, when=NOW):
+    out = struct.pack('>Q', int(when.timestamp()))
+    for tag, ders in ((b'C', chain), (b'R', roots)):
+        for d in ders:
+            out += tag + struct.pack('>I', len(d)) + d
+    return out
+
+
+def theirs(chain, roots, host, when=NOW):
+    store = verification.Store([x509.load_der_x509_certificate(r) for r in roots])
+    verifier = verification.PolicyBuilder().store(store).time(when).build_server_verifier(verification.DNSName(host))
+    try:
+        verifier.verify(x509.load_der_x509_certificate(chain[0]), [x509.load_der_x509_certificate(c) for c in chain[1:]])
+        return True
+    except verification.VerificationError:
+        return False
+
+
+def chain_cases(rng):
+    """(why, chain, roots, host, time, what this must give or None to agree with cryptography)."""
+    kinds = ('p256', 'p384', 'rsa2048')
+    cases = []
+    root = CA(rng, 'p256', 'Root P-256')
+    root.cert = issue(rng, root, root, ca=True)
+    others = {}
+    for kind in kinds:
+        r = CA(rng, kind, f'Root {kind}')
+        r.cert = issue(rng, r, r, ca=True)
+        others[kind] = r
+    leafk = CA(rng, 'p256', 'leaf')
+    for rk in kinds:
+        for ik in kinds:
+            for lk in kinds:
+                r = others[rk]
+                i = CA(rng, ik, f'Int {ik} under {rk}')
+                ic = issue(rng, i, r, ca=True, path=0)
+                l = CA(rng, lk, 'www.example.com')
+                lc = issue(rng, l, i, hosts=['www.example.com'])
+                cases.append((f'leaf {lk} < int {ik} < root {rk}', [lc, ic], [r.cert], 'www.example.com', NOW, True))
+    i1, i2 = CA(rng, 'p256', 'Int one'), CA(rng, 'p384', 'Int two')
+    i1c = issue(rng, i1, root, ca=True, path=1)
+    i2c = issue(rng, i2, i1, ca=True, path=0)
+    lc = issue(rng, leafk, i2, hosts=['a.example.com', '*.example.org'])
+    roots = [others['rsa2048'].cert, others['p384'].cert, root.cert]
+    cases += [
+        ('two intermediates', [lc, i2c, i1c], roots, 'a.example.com', NOW, True),
+        ('intermediates out of order', [lc, i1c, i2c], roots, 'a.example.com', NOW, True),
+        ('an unrelated certificate sent too', [lc, others['p256'].cert, i2c, i1c], roots, 'a.example.com', NOW, True),
+        ('wildcard host', [lc, i2c, i1c], roots, 'x.example.org', NOW, True),
+        ('wildcard over two labels', [lc, i2c, i1c], roots, 'y.x.example.org', NOW, False),
+        ('wrong host', [lc, i2c, i1c], roots, 'b.example.com', NOW, False),
+        ('missing intermediate', [lc, i2c], roots, 'a.example.com', NOW, False),
+        ('root not in the store', [lc, i2c, i1c], [others['p256'].cert], 'a.example.com', NOW, False),
+        ('expired leaf (at a later time)', [lc, i2c, i1c], roots, 'a.example.com', NOW + datetime.timedelta(days=400), False),
+        ('not yet valid', [lc, i2c, i1c], roots, 'a.example.com', NOW - datetime.timedelta(days=40), False),
+    ]
+    # pathlen 0 at the upper intermediate with one below it
+    j1 = CA(rng, 'p256', 'Int tight')
+    j1c = issue(rng, j1, root, ca=True, path=0)
+    j2 = CA(rng, 'p256', 'Int below tight')
+    j2c = issue(rng, j2, j1, ca=True, path=0)
+    cases.append(('pathlen 0 with a CA below', [issue(rng, leafk, j2, hosts=['p.example.com']), j2c, j1c], [root.cert], 'p.example.com', NOW, False))
+    # a forged signature: the right names, another key
+    forger = CA(rng, 'p256', 'forger')
+    cases.append(('signed by another key', [issue(rng, leafk, i2, hosts=['f.example.com'], signer=forger), i2c, i1c], roots, 'f.example.com', NOW, False))
+    # an intermediate that is not a CA, or may not sign certificates
+    n = CA(rng, 'p256', 'Not a CA')
+    nc = issue(rng, n, root, ca=False, hosts=['n.example.com'])
+    cases.append(('issuer not a CA', [issue(rng, leafk, n, hosts=['n.example.com']), nc], [root.cert], 'n.example.com', NOW, False))
+    k = CA(rng, 'p256', 'No keyCertSign')
+    kc = issue(rng, k, root, ca=True, ku_sign=False)
+    cases.append(('issuer without keyCertSign', [issue(rng, leafk, k, hosts=['k.example.com']), kc], [root.cert], 'k.example.com', NOW, False))
+    e = CA(rng, 'p256', 'Client only')
+    ec_ = issue(rng, e, root, ca=True, eku='client')
+    cases.append(('intermediate for clients only', [issue(rng, leafk, e, hosts=['e.example.com']), ec_], [root.cert], 'e.example.com', NOW, False))
+    cases.append(('leaf for clients only', [issue(rng, leafk, i2, hosts=['c.example.com'], eku='client'), i2c, i1c], roots, 'c.example.com', NOW, False))
+    cases.append(('expired intermediate', [issue(rng, leafk, i2, hosts=['x.example.com']), issue(rng, i2, i1, ca=True, path=0, days=(-400, -1)), i1c], roots, 'x.example.com', NOW, False))
+    cases.append(('leaf directly under the root', [issue(rng, leafk, root, hosts=['d.example.com'])], [root.cert], 'd.example.com', NOW, True))
+    for h in (hashes.SHA256(), hashes.SHA384(), hashes.SHA512()):
+        r = others['rsa2048']
+        cases.append((f'RSA {h.name}', [issue(rng, leafk, r, hosts=['h.example.com'], hash_=h)], [r.cert], 'h.example.com', NOW, True))
+    cases.append(('ECDSA P-256 key, SHA-384', [issue(rng, leafk, root, hosts=['s.example.com'], hash_=hashes.SHA384())], [root.cert], 's.example.com', NOW, True))
+    weak = CA(rng, 'rsa1024', 'Weak')
+    weakc = issue(rng, weak, root, ca=True)
+    cases.append(('RSA-1024 leaf, which this refuses', [issue(rng, CA(rng, 'rsa1024', 'weak leaf'), root, hosts=['w.example.com'])], [root.cert], 'w.example.com', NOW, 'strict'))
+    cases.append(('RSA-1024 intermediate', [issue(rng, leafk, weak, hosts=['w.example.com']), weakc], [root.cert], 'w.example.com', NOW, False))
+    cases.append(('a CA as the leaf', [issue(rng, CA(rng, 'p256', 'ca leaf'), root, ca=True, ku=False, hosts=['l.example.com'])], [root.cert], 'l.example.com', NOW, False))
+    old = CA(rng, 'p256', 'Old root')
+    old.cert = issue(rng, old, old, ca=True, days=(-800, -1))
+    cases.append(('expired root', [issue(rng, leafk, old, hosts=['o.example.com'])], [old.cert], 'o.example.com', NOW, False))
+    # Stricter than cryptography on purpose (each a rule in spec.Valid):
+    m = CA(rng, 'p256', 'Constrained')
+    mc = issue(rng, m, root, ca=True, nc=True)
+    cases.append(('nameConstraints, which this refuses', [issue(rng, leafk, m, hosts=['www.example.com']), mc], [root.cert], 'www.example.com', NOW, 'strict'))
+    # No keyUsage allows every use (RFC 5280, section 4.2.1.3).
+    cases.append(('leaf without keyUsage', [issue(rng, leafk, root, hosts=['u.example.com'], ku=False)], [root.cert], 'u.example.com', NOW, True))
+    return cases
+
+
+def run_chains(rng):
+    failures = 0
+    cases = chain_cases(rng)
+    for why, chain, roots, host, when, want in cases:
+        got = run(verify_input(chain, roots, when), 'verify', host).startswith('ok ')
+        them = theirs(chain, roots, host, when)
+        if want == 'strict':
+            ok = not got
+            note = f'(cryptography: {"accepts" if them else "refuses"})'
+        else:
+            ok = got == want and them == want
+            note = f'(cryptography: {them})'
+        if not ok:
+            failures += 1
+            print(f'CHAIN {why}: got {got}, want {want} {note}')
+    print(f'chains: {len(cases) - failures}/{len(cases)} as expected')
+    return failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--roots', default=None)
@@ -204,6 +367,11 @@ def main():
         pem = open(a.roots, 'rb').read()
         roots = [x509.load_pem_x509_certificate(b'-----BEGIN CERTIFICATE-----' + p).public_bytes(serialization.Encoding.DER)
                  for p in pem.split(b'-----BEGIN CERTIFICATE-----')[1:]]
+    if roots:
+        got = [bytes.fromhex(l) for l in run(b'', 'roots').split()]
+        same = got == roots
+        failures += 0 if same else 1
+        print(f'root store: {len(got)} compiled roots ' + ('equal cacert.pem' if same else 'DIFFER from cacert.pem'))
     gen, keys = generated(rng)
     certs = roots + gen
     with ThreadPoolExecutor(8) as pool:
@@ -240,6 +408,8 @@ def main():
             failures += 1
             print(f'HOST MISMATCH dns={d!r} host={h!r} got={got} want={want}')
     print(f'hosts: {hok}/{len(hs)} agree')
+
+    failures += run_chains(rng)
 
     crashes = 0
     seeds = certs[:60]

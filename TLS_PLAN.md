@@ -257,3 +257,48 @@ Speed, through a pipe on 4 MiB: ChaCha20 about 120 MiB/s, Poly1305 140, ChaCha20
 AES-128 20 and AES-128-GCM 7. GCM's bit-by-bit multiplication and the AES key schedule redone
 for each block are the slow parts. 7 MiB/s is about 2 ms for a full 16 KiB record, enough for
 pages; faster GHASH and a key schedule kept between blocks are for T6.
+
+## T4 results
+
+- **X.509** (`x509/`, see its README), proved with no assumption: every function equals a spec
+  written from RFC 5280 that reads DER by position in the bytes (`x509/specs/`), or, for the
+  checks that call the verifiers, implies it. `der.rt` reads tags and lengths (minimal lengths
+  only); `time.rt` UTCTime and GeneralizedTime as seconds since 1970, real dates only; `cert.rt`
+  a v3 certificate's fields; `ext.rt` its extensions (an unknown critical one, or a known one
+  twice, refuses it), basicConstraints, keyUsage and extKeyUsage; `name.rt` RFC 6125 host
+  matching on dNSNames; `sig.rt` the signature, by `crypto`'s proved verifiers (RSA PKCS #1 v1.5
+  with SHA-256/384/512, ECDSA P-256/P-384 with SHA-256/384), with the hash, the DigestInfo, the
+  key's integers and the zero padding of r and s each proved. `chain::check` is proved to accept
+  only a path that `Valid` (`x509/specs/Valid.antt`) calls valid for the host at the time:
+  the leaf names the host, may serve TLS and sign, and is not a CA; every certificate is
+  within its validity period (the root's too), has an RSA key of at least 2048 bits if RSA,
+  names its issuer's subject byte for byte, and is signed by it; every issuer below the root is
+  a CA whose pathLenConstraint, keyUsage and extKeyUsage allow it; no issuer has
+  nameConstraints, which are refused rather than checked. `chain::validate` builds a path
+  greedily by names (not proved, and not needed for soundness) and returns only one that
+  `check` accepts. The roots are Mozilla's, from certifi, compiled in as data
+  (`tools/gen_roots.py`); which roots are trusted is what this takes on trust.
+
+  The default tactic proves nearly all of it once the code mirrors the spec function by
+  function; the hand proofs (about 200 lines) are a step and an end lemma for each
+  loop that the spec writes with fuel, leading zeros in a big-endian number, and the padding
+  loop of `sig::fixed`. Two designs made it easy: specs that read by position, so no list
+  surgery is needed, and the search kept outside the proof, so `check` has one plain loop.
+
+  Tested by `tests/run_x509_tests.py` against Python's `cryptography`: every field of all 113
+  Mozilla roots and 82 generated certificates agrees; 7/7 malformed certificates are refused;
+  315/315 host cases agree with RFC 6125; 55/55 generated chains give the expected answer,
+  agreeing with `cryptography`'s verifier except where this is stricter on purpose
+  (nameConstraints, an RSA-1024 leaf); the compiled roots equal certifi's file; 2,000 mutated
+  certificates cause no crash. `tests/run_limbo.py` runs x509-limbo: of 5,316 server cases with
+  DNS names, 4,845 agree; none that limbo expects to fail is accepted except 35 for rules this
+  leaves out on purpose, each listed in the script (missing key identifiers, serial numbers, an
+  underscore, the commonName, the root's own extensions, a wildcard over a public suffix); 436
+  that limbo expects to pass are refused: 404 for nameConstraints, 26 BetterTLS path-building
+  cases that the greedy search can't build, 3 with ML-DSA keys, and 3 where this is stricter
+  than RFC 5280 (a CA as the leaf, twice, and a self-issued CA counted against a
+  pathLenConstraint). Writing the limbo run found three gaps,
+  fixed before this commit: RSA keys under 2048 bits, an expired root, and a CA as the leaf.
+
+  Verification is slow where ECDSA is: a P-384 signature takes about 2.8 s, so a chain to one of
+  the 35 P-384 roots costs seconds. Faster ECDSA is for T6.

@@ -64,6 +64,7 @@ whose build fails unless the proofs check.
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan, UTF-8, windows-1252) | `web` | total | 12,000 fuzzed responses against a Python model |
 | Networking: `http:`, `file:`, and `https:` through a `curl` helper | `net` | never panics | 34 loopback cases |
 | Cryptography for HTTPS, under way ([TLS_PLAN.md](TLS_PLAN.md)): SHA-256, SHA-384, SHA-512, HMAC-SHA-256, HKDF, ChaCha20, Poly1305, ChaCha20-Poly1305, AES-128, AES-128-GCM, X25519, big-number arithmetic modulo n and RSASSA-PKCS1-v1_5, RSASSA-PSS and ECDSA (P-256, P-384) verification; not yet used by `net` | `crypto` | total, and equal to specs written from FIPS 180-4, RFC 2104, RFC 5869, RFC 8439, FIPS 197, SP 800-38D, RFC 7748, RFC 8017 and FIPS 186-5; the AEADs' `open` gives a message only when its tag is right; `bignum::pow` gives x^e mod n; a signature `rsa::pkcs1_verify` or `rsa::pss_verify` accepts verifies by RFC 8017, and one `ecdsa::p256_verify` or `p384_verify` accepts by FIPS 186-5 | 445/445 digests of each hash agree with `hashlib`; 306/306 HMACs (RFC 4231) and 203/203 HKDF outputs (RFC 5869) with Python; ChaCha20 295/295, Poly1305 401/401 and AES-128 301/301 with the standards' vectors and `cryptography`; 1,005/1,005 seal and open checks for each AEAD, every changed message refused; Wycheproof 316/316 (ChaCha20-Poly1305), 67/67 (AES-GCM) and 518/518 (X25519); X25519 823/823 with RFC 7748, Wycheproof and `cryptography`, and RFC 7748's 1,000 iterations; 100,003/100,003 field products; x^e mod n 214/214 with Python's `pow`; RSA PKCS #1 554/554 (Wycheproof 518 and `cryptography`'s keys); RSA-PSS 799/799 (Wycheproof 763 and `cryptography`'s keys); ECDSA 622/622 (Wycheproof 542 and `cryptography`'s keys) |
+| X.509 for HTTPS, under way ([TLS_PLAN.md](TLS_PLAN.md)): DER, certificates and their extensions, host names, signatures, path validation up to Mozilla's roots; not yet used by `net` | `x509` | total, and a path that `chain::check` or `chain::validate` accepts is valid by `specs/Valid.antt`, written from RFC 5280, RFC 6125 and the Baseline Requirements: the leaf names the host, every signature verifies by the proved `crypto`, validity periods, CA, path length, key usage and key sizes hold | all 113 Mozilla roots and 82 generated certificates agree with `cryptography` field by field; host names 315/315 (RFC 6125); 55/55 generated chains; x509-limbo: 4,845/5,316 agree, no case it expects to fail accepted beyond 35 lint-level rules left out on purpose, 404 of the 436 refused for nameConstraints; 2,000 mutated certificates, no crash |
 | The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
 | WebAssembly 2.0 decoder, validator and interpreter (no SIMD), the sandbox for JavaScript | `wasm` | total; the interpreter always returns within its fuel | spec tests: 3,438/3,438 binary modules, 25,241/25,241 run checks; 83,500 fuzz cases agree with wasm-tools, 7,483 random modules run the same as on wasmtime |
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
@@ -83,7 +84,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 110 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 126 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -497,6 +498,10 @@ Two choices of this project add nothing to that list:
 - The vendored zlib (`third_party/zlib`) is Rattle's own verified example too, with its proofs.
   It was cut to decompression only, and its `BUILD` labels were changed; nothing in it is trusted.
 
+Data taken on trust: **which roots `x509` trusts** (Mozilla's, from certifi, compiled in by
+`tools/gen_roots.py`) and the Public Suffix List for cookies. The proofs treat both as plain
+bytes: a wrong entry can't break memory safety or the checks, but a bad root would be trusted.
+
 The macOS and Windows installers add parts that aren't proved: a Linux kernel, Alpine's
 userland, curl, the VM's startup code, Rosetta or QEMU on Apple silicon, and the apps
 themselves. [packaging/README.md](packaging/README.md#what-is-and-isnt-proved) lists them.
@@ -577,6 +582,8 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `raster/`, `paint/` | The framebuffer and painting, and a CLI that runs a drawing script and prints a PPM |
 | `visual/`, `boxes/`, `boxdump/` | CSS box properties, pixel layout and its display list, form controls and hit testing, and a CLI that prints every element's box, paints the page or says what is under a point |
 | `vnc/`, `vncdump/` | The RFB (VNC) server protocol, and a CLI that plays a session from a script |
+| `crypto/`, `cryptodump/` | Hashes, MACs, AEADs, X25519 and signature verification, and a CLI that runs each on standard input |
+| `x509/`, `certcheck/` | Certificates and path validation with Mozilla's roots, and a CLI that prints what it reads and validates chains |
 | `loader/` | Loading a page, its scripts, sheets and images: shared by both browsers |
 | `shell/`, `gui/` | The graphical browser's bar, keys and frame differences, and the browser itself |
 | `devtools/` | View source and the inspector, for the GUI and `boxdump` |
@@ -593,7 +600,9 @@ So read this as "the same order of magnitude", not as a precise ranking.
 Apache-2.0; see [LICENSE](LICENSE). The vendored `cli` crate and zlib are also Apache-2.0 (zlib's
 `checksum` crate is also 0BSD and MIT, and its notices are in `third_party/zlib`), the
 named-reference data is CC BY 4.0 (below), and the DejaVu fonts in `third_party/dejavu` are under
-the Bitstream Vera license, with DejaVu's changes in the public domain (its `LICENSE`).
+the Bitstream Vera license, with DejaVu's changes in the public domain (its `LICENSE`). Two
+generated data files are under the Mozilla Public License 2.0: the Public Suffix List
+(`cookie/src/psl_data.rt`) and Mozilla's root certificates from certifi (`x509/src/roots_data.rt`).
 
 ## Credits
 

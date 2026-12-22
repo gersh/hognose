@@ -1,0 +1,193 @@
+//! Certificate signatures (RFC 5280, section 6.1.3 (a)(1)), as `spec.Signs` says, by the proved
+//! verifiers of `crypto`.
+
+use crate::cert::Cert;
+use crate::der::tagged;
+use crypto::ecdsa::{p256_verify, p384_verify};
+use crypto::rsa::pkcs1_verify;
+use crypto::sha256::sha256;
+use crypto::sha512::{sha384, sha512};
+
+ghost { use Rattle.x509.specs.Valid as spec };
+ghost { use Rattle.x509.specs.Der as der };
+ghost { from native.List use length };
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
+
+/// A positive INTEGER's contents from s up to e: where its magnitude starts.
+fn magnitude(b: &[u8], s: usize, e: usize) -> Option<usize>
+    requires { e ≤ length b.now }
+    ensures { result ≡ spec.magnitude b.now s e }
+    ensures { (m : ℕ) → result ≡ Some m → (s ≤ m) × (m < e) }
+{
+    if s < e && b[s] < 128 {
+        if b[s] == 0 && s + 1 < e {
+            return Some(s + 1);
+        }
+        return Some(s);
+    }
+    None
+}
+
+/// Two positive INTEGERs filling a SEQUENCE whose contents are k (see `spec.two_integers`).
+pub fn two_integers(b: &[u8], k: (usize, usize)) -> Option<(usize, usize, usize, usize)>
+    requires { k.1 ≤ length b.now }
+    ensures { result ≡ spec.two_integers b.now k }
+    ensures { (xs xe ys ye : ℕ) → result ≡ Some (xs, xe, ys, ye) → (xs ≤ xe) × (xe ≤ length b.now) × (ys ≤ ye) × (ye ≤ length b.now) }
+{
+    let Some((qs, qe)) = tagged(b, 48, k.0, k.1) else {
+        return None;
+    };
+    if qe != k.1 {
+        return None;
+    }
+    let Some((xs, xe)) = tagged(b, 2, qs, qe) else {
+        return None;
+    };
+    let Some((ys, ye)) = tagged(b, 2, xe, qe) else {
+        return None;
+    };
+    if ye != qe {
+        return None;
+    }
+    let Some(xm) = magnitude(b, xs, xe) else {
+        return None;
+    };
+    let Some(ym) = magnitude(b, ys, ye) else {
+        return None;
+    };
+    Some((xm, xe, ym, ye))
+}
+
+/// The hash of signature algorithm alg.
+fn hash(alg: usize, m: &[u8]) -> Vec<u8>
+    requires { length m.now < 2 ^ 61 }
+    ensures { result ≡ spec.hash alg m.now }
+{
+    if alg == 1 || alg == 4 {
+        return sha256(m).to_vec();
+    }
+    if alg == 2 || alg == 5 {
+        return sha384(m).to_vec();
+    }
+    sha512(m).to_vec()
+}
+
+const INFO256: [u8; 19] = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32];
+const INFO384: [u8; 19] = [48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48];
+const INFO512: [u8; 19] = [48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64];
+
+/// The DER DigestInfo of the hash h.
+fn digest_info(alg: usize, h: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.digest_info alg h.now }
+{
+    let mut t = Vec::new();
+    if alg == 1 {
+        t.extend_from_slice(&INFO256);
+    } else if alg == 2 {
+        t.extend_from_slice(&INFO384);
+    } else {
+        t.extend_from_slice(&INFO512);
+    }
+    t.extend_from_slice(h);
+    t
+}
+
+/// The bytes of b from s up to e, with zeros in front to make w of them.
+fn fixed(b: &[u8], s: usize, e: usize, w: usize) -> Vec<u8>
+    requires { s ≤ e × e ≤ length b.now × e - s ≤ w }
+    ensures { length result ≡ w }
+    ensures { of_big_endian result ≡ of_big_endian (der.slice b.now s e) }
+{
+    let mut v = Vec::new();
+    let mut k = 0;
+    while k < w - (e - s) {
+        v.push(0);
+        k += 1;
+    }
+    v.extend_from_slice(&b[s..e]);
+    v
+}
+
+/// Whether the key of c is strong enough to trust what it signs (see `spec.strong`).
+pub fn strong(b: &[u8], c: &Cert) -> bool
+    requires { c.now.key_bits.0 ≤ c.now.key_bits.1 × c.now.key_bits.1 ≤ length b.now }
+    ensures { result ≡ spec.strong b.now c.now }
+{
+    if c.key != 1 {
+        return true;
+    }
+    match two_integers(b, c.key_bits) {
+        None => false,
+        Some((s, e, _, _)) => 256 <= e - s,
+    }
+}
+
+/// Whether the RSA key of p signed c (see `spec.RsaSigns`).
+fn rsa_signs(pb: &[u8], p: &Cert, cb: &[u8], c: &Cert) -> bool
+    requires { p.now.key_bits.0 ≤ p.now.key_bits.1 × p.now.key_bits.1 ≤ length pb.now }
+    requires { c.now.tbs.0 ≤ c.now.tbs.1 × c.now.tbs.1 ≤ length cb.now × c.now.sig.0 ≤ c.now.sig.1 × c.now.sig.1 ≤ length cb.now }
+    requires { c.now.tbs.1 - c.now.tbs.0 < 2 ^ 61 }
+    ensures { result ≡ true → spec.RsaSigns pb.now p.now cb.now c.now }
+{
+    if p.key != 1 {
+        return false;
+    }
+    let Some((ns, ne, es, ee)) = two_integers(pb, p.key_bits) else {
+        return false;
+    };
+    if ne - ns < 256 {
+        return false;
+    }
+    let t = digest_info(c.alg, &hash(c.alg, &cb[c.tbs.0..c.tbs.1]));
+    pkcs1_verify(&pb[ns..ne], &pb[es..ee], &cb[c.sig.0..c.sig.1], &t)
+}
+
+/// Whether the ECDSA key of p signed c (see `spec.EcSigns`).
+fn ec_signs(pb: &[u8], p: &Cert, cb: &[u8], c: &Cert) -> bool
+    requires { p.now.key_bits.0 ≤ p.now.key_bits.1 × p.now.key_bits.1 ≤ length pb.now }
+    requires { c.now.tbs.0 ≤ c.now.tbs.1 × c.now.tbs.1 ≤ length cb.now × c.now.sig.0 ≤ c.now.sig.1 × c.now.sig.1 ≤ length cb.now }
+    requires { c.now.tbs.1 - c.now.tbs.0 < 2 ^ 61 }
+    ensures { result ≡ true → spec.EcSigns pb.now p.now cb.now c.now }
+{
+    let Some((rs, re, ss, se)) = two_integers(cb, c.sig) else {
+        return false;
+    };
+    let h = hash(c.alg, &cb[c.tbs.0..c.tbs.1]);
+    let k = p.key_bits.0;
+    let n = p.key_bits.1 - k;
+    if p.key == 2 && n == 65 && pb[k] == 4 {
+        if re - rs > 32 || se - ss > 32 {
+            return false;
+        }
+        let r = fixed(cb, rs, re, 32);
+        let s = fixed(cb, ss, se, 32);
+        return p256_verify(&pb[k + 1..k + 33], &pb[k + 33..k + 65], &h, &r, &s);
+    }
+    if p.key == 3 && n == 97 && pb[k] == 4 {
+        if re - rs > 48 || se - ss > 48 {
+            return false;
+        }
+        let r = fixed(cb, rs, re, 48);
+        let s = fixed(cb, ss, se, 48);
+        return p384_verify(&pb[k + 1..k + 49], &pb[k + 49..k + 97], &h, &r, &s);
+    }
+    false
+}
+
+/// Whether c, whose bytes are cb, is signed with the key of p, whose bytes are pb.
+pub fn signs(pb: &[u8], p: &Cert, cb: &[u8], c: &Cert) -> bool
+    requires { p.now.key_bits.0 ≤ p.now.key_bits.1 × p.now.key_bits.1 ≤ length pb.now }
+    requires { c.now.tbs.0 ≤ c.now.tbs.1 × c.now.tbs.1 ≤ length cb.now × c.now.sig.0 ≤ c.now.sig.1 × c.now.sig.1 ≤ length cb.now }
+    ensures { result ≡ true → spec.Signs pb.now p.now cb.now c.now }
+{
+    if c.tbs.1 - c.tbs.0 >= 1 << 40 {
+        return false;
+    }
+    if c.alg >= 1 && c.alg <= 3 {
+        return rsa_signs(pb, p, cb, c);
+    }
+    if c.alg == 4 || c.alg == 5 {
+        return ec_signs(pb, p, cb, c);
+    }
+    false
+}

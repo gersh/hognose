@@ -1,0 +1,192 @@
+//! Certificate paths: `check`, proved to accept only paths that `spec.Valid` calls valid, and
+//! `validate`, which builds a path from the server's certificates to a root and then checks it.
+
+use crate::cert::{cert, ext, Cert};
+use crate::der::same;
+use crate::ext::{basic, for_servers, usage};
+use crate::name::for_host;
+use crate::sig::{signs, strong};
+
+ghost { use Rattle.x509.specs.Valid as spec };
+ghost { from native.List use get_or, length };
+ghost { from std.List use List };
+
+/// What p must say to issue certificates with `below` others under them (see `spec.issues`).
+fn issues(b: &[u8], p: &Cert, below: usize) -> bool
+    requires { p.now.exts.0 ≤ p.now.exts.1 × p.now.exts.1 ≤ length b.now }
+    ensures { result ≡ spec.issues b.now p.now below }
+{
+    let ca = match basic(b, ext(b, p, 1)) {
+        None => false,
+        Some((ca, len)) => ca && below <= len,
+    };
+    let signs_certs = match usage(b, ext(b, p, 2)) {
+        None => false,
+        Some(u) => u / 4 % 2 == 1,
+    };
+    ca && signs_certs && for_servers(b, ext(b, p, 3))
+}
+
+/// What the leaf c must say to serve the host h (see `spec.serves`).
+fn serves(b: &[u8], c: &Cert, h: &[u8]) -> bool
+    requires { c.now.exts.0 ≤ c.now.exts.1 × c.now.exts.1 ≤ length b.now }
+    ensures { result ≡ spec.serves b.now c.now h.now }
+{
+    let signs_data = match usage(b, ext(b, c, 2)) {
+        None => false,
+        Some(u) => 128 <= u,
+    };
+    let not_ca = match basic(b, ext(b, c, 1)) {
+        None => false,
+        Some((ca, _)) => !ca,
+    };
+    for_host(b, ext(b, c, 4), h) && for_servers(b, ext(b, c, 3)) && signs_data && not_ca
+}
+
+/// The checks between c, the i-th of the path, and p, which issued it (see `spec.links`).
+fn links(pb: &[u8], p: &Cert, cb: &[u8], c: &Cert, i: usize, anchor: bool, now: u64) -> bool
+    requires { p.now.subject.0 ≤ p.now.subject.1 × p.now.subject.1 ≤ length pb.now }
+    requires { p.now.exts.0 ≤ p.now.exts.1 × p.now.exts.1 ≤ length pb.now }
+    requires { c.now.issuer.0 ≤ c.now.issuer.1 × c.now.issuer.1 ≤ length cb.now }
+    requires { c.now.key_bits.0 ≤ c.now.key_bits.1 × c.now.key_bits.1 ≤ length cb.now }
+    ensures { result ≡ spec.links pb.now p.now cb.now c.now i anchor now }
+{
+    if !(c.not_before <= now && now <= c.not_after) {
+        return false;
+    }
+    if !(p.not_before <= now && now <= p.not_after) {
+        return false;
+    }
+    if !strong(cb, c) {
+        return false;
+    }
+    let n = c.issuer.1 - c.issuer.0;
+    if n != p.subject.1 - p.subject.0 {
+        return false;
+    }
+    if !same(cb, c.issuer.0, pb, p.subject.0, n) {
+        return false;
+    }
+    if ext(pb, p, 5).0 != 0 {
+        return false;
+    }
+    anchor || issues(pb, p, i)
+}
+
+/// Whether pb issued cb, the i-th of the path (see `spec.Link`).
+fn link(pb: &[u8], cb: &[u8], i: usize, anchor: bool, now: u64) -> bool
+    ensures { result ≡ true → spec.Link pb.now cb.now i anchor now }
+{
+    let Some(p) = cert(pb) else {
+        return false;
+    };
+    let Some(c) = cert(cb) else {
+        return false;
+    };
+    links(pb, &p, cb, &c, i, anchor, now) && signs(pb, &p, cb, &c)
+}
+
+/// Whether the path, from the leaf, is valid for the host h at the time now up to the root.
+pub fn check(path: &[Vec<u8>], root: &[u8], h: &[u8], now: u64) -> bool
+    ensures { result ≡ true → spec.Valid path.now root.now h.now now }
+{
+    if path.len() == 0 {
+        return false;
+    }
+    let Some(leaf) = cert(&path[0]) else {
+        return false;
+    };
+    if !serves(&path[0], &leaf, h) {
+        return false;
+    }
+    let mut i = 0;
+    while i < path.len() {
+        let pb: &[u8] = if i + 1 < path.len() { &path[i + 1] } else { root };
+        if !link(pb, &path[i], i, i + 1 == path.len(), now) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether cb names pb's subject as its issuer (a guess for the search; `check` decides).
+fn named_by(pb: &[u8], cb: &[u8]) -> bool {
+    let Some(p) = cert(pb) else {
+        return false;
+    };
+    let Some(c) = cert(cb) else {
+        return false;
+    };
+    let n = c.issuer.1 - c.issuer.0;
+    n == p.subject.1 - p.subject.0 && same(cb, c.issuer.0, pb, p.subject.0, n)
+}
+
+/// The certificates of chain at the indices idx.
+fn path_of(chain: &[Vec<u8>], idx: &[usize]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    while j < idx.len() {
+        if idx[j] < chain.len() {
+            out.push(chain[idx[j]].clone());
+        }
+        j += 1;
+    }
+    out
+}
+
+/// Whether k is one of idx.
+fn contains(idx: &[usize], k: usize) -> bool {
+    let mut i = 0;
+    while i < idx.len() {
+        if idx[i] == k {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The most certificates under a root in a path that `validate` builds.
+pub const MAX_PATH: usize = 8;
+
+/// A path from the server's first certificate, through others it sent (in any order), to one of
+/// the roots, valid for the host h at the time now: the path and the root's index. The search is
+/// greedy: at each step, a root that names the last certificate's issuer, and if none of those
+/// makes a valid path, the first unused certificate that does.
+pub fn validate(chain: &[Vec<u8>], roots: &[Vec<u8>], h: &[u8], now: u64) -> Option<(Vec<Vec<u8>>, usize)>
+    ensures { (p : List (List ℕ)) (r : ℕ) → result ≡ Some (p, r) → (r < length roots.now) × spec.Valid p (get_or roots.now r []) h.now now }
+{
+    if chain.len() == 0 {
+        return None;
+    }
+    let mut idx: Vec<usize> = Vec::new();
+    idx.push(0);
+    let mut last = 0;
+    let mut steps = 0;
+    while steps < MAX_PATH {
+        let path = path_of(chain, &idx);
+        let mut r = 0;
+        while r < roots.len() {
+            if last < chain.len() && named_by(&roots[r], &chain[last]) && check(&path, &roots[r], h, now) {
+                return Some((path, r));
+            }
+            r += 1;
+        }
+        let mut next = 0;
+        let mut k = 1;
+        while k < chain.len() {
+            if next == 0 && last < chain.len() && !contains(&idx, k) && named_by(&chain[k], &chain[last]) {
+                next = k;
+            }
+            k += 1;
+        }
+        if next == 0 {
+            return None;
+        }
+        idx.push(next);
+        last = next;
+        steps += 1;
+    }
+    None
+}

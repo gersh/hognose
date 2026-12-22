@@ -7,6 +7,11 @@
 //!   (0 or 1), or `none` for a certificate it refuses (or for a field it refuses).
 //! - `certcheck host NAME < cert.der` prints `yes` or `no`: whether the certificate is for the
 //!   host NAME.
+//! - `certcheck roots` prints the DER of each root that `x509::roots` trusts, in hex, a line each.
+//! - `certcheck verify NAME < input` prints `ok R N` when `x509::chain::validate` finds a path
+//!   of N certificates to the root R valid for the host NAME, and `no` otherwise. The input is the
+//!   time (8 bytes, big-endian seconds since 1970), then certificates, each a byte `C` (sent by
+//!   the server, the first being its own) or `R` (a root), a 4-byte big-endian length and the DER.
 
 #![never_panics]
 
@@ -37,6 +42,23 @@ fn main() -> u8
 }
 
 fn run(mode: &[u8], name: &[u8], b: &[u8]) -> Vec<u8> {
+    if mode == b"verify" {
+        return verify(name, b);
+    }
+    if mode == b"roots" {
+        let mut out = Vec::new();
+        let roots = x509::roots::roots();
+        let mut i = 0;
+        while i < roots.len() {
+            for &x in roots[i].iter() {
+                out.push(hex(x >> 4));
+                out.push(hex(x & 15));
+            }
+            out.push(b'\n');
+            i += 1;
+        }
+        return out;
+    }
     let mut out = Vec::new();
     let Some(c) = cert(b) else {
         out.extend_from_slice(b"none\n");
@@ -109,4 +131,46 @@ fn hex_field(out: &mut Vec<u8>, key: &[u8], b: &[u8], r: (usize, usize)) {
 
 fn hex(n: u8) -> u8 {
     if n < 10 { b'0' + n } else if n < 16 { b'a' + (n - 10) } else { b'?' }
+}
+
+fn verify(h: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if b.len() < 8 {
+        out.extend_from_slice(b"no\n");
+        return out;
+    }
+    let mut now: u64 = 0;
+    let mut i = 0;
+    while i < 8 {
+        now = now.saturating_mul(256).saturating_add(b[i] as u64);
+        i += 1;
+    }
+    let mut chain: Vec<Vec<u8>> = Vec::new();
+    let mut roots: Vec<Vec<u8>> = Vec::new();
+    let mut p = 8;
+    while p + 5 <= b.len() {
+        let n = (b[p + 1] as usize) * 16777216 + (b[p + 2] as usize) * 65536 + (b[p + 3] as usize) * 256 + b[p + 4] as usize;
+        if n > b.len() - (p + 5) {
+            p = b.len();
+        } else {
+            let der = b[p + 5..p + 5 + n].to_vec();
+            if b[p] == b'C' {
+                chain.push(der);
+            } else {
+                roots.push(der);
+            }
+            p = p + 5 + n;
+        }
+    }
+    match x509::chain::validate(&chain, &roots, h, now) {
+        Some((path, r)) => {
+            out.extend_from_slice(b"ok ");
+            number(&mut out, r as u64);
+            out.push(b' ');
+            number(&mut out, path.len() as u64);
+            out.push(b'\n');
+        }
+        None => out.extend_from_slice(b"no\n"),
+    }
+    out
 }
