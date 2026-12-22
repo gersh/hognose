@@ -62,9 +62,10 @@ whose build fails unless the proofs check.
 | Layout for a terminal: blocks, inline wrapping, lists, tables (`colspan`, CSS tables, captions), `white-space`, `display`, alignment, numbered links, `#fragment` anchors | `layout` | total | 34 render cases; property tests on 2,000 random documents |
 | URLs (WHATWG URL Standard) with IDNA (UTS #46, NFC, bidi, Punycode) | `web` | total | WPT: 987/987 URL cases, 2,782/2,782 IDNA cases |
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan, UTF-8, windows-1252) | `web` | total | 12,000 fuzzed responses against a Python model |
-| Networking: `http:`, `file:`, and `https:` through a `curl` helper | `net` | never panics | 34 loopback cases |
+| Networking: `http:`, `file:`, and `https:` over TLS 1.3 in Rattle (`net::https` moves records; every check is `tls`'s) | `net` | never panics | 34 loopback cases |
 | Cryptography for HTTPS, under way ([TLS_PLAN.md](TLS_PLAN.md)): SHA-256, SHA-384, SHA-512, HMAC-SHA-256, HKDF, ChaCha20, Poly1305, ChaCha20-Poly1305, AES-128, AES-128-GCM, X25519, big-number arithmetic modulo n and RSASSA-PKCS1-v1_5, RSASSA-PSS and ECDSA (P-256, P-384) verification; not yet used by `net` | `crypto` | total, and equal to specs written from FIPS 180-4, RFC 2104, RFC 5869, RFC 8439, FIPS 197, SP 800-38D, RFC 7748, RFC 8017 and FIPS 186-5; the AEADs' `open` gives a message only when its tag is right; `bignum::pow` gives x^e mod n; a signature `rsa::pkcs1_verify` or `rsa::pss_verify` accepts verifies by RFC 8017, and one `ecdsa::p256_verify` or `p384_verify` accepts by FIPS 186-5 | 445/445 digests of each hash agree with `hashlib`; 306/306 HMACs (RFC 4231) and 203/203 HKDF outputs (RFC 5869) with Python; ChaCha20 295/295, Poly1305 401/401 and AES-128 301/301 with the standards' vectors and `cryptography`; 1,005/1,005 seal and open checks for each AEAD, every changed message refused; Wycheproof 316/316 (ChaCha20-Poly1305), 67/67 (AES-GCM) and 518/518 (X25519); X25519 823/823 with RFC 7748, Wycheproof and `cryptography`, and RFC 7748's 1,000 iterations; 100,003/100,003 field products; x^e mod n 214/214 with Python's `pow`; RSA PKCS #1 554/554 (Wycheproof 518 and `cryptography`'s keys); RSA-PSS 799/799 (Wycheproof 763 and `cryptography`'s keys); ECDSA 622/622 (Wycheproof 542 and `cryptography`'s keys) |
-| X.509 for HTTPS, under way ([TLS_PLAN.md](TLS_PLAN.md)): DER, certificates and their extensions, host names, signatures, path validation up to Mozilla's roots; not yet used by `net` | `x509` | total, and a path that `chain::check` or `chain::validate` accepts is valid by `specs/Valid.antt`, written from RFC 5280, RFC 6125 and the Baseline Requirements: the leaf names the host, every signature verifies by the proved `crypto`, validity periods, CA, path length, key usage and key sizes hold | all 113 Mozilla roots and 82 generated certificates agree with `cryptography` field by field; host names 315/315 (RFC 6125); 55/55 generated chains; x509-limbo: 4,845/5,316 agree, no case it expects to fail accepted beyond 35 lint-level rules left out on purpose, 404 of the 436 refused for nameConstraints; 2,000 mutated certificates, no crash |
+| X.509 for HTTPS ([TLS_PLAN.md](TLS_PLAN.md)): DER, certificates and their extensions, host names, signatures, path validation up to Mozilla's roots | `x509` | total, and a path that `chain::check` or `chain::validate` accepts is valid by `specs/Valid.antt`, written from RFC 5280, RFC 6125 and the Baseline Requirements: the leaf names the host, every signature verifies by the proved `crypto`, validity periods, CA, path length, key usage and key sizes hold | all 113 Mozilla roots and 82 generated certificates agree with `cryptography` field by field; host names 315/315 (RFC 6125); 55/55 generated chains; x509-limbo: 4,845/5,316 agree, no case it expects to fail accepted beyond 35 lint-level rules left out on purpose, 404 of the 436 refused for nameConstraints; 2,000 mutated certificates, no crash |
+| TLS 1.3 client ([tls/README.md](tls/README.md)): key schedule, records, CertificateVerify, the handshake | `tls` | total, and the protocol theorem: `handshake::accept` gives keys only if the server's chain is `Valid` for the host up to a root, the path's leaf signed the transcript, the server's Finished is right and the shared secret isn't zero, and the keys are RFC 8446's for that transcript; a `Session` holds only such keys, and every record it opens is authenticated under them | 21/21 cases against `openssl s_server` (both suites, P-256, P-384, RSA-PSS, chains, a 300 KB file, and 13 servers or proxies that must be refused) |
 | The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
 | WebAssembly 2.0 decoder, validator and interpreter (no SIMD), the sandbox for JavaScript | `wasm` | total; the interpreter always returns within its fuel | spec tests: 3,438/3,438 binary modules, 25,241/25,241 run checks; 83,500 fuzz cases agree with wasm-tools, 7,483 random modules run the same as on wasmtime |
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
@@ -84,14 +85,14 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 126 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 141 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
-What's not proved: spec conformance (that's what the tests are for), the `https:` helper (`curl`,
-a separate process whose output the verified parser reads as untrusted bytes), and Rattle's own
-trusted base (see [Assumptions](#assumptions)). For cookies, the policy is proved but these parts
+What's not proved: spec conformance (that's what the tests are for), what `net::https` does
+with the socket (it reads records and passes them to the proved `tls`, which makes every
+check), the ClientHello's contents, and Rattle's own trusted base (see [Assumptions](#assumptions)). For cookies, the policy is proved but these parts
 are only tested: the public suffix rule and IP hosts, the cookie file (read without the storage
 checks, as the user's own), and which page a request comes from (decided in `browse`). The
 suffix list's data is under MPL-2.0. [cookie/README.md](cookie/README.md) has the details.
@@ -177,15 +178,11 @@ On a terminal it's a pager:
 - `u` goes back, `g URL` goes to a URL, and `/text` finds text;
 - `?` shows the rest, and `q` quits.
 
-When its output goes to a pipe, or with `--dump`, it prints the page and its links. For
-`https:`, start the helper first:
+When its output goes to a pipe, or with `--dump`, it prints the page and its links. `https:`
+goes over TLS 1.3 in Rattle, checked against Mozilla's roots:
 
 ```bash
-tools/https-helper.sh "$XDG_RUNTIME_DIR/hognose" &
-```
-
-```bash
-HOGNOSE_HELPER="$XDG_RUNTIME_DIR/hognose" bazel-bin/browse/browse https://news.ycombinator.com/
+bazel-bin/browse/browse https://news.ycombinator.com/
 ```
 
 Scripts are off by default. With `--js` the browser runs a page's scripts in the sandboxed

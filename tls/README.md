@@ -1,0 +1,71 @@
+# tls
+
+A TLS 1.3 client ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)), `#![total]`, proved
+against the specs in `specs/`. `net::https` moves its records over a socket; `tlsget` runs it
+from the command line for the tests.
+
+## The protocol theorem
+
+`handshake::accept` gives keys only when `Accepted` (in `specs/Handshake.antt`) holds for the
+ClientHello the client sent, its X25519 private key, the ServerHello and the server's flight:
+
+- the ServerHello says TLS 1.3 in supported_versions, echoes the empty session id, picks a
+  suite that was offered and has an X25519 key share;
+- the shared secret isn't all zeros;
+- the flight is EncryptedExtensions, Certificate, CertificateVerify and Finished, and nothing
+  else;
+- there is a path `p` that is `Valid` (x509's `specs/Valid.antt`) for the host at the time,
+  up to one of the roots, and **the leaf of `p`** signed the transcript up to Certificate in
+  CertificateVerify (ECDSA P-256/SHA-256, P-384/SHA-384, or RSA-PSS with SHA-256/384/512 under
+  an RSA key, as section 4.4.3 says);
+- the server's Finished is the HMAC, under the server's handshake traffic secret, of the
+  transcript up to CertificateVerify;
+- the application keys and IVs, and the client's own Finished, are those of section 7 for this
+  transcript.
+
+A `client::Session` holds those application keys, and its ghost field says that `Accepted`
+holds for them: `establish` is the only way to make one. `Session::open` is proved to give only
+what opens, under the server's keys of the session and as the next sequence number, by
+`specs/Record.antt`'s `Opens`: a record whose header says application_data and its length,
+whose body the suite's AEAD opens with the header as additional data, and whose plaintext
+unpads to the content and its type. So every byte of application data the browser reads was
+authenticated under keys from a handshake that `Accepted` holds for.
+
+The key schedule (`specs/Schedule.antt`), the records (`specs/Record.antt`) and
+CertificateVerify (`specs/Verify.antt`) are each proved equal to their spec, function by
+function, over the proved `crypto` crate.
+
+## What is not proved
+
+- **The ClientHello**, which `client::client_hello` builds: the theorem holds whatever the
+  client sent (the server signs and MACs the transcript with it in), but that it offers what
+  the comments say is tested, not proved.
+- **The handshake keys** for the server's flight (`client::handshake_keys`, and `client::Keys`).
+  The theorem doesn't need them: whatever decrypted the flight, `accept` checks what is in it.
+- **`net::https`**: reading records off the socket, finding where the flight ends, sending the
+  client's Finished and the request, and when to stop reading. It is `never_panics`, not total.
+  It trusts nothing it reads: every check is `tls`'s.
+- **That the private key and the random come from `getrandom`**: `net::https` takes them from
+  it, and that is read, not proved.
+- **Side channels**: nothing here is constant time (see `crypto/README.md`).
+
+## Left out on purpose
+
+- Only X25519 is offered, so a server that wants another group sends an alert, or a
+  HelloRetryRequest, which is refused.
+- No PSK, session resumption or 0-RTT. NewSessionTicket is read and dropped.
+- KeyUpdate from the server is refused (the connection fails); the client never sends one.
+- No client certificates: a CertificateRequest makes the flight one this client doesn't take.
+- An empty legacy_session_id, and no ChangeCipherSpec from the client (middlebox compatibility
+  mode is optional; servers that ask for it are rare).
+- No ALPN: HTTP/1.1 only.
+- Ed25519 and RSA PKCS #1 v1.5 are not taken in CertificateVerify (TLS 1.3 forbids the second).
+
+## Tests
+
+`tests/run_tls_tests.py` runs `tlsget` against `openssl s_server` on loopback, with
+certificates it makes: both suites, each key type, chains through an intermediate, a large
+file through many records; and servers that must be refused (a suite or version not offered,
+no X25519, the wrong host, an untrusted root, an expired leaf, a leaf not for servers, a CA as
+the leaf, a byte changed by a proxy in the ServerHello, the flight or the response).
+`tests/planted_bugs.py` has 15 bugs in `tls`, each of which the prover refuses.

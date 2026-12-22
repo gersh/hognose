@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-126 bugs were planted on purpose across the crates, and the prover refused every one.
+141 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -49,8 +49,10 @@ A few crates prove more than safety:
 - **The JavaScript engine.** QuickJS-ng is C compiled to WebAssembly. It isn't proved, but it
   runs inside the verified interpreter, so its bugs stay in the sandbox. The same holds for the
   DOM glue written in C and JavaScript (`jsdom/engine`).
-- **TLS.** `https:` goes through `curl` in a helper process. What comes back is treated as
-  untrusted bytes, but the TLS connection itself is outside the proofs.
+- **TLS, the parts around the theorem.** `https:` goes over TLS 1.3 in Rattle (`tls`), whose
+  protocol theorem is proved. Outside it are the ClientHello's contents, the socket loop in
+  `net::https`, that the key comes from `getrandom`, and side channels (nothing is constant time
+  yet).
 - **What the installers add:** a Linux kernel, Alpine's userland, the VM's startup code, Rosetta
   or QEMU on Apple silicon, and the macOS and Windows apps with their VNC viewers.
 - **Time and memory.** "Total" means a loop ends, not that it ends quickly. Running out of
@@ -70,9 +72,7 @@ Roughly from cheapest to hardest:
    box under the point.
 3. **Memory bounds.** Prove caps on what one page can allocate (DOM size, image pixels, style
    data), so a hostile page can't exhaust memory.
-4. **TLS in Rattle.** Moving TLS 1.3 inside the proofs would remove `curl` from the trusted
-   path. It is the largest unverified piece that reads network bytes.
-5. **Conformance against spec models.** Write a spec algorithm a second time as a model, for
+4. **Conformance against spec models.** Write a spec algorithm a second time as a model, for
    example the URL parser or the tokenizer's state machine, and prove the code agrees with it.
    This takes weeks per component.
 
@@ -169,7 +169,8 @@ browser.
 ### R6. The security model, and TLS inside the proofs
 
 - Prove the same-origin policy (see "What could be verified next").
-- TLS 1.3 in Rattle, replacing the curl helper.
+- TLS 1.3 in Rattle, replacing the curl helper: done ([TLS_PLAN.md](TLS_PLAN.md), T5). Left: take
+  the helper and curl out of the installers, and make ECDSA fast enough (T6).
 - Content Security Policy, mixed content blocking, and one process per site.
 
 **Done when** no unverified code sits between the network and the page except the Wasm-sandboxed

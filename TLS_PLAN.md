@@ -302,3 +302,58 @@ pages; faster GHASH and a key schedule kept between blocks are for T6.
 
   Verification is slow where ECDSA is: a P-384 signature takes about 2.8 s, so a chain to one of
   the 35 P-384 roots costs seconds. Faster ECDSA is for T6.
+
+## T5 results
+
+`tls` is a TLS 1.3 client, `#![total]`, in five modules, each proved against a spec of its own:
+
+| Module | Spec | Proved |
+|---|---|---|
+| `schedule` | `Schedule.antt`: HKDF-Expand-Label, Derive-Secret, the secrets with no PSK, traffic keys and IVs, Finished | equal, function by function |
+| `record` | `Record.antt`: the per-record nonce, sealing a TLSInnerPlaintext, and `Opens` | `seal` equal; `open` gives only what `Opens` |
+| `verify` | `Verify.antt`: CertificateVerify's content and `Signs` (ECDSA P-256/SHA-256, P-384/SHA-384, RSA-PSS SHA-256/384/512) | true only if `Signs` |
+| `handshake` | `Handshake.antt`: the ServerHello and flight the client takes, and `Accepted` | `accept` gives keys only if `Accepted` |
+| `client` | a `Session` holds keys `Accepted` holds for (a ghost field) | `Session::open` gives only what `Opens` under them |
+
+The theorem is the one this plan set out, in the form `Accepted` states it: the keys the client
+reads with come from this handshake's transcript and X25519 secret (not zero); the server's
+chain is `Valid` for the host up to a root; the leaf of that path signed the transcript; and the
+server's Finished verified. A `Session` can only be made from such keys, so no application data
+is read before the handshake, and every record read is authenticated under them, each as the
+next sequence number (so no nonce is used twice in a direction).
+
+Two things in the plan came out differently:
+
+- **The leaf is the path's.** `x509::chain::validate` returns a path that starts at the server's
+  first certificate, but proving that would need invariants over its search. The theorem uses
+  the path's leaf instead: it is the one `Valid` says serves the host, and it is the one that
+  must have signed. A server that sends a first certificate other than the path's leaf is
+  refused, as it should be.
+- **What the client sends isn't specified.** The ClientHello, the handshake keys for the flight
+  and the client's own Finished record are built in `client` and `net::https` without contracts
+  about their bytes. The theorem doesn't need them: the server signs and MACs a transcript that
+  includes the ClientHello, and `accept` checks everything in the flight whatever decrypted it.
+
+Proof effort was small next to T3 and T4. The specs mirror RFC 8446 field by field, the code
+mirrors the specs, and `auto` proved nearly all of it. The hand proofs, in `proofs/`, are:
+the fuel-based loops (`find`, `last_nonzero`); the record `seal`; CertificateVerify's content;
+the theorem itself (one line for each part of `Accepted`, from the helper that checked it); and
+the `Session` invariant. `accept` was split into helpers (`exchange`, `flight`, `transcript`,
+`authenticate`, `cv_sig`, `fin_ok`, `keys`) until each part of the theorem was one of their
+ensures.
+
+Tests (`tests/run_tls_tests.py`, against `openssl s_server` 3.0.13 on loopback): 21/21. These
+connected: ChaCha20-Poly1305 and AES-128-GCM; P-256 and P-384; RSA-2048 with PSS SHA-256 and
+SHA-384; RSA-3072 with PSS SHA-512; chains through an intermediate; and a 300,000-byte file
+through many records. These were refused:
+- a suite not offered (AES-256-GCM only), TLS 1.2 only, and no X25519;
+- the wrong host, an untrusted root, an expired leaf, a leaf only for clients, a CA as the
+  leaf, and a key under another root;
+- one byte changed by a proxy in the ServerHello, the encrypted flight, or the response.
+
+Against a production TLS 1.3 server (this sandbox's egress gateway, with its CA given as the
+root), `tlsget` fetched github.com and news.ycombinator.com in about 0.3 s. Through Mozilla's
+roots the same servers are refused, as they should be: the gateway's CA isn't among them.
+
+A handshake takes 0.8–2 s with P-256 or RSA, and about 5 s with P-384, almost all of it in
+ECDSA verification (the chain's signatures and CertificateVerify). T6 makes it faster.
