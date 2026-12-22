@@ -248,7 +248,7 @@ the running `gui` and scores its window. The scores today, at 1280×800 unless n
 | SF Public Works | 90.9% | 96.5% | icons; a float from an earlier block reaching later ones |
 | Wikipedia, an article | 27.5% | 96.1% | the sidebar's table of contents is taller; masked icons aren't drawn; Indic conjuncts aren't formed |
 | Wikipedia, the main page | 79.6% | 99.6% | the same |
-| WHATWG HTML standard | 55.8% | 99.0% | not looked into yet |
+| WHATWG HTML standard | 57.1% | 99.0% | not looked into yet |
 
 A box score near 0 means an early box differs and moves
 everything after it; the tile score says how much of the picture still matches.

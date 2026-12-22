@@ -20,6 +20,8 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **`<dt>` isn't bold.** The default style sheet made definition terms bold, which HTML's
+  rendering rules and Chromium don't; the WHATWG standard's contents went from 55.8% to 57.1%.
 - **Video, canvas, frames and audio.** They take their room (300 by 150 by default, or as
   their attributes and CSS say, a video's and canvas's attributes giving their proportions);
   a video shows its poster, or a dark player with a play mark; `<audio controls>` is a bar.
