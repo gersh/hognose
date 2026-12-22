@@ -287,6 +287,13 @@ BUGS = [
      "                            depth = depth.saturating_sub(1);",
      "                            depth -= 1;",
      "//css"),
+    ("a line may break between the words of two texts where the run of their letters is short",
+     "boxes/src/build.rt",
+     """    if head <= word.len() {
+        before.extend_from_slice(&word[..head]);
+    }""",
+     """    before.extend_from_slice(&word[..head.saturating_add(1)]);""",
+     "//boxes"),
     ("the walk up from a piece to the culled elements around it doesn't count its steps",
      "boxes/src/inline.rt",
      """        while depth < 64 {

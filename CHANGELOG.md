@@ -20,6 +20,11 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Line breaks inside words, as Chromium's table has them.** Between ASCII characters a line
+  may break before `(`, `<`, `[` and `{` after most punctuation, and after `-` and `?` before
+  most letters and symbols (after `-` before a digit only following a letter or digit), also
+  where the two characters are in different elements: `"<code>&lt;body&gt;</code>"` may break
+  after the quote.
 - **`<dt>` isn't bold.** The default style sheet made definition terms bold, which HTML's
   rendering rules and Chromium don't; the WHATWG standard's contents went from 55.8% to 57.1%.
 - **Video, canvas, frames and audio.** They take their room (300 by 150 by default, or as
