@@ -48,6 +48,10 @@ def check_metrics(binary, path, data, tt):
     out = dump(binary, ["metrics"] + cps, data).decode().split("\n")
     head = [int(v) for v in out[0].split()]
     want = [tt["head"].unitsPerEm, tt["hhea"].ascent, tt["hhea"].descent, tt["hhea"].lineGap, tt["maxp"].numGlyphs]
+    # A font that says to use its typographic metrics (OS/2 fsSelection bit 7) has those.
+    os2 = tt["OS/2"] if "OS/2" in tt else None
+    if os2 is not None and os2.version >= 4 and os2.fsSelection & 0x80:
+        want[1:4] = [os2.sTypoAscender, os2.sTypoDescender, os2.sTypoLineGap]
     bad = 0
     if head != want:
         print(f"FAIL  {path}: header {head}, want {want}")

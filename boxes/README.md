@@ -12,7 +12,7 @@ control::hit(&doc, &layout, x, y) -> Option<usize>      // the element under a p
 
 `styles` come from the `css` crate's cascade, `visuals` from the `visual` crate (colors, font
 sizes and families, margins, borders, padding, widths, `line-height`, `vertical-align`),
-`fonts` are the six DejaVu faces, `pictures` the intrinsic sizes of the page's images,
+`fonts` are the six DejaVu faces, then the fallbacks (FreeSans, FreeSerif), `pictures` the intrinsic sizes of the page's images,
 `controls` the form controls' live values (a page's scripts', or what was typed) and `focus` the
 control with the keyboard.
 
@@ -135,7 +135,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.2% of 387,595 points agree. The points that
+hand-written pages without images and 40 random documents: 98.2% of 393,558 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -143,12 +143,15 @@ Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brack
 `justify-content`/`align-content` on a grid, subgrid and baselines shared across a row; partial opacity (drawn opaque), rotation and skewing, text at a scale, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `order`, `align-content` and
-`wrap-reverse` (as `wrap`), floats painted in their own layer (they paint in tree order), floats
-from outside a block reaching the lines and boxes of its children (only its own children's lines
-and boxes go beside floats), `direction` and writing modes, `text-indent`,
+`wrap-reverse` (as `wrap`), floats painted in their own layer (tree order), a float's
+own placement against floats from outside the block it is in (lines and blocks nested in a
+block do go beside them), `direction` and writing modes, `text-indent`,
 `letter-spacing`, justification, hyphenation, row spans, fixed table layout, italic faces
 (the six faces are regular and bold of DejaVu Sans, Serif and Sans Mono), and text shaping
-beyond `kern` (GPOS kerning and ligatures are G5's).
+beyond `kern` (GPOS kerning, ligatures, Arabic joining and Indic conjuncts are G5's). A
+character none of the faces has is measured and drawn in FreeSans or FreeSerif (serif text
+tries FreeSerif first); with `line-height: normal` its line is as tall as that font's would be.
+A font that sets USE_TYPO_METRICS has its typographic ascent, descent and gap, as in Skia.
 
 ## What is proved
 
@@ -178,11 +181,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 26 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+  - 27 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 52/52 page layouts, 1,976/1,976 elements;
+    800 and 360 px wide: 54/54 page layouts, 2,034/2,034 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly

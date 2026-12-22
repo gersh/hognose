@@ -7,8 +7,37 @@ use crate::block::clamp;
 use font::scan::{MAX_SIZE, scale};
 use raster::text::next_char;
 
-/// The faces: DejaVu Sans, Sans Bold, Serif, Serif Bold, Sans Mono and Sans Mono Bold.
+/// The faces: DejaVu Sans, Sans Bold, Serif, Serif Bold, Sans Mono and Sans Mono Bold. Fonts
+/// after them, up to `FONTS` in all, are fallbacks (FreeSans, then FreeSerif): a character none
+/// of the faces has is drawn in the first that has it.
 pub const FACES: usize = 6;
+pub const FONTS: usize = 10;
+
+/// The font that draws code point `cp` for face `face`: the face itself if it has the
+/// character, else the first fallback that does (a serif face trying the serif ones first),
+/// else the face.
+pub fn pick(fonts: &[Font], face_id: usize, cp: u32) -> usize {
+    let n = fonts.len().min(FONTS);
+    if n <= FACES || cp < 0x80 {
+        return face_id;
+    }
+    if let Some(f) = face(fonts, face_id) {
+        if f.glyph(cp) != 0 {
+            return face_id;
+        }
+    }
+    // FreeSans is the first fallback and FreeSerif the second.
+    let serif = face_id == 2 || face_id == 3;
+    for k in 0..(n - FACES) {
+        let j = if serif && n - FACES >= 2 && k < 2 { FACES + 1 - k } else { FACES + k };
+        if let Some(f) = fonts.get(j) {
+            if f.glyph(cp) != 0 {
+                return j;
+            }
+        }
+    }
+    face_id
+}
 
 /// The font for face `face`: the first font if that face is missing.
 pub fn face(fonts: &[Font], face: usize) -> Option<&Font> {
@@ -96,18 +125,33 @@ impl Advances {
 /// The width of `s` in `face` at `size`, in 1/64 pixels: its advances and kerning summed in font
 /// units and scaled once, as browsers sum unrounded advances. (`raster::text` rounds each advance,
 /// so its pen can drift from this by a fraction of a pixel over a long word.)
+/// A run's characters in a fallback font are measured in that font, each run of one font
+/// summed and scaled on its own.
 pub fn width(fonts: &[Font], _adv: &mut Advances, face_id: usize, size: i64, s: &[u8]) -> i64 {
-    let Some(font) = face(fonts, face_id) else {
-        return 0
-    };
+    if face(fonts, face_id).is_none() {
+        return 0;
+    }
     let size = size_of(size) as i64;
-    let upem = (font.units_per_em as i64).max(16);
+    let mut total: i64 = 0;
     let mut units: i64 = 0;
+    let mut upem: i64 = 1000;
+    let mut current = usize::MAX;
     let mut previous: Option<usize> = None;
     let mut i: usize = 0;
     while i < s.len() {
         let (cp, next) = next_char(s, i);
         i = next.max(i + 1);
+        let j = pick(fonts, face_id, cp);
+        let Some(font) = face(fonts, j) else {
+            continue
+        };
+        if j != current {
+            total = clamp(total.saturating_add(units.saturating_mul(size) / upem.max(16)));
+            units = 0;
+            upem = (font.units_per_em as i64).max(16);
+            current = j;
+            previous = None;
+        }
         let g = font.glyph(cp);
         if let Some(p) = previous {
             units = units.saturating_add(font.kerning(p, g) as i64);
@@ -115,5 +159,23 @@ pub fn width(fonts: &[Font], _adv: &mut Advances, face_id: usize, size: i64, s: 
         previous = Some(g);
         units = units.saturating_add(font.metrics(g).0 as i64).max(-(1 << 40)).min(1 << 40);
     }
-    clamp(units.saturating_mul(size) / upem)
+    clamp(total.saturating_add(units.saturating_mul(size) / upem.max(16)))
+}
+
+/// Where `s` changes from one font to the next, for face `face`: each run's end and font.
+pub fn runs(fonts: &[Font], face_id: usize, s: &[u8]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut current = face_id;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let (cp, next) = next_char(s, i);
+        let j = pick(fonts, face_id, cp);
+        if j != current && i > 0 {
+            out.push((i, current));
+        }
+        current = j;
+        i = next.max(i + 1);
+    }
+    out.push((s.len(), current));
+    out
 }

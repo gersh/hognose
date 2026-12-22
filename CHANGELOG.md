@@ -20,6 +20,15 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Fallback fonts.** A character none of the DejaVu faces has (Bengali, Devanagari, many
+  more) is measured and drawn in GNU FreeFont's FreeSans, or FreeSerif for serif text, as
+  Chromium falls back to them; with `line-height: normal` its line is as tall as that font's.
+  A font that sets USE_TYPO_METRICS has its typographic metrics. FreeSans and FreeSerif ship
+  in `third_party/freefont` and in the installers. (No shaping yet: Arabic letters don't join
+  and Indic conjuncts don't form.)
+- **Floats and nested blocks.** Lines in a block inside a block beside a float now go beside
+  the float too (a list beside an image, say), below the floats the block clears. Wikipedia's
+  main page went from 66.1% to 78.2% of boxes in place.
 - **Scaling.** `transform: scale()` (and `scaleX`/`Y`, `scale3d`, the `scale` property) makes
   a box and the boxes in it larger or smaller about its center, and a translation after a
   scaling is scaled with it; text inside is still drawn at its own size. A space hidden at the

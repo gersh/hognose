@@ -18,6 +18,8 @@ BOXDUMP = os.path.join(ROOT, 'bazel-bin/boxdump/boxdump')
 FACES = ['DejaVuSans.ttf', 'DejaVuSans-Bold.ttf', 'DejaVuSerif.ttf', 'DejaVuSerif-Bold.ttf',
          'DejaVuSansMono.ttf', 'DejaVuSansMono-Bold.ttf']
 FONTS = [open(os.path.join(ROOT, 'third_party/dejavu', f), 'rb').read() for f in FACES]
+# The fallbacks, for characters the faces lack, as Chromium finds them installed.
+FONTS += [open(os.path.join(ROOT, 'third_party/freefont', f), 'rb').read() for f in ['FreeSans.ttf', 'FreeSerif.ttf']]
 SIZES = [(800, 600), (360, 640)]
 
 

@@ -51,6 +51,8 @@ COPY --from=build /browse /usr/local/bin/browse
 COPY --from=build /gui /usr/local/bin/gui
 COPY jsdom/engine/engine.wasm /usr/local/share/hognose/engine.wasm
 COPY third_party/dejavu /usr/local/share/hognose/fonts
+COPY third_party/freefont/FreeSans.ttf third_party/freefont/FreeSerif.ttf /usr/local/share/hognose/fonts/
+COPY third_party/freefont/LICENSE /usr/local/share/hognose/fonts/LICENSE.freefont
 ENV HOGNOSE_ENGINE=/usr/local/share/hognose/engine.wasm
 # The graphical browser's VNC port (`gui`).
 EXPOSE 5900

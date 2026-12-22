@@ -79,7 +79,7 @@ whose build fails unless the proofs check.
 | Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
 | Painting: a framebuffer with clipped, alpha-blended fills, anti-aliased rounded rectangles, linear gradients, blurred shadows, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
-| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, `@supports`, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds with rounded corners, linear gradients and box shadows, generated content (`::before`, `::after`), painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 26 hand-written pages at two widths 52/52, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.8% of pixels as Chromium paints them; `elementFromPoint` at 387,595 points, 98.2% agree |
+| Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, `@supports`, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds with rounded corners, linear gradients and box shadows, generated content (`::before`, `::after`), painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 27 hand-written pages at two widths 54/54, 600 random documents 575/600 (41,837/42,836 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.8% of pixels as Chromium paints them; `elementFromPoint` at 393,558 points, 98.2% agree |
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
 | The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, pages loading in the background with a stop, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 29 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
 | Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 317/317 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 6,246/6,247 values |
@@ -87,7 +87,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 174 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 177 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -246,8 +246,8 @@ the running `gui` and scores its window. The scores today, at 1280×800 unless n
 | Google | 96.5% | 99.9% | |
 | Tuck School (Dartmouth) | 100% | 99.9% | |
 | SF Public Works | 89.0% | 96.5% | icons; a float from an earlier block reaching later ones |
-| Wikipedia, an article | 10.1% | 96.0% | the sidebar's table of contents is taller; masked icons aren't drawn |
-| Wikipedia, the main page | 66.1% | 99.0% | the same |
+| Wikipedia, an article | 10.5% | 96.0% | the sidebar's table of contents is taller; masked icons aren't drawn; languages in scripts that need shaping (Arabic, Devanagari) |
+| Wikipedia, the main page | 78.2% | 99.6% | the same |
 | WHATWG HTML standard | 55.7% | 99.0% | not looked into yet |
 
 A box score near 0 means an early box differs and moves
@@ -300,7 +300,7 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 [ROADMAP.md](ROADMAP.md) has the plan, in phases ordered by what users notice most:
 
 1. **Pages look right:** background images, `:hover`,
-   opacity, rotation, italics, web fonts, fallback fonts, `rowspan`, SVG.
+   opacity, rotation, italics, web fonts, shaping (Arabic, Indic), `rowspan`, SVG.
 2. **Pages load quickly:** drawing as content arrives, resources in parallel, and a cache on
    disk. (Pages already load in the background, connections are kept open, responses come
    compressed, and a cache in memory reuses them.)
@@ -594,6 +594,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `shell/`, `gui/` | The graphical browser's bar, keys and frame differences, and the browser itself |
 | `devtools/` | View source and the inspector, for the GUI and `boxdump` |
 | `third_party/dejavu/` | The DejaVu fonts, the GUI's defaults (Bitstream Vera license; DejaVu's changes are public domain) |
+| `third_party/freefont/` | GNU FreeFont's FreeSans and FreeSerif, the fallbacks for characters DejaVu lacks (GPL 3 or later, with the font exception) |
 | `docs/` | The README's screenshot |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |
@@ -606,7 +607,9 @@ So read this as "the same order of magnitude", not as a precise ranking.
 Apache-2.0; see [LICENSE](LICENSE). The vendored `cli` crate and zlib are also Apache-2.0 (zlib's
 `checksum` crate is also 0BSD and MIT, and its notices are in `third_party/zlib`), the
 named-reference data is CC BY 4.0 (below), and the DejaVu fonts in `third_party/dejavu` are under
-the Bitstream Vera license, with DejaVu's changes in the public domain (its `LICENSE`). Two
+the Bitstream Vera license, with DejaVu's changes in the public domain (its `LICENSE`). GNU
+FreeFont's FreeSans and FreeSerif in `third_party/freefont` are separate files under the GPL,
+version 3 or later, with the Special Font Exception (its `LICENSE`). Two
 generated data files are under the Mozilla Public License 2.0: the Public Suffix List
 (`cookie/src/psl_data.rt`) and Mozilla's root certificates from certifi (`x509/src/roots_data.rt`).
 
@@ -618,8 +621,9 @@ generated data files are under the Mozilla Public License 2.0: the Public Suffix
   for the work they derive from.
 - The DejaVu fonts are © 2003 Bitstream, Inc. (Bitstream Vera), with changes by the DejaVu
   authors in the public domain. See `third_party/dejavu/LICENSE`.
+- GNU FreeFont is © 2002–2012 the GNU FreeFont contributors. See `third_party/freefont/LICENSE`.
 - The font tests compare against FreeType (through freetype-py) and fontTools, and run on the
-  fonts installed on the test machine; none are vendored apart from DejaVu.
+  fonts installed on the test machine; none are vendored apart from DejaVu and FreeFont.
 - The image tests use test files from libpng, image-png, Pillow and libjpeg-turbo. They aren't
   vendored, and each is under its project's license.
 - The IDNA tables in `web/src/idna_data.rt` are derived from the Unicode Character Database
