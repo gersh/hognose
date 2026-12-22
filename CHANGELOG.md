@@ -20,6 +20,11 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Collapsed table borders.** `border-collapse: collapse` shares borders between a table and
+  its cells, half each, with no spacing; Wikipedia's tables are drawn with single lines and the
+  right size. Wikipedia's article 29.3% -> 42.6% of boxes.
+- **Inline flex boxes sit on their first baseline**, as CSS says, so a line holding Wikipedia's
+  language button is as tall as Chromium's.
 - **Footnote marks wrap like Chromium's.** Whether a line may break between two elements'
   text is up to `white-space` on their nearest common ancestor, so Wikipedia's `nowrap`
   `[13]` marks go to the next line alone. Wikipedia's article 27.6% -> 29.3% of boxes.

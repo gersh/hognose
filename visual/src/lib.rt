@@ -95,6 +95,8 @@ pub struct Visual {
     pub fit: u8,
     /// `caption-side: bottom`: a table caption below the table.
     pub caption_bottom: bool,
+    /// `border-collapse: collapse`: a table's and its cells' borders are shared, half each.
+    pub collapse: bool,
     pub height: Len,
     pub min_width: Len,
     pub min_height: Len,
@@ -140,7 +142,9 @@ const GRID: usize = 62;
 const DECOR: usize = 73;
 /// `caption-side`.
 const CAPTION_SIDE: usize = 83;
-pub const PROPS: usize = 84;
+/// `border-collapse`.
+const BORDER_COLLAPSE: usize = 84;
+pub const PROPS: usize = 85;
 
 
 const MEDIUM: i64 = 16 * 64;
@@ -165,6 +169,7 @@ pub fn initial() -> Visual {
         width: Len::Auto,
         fit: 0,
         caption_bottom: false,
+        collapse: false,
         height: Len::Auto,
         min_width: Len::Auto,
         min_height: Len::Auto,
@@ -180,7 +185,7 @@ pub fn initial() -> Visual {
 }
 
 fn inherited(p: usize) -> bool {
-    p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == CAPTION_SIDE
+    p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == CAPTION_SIDE || p == BORDER_COLLAPSE
 }
 
 /// The value of a non-negative length or percentage.
@@ -240,6 +245,13 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         Some(x) => x.as_slice(),
         None => b"",
     };
+    if p == BORDER_COLLAPSE {
+        return match w {
+            b"separate" => Some(Spec::Key(0)),
+            b"collapse" => Some(Spec::Key(1)),
+            _ => None,
+        };
+    }
     if p == CAPTION_SIDE {
         return match w {
             b"top" | b"block-start" => Some(Spec::Key(0)),
@@ -532,6 +544,7 @@ fn index(name: &[u8]) -> Option<usize> {
         b"max-height" => MAX_HEIGHT,
         b"box-sizing" => BOX_SIZING,
         b"caption-side" => CAPTION_SIDE,
+        b"border-collapse" => BORDER_COLLAPSE,
         b"border-spacing" => SPACING,
         b"vertical-align" => VERTICAL_ALIGN,
         _ => {
@@ -641,7 +654,7 @@ pub fn expand(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
         b"font" => font(v, quirks, out),
         _ => {
             if let Some(p) = index(name) {
-                let s = if p >= GRID && p != CAPTION_SIDE { grid::longhand(p - GRID, v, table) } else { longhand(p, v, quirks) };
+                let s = if p >= GRID && p != CAPTION_SIDE && p != BORDER_COLLAPSE { grid::longhand(p - GRID, v, table) } else { longhand(p, v, quirks) };
                 if let Some(s) = s {
                     out.push((p, s));
                 }
@@ -1058,6 +1071,15 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             _ => 0,
         },
     };
+    let bc = spec(BORDER_COLLAPSE);
+    v.collapse = match source(bc, BORDER_COLLAPSE) {
+        From::Parent => parent.collapse,
+        From::Init => false,
+        From::Own => match bc {
+            Spec::Key(k) => k == 1,
+            _ => parent.collapse,
+        },
+    };
     let cs = spec(CAPTION_SIDE);
     v.caption_bottom = match source(cs, CAPTION_SIDE) {
         From::Parent => parent.caption_bottom,
@@ -1221,6 +1243,19 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
         }
         let v = if dom.element(e).is_some() {
             let mut v = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
+            // Collapsed borders: a table and its cells each own half of the borders they share,
+            // and the table has no spacing. (Each takes half its own border: the collapsed
+            // border where neighbours' widths are equal, as they usually are.)
+            let cell = dom.is_html(e, Tag::Td) || dom.is_html(e, Tag::Th);
+            if v.collapse && (cell || dom.is_html(e, Tag::Table)) {
+                v.border_top.width = v.border_top.width / 2;
+                v.border_right.width = v.border_right.width / 2;
+                v.border_bottom.width = v.border_bottom.width / 2;
+                v.border_left.width = v.border_left.width / 2;
+                if !cell {
+                    v.spacing = 0;
+                }
+            }
             // The body's `overflow` is the viewport's when the root's is `visible` (CSS Overflow
             // 3 §3.3): it neither clips the body nor makes it a formatting context.
             if dom.is_html(e, Tag::Body) && !parent.flow.clips && v.flow.clips {
@@ -1250,6 +1285,7 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             v.mono_generic = parent.mono_generic;
             v.line_height = parent.line_height;
             v.spacing = parent.spacing;
+            v.collapse = parent.collapse;
             v.flow.visible = parent.flow.visible;
             v
         };
@@ -1257,5 +1293,62 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             styles[e] = v;
         }
     }
+    for k in 0..t.order.len() {
+        if let Some(&e) = t.order.get(k) {
+            collapse_table(dom, e, &mut styles);
+        }
+    }
     (styles, grids)
+}
+
+/// A collapsed table's border, each side the widest of its own half and its cells' halves there
+/// (their color and style with it): the table and the cells along its edge share the border
+/// between them, the wider winning.
+/// (Every cell is taken for every side: the same where the edge cells' borders are alike.)
+fn collapse_table(dom: &Dom, e: usize, styles: &mut Vec<Visual>) {
+    if e >= styles.len() || !styles[e].collapse || !dom.is_html(e, Tag::Table) {
+        return;
+    }
+    let t = styles[e];
+    let mut sides = [t.border_top, t.border_right, t.border_bottom, t.border_left];
+    let kids = dom.children(e);
+    for i in 0..kids.len() {
+        let Some(&k) = kids.get(i) else {
+            break;
+        };
+        let rows: Vec<usize> = if dom.is_html(k, Tag::Tr) { [k].to_vec() } else { dom.children(k).to_vec() };
+        for j in 0..rows.len() {
+            let Some(&r) = rows.get(j) else {
+                break;
+            };
+            if !dom.is_html(r, Tag::Tr) {
+                continue;
+            }
+            let cells = dom.children(r);
+            for c in 0..cells.len() {
+                let Some(&x) = cells.get(c) else {
+                    break;
+                };
+                if x < styles.len() && (dom.is_html(x, Tag::Td) || dom.is_html(x, Tag::Th)) {
+                    let v = styles[x];
+                    let theirs = [v.border_top, v.border_right, v.border_bottom, v.border_left];
+                    for s in 0..4 {
+                        if let (Some(a), Some(b)) = (sides.get(s).copied(), theirs.get(s).copied()) {
+                            if b.width > a.width {
+                                sides[s] = b;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if e < styles.len() {
+        let mut v = styles[e];
+        v.border_top = sides[0];
+        v.border_right = sides[1];
+        v.border_bottom = sides[2];
+        v.border_left = sides[3];
+        styles[e] = v;
+    }
 }

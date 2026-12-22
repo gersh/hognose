@@ -155,6 +155,10 @@ def compare(ours, theirs):
             n += 1
             sides = ('top', 'right', 'bottom', 'left')
             want = [px(st[f'{name}-{s}-width' if name == 'border' else f'{name}-{s}']) for s in sides]
+            if name == 'border' and st.get('border-collapse') == 'collapse' and theirs['tag'] in ('table', 'td', 'th'):
+                # Collapsed borders: the inspector shows the used border, half the computed one
+                # getComputedStyle gives (CSS 2 §17.6.2; equal widths meeting, as in the tests).
+                want = [w / 2 if w is not None else None for w in want]
             if any(w is None or abs(x - w) > 0.5 for x, w in zip(ours[name], want)):
                 bad.append((name, ours[name], want))
     for name in ('display', 'float', 'color', 'background-color'):

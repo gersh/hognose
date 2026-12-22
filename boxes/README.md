@@ -32,12 +32,17 @@ control with the keyboard.
 - Text measured with the fonts' advances and `kern` pairs, summed unrounded as browsers sum
   them, and line heights from the fonts' rounded ascent, descent and line gap.
 - `inline-block` and images as atoms on lines, sized from `width`/`height`, the image or both;
-  block-level images.
+  block-level images. An inline-block sits on its last line's baseline, an inline flex or grid
+  container on its first (its first item's, or that item's bottom when it has no line).
 - Lists: markers (disc, circle, square, decimal, alpha, roman), `start`, `list-style: none`.
 - Tables: columns from the cells' minimum and maximum widths, percentage widths on cells (CSS
   Tables 3's min-content, percentage and max-content guesses), `colspan` spread in proportion,
   `width` (as a border box), `border-spacing`, captions above the table's border, row groups,
   `vertical-align` in cells, nested tables, `border` and `cellpadding` attributes.
+  `border-collapse: collapse`: no spacing, and the table and its cells each own half of the
+  borders they share, the table's side taking the widest of its own and its cells' (with its
+  color). Where unequal widths meet inside the table, each cell still keeps half its own, where
+  CSS 2 §17.6.2 gives the wider border to both.
 - Floats (CSS 2.1 §9.5): `float: left|right`, and `align` on images and tables; lines get
   shorter beside them, a float in the middle of a line goes on it if it fits and below it if not,
   floats stack along their side and drop below when there's no room, `clear` and
@@ -136,7 +141,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.2% of 435,299 points agree. The points that
+hand-written pages without images and 40 random documents: 98.3% of 447,225 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -214,11 +219,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 35 hand-written pages (block margins and formatting contexts, inline formatting, lists,
+  - 36 hand-written pages (block margins and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
-    transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 70/70 page layouts, 2,514/2,514 elements;
+    transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, collapsed table borders, inline flex baselines, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
+    800 and 360 px wide: 72/72 page layouts, 2,640/2,640 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly
