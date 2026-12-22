@@ -20,6 +20,9 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Footnote marks wrap like Chromium's.** Whether a line may break between two elements'
+  text is up to `white-space` on their nearest common ancestor, so Wikipedia's `nowrap`
+  `[13]` marks go to the next line alone. Wikipedia's article 27.6% -> 29.3% of boxes.
 - **Italics.** Italic and oblique text is drawn slanted, as Chromium draws DejaVu Sans and
   Serif italics (a synthetic italic: each row moved right by a quarter of its height above
   the baseline). The italic test page went from 98.8% to 99.8% of pixels like Chromium's.

@@ -87,7 +87,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 186 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 187 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -246,7 +246,7 @@ the running `gui` and scores its window. The scores today, at 1280×800 unless n
 | Google | 96.5% | 99.9% | |
 | Tuck School (Dartmouth) | 100% | 99.9% | |
 | SF Public Works | 90.9% | 96.5% | icons; a float from an earlier block reaching later ones |
-| Wikipedia, an article | 27.6% | 96.1% | the sidebar's table of contents is taller; masked icons aren't drawn; Indic conjuncts aren't formed |
+| Wikipedia, an article | 29.3% | 96.1% | the sidebar's table of contents is taller; masked icons aren't drawn; Indic conjuncts aren't formed |
 | Wikipedia, the main page | 79.7% | 99.6% | the same |
 | WHATWG HTML standard | 57.4% | 99.0% | not looked into yet |
 

@@ -170,7 +170,9 @@ dash between a letter and anything but a digit, around an em dash, and before an
 characters (not before closing punctuation or iteration marks, nor after opening brackets;
 small kana and ー may start a line, as `line-break: normal` allows). The same holds where the
 two characters are in different elements, the break coming before the elements that open
-there. Other UAX #14 classes (slashes and quotes outside ASCII, emoji) and `word-break`,
+there, and `white-space` on the two characters' nearest common ancestor saying whether the
+line may break (so a `nowrap` footnote mark may still go to the next line). A wrapping
+element inside a `nowrap` one isn't matched: Chromium lets the line break after it. Other UAX #14 classes (slashes and quotes outside ASCII, emoji) and `word-break`,
 `line-break` and `overflow-wrap` aren't read.
 
 `<video>`, `<canvas>` and `<iframe>` are replaced elements of 300 by 150 unless their `width`
@@ -216,7 +218,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 70/70 page layouts, 2,498/2,498 elements;
+    800 and 360 px wide: 70/70 page layouts, 2,514/2,514 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     575/600 pages with every box within 1 px; 41,837/42,836 elements. The rest are mostly
