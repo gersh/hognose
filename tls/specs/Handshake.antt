@@ -1,0 +1,137 @@
+-- The TLS 1.3 handshake as the client sees it (RFC 8446, section 4), with no PSK and X25519:
+-- which ServerHello and which server flight it accepts, and the keys it then uses. This is the
+-- protocol theorem's statement: `src/handshake.rt` gives keys only when `Accepted` holds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from Rattle.crypto.specs.Sha256 use sha256
+from Rattle.crypto.specs.X25519 use x25519
+from Rattle.x509.specs.Der use at, same, slice
+from Rattle.x509.specs.Valid use Valid
+from Rattle.tls.specs.Record use aes, chacha, key_length
+from Rattle.tls.specs.Schedule use c_ap, c_hs, finished, iv, key, s_ap, s_hs
+from Rattle.tls.specs.Verify use Signs, content
+
+abbrev pub u16 : List ℕ → ℕ → ℕ
+u16 b p = at b p * 256 + at b (p + 1)
+
+abbrev pub u24 : List ℕ → ℕ → ℕ
+u24 b p = at b p * 65536 + at b (p + 1) * 256 + at b (p + 2)
+
+-- The extension of type ty in the list from p to e (a type, a length and the data each): where
+-- it starts. At most n are looked at.
+unfoldable pub find : ℕ → List ℕ → ℕ → ℕ → ℕ → Option ℕ
+find zero _ _ _ _ = none
+find (suc n) b p e ty = cond (ltb e (p + 4 + u16 b (p + 2))) none
+  (cond (eqb (u16 b p) ty) (some p) (find n b (p + 4 + u16 b (p + 2)) e ty))
+
+-- ServerHello (section 4.1.3), as a whole handshake message: its length is right, it says
+-- 3.3, it echoes the empty legacy_session_id, it picks a suite that was offered and no
+-- compression, its extensions fill it, supported_versions says 1.3 and key_share has an X25519
+-- key.
+abbrev pub sh_ext : List ℕ → ℕ → Option ℕ
+sh_ext sh ty = find (length sh) sh 44 (length sh) ty
+
+abbrev pub sh_suite : List ℕ → ℕ
+sh_suite sh = u16 sh 39
+
+abbrev pub versions_ok : List ℕ → Bool
+versions_ok sh = elim (sh_ext sh 43) [
+  | none ↦ false
+  | some p ↦ eqb (u16 sh (p + 2)) 2 && eqb (u16 sh (p + 4)) 772
+]
+
+abbrev pub key_ok : List ℕ → Bool
+key_ok sh = elim (sh_ext sh 51) [
+  | none ↦ false
+  | some p ↦ eqb (u16 sh (p + 2)) 36 && eqb (u16 sh (p + 4)) 29 && eqb (u16 sh (p + 6)) 32
+]
+
+abbrev pub sh_key : List ℕ → List ℕ
+sh_key sh = elim (sh_ext sh 51) [
+  | none ↦ []
+  | some p ↦ slice sh (p + 8) (p + 40)
+]
+
+abbrev pub sh_ok : List ℕ → Bool
+sh_ok sh = eqb (at sh 0) 2 && eqb (u24 sh 1 + 4) (length sh) && eqb (u16 sh 4) 771 && eqb (at sh 38) 0
+  && (eqb (sh_suite sh) aes || eqb (sh_suite sh) chacha) && eqb (at sh 41) 0
+  && eqb (44 + u16 sh 42) (length sh) && versions_ok sh && key_ok sh
+
+-- The shared secret is not all zeros (section 7.4.2).
+abbrev pub nonzero : List ℕ → Bool
+nonzero s = cond (same 32 s 0 (replicate 32 0) 0) false true
+
+-- The server's encrypted flight: EncryptedExtensions, Certificate, CertificateVerify and
+-- Finished, one after another, filling f. Where each starts:
+abbrev pub next : List ℕ → ℕ → ℕ
+next f p = p + 4 + u24 f (p + 1)
+
+abbrev pub p1 : List ℕ → ℕ
+p1 f = next f 0
+
+abbrev pub p2 : List ℕ → ℕ
+p2 f = next f (p1 f)
+
+abbrev pub p3 : List ℕ → ℕ
+p3 f = next f (p2 f)
+
+-- CertificateVerify's scheme and signature, which fills it.
+abbrev pub scheme : List ℕ → ℕ
+scheme f = u16 f (p2 f + 4)
+
+abbrev pub cv_sig : List ℕ → List ℕ
+cv_sig f = slice f (p2 f + 8) (next f (p2 f))
+
+abbrev pub flight_ok : List ℕ → Bool
+flight_ok f = eqb (at f 0) 8 && eqb (at f (p1 f)) 11 && eqb (at f (p2 f)) 15 && eqb (at f (p3 f)) 20
+  && eqb (next f (p3 f)) (length f) && eqb (p2 f + 8 + u16 f (p2 f + 6)) (next f (p2 f))
+  && eqb (u24 f (p3 f + 1)) 32
+
+-- The secrets, from the shared secret and the transcript: ClientHello ch, ServerHello sh and
+-- the flight f, as handshake messages.
+abbrev pub shared : List ℕ → List ℕ → List ℕ
+shared priv sh = x25519 priv (take 32 (sh_key sh))
+
+abbrev pub th_hello : List ℕ → List ℕ → List ℕ
+th_hello ch sh = sha256 (ch ++ sh)
+
+abbrev pub th_cv : List ℕ → List ℕ → List ℕ → List ℕ
+th_cv ch sh f = sha256 (ch ++ sh ++ take (p2 f) f)
+
+abbrev pub th_fin : List ℕ → List ℕ → List ℕ → List ℕ
+th_fin ch sh f = sha256 (ch ++ sh ++ take (p3 f) f)
+
+abbrev pub th_all : List ℕ → List ℕ → List ℕ → List ℕ
+th_all ch sh f = sha256 (ch ++ sh ++ f)
+
+-- The server's Finished is the HMAC, under its handshake traffic secret, of the transcript up
+-- to CertificateVerify.
+abbrev pub fin_ok : (f z h1 h3 : List ℕ) → Bool
+fin_ok f z h1 h3 = same 32 f (p3 f + 4) (finished (s_hs z h1) h3) 0
+
+-- The protocol theorem. The client, having sent ch with the X25519 private key priv, accepts
+-- the ServerHello sh and the flight f for the host at the time now, and goes on with the suite
+-- s, its own write key and IV (ck, ci), the server's (sk, si) and its own Finished fin, only
+-- when: sh and f are well formed; the shared secret isn't zero; there is a path p, valid for
+-- the host at now, to one of the roots; p's leaf signed this transcript in CertificateVerify;
+-- the server's Finished is right; and the keys and fin are those of RFC 8446 for this
+-- transcript.
+abbrev pub Accepted : (ch priv sh f host : List ℕ) → (now : ℕ) → (roots : List (List ℕ))
+    → (s : ℕ) → (ck ci sk si fin : List ℕ) → Type 0
+Accepted ch priv sh f host now roots s ck ci sk si fin =
+  (sh_ok sh ≡ true) × (nonzero (shared priv sh) ≡ true) × (flight_ok f ≡ true)
+  × ((p : List (List ℕ)) × (r : ℕ) × (r < length roots) × Valid p (get_or roots r []) host now
+     × Signs (get_or p 0 []) (scheme f) (cv_sig f) (content (th_cv ch sh f)))
+  × (fin_ok f (shared priv sh) (th_hello ch sh) (th_fin ch sh f) ≡ true)
+  × (s ≡ sh_suite sh)
+  × (ck ≡ key (c_ap (shared priv sh) (th_all ch sh f)) (key_length s))
+  × (ci ≡ iv (c_ap (shared priv sh) (th_all ch sh f)))
+  × (sk ≡ key (s_ap (shared priv sh) (th_all ch sh f)) (key_length s))
+  × (si ≡ iv (s_ap (shared priv sh) (th_all ch sh f)))
+  × (fin ≡ finished (c_hs (shared priv sh) (th_hello ch sh)) (th_all ch sh f))

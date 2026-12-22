@@ -1,0 +1,248 @@
+//! The client's side of the TLS 1.3 handshake (RFC 8446, section 4): which ServerHello and
+//! server flight it accepts, and the keys it then has. `accept` is the protocol theorem: it gives
+//! keys only when `specs/Handshake.antt`'s `Accepted` holds.
+
+use crypto::sha256::sha256;
+use crypto::x25519::x25519;
+use x509::chain::validate;
+use x509::der::same;
+
+use crate::record::{key_length, AES, CHACHA};
+use crate::schedule;
+use crate::verify::{content, signs};
+
+ghost { use Rattle.tls.specs.Handshake as spec };
+ghost { use Rattle.tls.specs.Verify as verify };
+ghost { use Rattle.x509.specs.Valid as valid };
+ghost { from native.List use get_or, length, take };
+ghost { use Rattle.x509.specs.Der as der };
+ghost { use Rattle.tls.specs.Schedule as sch };
+ghost { use Rattle.tls.specs.Record as rec };
+ghost { use Rattle.crypto.specs.Sha256 as sha };
+
+/// The byte at i, or 0 past the end.
+fn at(b: &[u8], i: usize) -> usize
+    ensures { result ≡ der.at b.now i }
+    ensures { result < 256 }
+{
+    if i < b.len() { b[i] as usize } else { 0 }
+}
+
+fn u16_at(b: &[u8], p: usize) -> usize
+    requires { p < 2 ^ 40 }
+    ensures { result ≡ spec.u16 b.now p }
+    ensures { result < 65536 }
+{
+    at(b, p) * 256 + at(b, p + 1)
+}
+
+fn u24_at(b: &[u8], p: usize) -> usize
+    requires { p < 2 ^ 40 }
+    ensures { result ≡ spec.u24 b.now p }
+    ensures { result < 16777216 }
+{
+    at(b, p) * 65536 + at(b, p + 1) * 256 + at(b, p + 2)
+}
+
+/// Where the extension of type ty starts in the list from p to e, looking at most at as many
+/// as b has bytes.
+fn find(b: &[u8], p: usize, e: usize, ty: usize) -> Option<usize>
+    requires { e < 2 ^ 30 × p ≤ e }
+    ensures { result ≡ spec.find (length b.now) b.now p e ty }
+    ensures { (q : ℕ) → result ≡ Some q → q + 4 + spec.u16 b.now (q + 2) ≤ e }
+{
+    let mut n = b.len();
+    let mut q = p;
+    while n > 0 {
+        n -= 1;
+        let l = u16_at(b, q + 2);
+        if e < q + 4 + l {
+            return None;
+        }
+        if u16_at(b, q) == ty {
+            return Some(q);
+        }
+        q = q + 4 + l;
+    }
+    None
+}
+
+/// The suite and the server's X25519 key, if sh is a ServerHello the client takes.
+pub fn hello(sh: &[u8]) -> Option<(u16, Vec<u8>)>
+    requires { length sh.now < 2 ^ 30 }
+    ensures { (s : ℕ) (k : List ℕ) → result ≡ Some (s, k) → (spec.sh_ok sh.now ≡ true) × (s ≡ spec.sh_suite sh.now) × (k ≡ spec.sh_key sh.now) × (length k ≡ 32) }
+{
+    let n = sh.len();
+    if n < 44 || at(sh, 0) != 2 || u24_at(sh, 1) + 4 != n || u16_at(sh, 4) != 771 || at(sh, 38) != 0 {
+        return None;
+    }
+    let s = u16_at(sh, 39);
+    if (s != AES as usize && s != CHACHA as usize) || at(sh, 41) != 0 || 44 + u16_at(sh, 42) != n {
+        return None;
+    }
+    let v = find(sh, 44, n, 43)?;
+    if u16_at(sh, v + 2) != 2 || u16_at(sh, v + 4) != 772 {
+        return None;
+    }
+    let k = find(sh, 44, n, 51)?;
+    if u16_at(sh, k + 2) != 36 || u16_at(sh, k + 4) != 29 || u16_at(sh, k + 6) != 32 {
+        return None;
+    }
+    Some((s as u16, sh[k + 8..k + 40].to_vec()))
+}
+
+/// Where CertificateVerify and Finished start in the flight f, if it is one the client takes.
+pub fn flight(f: &[u8]) -> Option<(usize, usize, usize)>
+    requires { length f.now < 2 ^ 30 }
+    ensures { (a b c : ℕ) → result ≡ Some (a, b, c) → (spec.flight_ok f.now ≡ true) × (a ≡ spec.p1 f.now) × (b ≡ spec.p2 f.now) × (c ≡ spec.p3 f.now) × (a ≤ b) × (b + 8 ≤ c) × (c + 36 ≡ length f.now) }
+{
+    let a = 4 + u24_at(f, 1);
+    let b = a + 4 + u24_at(f, a + 1);
+    let c = b + 4 + u24_at(f, b + 1);
+    if at(f, 0) != 8 || at(f, a) != 11 || at(f, b) != 15 || at(f, c) != 20 {
+        return None;
+    }
+    if c + 4 + u24_at(f, c + 1) != f.len() || b + 8 + u16_at(f, b + 6) != c || u24_at(f, c + 1) != 32 {
+        return None;
+    }
+    Some((a, b, c))
+}
+
+/// The certificates of the Certificate message from a to b (section 4.4.2), in order.
+fn certs(f: &[u8], a: usize, b: usize) -> Vec<Vec<u8>>
+    requires { a ≤ b × b ≤ length f.now × b < 2 ^ 30 }
+{
+    let mut out = Vec::new();
+    // certificate_request_context, which is empty, then the list's length.
+    if at(f, a + 4) != 0 {
+        return out;
+    }
+    let end = a + 8 + u24_at(f, a + 5);
+    if end != b {
+        return out;
+    }
+    let mut p = a + 8;
+    while p + 3 <= end && out.len() < 16 {
+        let l = u24_at(f, p);
+        if l == 0 || p + 3 + l + 2 > end {
+            return out;
+        }
+        out.push(f[p + 3..p + 3 + l].to_vec());
+        p = p + 3 + l;
+        p = p + 2 + u16_at(f, p);
+    }
+    out
+}
+
+/// Whether there is a path from the chain, valid for host at now, to one of the roots, whose
+/// leaf signed m with the scheme and sig.
+fn authenticate(chain: &[Vec<u8>], roots: &[Vec<u8>], host: &[u8], now: u64, scheme: u16, sig: &[u8], m: &[u8]) -> bool
+    requires { length m.now < 2 ^ 40 }
+    ensures { result ≡ true → (p : List (List ℕ)) × (r : ℕ) × (r < length roots.now) × valid.Valid p (get_or roots.now r []) host.now now × verify.Signs (get_or p 0 []) scheme sig.now m.now }
+{
+    let Some((p, _r)) = validate(chain, roots, host, now) else {
+        return false;
+    };
+    let Some(leaf) = p.first() else {
+        return false;
+    };
+    signs(leaf, scheme, sig, m)
+}
+
+/// The suite and the shared secret, if sh is a ServerHello the client takes and the secret
+/// isn't zero.
+fn exchange(priv_key: &[u8; 32], sh: &[u8]) -> Option<(u16, Vec<u8>)>
+    requires { length sh.now < 2 ^ 30 }
+    ensures { (s : ℕ) (z : List ℕ) → result ≡ Some (s, z) → (spec.sh_ok sh.now ≡ true) × (s ≡ spec.sh_suite sh.now) × (z ≡ spec.shared priv_key.now sh.now) × (spec.nonzero z ≡ true) × (length z ≡ 32) }
+{
+    let (s, k) = hello(sh)?;
+    let Some((kk, _)) = k.split_first_chunk::<32>() else {
+        return None;
+    };
+    let z = x25519(priv_key, kk);
+    if z.len() != 32 || same(&z, 0, &schedule::zeros(), 0, 32) {
+        return None;
+    }
+    Some((s, z))
+}
+
+/// The transcript's hashes: up to ServerHello, up to CertificateVerify (at b), up to Finished
+/// (at c), and all of it.
+fn transcript(ch: &[u8], sh: &[u8], f: &[u8], b: usize, c: usize) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32])
+    requires { b ≤ c × c ≤ length f.now × length ch.now < 2 ^ 26 × length sh.now < 2 ^ 26 × length f.now < 2 ^ 26 }
+    ensures {
+        (result.0 ≡ sha.sha256 (ch.now ++ sh.now)) × (result.1 ≡ sha.sha256 (ch.now ++ sh.now ++ take b f.now))
+      × (result.2 ≡ sha.sha256 (ch.now ++ sh.now ++ take c f.now)) × (result.3 ≡ sha.sha256 (ch.now ++ sh.now ++ f.now)) }
+{
+    let mut t = ch.to_vec();
+    t.extend_from_slice(sh);
+    let mut t_cv = t.clone();
+    t_cv.extend_from_slice(&f[..b]);
+    let mut t_fin = t.clone();
+    t_fin.extend_from_slice(&f[..c]);
+    let mut t_all = t.clone();
+    t_all.extend_from_slice(f);
+    (sha256(&t), sha256(&t_cv), sha256(&t_fin), sha256(&t_all))
+}
+
+/// CertificateVerify's signature, which runs from b + 8 to c.
+fn cv_sig(f: &[u8], b: usize, c: usize) -> Vec<u8>
+    requires { b ≡ spec.p2 f.now × c ≡ spec.p3 f.now × b + 8 ≤ c × c ≤ length f.now }
+    ensures { result ≡ spec.cv_sig f.now }
+{
+    f[b + 8..c].to_vec()
+}
+
+/// Whether the server's Finished, at c, is right for the shared secret z and the hashes.
+fn fin_ok(f: &[u8], c: usize, z: &[u8], h1: &[u8], h3: &[u8]) -> bool
+    requires { c ≡ spec.p3 f.now × c + 36 ≤ length f.now × length z.now ≡ 32 × length h1.now ≡ 32 × length h3.now ≡ 32 }
+    ensures { result ≡ spec.fin_ok f.now z.now h1.now h3.now }
+{
+    let s_hs = schedule::s_hs(z, h1);
+    same(f, c + 4, &schedule::finished(&s_hs, h3), 0, 32)
+}
+
+/// The application keys and IVs for the suite s, and the client's Finished.
+fn keys(s: u16, z: &[u8], h1: &[u8], h4: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>
+    requires { length z.now ≡ 32 × length h1.now ≡ 32 × length h4.now ≡ 32 }
+    ensures {
+      (ck ci sk si fin : List ℕ) → result ≡ Some (ck, ci, sk, si, fin) →
+      (ck ≡ sch.key (sch.c_ap z.now h4.now) (rec.key_length s))
+      × (ci ≡ sch.iv (sch.c_ap z.now h4.now))
+      × (sk ≡ sch.key (sch.s_ap z.now h4.now) (rec.key_length s))
+      × (si ≡ sch.iv (sch.s_ap z.now h4.now))
+      × (fin ≡ sch.finished (sch.c_hs z.now h1.now) h4.now) }
+{
+    let c_ap = schedule::c_ap(z, h4);
+    let s_ap = schedule::s_ap(z, h4);
+    if c_ap.len() >= 1 << 40 || s_ap.len() >= 1 << 40 {
+        return None;
+    }
+    let n = key_length(s);
+    let fin = schedule::finished(&schedule::c_hs(z, h1), h4);
+    Some((schedule::key(&c_ap, n), schedule::iv(&c_ap), schedule::key(&s_ap, n), schedule::iv(&s_ap), fin.to_vec()))
+}
+
+/// The keys, if the client, having sent ch with the X25519 private key priv, takes the
+/// ServerHello sh and the flight f for host at now: the suite, its own write key and IV, the
+/// server's, and its own Finished.
+pub fn accept(ch: &[u8], priv_key: &[u8; 32], sh: &[u8], f: &[u8], host: &[u8], now: u64, roots: &[Vec<u8>])
+    -> Option<(u16, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>
+    ensures { (s : ℕ) (ck ci sk si fin : List ℕ) → result ≡ Some (s, ck, ci, sk, si, fin) → spec.Accepted ch.now priv_key.now sh.now f.now host.now now roots.now s ck ci sk si fin }
+{
+    if ch.len() >= 1 << 24 || sh.len() >= 1 << 24 || f.len() >= 1 << 24 {
+        return None;
+    }
+    let (s, z) = exchange(priv_key, sh)?;
+    let (a, b, c) = flight(f)?;
+    let (h1, h2, h3, h4) = transcript(ch, sh, f, b, c);
+    let scheme = u16_at(f, b + 4) as u16;
+    if !authenticate(&certs(f, a, b), roots, host, now, scheme, &cv_sig(f, b, c), &content(&h2)) {
+        return None;
+    }
+    if !fin_ok(f, c, &z, &h1, &h3) {
+        return None;
+    }
+    let (ck, ci, sk, si, fin) = keys(s, &z, &h1, &h4)?;
+    Some((s, ck, ci, sk, si, fin))
+}
