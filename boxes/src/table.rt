@@ -33,9 +33,14 @@ fn spacing(d: &Doc, boxes: &[Box], t: usize) -> i64 {
     }
 }
 
+/// A cell's style: an anonymous one's is the initial style.
+fn cell_visual(d: &Doc, b: &Box) -> visual::Visual {
+    if b.kind == Kind::Anonymous { visual::initial() } else { visual_of(d, b.node) }
+}
+
 /// A cell's horizontal borders and padding in pixels.
-fn cell_extra(d: &Doc, node: usize) -> i64 {
-    let v = visual_of(d, node);
+fn cell_extra(d: &Doc, b: &Box) -> i64 {
+    let v = cell_visual(d, b);
     clamp(
         v.border_left.width
             .saturating_add(v.border_right.width)
@@ -81,7 +86,7 @@ fn column_widths(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (Vec<i64>, Vec<i64>
                 let Some(cb) = get(boxes.as_slice(), c) else {
                     continue
                 };
-                let extra = cell_extra(d, cb.node);
+                let extra = cell_extra(d, cb);
                 let a = clamp(cb.min_content.saturating_add(extra));
                 let b = clamp(cb.max_content.saturating_add(extra));
                 let from = cb.column.min(n);
@@ -161,7 +166,7 @@ fn percents(d: &Doc, boxes: &[Box], t: usize, n: usize) -> Vec<i64> {
             if cb.span.max(1) != 1 {
                 continue;
             }
-            if let Len::Pct(v, _) = visual_of(d, cb.node).width {
+            if let Len::Pct(v, _) = cell_visual(d, cb).width {
                 let j = cb.column;
                 if j < pct.len() && v > 0 {
                     pct[j] = pct[j].max(v.min(HUNDRED));
@@ -220,7 +225,40 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (i64, i64) {
     let n = min.len().min(MAX_COLUMNS) as i64;
     let gaps = if n > 0 { clamp(spacing(d, boxes.as_slice(), t).saturating_mul(n + 1)) } else { 0 };
     let widest = total(max.as_slice()).max(percent_width(min.as_slice(), max.as_slice(), pct.as_slice()));
-    (clamp(total(min.as_slice()).saturating_add(gaps)), clamp(widest.saturating_add(gaps)))
+    let least = clamp(total(min.as_slice()).saturating_add(gaps));
+    let most = clamp(widest.saturating_add(gaps));
+    // The table is at least as wide as its captions' narrowest (they are as wide as its border
+    // box).
+    let caption = sub(captions_min(d, boxes.as_slice(), t), table_extra(d, boxes.as_slice(), t)).max(0);
+    (least.max(caption), most.max(caption))
+}
+
+/// The narrowest of table `t`'s captions, borders and padding included.
+fn captions_min(d: &Doc, boxes: &[Box], t: usize) -> i64 {
+    let mut m: i64 = 0;
+    if let Some(b) = get(boxes, t) {
+        for &c in b.children.as_slice() {
+            if let Some(x) = get(boxes, c) {
+                if x.kind != Kind::Row {
+                    let v = visual_of(d, x.node);
+                    let extra = add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)));
+                    m = m.max(add(x.min_content, extra));
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Table `t`'s horizontal borders and padding.
+fn table_extra(d: &Doc, boxes: &[Box], t: usize) -> i64 {
+    match get(boxes, t) {
+        Some(b) => {
+            let v = visual_of(d, b.node);
+            add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)))
+        }
+        None => 0,
+    }
 }
 
 /// Column widths for a table `avail` wide with percentage columns, from CSS Tables 3's guesses:
@@ -417,11 +455,12 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
     }
     let sp = spacing(d, boxes.as_slice(), t);
     let top = boxes[t].content_top();
+    let table_node = boxes[t].node;
     let kids = boxes[t].children.clone();
     // Captions above the table's border; `shift` keeps how tall they are, for painting.
     let mut y: i64 = 0;
     for &c in kids.as_slice() {
-        if c < boxes.len() && boxes[c].kind != Kind::Row {
+        if c < boxes.len() && boxes[c].kind != Kind::Row && !visual_of(d, boxes[c].node).caption_bottom {
             let (mt, h, mb) = (boxes[c].margin[0], boxes[c].h, boxes[c].margin[2]);
             boxes[c].y = clamp(y.saturating_add(mt));
             y = clamp(y.saturating_add(mt).saturating_add(h).saturating_add(mb));
@@ -440,13 +479,15 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
             continue;
         }
         let cells = boxes[r].children.clone();
+        // An anonymous row has its table's node, and no height of its own.
+        let own = boxes[r].node != table_node;
         let mut h: i64 = match visual_of(d, boxes[r].node).height {
-            visual::Len::Px(v) => clamp(v),
+            visual::Len::Px(v) if own => clamp(v),
             _ => 0,
         };
         for &c in cells.as_slice() {
             if let Some(cb) = get(boxes.as_slice(), c) {
-                let specified = match visual_of(d, cb.node).height {
+                let specified = match cell_visual(d, cb).height {
                     visual::Len::Px(v) => clamp(v.saturating_add(cb.vertical_extra())),
                     _ => 0,
                 };
@@ -460,7 +501,7 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
                 continue;
             }
             let ch = boxes[c].h;
-            let dy = match visual_of(d, boxes[c].node).valign {
+            let dy = match cell_visual(d, &boxes[c]).valign {
                 VAlign::Middle => sub(h, ch).max(0) / 2,
                 VAlign::Bottom => sub(h, ch).max(0),
                 _ => 0,
@@ -473,5 +514,21 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
         }
         y = clamp(y.saturating_add(h).saturating_add(sp));
     }
-    sub(y, top)
+    // Captions below come after the table's border: `below` keeps how tall they are.
+    let start = match get(boxes.as_slice(), t) {
+        Some(b) => add(y, add(b.padding[2], b.border[2])),
+        None => y,
+    };
+    let mut below: i64 = 0;
+    for &c in kids.as_slice() {
+        if c < boxes.len() && boxes[c].kind != Kind::Row && visual_of(d, boxes[c].node).caption_bottom {
+            let (mt, h, mb) = (boxes[c].margin[0], boxes[c].h, boxes[c].margin[2]);
+            boxes[c].y = clamp(start.saturating_add(below).saturating_add(mt));
+            below = clamp(below.saturating_add(mt).saturating_add(h).saturating_add(mb));
+        }
+    }
+    if t < boxes.len() {
+        boxes[t].below = below;
+    }
+    add(sub(y, top), below)
 }

@@ -80,7 +80,100 @@ fn picture(d: &Doc, node: usize) -> Option<(i64, i64)> {
     if is_svg(d, node) {
         return Some(svg_size(d, node));
     }
+    if let Some(size) = attribute_size(d, node) {
+        return Some(size);
+    }
     crate::control::content_size(d, node)
+}
+
+/// The alternative text an `<img>` without a picture (not loaded, or failed) shows instead,
+/// if it has some.
+pub fn alt_text<'a>(d: &Doc<'a>, node: usize) -> Option<&'a [u8]> {
+    if !d.dom.is_html(node, html::Tag::Img) {
+        return None;
+    }
+    for p in d.pictures {
+        if p.node == node {
+            return None;
+        }
+    }
+    let alt = d.dom.attribute(node, b"alt")?;
+    if alt.len() == 0 { None } else { Some(alt) }
+}
+
+/// Makes `dom` ready to lay out images without their `pictures`: one that shows its alternative
+/// text instead loses its `width` and `height` attributes, which Chromium then doesn't apply.
+/// (Call it before computing the styles.)
+pub fn show_alt(dom: &mut html::dom::Dom, pictures: &[crate::Picture]) {
+    let total = dom.len();
+    for n in 0..total {
+        if dom.is_html(n, html::Tag::Img) && !pictured(pictures, n) {
+            let shows = match dom.attribute(n, b"alt") {
+                Some(a) => a.len() > 0,
+                None => false,
+            };
+            if shows {
+                dom.remove_attribute(n, b"width");
+                dom.remove_attribute(n, b"height");
+            }
+        }
+    }
+}
+
+fn pictured(pictures: &[crate::Picture], n: usize) -> bool {
+    for p in pictures {
+        if p.node == n {
+            return true;
+        }
+    }
+    false
+}
+
+/// An `<img>` without a picture (not loaded, or failed) and without alternative text: the size
+/// its `width` and `height` attributes give, which HTML maps to its aspect ratio
+/// (`aspect-ratio: auto W / H`), as a browser keeps the room for it; without both, the 16-pixel
+/// broken-image icon Chromium draws, unless `alt=""` says it shows nothing.
+fn attribute_size(d: &Doc, node: usize) -> Option<(i64, i64)> {
+    if !d.dom.is_html(node, html::Tag::Img) {
+        return None;
+    }
+    let alt = d.dom.attribute(node, b"alt");
+    if let Some(a) = alt {
+        if a.len() > 0 {
+            return None;
+        }
+    }
+    let icon = if alt.is_none() { Some((ICON, ICON)) } else { None };
+    let (Some(w), Some(h)) = (d.dom.attribute(node, b"width"), d.dom.attribute(node, b"height")) else {
+        return icon
+    };
+    let w = crate::build::small_number(w).min(1_000_000) as i64;
+    let h = crate::build::small_number(h).min(1_000_000) as i64;
+    if w <= 0 || h <= 0 {
+        return icon;
+    }
+    Some((clamp(w.saturating_mul(64)), clamp(h.saturating_mul(64))))
+}
+
+/// The broken-image icon's width and height.
+pub const ICON: i64 = 16 * 64;
+
+/// Whether image `node` is a broken one whose `width` and `height` attributes give its size:
+/// Chromium puts its baseline where its first line of alternative text would be.
+fn broken_sized(d: &Doc, node: usize) -> bool {
+    if picture_of(d, node) || is_svg(d, node) || !d.dom.is_html(node, html::Tag::Img) {
+        return false;
+    }
+    d.dom.attribute(node, b"width").is_some() && d.dom.attribute(node, b"height").is_some() && alt_text(d, node).is_none()
+}
+
+fn picture_of(d: &Doc, node: usize) -> bool {
+    for p in d.pictures {
+        if p.node == node {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether node `n` is an `<svg>` element: laid out as an image whose content isn't drawn.
@@ -167,7 +260,26 @@ pub fn image_size(d: &Doc, node: usize, cw: i64) -> (i64, i64) {
 /// An image's content width and height, in a containing block `cw` wide and, if it is known,
 /// `ch` high (which a percentage height needs).
 pub fn image_in(d: &Doc, node: usize, cw: i64, ch: Option<i64>) -> (i64, i64) {
-    let v = visual_of(d, node);
+    image_with(d, node, visual_of(d, node), cw, ch)
+}
+
+/// An image's content width where its containing block's isn't known yet, as for its
+/// intrinsic widths: percentages of that width are `auto` (`none` for `max-width`).
+pub fn image_intrinsic(d: &Doc, node: usize) -> i64 {
+    let mut v = visual_of(d, node);
+    if let Len::Pct(_, _) = v.width {
+        v.width = Len::Auto;
+    }
+    if let Len::Pct(_, _) = v.min_width {
+        v.min_width = Len::Auto;
+    }
+    if let Len::Pct(_, _) = v.max_width {
+        v.max_width = Len::Unlimited;
+    }
+    image_with(d, node, v, 0, None).0
+}
+
+fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64, i64) {
     let pic = picture(d, node);
     let control = crate::control::widget(d, node).is_some();
     let w = resolve(v.width, cw);
@@ -231,6 +343,8 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
     let mut unit: i64 = 0;
     let mut line: i64 = 0;
     let mut trailing: i64 = 0;
+    // The spaces at the end of `unit` (where spaces don't wrap): they hang at the end of a line.
+    let mut unit_trailing: i64 = 0;
     for f in ifc.frags.as_slice() {
         if f.kind == FragKind::Float && crate::position::is_out(boxes, f.node) {
             continue;
@@ -265,24 +379,28 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
             trailing = clamp(trailing.saturating_add(b));
             if !f.wrap {
                 unit = clamp(unit.saturating_add(a));
+                unit_trailing = clamp(unit_trailing.saturating_add(a));
             }
         } else if f.kind == FragKind::Break {
             max = max.max(sub(line, trailing));
-            min = min.max(unit);
+            min = min.max(sub(unit, unit_trailing));
             line = 0;
             unit = 0;
             trailing = 0;
+            unit_trailing = 0;
         } else {
             unit = clamp(unit.saturating_add(a));
             line = clamp(line.saturating_add(b));
             trailing = 0;
+            unit_trailing = 0;
         }
         if f.wrap {
-            min = min.max(unit);
+            min = min.max(sub(unit, unit_trailing));
             unit = 0;
+            unit_trailing = 0;
         }
     }
-    (min.max(unit), max.max(sub(line, trailing)))
+    (min.max(sub(unit, unit_trailing)), max.max(sub(line, trailing)))
 }
 
 /// The intrinsic widths of every box, from the bottom up: what each box's content needs at
@@ -298,7 +416,9 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
         let node = boxes[i].node;
         let v = visual_of(d, node);
         let (mut min, mut max) = if k == Kind::Image {
-            let (w, _) = image_size(d, node, 0);
+            // Percentages of a width not yet known don't count. (A percentage would make it
+            // compressible, CSS Sizing 3 §5.2.2, but not in the table cells Chromium sizes.)
+            let w = image_intrinsic(d, node);
             (w, w)
         } else if k == Kind::Table {
             crate::table::intrinsic(d, boxes, i)
@@ -468,6 +588,8 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
     {
         let p = boxes[i].parent;
         let caption = boxes[i].kind != Kind::Row && get(boxes.as_slice(), p).map(|b| b.kind) == Some(Kind::Table);
+        // An anonymous cell's width is its columns', as a cell's is.
+        let cell = boxes[i].kind == Kind::Anonymous && get(boxes.as_slice(), p).map(|b| b.kind) == Some(Kind::Row);
         let (cw, cl, parent_height) = match get(boxes.as_slice(), p) {
             // A caption is as wide as its table's border box.
             Some(b) if caption => (b.w, 0, None),
@@ -491,6 +613,10 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             boxes[i].w = clamp(w.saturating_add(extra));
             boxes[i].fixed_height = Some(h);
             boxes[i].last_baseline = crate::control::baseline(d, node, &boxes[i], h);
+            if boxes[i].last_baseline.is_none() && v.height == Len::Auto && broken_sized(d, node) {
+                let (a, _, _) = crate::text::metrics(d.fonts, crate::face_of(d, node), v.font_size);
+                boxes[i].last_baseline = Some(add(boxes[i].content_top(), a.max(0).min(h.max(0))));
+            }
             if boxes[i].atom || floats {
                 boxes[i].margin[3] = or_zero(v.margin.left, cw);
                 boxes[i].margin[1] = or_zero(v.margin.right, cw);
@@ -519,7 +645,7 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             boxes[i].margin[3] = ml;
             boxes[i].margin[1] = mr;
             boxes[i].w = clamp(w.saturating_add(extra));
-        } else if k == Kind::Block || k == Kind::Anonymous || k == Kind::Table {
+        } else if (k == Kind::Block || k == Kind::Anonymous || k == Kind::Table) && !cell {
             let v = if k == Kind::Anonymous {
                 visual::initial()
             } else if k == Kind::Table {

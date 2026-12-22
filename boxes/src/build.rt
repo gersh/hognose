@@ -92,7 +92,12 @@ fn level(d: &Doc, blocky: &[bool], n: usize) -> Level {
         return Level::Float;
     }
     if e.ns == Ns::Html && e.tag == Tag::Img {
-        return if block_display(s.display) { Level::BlockImage } else { Level::Image };
+        if block_display(s.display) {
+            return Level::BlockImage;
+        }
+        // An image that isn't there, with alternative text, shows that text (HTML's rendering
+        // rules: it "represents text"), which Chromium lays out as an inline block.
+        return if crate::block::alt_text(d, n).is_some() { Level::Atom } else { Level::Image };
     }
     if crate::control::widget(d, n).is_some() {
         return if block_display(s.display) { Level::BlockImage } else { Level::Image };
@@ -448,10 +453,37 @@ fn block_box(st: &mut Builder, parent: usize, c: usize, l: Level) {
 fn table(st: &mut Builder, parent: usize, t: usize) {
     let tb = push_box(&mut st.boxes, Kind::Table, t, parent);
     let d = st.d;
-    for &c in d.dom.children(t) {
+    let kids = d.dom.children(t);
+    let n = kids.len();
+    // Where a run of children that aren't parts of a table starts: they go in an anonymous row
+    // (CSS 2.1 §17.2.1).
+    let mut run: Option<usize> = None;
+    for i in 0..n {
+        let c = kids[i];
         let s = style_of(d, c);
-        if d.dom.element(c).is_none() || s.display == Display::None {
+        if d.dom.element(c).is_none() {
+            if run.is_none() && !blank(d, c) {
+                run = Some(i);
+            }
             continue;
+        }
+        if s.display == Display::None {
+            continue;
+        }
+        let part = match s.display {
+            Display::TableCaption | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+            | Display::TableRow | Display::TableColumn | Display::TableColumnGroup => true,
+            _ => false,
+        };
+        if !part {
+            if run.is_none() {
+                run = Some(i);
+            }
+            continue;
+        }
+        if let Some(from) = run {
+            anonymous_row(st, tb, t, from, i);
+            run = None;
         }
         match s.display {
             Display::TableCaption => {
@@ -469,6 +501,50 @@ fn table(st: &mut Builder, parent: usize, t: usize) {
             _ => {}
         }
     }
+    if let Some(from) = run {
+        anonymous_row(st, tb, t, from, n);
+    }
+}
+
+/// Whether node `n` is text of white space only.
+fn blank(d: &Doc, n: usize) -> bool {
+    for &b in text_of(d, n) {
+        if !(b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 12) {
+            return false;
+        }
+    }
+    true
+}
+
+/// An anonymous row of table `t`'s children `from..to`: each cell among them, and an anonymous
+/// cell for each run of other content between them.
+fn anonymous_row(st: &mut Builder, table: usize, t: usize, from: usize, to: usize) {
+    let d = st.d;
+    let kids = d.dom.children(t);
+    let to = to.min(kids.len());
+    let rb = push_box(&mut st.boxes, Kind::Row, t, table);
+    let mut run: Option<usize> = None;
+    for i in from..to {
+        let c = kids[i];
+        let is_cell = d.dom.element(c).is_some() && style_of(d, c).display == Display::TableCell;
+        if is_cell {
+            if let Some(s) = run {
+                anonymous_cell(st, rb, t, s, i);
+                run = None;
+            }
+            cell(st, rb, c);
+        } else if run.is_none() && !(d.dom.element(c).is_none() && blank(d, c)) {
+            run = Some(i);
+        }
+    }
+    if let Some(s) = run {
+        anonymous_cell(st, rb, t, s, to);
+    }
+}
+
+fn anonymous_cell(st: &mut Builder, rb: usize, t: usize, from: usize, to: usize) {
+    let a = push_box(&mut st.boxes, Kind::Anonymous, t, rb);
+    st.work.push(Work { b: a, node: t, from, to });
 }
 
 fn row(st: &mut Builder, table: usize, r: usize, group: Option<usize>) {
@@ -479,17 +555,22 @@ fn row(st: &mut Builder, table: usize, r: usize, group: Option<usize>) {
     let d = st.d;
     for &c in d.dom.children(r) {
         if d.dom.element(c).is_some() && style_of(d, c).display == Display::TableCell {
-            let cb = push_box(&mut st.boxes, Kind::Cell, c, rb);
-            let span = match d.dom.attribute(c, b"colspan") {
-                Some(v) => small_number(v).max(1).min(1000),
-                None => 1,
-            };
-            if cb < st.boxes.len() {
-                st.boxes[cb].span = span;
-            }
-            st.work.push(Work { b: cb, node: c, from: 0, to: d.dom.children(c).len() });
+            cell(st, rb, c);
         }
     }
+}
+
+fn cell(st: &mut Builder, rb: usize, c: usize) {
+    let d = st.d;
+    let cb = push_box(&mut st.boxes, Kind::Cell, c, rb);
+    let span = match d.dom.attribute(c, b"colspan") {
+        Some(v) => small_number(v).max(1).min(1000),
+        None => 1,
+    };
+    if cb < st.boxes.len() {
+        st.boxes[cb].span = span;
+    }
+    st.work.push(Work { b: cb, node: c, from: 0, to: d.dom.children(c).len() });
 }
 
 /// The leading digits of `v`, at most 1 000 000.
@@ -641,6 +722,14 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from
     let d = st.d;
     let mut p = Pieces { frags: Vec::new(), shift: 0, space: true };
     let owner_wraps = wraps(style_of(d, node).white_space);
+    if let Some(alt) = crate::block::alt_text(d, node) {
+        // The broken-image icon Chromium draws, then the text.
+        let v = visual_of(d, node);
+        p.frags.push(piece(FragKind::Word, node, Vec::new(), crate::block::ICON, face_of(d, node), v.font_size, v.color));
+        p.space = false;
+        pieces_of(d, adv, &mut p, node, alt);
+        return Ifc { owner, frags: p.frags, lines: Vec::new() };
+    }
     // Elements open, with the next child to visit and the end of their children.
     let mut stack: Vec<(usize, usize, usize, bool, i64)> = Vec::new();
     stack.push((node, from, to, false, 0));
@@ -760,6 +849,11 @@ fn push_piece(p: &mut Pieces, mut f: Frag) {
 
 /// The pieces of text node `t`, its white space collapsed as its style says.
 fn text_pieces(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize) {
+    pieces_of(d, adv, p, t, text_of(d, t));
+}
+
+/// The pieces of `text`, in node `t`'s style, its white space collapsed as that says.
+fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8]) {
     let s = style_of(d, t);
     let v = visual_of(d, t);
     let face = face_of(d, t);
@@ -769,7 +863,6 @@ fn text_pieces(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize) {
     let wrap = wraps(s.white_space);
     let space_width = width(d.fonts, adv, face, size, b" ");
     let mut word: Vec<u8> = Vec::new();
-    let text = text_of(d, t);
     let mut i: usize = 0;
     while i <= text.len() {
         let b = if i < text.len() { text[i] } else { 0 };

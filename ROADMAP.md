@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-166 bugs were planted on purpose across the crates, and the prover refused every one.
+169 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -80,7 +80,7 @@ Roughly from cheapest to hardest:
 
 **Pages don't all look right.** Simple sites are close: Hacker News, Google and the Tuck School
 site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wikipedia matches on
-85–94% and the WHATWG spec on 82%. The README's site table lists the causes. Missing CSS:
+96–99% and the WHATWG spec on 99%. The README's site table lists the causes. Missing CSS:
 
 - background images (rounded corners, linear gradients and shadows are done);
 - `:hover` and `:focus` (generated content is done);

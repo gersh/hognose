@@ -20,6 +20,15 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
+- **Tables and images that fail to load.** A table's children that aren't rows go in
+  anonymous rows and cells (CSS 2.1 §17.2.1); `caption-side: bottom`; a table is at least as
+  wide as its captions' narrowest. An image that fails to load shows its alt text after
+  Chromium's 16-pixel icon, as an inline block that ignores its `width` and `height`
+  attributes; without alt text it keeps their size (or is the 16-pixel icon); percentage
+  sizes don't count in an image's intrinsic width. Hanging spaces no longer widen a
+  `white-space: nowrap` box's min-content width. Wikipedia's article picture went from 85% to
+  96% matching, its main page's boxes from 14% to 66%, and the WHATWG spec from 0% to 56% of
+  boxes (82% to 99% of its picture).
 - **Sizing.** `width: min-content`, `max-content` and `fit-content`; `min-height` now sets a
   flex container's room for aligning its items; `min-` and `max-` sizes of controls and images
   under `box-sizing: border-box`; percentage heights of absolutely positioned controls.

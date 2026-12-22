@@ -287,6 +287,28 @@ BUGS = [
      "                            depth = depth.saturating_sub(1);",
      "                            depth -= 1;",
      "//css"),
+    ("an anonymous table row reads children past the table's last",
+     "boxes/src/build.rt",
+     """    let kids = d.dom.children(t);
+    let to = to.min(kids.len());
+    let rb = push_box(&mut st.boxes, Kind::Row, t, table);""",
+     """    let kids = d.dom.children(t);
+    let rb = push_box(&mut st.boxes, Kind::Row, t, table);""",
+     "//boxes"),
+    ("a min-content width takes off hanging spaces with a subtraction that may overflow",
+     "boxes/src/block.rt",
+     """            min = min.max(sub(unit, unit_trailing));
+            unit = 0;
+            unit_trailing = 0;""",
+     """            min = min.max(unit - unit_trailing);
+            unit = 0;
+            unit_trailing = 0;""",
+     "//boxes"),
+    ("a broken image's width attribute is cast without a bound",
+     "boxes/src/block.rt",
+     """    let w = crate::build::small_number(w).min(1_000_000) as i64;""",
+     """    let w = crate::build::small_number(w) as i64;""",
+     "//boxes"),
     ("a ::before stand-in goes before an element's first child, which it may not have",
      "css/src/generated.rt",
      """                let first = match dom.children(e).first() {
