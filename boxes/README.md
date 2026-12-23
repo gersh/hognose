@@ -63,7 +63,8 @@ control with the keyboard.
 - Flexbox: `display: flex` (and `-webkit-box`), `flex-direction` (row, column, reversed rows),
   `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
   automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
-  center, baseline), auto margins, `gap`; a flex container's intrinsic widths.
+  center, baseline), auto margins, `gap`; a flex container's intrinsic widths; absolutely
+  positioned children start where its only item would (§4.1).
 - Grid (`grid.rt`, CSS Grid 1): `display: grid` and `inline-grid`; `grid-template-columns`/`-rows`
   with lengths, percentages, `fr`, `auto`, `min-content`, `max-content`, `minmax()`,
   `fit-content()` and `repeat()` (a count, `auto-fill` and `auto-fit`, whose empty tracks
@@ -157,7 +158,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.3% of 500,892 points agree. The points that
+hand-written pages without images and 40 random documents: 98.3% of 506,855 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -242,7 +243,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 90/90 page layouts, 3,470/3,470 elements;
+    800 and 360 px wide: 92/92 page layouts, 3,542/3,542 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     586/600 pages with every box within 1 px; 42,154/42,836 elements. The rest are mostly
