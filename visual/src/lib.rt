@@ -36,7 +36,7 @@ pub use decor::Decor;
 pub use flow::{Clear, Float, Flow, Justify, Place, Position};
 pub use grid::{Area, Areas, Grid, Grids, Line, Size, Track, Tracks};
 pub use values::{BorderStyle, Family, VAlign};
-use values::{Basis, MAX_FONT, MICRO, Spec, len_of, length_in, calc_px, to_px, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
+use values::{Basis, MAX_FONT, MAX_LENGTH, MICRO, Spec, len_of, length_in, calc_px, to_px, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
 
 /// A computed length: in 1/64 pixels, or a percentage (in millionths of a percent) of what
 /// layout resolves it against plus an offset in 1/64 pixels (from a `calc()`, else 0).
@@ -117,6 +117,10 @@ pub struct Visual {
     pub valign: VAlign,
     /// Floats, clearance, flex layout and formatting contexts.
     pub flow: Flow,
+    /// The content width and height (1/64 pixels) that the `cq` units of what is in it are of:
+    /// its own if it is a container whose size is known, else its parent's; -1 for the
+    /// viewport's.
+    pub cq: [i64; 2],
     /// Grid containers' tracks and areas, and grid items' places.
     pub grid: Grid,
     /// Rounded corners.
@@ -152,18 +156,18 @@ const VERTICAL_ALIGN: usize = 33;
 /// The flow properties, numbered from here (`flow::COUNT` of them).
 const FLOW: usize = 34;
 /// The grid properties, numbered from here (`grid::COUNT` of them).
-const GRID: usize = 67;
+const GRID: usize = 68;
 /// The decoration properties, numbered from here (`decor::COUNT` of them).
-const DECOR: usize = 78;
+const DECOR: usize = 79;
 /// `caption-side`.
-const CAPTION_SIDE: usize = 102;
+const CAPTION_SIDE: usize = 103;
 /// `border-collapse`.
-const BORDER_COLLAPSE: usize = 103;
+const BORDER_COLLAPSE: usize = 104;
 /// `letter-spacing`, `word-spacing` and `font-variant-caps`.
-const LETTER_SPACING: usize = 104;
-const WORD_SPACING: usize = 105;
-const SMALL_CAPS: usize = 106;
-pub const PROPS: usize = 107;
+const LETTER_SPACING: usize = 105;
+const WORD_SPACING: usize = 106;
+const SMALL_CAPS: usize = 107;
+pub const PROPS: usize = 108;
 
 /// The property numbers' families don't overlap: each ends where the next begins. They are
 /// numbered by hand, so the prover checks it.
@@ -214,6 +218,7 @@ pub fn initial() -> Visual {
         spacing: 0,
         valign: VAlign::Baseline,
         flow: flow::initial(),
+        cq: [-1, -1],
         grid: grid::initial(),
         decor: decor::initial(),
         letter: 0,
@@ -1004,6 +1009,14 @@ fn source(s: Spec, p: usize) -> From {
     }
 }
 
+/// What the `cq` units of an element whose parent is `parent` are of: the nearest container's
+/// content size, or the viewport's (`vw` × `vh`).
+fn container_size(parent: &Visual, vw: i64, vh: i64) -> (i64, i64) {
+    let w = if parent.cq[0] >= 0 { parent.cq[0] } else { vw };
+    let h = if parent.cq[1] >= 0 { parent.cq[1] } else { vh };
+    (w.max(0).min(MAX_LENGTH), h.max(0).min(MAX_LENGTH))
+}
+
 fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: i64, out: &mut Grids) -> Visual {
     let init = initial();
     let mut v = init;
@@ -1029,7 +1042,8 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         let medium: i64 = if mono { 13 * 64 } else { MEDIUM };
         (medium.saturating_mul(keyword.max(0).min(1 << 30)) / MICRO).min(MAX_FONT)
     };
-    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch: parent.font_size.saturating_mul(636) / 1000 };
+    let (cqw, cqh) = container_size(parent, vw, vh);
+    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh };
     let size = spec(FONT_SIZE);
     match source(size, FONT_SIZE) {
         From::Parent => {
@@ -1127,6 +1141,8 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         vw,
         vh,
         ch: v.font_size.saturating_mul(if v.family == Family::Mono { 602 } else { 636 }) / 1000,
+        cqw,
+        cqh,
     };
     // Color, which `currentcolor` means everywhere else.
     let cs = spec(COLOR);
@@ -1368,6 +1384,23 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> 
 
 /// `compute`'s values, and the track lists and areas of the grid containers among them.
 pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> (Vec<Visual>, Grids) {
+    compute_sized(dom, root, sheets, vw, vh, &[])
+}
+
+/// Whether any element is a container (`container-type`), whose size the `cq` units in it are
+/// of: then a page is laid out once to know the containers' sizes, and again with them.
+pub fn has_containers(visuals: &[Visual]) -> bool {
+    for v in visuals {
+        if v.flow.container > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `compute_grids`, with the content sizes of the containers (`container-type`) known from a
+/// layout, by node (1/64 pixels; -1 for not known), for the `cq` units in them.
+pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, sizes: &[(i64, i64)]) -> (Vec<Visual>, Grids) {
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
@@ -1438,7 +1471,8 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                 if let Some(vars) = maps.get(mine) {
                     // `font-size` by the parent's font size; then the rest, by the element's
                     // own once it is known if a math function needs it.
-                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch: parent.font_size.saturating_mul(636) / 1000 };
+                    let (cqw, cqh) = container_size(&parent, vw64, vh64);
+                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh };
                     c.settle(e, vars, quirks, &pb, true);
                     let base = e.min(1 << 30).saturating_mul(PROPS);
                     let mut kept: Vec<Option<Win>> = Vec::new();
@@ -1454,7 +1488,7 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                         }
                         let ch = own.font_size.saturating_mul(if own.family == Family::Mono { 602 } else { 636 }) / 1000;
                         let rem = if first { own.font_size } else { root_size };
-                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch };
+                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch, cqw, cqh };
                         c.settle(e, vars, quirks, &ob, false);
                     }
                 }
@@ -1517,6 +1551,20 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             v.decor.text_count = parent.decor.text_count;
             v
         };
+        // The size the `cq` units inside it are of: its own if it is a container laid out
+        // already (`sizes`), else its parent's.
+        let mut v = v;
+        v.cq = parent.cq;
+        if v.flow.container > 0 {
+            if let Some(&(w, h)) = sizes.get(e) {
+                if w >= 0 {
+                    v.cq[0] = w.min(MAX_LENGTH);
+                }
+                if h >= 0 && v.flow.container == 2 {
+                    v.cq[1] = h.min(MAX_LENGTH);
+                }
+            }
+        }
         if e < styles.len() {
             styles[e] = v;
         }

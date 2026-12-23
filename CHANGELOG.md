@@ -30,6 +30,13 @@ new; the README has what is verified and how it is tested.
   sites begin with. Floats nested in blocks are cleared by clearfixes and boxes further up,
   and flex items stretched across a line stretch their own items. PyPI went from 87.7% of its
   tiles to 97%.
+- **Container units.** `container-type` and the `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax`
+  lengths, of the nearest container's size: a page with containers is laid out twice, the
+  second time with the sizes the first gave. A custom property whose `url(` a style attribute
+  left open makes what it is used in invalid, as in Chromium. Ubuntu's desktop picture went
+  from 78% of its tiles to 99%.
+- **Site and page tests measure Chromium after its animations end**, as a reader sees a page
+  a moment after it loads, not at their first frame.
 - **SVG styled by CSS.** `fill` and `stroke` from the `<style>` inside an SVG (as
   Illustrator's exports write them) and from `style` attributes, and masks as one strength.
 - **Ten more sites** in the site tests: PyPI, Node.js, Ubuntu, RubyGems, Packagist, pub.dev,

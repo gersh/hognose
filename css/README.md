@@ -55,9 +55,15 @@ per CSS pixel), `color`, `monochrome`, `hover`, `pointer`, `prefers-color-scheme
 are for `width`, `height` and `resolution` only. A width or height can be a `calc()` (in a
 range form, on the right of the name only).
 
+**A custom property's open `url(`.** Chromium substitutes a custom property's text and reads it
+again, so a `url(` that a style attribute's end leaves open (`style="--bg: url("a.jpg")"`, where
+the quote ends the attribute) takes in what follows the `var()`. `style_attribute` marks such a
+value (`vars::OPEN_URL`), and `substitute` finds the value it is used in invalid when anything
+but whitespace follows the mark.
+
 **`calc()`** (`src/calc.rt`, CSS Values 4 §10). `eval` reads `calc()`, `min()`, `max()` and
 `clamp()`, nested and with parentheses, into a sum of terms, one per unit: absolute units become
-pixels, and `em`, `rem`, `ex`, `ch`, the viewport units and `%` stay apart for layout to
+pixels, and `em`, `rem`, `ex`, `ch`, the viewport and container units and `%` stay apart for layout to
 resolve. A product needs a plain number on one side, a quotient a non-zero number on the right,
 and `+` and `-` need whitespace around them (`calc(10px+5px)` is invalid, as in browsers).
 `min()`, `max()` and `clamp()` need their arguments in one unit (`min(300px, 3in)` works,

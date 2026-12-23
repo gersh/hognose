@@ -67,6 +67,11 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   each set as the physical property it stands for.
 - `aspect-ratio` (`16 / 9`, `1.5`, with or without `auto`), a ratio of width to height; and
   `filter`, of which only `blur()` in `px` is kept (other filters are taken as none).
+- `container-type` (`inline-size`, `size`): the container units in a container are of its
+  content box, the width alone for `inline-size`; outside every container, of the viewport.
+  A container's size comes from layout, so a page with containers is computed (`compute_sized`)
+  and laid out a second time with the sizes the first layout gave (`boxes::container_sizes`).
+  Container queries (`@container`) aren't read yet.
 - Cascade layers and registered custom properties (in `css`): rules in `@layer` blocks count
   in source order, without ranking the layers; `@property`'s `initial-value` is declared on every
   element (or on the root, if the property inherits) below every author rule.
@@ -77,7 +82,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   border-box } *, ::before, ::after { box-sizing: inherit }` works; percentages stay
   percentages, of the element's own containing block.
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
-  `in`, `cm`, `mm`, `q`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
+  `in`, `cm`, `mm`, `q`, and the container units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
   `transparent`, `currentcolor`); `inherit`, `initial`, `unset`; `!important`; quirks-mode
   unitless lengths.
 - The user-agent sheet (`ua.rt`), as Chromium's for these properties.
