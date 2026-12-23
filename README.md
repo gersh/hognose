@@ -59,7 +59,7 @@ whose build fails unless the proofs check.
 | HTML tokenizer (WHATWG §13.2.5) | `tokenizer` | total | html5lib-tests: 7,042/7,046 runs on tokens |
 | HTML tree construction (§13.2.6), with quirks mode, adoption agency, foster parenting, templates, SVG/MathML | `html` | total | html5lib-tests tree construction: 1,777/1,784 |
 | CSS: syntax, selectors (every combinator and attribute operator, structural pseudo-classes, `:is`/`:where`/`:not`), cascade, `<style>`, `<link rel=stylesheet>`, `style=""`, media types | `css` | total | 1,858/1,858 selector cases against cssselect; 31 cascade cases |
-| Layout for a terminal: blocks, inline wrapping, lists, tables (`colspan`, CSS tables, captions), `white-space`, `display`, alignment, numbered links, `#fragment` anchors | `layout` | total | 34 render cases; property tests on 2,000 random documents |
+| Layout for a terminal: blocks, inline wrapping, lists, tables (`colspan`, `rowspan`, CSS tables, captions), `white-space`, `display`, alignment, numbered links, `#fragment` anchors | `layout` | total | 36 render cases; property tests on 2,000 random documents |
 | URLs (WHATWG URL Standard) with IDNA (UTS #46, NFC, bidi, Punycode) | `web` | total | WPT: 987/987 URL cases, 2,782/2,782 IDNA cases |
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan, UTF-8, windows-1252) | `web` | total | 12,000 fuzzed responses against a Python model |
 | Networking: `http:`, `file:`, and `https:` over TLS 1.3 in Rattle (`net::https` moves records; every check is `tls`'s), with kept connections | `net` | never panics | 48 loopback cases |
@@ -87,7 +87,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 229 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 230 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.

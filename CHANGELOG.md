@@ -54,7 +54,7 @@ new; the README has what is verified and how it is tested.
 - **`rowspan`.** Cells span rows: the cells below skip their columns, and a spanning cell
   taller than its rows grows them as Blink does. The hand page is 148/148 boxes and 100% of
   Chromium's pixels (it was 26/110); hit testing puts the rows under a spanning cell.
-  (The text browser still ignores `rowspan`.)
+  The text browser too: a spanning cell's lines run on into the rows below.
 - **Stacking contexts.** A positioned box with `z-index: auto` no longer keeps the positioned
   boxes in it to itself: they are ordered by `z-index` with those of the stacking context
   around it, so a logo with `z-index: 99` in a header is drawn over the hero image after the
