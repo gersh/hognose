@@ -36,6 +36,19 @@ new; the README has what is verified and how it is tested.
   Tailwind's `text-*` sizes write it) and in border widths (`divide-y`'s). JSR's home page went
   from 37% of its boxes in place to 99%, Node.js's from 55% to 91% (and from 85% to 98% of its
   tiles), hex.pm's from 34% to 46%.
+- **Icon fonts, buttons and broken images.** A `font` shorthand naming a font we don't have
+  still applies (as Font Awesome's does), and `content: var(--fa)` in `::before` takes each
+  element's own custom property, so icons draw their own glyphs. A `<button>`'s content is
+  centred vertically and buttons are border-box. An image that fails to load and is a flex
+  item or a block keeps its size and shows its alternative text inside it, its `aspect-ratio`
+  height growing to the text. White space before an inline element's end no longer widens a
+  shrink-to-fit box.
+- **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
+  its line where the line ends, as long URLs and user names need, and `break-all` after any
+  letter.
+- **Column flex items shrink.** In a column flex container too short for them, items that clip
+  their content shrink to fit, as card layouts with a fixed height need. pub.dev went from 59%
+  of its boxes in place to 91%.
 - **SVG icons styled by the page.** `fill`, `stroke` and `stroke-width` from the page's style
   sheets reach inline SVG, as icon sets and Tailwind's `fill-*` classes write them: on the
   `<svg>` and inherited, or on a shape, above the presentation attributes. Node.js's logo has

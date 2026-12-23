@@ -11,7 +11,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 
 - Properties: `color`, `background-color`, `font-size`, `font-family`, `line-height`, margins,
   padding, border widths, styles and colors, `width`, `height`, `min-`/`max-`, `box-sizing`,
-  `border-spacing`, `vertical-align`, `letter-spacing`, `word-spacing` and `font-variant`/`font-variant-caps` (`small-caps`, also from the `font` shorthand); and for floats and flexbox (`flow.rt`): `float`, `clear`,
+  `border-spacing`, `vertical-align`, `letter-spacing`, `word-spacing`, `font-variant`/`font-variant-caps` (`small-caps`, also from the `font` shorthand), and `overflow-wrap` (`word-wrap`) and `word-break` (`break-word`, `anywhere`, `break-all`; all inherited); and for floats and flexbox (`flow.rt`): `float`, `clear`,
   `display: flex`/`-webkit-box`/`flow-root`, `flex-direction`, `flex-wrap`, `flex-grow`,
   `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`,
   `row-gap`, `order` (an integer, for flex and grid items), and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):

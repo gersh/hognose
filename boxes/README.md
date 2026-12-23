@@ -29,6 +29,14 @@ control with the keyboard.
   numbers, lengths) with half-leading as Chromium rounds it, `vertical-align` (baseline, sub,
   super, middle, top, bottom, text-top, text-bottom, a length, and a percentage of the line
   height, `normal` taken as 1.164 em), inline padding, borders and backgrounds.
+- Breaking inside words (`wrap.rt`): `overflow-wrap: break-word` cuts a word that has no room
+  on a line where the line ends, beside floats only if a letter fits there; `overflow-wrap:
+  anywhere` and `word-break: break-all` let a line break after any letter, which also makes
+  the narrowest the content can be a letter wide. Not done: combining marks are cut from their
+  letters, and where Chromium cuts a word's first letter beside a float it fits the rest's
+  lines narrower than we do (one line in fifteen, in the hand page's reduction).
+- A `<button>`'s content is centred vertically when the button is taller than it (`button.rt`),
+  as Chromium's button layout does; an absolutely positioned child isn't moved with it.
 - `letter-spacing` after every character and `word-spacing` on every space and no-break space
   (lengths, negative ones too), and `font-variant: small-caps` synthesized as Chromium
   synthesizes it for fonts without small capitals: runs of lowercase letters drawn as capitals
@@ -83,7 +91,9 @@ control with the keyboard.
   across its line has a definite height: a row container stretched so lays its own lines out
   in it again, and stretches its items (and theirs) too. `order` (`order.rt`) puts a flex or
   grid container's children in order-modified document order once the tree is built, so lines,
-  `row-reverse` and grid auto-placement all follow it.
+  `row-reverse` and grid auto-placement all follow it. A column container too short for its
+  items shrinks those that clip their content (whose `min-height: auto` is 0) by `flex-shrink`
+  times their content height, down to their `min-height` (in one pass, without freezing).
 - Grid (`grid.rt`, CSS Grid 1): `display: grid` and `inline-grid`; `grid-template-columns`/`-rows`
   with lengths, percentages, `fr`, `auto`, `min-content`, `max-content`, `minmax()`,
   `fit-content()` and `repeat()` (a count, `auto-fill` and `auto-fit`, whose empty tracks
@@ -196,8 +206,12 @@ control with the keyboard.
   first layer of a list is drawn; `background-attachment`, `-origin` and `-clip` keep their
   initial values. The hand page: 99.9% of pixels as Chromium paints them.
 - Images that fail to load: with alt text, that text after room for Chromium's 16-pixel
-  broken-image icon (the icon itself isn't drawn), as an inline block that ignores the
-  `width` and `height` attributes; without, a box of their size, or 16 pixels square. One
+  broken-image icon, which is floated (the text starts below it when it doesn't fit beside);
+  an inline one is an inline block that ignores its `width` and `height` (attributes and
+  style), and a blockified one (a flex or grid item, a block, an inline block, a float or an
+  absolutely positioned one) keeps them, with the text inside (`broken::inline_alt`). A
+  box whose height comes from `aspect-ratio` grows to its content while `min-height` is `auto`
+  and it doesn't clip. Without alt text, a box of their size, or 16 pixels square. One
   limit: an image with only a `width` attribute takes it, where Chromium shows the 16-pixel
   icon.
 - Quirks mode (a page without a DOCTYPE): the line height quirk, for the block's strut and
@@ -259,7 +273,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.5% of 751,338 points agree. The points that
+hand-written pages without images and 40 random documents: 98.5% of 787,116 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -352,14 +366,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 90 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 96 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 180/180 page layouts, 5,864/5,864 elements;
+    800 and 360 px wide: 192/192 page layouts, 6,110/6,110 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    946/960 page layouts with every box within 1 px; 53,882/54,564 elements. The rest are mostly
+    970/984 page layouts with every box within 1 px; 54,374/55,056 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

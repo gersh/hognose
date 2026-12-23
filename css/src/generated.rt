@@ -10,10 +10,10 @@
 //!
 //! `content` can be strings, `attr()`, `counter()`, `counters()` and the quotes, each in any
 //! order. Images give nothing, and a value with anything else is invalid. A `var()` in
-//! `content` is substituted from the custom properties the style sheets have declared before it
-//! (the rule's own last), whatever elements they were for: not per element as the cascade does,
-//! but enough for a rule that sets a custom property and uses it, and for registered initial
-//! values.
+//! `content` is substituted per element (`custom`): from the rule's own custom properties, then
+//! those the element has from the cascade, then any the style sheets have declared before it
+//! (for registered initial values). So `.fa:before { content: var(--fa) }` with
+//! `.fa-search { --fa: "…" }` draws each icon its own glyph.
 //! Alternative text after a `/` is skipped. The counters are `counters::Counters`, with
 //! `counter-reset`, `counter-increment` and `counter-set` from the style sheets and `style`
 //! attributes, on elements and on these pseudo-elements. The quotes nest (§3.2): the depth goes
@@ -317,6 +317,34 @@ fn mark(marked: &[bool], values: &[(bool, Option<Vec<Part>>)], specificity: usiz
     }
 }
 
+/// Offers the `content` values with a `var()`, `raw`, to the `marked` elements' slots, each
+/// substituted from the element's custom properties (`maps`, by `map_of`), the rule's own
+/// (`own`) over them and those declared so far (`seen`) under them.
+fn mark_vars(marked: &[bool], raw: &[(bool, Vec<Tok>)], own: &crate::vars::Vars, seen: &crate::vars::Vars, map_of: &[usize], maps: &[crate::vars::Vars], specificity: usize, ua: bool, slots: &mut Vec<Option<Best>>) {
+    for e in 0..marked.len() {
+        if !marked[e] {
+            continue;
+        }
+        let mut vars = own.clone();
+        if let Some(&m) = map_of.get(e) {
+            if let Some(v) = maps.get(m) {
+                vars.fill_from(v);
+            }
+        }
+        vars.fill_from(seen);
+        for (important, value) in raw {
+            let Some(v) = crate::vars::substitute(value.as_slice(), &vars) else {
+                continue
+            };
+            if let Some(parts) = content(v.as_slice()) {
+                if let Some(slot) = slots.get_mut(e) {
+                    offer(slot, if ua { 0 } else { rank(*important, specificity) }, parts);
+                }
+            }
+        }
+    }
+}
+
 /// Offers `quotes` values (indices in the table of values) of a rule to `target` (0 the
 /// element, 1 its `::before`, 2 its `::after`) of the `marked` elements.
 fn mark_quotes(marked: &[bool], values: &[(bool, usize)], specificity: usize, target: usize, slots: &mut Vec<Option<(usize, usize)>>) {
@@ -443,8 +471,11 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
         quoted.push(None);
         q += 1;
     }
-    // The custom properties declared so far, for `var()` in `content`.
+    // The custom properties declared so far, for `var()` in `content` where the element's own
+    // don't have the name (registered initial values among them).
     let mut seen = crate::vars::Vars::new();
+    // Each element's custom properties, computed when a `content` first has a `var()`.
+    let mut element_vars: Option<(Vec<usize>, Vec<crate::vars::Vars>)> = None;
     for s in 0..sheets.len().saturating_add(1) {
         let ua = s == 0;
         let css: &[u8] = if ua {
@@ -458,20 +489,22 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
         for rule in stylesheet_on(css, screen) {
             let mut values: Vec<(bool, Option<Vec<Part>>)> = Vec::new();
             let mut qs: Vec<(bool, usize)> = Vec::new();
+            // `content` with a `var()`, substituted per element below; and the rule's own
+            // custom properties, which its pseudo-elements have.
+            let mut raw: Vec<(bool, Vec<Tok>)> = Vec::new();
+            let mut own = crate::vars::Vars::new();
             for d in rule.decls.as_slice() {
                 if crate::vars::is_custom(d.name.as_slice()) {
                     seen.set(d.name.as_slice(), Some(d.value.clone()));
+                    own.set(d.name.as_slice(), Some(d.value.clone()));
                 }
             }
             for d in rule.decls.as_slice() {
                 let name = lower(d.name.as_slice());
                 if name.as_slice() == b"content" {
-                    let value = if crate::vars::has_var(d.value.as_slice()) {
-                        crate::vars::substitute(d.value.as_slice(), &seen)
-                    } else {
-                        Some(d.value.clone())
-                    };
-                    if let Some(v) = value.and_then(|v| content(v.as_slice())) {
+                    if crate::vars::has_var(d.value.as_slice()) {
+                        raw.push((d.important, d.value.clone()));
+                    } else if let Some(v) = content(d.value.as_slice()) {
                         values.push((d.important, v));
                     }
                 } else if name.as_slice() == b"quotes" {
@@ -482,8 +515,11 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
                 }
             }
             let counts = counter_values(rule.decls.as_slice());
-            if values.len() == 0 && counts.len() == 0 && qs.len() == 0 {
+            if values.len() == 0 && raw.len() == 0 && counts.len() == 0 && qs.len() == 0 {
                 continue;
+            }
+            if raw.len() > 0 && element_vars.is_none() {
+                element_vars = Some(crate::custom::custom_properties_on(dom, root, sheets, screen));
             }
             let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
                 continue
@@ -505,6 +541,12 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
                     mark(marked.as_slice(), values.as_slice(), sel.specificity, ua, &mut before);
                 } else if target == 2 {
                     mark(marked.as_slice(), values.as_slice(), sel.specificity, ua, &mut after);
+                }
+                if target != 0 && raw.len() > 0 {
+                    if let Some((map_of, maps)) = &element_vars {
+                        let slots = if target == 1 { &mut before } else { &mut after };
+                        mark_vars(marked.as_slice(), raw.as_slice(), &own, &seen, map_of.as_slice(), maps.as_slice(), sel.specificity, ua, slots);
+                    }
                 }
                 mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, target, &mut lists);
                 mark_quotes(marked.as_slice(), qs.as_slice(), sel.specificity, target, &mut quoted);

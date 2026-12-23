@@ -1,0 +1,172 @@
+//! Breaking inside words (CSS Text 3 §5.2 and §5.5): `word-break: break-all` lets a line break
+//! between any two letters; `overflow-wrap: break-word` and `anywhere` let a word that has no
+//! room on a line break where the line ends (and with `anywhere`, the narrowest the content can
+//! be is its widest letter).
+//!
+//! The breaks come from cutting a word's piece into smaller ones that a line may break after:
+//! one per letter for `break-all`, and where the line ends for the others, as the lines are
+//! filled. The pieces' widths share the word's, by how wide their text is in its font.
+//!
+//! Not done: the breaks don't keep a letter's combining marks with it (each code point is a
+//! piece), and a word broken across lines isn't shaped (kerned) where it is cut.
+
+use crate::block::clamp;
+use crate::text::{Advances, width};
+use crate::{Doc, Frag, FragKind, Ifc, visual_of};
+use visual::{BREAK_ALL, BREAK_ANYWHERE, BREAK_OVERFLOW};
+
+/// How many bytes of text `frags` hold.
+pub fn bytes(frags: &[Frag]) -> usize {
+    let mut n: usize = 0;
+    for f in frags {
+        n = n.saturating_add(f.text.len());
+    }
+    n
+}
+
+/// Where the code points of `s` start: every byte that isn't a UTF-8 continuation byte.
+fn starts(s: &[u8]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for i in 0..s.len() {
+        if s[i] & 0xC0 != 0x80 {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Word `f` cut at byte offsets `cuts` (ascending, inside its text): the pieces, their widths
+/// adding up to its, a line breaking after each but the last as after `f`.
+fn cut(d: &Doc, adv: &mut Advances, f: &Frag, cuts: &[usize]) -> Vec<Frag> {
+    let mut out: Vec<Frag> = Vec::new();
+    let whole = width(d.fonts, adv, f.face, f.size, f.text.as_slice()).max(1);
+    let mut from: usize = 0;
+    let mut used: i64 = 0;
+    let n = cuts.len().saturating_add(1);
+    for k in 0..n {
+        let next = match cuts.get(k) {
+            Some(&c) => Some(c.max(from).min(f.text.len())),
+            None => None,
+        };
+        let to = match next {
+            Some(c) => c,
+            None => f.text.len(),
+        };
+        let mut p = f.clone();
+        p.text = if from <= to { f.text.as_slice()[from..to].to_vec() } else { Vec::new() };
+        if next.is_none() {
+            p.width = clamp(f.width.saturating_sub(used));
+        } else {
+            let w = width(d.fonts, adv, f.face, f.size, p.text.as_slice()).max(0).min(1 << 30);
+            let share = clamp(f.width.max(0).min(1 << 30).saturating_mul(w) / whole);
+            p.width = share;
+            p.wrap = true;
+            used = clamp(used.saturating_add(share));
+        }
+        out.push(p);
+        from = to;
+    }
+    out
+}
+
+/// Cuts the words of `ifcs` whose style lets a line break after any letter into one piece a
+/// letter.
+pub fn anywhere(d: &Doc, ifcs: &mut Vec<Ifc>) {
+    let mut adv = Advances::new();
+    for ifc in ifcs.iter_mut() {
+        let mut has = false;
+        for f in ifc.frags.as_slice() {
+            if f.kind == FragKind::Word && f.text.len() > 1 && visual_of(d, f.node).breaks == BREAK_ALL {
+                has = true;
+            }
+        }
+        if !has {
+            continue;
+        }
+        let mut frags: Vec<Frag> = Vec::new();
+        for f in ifc.frags.as_slice() {
+            if f.kind == FragKind::Word && f.text.len() > 1 && visual_of(d, f.node).breaks == BREAK_ALL {
+                let s = starts(f.text.as_slice());
+                let cuts = if s.len() > 0 { s.as_slice()[1..].to_vec() } else { Vec::new() };
+                for p in cut(d, &mut adv, f, cuts.as_slice()) {
+                    frags.push(p);
+                }
+            } else {
+                frags.push(f.clone());
+            }
+        }
+        ifc.frags = frags;
+    }
+}
+
+/// Word `f`, too wide for the `room` a line has left, cut where the line ends if its style
+/// lets such a word break: the part that fits (at least a letter where `force`, or else
+/// nothing if no letter fits) and the rest.
+pub fn at_line_end(d: &Doc, f: &Frag, room: i64, force: bool) -> Option<(Frag, Frag)> {
+    let breaks = visual_of(d, f.node).breaks;
+    if f.kind != FragKind::Word || f.width <= room || f.text.len() < 2 || (breaks != BREAK_OVERFLOW && breaks != BREAK_ANYWHERE) {
+        return None;
+    }
+    let mut adv = Advances::new();
+    let whole = width(d.fonts, &mut adv, f.face, f.size, f.text.as_slice()).max(1);
+    let s = starts(f.text.as_slice());
+    // The end of the longest start that fits, and its width.
+    let mut fit: usize = 0;
+    let mut fit_w: i64 = 0;
+    for k in 1..s.len() {
+        let Some(&at) = s.get(k) else {
+            continue
+        };
+        if at > f.text.len() {
+            continue;
+        }
+        let w = width(d.fonts, &mut adv, f.face, f.size, &f.text.as_slice()[..at]).max(0).min(1 << 30);
+        let share = clamp(f.width.max(0).min(1 << 30).saturating_mul(w) / whole);
+        if share > room.saturating_add(1) {
+            if fit == 0 && force {
+                fit = at;
+                fit_w = share;
+            }
+            break;
+        }
+        fit = at;
+        fit_w = share;
+    }
+    if fit == 0 || fit >= f.text.len() {
+        return None;
+    }
+    let mut first = f.clone();
+    first.text = f.text.as_slice()[..fit].to_vec();
+    first.width = fit_w;
+    first.wrap = true;
+    let mut rest = f.clone();
+    rest.text = f.text.as_slice()[fit..].to_vec();
+    rest.width = clamp(f.width.saturating_sub(fit_w));
+    Some((first, rest))
+}
+
+/// The narrowest word `f` can be, where its style lets it break after any letter for that
+/// (`overflow-wrap: anywhere`): its widest letter's share of its width. `None` for any other.
+pub fn narrowest(d: &Doc, f: &Frag) -> Option<i64> {
+    if f.kind != FragKind::Word || f.text.len() < 2 || visual_of(d, f.node).breaks != BREAK_ANYWHERE {
+        return None;
+    }
+    let mut adv = Advances::new();
+    let whole = width(d.fonts, &mut adv, f.face, f.size, f.text.as_slice()).max(1);
+    let s = starts(f.text.as_slice());
+    let mut widest: i64 = 0;
+    for k in 0..s.len() {
+        let Some(&from) = s.get(k) else {
+            continue
+        };
+        let to = match s.get(k + 1) {
+            Some(&t) => t,
+            None => f.text.len(),
+        };
+        if from < to && to <= f.text.len() {
+            let w = width(d.fonts, &mut adv, f.face, f.size, &f.text.as_slice()[from..to]).max(0).min(1 << 30);
+            widest = widest.max(clamp(f.width.max(0).min(1 << 30).saturating_mul(w) / whole));
+        }
+    }
+    Some(widest)
+}

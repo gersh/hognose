@@ -127,26 +127,7 @@ pub fn alt_text<'a>(d: &Doc<'a>, node: usize) -> Option<&'a [u8]> {
     if alt.len() == 0 { None } else { Some(alt) }
 }
 
-/// Makes `dom` ready to lay out images without their `pictures`: one that shows its alternative
-/// text instead loses its `width` and `height` attributes, which Chromium then doesn't apply.
-/// (Call it before computing the styles.)
-pub fn show_alt(dom: &mut html::dom::Dom, pictures: &[crate::Picture]) {
-    let total = dom.len();
-    for n in 0..total {
-        if dom.is_html(n, html::Tag::Img) && !pictured(pictures, n) {
-            let shows = match dom.attribute(n, b"alt") {
-                Some(a) => a.len() > 0,
-                None => false,
-            };
-            if shows {
-                dom.remove_attribute(n, b"width");
-                dom.remove_attribute(n, b"height");
-            }
-        }
-    }
-}
-
-fn pictured(pictures: &[crate::Picture], n: usize) -> bool {
+pub fn pictured(pictures: &[crate::Picture], n: usize) -> bool {
     for p in pictures {
         if p.node == n {
             return true;
@@ -515,6 +496,18 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
             unit = 0;
             trailing = 0;
             unit_trailing = 0;
+        } else if f.kind == FragKind::Open || f.kind == FragKind::Close {
+            // An inline element's edge takes its room but isn't content: spaces before it at
+            // the end of a line still hang (`Description </span>`).
+            unit = clamp(unit.saturating_add(a));
+            line = clamp(line.saturating_add(b));
+        } else if let Some(w) = crate::wrap::narrowest(d, f) {
+            // A word that may break after any letter: alone, as narrow as its widest letter.
+            min = min.max(sub(unit, unit_trailing)).max(w);
+            unit = 0;
+            line = clamp(line.saturating_add(b));
+            trailing = 0;
+            unit_trailing = 0;
         } else {
             unit = clamp(unit.saturating_add(a));
             line = clamp(line.saturating_add(b));
@@ -836,6 +829,13 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             boxes[i].w = clamp(used.0.saturating_add(extra));
             boxes[i].x = clamp(cl.saturating_add(used.1));
         }
+        // A flex item keeps the width its container gave it.
+        if i < boxes.len() && boxes[i].item {
+            boxes[i].x = kept.0;
+            boxes[i].w = kept.1;
+            boxes[i].margin[1] = kept.2;
+            boxes[i].margin[3] = kept.3;
+        }
         // A height that resolves: a length, or a percentage of a parent's that does.
         if styled(k) && k != Kind::Image && k != Kind::Cell {
             let vextra = boxes[i].vertical_extra();
@@ -851,12 +851,6 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                 Some(h) => Some(if v.border_box { sub(h, vextra).max(0) } else { h.max(0) }),
                 None => ratio_height(&v, boxes[i].w, boxes[i].w.saturating_sub(boxes[i].horizontal_extra()), vextra),
             };
-        }
-        if i < boxes.len() && boxes[i].item {
-            boxes[i].x = kept.0;
-            boxes[i].w = kept.1;
-            boxes[i].margin[1] = kept.2;
-            boxes[i].margin[3] = kept.3;
         }
         width_after(d, boxes, i);
     }
@@ -1233,6 +1227,11 @@ fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
     let b = &mut boxes[i];
     let vextra = b.vertical_extra();
     let mut h = if k == Kind::Image { content } else { b.fixed_height.unwrap_or(content) };
+    // A height from `aspect-ratio` is at least the content's while `min-height` is `auto` and
+    // the content isn't clipped (CSS Sizing 4 §5.1, the automatic minimum size).
+    if k != Kind::Image && v.flow.ratio > 0 && v.height == Len::Auto && v.min_height == Len::Auto && !v.flow.clips {
+        h = h.max(content);
+    }
     if styled(k) && k != Kind::Image {
         if let Len::Px(m) = v.max_height {
             h = h.min(if v.border_box { sub(m, vextra).max(0) } else { m });
@@ -1356,6 +1355,7 @@ fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel:
         return;
     }
     finish(d, boxes, i, content);
+    crate::button::center(d, boxes, ifcs, i, content);
 }
 
 /// Lays box `c` out again `w` wide (its border box), with everything in it: for a box that
