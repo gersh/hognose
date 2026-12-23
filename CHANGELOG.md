@@ -26,6 +26,7 @@ new; the README has what is verified and how it is tested.
 - **Collapsed table borders.** `border-collapse: collapse` shares borders between a table and
   its cells, half each, with no spacing; Wikipedia's tables are drawn with single lines and the
   right size. Wikipedia's article 29.3% -> 42.6% of boxes.
+- **A closed `<details>` hides its text** as well as its elements, showing only the summary.
 - **Lists inside definition lists have no margins**, as the HTML standard's style sheet says
   for any list in a list, `dt` or `dd`. The WHATWG spec's pages 57.4% -> 99.4% of boxes.
 - **Line heights of fractional font sizes.** A number `line-height` multiplies the font size
