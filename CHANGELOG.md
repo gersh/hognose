@@ -36,6 +36,10 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **`background-clip` and `background-origin`.** By longhand and from the shorthand's box
+  keywords; gradients are tiles repeated into the border area as Chromium draws them, which
+  changed the old backgrounds page under its dashed border. `background-clip: text` gives
+  transparent text one color of the gradient. Hand page 99.0%.
 - **Dashed and dotted borders; outlines.** Sides drawn as Blink strokes them (dash lengths
   by width, gaps fitted so each side starts and ends with a dash, round dots from 3 px), 99.7%
   of the hand page's pixels; `outline` and `outline-offset`, 99.9%. The prover caught the new

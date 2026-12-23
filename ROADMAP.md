@@ -119,8 +119,10 @@ a test suite, site scores, or a benchmark.
 The engine of most visible progress. For each feature: the property in `visual`, the layout or
 painting in `boxes`, a hand page checked against Chromium, a planted bug, and the site scores.
 
-- Backgrounds: `background-clip` and `-origin`, `conic-gradient`, more than two gradient
-  layers. (Done: `radial-gradient`, repeating gradients and layers, the hand page 99.7%;
+- Backgrounds: `conic-gradient`, more than two gradient layers, the background really
+  showing through text (`background-clip: text` gives the text one color of it). (Done:
+  `background-clip` and `-origin`, gradients tiled into the border area, 99.0% of the hand
+  page; `radial-gradient`, repeating gradients and layers, the hand page 99.7%;
   `border-radius`, anti-aliased in `raster`, 99.8% of the hand page's pixels as
   Chromium paints them; `linear-gradient`, 100%; `box-shadow`, outer and inset, 100.0%;
   `url()` images with their repeat, position and size, 99.9%; the site scores didn't move.)

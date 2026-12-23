@@ -141,6 +141,39 @@ fn ring(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, widths: [i64; 4], c
     fill(out, sub(add(x, w), r), add(y, t), r, inner, colors[1]);
 }
 
+/// `layered`, its gradients over `area` drawn only inside `clip`: a gradient is an image the
+/// size of `area`, repeated (CSS Backgrounds §3.4), so where `clip` reaches past `area` (a
+/// border box past the padding box) the neighbouring tiles show; a rounded box keeps one tile.
+fn clipped_layers(out: &mut Vec<Item>, v: &visual::Visual, gradients: bool, area: Shape, clip: Shape, picture: Option<Item>) {
+    let inside = clip.x > area.x || clip.y > area.y || add(clip.x, clip.w) < add(area.x, area.w) || add(clip.y, clip.h) < add(area.y, area.h);
+    let outside = clip.x < area.x || clip.y < area.y || add(clip.x, clip.w) > add(area.x, area.w) || add(clip.y, clip.h) > add(area.y, area.h);
+    let square = area.radii == [0; 8] && clip.radii == [0; 8];
+    if !gradients || !(inside || (outside && square)) || area.w <= 0 || area.h <= 0 {
+        layered(out, v, gradients, area, picture);
+        return;
+    }
+    out.push(Item::Clip { x: clip.x, y: clip.y, w: clip.w, h: clip.h });
+    let mut first = true;
+    for dy in [0, -1, 1] {
+        for dx in [0, -1, 1] {
+            if (dx != 0 || dy != 0) && !square {
+                continue;
+            }
+            let x = add(area.x, area.w.saturating_mul(dx));
+            let y = add(area.y, area.h.saturating_mul(dy));
+            let meets = x < add(clip.x, clip.w) && add(x, area.w) > clip.x && y < add(clip.y, clip.h) && add(y, area.h) > clip.y;
+            if !meets {
+                continue;
+            }
+            // The url() image is placed once, with the middle tile.
+            let p = if first { picture.clone() } else { None };
+            layered(out, v, gradients, Shape { x, y, ..area }, p);
+            first = false;
+        }
+    }
+    out.push(Item::Unclip);
+}
+
 /// A box's background image layers, from the bottom one up: its two topmost gradients (if
 /// `gradients`, over `area`) and its `url()` image's `picture`.
 fn layered(out: &mut Vec<Item>, v: &visual::Visual, gradients: bool, area: Shape, picture: Option<Item>) {
@@ -221,26 +254,35 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
             side_color(&v.border_left, false),
         ];
         let outer = Shape { x: b.x, y, w: b.w, h, radii };
-        crate::round::decorate(out, outer, bg, [0, 0, 0, 0], [0, 0, 0, 0]);
-        let picture = if !skip_background && !v.flow.masked {
-            let (px, py, pw, ph) = (add(b.x, l), add(y, t), sub(b.w, add(l, r)).max(0), sub(h, add(t, bo)).max(0));
-            crate::backdrop::item(d, b.node, outer, (px, py, pw, ph))
-        } else {
-            None
-        };
-        layered(out, &v, image.is_some(), crate::round::inset(outer, b.border), picture);
+        let back = v.decor.back;
+        let clip = crate::backdrop::area_of(outer, b.border, b.padding, back.clip);
+        let origin = crate::backdrop::area_of(outer, b.border, b.padding, back.origin);
+        if back.clip != visual::backdrop::TEXT {
+            crate::round::decorate(out, clip, bg, [0, 0, 0, 0], [0, 0, 0, 0]);
+            let picture = if !skip_background && !v.flow.masked {
+                crate::backdrop::item(d, b.node, clip, (origin.x, origin.y, origin.w, origin.h))
+            } else {
+                None
+            };
+            clipped_layers(out, &v, image.is_some(), origin, clip, picture);
+        }
         if insets {
             crate::round::shadows(out, &v, border_box, true);
         }
         crate::round::decorate(out, outer, 0, b.border, colors);
         return;
     }
-    if !skip_background && !v.flow.masked {
-        fill(out, b.x, y, b.w, h, v.background);
+    let back = v.decor.back;
+    let clip = crate::backdrop::area_of(border_box, b.border, b.padding, back.clip);
+    let origin = crate::backdrop::area_of(border_box, b.border, b.padding, back.origin);
+    let text = back.clip == visual::backdrop::TEXT;
+    if !skip_background && !v.flow.masked && !text {
+        fill(out, clip.x, clip.y, clip.w, clip.h, v.background);
     }
-    let (px, py, pw, ph) = (add(b.x, l), add(y, t), sub(b.w, add(l, r)).max(0), sub(h, add(t, bo)).max(0));
-    let picture = if !skip_background && !v.flow.masked { crate::backdrop::item(d, b.node, border_box, (px, py, pw, ph)) } else { None };
-    layered(out, &v, image.is_some(), Shape { x: px, y: py, w: pw, h: ph, radii: [0; 8] }, picture);
+    if !text {
+        let picture = if !skip_background && !v.flow.masked { crate::backdrop::item(d, b.node, clip, (origin.x, origin.y, origin.w, origin.h)) } else { None };
+        clipped_layers(out, &v, image.is_some(), origin, clip, picture);
+    }
     if insets {
         crate::round::shadows(out, &v, border_box, true);
     }
@@ -377,7 +419,8 @@ fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut 
         let x = add(b.x, f.x);
         let y = add(b.y, f.baseline);
         if f.kind == FragKind::Word {
-            out.push(Item::Text { x, y, face: f.face, size: f.size, argb: f.color, text: f.text.clone(), italic: style_of(d, f.node).italic });
+            let argb = if f.color >> 24 == 0 { visual_of(d, f.node).decor.ink } else { f.color };
+            out.push(Item::Text { x, y, face: f.face, size: f.size, argb, text: f.text.clone(), italic: style_of(d, f.node).italic });
         }
         let s = style_of(d, f.node);
         let size = clamp(f.size).max(0);
