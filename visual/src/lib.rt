@@ -133,7 +133,17 @@ pub struct Visual {
     /// `font-variant: small-caps` (or `font-variant-caps`): lowercase letters drawn as capitals
     /// at 0.7 of the size, as Chromium synthesizes them for fonts without small capitals.
     pub small_caps: bool,
+    /// `fill` and `stroke` as the page's CSS declares them on this element itself, for SVG
+    /// shapes (`boxes::svg` inherits them down its tree): an ARGB color, `NOT_SET`, or
+    /// `NO_PAINT` for `none` (and the `url()` paints, which aren't drawn); then `stroke-width`
+    /// in user units with 16 fractional bits, or `NOT_SET`.
+    pub paint: [i64; 3],
 }
+
+/// `Visual::paint` when the element's CSS sets no paint.
+pub const NOT_SET: i64 = -1;
+/// `Visual::paint` for `none`.
+pub const NO_PAINT: i64 = -2;
 
 /// The properties, by index.
 const COLOR: usize = 0;
@@ -169,7 +179,11 @@ const BORDER_COLLAPSE: usize = 105;
 const LETTER_SPACING: usize = 106;
 const WORD_SPACING: usize = 107;
 const SMALL_CAPS: usize = 108;
-pub const PROPS: usize = 109;
+/// `fill` and `stroke`.
+const FILL: usize = 109;
+const STROKE: usize = 110;
+const STROKE_WIDTH: usize = 111;
+pub const PROPS: usize = 112;
 
 /// The property numbers' families don't overlap: each ends where the next begins. They are
 /// numbered by hand, so the prover checks it.
@@ -183,7 +197,10 @@ pub fn families_apart() -> bool
         && BORDER_COLLAPSE < LETTER_SPACING
         && LETTER_SPACING < WORD_SPACING
         && WORD_SPACING < SMALL_CAPS
-        && SMALL_CAPS < PROPS
+        && SMALL_CAPS < FILL
+        && FILL < STROKE
+        && STROKE < STROKE_WIDTH
+        && STROKE_WIDTH < PROPS
 }
 
 
@@ -226,6 +243,7 @@ pub fn initial() -> Visual {
         letter: 0,
         word: 0,
         small_caps: false,
+        paint: [NOT_SET, NOT_SET, NOT_SET],
     }
 }
 
@@ -306,6 +324,28 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
             Spec::Length(x, u) => Some(Spec::Length(x, u)),
             _ => None,
         };
+    }
+    if p == STROKE_WIDTH {
+        // A number is in user units, as a length in pixels is.
+        if let [Tok::Number(n)] = v {
+            return Some(Spec::Length(number(n.as_slice())?.max(0), Unit::Px));
+        }
+        return match length_in(v, quirks)? {
+            Spec::Length(x, Unit::Px) => Some(Spec::Length(x.max(0), Unit::Px)),
+            _ => None,
+        };
+    }
+    if p == FILL || p == STROKE {
+        if w == b"none" {
+            return Some(Spec::Key(0));
+        }
+        let c = color(v);
+        if c.is_none() {
+            if let Some(Tok::Url(_)) | Some(Tok::Function(_)) = v.first() {
+                return Some(Spec::Key(0));
+            }
+        }
+        return c;
     }
     if p == SMALL_CAPS {
         return match w {
@@ -616,6 +656,9 @@ fn index(name: &[u8]) -> Option<usize> {
         b"letter-spacing" => LETTER_SPACING,
         b"word-spacing" => WORD_SPACING,
         b"font-variant" | b"font-variant-caps" => SMALL_CAPS,
+        b"fill" => FILL,
+        b"stroke" => STROKE,
+        b"stroke-width" => STROKE_WIDTH,
         b"vertical-align" => VERTICAL_ALIGN,
         _ => {
             return match flow::index(name) {
@@ -1273,6 +1316,25 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             _ => parent.small_caps,
         },
     };
+    let paint_of = |p: usize| -> i64 {
+        let s = spec(p);
+        match source(s, p) {
+            From::Own => match s {
+                Spec::Color(c) => c as i64,
+                Spec::CurrentColor => v.color as i64,
+                Spec::Key(_) => NO_PAINT,
+                _ => NOT_SET,
+            },
+            _ => NOT_SET,
+        }
+    };
+    let sw = spec(STROKE_WIDTH);
+    let width = match (source(sw, STROKE_WIDTH), sw) {
+        // Millionths of a pixel to 1/65536.
+        (From::Own, Spec::Length(x, Unit::Px)) => (x.max(0).min(1 << 40) / 1000).saturating_mul(65536) / 1000,
+        _ => NOT_SET,
+    };
+    v.paint = [paint_of(FILL), paint_of(STROKE), width];
     let bc = spec(BORDER_COLLAPSE);
     v.collapse = match source(bc, BORDER_COLLAPSE) {
         From::Parent => parent.collapse,

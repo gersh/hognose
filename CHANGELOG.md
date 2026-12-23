@@ -30,6 +30,10 @@ new; the README has what is verified and how it is tested.
   sites begin with. Floats nested in blocks are cleared by clearfixes and boxes further up,
   and flex items stretched across a line stretch their own items. PyPI went from 87.7% of its
   tiles to 97%.
+- **SVG icons styled by the page.** `fill`, `stroke` and `stroke-width` from the page's style
+  sheets reach inline SVG, as icon sets and Tailwind's `fill-*` classes write them: on the
+  `<svg>` and inherited, or on a shape, above the presentation attributes. Node.js's logo has
+  its letters.
 - **`color-mix()`**, mixed with premultiplied alpha: exact for a color and `transparent`
   (Tailwind's way of writing opacity, so JSR's search box has its border again); two opaque
   colors are mixed in sRGB whatever space is named, an approximation for `oklab` and the rest.
