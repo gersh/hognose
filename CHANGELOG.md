@@ -30,6 +30,12 @@ new; the README has what is verified and how it is tested.
   sites begin with. Floats nested in blocks are cleared by clearfixes and boxes further up,
   and flex items stretched across a line stretch their own items. PyPI went from 87.7% of its
   tiles to 97%.
+- **Container queries.** `@container` rules, by name or the nearest container, on its width,
+  height, ratio or orientation, nested in `@media` too; `container-name`.
+- **SVG sizes as Chromium takes them.** An `<svg>`'s `width` and `height` attributes are CSS
+  sizes under the author's, an SVG's own `<style>` styles the page, and an `<svg>` centred in a
+  column flex container keeps its width. JSR's logo appears, and its page went from 89% of its
+  tiles to 96%.
 - **Container units.** `container-type` and the `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax`
   lengths, of the nearest container's size: a page with containers is laid out twice, the
   second time with the sizes the first gave. A custom property whose `url(` a style attribute

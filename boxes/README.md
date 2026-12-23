@@ -164,6 +164,10 @@ control with the keyboard.
   through (a color's alpha, or the strongest stop of a gradient), not a shape or a gradient.
 - `filter: blur()`: a box's background color spread by a Gaussian of that deviation, as a
   shadow is (rounded corners blurred as a shadow's are); the rest of the box is drawn sharp.
+- An outer `<svg>`'s `width` and `height` attributes are presentation attributes (CSS sizes
+  under the author's, from `visual`'s hints), so an icon whose CSS sets only its height keeps the
+  width its attribute gives. A replaced item in a column flex container is as wide as its own
+  sizes make it.
 - Containers (`container-type`) have layout containment, so each is a formatting context
   of its own; `container_sizes` reads their content sizes from a layout, for the container
   units in them (see `visual`).
@@ -251,7 +255,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.5% of 691,708 points agree. The points that
+hand-written pages without images and 40 random documents: 98.5% of 703,634 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -344,14 +348,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 80 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 82 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 160/160 page layouts, 5,490/5,490 elements;
+    800 and 360 px wide: 164/164 page layouts, 5,612/5,612 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    906/920 page layouts with every box within 1 px; 53,134/53,816 elements. The rest are mostly
+    914/928 page layouts with every box within 1 px; 53,378/54,060 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

@@ -119,6 +119,8 @@ pub struct Flow {
     /// `container-type`: 0 for `normal`, 1 for `inline-size`, 2 for `size`. A container's
     /// size is what the `cq` units in it are of.
     pub container: u8,
+    /// `container-name`: its first name's hash (`name_hash`), 0 for none.
+    pub container_name: u32,
 }
 
 pub fn initial() -> Flow {
@@ -157,6 +159,7 @@ pub fn initial() -> Flow {
         blur: 0,
         ratio: 0,
         container: 0,
+        container_name: 0,
     }
 }
 
@@ -200,7 +203,8 @@ pub const BLUR: usize = 31;
 /// `aspect-ratio`: a preferred ratio of width to height (`auto` alone: none).
 pub const ASPECT: usize = 32;
 pub const CONTAINER: usize = 33;
-pub const COUNT: usize = 34;
+pub const CONTAINER_NAME: usize = 34;
+pub const COUNT: usize = 35;
 
 pub fn index(name: &[u8]) -> Option<usize> {
     let p = match name {
@@ -233,7 +237,8 @@ pub fn index(name: &[u8]) -> Option<usize> {
         b"text-overflow" => TEXT_OVERFLOW,
         b"filter" | b"-webkit-filter" => BLUR,
         b"aspect-ratio" => ASPECT,
-        b"container-type" | b"container" => CONTAINER,
+        b"container-type" => CONTAINER,
+        b"container-name" => CONTAINER_NAME,
         _ => return None,
     };
     Some(p)
@@ -246,6 +251,7 @@ pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
         b"flex-flow" => Some([DIRECTION, WRAP].to_vec()),
         b"gap" | b"grid-gap" => Some([ROW_GAP, COLUMN_GAP].to_vec()),
         b"inset" => Some([TOP, RIGHT, BOTTOM, LEFT].to_vec()),
+        b"container" => Some([CONTAINER, CONTAINER_NAME].to_vec()),
         b"transform" => Some([TRANSLATE_X, TRANSLATE_Y, SCALE_X, SCALE_Y].to_vec()),
         b"translate" => Some([TRANSLATE_X, TRANSLATE_Y].to_vec()),
         b"scale" => Some([SCALE_X, SCALE_Y].to_vec()),
@@ -394,7 +400,13 @@ pub fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         MASK => key(if w == b"none" { 0 } else { 1 }),
         BLUR => blur(v),
         ASPECT => ratio(v),
-        CONTAINER => container(v),
+        CONTAINER => match w {
+            b"normal" => key(0),
+            b"inline-size" => key(1),
+            b"size" => key(2),
+            _ => None,
+        },
+        CONTAINER_NAME => container_name(v),
         OPACITY => match single(v)? {
             Tok::Number(n) => Some(Spec::Number(number(n.as_slice())?)),
             Tok::Percentage(n) => Some(Spec::Number(number(n.as_slice())? / 100)),
@@ -447,34 +459,37 @@ fn blur(v: &[Tok]) -> Option<Spec> {
     Some(Spec::Number(found))
 }
 
-/// A `container-type` value, or the `container` shorthand's (`name / type`, or a name alone for
-/// `normal`): 0 for `normal`, 1 for `inline-size`, 2 for `size`. (A `container-type` that is a
-/// name is taken as `normal`, not as invalid.)
-fn container(v: &[Tok]) -> Option<Spec> {
-    let mut last: Option<Vec<u8>> = None;
-    let mut slash = false;
+/// A container name's hash, as `@container` rules name it: FNV-1a, never 0 (which is none).
+pub fn name_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261;
+    for &c in name {
+        h = (h ^ c as u32).wrapping_mul(16777619);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// A `container-name` value: `none`, or names, of which the first is kept (as its hash).
+fn container_name(v: &[Tok]) -> Option<Spec> {
+    let mut first: Option<u32> = None;
     for t in v {
         match t {
             Tok::Whitespace => {}
-            Tok::Delim(b'/') => {
-                if slash {
+            Tok::Ident(w) => {
+                let l = w.to_ascii_lowercase();
+                if l.as_slice() == b"none" {
+                    if first.is_none() {
+                        return Some(Spec::Number(0));
+                    }
                     return None;
                 }
-                slash = true;
-                last = None;
+                if first.is_none() {
+                    first = Some(name_hash(w.as_slice()));
+                }
             }
-            Tok::Ident(w) => last = Some(w.to_ascii_lowercase()),
             _ => return None,
         }
     }
-    let Some(w) = last else {
-        return None
-    };
-    match w.as_slice() {
-        b"inline-size" => Some(Spec::Key(1)),
-        b"size" => Some(Spec::Key(2)),
-        _ => Some(Spec::Key(0)),
-    }
+    first.map(|h| Spec::Number(h as i64))
 }
 
 /// An `aspect-ratio` value: `auto`, a ratio (`16 / 9`, or `1.5` for `1.5 / 1`), or both; the
@@ -636,6 +651,43 @@ pub fn shorthand(name: &[u8], v: &[Tok], quirks: bool, base: usize, out: &mut Ve
             };
             out.push((base.saturating_add(SCALE_X), Spec::Number(sx)));
             out.push((base.saturating_add(SCALE_Y), Spec::Number(sy)));
+            true
+        }
+        // `container`: names, then `/` and the type (`normal` when there is none).
+        b"container" => {
+            let mut slash: Option<usize> = None;
+            for (k, t) in v.iter().enumerate() {
+                if let Tok::Delim(b'/') = t {
+                    if slash.is_some() {
+                        return true;
+                    }
+                    slash = Some(k);
+                }
+            }
+            let (names, kind) = match slash {
+                Some(k) => (&v[..k.min(v.len())], &v[k.saturating_add(1).min(v.len())..]),
+                None => (v, &v[v.len()..]),
+            };
+            let Some(name) = container_name(names) else {
+                return true
+            };
+            let mut bare: Vec<Tok> = Vec::new();
+            for t in kind {
+                match t {
+                    Tok::Whitespace => {}
+                    _ => bare.push(t.clone()),
+                }
+            }
+            let kind = if slash.is_some() {
+                match longhand(CONTAINER, bare.as_slice(), quirks) {
+                    Some(k) => k,
+                    None => return true,
+                }
+            } else {
+                Spec::Key(0)
+            };
+            out.push((base.saturating_add(CONTAINER), kind));
+            out.push((base.saturating_add(CONTAINER_NAME), name));
             true
         }
         b"inset" => {
@@ -867,6 +919,10 @@ pub fn resolve(specs: &[Spec], parent: &Flow) -> Flow {
     // So is a container, which has layout containment (CSS Containment 3 §2).
     f.container = own(CONTAINER).unwrap_or(0).max(0).min(2) as u8;
     f.contain = f.flow_root || f.clips || out || f.multicol || f.container > 0;
+    f.container_name = match get(CONTAINER_NAME) {
+        Spec::Number(h) => h.max(0).min(u32::MAX as i64) as u32,
+        _ => 0,
+    };
     // `visibility` inherits unless it is set.
     f.visible = match get(VISIBILITY) {
         Spec::Key(k) => k == 0,

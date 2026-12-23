@@ -21,6 +21,9 @@ pub struct Decl {
 pub struct Rule {
     pub prelude: Vec<Tok>,
     pub decls: Vec<Decl>,
+    /// The preludes of the `@container` blocks it is in, outermost first (`stylesheet_queried`):
+    /// a container's name, perhaps, and a condition on its size.
+    pub queries: Vec<Vec<Tok>>,
 }
 
 fn is_ws(t: &Tok) -> bool {
@@ -241,7 +244,7 @@ fn trim(v: &mut Vec<Tok>) {
 
 /// Consumes a qualified rule from `i` (§5.4.3), appending it to `rules` if it has a block, and
 /// returns the position after it.
-fn qualified(toks: &[Tok], i: usize, rules: &mut Vec<Rule>) -> usize
+fn qualified(toks: &[Tok], i: usize, queries: &[Vec<Tok>], rules: &mut Vec<Rule>) -> usize
     requires { i < length toks.now }
     ensures { i < result }
 {
@@ -273,7 +276,7 @@ fn qualified(toks: &[Tok], i: usize, rules: &mut Vec<Rule>) -> usize
             after
         };
         let decls = declarations(toks, j + 1, close);
-        rules.push(Rule { prelude, decls });
+        rules.push(Rule { prelude, decls, queries: queries.to_vec() });
         return after;
     }
 }
@@ -283,13 +286,27 @@ pub fn stylesheet(css: &[u8]) -> Vec<Rule> {
     stylesheet_on(css, None)
 }
 
-/// The rules of a style sheet, with `@media` queries evaluated on `screen` (see `media`).
+/// The rules of a style sheet, with `@media` queries evaluated on `screen` (see `media`). Rules
+/// in `@container` blocks are left out.
 pub fn stylesheet_on(css: &[u8], screen: Option<crate::media::Screen>) -> Vec<Rule> {
+    sheet(css, screen, false)
+}
+
+/// `stylesheet_on`, with the rules in `@container` blocks too, each with the blocks' preludes
+/// (`Rule::queries`): which elements they hold for depends on their containers' sizes.
+pub fn stylesheet_queried(css: &[u8], screen: Option<crate::media::Screen>) -> Vec<Rule> {
+    sheet(css, screen, true)
+}
+
+fn sheet(css: &[u8], screen: Option<crate::media::Screen>, queried: bool) -> Vec<Rule> {
     let toks = tokenize(css);
     let toks = toks.as_slice();
     let mut rules = crate::property::defaults(toks);
-    // How many `@media`, `@supports` and `@layer` blocks the position is inside.
+    // How many `@media`, `@supports`, `@layer` and `@container` blocks the position is inside.
     let mut media: usize = 0;
+    // The `@container` blocks it is inside: the depth inside each, and its prelude.
+    let mut open: Vec<(usize, Vec<Tok>)> = Vec::new();
+    let mut queries: Vec<Vec<Tok>> = Vec::new();
     let mut i: usize = 0;
     while i < toks.len() {
         match &toks[i] {
@@ -298,11 +315,19 @@ pub fn stylesheet_on(css: &[u8], screen: Option<crate::media::Screen>) -> Vec<Ru
             }
             Tok::CloseCurly => {
                 if media > 0 {
+                    let closes = match open.last() {
+                        Some((d, _)) => *d == media,
+                        None => false,
+                    };
+                    if closes {
+                        open.pop();
+                        queries.pop();
+                    }
                     media -= 1;
                     i += 1;
                 } else {
                     // At the top level a `}` starts a rule's prelude (one no selector can parse).
-                    i = qualified(toks, i, &mut rules);
+                    i = qualified(toks, i, queries.as_slice(), &mut rules);
                 }
             }
             Tok::AtKeyword(name) => {
@@ -327,12 +352,24 @@ pub fn stylesheet_on(css: &[u8], screen: Option<crate::media::Screen>) -> Vec<Ru
                 {
                     media = crate::syntax::add(media, 1);
                     i = j + 1;
+                } else if queried && lower(name.as_slice()).as_slice() == b"container" {
+                    media = crate::syntax::add(media, 1);
+                    let mut prelude: Vec<Tok> = Vec::new();
+                    let mut k = i + 1;
+                    while k < j && k < toks.len() {
+                        prelude.push(toks[k].clone());
+                        k += 1;
+                    }
+                    trim(&mut prelude);
+                    open.push((media, prelude.clone()));
+                    queries.push(prelude);
+                    i = j + 1;
                 } else {
                     i = skip_value(toks, j);
                 }
             }
             _ => {
-                i = qualified(toks, i, &mut rules);
+                i = qualified(toks, i, queries.as_slice(), &mut rules);
             }
         }
     }

@@ -55,6 +55,11 @@ per CSS pixel), `color`, `monochrome`, `hover`, `pointer`, `prefers-color-scheme
 are for `width`, `height` and `resolution` only. A width or height can be a `calc()` (in a
 range form, on the right of the name only).
 
+**`@container` rules.** `stylesheet_on` leaves out the rules in `@container` blocks;
+`stylesheet_queried` keeps them, each with the blocks' preludes (`Rule::queries`), for `visual`
+to hold against the containers' sizes. `media::container_holds` reads a prelude's condition as a
+media query's on a container's size. An SVG's `<style>` is one of the document's style sheets.
+
 **A custom property's open `url(`.** Chromium substitutes a custom property's text and reads it
 again, so a `url(` that a style attribute's end leaves open (`style="--bg: url("a.jpg")"`, where
 the quote ends the attribute) takes in what follows the `var()`. `style_attribute` marks such a

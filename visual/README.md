@@ -67,11 +67,16 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   each set as the physical property it stands for.
 - `aspect-ratio` (`16 / 9`, `1.5`, with or without `auto`), a ratio of width to height; and
   `filter`, of which only `blur()` in `px` is kept (other filters are taken as none).
-- `container-type` (`inline-size`, `size`): the container units in a container are of its
+- `container-type` (`inline-size`, `size`), `container-name` (its first name) and the `container`
+  shorthand (`name / type`): the container units in a container are of its
   content box, the width alone for `inline-size`; outside every container, of the viewport.
   A container's size comes from layout, so a page with containers is computed (`compute_sized`)
   and laid out a second time with the sizes the first layout gave (`boxes::container_sizes`).
-  Container queries (`@container`) aren't read yet.
+  `@container` rules (`container.rt`) hold for an element when its nearest container (the one
+  the rule names, by `container-name`; never the element itself) meets the condition, a media
+  query's `width`, `height`, `aspect-ratio` and `orientation` read on the container's content
+  box; nested in `@media` too. An `inline-size` container's height is taken as zero, where
+  Chromium takes a condition on it as unknown. `style()` queries are false.
 - Cascade layers and registered custom properties (in `css`): rules in `@layer` blocks count
   in source order, without ranking the layers; `@property`'s `initial-value` is declared on every
   element (or on the root, if the property inherits) below every author rule.
