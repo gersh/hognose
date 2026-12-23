@@ -1,0 +1,138 @@
+//! `color-mix()` (CSS Color 5 §2): two colors, each with an optional percentage, mixed with
+//! premultiplied alpha. The mix is done in sRGB whatever space is named: exact for a color and
+//! `transparent` (as Tailwind writes opacity, `color-mix(in oklab, X 90%, transparent)`), whose
+//! premultiplied components are zero in every space, and an approximation for two opaque colors
+//! in another space. A `color-mix()` inside one isn't read.
+
+use css::syntax::Tok;
+use crate::values::{Spec, plain_color, number, MICRO};
+use css::parse::lower;
+
+/// The arguments of a function, split at the commas outside nested parentheses, each without
+/// the whitespace around it.
+fn by_commas(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let comma = match t {
+            Tok::Comma => depth == 0,
+            _ => false,
+        };
+        if comma {
+            out.push(trimmed(cur));
+            cur = Vec::new();
+        } else {
+            cur.push(t.clone());
+        }
+    }
+    out.push(trimmed(cur));
+    out
+}
+
+fn trimmed(v: Vec<Tok>) -> Vec<Tok> {
+    let mut first: Option<usize> = None;
+    let mut last: usize = 0;
+    for (k, t) in v.iter().enumerate() {
+        match t {
+            Tok::Whitespace => {}
+            _ => {
+                if first.is_none() {
+                    first = Some(k);
+                }
+                last = k;
+            }
+        }
+    }
+    let Some(a) = first else {
+        return Vec::new()
+    };
+    let mut out: Vec<Tok> = Vec::new();
+    for (k, t) in v.iter().enumerate() {
+        if k >= a && k <= last {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+/// One color argument: an ARGB color and its percentage (in millionths of a percent), if it
+/// has one, before or after the color.
+fn part(v: &[Tok]) -> Option<(u32, Option<i64>)> {
+    let mut p: Option<i64> = None;
+    let mut rest: &[Tok] = v;
+    if let Some(Tok::Percentage(n)) = v.first() {
+        p = Some(number(n.as_slice())?);
+        rest = &v[1..];
+    } else if let Some(Tok::Percentage(n)) = v.last() {
+        p = Some(number(n.as_slice())?);
+        rest = &v[..v.len() - 1];
+    }
+    let rest = trimmed(rest.to_vec());
+    let c = match plain_color(rest.as_slice())? {
+        Spec::Color(c) => c,
+        _ => return None,
+    };
+    if let Some(x) = p {
+        if x < 0 || x > 100 * MICRO {
+            return None;
+        }
+    }
+    Some((c, p))
+}
+
+/// One channel (at bit `shift`) of the premultiplied mix of `c1` and `c2`, with alphas `a1`
+/// and `a2`, weights `w1` and `w2` (out of 1,000,000) and mixed alpha `a` (times 1,000,000).
+fn channel(c1: u32, c2: u32, shift: u32, a1: i64, a2: i64, w1: i64, w2: i64, a: i64) -> u32 {
+    let x1 = ((c1 >> shift.min(24)) & 0xff) as i64;
+    let x2 = ((c2 >> shift.min(24)) & 0xff) as i64;
+    let sum = x1.saturating_mul(a1).saturating_mul(w1).saturating_add(x2.saturating_mul(a2).saturating_mul(w2));
+    let v = (sum.saturating_add(a / 2) / a.max(1)).max(0).min(255);
+    v as u32
+}
+
+/// `color-mix(in <space>, <color> [p], <color> [p])`, from the tokens between its parentheses.
+pub fn color_mix(v: &[Tok]) -> Option<Spec> {
+    let args = by_commas(v);
+    if args.len() != 3 {
+        return None;
+    }
+    match args[0].first() {
+        Some(Tok::Ident(w)) if lower(w.as_slice()).as_slice() == b"in" => {}
+        _ => return None,
+    }
+    let (c1, p1) = part(args[1].as_slice())?;
+    let (c2, p2) = part(args[2].as_slice())?;
+    let hundred: i64 = 100 * MICRO;
+    let clamp = |x: i64| x.max(0).min(hundred);
+    let (p1, p2) = match (p1, p2) {
+        (Some(a), Some(b)) => (clamp(a), clamp(b)),
+        (Some(a), None) => (clamp(a), hundred - clamp(a)),
+        (None, Some(b)) => (hundred - clamp(b), clamp(b)),
+        (None, None) => (hundred / 2, hundred / 2),
+    };
+    let sum = p1 + p2;
+    if sum <= 0 {
+        return None;
+    }
+    // The weights, out of 1,000,000; a sum under 100% makes the result that much transparent.
+    let w1 = (p1 * 1_000_000 / sum).max(0).min(1_000_000);
+    let w2 = 1_000_000 - w1;
+    let scale = if sum < hundred { (sum * 1_000_000 / hundred).max(0).min(1_000_000) } else { 1_000_000 };
+    let a1 = ((c1 >> 24) & 0xff) as i64;
+    let a2 = ((c2 >> 24) & 0xff) as i64;
+    // Alpha, times 1,000,000.
+    let a = a1.saturating_mul(w1).saturating_add(a2.saturating_mul(w2));
+    if a <= 0 {
+        return Some(Spec::Color(0));
+    }
+    let alpha = (a.saturating_mul(scale) / 1_000_000).saturating_add(500_000) / 1_000_000;
+    let alpha = alpha.max(0).min(255);
+    let (r, g, b) = (channel(c1, c2, 16, a1, a2, w1, w2, a), channel(c1, c2, 8, a1, a2, w1, w2, a), channel(c1, c2, 0, a1, a2, w1, w2, a));
+    Some(Spec::Color((alpha as u32) << 24 | r << 16 | g << 8 | b))
+}

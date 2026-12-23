@@ -100,8 +100,47 @@ def px(s):
     return float(s[:-2]) if s.endswith('px') else None
 
 
+def _gamma(x):
+    """A linear sRGB component encoded, 0 to 1."""
+    x = min(max(x, 0.0), 1.0)
+    return 12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055
+
+
+def _oklab(L, a, b):
+    l_ = L + 0.3963377774 * a + 0.2158037573 * b
+    m_ = L - 0.1055613458 * a - 0.0638541728 * b
+    s_ = L - 0.0894841775 * a - 1.2914855480 * b
+    l, m, s = l_ ** 3, m_ ** 3, s_ ** 3
+    return (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
+
+
+def _lab(L, a, b):
+    """CIE Lab (D50) to linear sRGB."""
+    fy = (L + 16) / 116
+    fx, fz = fy + a / 500, fy - b / 200
+    e, k = 216 / 24389, 24389 / 27
+    finv = lambda t: t ** 3 if t ** 3 > e else (116 * t - 16) / k
+    X, Y, Z = 0.3457 / 0.3585 * finv(fx), (fy ** 3 if L > k * e else L / k), (1 - 0.3457 - 0.3585) / 0.3585 * finv(fz)
+    # Bradford D50 to D65, then XYZ to linear sRGB.
+    X, Y, Z = (0.955473421488075 * X - 0.02309845494876471 * Y + 0.06325924320057072 * Z,
+               -0.0283697093338637 * X + 1.0099953980813041 * Y + 0.021041441191917323 * Z,
+               0.012314014864481998 * X - 0.020507649298898964 * Y + 1.330365926242124 * Z)
+    return (3.2409699419045226 * X - 1.537383177570094 * Y - 0.4986107602930034 * Z,
+            -0.9692436362808796 * X + 1.8759675015077202 * Y + 0.04155505740717559 * Z,
+            0.05563007969699366 * X - 0.20397695888897652 * Y + 1.0569715142428786 * Z)
+
+
 def color(s):
-    """A getComputedStyle color as ours prints it."""
+    """A getComputedStyle color as ours prints it. The colors `color-mix()` gives (`color(srgb
+    ...)`, `oklab()`, `lab()`) become 8-bit sRGB too."""
+    m = re.match(r'(color\(srgb|oklab\(|lab\() ?([-\d.e]+) ([-\d.e]+) ([-\d.e]+)(?: / ([\d.]+))?\)', s)
+    if m:
+        x, y, z = (float(m.group(k)) for k in (2, 3, 4))
+        rgb = {'color(srgb': lambda: (x, y, z), 'oklab(': lambda: tuple(map(_gamma, _oklab(x, y, z))),
+               'lab(': lambda: tuple(map(_gamma, _lab(x, y, z)))}[m.group(1).replace(' ', '')]()
+        s = 'rgba(%d, %d, %d, %s)' % (*(round(min(max(c, 0), 1) * 255) for c in rgb), m.group(5) or '1')
     m = re.match(r'rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)', s)
     if not m:
         return s

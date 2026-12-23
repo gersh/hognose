@@ -32,7 +32,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   before a `/`, the size after it). `mask-image`, `-repeat`, `-position` and `-size`, their
   `-webkit-` names and the `mask` shorthand are read the same way into a second set (a mask that
   is a gradient isn't kept). And `box-shadow` (and
-  `-webkit-box-shadow`): up to 4 shadows, each `inset`, two to four lengths and a color.
+  `-webkit-box-shadow`): up to 4 shadows that aren't transparent, each `inset`, two to four
+  lengths and a color.
   `text-overflow` (`clip` or `ellipsis`) among the flow properties.
   And `outline` (`outline.rt`): its width, style and color in any order, and `outline-offset`.
   `background-clip` (and `-webkit-`) and `background-origin`, also from the `background`
@@ -88,7 +89,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   percentages, of the element's own containing block.
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
   `in`, `cm`, `mm`, `q`, and the container units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
-  `transparent`, `currentcolor`); `inherit`, `initial`, `unset`; `!important`; quirks-mode
+  `transparent`, `currentcolor`) and `color-mix()` (`mix.rt`: premultiplied, in sRGB whatever
+  space is named, so exact only when one color is transparent or both are the same); `inherit`, `initial`, `unset`; `!important`; quirks-mode
   unitless lengths.
 - The user-agent sheet (`ua.rt`), as Chromium's for these properties.
 - HTML's presentational attributes (`hints.rt`): `width`, `height`, `bgcolor`, `<body text>`,
