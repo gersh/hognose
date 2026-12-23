@@ -1,11 +1,12 @@
 //! Background gradients: a `linear-gradient`'s direction and stops in pixels, for
-//! `raster::Canvas::gradient` (CSS Images §3.1).
+//! `raster::Canvas::gradient` (CSS Images §3.1), and a `radial-gradient`'s center, radii and
+//! stops, for `raster::Canvas::radial` (§3.2).
 
-use crate::block::{add, clamp, resolve};
+use crate::block::{add, clamp, resolve, sub};
 use crate::paint::Item;
 use raster::Shape;
 use raster::gradient::Stop;
-use visual::decor::{Dir, Gradient, STOPS};
+use visual::decor::{CLOSEST_CORNER, CLOSEST_SIDE, Dir, FARTHEST_SIDE, Gradient, Radial, STOPS};
 
 /// sin(d°) for d from 0 to 90, in 1/65536ths.
 const SIN: [i64; 91] = [
@@ -65,6 +66,7 @@ fn root(n: i64) -> i64 {
 pub fn direction(dir: Dir, w: i64, h: i64) -> (i64, i64) {
     match dir {
         Dir::Angle(m) => (sine(m), 0 - sine(m.saturating_add(90_000)).max(-65536).min(65536)),
+        Dir::Radial(_) => (0, 65536),
         Dir::Corner(top, right) => {
             // Perpendicular to the diagonal between the other two corners.
             let w = (w / 16).max(0).min(1 << 24);
@@ -88,12 +90,78 @@ fn along(a: i64, d: i64) -> i64 {
     a * d.max(0).min(65536) / 65536
 }
 
-/// The gradient `g` over `area`: its stops placed along its line (CSS Images §3.4.3: a first
-/// stop without a place is at 0, a last one at the end, one before an earlier one moves to it,
-/// and those between are spread evenly).
+/// The gradient `g` over `area`: a linear one's stops placed along its line, a radial one's
+/// along its horizontal radius.
 pub fn item(g: &Gradient, area: Shape) -> Option<Item> {
+    if let Dir::Radial(r) = g.dir {
+        let (cx, cy, rx, ry) = ellipse(&r, area.w, area.h);
+        let stops = placed(g, rx)?;
+        return Some(Item::Radial { shape: area, cx: add(area.x, cx), cy: add(area.y, cy), rx, ry, stops, repeat: g.repeating });
+    }
     let (dx, dy) = direction(g.dir, area.w, area.h);
     let length = clamp(along(area.w, dx)).saturating_add(clamp(along(area.h, dy)));
+    let stops = placed(g, length)?;
+    Some(Item::Gradient { shape: area, dx, dy, stops, repeat: g.repeating })
+}
+
+/// `a × √2`.
+fn diagonal(a: i64) -> i64 {
+    clamp(a).saturating_mul(92_682) / 65_536
+}
+
+/// A radial gradient's center and radii in a box `w` × `h` (CSS Images §3.2.1): a given size,
+/// or the extent keyword's: to the closest or farthest side (a circle to the nearest or
+/// farthest of all four), or through the closest or farthest corner (an ellipse keeping the
+/// sides' proportions).
+pub fn ellipse(r: &Radial, w: i64, h: i64) -> (i64, i64, i64, i64) {
+    let w = clamp(w).max(0);
+    let h = clamp(h).max(0);
+    let cx = resolve(r.at[0], w).unwrap_or(w / 2);
+    let cy = resolve(r.at[1], h).unwrap_or(h / 2);
+    let (left, right, top, bottom) = (gap(cx), gap(sub(w, cx)), gap(cy), gap(sub(h, cy)));
+    let (near_x, far_x) = (left.min(right), left.max(right));
+    let (near_y, far_y) = (top.min(bottom), top.max(bottom));
+    if let Some([a, b]) = r.size {
+        let rx = resolve(a, w).unwrap_or(0).max(0);
+        let ry = if r.circle { rx } else { resolve(b, h).unwrap_or(0).max(0) };
+        return (cx, cy, rx, ry);
+    }
+    let (rx, ry) = if r.circle {
+        let d = match r.extent {
+            CLOSEST_SIDE => near_x.min(near_y),
+            FARTHEST_SIDE => far_x.max(far_y),
+            CLOSEST_CORNER => hypot(near_x, near_y),
+            _ => hypot(far_x, far_y),
+        };
+        (d, d)
+    } else {
+        match r.extent {
+            CLOSEST_SIDE => (near_x, near_y),
+            FARTHEST_SIDE => (far_x, far_y),
+            CLOSEST_CORNER => (diagonal(near_x), diagonal(near_y)),
+            _ => (diagonal(far_x), diagonal(far_y)),
+        }
+    };
+    (cx, cy, rx, ry)
+}
+
+/// How far `a` is from 0.
+fn gap(a: i64) -> i64 {
+    let a = clamp(a);
+    if a < 0 { sub(0, a) } else { a }
+}
+
+/// √(a² + b²) for lengths in 1/64 pixels, to 1/16 of a pixel.
+fn hypot(a: i64, b: i64) -> i64 {
+    let a = (a / 4).max(0).min(1 << 24);
+    let b = (b / 4).max(0).min(1 << 24);
+    root(a.saturating_mul(a).saturating_add(b.saturating_mul(b))).saturating_mul(4)
+}
+
+/// Gradient `g`'s stops along a line `length` long (CSS Images §3.4.3: a first stop without a
+/// place is at 0, a last one at the end, one before an earlier one moves to it, and those
+/// between are spread evenly).
+fn placed(g: &Gradient, length: i64) -> Option<Vec<Stop>> {
     let n = g.count.min(STOPS);
     if n < 2 {
         return None;
@@ -150,7 +218,7 @@ pub fn item(g: &Gradient, area: Shape) -> Option<Item> {
         stops.push(Stop { argb, at: x });
         k += 1;
     }
-    Some(Item::Gradient { shape: area, dx, dy, stops })
+    Some(stops)
 }
 
 /// The next stop after `k` (of `n`) with a place: its place and number (`last` and `n` if none).

@@ -36,6 +36,11 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **Radial and repeating gradients, background layers.** `radial-gradient` (circles and
+  ellipses, extent keywords or sizes, `at` a position), `repeating-` gradients, and lists of
+  layers: the two topmost gradients and a `url()` image, drawn bottom first, so a gradient over
+  a photo shades it. The hand page is 99.7% of Chromium's pixels; the gradients page went to
+  100%. A `url()` after a layer with commas inside it (`rgba(…)`) was missed; fixed.
 - **`rowspan`.** Cells span rows: the cells below skip their columns, and a spanning cell
   taller than its rows grows them as Blink does. The hand page is 148/148 boxes and 100% of
   Chromium's pixels (it was 26/110); hit testing puts the rows under a spanning cell.

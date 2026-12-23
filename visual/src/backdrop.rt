@@ -1,6 +1,7 @@
 //! A background image from a URL, and where it is drawn: `background-image: url()`,
 //! `background-repeat`, `background-position` and `background-size`, and those parts of the
-//! `background` shorthand. Only the first layer of a list of several is kept.
+//! `background` shorthand. Of a list of several layers, the first with a `url()` is kept, with
+//! the other lists' entries for it.
 
 use css::syntax::Tok;
 use crate::Len;
@@ -39,18 +40,26 @@ pub fn initial() -> Back {
 /// The most URLs a document's backgrounds name.
 pub const MAX_URLS: usize = 256;
 
-/// The URL of the first `url()` in `v`.
+/// The URL of the first `url()` in `v`, in any of its layers.
 pub fn url_in(v: &[Tok]) -> Option<Vec<u8>> {
+    url_layer(v).map(|(u, _)| u)
+}
+
+/// The URL of the first `url()` in `v` and the number of its layer (its top-level commas
+/// before it).
+pub fn url_layer(v: &[Tok]) -> Option<(Vec<u8>, usize)> {
     let mut k: usize = 0;
+    let mut layer: usize = 0;
+    let mut depth: usize = 0;
     while k < v.len() {
         match v.get(k) {
-            Some(Tok::Url(u)) => return Some(u.clone()),
+            Some(Tok::Url(u)) => return Some((u.clone(), layer)),
             Some(Tok::Function(f)) => {
                 if same(f.as_slice(), b"url") {
                     let mut j = k + 1;
                     while j < v.len() {
                         match v.get(j) {
-                            Some(Tok::Str(u)) => return Some(u.clone()),
+                            Some(Tok::Str(u)) => return Some((u.clone(), layer)),
                             Some(Tok::Whitespace) => {}
                             _ => return None,
                         }
@@ -58,8 +67,15 @@ pub fn url_in(v: &[Tok]) -> Option<Vec<u8>> {
                     }
                     return None;
                 }
+                depth = depth.saturating_add(1);
             }
-            Some(Tok::Comma) => return None,
+            Some(Tok::OpenParen) => depth = depth.saturating_add(1),
+            Some(Tok::CloseParen) => depth = depth.saturating_sub(1),
+            Some(Tok::Comma) => {
+                if depth == 0 {
+                    layer = layer.saturating_add(1);
+                }
+            }
             _ => {}
         }
         k += 1;
@@ -97,9 +113,31 @@ fn is_length(t: &[Tok]) -> bool {
     }
 }
 
-/// The components of the first layer of `v` (up to its first top-level comma), with each `/`
-/// made a component of its own.
-fn first_layer(v: &[Tok]) -> Vec<Vec<Tok>> {
+/// How many layers `v` has: its top-level commas and one.
+fn layer_count(v: &[Tok]) -> usize {
+    let mut n: usize = 1;
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            Tok::Comma => {
+                if depth == 0 {
+                    n = n.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// The components of layer `n` of `v` (counted from 0 between its top-level commas; a list
+/// shorter than that repeats, CSS Backgrounds 3 §2.2), with each `/` made a component of its
+/// own.
+fn first_layer(v: &[Tok], n: usize) -> Vec<Vec<Tok>> {
+    let want = n % layer_count(v).max(1);
+    let mut at: usize = 0;
     let mut layer: Vec<Tok> = Vec::new();
     let mut depth: usize = 0;
     for t in v {
@@ -108,9 +146,19 @@ fn first_layer(v: &[Tok]) -> Vec<Vec<Tok>> {
             Tok::CloseParen => depth = depth.saturating_sub(1),
             Tok::Comma => {
                 if depth == 0 {
-                    break;
+                    at = at.saturating_add(1);
+                    if at > want {
+                        break;
+                    }
+                    continue;
                 }
             }
+            _ => {}
+        }
+        if at != want {
+            continue;
+        }
+        match t {
             Tok::Delim(b'/') => {
                 if depth == 0 {
                     layer.push(Tok::Whitespace);
@@ -143,7 +191,12 @@ fn join(parts: &[Vec<Tok>]) -> Vec<Tok> {
 /// longhands would have (empty for one not given): the repeat keywords, the position before a
 /// `/`, and up to two sizes after it.
 pub fn split(v: &[Tok]) -> (Vec<Tok>, Vec<Tok>, Vec<Tok>) {
-    let parts = first_layer(v);
+    // The layer with the image, whose parts these are.
+    let n = match url_layer(v) {
+        Some((_, n)) => n,
+        None => 0,
+    };
+    let parts = first_layer(v, n);
     let mut repeat: Vec<Vec<Tok>> = Vec::new();
     let mut place: Vec<Vec<Tok>> = Vec::new();
     let mut size: Vec<Vec<Tok>> = Vec::new();
@@ -195,8 +248,8 @@ pub fn keep(v: Vec<Tok>, table: &mut Vec<Raw>) -> Spec {
 }
 
 /// Whether the image repeats across and down.
-fn repeat_of(v: &[Tok]) -> (bool, bool) {
-    let parts = first_layer(v);
+fn repeat_of(v: &[Tok], n: usize) -> (bool, bool) {
+    let parts = first_layer(v, n);
     let one = |k: usize| -> Option<bool> {
         let w = word(parts.get(k)?.as_slice())?;
         Some(w.as_slice() != b"no-repeat")
@@ -250,8 +303,8 @@ fn from_edge(pct: i64, offset: Len) -> Len {
 
 /// The first tile's horizontal and vertical position (CSS Backgrounds 3 §3.6): one or two
 /// values, keywords or lengths, or four (two edges, each with an offset).
-fn position_of(v: &[Tok], b: &Basis) -> (Len, Len) {
-    let parts = first_layer(v);
+fn position_of(v: &[Tok], b: &Basis, n: usize) -> (Len, Len) {
+    let parts = first_layer(v, n);
     let n = parts.len();
     let centre = Len::Pct(HALF, 0);
     let len = |p: &[Tok]| -> Len {
@@ -315,8 +368,8 @@ fn position_of(v: &[Tok], b: &Basis) -> (Len, Len) {
     (Len::Px(0), Len::Px(0))
 }
 
-fn size_of(v: &[Tok], b: &Basis) -> Size {
-    let parts = first_layer(v);
+fn size_of(v: &[Tok], b: &Basis, n: usize) -> Size {
+    let parts = first_layer(v, n);
     let one = |k: usize| -> Len {
         match parts.get(k) {
             Some(p) => match length_in(p.as_slice(), false) {
@@ -359,8 +412,11 @@ fn tokens(s: Spec, table: &[Raw]) -> Option<&[Tok]> {
 /// in `urls` (added if it is new and there is room).
 pub fn resolve(image: Spec, repeat: Spec, position: Spec, size: Spec, table: &[Raw], b: &Basis, urls: &mut Vec<Vec<u8>>) -> Back {
     let mut back = initial();
+    // The image's layer: the other lists' entries for it.
+    let mut n: usize = 0;
     if let Some(v) = tokens(image, table) {
-        if let Some(u) = url_in(v) {
+        if let Some((u, layer)) = url_layer(v) {
+            n = layer;
             let mut found: Option<u32> = None;
             for k in 0..urls.len() {
                 if let Some(x) = urls.get(k) {
@@ -378,17 +434,17 @@ pub fn resolve(image: Spec, repeat: Spec, position: Spec, size: Spec, table: &[R
         }
     }
     if let Some(v) = tokens(repeat, table) {
-        let (x, y) = repeat_of(v);
+        let (x, y) = repeat_of(v, n);
         back.repeat_x = x;
         back.repeat_y = y;
     }
     if let Some(v) = tokens(position, table) {
-        let (x, y) = position_of(v, b);
+        let (x, y) = position_of(v, b, n);
         back.x = x;
         back.y = y;
     }
     if let Some(v) = tokens(size, table) {
-        back.size = size_of(v, b);
+        back.size = size_of(v, b, n);
     }
     back
 }

@@ -17,6 +17,8 @@ canvas.tiled(rgba, iw, ih, tile, area, repeat, clip) // tiles the size of `tile`
                                                     // repeated across and/or down over area
 canvas.masked(rgba, iw, ih, tile, area, repeat, clip, argb) // color argb through such tiles' alpha
 canvas.gradient(shape, dx, dy, stops)               // a linear gradient over such a shape
+canvas.gradient_repeat(shape, dx, dy, stops, repeat) // the same, its stops repeated if repeat
+canvas.radial(shape, cx, cy, rx, ry, stops, repeat) // ellipses about (cx, cy), radii rx and ry
 canvas.shadow(shape, sigma, argb, hole, inside)     // a blurred shadow outside (or inside) hole
 text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
 ```
@@ -42,6 +44,7 @@ Ten planted bugs check the proofs. The build refuses all ten:
 - a corner's ellipse test that squares an unbounded ratio (it can overflow);
 - a gradient that divides by the distance between two stops in the same place;
 - a gradient whose offset from the center isn't clamped before it is multiplied;
+- a repeating gradient that wraps by a period that may be zero;
 - a shadow's normal-distribution table read one past its end;
 - a shadow that divides by a blur deviation that may be 0.
 

@@ -119,9 +119,10 @@ a test suite, site scores, or a benchmark.
 The engine of most visible progress. For each feature: the property in `visual`, the layout or
 painting in `boxes`, a hand page checked against Chromium, a planted bug, and the site scores.
 
-- Backgrounds: lists of several layers, `radial-gradient`, `background-clip` and `-origin`.
-  (Done: `border-radius`, anti-aliased in `raster`, 99.8% of the hand page's pixels as
-  Chromium paints them; `linear-gradient`, 98.3%; `box-shadow`, outer and inset, 100.0%;
+- Backgrounds: `background-clip` and `-origin`, `conic-gradient`, more than two gradient
+  layers. (Done: `radial-gradient`, repeating gradients and layers, the hand page 99.7%;
+  `border-radius`, anti-aliased in `raster`, 99.8% of the hand page's pixels as
+  Chromium paints them; `linear-gradient`, 100%; `box-shadow`, outer and inset, 100.0%;
   `url()` images with their repeat, position and size, 99.9%; the site scores didn't move.)
 - `:hover`/`:focus` once the window tracks the pointer. (Done: generated content, `::before`
   and `::after` with strings, `attr()` and quotes, every box within 1 px of Chromium's on the

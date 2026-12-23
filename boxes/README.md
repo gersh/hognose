@@ -134,8 +134,12 @@ control with the keyboard.
   when the box is), between the background color and the borders. The direction comes from the
   angle by a table of sines a degree apart, linearly between them, or for a corner from the
   box's sides (an integer square root); stops without a place are spread as CSS Images §3.4.3
-  says. A `repeating-linear-gradient` is drawn once, and a list of several gradients shows only
-  its top one.
+  says. A `radial-gradient`: its center, and its radii from a given size or an extent keyword
+  (to the closest or farthest side; through the closest or farthest corner, an ellipse keeping
+  the sides' proportions), its stops along the horizontal radius. `repeating-` gradients repeat
+  their stops. Of a list of layers, the two topmost gradients and the first `url()` image are
+  drawn, bottom layer first (`paint::layered`); the image takes the other lists' entries for
+  its layer. Not done: `conic-gradient`, `background-clip` and `-origin`.
 - SVG files as images (`svg_file.rt`), for `<img>` and `url()` when the file is not PNG, GIF or
   JPEG: parsed as an `<svg>` element and drawn with the same shapes at the file's size (its
   `width` and `height`, or one of them and the viewBox's proportions). A file with only a viewBox
@@ -211,7 +215,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.4% of 596,300 points agree. The points that
+hand-written pages without images and 40 random documents: 98.4% of 602,263 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -300,14 +304,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 64 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 65 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 128/128 page layouts, 4,950/4,950 elements;
+    800 and 360 px wide: 130/130 page layouts, 4,992/4,992 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    842/856 page layouts with every box within 1 px; 52,054/52,736 elements. The rest are mostly
+    846/860 page layouts with every box within 1 px; 52,138/52,820 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

@@ -22,9 +22,11 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   And for decorations (`decor.rt`): `border-top-left-radius` and the other three corners, each
   a horizontal and a vertical radius; and `background-image` when it is a `linear-gradient`
   (an angle in `deg`, `rad`, `grad` or `turn`, or `to` a side or corner, and up to 8 stops with
-  up to two places each; a hint between stops is skipped). Its tokens go in the grid side table
-  and are read when the value is computed, with the element's `currentColor`. Only the top
-  layer of a list is kept. A `url()` image (`backdrop.rt`) is numbered in the side table's list
+  up to two places each; a hint between stops is skipped) or a `radial-gradient` (`circle` or
+  `ellipse`, an extent keyword or a size, `at` a position of one or two parts), or a
+  `repeating-` one. Its tokens go in the grid side table
+  and are read when the value is computed, with the element's `currentColor`. Of a list of
+  layers, the two topmost gradients are kept, with their layer numbers. A `url()` image (`backdrop.rt`) is numbered in the side table's list
   of URLs, with `background-repeat`, `background-position` (one, two or four values) and
   `background-size`, read from their longhands or the `background` shorthand (the position
   before a `/`, the size after it). `mask-image`, `-repeat`, `-position` and `-size`, their

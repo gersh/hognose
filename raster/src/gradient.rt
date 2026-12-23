@@ -1,4 +1,5 @@
-//! Linear gradients: colors along a line across a shape, as CSS's `linear-gradient` draws them.
+//! Linear and radial gradients: colors along a line across a shape, or out from a center, as
+//! CSS's `linear-gradient` and `radial-gradient` draw them.
 //! Colors are interpolated premultiplied, 8-bit weights out of 256, and drawn as images are
 //! (`p × coverage / 16 + d × (255 − a) / 255`), so a gradient over a rounded shape is
 //! anti-aliased at its corners.
@@ -74,12 +75,33 @@ pub fn pick(stops: &[Stop], t: i64) -> u32 {
     color
 }
 
+/// `t` brought within the first and last stops' places if `repeat` and they differ, by whole
+/// periods (CSS Images §3.3); else `t`.
+pub fn wrap(stops: &[Stop], t: i64, repeat: bool) -> i64 {
+    let n = stops.len().min(MAX_STOPS);
+    if !repeat || n < 2 {
+        return t;
+    }
+    let first = stops[0].at.max(-FAR).min(FAR);
+    let last = stops[n - 1].at.max(-FAR).min(FAR);
+    let period = last - first;
+    if period <= 0 {
+        return t;
+    }
+    first + (t.max(-FAR).min(FAR) - first).rem_euclid(period)
+}
+
 impl Canvas {
     /// Fills `area` with a linear gradient. The line runs through the area's center along
     /// `(dx, dy)` (a unit vector, in 1/65536ths; it is clamped to ±65536 a part), as long as the
     /// area's extent along it, `(|w·dx| + |h·dy|) / 65536`, and `stops` are along it from its
     /// start.
     pub fn gradient(&mut self, area: Shape, dx: i64, dy: i64, stops: &[Stop]) {
+        self.gradient_repeat(area, dx, dy, stops, false);
+    }
+
+    /// `gradient`, its stops repeated along the line if `repeat` (`repeating-linear-gradient`).
+    pub fn gradient_repeat(&mut self, area: Shape, dx: i64, dy: i64, stops: &[Stop], repeat: bool) {
         let s = normal(area);
         let sx = s.x.max(-LIMIT).min(LIMIT);
         let sy = s.y.max(-LIMIT).min(LIMIT);
@@ -103,7 +125,47 @@ impl Canvas {
                 let cov = coverage(&s, None, px, py);
                 if cov > 0 {
                     let t = product(px + 32 - cx, dx) / 65536 + product(py + 32 - cy, dy) / 65536 + length / 2;
-                    let c = pick(stops, t);
+                    let c = pick(stops, wrap(stops, t, repeat));
+                    self.over(x, y, c, cov);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// Fills `area` with a radial gradient: ellipses about `(cx, cy)` (1/64 pixels, as `area`'s
+    /// coordinates), the one with radii `rx` across and `ry` down at `rx` along it, and `stops`
+    /// along that from the center (CSS Images §3.2). Radii below 1/64 pixel are taken as that.
+    /// With `repeat`, the stops repeat outward (`repeating-radial-gradient`).
+    pub fn radial(&mut self, area: Shape, cx: i64, cy: i64, rx: i64, ry: i64, stops: &[Stop], repeat: bool) {
+        let s = normal(area);
+        let sx = s.x.max(-LIMIT).min(LIMIT);
+        let sy = s.y.max(-LIMIT).min(LIMIT);
+        let sw = s.w.max(0).min(LIMIT);
+        let sh = s.h.max(0).min(LIMIT);
+        let cx = cx.max(-LIMIT).min(LIMIT);
+        let cy = cy.max(-LIMIT).min(LIMIT);
+        let rx = rx.max(1).min(LIMIT);
+        let ry = ry.max(1).min(LIMIT);
+        let x0 = within(sx.div_euclid(64), self.cx0, self.cx1);
+        let x1 = within((sx + sw + 63).div_euclid(64), x0, self.cx1);
+        let y0 = within(sy.div_euclid(64), self.cy0, self.cy1);
+        let y1 = within((sy + sh + 63).div_euclid(64), y0, self.cy1);
+        let mut y = y0;
+        while y < y1 {
+            let py = (y.min(MAX_SIDE) as i64) * 64;
+            // The offset down, scaled to the horizontal radius's measure.
+            let ey = (py + 32 - cy).max(-NEAR).min(NEAR);
+            let ey = (ey.saturating_mul(rx) / ry).max(-NEAR).min(NEAR);
+            let mut x = x0;
+            while x < x1 {
+                let px = (x.min(MAX_SIDE) as i64) * 64;
+                let cov = coverage(&s, None, px, py);
+                if cov > 0 {
+                    let ex = (px + 32 - cx).max(-NEAR).min(NEAR);
+                    let t = root(ex.saturating_mul(ex).saturating_add(ey.saturating_mul(ey)));
+                    let c = pick(stops, wrap(stops, t, repeat));
                     self.over(x, y, c, cov);
                 }
                 x += 1;
@@ -136,6 +198,30 @@ fn part(c: u32, d: u32, shift: u32, cov: u32, a: u32) -> u32 {
     let a = a.min(255);
     let p = ((c >> s) & 255) * cov / 16;
     (p + (((d >> s) & 255) * (255 - a) + 127) / 255).min(255)
+}
+
+/// A radial gradient's offsets from its center are clamped to ±2^24 (262,144 pixels).
+const NEAR: i64 = 1 << 24;
+
+/// The whole square root of `n` (0 to 2^50), by bisection in 27 steps.
+fn root(n: i64) -> i64 {
+    let n = n.max(0).min(1 << 50);
+    let mut lo: i64 = 0;
+    let mut hi: i64 = 1 << 26;
+    let mut k: usize = 0;
+    while k < 27 {
+        let a = lo.max(0).min(1 << 26);
+        let b = hi.max(a).min(1 << 26);
+        let mid = (a + (b - a) / 2).max(0).min(1 << 26);
+        // mid² ≤ n exactly when mid ≤ n / mid.
+        if mid == 0 || mid <= n / mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        k += 1;
+    }
+    lo
 }
 
 /// `a × |d|` for `a` from 0 to 2^31 and `d` within ±65536.

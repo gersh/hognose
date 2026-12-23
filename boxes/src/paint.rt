@@ -27,7 +27,9 @@ pub enum Item {
     Round { shape: Shape, inner: Option<Shape>, argb: u32 },
     /// A linear gradient over a shape, along `(dx, dy)` (1/65536ths), its stops placed along
     /// the line in 1/64 pixels.
-    Gradient { shape: Shape, dx: i64, dy: i64, stops: Vec<raster::gradient::Stop> },
+    Gradient { shape: Shape, dx: i64, dy: i64, stops: Vec<raster::gradient::Stop>, repeat: bool },
+    /// A radial gradient over `shape`: centered at `(cx, cy)`, radii `rx` across and `ry` down.
+    Radial { shape: Shape, cx: i64, cy: i64, rx: i64, ry: i64, stops: Vec<raster::gradient::Stop>, repeat: bool },
     /// A box shadow: `shape` blurred by a Gaussian of deviation `sigma` (1/64 pixels), not drawn
     /// inside `hole`.
     Shadow { shape: Shape, sigma: i64, argb: u32, hole: Shape, inside: bool },
@@ -139,6 +141,45 @@ fn ring(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, widths: [i64; 4], c
     fill(out, sub(add(x, w), r), add(y, t), r, inner, colors[1]);
 }
 
+/// A box's background image layers, from the bottom one up: its two topmost gradients (if
+/// `gradients`, over `area`) and its `url()` image's `picture`.
+fn layered(out: &mut Vec<Item>, v: &visual::Visual, gradients: bool, area: Shape, picture: Option<Item>) {
+    let at = |k: usize| -> u8 {
+        match v.decor.layers.get(k) {
+            Some(&n) if n != visual::decor::NO_LAYER => n,
+            _ => 0,
+        }
+    };
+    let mut items: Vec<(u8, Item)> = Vec::new();
+    if gradients {
+        if let Some(g) = v.decor.under {
+            if let Some(item) = crate::gradient::item(&g, area) {
+                items.push((at(1), item));
+            }
+        }
+        if let Some(g) = v.decor.gradient {
+            if let Some(item) = crate::gradient::item(&g, area) {
+                items.push((at(0), item));
+            }
+        }
+    }
+    if let Some(p) = picture {
+        items.push((at(2), p));
+    }
+    // The bottom layer (the highest number) first; on a tie, as pushed.
+    let mut drawn: usize = 0;
+    let mut level: usize = 256;
+    while level > 0 && drawn < items.len() {
+        level -= 1;
+        for (n, item) in items.as_slice() {
+            if *n as usize == level {
+                out.push(item.clone());
+                drawn = drawn.saturating_add(1);
+            }
+        }
+    }
+}
+
 /// A box's background and borders; for a fieldset with a legend, `legend` is how far down its
 /// border is drawn and where along its top the legend breaks it.
 fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend: Option<(i64, i64, i64)>) {
@@ -181,17 +222,13 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
         ];
         let outer = Shape { x: b.x, y, w: b.w, h, radii };
         crate::round::decorate(out, outer, bg, [0, 0, 0, 0], [0, 0, 0, 0]);
-        if let Some(g) = image {
-            if let Some(item) = crate::gradient::item(&g, crate::round::inset(outer, b.border)) {
-                out.push(item);
-            }
-        }
-        if !skip_background && !v.flow.masked {
+        let picture = if !skip_background && !v.flow.masked {
             let (px, py, pw, ph) = (add(b.x, l), add(y, t), sub(b.w, add(l, r)).max(0), sub(h, add(t, bo)).max(0));
-            if let Some(item) = crate::backdrop::item(d, b.node, outer, (px, py, pw, ph)) {
-                out.push(item);
-            }
-        }
+            crate::backdrop::item(d, b.node, outer, (px, py, pw, ph))
+        } else {
+            None
+        };
+        layered(out, &v, image.is_some(), crate::round::inset(outer, b.border), picture);
         if insets {
             crate::round::shadows(out, &v, border_box, true);
         }
@@ -202,16 +239,8 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
         fill(out, b.x, y, b.w, h, v.background);
     }
     let (px, py, pw, ph) = (add(b.x, l), add(y, t), sub(b.w, add(l, r)).max(0), sub(h, add(t, bo)).max(0));
-    if let Some(g) = image {
-        if let Some(item) = crate::gradient::item(&g, Shape { x: px, y: py, w: pw, h: ph, radii: [0; 8] }) {
-            out.push(item);
-        }
-    }
-    if !skip_background && !v.flow.masked {
-        if let Some(item) = crate::backdrop::item(d, b.node, border_box, (px, py, pw, ph)) {
-            out.push(item);
-        }
-    }
+    let picture = if !skip_background && !v.flow.masked { crate::backdrop::item(d, b.node, border_box, (px, py, pw, ph)) } else { None };
+    layered(out, &v, image.is_some(), Shape { x: px, y: py, w: pw, h: ph, radii: [0; 8] }, picture);
     if insets {
         crate::round::shadows(out, &v, border_box, true);
     }
@@ -906,8 +935,11 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                     None => None,
                 }, *argb);
             }
-            Item::Gradient { shape, dx: gx, dy: gy, stops } => {
-                c.gradient(Shape { y: sub(shape.y, dy), ..*shape }, *gx, *gy, stops.as_slice());
+            Item::Gradient { shape, dx: gx, dy: gy, stops, repeat } => {
+                c.gradient_repeat(Shape { y: sub(shape.y, dy), ..*shape }, *gx, *gy, stops.as_slice(), *repeat);
+            }
+            Item::Radial { shape, cx, cy, rx, ry, stops, repeat } => {
+                c.radial(Shape { y: sub(shape.y, dy), ..*shape }, *cx, sub(*cy, dy), *rx, *ry, stops.as_slice(), *repeat);
             }
             Item::Shadow { shape, sigma, argb, hole, inside } => {
                 c.shadow(Shape { y: sub(shape.y, dy), ..*shape }, *sigma, *argb, Shape { y: sub(hole.y, dy), ..*hole }, *inside);
