@@ -36,6 +36,10 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **Partial opacity.** A box with `opacity` between 0 and 1 is drawn, with everything in it,
+  as one group at that opacity, after the boxes in flow as Chromium orders it (it was drawn
+  opaque). The hand page is 100% of Chromium's pixels; the stacking page went from 99.8% to
+  100%.
 - **SVG arcs.** The `A` path command is drawn as an elliptical arc (it was a straight line):
   Wikipedia's search icon, rounded tabs and pie shapes. The hand page is 100% of Chromium's
   pixels.

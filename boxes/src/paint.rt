@@ -40,6 +40,10 @@ pub enum Item {
     /// `repeat` says, inside `area`: a background image; or, with a `tint`, that color drawn
     /// through the picture's alpha: a mask image over a background color.
     Tiles { node: usize, x: i64, y: i64, w: i64, h: i64, area: Shape, repeat: (bool, bool), tint: Option<u32> },
+    /// What follows, up to the matching `Unfade`, is drawn as a group at opacity `alpha` (out
+    /// of 255).
+    Fade { alpha: u32 },
+    Unfade,
 }
 
 fn body_of(d: &Doc, root: usize) -> Option<usize> {
@@ -399,6 +403,11 @@ fn positioned(d: &Doc, b: &Box) -> bool {
     b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.position != visual::Position::Static
 }
 
+/// A box's `opacity`, out of 255.
+fn alpha_of(d: &Doc, b: &Box) -> u8 {
+    if b.kind != Kind::Root && b.kind != Kind::Anonymous { visual_of(d, b.node).flow.alpha } else { 255 }
+}
+
 /// What clips box `i` from around it: the padding boxes of its ancestors whose `overflow`
 /// clips, where an absolutely positioned box is clipped only by its containing block and the
 /// boxes around that. None if nothing does.
@@ -549,7 +558,9 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
             // `opacity: 0`: nothing in it is drawn.
             continue;
         }
-        if deferring && i != start && positioned(d, b) {
+        // A box with partial opacity is drawn as a positioned one is, with `z-index: 0`
+        // (CSS 2.1 §E.2 and Color 4 §14.1): after the boxes in flow, as a group.
+        if deferring && i != start && (positioned(d, b) || alpha_of(d, b) < 255) {
             defer.push(i);
             continue;
         }
@@ -593,16 +604,19 @@ fn stacked(d: &Doc, l: &Layout, defer: &[usize]) -> Vec<usize> {
     order
 }
 
-/// Work left in drawing the boxes: a positioned box with what is in it, or the end of a clip.
+/// Work left in drawing the boxes: a positioned box with what is in it, or the end of a clip
+/// or of an opacity group.
 #[derive(Clone, Copy, Drop)]
 enum Layer {
     Box(usize),
     Unclip,
+    Unfade,
 }
 
 /// The display list: each box's background and borders, then its content, in tree order. A
-/// positioned box is drawn after the boxes in flow around it, with the boxes in it, among the
-/// other positioned boxes there by `z-index` (each is drawn as if it made a stacking context).
+/// positioned box, or one with partial opacity, is drawn after the boxes in flow around it,
+/// with the boxes in it, among the other positioned boxes there by `z-index` (each is drawn as
+/// if it made a stacking context); one with partial opacity as a group.
 pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     // The root's background image, or the body's for a root without a background, covers the
@@ -626,7 +640,7 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
     let mut adv = Advances::new();
     let mut work: Vec<Layer> = Vec::new();
     work.push(Layer::Box(0));
-    let mut budget = l.boxes.len().saturating_mul(2).saturating_add(2);
+    let mut budget = l.boxes.len().saturating_mul(3).saturating_add(3);
     while budget > 0 {
         budget -= 1;
         let Some(layer) = work.pop() else {
@@ -637,12 +651,24 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
                 out.push(Item::Unclip);
                 continue;
             }
+            Layer::Unfade => {
+                out.push(Item::Unfade);
+                continue;
+            }
             Layer::Box(i) => i,
         };
         if i != 0 {
             if let Some((x, y, w, h)) = clip_around(d, l.boxes.as_slice(), i) {
                 out.push(Item::Clip { x, y, w, h });
                 work.push(Layer::Unclip);
+            }
+        }
+        // Partial opacity: the box, what is in it, and the positioned boxes in it, as a group.
+        if let Some(b) = get(l.boxes.as_slice(), i) {
+            let alpha = alpha_of(d, b);
+            if alpha < 255 && !visual_of(d, b.node).flow.faded {
+                out.push(Item::Fade { alpha: alpha as u32 });
+                work.push(Layer::Unfade);
             }
         }
         let mut defer: Vec<usize> = Vec::new();
@@ -714,6 +740,10 @@ fn tiles(c: &mut Canvas, images: &[Bitmap], node: usize, tile: (i64, i64, i64, i
     }
 }
 
+/// The most opacity groups open at once that are drawn as groups (each keeps a copy of the
+/// canvas); deeper ones are drawn opaque.
+const MAX_FADES: usize = 8;
+
 pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Cache>, images: &[Bitmap], scroll: i64) {
     let dy = clamp(scroll).saturating_mul(64);
     while caches.len() < FONTS {
@@ -721,6 +751,8 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
     }
     let base = c.clip_rect();
     let mut clips: Vec<Rect> = Vec::new();
+    // The open opacity groups: each one's opacity and the canvas before it.
+    let mut fades: Vec<(u32, Vec<u32>)> = Vec::new();
     for item in items {
         match item {
             Item::Clip { x, y, w, h } => {
@@ -737,6 +769,21 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                 };
                 clips.push(r);
                 c.clip(r);
+            }
+            Item::Fade { alpha } => {
+                if fades.len() < MAX_FADES {
+                    fades.push((*alpha, c.snapshot()));
+                } else {
+                    // Too deep: drawn opaque, and its end is matched to nothing.
+                    fades.push((255, Vec::new()));
+                }
+            }
+            Item::Unfade => {
+                if let Some((alpha, before)) = fades.pop() {
+                    if alpha < 255 {
+                        c.fade(before.as_slice(), alpha);
+                    }
+                }
             }
             Item::Unclip => {
                 clips.pop();

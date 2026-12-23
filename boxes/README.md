@@ -117,8 +117,12 @@ control with the keyboard.
 - Painting order: positioned boxes after the flow, sorted by `z-index` (stable, tree order for
   ties), each with its own positioned descendants; `overflow` other than `visible` clips its
   content to the padding box, except absolute boxes whose containing block is outside it;
-  `visibility: hidden` (inherited, overridable) and `opacity: 0` draw nothing. Hit testing
-  follows the same order and clips.
+  `visibility: hidden` (inherited, overridable) and `opacity: 0` draw nothing. A box with
+  partial opacity is drawn as a positioned one with `z-index: 0` is, after the flow, and with
+  everything in it (its positioned boxes too) as one group at that opacity: the canvas is kept
+  before it and mixed back in after (`raster::Canvas::fade`). Groups nest up to 8 deep (deeper
+  ones are opaque); an inline element's own opacity isn't applied. Hit testing follows the
+  same order and clips.
 - `object-fit` (fill, contain, cover, none, scale-down) for images, clipped to the content box.
 - Background gradients (`gradient.rt`): a `linear-gradient` over the padding box (rounded
   when the box is), between the background color and the borders. The direction comes from the
@@ -201,13 +205,13 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.4% of 572,448 points agree. The points that
+hand-written pages without images and 40 random documents: 98.4% of 578,411 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
 
 Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brackets, `order`,
-`justify-content`/`align-content` on a grid, subgrid and baselines shared across a row; partial opacity (drawn opaque), rotation and skewing, text at a scale, a negative
+`justify-content`/`align-content` on a grid, subgrid and baselines shared across a row; opacity on inline elements, rotation and skewing, text at a scale, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `order`, `align-content` and
 `wrap-reverse` (as `wrap`), floats painted in their own layer (tree order), a float's
@@ -290,14 +294,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 60 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 61 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
-    `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, positioning and
+    `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 120/120 page layouts, 4,682/4,682 elements;
+    800 and 360 px wide: 122/122 page layouts, 4,718/4,718 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    826/840 page layouts with every box within 1 px; 51,518/52,200 elements. The rest are mostly
+    830/844 page layouts with every box within 1 px; 51,590/52,272 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
