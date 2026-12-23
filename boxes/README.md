@@ -32,7 +32,9 @@ control with the keyboard.
 - Text measured with the fonts' advances and `kern` pairs, summed unrounded as browsers sum
   them, each text node's run snapped up to 1/64 px once at its end as Blink snaps a text item
   (each piece's width is how much the snapped total grows), and line heights from the fonts'
-  rounded ascent, descent and line gap. What fits on a line may pass its edge by one layout
+  rounded ascent, descent and line gap. Text is shaped at the font size cut to 1/64 px, as
+  FreeType takes it, but a number `line-height` multiplies the finer size Chromium's computed
+  style keeps (14.4 px, not 14.390625) and is rounded to the nearest 1/64 px. What fits on a line may pass its edge by one layout
   unit, as Blink's line breaker allows.
 - `inline-block` and images as atoms on lines, sized from `width`/`height`, the image or both;
   block-level images. An inline-block sits on its last line's baseline, an inline flex or grid
@@ -144,7 +146,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.3% of 471,077 points agree. The points that
+hand-written pages without images and 40 random documents: 98.3% of 477,040 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -226,10 +228,10 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 80/80 page layouts, 2,922/2,922 elements;
+    800 and 360 px wide: 82/82 page layouts, 3,164/3,164 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    586/600 pages with every box within 1 px; 42,115/42,836 elements. The rest are mostly
+    586/600 pages with every box within 1 px; 42,154/42,836 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
