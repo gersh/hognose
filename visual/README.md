@@ -40,7 +40,13 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   borders, sizes and their limits, `font-size`, `line-height`, flex bases, gaps, offsets and
   grid tracks. One in a single unit becomes a plain length; one that mixes them is kept as
   `Spec::Calc` and computed to pixels plus a percentage (`Len::Pct` has a pixel offset for it).
-  A negative result is clamped to 0 where the property can't be negative.
+  A negative result is clamped to 0 where the property can't be negative. A `min()`, `max()` or
+  `clamp()` whose arguments are in different units (`max(1em, 10px)`) can't be summed without
+  the element, so, if it would be valid with nominal pixels for its relative units, it is
+  pending like a `var()` (below): each element makes its `em`, `rem`, `ex`, `ch` and viewport
+  lengths pixels (`values::absolute`; in `font-size` by the parent's font, elsewhere by the
+  element's own, which may take a second pass) and parses it. Not done: percentages mixed with
+  lengths in them, which need the containing block.
 - Custom properties (`css::vars`). The cascade keeps each element's custom declarations, and a
   declaration whose value has a `var()` wins its longhands as `Spec::Pending`. Going down the
   tree, an element gets its custom properties (an element that declares none shares its

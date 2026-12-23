@@ -36,6 +36,9 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **Mixed-unit `min()`, `max()` and `clamp()`.** `max(calc(1rem - 4px), 10px)` and the like
+  (Wikipedia sizes its icons so) were invalid; each element now makes their relative lengths
+  pixels and evaluates them. Percentages mixed with lengths in them are still invalid.
 - **Partial opacity.** A box with `opacity` between 0 and 1 is drawn, with everything in it,
   as one group at that opacity, after the boxes in flow as Chromium orders it (it was drawn
   opaque). The hand page is 100% of Chromium's pixels; the stacking page went from 99.8% to

@@ -803,8 +803,9 @@ impl Cascade {
 }
 
 /// What declarations set: longhand values (with `!important`), and the custom properties they
-/// declare (their numbers in `c.customs`, with `!important`). A value with a `var()` sets its
-/// longhands to `Spec::Pending`.
+/// declare (their numbers in `c.customs`, with `!important`). A value with a `var()`, or with
+/// a math function that mixes relative units with others (`max(1em, 10px)`), sets its
+/// longhands to `Spec::Pending`: each element settles it.
 fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec, bool)>, Vec<(usize, bool)>) {
     let mut out = Vec::new();
     let mut customs = Vec::new();
@@ -824,6 +825,19 @@ fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec,
         }
         let mut sets = Vec::new();
         expand(d.name.as_slice(), d.value.as_slice(), quirks, &mut c.table, &mut sets);
+        if sets.len() == 0 && values::has_math(d.value.as_slice()) {
+            let mut nominal = Vec::new();
+            let v = values::absolute(d.value.as_slice(), &values::nominal());
+            expand(d.name.as_slice(), v.as_slice(), quirks, &mut c.table, &mut nominal);
+            if nominal.len() > 0 {
+                let k = c.pending.len().min(u32::MAX as usize) as u32;
+                c.pending.push(d.clone());
+                for &p in longhands(d.name.as_slice()).as_slice() {
+                    out.push((p, Spec::Pending(k), d.important));
+                }
+            }
+            continue;
+        }
         for &(p, s) in sets.as_slice() {
             out.push((p, s, d.important));
         }
@@ -873,11 +887,18 @@ impl Cascade {
     }
 
     /// Element `e`'s pending values substituted from `vars` and parsed: what they set, or
-    /// `unset` if a `var()` is invalid or the value it makes is (CSS Variables §3.1).
-    fn settle(&mut self, e: usize, vars: &Vars, quirks: bool) {
+    /// `unset` if a `var()` is invalid or the value it makes is (CSS Variables §3.1). Only
+    /// `font-size` if `font`, else all but it. In a value with a math function, lengths in
+    /// relative units are made pixels by `b` first. Whether one was, other than in
+    /// `font-size` and in viewport units.
+    fn settle(&mut self, e: usize, vars: &Vars, quirks: bool, b: &Basis, font: bool) -> bool {
+        let mut relative = false;
         for p in 0..PROPS {
             if e > 1 << 30 {
-                return;
+                return relative;
+            }
+            if (p == FONT_SIZE) != font {
+                continue;
             }
             let i = e * PROPS + p;
             let Some(Some(w)) = self.wins.get(i) else {
@@ -893,6 +914,14 @@ impl Cascade {
             let d = d.clone();
             let mut spec = Spec::Unset;
             if let Some(v) = substitute(d.value.as_slice(), vars) {
+                let v = if values::has_math(v.as_slice()) {
+                    if !font && values::font_relative(v.as_slice()) {
+                        relative = true;
+                    }
+                    values::absolute(v.as_slice(), b)
+                } else {
+                    v
+                };
                 let mut sets = Vec::new();
                 expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
                 for &(q, s) in sets.as_slice() {
@@ -905,6 +934,7 @@ impl Cascade {
                 *slot = Some(Win { rank: w.rank, spec });
             }
         }
+        relative
     }
 }
 
@@ -1366,7 +1396,27 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             }
             if c.pending.len() > 0 {
                 if let Some(vars) = maps.get(mine) {
-                    c.settle(e, vars, quirks);
+                    // `font-size` by the parent's font size; then the rest, by the element's
+                    // own once it is known if a math function needs it.
+                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch: parent.font_size.saturating_mul(636) / 1000 };
+                    c.settle(e, vars, quirks, &pb, true);
+                    let base = e.min(1 << 30).saturating_mul(PROPS);
+                    let mut kept: Vec<Option<Win>> = Vec::new();
+                    for p in 0..PROPS {
+                        kept.push(c.wins.get(base.saturating_add(p)).copied().flatten());
+                    }
+                    if c.settle(e, vars, quirks, &pb, false) {
+                        let own = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
+                        for p in 0..PROPS {
+                            if let (Some(slot), Some(w)) = (c.wins.get_mut(base.saturating_add(p)), kept.get(p)) {
+                                *slot = *w;
+                            }
+                        }
+                        let ch = own.font_size.saturating_mul(if own.family == Family::Mono { 602 } else { 636 }) / 1000;
+                        let rem = if first { own.font_size } else { root_size };
+                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch };
+                        c.settle(e, vars, quirks, &ob, false);
+                    }
                 }
             }
         }
