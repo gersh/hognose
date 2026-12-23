@@ -577,6 +577,87 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
     }
 }
 
+/// Whether box `i` is positioned with `z-index: auto` and makes no stacking context of its own
+/// (it isn't `fixed`, nor partly transparent): the positioned boxes in it are drawn among those
+/// of the stacking context around it (CSS 2.1 §9.9.1).
+fn flat(d: &Doc, l: &Layout, i: usize) -> bool {
+    let Some(b) = get(l.boxes.as_slice(), i) else {
+        return false
+    };
+    if b.kind == Kind::Root || b.kind == Kind::Anonymous {
+        return false;
+    }
+    let f = visual_of(d, b.node).flow;
+    f.position != visual::Position::Static && f.position != visual::Position::Fixed && f.z_auto && f.alpha == 255
+}
+
+/// The positioned (or partly transparent) boxes in box `start`, outside one another, in tree
+/// order: those `subtree` defers.
+fn deferred(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
+    let mut found: Vec<usize> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(start);
+    let mut budget = l.boxes.len().saturating_add(1);
+    while budget > 0 {
+        budget -= 1;
+        let Some(i) = stack.pop() else {
+            break
+        };
+        let Some(b) = get(l.boxes.as_slice(), i) else {
+            continue
+        };
+        if b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.faded {
+            continue;
+        }
+        if i != start && (positioned(d, b) || alpha_of(d, b) < 255) {
+            found.push(i);
+            continue;
+        }
+        let mut k = b.children.len();
+        while k > 0 {
+            k -= 1;
+            if k < b.children.len() {
+                stack.push(b.children[k]);
+            }
+        }
+    }
+    found
+}
+
+/// The boxes drawn in the stacking context of box `start`, after it, in tree order: the
+/// positioned ones in it, and the ones in those that make no stacking context, in their place.
+fn members(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
+    let mut all = deferred(d, l, start);
+    let mut k: usize = 0;
+    let mut budget = l.boxes.len();
+    while k < all.len() && budget > 0 {
+        budget -= 1;
+        let i = all[k];
+        k += 1;
+        if flat(d, l, i) {
+            let inner = deferred(d, l, i);
+            if inner.len() > 0 {
+                // `inner` goes right after box `i`, before the boxes after it.
+                let mut next: Vec<usize> = Vec::new();
+                let mut m: usize = 0;
+                while m < all.len() && m < k {
+                    next.push(all[m]);
+                    m += 1;
+                }
+                for &j in inner.as_slice() {
+                    next.push(j);
+                }
+                while m < all.len() {
+                    next.push(all[m]);
+                    m += 1;
+                }
+                all = next;
+            }
+        }
+    }
+    all
+}
+
 /// The positioned boxes `defer` in the order they are drawn: by `z-index`, and in tree order
 /// among equals.
 fn stacked(d: &Doc, l: &Layout, defer: &[usize]) -> Vec<usize> {
@@ -615,8 +696,9 @@ enum Layer {
 
 /// The display list: each box's background and borders, then its content, in tree order. A
 /// positioned box, or one with partial opacity, is drawn after the boxes in flow around it,
-/// with the boxes in it, among the other positioned boxes there by `z-index` (each is drawn as
-/// if it made a stacking context); one with partial opacity as a group.
+/// with the boxes in it, among the other positioned boxes of its stacking context by
+/// `z-index`; one with partial opacity as a group. A positioned box with `z-index: auto` makes
+/// no stacking context: the positioned boxes in it are among those of the one around it.
 pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     // The root's background image, or the body's for a root without a background, covers the
@@ -673,7 +755,11 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
         }
         let mut defer: Vec<usize> = Vec::new();
         subtree(d, l, &mut out, i, root, &mut adv, &mut defer, true);
-        let order = stacked(d, l, defer.as_slice());
+        if i != 0 && flat(d, l, i) {
+            // Its positioned boxes are drawn in the stacking context around it.
+            continue;
+        }
+        let order = stacked(d, l, members(d, l, i).as_slice());
         let mut k = order.len();
         while k > 0 {
             k -= 1;

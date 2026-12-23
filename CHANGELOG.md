@@ -36,6 +36,10 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **Stacking contexts.** A positioned box with `z-index: auto` no longer keeps the positioned
+  boxes in it to itself: they are ordered by `z-index` with those of the stacking context
+  around it, so a logo with `z-index: 99` in a header is drawn over the hero image after the
+  header (SF Public Works tiles 97.2% to 98.4%).
 - **Mixed-unit `min()`, `max()` and `clamp()`.** `max(calc(1rem - 4px), 10px)` and the like
   (Wikipedia sizes its icons so) were invalid; each element now makes their relative lengths
   pixels and evaluates them. Percentages mixed with lengths in them are still invalid.

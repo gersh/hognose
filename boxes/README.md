@@ -115,7 +115,10 @@ control with the keyboard.
 - `transform`'s scalings (`scale`, `scale3d`, `scaleX`/`Y`) and the `scale` property: the box
   and the boxes in it, about its center, after layout. Text in them is drawn at its own size.
 - Painting order: positioned boxes after the flow, sorted by `z-index` (stable, tree order for
-  ties), each with its own positioned descendants; `overflow` other than `visible` clips its
+  ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
+  partial opacity keeps its positioned descendants to itself, drawn after it; one with
+  `z-index: auto` makes none, so the positioned boxes in it are sorted among those of the
+  context around it (CSS 2.1 §9.9.1); `overflow` other than `visible` clips its
   content to the padding box, except absolute boxes whose containing block is outside it;
   `visibility: hidden` (inherited, overridable) and `opacity: 0` draw nothing. A box with
   partial opacity is drawn as a positioned one with `z-index: 0` is, after the flow, and with
@@ -205,7 +208,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.4% of 584,374 points agree. The points that
+hand-written pages without images and 40 random documents: 98.4% of 590,337 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -294,14 +297,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 62 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 63 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 124/124 page layouts, 4,752/4,752 elements;
+    800 and 360 px wide: 126/126 page layouts, 4,802/4,802 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    834/848 page layouts with every box within 1 px; 51,658/52,340 elements. The rest are mostly
+    838/852 page layouts with every box within 1 px; 51,758/52,440 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
