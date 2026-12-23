@@ -137,7 +137,9 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
 - Multi-column layout: content split into balanced columns. (Done: a multicol container is a
   new formatting context, which keeps its last child's margin inside it; Wikipedia's article
   went from 54.9% to 96.3% of boxes, as everything after its reference list had moved 7 px.)
-- Tables: `rowspan`. Images: failed images that keep their `width` and `height`.
+- Tables: `rowspan` in the text browser. Images: failed images that keep their `width` and
+  `height`, with Chromium's broken-image icon. (Done: `rowspan` in the window, 100% of the
+  hand page's boxes and pixels as Chromium lays them out.)
   (Done: inline SVG shapes and arcs, drawn and measured as Chromium does; SVG files as images.)
   (Done: images kept in proportion by `min-`/`max-` sizes; `:nth-child()` and its family,
   which took sfpw from 90.9% to 96.1% of boxes, its hero overlays now on the right side.)

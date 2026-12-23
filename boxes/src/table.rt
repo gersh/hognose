@@ -49,24 +49,59 @@ fn cell_extra(d: &Doc, b: &Box) -> i64 {
     )
 }
 
-/// Numbers the cells' columns; returns the column count and each column's narrowest and widest.
-fn column_widths(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (Vec<i64>, Vec<i64>) {
-    let rs = rows(boxes.as_slice(), t);
+/// Numbers the cells of rows `rs` by column, a cell skipping the columns that cells above it
+/// span down into (HTML §4.9.12), and makes each cell's `row_span` the rows it spans there:
+/// at least 1, at most the rows left (all of them for 0). Returns the column count.
+fn number_cells(boxes: &mut Vec<Box>, rs: &[usize]) -> usize {
+    // For each column, how many more rows (this one included) a cell above takes it in.
+    let mut taken: Vec<usize> = Vec::new();
     let mut n: usize = 0;
-    for &r in rs.as_slice() {
+    let mut ri: usize = 0;
+    while ri < rs.len() {
+        let r = rs[ri];
+        let left = rs.len() - ri;
+        ri += 1;
         let cells = match get(boxes.as_slice(), r) {
             Some(b) => b.children.clone(),
             None => Vec::new(),
         };
         let mut col: usize = 0;
         for &c in cells.as_slice() {
-            if c < boxes.len() {
-                boxes[c].column = col.min(MAX_COLUMNS);
-                col = col.saturating_add(boxes[c].span.max(1)).min(MAX_COLUMNS);
+            if c >= boxes.len() {
+                continue;
             }
+            while col < taken.len() && col < MAX_COLUMNS && taken[col] > 0 {
+                col += 1;
+            }
+            let span = boxes[c].span.max(1);
+            let down = if boxes[c].row_span == 0 { left } else { boxes[c].row_span.min(left).max(1) };
+            boxes[c].column = col.min(MAX_COLUMNS);
+            boxes[c].row_span = down;
+            let end = col.saturating_add(span).min(MAX_COLUMNS);
+            while taken.len() < end {
+                taken.push(0);
+            }
+            let mut k = col;
+            while k < end && k < taken.len() {
+                taken[k] = down;
+                k += 1;
+            }
+            col = end;
         }
-        n = n.max(col);
+        n = n.max(col).max(taken.len());
+        let mut k: usize = 0;
+        while k < taken.len() {
+            taken[k] = taken[k].saturating_sub(1);
+            k += 1;
+        }
     }
+    n.min(MAX_COLUMNS)
+}
+
+/// Numbers the cells' columns; returns the column count and each column's narrowest and widest.
+fn column_widths(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (Vec<i64>, Vec<i64>) {
+    let rs = rows(boxes.as_slice(), t);
+    let n = number_cells(boxes, rs.as_slice());
     let mut min: Vec<i64> = Vec::new();
     let mut max: Vec<i64> = Vec::new();
     let mut k: usize = 0;
@@ -451,6 +486,158 @@ fn shift_content(boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, c: usize, dy: i64) {
     b.last_baseline = b.last_baseline.map(|v| clamp(v.saturating_add(dy)));
 }
 
+/// The height of cells starting in row `from` that span `count` rows of heights `hs`, with the
+/// spacing `sp` between them.
+fn spanned(hs: &[i64], from: usize, count: usize, sp: i64) -> i64 {
+    let mut h: i64 = 0;
+    let n = count.max(1);
+    let mut k: usize = 0;
+    while k < n {
+        let i = from.saturating_add(k);
+        if i >= hs.len() {
+            break;
+        }
+        if k > 0 {
+            h = add(h, sp);
+        }
+        h = add(h, hs[i]);
+        k += 1;
+    }
+    h
+}
+
+/// The heights of rows `rs`: each as tall as its own height and its cells of one row; then,
+/// for each cell spanning rows, in order of where they end, the rows it spans grow to hold it,
+/// as Blink grows them: the extra goes to the rows without a set height (their own or a cell
+/// of one row's) by their heights, or if those are all empty to them evenly, or else to all of
+/// them by their heights; the last of them takes what rounding leaves.
+fn row_heights(d: &Doc, boxes: &[Box], rs: &[usize], table_node: usize, sp: i64) -> Vec<i64> {
+    let need = |cb: &Box| -> i64 {
+        let specified = match cell_visual(d, cb).height {
+            visual::Len::Px(v) => clamp(v.saturating_add(cb.vertical_extra())),
+            _ => 0,
+        };
+        cb.h.max(specified)
+    };
+    let mut hs: Vec<i64> = Vec::new();
+    let mut set: Vec<bool> = Vec::new();
+    for &r in rs {
+        let Some(rb) = get(boxes, r) else {
+            hs.push(0);
+            set.push(false);
+            continue
+        };
+        // An anonymous row has its table's node, and no height of its own.
+        let own = rb.node != table_node;
+        let mut fixed = false;
+        let mut h: i64 = match visual_of(d, rb.node).height {
+            visual::Len::Px(v) if own => {
+                fixed = true;
+                clamp(v)
+            }
+            _ => 0,
+        };
+        for &c in rb.children.as_slice() {
+            if let Some(cb) = get(boxes, c) {
+                if cb.row_span <= 1 {
+                    h = h.max(need(cb));
+                    if let visual::Len::Px(_) = cell_visual(d, cb).height {
+                        fixed = true;
+                    }
+                }
+            }
+        }
+        hs.push(h);
+        set.push(fixed);
+    }
+    let mut last: usize = 1;
+    while last <= rs.len() {
+        let mut ri: usize = 0;
+        while ri < last && ri < rs.len() {
+            let r = rs[ri];
+            if let Some(rb) = get(boxes, r) {
+                for &c in rb.children.as_slice() {
+                    let Some(cb) = get(boxes, c) else {
+                        continue
+                    };
+                    if cb.row_span <= 1 || ri.saturating_add(cb.row_span) != last {
+                        continue;
+                    }
+                    let have = spanned(hs.as_slice(), ri, cb.row_span, sp);
+                    let extra = sub(need(cb), have);
+                    if extra <= 0 {
+                        continue;
+                    }
+                    let end = ri.saturating_add(cb.row_span).min(hs.len());
+                    // Which rows take the extra (`mode`: 0 free rows by height, 1 empty free
+                    // rows evenly, 2 all by height), how many, their heights, and the last.
+                    let (mut free_h, mut free_n, mut empty_n, mut all_h) = (0i64, 0usize, 0usize, 0i64);
+                    let mut k = ri;
+                    while k < end && k < set.len() {
+                        all_h = add(all_h, hs[k]);
+                        if !set[k] {
+                            if hs[k] > 0 {
+                                free_h = add(free_h, hs[k]);
+                                free_n = free_n.saturating_add(1);
+                            } else {
+                                empty_n = empty_n.saturating_add(1);
+                            }
+                        }
+                        k += 1;
+                    }
+                    let mode: u8 = if free_n > 0 { 0 } else if empty_n > 0 { 1 } else { 2 };
+                    let takes = |i: usize| -> bool {
+                        let free = i < set.len() && !set[i];
+                        match mode {
+                            0 => free && hs[i.min(hs.len().saturating_sub(1))] > 0,
+                            1 => free,
+                            _ => true,
+                        }
+                    };
+                    let mut last_taker = end;
+                    let mut k = ri;
+                    while k < end {
+                        if takes(k) {
+                            last_taker = k;
+                        }
+                        k += 1;
+                    }
+                    let mut parts: Vec<i64> = Vec::new();
+                    let mut given: i64 = 0;
+                    let mut k = ri;
+                    while k < end {
+                        let part = if !takes(k) {
+                            0
+                        } else if k == last_taker {
+                            sub(extra, given)
+                        } else {
+                            match mode {
+                                0 => clamp(extra.saturating_mul(hs[k]) / free_h.max(1)),
+                                1 => extra / (empty_n.max(1).min(MAX_COLUMNS) as i64),
+                                _ => if all_h > 0 { clamp(extra.saturating_mul(hs[k]) / all_h) } else { 0 },
+                            }
+                        };
+                        parts.push(part.max(0));
+                        given = add(given, part.max(0));
+                        k += 1;
+                    }
+                    let mut j: usize = 0;
+                    while j < parts.len() {
+                        let k = ri.saturating_add(j);
+                        if k < hs.len() {
+                            hs[k] = add(hs[k], parts[j]);
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            ri += 1;
+        }
+        last += 1;
+    }
+    hs
+}
+
 /// Places the table's captions and rows from the top, each row as tall as its tallest cell;
 /// returns the table's content height.
 pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> i64 {
@@ -478,32 +665,24 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
     if rs.len() > 0 {
         y = clamp(y.saturating_add(sp));
     }
-    for &r in rs.as_slice() {
+    let hs = row_heights(d, boxes.as_slice(), rs.as_slice(), table_node, sp);
+    let mut ri: usize = 0;
+    while ri < rs.len() {
+        let r = rs[ri];
+        let h = if ri < hs.len() { hs[ri] } else { 0 };
+        ri += 1;
         if r >= boxes.len() {
             continue;
         }
         let cells = boxes[r].children.clone();
-        // An anonymous row has its table's node, and no height of its own.
-        let own = boxes[r].node != table_node;
-        let mut h: i64 = match visual_of(d, boxes[r].node).height {
-            visual::Len::Px(v) if own => clamp(v),
-            _ => 0,
-        };
-        for &c in cells.as_slice() {
-            if let Some(cb) = get(boxes.as_slice(), c) {
-                let specified = match cell_visual(d, cb).height {
-                    visual::Len::Px(v) => clamp(v.saturating_add(cb.vertical_extra())),
-                    _ => 0,
-                };
-                h = h.max(cb.h).max(specified);
-            }
-        }
         boxes[r].y = y;
         boxes[r].h = h;
         for &c in cells.as_slice() {
             if c >= boxes.len() {
                 continue;
             }
+            // A cell spanning rows is as tall as they are, with the spacing between them.
+            let h = spanned(hs.as_slice(), ri - 1, boxes[c].row_span, sp);
             let ch = boxes[c].h;
             let dy = match cell_visual(d, &boxes[c]).valign {
                 VAlign::Middle => sub(h, ch).max(0) / 2,
