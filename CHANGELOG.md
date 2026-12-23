@@ -36,6 +36,9 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **SVG arcs.** The `A` path command is drawn as an elliptical arc (it was a straight line):
+  Wikipedia's search icon, rounded tabs and pie shapes. The hand page is 100% of Chromium's
+  pixels.
 - **Mask images and `data:` URLs.** `mask-image` (and `-webkit-mask-image`, the `mask`
   shorthand and its placing longhands) shows a box's background color through an image's
   alpha, which is how Wikipedia draws its icons; images in `data:` URLs (percent-encoded or

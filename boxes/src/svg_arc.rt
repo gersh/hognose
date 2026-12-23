@@ -1,0 +1,145 @@
+//! SVG elliptical arcs (`A` and `a` in a path's `d`) as cubic curves (SVG 2 §9.5.1 and the
+//! endpoint-to-center conversion of its implementation notes, §B.2.4): radii too small for the
+//! endpoints are scaled up until they fit, the center is found from the flags, and the sweep is
+//! cut into pieces of at most 90°, each a cubic with control arms `4/3 · tan(θ/4)` long. Angles
+//! come from bisection on `svg::sin_cos`, so no other trigonometry is needed.
+
+use crate::svg::{CUBIC, LINE, ONE, Seg, dif, isqrt, mul, sin_cos, sum};
+
+/// `a / b` in fixed point; 0 when `b` is 0.
+fn div(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0;
+    }
+    let q = a.max(-(1i64 << 46)).min(1i64 << 46).saturating_mul(ONE) / b;
+    q.max(-(1i64 << 40)).min(1i64 << 40)
+}
+
+/// The square root of fixed-point `v`, in fixed point.
+fn root(v: i64) -> i64 {
+    isqrt(v.max(0).saturating_mul(ONE))
+}
+
+/// The angle of the direction `(x, y)`, in degrees (fixed point, 0 up to 360): its quadrant
+/// from the signs, then 24 halvings of it.
+pub fn angle(x: i64, y: i64) -> i64 {
+    let (q, px, py): (i64, i64, i64) = if x > 0 && y >= 0 {
+        (0, x, y)
+    } else if x <= 0 && y > 0 {
+        (90, y, x.saturating_neg())
+    } else if x < 0 && y <= 0 {
+        (180, x.saturating_neg(), y.saturating_neg())
+    } else if x >= 0 && y < 0 {
+        (270, y.saturating_neg(), x)
+    } else {
+        return 0;
+    };
+    // In its quadrant the direction is (px, py), with px > 0 and py ≥ 0: the angle t in 0..90
+    // where (cos t, sin t) crosses it, where cos t · py - sin t · px changes sign.
+    let mut lo: i64 = 0;
+    let mut hi: i64 = 90 * ONE;
+    let mut k: usize = 0;
+    while k < 24 {
+        let mid = lo.saturating_add(hi) / 2;
+        let (s, c) = sin_cos(mid);
+        let cross = mul(c, py).saturating_sub(mul(s, px));
+        if cross > 0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        k += 1;
+    }
+    (q as i64).saturating_mul(ONE).saturating_add(lo.saturating_add(hi) / 2)
+}
+
+/// The arc from `(x1, y1)` to `(x2, y2)` with radii `rx` and `ry`, its x axis turned `phi`
+/// degrees, and the large-arc and sweep flags: cubic curves added to `out`. A zero radius makes
+/// it a line; equal endpoints, nothing.
+pub fn arc(from: (i64, i64), radii: (i64, i64), phi: i64, large: bool, sweep: bool, to: (i64, i64), out: &mut Vec<Seg>) {
+    let (x1, y1) = from;
+    let (x2, y2) = to;
+    if x1 == x2 && y1 == y2 {
+        return;
+    }
+    let (mut rx, mut ry) = (radii.0.saturating_abs(), radii.1.saturating_abs());
+    if rx == 0 || ry == 0 {
+        out.push(Seg { kind: LINE, p: [x2, y2, 0, 0, 0, 0] });
+        return;
+    }
+    let (s, c) = sin_cos(phi);
+    // The start relative to the chord's middle, in the ellipse's own axes.
+    let (hx, hy) = (dif(x1, x2) / 2, dif(y1, y2) / 2);
+    let x1p = sum(mul(c, hx), mul(s, hy));
+    let y1p = dif(mul(c, hy), mul(s, hx));
+    // Radii too small to reach are scaled up by the root of Λ.
+    let lambda = sum(div(mul(x1p, x1p), mul(rx, rx)), div(mul(y1p, y1p), mul(ry, ry)));
+    if lambda > ONE {
+        let r = root(lambda);
+        rx = mul(rx, r);
+        ry = mul(ry, r);
+    }
+    let (rx2, ry2) = (mul(rx, rx), mul(ry, ry));
+    let (a, b) = (mul(rx2, mul(y1p, y1p)), mul(ry2, mul(x1p, x1p)));
+    let num = dif(dif(mul(rx2, ry2), a), b).max(0);
+    let coef = root(div(num, sum(a, b)));
+    let coef = if large == sweep { coef.saturating_neg() } else { coef };
+    let cxp = mul(coef, div(mul(rx, y1p), ry));
+    let cyp = mul(coef, div(mul(ry, x1p), rx)).saturating_neg();
+    let cx = sum(dif(mul(c, cxp), mul(s, cyp)), sum(x1, x2) / 2);
+    let cy = sum(sum(mul(s, cxp), mul(c, cyp)), sum(y1, y2) / 2);
+    // The start's and end's angles on the unit circle, and the sweep between them.
+    let t1 = angle(div(dif(x1p, cxp), rx), div(dif(y1p, cyp), ry));
+    let t2 = angle(div(dif(x1p.saturating_neg(), cxp), rx), div(dif(y1p.saturating_neg(), cyp), ry));
+    let full = 360 * ONE;
+    let mut delta = dif(t2, t1);
+    if sweep && delta < 0 {
+        delta = sum(delta, full);
+    } else if !sweep && delta > 0 {
+        delta = dif(delta, full);
+    }
+    let pieces: usize = if delta.saturating_abs() <= 90 * ONE {
+        1
+    } else if delta.saturating_abs() <= 180 * ONE {
+        2
+    } else if delta.saturating_abs() <= 270 * ONE {
+        3
+    } else {
+        4
+    };
+    let step = delta / (pieces.max(1) as i64);
+    let (qs, qc) = sin_cos(step / 4);
+    let k = if qc > 0 { div(qs.saturating_mul(4), qc.saturating_mul(3)) } else { 0 };
+    // A point of the ellipse at angle t, and its derivative.
+    let point = |t: i64| -> (i64, i64, i64, i64) {
+        let (st, ct) = sin_cos(t);
+        let (ex, ey) = (mul(rx, ct), mul(ry, st));
+        let (dx, dy) = (mul(rx, st).saturating_neg(), mul(ry, ct));
+        (
+            sum(cx, dif(mul(c, ex), mul(s, ey))),
+            sum(cy, sum(mul(s, ex), mul(c, ey))),
+            dif(mul(c, dx), mul(s, dy)),
+            sum(mul(s, dx), mul(c, dy)),
+        )
+    };
+    let mut t = t1;
+    let (mut px, mut py) = (x1, y1);
+    let (_, _, mut dx0, mut dy0) = point(t1);
+    let mut n: usize = 0;
+    while n < pieces {
+        let next = sum(t, step);
+        let (ex, ey, dx1, dy1) = point(next);
+        // The last piece ends where the path says.
+        let (ex, ey) = if n + 1 == pieces { (x2, y2) } else { (ex, ey) };
+        out.push(Seg {
+            kind: CUBIC,
+            p: [sum(px, mul(k, dx0)), sum(py, mul(k, dy0)), dif(ex, mul(k, dx1)), dif(ey, mul(k, dy1)), ex, ey],
+        });
+        px = ex;
+        py = ey;
+        dx0 = dx1;
+        dy0 = dy1;
+        t = next;
+        n += 1;
+    }
+}
