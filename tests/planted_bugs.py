@@ -292,6 +292,35 @@ BUGS = [
      """    if before.len() == 0 || at == 0 || at > p.frags.len() || !common_wraps(d, node, t) {""",
      """    if before.len() == 0 || at > p.frags.len() || !common_wraps(d, node, t) {""",
      "//boxes"),
+    ("an SVG number's spaces are looked for past the end of the text",
+     "boxes/src/svg.rt",
+     """    while j < s.len() {
+        let c = s[j];
+        if space(c) {""",
+     """    while j <= s.len() {
+        let c = s[j];
+        if space(c) {""",
+     "//boxes"),
+    ("an SVG path's reading may stop moving forward and never end",
+     "boxes/src/svg.rt",
+     """        if end <= i {
+            break;
+        }
+        i = end;""",
+     """        i = end;""",
+     "//boxes"),
+    ("an SVG skew divides by a cosine that may be minus one at the bottom of the range",
+     "boxes/src/svg.rt",
+     "let t = if cs > 0 || cs < -1 {",
+     "let t = if cs != 0 {",
+     "//boxes"),
+    ("an SVG stroke's disc takes a point past the circle's sixteen",
+     "boxes/src/svg_paint.rt",
+     """    for k in 0..16 {
+        let (c, s) = CIRCLE[k];""",
+     """    for k in 0..17 {
+        let (c, s) = CIRCLE[k];""",
+     "//boxes"),
     ("a column's share is divided by a width that may be zero",
      "boxes/src/spread.rt",
      "    if c <= 0 {",

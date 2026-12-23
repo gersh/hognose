@@ -88,7 +88,7 @@ site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wiki
 - web fonts (`@font-face`), shaping for Indic conjuncts (Arabic letters join now),
   the order of words on right-to-left lines (bidi), and a fallback font for emoji (FreeSans, FreeSerif and WenQuanYi Zen Hei are the
   fallbacks now);
-- table cells spanning rows, and SVG images;
+- table cells spanning rows, and SVG images, arcs and text (inline SVG shapes are drawn);
 - playing video and audio, and loading frames (`<iframe>`): they take their room, and a
   video shows its poster, but nothing plays and a frame stays empty.
 
@@ -134,7 +134,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
 - Multi-column layout: content split into balanced columns. (Done: a multicol container is a
   new formatting context, which keeps its last child's margin inside it; Wikipedia's article
   went from 54.9% to 96.3% of boxes, as everything after its reference list had moved 7 px.)
-- Tables: `rowspan`. Images: SVG, and failed images that keep their `width` and `height`.
+- Tables: `rowspan`. Images: SVG files, and failed images that keep their `width` and `height`.
+  (Done: inline SVG shapes, drawn and measured as Chromium does.)
   (Done: images kept in proportion by `min-`/`max-` sizes; `:nth-child()` and its family,
   which took sfpw from 90.9% to 96.1% of boxes, its hero overlays now on the right side.)
 - More sites in `tests/run_site_tests.py`, so progress is measured on what people visit.

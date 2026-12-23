@@ -1,0 +1,952 @@
+//! Inline SVG: the shapes in an `<svg>` (`path`, `rect`, `circle`, `ellipse`, `line`,
+//! `polyline` and `polygon`, inside `g`, `a` and nested `svg` groups), placed by the `viewBox`,
+//! `preserveAspectRatio` and `transform` attributes; measured as `getBoundingClientRect`
+//! measures them (the fill's tight box in the element's own coordinates, its corners mapped to
+//! the page; a group's is the union of its shapes'). `svg_paint` draws their fills and strokes.
+//!
+//! Numbers are fixed point with 16 fractional bits, page coordinates in 1/65536 pixels. Curves
+//! are cut into 16 lines each. Not done: arcs (`A`), drawn as a line to their end;
+//! `fill-rule: evenodd`; gradients and patterns (a `url(...)` paint draws nothing); dashes;
+//! miter and square joins and caps (strokes have round ones, or butt caps when asked);
+//! `text`, `use` and `image`; CSS `fill` and `stroke` (the attributes are read).
+
+use crate::{Doc, Span, style_of, visual_of};
+use css::cascade::Display;
+use css::syntax::Tok;
+
+/// One in fixed point.
+pub const ONE: i64 = 65536;
+/// Coordinates and coefficients are kept within ±2^40.
+const LIMIT: i64 = 1 << 40;
+/// The most segments a path keeps, and the most elements one `<svg>` visits.
+pub const MAX_SEGMENTS: usize = 65536;
+const MAX_ELEMENTS: usize = 4096;
+/// Lines each curve is cut into.
+const STEPS: i64 = 16;
+/// 0.5523 (a quarter circle's cubic control distance, per radius) in fixed point.
+const KAPPA: i64 = 36195;
+
+const POW10: [i64; 19] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+    10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
+    1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000,
+];
+
+pub fn lim(v: i64) -> i64 {
+    v.max(-LIMIT).min(LIMIT)
+}
+
+pub fn mul(a: i64, b: i64) -> i64 {
+    lim(a.saturating_mul(b) / ONE)
+}
+
+pub fn sum(a: i64, b: i64) -> i64 {
+    lim(a.saturating_add(b))
+}
+
+pub fn dif(a: i64, b: i64) -> i64 {
+    lim(a.saturating_sub(b))
+}
+
+/// An affine map: `(x, y)` goes to `(a x + c y + e, b x + d y + f)`.
+#[derive(Clone, Copy, Drop)]
+pub struct Matrix {
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+    pub e: i64,
+    pub f: i64,
+}
+
+pub const IDENTITY: Matrix = Matrix { a: ONE, b: 0, c: 0, d: ONE, e: 0, f: 0 };
+
+/// `n`, then `m`.
+pub fn then(m: Matrix, n: Matrix) -> Matrix {
+    Matrix {
+        a: sum(mul(m.a, n.a), mul(m.c, n.b)),
+        b: sum(mul(m.b, n.a), mul(m.d, n.b)),
+        c: sum(mul(m.a, n.c), mul(m.c, n.d)),
+        d: sum(mul(m.b, n.c), mul(m.d, n.d)),
+        e: sum(sum(mul(m.a, n.e), mul(m.c, n.f)), m.e),
+        f: sum(sum(mul(m.b, n.e), mul(m.d, n.f)), m.f),
+    }
+}
+
+pub fn map(m: Matrix, x: i64, y: i64) -> (i64, i64) {
+    (sum(sum(mul(m.a, x), mul(m.c, y)), m.e), sum(sum(mul(m.b, x), mul(m.d, y)), m.f))
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 12
+}
+
+/// Where the next token after `i` starts: past spaces and at most one comma.
+fn skip(s: &[u8], i: usize) -> usize {
+    let mut j = i;
+    let mut comma = false;
+    while j < s.len() {
+        let c = s[j];
+        if space(c) {
+            j += 1;
+        } else if c == b',' && !comma {
+            comma = true;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
+/// Whether `w` is at `s[j..]`.
+fn is_at(s: &[u8], j: usize, w: &[u8]) -> bool {
+    for t in 0..w.len() {
+        if s.get(j.saturating_add(t)) != w.get(t) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `w` is somewhere in `s`.
+fn has(s: &[u8], w: &[u8]) -> bool {
+    for j in 0..s.len() {
+        if is_at(s, j, w) {
+            return true;
+        }
+    }
+    false
+}
+
+fn digit(s: &[u8], j: usize) -> Option<i64> {
+    match s.get(j) {
+        Some(&c) if c >= b'0' && c <= b'9' => Some((c - b'0') as i64),
+        _ => None,
+    }
+}
+
+/// The number at `s[i..]` (after spaces and a comma) in fixed point, and where it ends.
+pub fn number(s: &[u8], i: usize) -> Option<(i64, usize)> {
+    let mut j = skip(s, i);
+    let mut neg = false;
+    if let Some(&c) = s.get(j) {
+        if c == b'-' || c == b'+' {
+            neg = c == b'-';
+            j += 1;
+        }
+    }
+    let mut m: i64 = 0;
+    let mut scale: i64 = 0;
+    let mut digits: usize = 0;
+    while j < s.len() {
+        let Some(v) = digit(s, j) else {
+            break
+        };
+        if m < 1_000_000_000_000 {
+            m = m.saturating_mul(10).saturating_add(v);
+        } else {
+            scale = scale.saturating_add(1);
+        }
+        digits = digits.saturating_add(1);
+        j += 1;
+    }
+    if j < s.len() && s[j] == b'.' {
+        j += 1;
+        while j < s.len() {
+            let Some(v) = digit(s, j) else {
+                break
+            };
+            if m < 1_000_000_000_000 {
+                m = m.saturating_mul(10).saturating_add(v);
+                scale = scale.saturating_sub(1);
+            }
+            digits = digits.saturating_add(1);
+            j += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if j < s.len() && (s[j] == b'e' || s[j] == b'E') {
+        let mut k = j + 1;
+        let mut eneg = false;
+        if let Some(&c) = s.get(k) {
+            if c == b'-' || c == b'+' {
+                eneg = c == b'-';
+                k += 1;
+            }
+        }
+        let mut e: i64 = 0;
+        let mut any = false;
+        while k < s.len() {
+            let Some(v) = digit(s, k) else {
+                break
+            };
+            if e < 1000 {
+                e = e.saturating_mul(10).saturating_add(v);
+            }
+            any = true;
+            k += 1;
+        }
+        if any {
+            j = k;
+            scale = if eneg { scale.saturating_sub(e) } else { scale.saturating_add(e) };
+        }
+    }
+    let v = m.saturating_mul(ONE);
+    let v = if scale >= 0 {
+        match POW10.get(scale.min(19) as usize) {
+            Some(&p) => lim(v.saturating_mul(p)),
+            None => LIMIT,
+        }
+    } else if scale < -18 {
+        0
+    } else {
+        match POW10.get((0i64.saturating_sub(scale)).max(0) as usize) {
+            Some(&p) if p > 0 => v.saturating_add(p / 2) / p,
+            _ => 0,
+        }
+    };
+    Some((if neg { 0i64.saturating_sub(lim(v)) } else { lim(v) }, j))
+}
+
+/// An arc's flag: one `0` or `1`.
+fn flag(s: &[u8], i: usize) -> Option<usize> {
+    let j = skip(s, i);
+    match s.get(j) {
+        Some(&c) if c == b'0' || c == b'1' => Some(j + 1),
+        _ => None,
+    }
+}
+
+/// `n` numbers from `s[i..]` (at most 6), and where they end.
+fn numbers(s: &[u8], i: usize, n: usize) -> Option<([i64; 6], usize)> {
+    let mut v: [i64; 6] = [0; 6];
+    let mut at = i;
+    for k in 0..n.min(6) {
+        let (x, next) = number(s, at)?;
+        v[k] = x;
+        at = next;
+    }
+    Some((v, at))
+}
+
+pub const MOVE: u8 = 0;
+pub const LINE: u8 = 1;
+pub const CUBIC: u8 = 2;
+pub const CLOSE: u8 = 3;
+
+/// A path segment: a move or a line to `(p[0], p[1])`, a cubic curve through controls
+/// `(p[0], p[1])` and `(p[2], p[3])` to `(p[4], p[5])`, or a close.
+#[derive(Clone, Copy, Drop)]
+pub struct Seg {
+    pub kind: u8,
+    pub p: [i64; 6],
+}
+
+fn to(kind: u8, x: i64, y: i64) -> Seg {
+    Seg { kind, p: [x, y, 0, 0, 0, 0] }
+}
+
+/// Two thirds of the way from `a` to `b`.
+fn two_thirds(a: i64, b: i64) -> i64 {
+    sum(a, dif(b, a).saturating_mul(2) / 3)
+}
+
+/// A path's `d`, as segments in its own coordinates. Reading stops at the first error, as the
+/// SVG specification says.
+pub fn path(s: &[u8]) -> Vec<Seg> {
+    let mut out: Vec<Seg> = Vec::new();
+    let mut i: usize = 0;
+    let mut cmd: u8 = 0;
+    let (mut x, mut y, mut sx, mut sy, mut qx, mut qy): (i64, i64, i64, i64, i64, i64) = (0, 0, 0, 0, 0, 0);
+    let mut last: u8 = 0;
+    while i < s.len() && out.len() < MAX_SEGMENTS {
+        let j = skip(s, i);
+        let Some(&c) = s.get(j) else {
+            break
+        };
+        let mut at = j;
+        if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') {
+            cmd = c;
+            at = j + 1;
+            if c == b'z' || c == b'Z' {
+                if last != b'Z' && last != 0 {
+                    out.push(to(CLOSE, sx, sy));
+                }
+                x = sx;
+                y = sy;
+                last = b'Z';
+                if at <= i {
+                    break;
+                }
+                i = at;
+                continue;
+            }
+        } else if cmd == 0 || cmd == b'z' || cmd == b'Z' {
+            break;
+        }
+        let rel = cmd >= b'a';
+        let up = if rel { cmd - 32 } else { cmd };
+        let (bx, by) = if rel { (x, y) } else { (0, 0) };
+        let end: usize = if up == b'M' || up == b'L' || up == b'T' {
+            let Some((v, e)) = numbers(s, at, 2) else {
+                break
+            };
+            let (nx, ny) = (sum(bx, v[0]), sum(by, v[1]));
+            if up == b'T' {
+                let (cx, cy) = if last == b'Q' || last == b'T' { (dif(x.saturating_mul(2), qx), dif(y.saturating_mul(2), qy)) } else { (x, y) };
+                out.push(Seg { kind: CUBIC, p: [two_thirds(x, cx), two_thirds(y, cy), two_thirds(nx, cx), two_thirds(ny, cy), nx, ny] });
+                qx = cx;
+                qy = cy;
+            } else {
+                out.push(to(if up == b'M' { MOVE } else { LINE }, nx, ny));
+            }
+            if up == b'M' {
+                sx = nx;
+                sy = ny;
+                cmd = if rel { b'l' } else { b'L' };
+            }
+            x = nx;
+            y = ny;
+            e
+        } else if up == b'H' || up == b'V' {
+            let Some((v, e)) = number(s, at) else {
+                break
+            };
+            if up == b'H' {
+                x = sum(bx, v);
+            } else {
+                y = sum(by, v);
+            }
+            out.push(to(LINE, x, y));
+            e
+        } else if up == b'C' || up == b'S' || up == b'Q' {
+            let count = if up == b'C' { 6 } else { 4 };
+            let Some((v, e)) = numbers(s, at, count) else {
+                break
+            };
+            let p = if up == b'C' {
+                [sum(bx, v[0]), sum(by, v[1]), sum(bx, v[2]), sum(by, v[3]), sum(bx, v[4]), sum(by, v[5])]
+            } else if up == b'S' {
+                let (cx, cy) = if last == b'C' || last == b'S' { (dif(x.saturating_mul(2), qx), dif(y.saturating_mul(2), qy)) } else { (x, y) };
+                [cx, cy, sum(bx, v[0]), sum(by, v[1]), sum(bx, v[2]), sum(by, v[3])]
+            } else {
+                let (cx, cy) = (sum(bx, v[0]), sum(by, v[1]));
+                let (nx, ny) = (sum(bx, v[2]), sum(by, v[3]));
+                [two_thirds(x, cx), two_thirds(y, cy), two_thirds(nx, cx), two_thirds(ny, cy), nx, ny]
+            };
+            if up == b'Q' {
+                qx = sum(bx, v[0]);
+                qy = sum(by, v[1]);
+            } else {
+                qx = p[2];
+                qy = p[3];
+            }
+            out.push(Seg { kind: CUBIC, p });
+            x = p[4];
+            y = p[5];
+            e
+        } else if up == b'A' {
+            // The radii and rotation, two flags, then the end: drawn as a line to the end.
+            let Some((_, e1)) = numbers(s, at, 3) else {
+                break
+            };
+            let Some(e2) = flag(s, e1) else {
+                break
+            };
+            let Some(e3) = flag(s, e2) else {
+                break
+            };
+            let Some((v, e)) = numbers(s, e3, 2) else {
+                break
+            };
+            x = sum(bx, v[0]);
+            y = sum(by, v[1]);
+            out.push(to(LINE, x, y));
+            e
+        } else {
+            break;
+        };
+        last = up;
+        if end <= i {
+            break;
+        }
+        i = end;
+    }
+    out
+}
+
+fn attr_num(d: &Doc, n: usize, name: &[u8]) -> i64 {
+    match d.dom.attribute(n, name) {
+        Some(v) => match number(v, 0) {
+            Some((x, _)) => x,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
+/// An ellipse as four cubic quarters.
+fn ellipse(cx: i64, cy: i64, rx: i64, ry: i64) -> Vec<Seg> {
+    let kx = mul(rx, KAPPA);
+    let ky = mul(ry, KAPPA);
+    let (l, r, t, b) = (dif(cx, rx), sum(cx, rx), dif(cy, ry), sum(cy, ry));
+    let mut out: Vec<Seg> = Vec::new();
+    out.push(to(MOVE, r, cy));
+    out.push(Seg { kind: CUBIC, p: [r, sum(cy, ky), sum(cx, kx), b, cx, b] });
+    out.push(Seg { kind: CUBIC, p: [dif(cx, kx), b, l, sum(cy, ky), l, cy] });
+    out.push(Seg { kind: CUBIC, p: [l, dif(cy, ky), dif(cx, kx), t, cx, t] });
+    out.push(Seg { kind: CUBIC, p: [sum(cx, kx), t, r, dif(cy, ky), r, cy] });
+    out.push(to(CLOSE, r, cy));
+    out
+}
+
+/// A `points` list as a polyline, closed for a polygon.
+fn points(s: &[u8], closed: bool) -> Vec<Seg> {
+    let mut out: Vec<Seg> = Vec::new();
+    let mut at: usize = 0;
+    while at < s.len() && out.len() < MAX_SEGMENTS {
+        let Some((v, e)) = numbers(s, at, 2) else {
+            break
+        };
+        out.push(to(if out.len() == 0 { MOVE } else { LINE }, v[0], v[1]));
+        if e <= at {
+            break;
+        }
+        at = e;
+    }
+    if closed && out.len() > 0 {
+        out.push(to(CLOSE, 0, 0));
+    }
+    out
+}
+
+/// The outline of shape element `n` named `name`, in its own coordinates; None if it isn't a
+/// shape or has nothing to draw.
+fn shape(d: &Doc, n: usize, name: &[u8]) -> Option<Vec<Seg>> {
+    let segs = if name == b"path" {
+        path(d.dom.attribute(n, b"d")?)
+    } else if name == b"rect" {
+        let (x, y, w, h) = (attr_num(d, n, b"x"), attr_num(d, n, b"y"), attr_num(d, n, b"width"), attr_num(d, n, b"height"));
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let mut v: Vec<Seg> = Vec::new();
+        v.push(to(MOVE, x, y));
+        v.push(to(LINE, sum(x, w), y));
+        v.push(to(LINE, sum(x, w), sum(y, h)));
+        v.push(to(LINE, x, sum(y, h)));
+        v.push(to(CLOSE, x, y));
+        v
+    } else if name == b"circle" {
+        let r = attr_num(d, n, b"r");
+        if r <= 0 {
+            return None;
+        }
+        ellipse(attr_num(d, n, b"cx"), attr_num(d, n, b"cy"), r, r)
+    } else if name == b"ellipse" {
+        let (rx, ry) = (attr_num(d, n, b"rx"), attr_num(d, n, b"ry"));
+        if rx <= 0 || ry <= 0 {
+            return None;
+        }
+        ellipse(attr_num(d, n, b"cx"), attr_num(d, n, b"cy"), rx, ry)
+    } else if name == b"line" {
+        let mut v: Vec<Seg> = Vec::new();
+        v.push(to(MOVE, attr_num(d, n, b"x1"), attr_num(d, n, b"y1")));
+        v.push(to(LINE, attr_num(d, n, b"x2"), attr_num(d, n, b"y2")));
+        v
+    } else if name == b"polyline" || name == b"polygon" {
+        points(d.dom.attribute(n, b"points")?, name == b"polygon")
+    } else {
+        return None;
+    };
+    if segs.len() == 0 { None } else { Some(segs) }
+}
+
+/// Point `k` of `STEPS` along a cubic from `(x0, y0)`.
+fn bezier(x0: i64, y0: i64, p: &[i64; 6], k: i64) -> (i64, i64) {
+    let k = k.max(0).min(STEPS);
+    let u = STEPS - k;
+    let (w0, w1, w2, w3) = (u * u * u, 3 * u * u * k, 3 * u * k * k, k * k * k);
+    let at = |a: i64, b: i64, c: i64, e: i64| {
+        lim(a.saturating_mul(w0).saturating_add(b.saturating_mul(w1)).saturating_add(c.saturating_mul(w2)).saturating_add(e.saturating_mul(w3)) / (STEPS * STEPS * STEPS))
+    };
+    (at(x0, p[0], p[2], p[4]), at(y0, p[1], p[3], p[5]))
+}
+
+/// The segments mapped by `m` and cut into lines: one list of points per subpath, and whether
+/// it is closed.
+pub fn flatten(segs: &[Seg], m: Matrix) -> Vec<(Vec<(i64, i64)>, bool)> {
+    let mut out: Vec<(Vec<(i64, i64)>, bool)> = Vec::new();
+    let mut cur: Vec<(i64, i64)> = Vec::new();
+    let (mut x, mut y): (i64, i64) = (0, 0);
+    let (mut sx, mut sy): (i64, i64) = (0, 0);
+    for k in 0..segs.len() {
+        let Some(s) = segs.get(k) else {
+            continue
+        };
+        if s.kind == MOVE {
+            if cur.len() > 0 {
+                out.push((cur.clone(), false));
+                cur = Vec::new();
+            }
+            x = s.p[0];
+            y = s.p[1];
+            sx = x;
+            sy = y;
+            cur.push(map(m, x, y));
+        } else if s.kind == CLOSE {
+            if cur.len() > 0 {
+                out.push((cur.clone(), true));
+                cur = Vec::new();
+            }
+            x = sx;
+            y = sy;
+        } else {
+            if cur.len() == 0 {
+                sx = x;
+                sy = y;
+                cur.push(map(m, x, y));
+            }
+            if s.kind == LINE {
+                x = s.p[0];
+                y = s.p[1];
+                cur.push(map(m, x, y));
+            } else {
+                // The controls mapped, then the curve cut: a map keeps a cubic a cubic.
+                let (ax, ay) = map(m, x, y);
+                let (c1x, c1y) = map(m, s.p[0], s.p[1]);
+                let (c2x, c2y) = map(m, s.p[2], s.p[3]);
+                let (ex, ey) = map(m, s.p[4], s.p[5]);
+                let q = [c1x, c1y, c2x, c2y, ex, ey];
+                for t in 1..STEPS + 1 {
+                    cur.push(bezier(ax, ay, &q, t));
+                }
+                x = s.p[4];
+                y = s.p[5];
+            }
+        }
+    }
+    if cur.len() > 0 {
+        out.push((cur, false));
+    }
+    out
+}
+
+/// The box around the points: left, top, right, bottom.
+fn bounds(parts: &[(Vec<(i64, i64)>, bool)]) -> Option<(i64, i64, i64, i64)> {
+    let mut r: Option<(i64, i64, i64, i64)> = None;
+    for k in 0..parts.len() {
+        let Some(part) = parts.get(k) else {
+            continue
+        };
+        for j in 0..part.0.len() {
+            let Some(&(x, y)) = part.0.get(j) else {
+                continue
+            };
+            r = Some(match r {
+                Some((l, t, rr, b)) => (l.min(x), t.min(y), rr.max(x), b.max(y)),
+                None => (x, y, x, y),
+            });
+        }
+    }
+    r
+}
+
+/// The box around rectangle `r` mapped by `m`.
+fn mapped(m: Matrix, r: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+    let (l, t, rr, b) = r;
+    let corners = [map(m, l, t), map(m, rr, t), map(m, rr, b), map(m, l, b)];
+    let (mut x0, mut y0) = corners[0];
+    let (mut x1, mut y1) = corners[0];
+    for k in 0..4 {
+        let (x, y) = corners[k];
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    (x0, y0, x1, y1)
+}
+
+/// The integer square root of `v` (0 for negative `v`).
+pub fn isqrt(v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    let mut r: i64 = 0;
+    for k in 0..32 {
+        let bit: i64 = 1 << (31 - k);
+        let c = r.saturating_add(bit);
+        if c <= 3_037_000_499 && c.saturating_mul(c) <= v {
+            r = c;
+        }
+    }
+    r
+}
+
+/// `sin` and `cos` of `x` radians (30 fractional bits, 0 to π/4), with 30 fractional bits,
+/// by their Taylor series to the eighth power.
+fn taylor(x: i64) -> (i64, i64) {
+    let x = x.max(0).min(843_314_857);
+    let f = |p: i64, q: i64| p.saturating_mul(q) >> 30;
+    let x2 = f(x, x);
+    let x3 = f(x2, x);
+    let x4 = f(x2, x2);
+    let x5 = f(x4, x);
+    let x6 = f(x4, x2);
+    let x7 = f(x6, x);
+    let x8 = f(x4, x4);
+    let s = x - x3 / 6 + x5 / 120 - x7 / 5040;
+    let c = (1i64 << 30) - x2 / 2 + x4 / 24 - x6 / 720 + x8 / 40320;
+    (s, c)
+}
+
+/// `sin` and `cos` of `deg` degrees (fixed point), in fixed point.
+fn sin_cos(deg: i64) -> (i64, i64) {
+    let full = 360 * ONE;
+    let a = lim(deg) % full;
+    let a = if a < 0 { a + full } else { a };
+    let quarter = a / (90 * ONE);
+    let r = a % (90 * ONE);
+    // An angle of at most 45° in radians, with 30 fractional bits (π/2 is 1,686,629,713).
+    let rad = |t: i64| t.max(0).min(45 * ONE) * 1_686_629_713 / (90 * ONE);
+    let (s, c) = if r <= 45 * ONE {
+        taylor(rad(r))
+    } else {
+        let (s2, c2) = taylor(rad(90 * ONE - r));
+        (c2, s2)
+    };
+    let (s, c) = (s >> 14, c >> 14);
+    if quarter == 0 {
+        (s, c)
+    } else if quarter == 1 {
+        (c, -s)
+    } else if quarter == 2 {
+        (-s, -c)
+    } else {
+        (-c, s)
+    }
+}
+
+/// A `transform` attribute's functions, composed.
+pub fn transform(s: &[u8]) -> Matrix {
+    let mut m = IDENTITY;
+    let mut i: usize = 0;
+    let mut count: usize = 0;
+    while i < s.len() && count < 64 {
+        count += 1;
+        let j = skip(s, i);
+        // The function's name, then `(`.
+        let mut k = j;
+        while k < s.len() && ((s[k] >= b'a' && s[k] <= b'z') || (s[k] >= b'A' && s[k] <= b'Z')) {
+            k += 1;
+        }
+        if k == j {
+            break;
+        }
+        let named = |w: &[u8]| k.saturating_sub(j) == w.len() && is_at(s, j, w);
+        let open = skip(s, k);
+        if s.get(open) != Some(&b'(') {
+            break;
+        }
+        let mut v: Vec<i64> = Vec::new();
+        let mut at = open + 1;
+        while v.len() < 6 {
+            match number(s, at) {
+                Some((x, e)) => {
+                    v.push(x);
+                    at = e;
+                }
+                None => break,
+            }
+        }
+        let close = skip(s, at);
+        if s.get(close) != Some(&b')') {
+            break;
+        }
+        let arg = |i: usize| match v.get(i) {
+            Some(&x) => x,
+            None => 0,
+        };
+        let n = if named(b"matrix") && v.len() == 6 {
+            Matrix { a: arg(0), b: arg(1), c: arg(2), d: arg(3), e: arg(4), f: arg(5) }
+        } else if named(b"translate") && (v.len() == 1 || v.len() == 2) {
+            Matrix { e: arg(0), f: arg(1), ..IDENTITY }
+        } else if named(b"scale") && (v.len() == 1 || v.len() == 2) {
+            Matrix { a: arg(0), d: if v.len() == 2 { arg(1) } else { arg(0) }, ..IDENTITY }
+        } else if named(b"rotate") && (v.len() == 1 || v.len() == 3) {
+            let (sn, cs) = sin_cos(arg(0));
+            let r = Matrix { a: cs, b: sn, c: 0i64.saturating_sub(sn), d: cs, e: 0, f: 0 };
+            if v.len() == 3 {
+                let (cx, cy) = (arg(1), arg(2));
+                then(Matrix { e: cx, f: cy, ..IDENTITY }, then(r, Matrix { e: 0i64.saturating_sub(cx), f: 0i64.saturating_sub(cy), ..IDENTITY }))
+            } else {
+                r
+            }
+        } else if (named(b"skewX") || named(b"skewY")) && v.len() == 1 {
+            let (sn, cs) = sin_cos(arg(0));
+            let t = if cs > 0 || cs < -1 { lim(sn.saturating_mul(ONE) / cs) } else { LIMIT };
+            if named(b"skewX") { Matrix { c: t, ..IDENTITY } } else { Matrix { b: t, ..IDENTITY } }
+        } else {
+            break;
+        };
+        m = then(m, n);
+        if close + 1 <= i {
+            break;
+        }
+        i = close + 1;
+    }
+    m
+}
+
+/// The map from an `<svg>`'s coordinates to the page, for its content box `area` (in 1/64
+/// pixels): its `viewBox` scaled and aligned by `preserveAspectRatio`.
+pub fn viewport(d: &Doc, n: usize, area: (i64, i64, i64, i64)) -> Matrix {
+    let (x, y, w, h) = area;
+    let (x, y, w, h) = (lim(x.saturating_mul(1024)), lim(y.saturating_mul(1024)), lim(w.saturating_mul(1024)), lim(h.saturating_mul(1024)));
+    let here = Matrix { e: x, f: y, ..IDENTITY };
+    let Some(vb) = d.dom.attribute(n, b"viewBox") else {
+        return here
+    };
+    let Some((v, _)) = numbers(vb, 0, 4) else {
+        return here
+    };
+    let (mx, my, vw, vh) = (v[0], v[1], v[2], v[3]);
+    if vw <= 0 || vh <= 0 {
+        return here;
+    }
+    let sx = lim(w.saturating_mul(ONE) / vw);
+    let sy = lim(h.saturating_mul(ONE) / vh);
+    let par = match d.dom.attribute(n, b"preserveAspectRatio") {
+        Some(p) => p,
+        None => b"xMidYMid meet".as_slice(),
+    };
+    let has = |word: &[u8]| has(par, word);
+    if has(b"none") {
+        return Matrix { a: sx, b: 0, c: 0, d: sy, e: dif(x, mul(mx, sx)), f: dif(y, mul(my, sy)) };
+    }
+    let s = if has(b"slice") { sx.max(sy) } else { sx.min(sy) };
+    let ax = if has(b"xMin") { 0 } else if has(b"xMax") { 2 } else { 1 };
+    let ay = if has(b"YMin") { 0 } else if has(b"YMax") { 2 } else { 1 };
+    let ex = dif(w, mul(vw, s)).saturating_mul(ax) / 2;
+    let ey = dif(h, mul(vh, s)).saturating_mul(ay) / 2;
+    Matrix { a: s, b: 0, c: 0, d: s, e: dif(sum(x, ex), mul(mx, s)), f: dif(sum(y, ey), mul(my, s)) }
+}
+
+/// What an element paints with, inherited down the tree: the fill and stroke colors (none, or
+/// ARGB), the stroke's width, and whether its ends are round.
+#[derive(Clone, Copy, Drop)]
+struct Paint {
+    fill: Option<u32>,
+    stroke: Option<u32>,
+    width: i64,
+    round: bool,
+    opacity: i64,
+}
+
+fn color_attr(d: &Doc, n: usize, v: &[u8], was: Option<u32>) -> Option<u32> {
+    let toks = css::syntax::tokenize(v);
+    let mut t: Vec<Tok> = Vec::new();
+    for k in 0..toks.len() {
+        let Some(tok) = toks.get(k) else {
+            continue
+        };
+        match tok {
+            Tok::Whitespace => {}
+            _ => t.push(tok.clone()),
+        }
+    }
+    if t.len() == 1 {
+        if let Some(Tok::Ident(w)) = t.get(0) {
+            if w.as_slice() == b"none" {
+                return None;
+            }
+        }
+        if let Some(Tok::Function(_)) = t.get(0) {
+            return None;
+        }
+    }
+    if let Some(Tok::Url(_)) = t.get(0) {
+        return None;
+    }
+    match visual::values::color(t.as_slice()) {
+        Some(visual::values::Spec::Color(c)) => Some(c),
+        Some(visual::values::Spec::CurrentColor) => Some(visual_of(d, n).color),
+        _ => was,
+    }
+}
+
+fn unit_attr(d: &Doc, n: usize, name: &[u8]) -> Option<i64> {
+    let (v, _) = number(d.dom.attribute(n, name)?, 0)?;
+    Some(v.max(0).min(ONE))
+}
+
+/// Color `c` with its alpha scaled by `a` (fixed point, 0 to 1).
+fn fade(c: Option<u32>, a: i64) -> Option<u32> {
+    let Some(c) = c else {
+        return None
+    };
+    let a = a.max(0).min(ONE);
+    let k = (((c >> 24) & 255) as i64).saturating_mul(a) / ONE;
+    let k = k.max(0).min(255) as u32;
+    Some((c & 0xffffff) | (k << 24))
+}
+
+/// `p` with element `n`'s own paint attributes.
+fn paint_of(d: &Doc, n: usize, p: Paint) -> Paint {
+    let mut q = p;
+    if let Some(v) = d.dom.attribute(n, b"fill") {
+        q.fill = color_attr(d, n, v, p.fill);
+    }
+    if let Some(v) = d.dom.attribute(n, b"stroke") {
+        q.stroke = color_attr(d, n, v, p.stroke);
+    }
+    if let Some(v) = d.dom.attribute(n, b"stroke-width") {
+        if let Some((w, _)) = number(v, 0) {
+            if w >= 0 {
+                q.width = w;
+            }
+        }
+    }
+    if let Some(v) = d.dom.attribute(n, b"stroke-linecap") {
+        q.round = v == b"round";
+    }
+    if let Some(a) = unit_attr(d, n, b"fill-opacity") {
+        q.fill = fade(q.fill, a);
+    }
+    if let Some(a) = unit_attr(d, n, b"stroke-opacity") {
+        q.stroke = fade(q.stroke, a);
+    }
+    if let Some(a) = unit_attr(d, n, b"opacity") {
+        q.opacity = mul(q.opacity, a);
+    }
+    q
+}
+
+/// A shape to draw: its element, its outline on the page, how it is painted and its scale.
+#[derive(Clone, Drop)]
+pub struct Drawn {
+    pub node: usize,
+    pub parts: Vec<(Vec<(i64, i64)>, bool)>,
+    pub fill: Option<u32>,
+    pub stroke: Option<u32>,
+    /// The stroke's half width on the page, in 1/65536 pixels.
+    pub half: i64,
+    pub round: bool,
+    /// The element's box on the page (left, top, right, bottom).
+    pub rect: (i64, i64, i64, i64),
+}
+
+fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
+    let e = d.dom.element(n)?;
+    if e.ns != html::Ns::Svg {
+        return None;
+    }
+    Some(e.name.clone())
+}
+
+/// The shapes of `<svg>` `root` laid out in content box `area`, in the order they are drawn.
+pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
+    let mut out: Vec<Drawn> = Vec::new();
+    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, round: false, opacity: ONE };
+    let top = viewport(d, root, area);
+    let mut stack: Vec<(usize, Matrix, Paint)> = Vec::new();
+    let first = paint_of(d, root, base);
+    let kids = d.dom.children(root);
+    for k in 0..kids.len() {
+        if let Some(&c) = kids.get(kids.len() - 1 - k) {
+            stack.push((c, top, first));
+        }
+    }
+    let mut visited: usize = 0;
+    while visited < MAX_ELEMENTS {
+        visited += 1;
+        let Some((n, m, p)) = stack.pop() else {
+            break
+        };
+        let Some(name) = name_of(d, n) else {
+            continue
+        };
+        if style_of(d, n).display == Display::None {
+            continue;
+        }
+        let m = match d.dom.attribute(n, b"transform") {
+            Some(t) => then(m, transform(t)),
+            None => m,
+        };
+        let p = paint_of(d, n, p);
+        let name = name.as_slice();
+        if name == b"g" || name == b"a" || name == b"svg" || name == b"switch" {
+            let kids = d.dom.children(n);
+            for k in 0..kids.len() {
+                if let Some(&c) = kids.get(kids.len() - 1 - k) {
+                    stack.push((c, m, p));
+                }
+            }
+            continue;
+        }
+        let Some(segs) = shape(d, n, name) else {
+            continue
+        };
+        let Some(own) = bounds(flatten(segs.as_slice(), IDENTITY).as_slice()) else {
+            continue
+        };
+        let det = dif(mul(m.a, m.d), mul(m.b, m.c));
+        let size = if det < 0 { 0i64.saturating_sub(det) } else { det };
+        let scale = isqrt(size.min(LIMIT).saturating_mul(ONE));
+        out.push(Drawn {
+            node: n,
+            parts: flatten(segs.as_slice(), m),
+            fill: fade(p.fill, p.opacity),
+            stroke: fade(p.stroke, p.opacity),
+            half: mul(p.width, scale) / 2,
+            round: p.round,
+            rect: mapped(m, own),
+        });
+    }
+    out
+}
+
+/// The boxes of `<svg>` `root`'s shapes and groups (in 1/64 pixels).
+pub fn boxes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Span> {
+    let drawn = shapes(d, root, area);
+    let mut out: Vec<Span> = Vec::new();
+    for i in 0..drawn.len() {
+        let Some(s) = drawn.get(i) else {
+            continue
+        };
+        // The shape's, then each group's around it up to the `<svg>`.
+        let mut n = s.node;
+        let mut steps: usize = 0;
+        while steps < 64 {
+            steps += 1;
+            let (l, t, r, b) = s.rect;
+            let (l, t, r, b) = (l / 1024, t / 1024, r / 1024, b / 1024);
+            let mut found = false;
+            for k in 0..out.len() {
+                if let Some(o) = out.get_mut(k) {
+                    if o.node == n {
+                        let (x0, y0) = (o.x.min(l), o.y.min(t));
+                        let (x1, y1) = (o.x.saturating_add(o.w).max(r), o.y.saturating_add(o.h).max(b));
+                        o.x = x0;
+                        o.y = y0;
+                        o.w = x1.saturating_sub(x0);
+                        o.h = y1.saturating_sub(y0);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                out.push(Span { node: n, x: l, y: t, w: r.saturating_sub(l), h: b.saturating_sub(t), first: true, last: true });
+            }
+            match d.dom.parent(n) {
+                Some(q) if q != root => n = q,
+                _ => break,
+            }
+        }
+    }
+    out
+}

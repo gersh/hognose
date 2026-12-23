@@ -36,6 +36,11 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **Inline SVG is drawn.** The shapes in an `<svg>` (`path`, `rect`, `circle`, `ellipse`,
+  `line`, `polyline`, `polygon`, in groups) are placed by `viewBox`, `preserveAspectRatio` and
+  `transform`, filled and stroked with the presentation attributes (`fill`, `stroke`,
+  `stroke-width`, round caps, opacities, `currentColor`), and hit-tested as Chromium does. Each
+  shape's box is what `getBoundingClientRect` gives. Arcs are drawn as straight lines for now.
 - **`letter-spacing`, `word-spacing` and small capitals.** Spacing in lengths (negative too),
   and `font-variant: small-caps` (and `font-variant-caps`, and in the `font` shorthand)
   synthesized as Chromium does for fonts without small capitals. Wikipedia's `v · t · e`
