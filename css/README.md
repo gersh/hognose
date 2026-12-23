@@ -21,7 +21,8 @@ below check that. There are no assumptions: nothing is `assume`d, admitted or tr
 | `display` | `display` (flex and grid become `block`; inline-flex and inline-grid become `inline-block`) |
 | `visible` | `visibility` |
 | `white_space` | `white-space` |
-| `list_style` | `list-style-type`, `list-style` |
+| `list_style` | `list-style-type`, `list-style` (also `disclosure-closed` and `disclosure-open`) |
+| `inside` | `list-style-position`, `list-style` |
 | `bold` | `font-weight`, `font` (≥ 600, `bold` or `bolder`) |
 | `italic` | `font-style`, `font` |
 | `underline`, `strike` | `text-decoration-line`, `text-decoration`, propagated from ancestors |

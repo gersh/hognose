@@ -252,11 +252,13 @@ struct Builder<'a, 'b> {
     boxes: Vec<Box>,
     ifcs: Vec<Ifc>,
     work: Vec<Work>,
+    /// Inside list markers, each with the box whose first line it starts.
+    inside: Vec<(usize, Frag)>,
 }
 
 pub fn build(d: &Doc, root: usize, adv: &mut Advances) -> (Vec<Box>, Vec<Ifc>) {
     let order = preorder(d, root);
-    let mut st = Builder { d, blocky: blocky(d, order.as_slice()), boxes: Vec::new(), ifcs: Vec::new(), work: Vec::new() };
+    let mut st = Builder { d, blocky: blocky(d, order.as_slice()), boxes: Vec::new(), ifcs: Vec::new(), work: Vec::new(), inside: Vec::new() };
     st.boxes.push(new_box(Kind::Root, root, 0));
     if style_of(d, root).display == Display::None || d.dom.element(root).is_none() {
         return (st.boxes, st.ifcs);
@@ -323,15 +325,30 @@ fn content(st: &mut Builder, adv: &mut Advances, w: Work) {
         st.ifcs.push(ifc);
         return;
     }
+    // An inside marker goes on the line of what comes before the first block, or on a line
+    // of its own before it.
+    let mut lead = take_inside(st, w.b);
     let mut run: Option<usize> = None;
     let mut i = w.from;
     while i < to {
         let c = child(st.d, w.node, i);
         let l = level(st.d, st.blocky.as_slice(), c);
         if block_level(l) {
-            if let Some(s) = run {
-                anonymous(st, w.b, w.node, s, i);
-                run = None;
+            let first = match run {
+                Some(s) => anonymous(st, w.b, w.node, s, i),
+                None => None,
+            };
+            run = None;
+            if let Some(m) = lead {
+                match first {
+                    Some(a) => st.inside.push((a, m)),
+                    None => {
+                        let a = push_box(&mut st.boxes, Kind::Anonymous, w.node, w.b);
+                        st.inside.push((a, m));
+                        st.work.push(Work { b: a, node: w.node, from: i, to: i });
+                    }
+                }
+                lead = None;
             }
             block_box(st, w.b, c, l);
         } else if l != Level::Hidden && run.is_none() {
@@ -340,15 +357,28 @@ fn content(st: &mut Builder, adv: &mut Advances, w: Work) {
         i += 1;
     }
     if let Some(s) = run {
-        anonymous(st, w.b, w.node, s, to);
+        let _ = anonymous(st, w.b, w.node, s, to);
     }
 }
 
-fn anonymous(st: &mut Builder, parent: usize, node: usize, from: usize, to: usize) {
+/// The inside marker that starts box `b`'s first line, taken from the builder's list.
+fn take_inside(st: &mut Builder, b: usize) -> Option<Frag> {
+    let n = st.inside.len();
+    for k in 0..n {
+        if st.inside[k].0 == b {
+            let (_, m) = st.inside.remove(k);
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// The anonymous box for children `from..to` of `node`, if they show anything on a line.
+fn anonymous(st: &mut Builder, parent: usize, node: usize, from: usize, to: usize) -> Option<usize> {
     if has_inline_content(st, node, from, to) {
         let a = push_box(&mut st.boxes, Kind::Anonymous, node, parent);
         st.work.push(Work { b: a, node, from, to });
-        return;
+        return Some(a);
     }
     // Floats with nothing on a line beside them are blocks among blocks.
     let mut i = from;
@@ -359,6 +389,7 @@ fn anonymous(st: &mut Builder, parent: usize, node: usize, from: usize, to: usiz
         }
         i += 1;
     }
+    None
 }
 
 /// The box of floated element `c`, a child of box `parent`.
@@ -397,7 +428,7 @@ fn flex_items(st: &mut Builder, w: Work, to: usize) {
             // Out of the flow, not an item.
             if let Some(s) = run {
                 let at = st.boxes.len();
-                anonymous(st, w.b, w.node, s, i);
+                let _ = anonymous(st, w.b, w.node, s, i);
                 mark_item(st, at);
                 run = None;
             }
@@ -405,7 +436,7 @@ fn flex_items(st: &mut Builder, w: Work, to: usize) {
         } else if l != Level::Hidden && l != Level::Break {
             if let Some(s) = run {
                 let at = st.boxes.len();
-                anonymous(st, w.b, w.node, s, i);
+                let _ = anonymous(st, w.b, w.node, s, i);
                 mark_item(st, at);
                 run = None;
             }
@@ -422,7 +453,7 @@ fn flex_items(st: &mut Builder, w: Work, to: usize) {
     }
     if let Some(s) = run {
         let at = st.boxes.len();
-        anonymous(st, w.b, w.node, s, to);
+        let _ = anonymous(st, w.b, w.node, s, to);
         mark_item(st, at);
     }
 }
@@ -452,7 +483,11 @@ fn block_box(st: &mut Builder, parent: usize, c: usize, l: Level) {
     }
     let s = style_of(st.d, c);
     if s.display == Display::ListItem && b < st.boxes.len() {
-        if let Some(m) = marker(st.d, c, s.list_style) {
+        if s.inside {
+            if let Some(m) = inside_marker(st.d, c, s.list_style) {
+                st.inside.push((b, m));
+            }
+        } else if let Some(m) = marker(st.d, c, s.list_style) {
             st.boxes[b].marker = Some(m);
         }
     }
@@ -655,6 +690,29 @@ fn push_alpha(out: &mut Vec<u8>, n: usize, upper: bool) {
     }
 }
 
+/// An inside marker of list item `li`: a word as wide as Chromium makes it. A number's is its
+/// text; a disc, circle or square is drawn `(ascent * 2/3 + 1)/2 + 2` px wide, with a margin of
+/// -1 px before it and 1em after it; a disclosure triangle 0.66em wide with 0.4em after it, each
+/// cut to 1/64 px (Chromium's `ListMarker::WidthOfSymbol` and `InlineMarginsForInside`).
+fn inside_marker(d: &Doc, li: usize, style: ListStyle) -> Option<Frag> {
+    let m = marker(d, li, style)?;
+    let v = visual_of(d, li);
+    let f = face_of(d, li);
+    let size = v.font_size.max(0).min(1 << 30);
+    let symbol = style == ListStyle::Disc || style == ListStyle::Circle || style == ListStyle::Square;
+    let disclosure = style == ListStyle::DisclosureClosed || style == ListStyle::DisclosureOpen;
+    let w = if symbol {
+        let a = crate::text::metrics(d.fonts, f, size).0.max(0).min(1 << 30) / 64;
+        ((a * 2 / 3 + 1) / 2 + 1) * 64 + size
+    } else if disclosure {
+        size * 66 / 100 + size * 4 / 10
+    } else {
+        let fine = crate::text::width_fine(d.fonts, f, size, m.as_slice()).max(0).min(1 << 50);
+        fine / crate::text::FINE + if fine % crate::text::FINE > 0 { 1 } else { 0 }
+    };
+    Some(piece(FragKind::Word, li, m, w, f, size, v.color))
+}
+
 /// A list item's marker, with the space after it.
 fn marker(d: &Doc, li: usize, style: ListStyle) -> Option<Vec<u8>> {
     let mut m: Vec<u8> = Vec::new();
@@ -663,6 +721,8 @@ fn marker(d: &Doc, li: usize, style: ListStyle) -> Option<Vec<u8>> {
         ListStyle::Disc => m.extend_from_slice("\u{2022} ".as_bytes()),
         ListStyle::Circle => m.extend_from_slice("\u{25e6} ".as_bytes()),
         ListStyle::Square => m.extend_from_slice("\u{25aa} ".as_bytes()),
+        ListStyle::DisclosureClosed => m.extend_from_slice("\u{25b8} ".as_bytes()),
+        ListStyle::DisclosureOpen => m.extend_from_slice("\u{25be} ".as_bytes()),
         _ => {
             // The item's number: the list's start, counting the items before it, from the last
             // with a value.
@@ -738,6 +798,9 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from
         p.space = false;
         pieces_of(d, adv, &mut p, node, alt);
         return Ifc { owner, frags: p.frags, lines: Vec::new() };
+    }
+    if let Some(m) = take_inside(st, owner) {
+        p.frags.push(m);
     }
     // Elements open, with the next child to visit and the end of their children.
     let mut stack: Vec<(usize, usize, usize, bool, i64)> = Vec::new();

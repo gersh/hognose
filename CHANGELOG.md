@@ -26,6 +26,9 @@ new; the README has what is verified and how it is tested.
 - **Collapsed table borders.** `border-collapse: collapse` shares borders between a table and
   its cells, half each, with no spacing; Wikipedia's tables are drawn with single lines and the
   right size. Wikipedia's article 29.3% -> 42.6% of boxes.
+- **Inside list markers and `<summary>` triangles**: `list-style-position: inside` puts the
+  marker on the item's first line, as wide as Chromium makes it, and a `<details>`'s summary
+  shows ▸ or ▾ before its text. `<summary>` is no longer bold (Chromium's isn't).
 - **Fieldset legends** sit in the fieldset's top border, which breaks behind them, and
   `groove` and `ridge` borders are drawn in two shaded halves as Chromium draws them, so a
   fieldset has all four sides (its right and bottom ones were white on white).

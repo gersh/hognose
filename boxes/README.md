@@ -39,7 +39,12 @@ control with the keyboard.
 - `inline-block` and images as atoms on lines, sized from `width`/`height`, the image or both;
   block-level images. An inline-block sits on its last line's baseline, an inline flex or grid
   container on its first (its first item's, or that item's bottom when it has no line).
-- Lists: markers (disc, circle, square, decimal, alpha, roman), `start`, `list-style: none`.
+- Lists: markers (disc, circle, square, decimal, alpha, roman, the disclosure triangles),
+  `start`, `list-style: none`. `list-style-position: inside` makes the marker the first word of
+  the item's first line, as wide as Chromium makes it (a number's text; a symbol's width and
+  margins from `ListMarker::InlineMarginsForInside`), or a line of its own where the item starts
+  with a block. A `<details>`'s first `<summary>` is such an item, with a triangle pointing right
+  or, when open, down (HTML §15.3.12). The symbols are drawn as glyphs, not shapes.
 - Tables: columns from the cells' minimum and maximum widths, percentage widths on cells (CSS
   Tables 3's min-content, percentage and max-content guesses), `colspan` spread in proportion,
   `width` (as a border box), `border-spacing`, captions above the table's border, row groups,
@@ -152,7 +157,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.3% of 494,929 points agree. The points that
+hand-written pages without images and 40 random documents: 98.3% of 500,892 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' and table cells'.
 
@@ -237,7 +242,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()` and `<svg>` sizes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 88/88 page layouts, 3,334/3,334 elements;
+    800 and 360 px wide: 90/90 page layouts, 3,470/3,470 elements;
   - 600 random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     586/600 pages with every box within 1 px; 42,154/42,836 elements. The rest are mostly

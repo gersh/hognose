@@ -292,6 +292,11 @@ BUGS = [
      """    if before.len() == 0 || at == 0 || at > p.frags.len() || !common_wraps(d, node, t) {""",
      """    if before.len() == 0 || at > p.frags.len() || !common_wraps(d, node, t) {""",
      "//boxes"),
+    ("an inside list marker's font size is scaled without a bound",
+     "boxes/src/build.rt",
+     "    let size = v.font_size.max(0).min(1 << 30);\n    let symbol",
+     "    let size = v.font_size.max(0);\n    let symbol",
+     "//boxes"),
     ("a fieldset's legend is placed without checking its box exists",
      "boxes/src/fieldset.rt",
      """    if l < boxes.len() {
