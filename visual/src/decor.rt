@@ -57,6 +57,16 @@ pub enum Dir {
     Corner(bool, bool),
     /// A `radial-gradient`'s ending shape.
     Radial(Radial),
+    /// A `conic-gradient`'s start and center.
+    Conic(Conic),
+}
+
+/// A `conic-gradient`'s start, in millidegrees clockwise from up, and its center (lengths or
+/// percentages of the box, from its top left). Its stops' positions are percentages of a turn.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Conic {
+    pub from: i64,
+    pub at: [Len; 2],
 }
 
 /// How far a radial gradient's ending shape reaches, when no size is given.
@@ -477,7 +487,50 @@ pub fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn gradient_name(f: &[u8]) -> bool {
-    same(f, b"linear-gradient") || same(f, b"repeating-linear-gradient") || radial_name(f)
+    same(f, b"linear-gradient") || same(f, b"repeating-linear-gradient") || radial_name(f) || conic_name(f)
+}
+
+fn conic_name(f: &[u8]) -> bool {
+    same(f, b"conic-gradient") || same(f, b"repeating-conic-gradient")
+}
+
+/// Whether the first gradient in `v` is a conic one.
+fn is_conic(v: &[Tok]) -> bool {
+    for t in v {
+        if let Tok::Function(f) = t {
+            if gradient_name(f.as_slice()) {
+                return conic_name(f.as_slice());
+            }
+        }
+    }
+    false
+}
+
+/// A `conic-gradient`'s first argument, `from` an angle and `at` a position, if it is one.
+fn conic_start(c: &[Vec<Tok>], b: &Basis) -> Option<Conic> {
+    let mut g = Conic { from: 0, at: [Len::Pct(50_000_000, 0); 2] };
+    let word = |k: usize, w: &[u8]| -> bool {
+        match c.get(k) {
+            Some(p) => match p.as_slice() {
+                [Tok::Ident(x)] => same(x.as_slice(), w),
+                _ => false,
+            },
+            None => false,
+        }
+    };
+    let mut k: usize = 0;
+    if word(0, b"from") {
+        let [t] = c.get(1)?.as_slice() else {
+            return None
+        };
+        g.from = angle(t)?;
+        k = 2;
+    }
+    if word(k, b"at") {
+        g.at = center_of(c.get(k.saturating_add(1)..)?, b)?;
+        return Some(g);
+    }
+    if k == 2 && c.len() == 2 { Some(g) } else { None }
 }
 
 fn radial_name(f: &[u8]) -> bool {
@@ -489,7 +542,8 @@ fn is_repeating(v: &[Tok]) -> bool {
     for t in v {
         if let Tok::Function(f) = t {
             if gradient_name(f.as_slice()) {
-                return same(f.as_slice(), b"repeating-linear-gradient") || same(f.as_slice(), b"repeating-radial-gradient");
+                return same(f.as_slice(), b"repeating-linear-gradient") || same(f.as_slice(), b"repeating-radial-gradient")
+                    || same(f.as_slice(), b"repeating-conic-gradient");
             }
         }
     }
@@ -722,13 +776,28 @@ fn sides(c: &[Vec<Tok>]) -> Option<Dir> {
 pub fn gradient(v: &[Tok], b: &Basis, current: u32) -> Option<Gradient> {
     let args = arguments(v);
     let radial = is_radial(v);
+    let conic = is_conic(v);
     let ends = Radial { circle: false, extent: FARTHEST_CORNER, size: None, at: [Len::Pct(50_000_000, 0); 2] };
-    let mut g = Gradient { dir: if radial { Dir::Radial(ends) } else { Dir::Angle(180_000) }, repeating: is_repeating(v), stops: [Stop { argb: 0, at: None }; 8], count: 0 };
+    let dir = if radial {
+        Dir::Radial(ends)
+    } else if conic {
+        Dir::Conic(Conic { from: 0, at: [Len::Pct(50_000_000, 0); 2] })
+    } else {
+        Dir::Angle(180_000)
+    };
+    let mut g = Gradient { dir, repeating: is_repeating(v), stops: [Stop { argb: 0, at: None }; 8], count: 0 };
     let mut first = true;
     for a in args.as_slice() {
         let c = components(a.as_slice());
         if c.len() == 0 {
             return None;
+        }
+        if first && conic {
+            first = false;
+            if let Some(start) = conic_start(c.as_slice(), b) {
+                g.dir = Dir::Conic(start);
+                continue;
+            }
         }
         if first && radial {
             first = false;
@@ -766,6 +835,15 @@ pub fn gradient(v: &[Tok], b: &Basis, current: u32) -> Option<Gradient> {
                         _ => current,
                     });
                     continue;
+                }
+            }
+            if conic {
+                // A conic gradient's stops are at angles or percentages of a turn.
+                if let [t] = p {
+                    if let Some(a) = angle(t) {
+                        at.push(Len::Pct(a.saturating_mul(2500) / 9, 0));
+                        continue;
+                    }
                 }
             }
             match length_in(p, false) {

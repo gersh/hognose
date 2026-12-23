@@ -1,0 +1,93 @@
+//! Conic gradients: colors around a center, as CSS's `conic-gradient` draws them (CSS Images 4
+//! §3.3), the angle of each pixel's center from straight up, clockwise, found by CORDIC.
+
+use crate::gradient::{Stop, pick, wrap};
+use crate::shape::{Shape, coverage, normal};
+use crate::{Canvas, MAX_SIDE, within};
+
+/// A full turn, in 1/1024 degrees: the unit of a conic gradient's stops and its start.
+pub const TURN: i64 = 360 * 1024;
+
+/// The shape's coordinates are within ±2^30 (as `normal` leaves them).
+const LIMIT: i64 = 1 << 30;
+/// Offsets from the center are clamped to ±2^24 (262,144 pixels).
+const NEAR: i64 = 1 << 24;
+/// CORDIC's vector stays within ±2^30 (it grows by at most 1.65 times).
+const BIG: i64 = 1 << 30;
+
+/// atan(2^−i) in degrees × 65536, for i from 0.
+const ATAN: [i64; 24] = [2949120, 1740967, 919879, 466945, 234379, 117304, 58666, 29335, 14668, 7334, 3667, 1833, 917, 458, 229, 115, 57, 29, 14, 7, 4, 2, 1, 0];
+
+/// The angle of the offset `(ex, ey)` (`ey` down the page) clockwise from straight up, in
+/// 1/1024 degrees from 0 to a turn; 0 at the center itself.
+pub fn bearing(ex: i64, ey: i64) -> i64 {
+    // Up is the x axis and right the y axis, so the angle is atan2(y, x).
+    let mut x = 0 - ey.max(-NEAR).min(NEAR);
+    let mut y = ex.max(-NEAR).min(NEAR);
+    if x == 0 && y == 0 {
+        return 0;
+    }
+    // Degrees × 65536.
+    let mut z: i64 = 0;
+    if x < 0 {
+        x = 0 - x;
+        y = 0 - y;
+        z = 180 * 65536;
+    }
+    for i in 0..24 {
+        let a = match ATAN.get(i) {
+            Some(v) => *v,
+            None => 0,
+        };
+        let (sx, sy) = (x >> i, y >> i);
+        if y > 0 {
+            x = x.saturating_add(sy).max(-BIG).min(BIG);
+            y = y.saturating_sub(sx).max(-BIG).min(BIG);
+            z = z.saturating_add(a);
+        } else {
+            x = x.saturating_sub(sy).max(-BIG).min(BIG);
+            y = y.saturating_add(sx).max(-BIG).min(BIG);
+            z = z.saturating_sub(a);
+        }
+        z = z.max(-(1 << 40)).min(1 << 40);
+    }
+    (z / 64).rem_euclid(TURN)
+}
+
+impl Canvas {
+    /// Fills `area` with a conic gradient about `(cx, cy)` (1/64 pixels, as `area`'s
+    /// coordinates): `stops` placed around a turn (`TURN` 1/1024 degrees), starting `from`
+    /// clockwise from straight up. With `repeat`, the stops repeat around it.
+    pub fn conic(&mut self, area: Shape, cx: i64, cy: i64, from: i64, stops: &[Stop], repeat: bool) {
+        let s = normal(area);
+        let sx = s.x.max(-LIMIT).min(LIMIT);
+        let sy = s.y.max(-LIMIT).min(LIMIT);
+        let sw = s.w.max(0).min(LIMIT);
+        let sh = s.h.max(0).min(LIMIT);
+        let cx = cx.max(-LIMIT).min(LIMIT);
+        let cy = cy.max(-LIMIT).min(LIMIT);
+        let from = from.rem_euclid(TURN);
+        let x0 = within(sx.div_euclid(64), self.cx0, self.cx1);
+        let x1 = within((sx + sw + 63).div_euclid(64), x0, self.cx1);
+        let y0 = within(sy.div_euclid(64), self.cy0, self.cy1);
+        let y1 = within((sy + sh + 63).div_euclid(64), y0, self.cy1);
+        let mut y = y0;
+        while y < y1 {
+            let py = (y.min(MAX_SIDE) as i64) * 64;
+            let ey = (py + 32 - cy).max(-NEAR).min(NEAR);
+            let mut x = x0;
+            while x < x1 {
+                let px = (x.min(MAX_SIDE) as i64) * 64;
+                let cov = coverage(&s, None, px, py);
+                if cov > 0 {
+                    let ex = (px + 32 - cx).max(-NEAR).min(NEAR);
+                    let t = bearing(ex, ey).max(0).min(TURN).saturating_sub(from).rem_euclid(TURN);
+                    let c = pick(stops, wrap(stops, t, repeat));
+                    self.over(x, y, c, cov);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+}
