@@ -126,6 +126,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   `border-radius`, anti-aliased in `raster`, 99.8% of the hand page's pixels as
   Chromium paints them; `linear-gradient`, 100%; `box-shadow`, outer and inset, 100.0%;
   `url()` images with their repeat, position and size, 99.9%; the site scores didn't move.)
+- Text overflow: `text-overflow` with a string, and the ellipsis on right-to-left lines.
+  (Done: `text-overflow: ellipsis`, 100% of the hand page's pixels.)
 - Borders and outlines: dashed and dotted sides on rounded boxes (drawn solid), outlines that
   follow rounded corners, `double` borders. (Done: `dashed` and `dotted` sides with Chromium's
   dash lengths and fitted gaps, round dots from 3 px, 99.7% of the hand page's pixels;

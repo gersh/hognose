@@ -36,6 +36,8 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **`text-overflow: ellipsis`.** Lines cut at the last character that leaves room for the
+  "…"; 100% of the hand page's pixels.
 - **`background-clip` and `background-origin`.** By longhand and from the shorthand's box
   keywords; gradients are tiles repeated into the border area as Chromium draws them, which
   changed the old backgrounds page under its dashed border. `background-clip: text` gives
