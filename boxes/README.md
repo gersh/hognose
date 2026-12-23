@@ -71,12 +71,17 @@ control with the keyboard.
   inline-blocks, cells, `overflow` other than `visible`, `display: flow-root`, flex containers and
   items) grow to hold them. A box that holds its own floats goes beside the floats around it,
   narrowed if its width is `auto` (laid out again at that width), or below them.
+  Floats inside blocks that don't hold them (however deep, in the same formatting context) are
+  cleared and avoided by the boxes after those blocks, so a clearfix (`::after { clear: both;
+  content: ""; display: table }`) encloses floats nested in its element's children.
 - Flexbox: `display: flex` (and `-webkit-box`), `flex-direction` (row, column, reversed rows),
   `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
   automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
   center, baseline), auto margins, `gap`; a flex container's intrinsic widths; absolutely
   positioned children start where its only item would (§4.1). Text of white space only between
-  a flex or grid container's children makes no item, whatever `white-space` says.
+  a flex or grid container's children makes no item, whatever `white-space` says. An item stretched
+  across its line has a definite height: a row container stretched so lays its own lines out
+  in it again, and stretches its items (and theirs) too.
 - Grid (`grid.rt`, CSS Grid 1): `display: grid` and `inline-grid`; `grid-template-columns`/`-rows`
   with lengths, percentages, `fr`, `auto`, `min-content`, `max-content`, `minmax()`,
   `fit-content()` and `repeat()` (a count, `auto-fill` and `auto-fit`, whose empty tracks
@@ -243,7 +248,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.4% of 667,856 points agree. The points that
+hand-written pages without images and 40 random documents: 98.4% of 679,782 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -336,14 +341,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 76 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 78 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 152/152 page layouts, 5,364/5,364 elements;
+    800 and 360 px wide: 156/156 page layouts, 5,440/5,440 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    890/904 page layouts with every box within 1 px; 52,882/53,564 elements. The rest are mostly
+    898/912 page layouts with every box within 1 px; 53,034/53,716 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

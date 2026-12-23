@@ -26,6 +26,10 @@ new; the README has what is verified and how it is tested.
   text), `aspect-ratio`, `filter: blur()`, pill radii written as `3.40282e38px`, and `var()` in
   `font-weight`, `display` and `content`. RubyGems, hex.pm and pub.dev went from a quarter to
   half of their tiles to nearly all.
+- **`box-sizing: inherit`**, and `inherit` on margins, padding and sizes: the reset most
+  sites begin with. Floats nested in blocks are cleared by clearfixes and boxes further up,
+  and flex items stretched across a line stretch their own items. PyPI went from 87.7% of its
+  tiles to 97%.
 - **SVG styled by CSS.** `fill` and `stroke` from the `<style>` inside an SVG (as
   Illustrator's exports write them) and from `style` attributes, and masks as one strength.
 - **Ten more sites** in the site tests: PyPI, Node.js, Ubuntu, RubyGems, Packagist, pub.dev,

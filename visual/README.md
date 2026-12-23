@@ -72,6 +72,10 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   element (or on the root, if the property inherits) below every author rule.
 - `mask-image` (and `-webkit-mask-image`, `mask`): masks aren't applied, so a box with one
   doesn't paint its background (usually an icon's colour, which the mask would cut to shape).
+- `inherit` on a property that isn't inherited (margins, padding, sizes, their limits and
+  `box-sizing`) takes the parent's computed value, so the common reset `html { box-sizing:
+  border-box } *, ::before, ::after { box-sizing: inherit }` works; percentages stay
+  percentages, of the element's own containing block.
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
   `in`, `cm`, `mm`, `q`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
   `transparent`, `currentcolor`); `inherit`, `initial`, `unset`; `!important`; quirks-mode
