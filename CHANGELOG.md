@@ -36,6 +36,8 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **`background-color: inherit` takes the parent's color.** It was transparent: Wikipedia's
+  figure captions lost their gray.
 - **Empty boxes between margins are placed as in Chromium.** A box whose margins collapse
   through it is placed after the margins before it and its own top margin, not its bottom one,
   so the floats in it start there (CSS 2.1 § 8.3.1). SF Public Works 97.8% -> 98.9% of boxes.
