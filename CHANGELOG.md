@@ -46,6 +46,8 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **`-webkit-line-clamp`.** Tailwind's `line-clamp-N`: a vertical `-webkit-box` shows its
+  first N lines. hex.pm went from 51% of its boxes in place to 100%.
 - **Registered properties that don't inherit**, and **`aspect-ratio` on images and SVG.** A
   property registered with `inherits: false` isn't taken from the parent (Tailwind's
   `--tw-leading`, `--tw-tracking` and the rest under `leading-*` and `tracking-*`), and an SVG
