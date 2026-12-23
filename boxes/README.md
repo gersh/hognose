@@ -286,7 +286,9 @@ border box, or paints the page as a PPM (its header comment has the format).
   nests left to right and nothing passes the page's right edge. 0 failures.
 - `tests/run_box_goldens.py` paints each hand-written page at 800×600 and compares it with
   `tests/boxes/golden/` pixel for pixel (`--update` rewrites them). With `--chromium` it also
-  scores the paint against a Chromium screenshot: 99.7% of pixels within a tolerance of 48 on
-  average (the gradient page 98.3%, for its one list of two gradients; the fallback page lower, its CFF text not drawn) (the differences are anti-aliasing and hinting).
+  scores the paint against a Chromium screenshot: 99.8% of pixels within a tolerance of 48 on
+  average (the media page 96.2%, for its native controls; the fallback fonts page 97.2%; the
+  gradient page 98.3%, for its one list of two gradients; the rest are anti-aliasing and
+  hinting).
 
 Laying out and painting a 1280×800 page of text takes about 15 ms, the process start included.
