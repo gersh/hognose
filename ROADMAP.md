@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-235 bugs were planted on purpose across the crates, and the prover refused every one.
+236 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -79,8 +79,9 @@ Roughly from cheapest to hardest:
 ## What is still missing
 
 **Pages don't all look right.** Simple sites are close: Hacker News, Google and the Tuck School
-site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wikipedia matches on
-96–99% and the WHATWG spec on 99%. The README's site table lists the causes. Missing CSS:
+site match Chromium on 99.7% or more of the picture, and so do Wikipedia's first screens; the
+WHATWG spec matches on 99%. Further down the pages, and on sites not in the suite, missing CSS
+shows (the README's site table lists what the suite's sites miss):
 
 - background images (rounded corners, linear gradients and shadows are done);
 - `:hover` and `:focus` (generated content is done);
@@ -153,7 +154,10 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   them out, and in the text browser. Done: images that fail to load keep their `width` and
   `height`, framed with Chromium's broken-image icon (no frame under 18 px, nor for alternative
   text in standards mode), with their alternative text wrapped inside, or show the icon before
-  it inline; the hand page's boxes are all Chromium's, 99.6% of its pixels.)
+  it inline; the hand page's boxes are all Chromium's, 99.6% of its pixels. Done: a video's
+  controls before it plays, Chromium's buttons and the ones that fit each size, 99.8% of the
+  hand page's pixels (the rest is Chromium's loading spinner); Wikipedia's article went from
+  96.4% to 99.9% of tiles.)
   (Done: inline SVG shapes and arcs, drawn and measured as Chromium does; SVG files as images.)
   (Done: images kept in proportion by `min-`/`max-` sizes; `:nth-child()` and its family,
   which took sfpw from 90.9% to 96.1% of boxes, its hero overlays now on the right side.)

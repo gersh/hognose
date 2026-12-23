@@ -20,6 +20,8 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Conic gradients.** `conic-gradient` and `repeating-conic-gradient`, with `from` and `at`:
   color wheels, pie charts and checkerboards.
+- **Video controls** as Chromium draws them before a video plays: the panel, the gradient, and
+  the play, time, mute, fullscreen and menu buttons and the timeline that fit the video's size.
 - **Text shadows.** `text-shadow`, sharp or blurred, several at once, inherited.
 - **Double borders**, with Chromium's stripe widths (solid under 3 pixels).
 - **Images that don't load** keep the room their `width` and `height` give, framed in silver
@@ -163,7 +165,7 @@ new; the README has what is verified and how it is tested.
   rendering rules and Chromium don't; the WHATWG standard's contents went from 55.8% to 57.1%.
 - **Video, canvas, frames and audio.** They take their room (300 by 150 by default, or as
   their attributes and CSS say, a video's and canvas's attributes giving their proportions);
-  a video shows its poster, or a dark player with a play mark; `<audio controls>` is a bar.
+  a video shows its poster, or a player with a play mark; `<audio controls>` is a bar.
   Nothing plays yet. Wikipedia's article went from 19.4% to 27.5% of boxes in place.
 - **Culled inline elements.** An inline element without a border, padding or background
   reports the rectangle Chromium gives it: its own text at its font's height, with the boxes in
