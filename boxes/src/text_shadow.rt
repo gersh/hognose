@@ -1,0 +1,83 @@
+//! `text-shadow`: each shadow is the text again, in the shadow's color, moved by its offset
+//! and blurred by a Gaussian of deviation half its blur radius (CSS Text Decoration 3 §4),
+//! drawn under the text, the last shadow lowest. A blurred shadow is drawn into coverage of its
+//! own, blurred as Skia blurs a mask (`raster::blur`), then laid on the page.
+
+use crate::block::{add, sub};
+use crate::paint::{Item, round_px};
+use crate::text::{face, runs, size_of};
+use font::{Cache, Font};
+use raster::Canvas;
+use raster::text::text_in;
+
+/// The most pixels a blurred shadow's coverage may have; a larger one is drawn unblurred.
+const MAX_AREA: i64 = 1 << 22;
+
+/// The shadows of a word at `(x, y)` (its baseline), `w` wide, as items, lowest first.
+pub fn items(out: &mut Vec<Item>, v: &visual::Visual, x: i64, y: i64, w: i64, face: usize, size: i64, text: &[u8], italic: bool) {
+    let d = v.decor;
+    let n = d.text_count.min(visual::decor::SHADOWS);
+    for j in 0..n {
+        let Some(s) = d.text_shadows.get(n - 1 - j) else {
+            continue
+        };
+        if s.argb >> 24 == 0 {
+            continue;
+        }
+        out.push(Item::Shadowed { x: add(x, s.x), y: add(y, s.y), w, face, size, argb: s.argb, text: text.to_vec(), italic, sigma: s.blur.max(0) / 2 });
+    }
+}
+
+/// Text `s` in face `f` at `size`, its pen starting at `x` (1/64 pixels) on baseline `y`
+/// (pixels): each run in the font that has its characters, the pen carried across.
+pub fn text(c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Cache>, f: usize, size: i64, s: &[u8], x: i64, y: i64, argb: u32, italic: bool) {
+    let mut pen = x;
+    let mut from: usize = 0;
+    let rs = runs(fonts, f, s);
+    for k in 0..rs.len() {
+        let Some(&(to, j)) = rs.get(k) else {
+            continue
+        };
+        if let Some(font) = face(fonts, j) {
+            if j < caches.len() && from <= to && to <= s.len() {
+                pen = text_in(c, font, &mut caches[j], &s[from..to], pen, y, size_of(size), argb, italic);
+            }
+        }
+        from = to;
+    }
+}
+
+/// Draws a shadow item: at `(x, y)` (1/64 pixels, `y` its baseline on the canvas), `w` wide.
+pub fn draw(c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Cache>, at: (i64, i64, i64), f: usize, size: i64, s: &[u8], argb: u32, italic: bool, sigma: i64) {
+    let (x, y, w) = at;
+    let base = round_px(y);
+    if sigma <= 0 {
+        text(c, fonts, caches, f, size, s, x, base, argb, italic);
+        return;
+    }
+    // The region the blurred text can reach, in pixels.
+    let em = (size / 64).max(1).min(1 << 16);
+    let margin = (sigma.min(1 << 20) * 3 / 64).saturating_add(2);
+    let left = sub(x / 64, margin);
+    let top = sub(sub(base, em * 5 / 4), margin);
+    let width = add(add(w.max(0) / 64, em / 2), add(margin, margin)).max(1);
+    let height = add(em * 7 / 4, add(margin, margin)).max(1);
+    if width > MAX_AREA || height > MAX_AREA || width.saturating_mul(height) > MAX_AREA {
+        text(c, fonts, caches, f, size, s, x, base, argb, italic);
+        return;
+    }
+    let Some(mut layer) = Canvas::new(width as usize, height as usize, 0xffffff) else {
+        return
+    };
+    text(&mut layer, fonts, caches, f, size, s, sub(x, left.saturating_mul(64)), sub(base, top), 0xff000000, italic);
+    let mut cov: Vec<u8> = Vec::new();
+    let px = layer.pixels();
+    for k in 0..px.len() {
+        cov.push(match px.get(k) {
+            Some(p) => (255 - (*p & 255)) as u8,
+            None => 0,
+        });
+    }
+    let blurred = raster::blur::blur(cov.as_slice(), width as usize, height as usize, raster::blur::window(sigma));
+    c.glyph(blurred.as_slice(), width as usize, height as usize, left, top, argb);
+}

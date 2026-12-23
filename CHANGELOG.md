@@ -18,6 +18,7 @@ new; the README has what is verified and how it is tested.
   `If-None-Match` and `If-Modified-Since` (RFC 9111), so pages visited again and repeated
   resources come without a download. That a stored response is reused unasked only for its own
   URL while fresh is proved.
+- **Text shadows.** `text-shadow`, sharp or blurred, several at once, inherited.
 - **Double borders**, with Chromium's stripe widths (solid under 3 pixels).
 - **Images that don't load** keep the room their `width` and `height` give, framed in silver
   with the broken-image icon, or show the icon before their alternative text, as Chromium does.
