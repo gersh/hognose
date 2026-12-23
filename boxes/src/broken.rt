@@ -1,10 +1,15 @@
-//! Images that didn't load, as Chromium draws them: a sized one keeps its box, framed by a
-//! 1-pixel silver line with the broken-image icon in its top left corner; one shown by its
-//! alternative text has the icon before the text. The icon is Chromium's (its
+//! Images that didn't load, as Chromium draws them. A sized one keeps its box. Without
+//! alternative text (or in quirks mode), it is framed by a 1-pixel silver line with the
+//! broken-image icon in its top left corner, unless the box is under 18 pixels either way; any
+//! alternative text follows the icon, wrapped and clipped to the box. With alternative text in
+//! standards mode, there is no frame: the icon and the text run from the box's top left. One
+//! shown by its alternative text inline has the icon before the text. The icon is Chromium's (its
 //! `IDR_BROKENIMAGE` resource, BSD licence), as Chromium draws it at 1×.
 
 use crate::block::{add, sub};
 use crate::paint::Item;
+use crate::text::{Advances, metrics, width};
+use crate::{Doc, face_of, style_of, visual_of};
 
 /// The icon's side, in pixels.
 pub const SIDE: usize = 16;
@@ -47,5 +52,90 @@ pub fn framed(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64) {
     let (iw, ih) = (sub(w, 2 * px).max(0), sub(h, 2 * px).max(0));
     out.push(Item::Clip { x: ix, y: iy, w: iw, h: ih });
     out.push(Item::Icon { x: add(x, 2 * px), y: add(y, 2 * px) });
+    out.push(Item::Unclip);
+}
+
+/// The least width and height, in 1/64 pixels, a broken image's box has its frame and icon at.
+const ROOMY: i64 = 18 * 64;
+
+/// A broken image `node` whose content box is `(x, y, w, h)`: its frame and icon if the box
+/// has room for them, else the icon alone in a box just its size without alternative text; and
+/// its alternative text.
+pub fn shown(out: &mut Vec<Item>, d: &Doc, adv: &mut Advances, node: usize, area: (i64, i64, i64, i64)) {
+    let (x, y, w, h) = area;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let alt = crate::block::alt_text(d, node);
+    let replaced = alt.is_none() || d.dom.quirks == html::Quirks::Quirks;
+    let roomy = replaced && w >= ROOMY && h >= ROOMY;
+    if roomy {
+        framed(out, x, y, w, h);
+    } else if alt.is_none() && d.dom.attribute(node, b"width").is_none() && d.dom.attribute(node, b"height").is_none()
+        && w == crate::block::ICON && h == crate::block::ICON {
+        // Unsized: the box is the icon's.
+        out.push(Item::Icon { x, y });
+    }
+    let Some(alt) = alt else {
+        return
+    };
+    // The icon before the text, unframed.
+    let inline = !replaced;
+    let v = visual_of(d, node);
+    let face = face_of(d, node);
+    let size = v.font_size;
+    let italic = style_of(d, node).italic;
+    let (a, ds, _) = metrics(d.fonts, face, size);
+    let line = add(a, ds).max(64);
+    // Inside the frame, the first line after the icon and standing level with its bottom.
+    let inset: i64 = if roomy { 128 } else { 0 };
+    let mut pen = if roomy || inline { add(inset, crate::block::ICON) } else { 0 };
+    let mut base = if roomy || inline { add(inset, a.max(crate::block::ICON)) } else { a };
+    let room = sub(w, inset);
+    out.push(Item::Clip { x, y, w, h });
+    if inline {
+        out.push(Item::Icon { x, y: sub(add(y, base), crate::block::ICON) });
+    }
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    for k in 0..alt.len() {
+        let c = match alt.get(k) {
+            Some(c) => *c,
+            None => b' ',
+        };
+        if c == b' ' {
+            if word.len() > 0 {
+                words.push(word.clone());
+                word = Vec::new();
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if word.len() > 0 {
+        words.push(word);
+    }
+    let mut cur: Vec<u8> = Vec::new();
+    for k in 0..words.len() {
+        let Some(next) = words.get(k) else {
+            continue
+        };
+        let mut trial = cur.clone();
+        if trial.len() > 0 {
+            trial.push(b' ');
+        }
+        trial.extend_from_slice(next.as_slice());
+        if cur.len() > 0 && add(pen, width(d.fonts, adv, face, size, trial.as_slice())) > room {
+            out.push(Item::Text { x: add(x, pen), y: add(y, base), face, size, argb: v.color, text: cur, italic });
+            pen = inset;
+            base = add(base, line);
+            cur = next.clone();
+        } else {
+            cur = trial;
+        }
+    }
+    if cur.len() > 0 {
+        out.push(Item::Text { x: add(x, pen), y: add(y, base), face, size, argb: v.color, text: cur, italic });
+    }
     out.push(Item::Unclip);
 }

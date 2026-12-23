@@ -151,8 +151,9 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   went from 54.9% to 96.3% of boxes, as everything after its reference list had moved 7 px.)
 - (Done: `rowspan`, in the window, 100% of the hand page's boxes and pixels as Chromium lays
   them out, and in the text browser. Done: images that fail to load keep their `width` and
-  `height`, framed with Chromium's broken-image icon, or show the icon before their alternative
-  text; the hand page's boxes are all Chromium's.)
+  `height`, framed with Chromium's broken-image icon (no frame under 18 px, nor for alternative
+  text in standards mode), with their alternative text wrapped inside, or show the icon before
+  it inline; the hand page's boxes are all Chromium's, 99.6% of its pixels.)
   (Done: inline SVG shapes and arcs, drawn and measured as Chromium does; SVG files as images.)
   (Done: images kept in proportion by `min-`/`max-` sizes; `:nth-child()` and its family,
   which took sfpw from 90.9% to 96.1% of boxes, its hero overlays now on the right side.)

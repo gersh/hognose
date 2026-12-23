@@ -23,7 +23,8 @@ new; the README has what is verified and how it is tested.
 - **Text shadows.** `text-shadow`, sharp or blurred, several at once, inherited.
 - **Double borders**, with Chromium's stripe widths (solid under 3 pixels).
 - **Images that don't load** keep the room their `width` and `height` give, framed in silver
-  with the broken-image icon, or show the icon before their alternative text, as Chromium does.
+  with the broken-image icon, their alternative text wrapped inside, or show the icon before
+  their alternative text, as Chromium does (in standards and quirks mode).
 - **Rounded corners.** `border-radius` (elliptical corners too) rounds backgrounds, borders,
   inline boxes and images, anti-aliased.
 - **CSS counters.** `counter-reset`, `counter-increment`, `counter-set`, `counter()` and
