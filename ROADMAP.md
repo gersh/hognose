@@ -128,8 +128,9 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   `url()` images with their repeat, position and size, 99.9%; the site scores didn't move.)
 - Text overflow: `text-overflow` with a string, and the ellipsis on right-to-left lines.
   (Done: `text-overflow: ellipsis`, 100% of the hand page's pixels.)
-- Borders and outlines: dashed and dotted sides on rounded boxes (drawn solid), outlines that
-  follow rounded corners, `double` borders. (Done: `dashed` and `dotted` sides with Chromium's
+- Borders and outlines: dashed, dotted and double sides on rounded boxes (drawn solid),
+  outlines that follow rounded corners. (Done: `double` sides, Chromium's stripes, 100% of the
+  hand page's pixels; `dashed` and `dotted` sides with Chromium's
   dash lengths and fitted gaps, round dots from 3 px, 99.7% of the hand page's pixels;
   `outline` and `outline-offset`, 99.9%.)
 - `:hover`/`:focus` once the window tracks the pointer. (Done: generated content, `::before`
