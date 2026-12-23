@@ -3,8 +3,9 @@
 //! The `css` crate cascades the properties a text browser needs (display, weight, alignment and
 //! the like). This crate cascades the rest of what a graphical browser lays out and paints:
 //! `color`, `background-color`, `font-size`, `font-family`, `line-height`, margins, padding,
-//! borders, `width`, `height` and their limits, `box-sizing`, `border-spacing` and
-//! `vertical-align`, with their shorthands (`margin`, `padding`, `border` and its parts,
+//! borders, `width`, `height` and their limits, `box-sizing`, `border-spacing`,
+//! `vertical-align`, `letter-spacing`, `word-spacing` and `font-variant-caps`'s `small-caps`,
+//! with their shorthands (`margin`, `padding`, `border` and its parts,
 //! `background`, `font`), the CSS-wide keywords, and HTML's presentational attributes (`bgcolor`,
 //! `width`, `cellpadding`, `<font size>` and others).
 //!
@@ -117,6 +118,12 @@ pub struct Visual {
     pub grid: Grid,
     /// Rounded corners.
     pub decor: Decor,
+    /// `letter-spacing` and `word-spacing`, in 1/64 pixels (`normal` is 0).
+    pub letter: i64,
+    pub word: i64,
+    /// `font-variant: small-caps` (or `font-variant-caps`): lowercase letters drawn as capitals
+    /// at 0.7 of the size, as Chromium synthesizes them for fonts without small capitals.
+    pub small_caps: bool,
 }
 
 /// The properties, by index.
@@ -149,7 +156,11 @@ const DECOR: usize = 75;
 const CAPTION_SIDE: usize = 85;
 /// `border-collapse`.
 const BORDER_COLLAPSE: usize = 86;
-pub const PROPS: usize = 87;
+/// `letter-spacing`, `word-spacing` and `font-variant-caps`.
+const LETTER_SPACING: usize = 87;
+const WORD_SPACING: usize = 88;
+const SMALL_CAPS: usize = 89;
+pub const PROPS: usize = 90;
 
 /// The property numbers' families don't overlap: each ends where the next begins. They are
 /// numbered by hand, so the prover checks it.
@@ -160,7 +171,10 @@ pub fn families_apart() -> bool
         && GRID + grid::COUNT <= DECOR
         && DECOR + decor::COUNT <= CAPTION_SIDE
         && CAPTION_SIDE < BORDER_COLLAPSE
-        && BORDER_COLLAPSE < PROPS
+        && BORDER_COLLAPSE < LETTER_SPACING
+        && LETTER_SPACING < WORD_SPACING
+        && WORD_SPACING < SMALL_CAPS
+        && SMALL_CAPS < PROPS
 }
 
 
@@ -199,11 +213,15 @@ pub fn initial() -> Visual {
         flow: flow::initial(),
         grid: grid::initial(),
         decor: decor::initial(),
+        letter: 0,
+        word: 0,
+        small_caps: false,
     }
 }
 
 fn inherited(p: usize) -> bool {
     p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == CAPTION_SIDE || p == BORDER_COLLAPSE
+        || p == LETTER_SPACING || p == WORD_SPACING || p == SMALL_CAPS
 }
 
 /// The value of a non-negative length or percentage.
@@ -267,6 +285,22 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         return match w {
             b"separate" => Some(Spec::Key(0)),
             b"collapse" => Some(Spec::Key(1)),
+            _ => None,
+        };
+    }
+    if p == LETTER_SPACING || p == WORD_SPACING {
+        if w == b"normal" {
+            return Some(Spec::Length(0, Unit::Px));
+        }
+        return match length_in(v, quirks)? {
+            Spec::Length(x, u) => Some(Spec::Length(x, u)),
+            _ => None,
+        };
+    }
+    if p == SMALL_CAPS {
+        return match w {
+            b"normal" => Some(Spec::Key(0)),
+            b"small-caps" => Some(Spec::Key(1)),
             _ => None,
         };
     }
@@ -469,9 +503,13 @@ fn font(v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
     let mut size: Option<Spec> = None;
     let mut line = Spec::Normal;
     let mut rest: Vec<Tok> = Vec::new();
+    let mut caps = false;
     for comp in components(v).as_slice() {
         let comp = comp.as_slice();
         if state == 0 && font_prefix(comp) {
+            if let Some(x) = ident(comp) {
+                caps = caps || x.as_slice() == b"small-caps";
+            }
             continue;
         }
         if state == 2 {
@@ -525,6 +563,7 @@ fn font(v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
     out.push((FONT_SIZE, size));
     out.push((LINE_HEIGHT, line));
     out.push((FONT_FAMILY, fam));
+    out.push((SMALL_CAPS, Spec::Key(if caps { 1 } else { 0 })));
 }
 
 fn index(name: &[u8]) -> Option<usize> {
@@ -564,6 +603,9 @@ fn index(name: &[u8]) -> Option<usize> {
         b"caption-side" => CAPTION_SIDE,
         b"border-collapse" => BORDER_COLLAPSE,
         b"border-spacing" => SPACING,
+        b"letter-spacing" => LETTER_SPACING,
+        b"word-spacing" => WORD_SPACING,
+        b"font-variant" | b"font-variant-caps" => SMALL_CAPS,
         b"vertical-align" => VERTICAL_ALIGN,
         _ => {
             return match flow::index(name) {
@@ -672,7 +714,7 @@ pub fn expand(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
         b"font" => font(v, quirks, out),
         _ => {
             if let Some(p) = index(name) {
-                let s = if p >= GRID && p != CAPTION_SIDE && p != BORDER_COLLAPSE { grid::longhand(p - GRID, v, table) } else { longhand(p, v, quirks) };
+                let s = if p >= GRID && p < CAPTION_SIDE { grid::longhand(p - GRID, v, table) } else { longhand(p, v, quirks) };
                 if let Some(s) = s {
                     out.push((p, s));
                 }
@@ -1114,6 +1156,29 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             _ => 0,
         },
     };
+    // Spacing is a length (`em` of the element's own size), positive or negative.
+    let spacing_of = |p: usize, inherited: i64| -> i64 {
+        let sp = spec(p);
+        match source(sp, p) {
+            From::Parent => inherited,
+            From::Init => 0,
+            From::Own => match sp {
+                Spec::Length(x, u) => to_px(x, u, &b).max(-(1 << 26)).min(1 << 26),
+                _ => inherited,
+            },
+        }
+    };
+    v.letter = spacing_of(LETTER_SPACING, parent.letter);
+    v.word = spacing_of(WORD_SPACING, parent.word);
+    let sc = spec(SMALL_CAPS);
+    v.small_caps = match source(sc, SMALL_CAPS) {
+        From::Parent => parent.small_caps,
+        From::Init => false,
+        From::Own => match sc {
+            Spec::Key(k) => k == 1,
+            _ => parent.small_caps,
+        },
+    };
     let bc = spec(BORDER_COLLAPSE);
     v.collapse = match source(bc, BORDER_COLLAPSE) {
         From::Parent => parent.collapse,
@@ -1329,6 +1394,9 @@ pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             v.mono_generic = parent.mono_generic;
             v.line_height = parent.line_height;
             v.spacing = parent.spacing;
+            v.letter = parent.letter;
+            v.word = parent.word;
+            v.small_caps = parent.small_caps;
             v.collapse = parent.collapse;
             v.flow.visible = parent.flow.visible;
             v

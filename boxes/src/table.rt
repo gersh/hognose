@@ -75,69 +75,86 @@ fn column_widths(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (Vec<i64>, Vec<i64>
         max.push(0);
         k += 1;
     }
-    // Cells of one column first, then the spanning cells widen the columns they span evenly.
-    let mut pass: usize = 0;
-    while pass < 2 {
-        for &r in rs.as_slice() {
-            let Some(rb) = get(boxes.as_slice(), r) else {
+    // Cells of one column first.
+    let mut spanning: Vec<(usize, usize, i64, i64, bool)> = Vec::new();
+    for &r in rs.as_slice() {
+        let Some(rb) = get(boxes.as_slice(), r) else {
+            continue
+        };
+        for &c in rb.children.as_slice() {
+            let Some(cb) = get(boxes.as_slice(), c) else {
                 continue
             };
-            for &c in rb.children.as_slice() {
-                let Some(cb) = get(boxes.as_slice(), c) else {
-                    continue
+            let extra = cell_extra(d, cb);
+            let a = clamp(cb.min_content.saturating_add(extra));
+            let b = clamp(cb.max_content.saturating_add(extra));
+            let from = cb.column.min(n);
+            let to = cb.column.saturating_add(cb.span.max(1)).min(n);
+            if to <= from {
+                continue;
+            }
+            if to - from == 1 {
+                if from < min.len() && from < max.len() {
+                    min[from] = min[from].max(a);
+                    max[from] = max[from].max(b);
+                }
+            } else {
+                let set = match cell_visual(d, cb).width {
+                    Len::Px(_) => true,
+                    _ => false,
                 };
-                let extra = cell_extra(d, cb);
-                let a = clamp(cb.min_content.saturating_add(extra));
-                let b = clamp(cb.max_content.saturating_add(extra));
-                let from = cb.column.min(n);
-                let to = cb.column.saturating_add(cb.span.max(1)).min(n);
-                if to <= from {
-                    continue;
+                // Shorter spans first, then by their first column, as Blink orders them.
+                let key = (to - from).saturating_mul(MAX_COLUMNS + 1).saturating_add(from);
+                let mut at: usize = 0;
+                while at < spanning.len() {
+                    let x = spanning[at];
+                    if (x.1 - x.0.min(x.1)).saturating_mul(MAX_COLUMNS + 1).saturating_add(x.0) > key {
+                        break;
+                    }
+                    at += 1;
                 }
-                if pass == 0 && to - from == 1 {
-                    if from < min.len() && from < max.len() {
-                        min[from] = min[from].max(a);
-                        max[from] = max[from].max(b);
-                    }
-                } else if pass == 1 && to - from > 1 {
-                    let sp = spacing(d, boxes.as_slice(), t);
-                    let count = (to - from).min(MAX_COLUMNS) as i64;
-                    let gaps = clamp(sp.saturating_mul(count - 1));
-                    let mut have_min: i64 = gaps;
-                    let mut have_max: i64 = gaps;
-                    let mut j = from;
-                    while j < to && j < min.len() && j < max.len() {
-                        have_min = add(have_min, min[j]);
-                        have_max = add(have_max, max[j]);
-                        j += 1;
-                    }
-                    // What the cell needs beyond the columns goes to them in proportion to how
-                    // wide they want to be, evenly if none wants any width.
-                    let more_min = sub(a, have_min).max(0);
-                    let more_max = sub(b, have_max).max(0);
-                    let base = sub(have_max, gaps).max(0);
-                    let mut given_a: i64 = 0;
-                    let mut given_b: i64 = 0;
-                    let mut j = from;
-                    while j < to && j < min.len() && j < max.len() {
-                        let want = max[j];
-                        let mut sa = if base > 0 { clamp(more_min.saturating_mul(want) / base) } else { more_min / count.max(1) };
-                        let mut sb = if base > 0 { clamp(more_max.saturating_mul(want) / base) } else { more_max / count.max(1) };
-                        // The last column takes what rounding left over.
-                        if j + 1 == to {
-                            sa = sub(more_min, given_a).max(0);
-                            sb = sub(more_max, given_b).max(0);
-                        }
-                        given_a = add(given_a, sa);
-                        given_b = add(given_b, sb);
-                        min[j] = add(min[j], sa);
-                        max[j] = add(max[j], sb);
-                        j += 1;
-                    }
-                }
+                spanning.insert(at.min(spanning.len()), (from, to, a, b, set));
             }
         }
-        pass += 1;
+    }
+    // Then each spanning cell's narrowest and widest are spread over its columns, as Blink
+    // spreads them, its percentages of a cell's own width.
+    let pct = raw_percents(d, boxes.as_slice(), t, n);
+    let fixed = fixed_columns(d, boxes.as_slice(), t, n);
+    let sp = spacing(d, boxes.as_slice(), t);
+    for &(from, to, a, b, set) in spanning.as_slice() {
+        let count = (to - from.min(to)).min(MAX_COLUMNS) as i64;
+        let gaps = clamp(sp.saturating_mul(count - 1));
+        let mut cols: Vec<crate::spread::Column> = Vec::new();
+        let mut j = from;
+        while j < to {
+            cols.push(crate::spread::Column {
+                min: if j < min.len() { min[j] } else { 0 },
+                max: if j < max.len() { max[j] } else { 0 },
+                pct: if j < pct.len() { pct[j] } else { 0 },
+                fixed: j < fixed.len() && fixed[j],
+            });
+            j += 1;
+        }
+        let lo = crate::spread::spread(sub(a, gaps).max(0), cols.as_slice(), true);
+        let mut k: usize = 0;
+        while k < lo.len() {
+            let j = from.saturating_add(k);
+            if j < min.len() && k < cols.len() {
+                min[j] = min[j].max(lo[k]);
+                cols[k].min = min[j];
+            }
+            k += 1;
+        }
+        let hi = crate::spread::spread(sub(b, gaps).max(0), cols.as_slice(), set);
+        let mut k: usize = 0;
+        while k < hi.len() {
+            let j = from.saturating_add(k);
+            if j < min.len() && j < max.len() {
+                max[j] = max[j].max(min[j]).max(hi[k]);
+            }
+            k += 1;
+        }
     }
     let mut j: usize = 0;
     while j < n && j < max.len() && j < min.len() {
@@ -151,6 +168,21 @@ fn column_widths(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (Vec<i64>, Vec<i64>
 /// one-column cells' `width` percentages, cut so that the columns' sum stays within 100%, as
 /// browsers' automatic table layout does.
 fn percents(d: &Doc, boxes: &[Box], t: usize, n: usize) -> Vec<i64> {
+    let mut pct = raw_percents(d, boxes, t, n);
+    let mut sum: i64 = 0;
+    let n = pct.len();
+    for j in 0..n {
+        if j < pct.len() {
+            let room = sub(HUNDRED, sum).max(0);
+            pct[j] = pct[j].min(room);
+            sum = add(sum, pct[j]);
+        }
+    }
+    pct
+}
+
+/// Each column's percentage width before the columns' sum is cut to 100%.
+fn raw_percents(d: &Doc, boxes: &[Box], t: usize, n: usize) -> Vec<i64> {
     let mut pct: Vec<i64> = Vec::new();
     for _ in 0..n.min(MAX_COLUMNS) {
         pct.push(0);
@@ -172,15 +204,6 @@ fn percents(d: &Doc, boxes: &[Box], t: usize, n: usize) -> Vec<i64> {
                     pct[j] = pct[j].max(v.min(HUNDRED));
                 }
             }
-        }
-    }
-    let mut sum: i64 = 0;
-    let n = pct.len();
-    for j in 0..n {
-        if j < pct.len() {
-            let room = sub(HUNDRED, sum).max(0);
-            pct[j] = pct[j].min(room);
-            sum = add(sum, pct[j]);
         }
     }
     pct
@@ -261,75 +284,6 @@ fn table_extra(d: &Doc, boxes: &[Box], t: usize) -> i64 {
     }
 }
 
-/// Column widths for a table `avail` wide with percentage columns, from CSS Tables 3's guesses:
-/// every column at its narrowest; then percentage columns at their percentages of `avail` (at
-/// least their narrowest); then the other columns at their widest too. A width between two
-/// guesses is shared out in proportion to how much each column grows from one to the next, and
-/// past the last the other columns grow in proportion to their widest. None if there are no
-/// percentage columns or `avail` is narrower than every column's narrowest.
-fn with_percents(min: &[i64], max: &[i64], pct: &[i64], avail: i64) -> Option<Vec<i64>> {
-    let mut g0: Vec<i64> = Vec::new();
-    let mut g1: Vec<i64> = Vec::new();
-    let mut g2: Vec<i64> = Vec::new();
-    let mut any = false;
-    let mut last_other: Option<usize> = None;
-    for j in 0..pct.len() {
-        let p = pct[j];
-        let a = if j < min.len() { min[j] } else { 0 };
-        let b = if j < max.len() { max[j] } else { 0 }.max(a);
-        g0.push(a);
-        if p > 0 {
-            let x = a.max(clamp(avail.saturating_mul(p) / HUNDRED));
-            g1.push(x);
-            g2.push(x);
-            any = true;
-        } else {
-            g1.push(a);
-            g2.push(b);
-            last_other = Some(j);
-        }
-    }
-    let (t0, t1, t2) = (total(g0.as_slice()), total(g1.as_slice()), total(g2.as_slice()));
-    if !any || t0 > avail {
-        return None;
-    }
-    let mut w: Vec<i64> = Vec::new();
-    for j in 0..g0.len() {
-        let (a, b, c) = (g0[j], if j < g1.len() { g1[j] } else { 0 }, if j < g2.len() { g2[j] } else { 0 });
-        let x = if avail < t1 {
-            add(a, clamp(sub(b, a).saturating_mul(sub(avail, t0)) / sub(t1, t0).max(1)))
-        } else if avail < t2 {
-            add(b, clamp(sub(c, b).saturating_mul(sub(avail, t1)) / sub(t2, t1).max(1)))
-        } else {
-            c
-        };
-        w.push(x);
-    }
-    // Past every guess: the other columns grow in proportion to their widest.
-    let extra = sub(avail, t2).max(0);
-    let mut hi: i64 = 0;
-    for j in 0..pct.len() {
-        if pct[j] == 0 && j < g2.len() {
-            hi = add(hi, g2[j]);
-        }
-    }
-    for j in 0..pct.len() {
-        if hi > 0 && pct[j] == 0 && j < w.len() && j < g2.len() {
-            w[j] = add(w[j], clamp(extra.saturating_mul(g2[j]) / hi));
-        }
-    }
-    // What rounding left goes to the last column without a percentage, or else the last column.
-    let used = total(w.as_slice());
-    let k = match last_other {
-        Some(j) => j,
-        None => w.len().saturating_sub(1),
-    };
-    if k < w.len() {
-        w[k] = add(w[k], sub(avail, used)).max(0);
-    }
-    Some(w)
-}
-
 /// The columns' widths in a table of the width it has, and the rows' and cells' places across.
 pub fn columns(d: &Doc, boxes: &mut Vec<Box>, t: usize) {
     let (min, max) = column_widths(d, boxes, t);
@@ -380,9 +334,22 @@ pub fn columns(d: &Doc, boxes: &mut Vec<Box>, t: usize) {
             w[k - 1] = add(w[k - 1], sub(avail, used)).max(0);
         }
     }
+    // The table's width spread over its columns as Blink spreads it (the same spread as a
+    // spanning cell's), its percentage columns' sum cut to 100%.
     let pct = percents(d, boxes.as_slice(), t, n);
-    if let Some(p) = with_percents(min.as_slice(), max.as_slice(), pct.as_slice(), avail) {
-        w = p;
+    let mut cols: Vec<crate::spread::Column> = Vec::new();
+    let mut j: usize = 0;
+    while j < n {
+        cols.push(crate::spread::Column {
+            min: if j < min.len() { min[j] } else { 0 },
+            max: if j < max.len() { max[j] } else { 0 },
+            pct: if j < pct.len() { pct[j] } else { 0 },
+            fixed: j < fixed.len() && fixed[j],
+        });
+        j += 1;
+    }
+    if n > 0 {
+        w = crate::spread::spread(avail, cols.as_slice(), true);
     }
     let mut xs: Vec<i64> = Vec::new();
     let mut x = sp;

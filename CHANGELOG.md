@@ -36,6 +36,14 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **`letter-spacing`, `word-spacing` and small capitals.** Spacing in lengths (negative too),
+  and `font-variant: small-caps` (and `font-variant-caps`, and in the `font` shorthand)
+  synthesized as Chromium does for fonts without small capitals. Wikipedia's `v · t · e`
+  template links now have Chromium's widths.
+- **Table columns are sized as Blink sizes them.** A spanning cell's widths, and the table's
+  own width, are spread over the columns with Blink's guesses (percentage columns, then columns
+  of a set width, then the others), so a `colspan` title no longer widens a `width: 1%`
+  column, as in Wikipedia's navigation boxes.
 - **`:nth-child()` and its family.** `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`
   and `:nth-last-of-type()` with `An+B`, `odd`, `even` and `of S`, so zebra-striped tables and
   alternating layouts get their rules. They used to make the rule invalid.

@@ -1,0 +1,199 @@
+//! How a width is spread over table columns, as Blink spreads a spanning cell's narrowest and
+//! widest widths over the columns it spans (`DistributeInlineSizeToComputedInlineSizeAuto`,
+//! the CSS Tables 3 width distribution algorithm).
+//!
+//! The columns are guessed at four widths in turn: their narrowest; percentage columns at their
+//! percentage (of the width spread); columns of a set width at it as well; and every column at
+//! its widest. The first guess that reaches the width is where it is spread: percentage columns
+//! grow first, then columns of a set width, then the others, each kind in proportion to how much
+//! it may grow. Past every guess the other columns grow, or else those of a set width (when the
+//! width is itself set), or else the percentage columns, in proportion to their percentages.
+
+use crate::block::{add, clamp, sub};
+
+/// A percentage of 100%, in millionths of a percent.
+const HUNDRED: i64 = 100_000_000;
+
+/// A column as the spread sees it: its narrowest and widest, its percentage (millionths of a
+/// percent, 0 for none), and whether it has a set width.
+#[derive(Clone, Copy, Drop)]
+pub struct Column {
+    pub min: i64,
+    pub max: i64,
+    pub pct: i64,
+    pub fixed: bool,
+}
+
+/// `a × b / c`, cut to lengths.
+fn mul_div(a: i64, b: i64, c: i64) -> i64 {
+    if c <= 0 {
+        return 0;
+    }
+    clamp(clamp(a).saturating_mul(clamp(b)) / c)
+}
+
+/// A percentage column's width when `target` is spread: its percentage of it, or its narrowest.
+fn percent_size(c: &Column, target: i64) -> i64 {
+    c.min.max(mul_div(target, c.pct.max(0).min(HUNDRED), HUNDRED))
+}
+
+/// The widths `columns` take when `target` is spread over them; `constrained` lets columns of a
+/// set width grow past it, as a width that is itself set may.
+pub fn spread(target: i64, columns: &[Column], constrained: bool) -> Vec<i64> {
+    let n = columns.len();
+    let mut pct_count: i64 = 0;
+    let mut fixed_count: i64 = 0;
+    let mut auto_count: i64 = 0;
+    // The four guesses' totals, and how much each guess's kind of column grows in it.
+    let (mut g_min, mut g_pct, mut g_set, mut g_max) = (0i64, 0i64, 0i64, 0i64);
+    let (mut up_pct, mut up_set, mut up_max) = (0i64, 0i64, 0i64);
+    let mut total_pct: i64 = 0;
+    let mut auto_widest: i64 = 0;
+    let mut fixed_widest: i64 = 0;
+    for c in columns {
+        let lo = clamp(c.min).max(0);
+        let hi = clamp(c.max).max(lo);
+        if c.pct > 0 {
+            pct_count = pct_count.saturating_add(1);
+            total_pct = add(total_pct, c.pct.min(HUNDRED));
+            let p = percent_size(c, target);
+            g_min = add(g_min, lo);
+            g_pct = add(g_pct, p);
+            g_set = add(g_set, p);
+            g_max = add(g_max, p);
+            up_pct = add(up_pct, sub(p, lo));
+        } else if c.fixed {
+            fixed_count = fixed_count.saturating_add(1);
+            fixed_widest = add(fixed_widest, hi);
+            g_min = add(g_min, lo);
+            g_pct = add(g_pct, lo);
+            g_set = add(g_set, hi);
+            g_max = add(g_max, hi);
+            up_set = add(up_set, sub(hi, lo));
+        } else {
+            auto_count = auto_count.saturating_add(1);
+            auto_widest = add(auto_widest, hi);
+            g_min = add(g_min, lo);
+            g_pct = add(g_pct, lo);
+            g_set = add(g_set, lo);
+            g_max = add(g_max, hi);
+            up_max = add(up_max, sub(hi, lo));
+        }
+    }
+    let target = clamp(target).max(g_min);
+    let mut out: Vec<i64> = Vec::new();
+    // The column that takes what rounding leaves, and what it leaves.
+    let mut last: Option<usize> = None;
+    let mut left: i64 = 0;
+    if g_min >= target {
+        for c in columns {
+            out.push(clamp(c.min).max(0));
+        }
+    } else if g_pct >= target {
+        let more = sub(target, g_min);
+        left = more;
+        for (j, c) in columns.iter().enumerate() {
+            let lo = clamp(c.min).max(0);
+            if c.pct > 0 {
+                last = Some(j);
+                let d = if up_pct > 0 { mul_div(more, sub(percent_size(c, target), lo), up_pct) } else { more / pct_count.max(1) };
+                left = sub(left, d);
+                out.push(add(lo, d));
+            } else {
+                out.push(lo);
+            }
+        }
+    } else if g_set >= target {
+        let more = sub(target, g_pct);
+        left = more;
+        for (j, c) in columns.iter().enumerate() {
+            let lo = clamp(c.min).max(0);
+            let hi = clamp(c.max).max(lo);
+            if c.pct > 0 {
+                out.push(percent_size(c, target));
+            } else if c.fixed {
+                last = Some(j);
+                let d = if up_set > 0 { mul_div(more, sub(hi, lo), up_set) } else { more / fixed_count.max(1) };
+                left = sub(left, d);
+                out.push(add(lo, d));
+            } else {
+                out.push(lo);
+            }
+        }
+    } else if g_max >= target {
+        let more = sub(target, g_set);
+        // Exactly the widest: every column at its widest, with nothing to share.
+        let exact = target == g_max;
+        left = if exact { 0 } else { more };
+        for (j, c) in columns.iter().enumerate() {
+            let lo = clamp(c.min).max(0);
+            let hi = clamp(c.max).max(lo);
+            if c.pct > 0 {
+                out.push(percent_size(c, target));
+            } else if c.fixed || exact {
+                out.push(hi);
+            } else {
+                last = Some(j);
+                let d = if up_max > 0 { mul_div(more, sub(hi, lo), up_max) } else { more / auto_count.max(1) };
+                left = sub(left, d);
+                out.push(add(lo, d));
+            }
+        }
+    } else {
+        let more = sub(target, g_max);
+        left = more;
+        if auto_count > 0 {
+            for (j, c) in columns.iter().enumerate() {
+                let lo = clamp(c.min).max(0);
+                let hi = clamp(c.max).max(lo);
+                if c.pct > 0 {
+                    out.push(percent_size(c, target));
+                } else if c.fixed {
+                    out.push(hi);
+                } else {
+                    last = Some(j);
+                    let d = if auto_widest > 0 { mul_div(more, hi, auto_widest) } else { more / auto_count };
+                    left = sub(left, d);
+                    out.push(add(hi, d));
+                }
+            }
+        } else if fixed_count > 0 && constrained {
+            for (j, c) in columns.iter().enumerate() {
+                let lo = clamp(c.min).max(0);
+                let hi = clamp(c.max).max(lo);
+                if c.pct > 0 {
+                    out.push(percent_size(c, target));
+                } else {
+                    last = Some(j);
+                    let d = if fixed_widest > 0 { mul_div(more, hi, fixed_widest) } else { more / fixed_count };
+                    left = sub(left, d);
+                    out.push(add(hi, d));
+                }
+            }
+        } else if pct_count > 0 {
+            for (j, c) in columns.iter().enumerate() {
+                if c.pct > 0 {
+                    // Blink leaves the rest in place when the last such column is the first.
+                    if j > 0 {
+                        last = Some(j);
+                    }
+                    let d = if total_pct > 0 { mul_div(more, c.pct.min(HUNDRED), total_pct) } else { more / pct_count };
+                    left = sub(left, d);
+                    out.push(add(percent_size(c, target), d));
+                } else {
+                    out.push(0);
+                }
+            }
+        } else {
+            for _ in 0..n {
+                out.push(0);
+            }
+        }
+    }
+    if let Some(j) = last {
+        if j < out.len() {
+            out[j] = add(out[j], left);
+        }
+    }
+    out
+}
