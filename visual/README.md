@@ -24,10 +24,13 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   (an angle in `deg`, `rad`, `grad` or `turn`, or `to` a side or corner, and up to 8 stops with
   up to two places each; a hint between stops is skipped). Its tokens go in the grid side table
   and are read when the value is computed, with the element's `currentColor`. Only the top
-  layer of a list is kept, and `url()` images aren't kept yet. And `box-shadow` (and
+  layer of a list is kept. A `url()` image (`backdrop.rt`) is numbered in the side table's list
+  of URLs, with `background-repeat`, `background-position` (one, two or four values) and
+  `background-size`, read from their longhands or the `background` shorthand (the position
+  before a `/`, the size after it). And `box-shadow` (and
   `-webkit-box-shadow`): up to 4 shadows, each `inset`, two to four lengths and a color.
-- Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (its color
-  and a gradient), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
+- Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (its color,
+  a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
   `grid-row`, `grid-column`, `border-radius` (with `/` for elliptical corners, and
   `-webkit-border-radius`).
 - `@media` is evaluated on the viewport (see `css/README.md`).

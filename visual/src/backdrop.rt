@@ -1,0 +1,394 @@
+//! A background image from a URL, and where it is drawn: `background-image: url()`,
+//! `background-repeat`, `background-position` and `background-size`, and those parts of the
+//! `background` shorthand. Only the first layer of a list of several is kept.
+
+use css::syntax::Tok;
+use crate::Len;
+use crate::grid::{Raw, table_push};
+use crate::decor::{lower, same};
+use crate::values::{Basis, Spec, components, len_of, length_in};
+
+/// How big a tile of the image is (CSS Backgrounds 3 §3.9).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Size {
+    /// Its own size (or what its proportions give for a given side).
+    Auto,
+    Cover,
+    Contain,
+    /// A width and a height, either `Len::Auto`.
+    Given(Len, Len),
+}
+
+/// An element's background image: the URL's number in `Grids::urls`, whether the image repeats
+/// across and down, where its first tile sits in the padding box (as a length or a percentage of
+/// the room left beside the tile), and the tiles' size.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Back {
+    pub url: Option<u32>,
+    pub repeat_x: bool,
+    pub repeat_y: bool,
+    pub x: Len,
+    pub y: Len,
+    pub size: Size,
+}
+
+pub fn initial() -> Back {
+    Back { url: None, repeat_x: true, repeat_y: true, x: Len::Px(0), y: Len::Px(0), size: Size::Auto }
+}
+
+/// The most URLs a document's backgrounds name.
+pub const MAX_URLS: usize = 256;
+
+/// The URL of the first `url()` in `v`.
+pub fn url_in(v: &[Tok]) -> Option<Vec<u8>> {
+    let mut k: usize = 0;
+    while k < v.len() {
+        match v.get(k) {
+            Some(Tok::Url(u)) => return Some(u.clone()),
+            Some(Tok::Function(f)) => {
+                if same(f.as_slice(), b"url") {
+                    let mut j = k + 1;
+                    while j < v.len() {
+                        match v.get(j) {
+                            Some(Tok::Str(u)) => return Some(u.clone()),
+                            Some(Tok::Whitespace) => {}
+                            _ => return None,
+                        }
+                        j += 1;
+                    }
+                    return None;
+                }
+            }
+            Some(Tok::Comma) => return None,
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The keyword `t` is, if it is one identifier.
+fn word(t: &[Tok]) -> Option<Vec<u8>> {
+    match t {
+        [Tok::Ident(w)] => {
+            let mut out: Vec<u8> = Vec::new();
+            for &c in w.as_slice() {
+                out.push(lower(c));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn is_repeat(w: &[u8]) -> bool {
+    w == b"repeat" || w == b"no-repeat" || w == b"repeat-x" || w == b"repeat-y" || w == b"space" || w == b"round"
+}
+
+fn is_place(w: &[u8]) -> bool {
+    w == b"left" || w == b"right" || w == b"top" || w == b"bottom" || w == b"center"
+}
+
+/// Whether component `t` is a length or a percentage.
+fn is_length(t: &[Tok]) -> bool {
+    match length_in(t, false) {
+        Some(Spec::Length(_, _)) | Some(Spec::Percent(_)) | Some(Spec::Calc(_, _)) => true,
+        _ => false,
+    }
+}
+
+/// The components of the first layer of `v` (up to its first top-level comma), with each `/`
+/// made a component of its own.
+fn first_layer(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut layer: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            Tok::Comma => {
+                if depth == 0 {
+                    break;
+                }
+            }
+            Tok::Delim(b'/') => {
+                if depth == 0 {
+                    layer.push(Tok::Whitespace);
+                    layer.push(Tok::Delim(b'/'));
+                    layer.push(Tok::Whitespace);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        layer.push(t.clone());
+    }
+    components(layer.as_slice())
+}
+
+fn join(parts: &[Vec<Tok>]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    for p in parts {
+        if out.len() > 0 {
+            out.push(Tok::Whitespace);
+        }
+        for t in p.as_slice() {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+/// The `background` shorthand's tiling, position and size parts, as the token lists their
+/// longhands would have (empty for one not given): the repeat keywords, the position before a
+/// `/`, and up to two sizes after it.
+pub fn split(v: &[Tok]) -> (Vec<Tok>, Vec<Tok>, Vec<Tok>) {
+    let parts = first_layer(v);
+    let mut repeat: Vec<Vec<Tok>> = Vec::new();
+    let mut place: Vec<Vec<Tok>> = Vec::new();
+    let mut size: Vec<Vec<Tok>> = Vec::new();
+    let mut after_slash = false;
+    let mut sizes: usize = 0;
+    for k in 0..parts.len() {
+        let Some(p) = parts.get(k) else {
+            continue
+        };
+        let p = p.as_slice();
+        if let [Tok::Delim(b'/')] = p {
+            after_slash = true;
+            continue;
+        }
+        let w = word(p);
+        if after_slash && sizes < 2 {
+            let sized = match &w {
+                Some(w) => w.as_slice() == b"cover" || w.as_slice() == b"contain" || w.as_slice() == b"auto",
+                None => is_length(p),
+            };
+            if sized {
+                size.push(p.to_vec());
+                sizes = sizes.saturating_add(1);
+                continue;
+            }
+            sizes = 2;
+        }
+        match &w {
+            Some(w) => {
+                if is_repeat(w.as_slice()) {
+                    repeat.push(p.to_vec());
+                } else if is_place(w.as_slice()) && !after_slash {
+                    place.push(p.to_vec());
+                }
+            }
+            None => {
+                if !after_slash && is_length(p) {
+                    place.push(p.to_vec());
+                }
+            }
+        }
+    }
+    (join(repeat.as_slice()), join(place.as_slice()), join(size.as_slice()))
+}
+
+/// A longhand's value: its tokens, kept in `table`, or `initial` for none.
+pub fn keep(v: Vec<Tok>, table: &mut Vec<Raw>) -> Spec {
+    if v.len() == 0 { Spec::Initial } else { table_push(table, Raw::Tokens(v)) }
+}
+
+/// Whether the image repeats across and down.
+fn repeat_of(v: &[Tok]) -> (bool, bool) {
+    let parts = first_layer(v);
+    let one = |k: usize| -> Option<bool> {
+        let w = word(parts.get(k)?.as_slice())?;
+        Some(w.as_slice() != b"no-repeat")
+    };
+    if parts.len() == 1 {
+        if let Some(w) = word(parts.get(0).map(|p| p.as_slice()).unwrap_or(&[])) {
+            if w.as_slice() == b"repeat-x" {
+                return (true, false);
+            }
+            if w.as_slice() == b"repeat-y" {
+                return (false, true);
+            }
+        }
+        let r = one(0).unwrap_or(true);
+        return (r, r);
+    }
+    (one(0).unwrap_or(true), one(1).unwrap_or(true))
+}
+
+const HALF: i64 = 50_000_000;
+const WHOLE: i64 = 100_000_000;
+
+/// A position keyword's percentage, and whether it is about the vertical axis (`Some(true)`),
+/// the horizontal one (`Some(false)`), or either (`None`, for `center`).
+fn place_of(w: &[u8]) -> (i64, Option<bool>) {
+    if w == b"left" {
+        (0, Some(false))
+    } else if w == b"right" {
+        (WHOLE, Some(false))
+    } else if w == b"top" {
+        (0, Some(true))
+    } else if w == b"bottom" {
+        (WHOLE, Some(true))
+    } else {
+        (HALF, None)
+    }
+}
+
+/// An edge keyword and an offset from it: from the left or top, `offset`; from the right or
+/// bottom, 100% less it.
+fn from_edge(pct: i64, offset: Len) -> Len {
+    if pct == 0 {
+        return offset;
+    }
+    match offset {
+        Len::Px(x) => Len::Pct(WHOLE, 0i64.saturating_sub(x)),
+        Len::Pct(p, x) => Len::Pct(WHOLE.saturating_sub(p), 0i64.saturating_sub(x)),
+        _ => Len::Pct(pct, 0),
+    }
+}
+
+/// The first tile's horizontal and vertical position (CSS Backgrounds 3 §3.6): one or two
+/// values, keywords or lengths, or four (two edges, each with an offset).
+fn position_of(v: &[Tok], b: &Basis) -> (Len, Len) {
+    let parts = first_layer(v);
+    let n = parts.len();
+    let centre = Len::Pct(HALF, 0);
+    let len = |p: &[Tok]| -> Len {
+        match length_in(p, false) {
+            Some(s) => len_of(s, b, Len::Px(0)),
+            None => Len::Px(0),
+        }
+    };
+    let at = |k: usize| -> (Option<Vec<u8>>, Len) {
+        match parts.get(k) {
+            Some(p) => match word(p.as_slice()) {
+                Some(w) => {
+                    let (pct, _) = place_of(w.as_slice());
+                    (Some(w), Len::Pct(pct, 0))
+                }
+                None => (None, len(p.as_slice())),
+            },
+            None => (None, Len::Px(0)),
+        }
+    };
+    let vertical = |w: &Option<Vec<u8>>| -> Option<bool> {
+        match w {
+            Some(w) => place_of(w.as_slice()).1,
+            None => None,
+        }
+    };
+    if n == 1 {
+        let (w, l) = at(0);
+        if vertical(&w) == Some(true) {
+            return (centre, l);
+        }
+        return (l, centre);
+    }
+    if n == 2 {
+        let (w0, l0) = at(0);
+        let (w1, l1) = at(1);
+        // `top left` and `center left` name the vertical one first.
+        if vertical(&w0) == Some(true) || vertical(&w1) == Some(false) {
+            return (l1, l0);
+        }
+        return (l0, l1);
+    }
+    if n == 4 {
+        let (w0, _) = at(0);
+        let (_, o0) = at(1);
+        let (w2, _) = at(2);
+        let (_, o2) = at(3);
+        let edge = |w: &Option<Vec<u8>>| -> i64 {
+            match w {
+                Some(w) => place_of(w.as_slice()).0,
+                None => 0,
+            }
+        };
+        let first = from_edge(edge(&w0), o0);
+        let second = from_edge(edge(&w2), o2);
+        if vertical(&w0) == Some(true) {
+            return (second, first);
+        }
+        return (first, second);
+    }
+    (Len::Px(0), Len::Px(0))
+}
+
+fn size_of(v: &[Tok], b: &Basis) -> Size {
+    let parts = first_layer(v);
+    let one = |k: usize| -> Len {
+        match parts.get(k) {
+            Some(p) => match length_in(p.as_slice(), false) {
+                Some(s) => match len_of(s, b, Len::Auto) {
+                    Len::Px(x) => Len::Px(x.max(0)),
+                    Len::Pct(p, x) => Len::Pct(p.max(0), x),
+                    _ => Len::Auto,
+                },
+                None => Len::Auto,
+            },
+            None => Len::Auto,
+        }
+    };
+    if parts.len() == 1 {
+        if let Some(w) = word(parts.get(0).map(|p| p.as_slice()).unwrap_or(&[])) {
+            if w.as_slice() == b"cover" {
+                return Size::Cover;
+            }
+            if w.as_slice() == b"contain" {
+                return Size::Contain;
+            }
+        }
+    }
+    let w = one(0);
+    let h = if parts.len() > 1 { one(1) } else { Len::Auto };
+    if w == Len::Auto && h == Len::Auto { Size::Auto } else { Size::Given(w, h) }
+}
+
+fn tokens(s: Spec, table: &[Raw]) -> Option<&[Tok]> {
+    match s {
+        Spec::Grid(k) => match table.get(k as usize) {
+            Some(Raw::Tokens(v)) => Some(v.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The background image from the cascaded image, repeat, position and size, the URL numbered
+/// in `urls` (added if it is new and there is room).
+pub fn resolve(image: Spec, repeat: Spec, position: Spec, size: Spec, table: &[Raw], b: &Basis, urls: &mut Vec<Vec<u8>>) -> Back {
+    let mut back = initial();
+    if let Some(v) = tokens(image, table) {
+        if let Some(u) = url_in(v) {
+            let mut found: Option<u32> = None;
+            for k in 0..urls.len() {
+                if let Some(x) = urls.get(k) {
+                    if x.as_slice() == u.as_slice() {
+                        found = Some(k.min(MAX_URLS) as u32);
+                        break;
+                    }
+                }
+            }
+            if found.is_none() && urls.len() < MAX_URLS {
+                found = Some(urls.len() as u32);
+                urls.push(u);
+            }
+            back.url = found;
+        }
+    }
+    if let Some(v) = tokens(repeat, table) {
+        let (x, y) = repeat_of(v);
+        back.repeat_x = x;
+        back.repeat_y = y;
+    }
+    if let Some(v) = tokens(position, table) {
+        let (x, y) = position_of(v, b);
+        back.x = x;
+        back.y = y;
+    }
+    if let Some(v) = tokens(size, table) {
+        back.size = size_of(v, b);
+    }
+    back
+}

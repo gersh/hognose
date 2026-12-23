@@ -125,6 +125,15 @@ control with the keyboard.
   box's sides (an integer square root); stops without a place are spread as CSS Images §3.4.3
   says. A `repeating-linear-gradient` is drawn once, and a list of several gradients shows only
   its top one.
+- Background images from URLs (`backdrop.rt`): tiles sized by `background-size` (`cover`,
+  `contain`, lengths and percentages, an `auto` side kept in proportion), the first placed in
+  the padding box by `background-position` (keywords, lengths, percentages of the room left,
+  and edge offsets such as `right 10px top 5px`), repeated across and down as
+  `background-repeat` says, over the border box and inside its rounded corners; on inline
+  elements too, and the root's (or the body's) over the whole canvas, placed in the viewport.
+  `raster` draws the tiles pixel by pixel, so a 1×1 pattern costs what the area does. Only the
+  first layer of a list is drawn; `background-attachment`, `-origin` and `-clip` keep their
+  initial values. The hand page: 99.9% of pixels as Chromium paints them.
 - Images that fail to load: with alt text, that text after room for Chromium's 16-pixel
   broken-image icon (the icon itself isn't drawn), as an inline block that ignores the
   `width` and `height` attributes; without, a box of their size, or 16 pixels square. One
@@ -179,7 +188,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.3% of 554,559 points agree. The points that
+hand-written pages without images and 40 random documents: 98.3% of 566,485 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -268,14 +277,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 55 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 57 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes and inline SVG shapes, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 110/110 page layouts, 4,508/4,508 elements;
+    800 and 360 px wide: 114/114 page layouts, 4,578/4,578 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    806/820 page layouts with every box within 1 px; 51,170/51,852 elements. The rest are mostly
+    814/828 page layouts with every box within 1 px; 51,310/51,992 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

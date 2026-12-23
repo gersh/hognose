@@ -321,6 +321,34 @@ BUGS = [
      """    for k in 0..17 {
         let (c, s) = CIRCLE[k];""",
      "//boxes"),
+    ("a background tile's offset is wrapped by a tile width that may be zero",
+     "raster/src/lib.rt",
+     "    if again && n > 0 {\n        let m = d % n;",
+     "    if again {\n        let m = d % n;",
+     "//raster"),
+    ("a url() is read past the end of its tokens",
+     "visual/src/backdrop.rt",
+     """                    while j < v.len() {
+                        match v.get(j) {""",
+     """                    while j <= v.len() {
+                        match Some(&v[j]) {""",
+     "//visual"),
+    ("a url() scan that never moves past whitespace",
+     "visual/src/backdrop.rt",
+     """                            Some(Tok::Whitespace) => {}
+                            _ => return None,
+                        }
+                        j += 1;""",
+     """                            Some(Tok::Whitespace) => continue,
+                            _ => return None,
+                        }
+                        j += 1;""",
+     "//visual"),
+    ("cover and contain divide by an image height that may be zero",
+     "boxes/src/backdrop.rt",
+     "    if c > 0 { clamp(clamp(a).saturating_mul(clamp(b)) / c) } else { 0 }",
+     "    if c != i64::MIN { clamp(clamp(a).saturating_mul(clamp(b)) / c) } else { 0 }",
+     "//boxes"),
     ("a column's share is divided by a width that may be zero",
      "boxes/src/spread.rt",
      "    if c <= 0 {",

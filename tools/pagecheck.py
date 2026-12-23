@@ -28,6 +28,8 @@ sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import run_box_tests as T
 
 IMAGE_TYPES = {b'\x89PNG': '.png', b'GIF8': '.gif', b'\xff\xd8\xff': '.jpg'}
+# The most background images a snapshot fetches.
+MAX_BACKGROUNDS = 40
 
 
 def fetch(url):
@@ -50,6 +52,40 @@ def load(page):
         return html, None, images
     body, charset = fetch(page)
     html = body.decode(charset, errors='replace')
+    images, seen = [], {}
+
+    def get(url):
+        """The image at absolute `url` as the snapshot names it, fetched once; None if it
+        could not be fetched or isn't a PNG, GIF or JPEG."""
+        if url not in seen:
+            seen[url] = None
+            try:
+                data, _ = fetch(url)
+                ext = next((e for magic, e in IMAGE_TYPES.items() if data.startswith(magic)), None)
+                if ext:
+                    seen[url] = f'img{len(images)}{ext}'
+                    images.append((seen[url], data))
+            except Exception:
+                pass
+        return seen[url]
+
+    backgrounds = []
+
+    def css_urls(css, base):
+        """`css` with its url() images fetched (up to MAX_BACKGROUNDS of them) and named as the
+        snapshot has them, the others made absolute, so that neither browser loads them."""
+        def one(m):
+            u = m.group(2).strip()
+            if u.startswith('data:'):
+                return m.group(0)
+            url = urllib.parse.urljoin(base, u.replace('&amp;', '&'))
+            if url not in seen and len(backgrounds) >= MAX_BACKGROUNDS:
+                return f'url("{url}")'
+            if url not in seen:
+                backgrounds.append(url)
+            name = get(url)
+            return f'url("{name or url}")'
+        return re.sub(r"url\(\s*([\"']?)([^\"')]+)\1\s*\)", one, css)
 
     def sheet(m):
         tag = m.group(0)
@@ -59,32 +95,22 @@ def load(page):
         if not href:
             return tag
         media = re.search(r'media=["\']([^"\']+)', tag, re.I)
+        url = urllib.parse.urljoin(page, href.group(1).replace('&amp;', '&'))
         try:
-            css, cs = fetch(urllib.parse.urljoin(page, href.group(1).replace('&amp;', '&')))
+            css, cs = fetch(url)
         except Exception as e:
             # Dropped, so that neither browser has it.
             print(f'(could not fetch the sheet {href.group(1)}: {e})', file=sys.stderr)
             return ''
         m_attr = f' media="{media.group(1)}"' if media else ''
-        return f'<style{m_attr}>{css.decode(cs, errors="replace")}</style>'
+        return f'<style{m_attr}>{css_urls(css.decode(cs, errors="replace"), url)}</style>'
+    html = re.sub(r'<style\b([^>]*)>(.*?)</style\s*>', lambda m: f'<style{m.group(1)}>{css_urls(m.group(2), page)}</style>', html, flags=re.S | re.I)
     html = re.sub(r'<link\b[^>]*>', sheet, html, flags=re.I)
-    images, seen = [], {}
+    html = re.sub(r'(\bstyle=")([^"]*)(")', lambda m: m.group(1) + css_urls(m.group(2), page) + m.group(3), html, flags=re.I)
 
     def image(m):
         src = m.group(2).replace('&amp;', '&')
-        if src not in seen:
-            seen[src] = None
-            try:
-                data, _ = fetch(urllib.parse.urljoin(page, src))
-                ext = next((e for magic, e in IMAGE_TYPES.items() if data.startswith(magic)), None)
-                if ext:
-                    seen[src] = f'img{len(images)}{ext}'
-                    images.append((seen[src], data))
-            except Exception:
-                pass
-        return m.group(1) + (seen[src] or src) + m.group(3)
-    html = re.sub(r'(<img\b[^>]*?\bsrc=["\']?)([^"\' >]+)(["\']?)', image, html, flags=re.I)
-    html = re.sub(r'(<video\b[^>]*?\bposter=["\']?)([^"\' >]+)(["\']?)', image, html, flags=re.I)
+        return m.group(1) + (get(urllib.parse.urljoin(page, src)) or src) + m.group(3)
     return html, page, images
 
 

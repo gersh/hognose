@@ -36,6 +36,13 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **Background images from URLs.** `background-image: url()`, `background-repeat`,
+  `background-position` and `background-size`, and those parts of the `background` shorthand,
+  on blocks, inline elements and the canvas; the GUI fetches the images the styles name. The
+  hand page is 99.9% of Chromium's pixels. Site snapshots (`tools/pagecheck.py`) now fetch the
+  CSS images too, so the site scores can count them.
+- **A paragraph that clears floats lays its lines out below them.** Its words were placed as
+  if it still sat beside the floats before it: pushed right, or below them all.
 - **`background-color: inherit` takes the parent's color.** It was transparent: Wikipedia's
   figure captions lost their gray.
 - **Empty boxes between margins are placed as in Chromium.** A box whose margins collapse

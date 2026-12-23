@@ -36,6 +36,9 @@ pub enum Item {
     /// `argb` through a coverage mask (`w × h` bytes, rows top to bottom) whose top left
     /// pixel is at `(x, y)` (whole pixels, in 1/64 pixels): an SVG shape's fill or stroke.
     Mask { x: i64, y: i64, w: usize, h: usize, cov: Vec<u8>, argb: u32 },
+    /// Picture `node` drawn as tiles `w × h`, one at `(x, y)`, repeated across and down as
+    /// `repeat` says, inside `area`: a background image.
+    Tiles { node: usize, x: i64, y: i64, w: i64, h: i64, area: Shape, repeat: (bool, bool) },
 }
 
 fn body_of(d: &Doc, root: usize) -> Option<usize> {
@@ -167,6 +170,12 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
                 out.push(item);
             }
         }
+        if !skip_background && !v.flow.masked {
+            let (px, py, pw, ph) = (add(b.x, l), add(y, t), sub(b.w, add(l, r)).max(0), sub(h, add(t, bo)).max(0));
+            if let Some(item) = crate::backdrop::item(d, b.node, outer, (px, py, pw, ph)) {
+                out.push(item);
+            }
+        }
         if insets {
             crate::round::shadows(out, &v, border_box, true);
         }
@@ -176,9 +185,14 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
     if !skip_background && !v.flow.masked {
         fill(out, b.x, y, b.w, h, v.background);
     }
+    let (px, py, pw, ph) = (add(b.x, l), add(y, t), sub(b.w, add(l, r)).max(0), sub(h, add(t, bo)).max(0));
     if let Some(g) = image {
-        let (px, py, pw, ph) = (add(b.x, l), add(y, t), sub(b.w, add(l, r)).max(0), sub(h, add(t, bo)).max(0));
         if let Some(item) = crate::gradient::item(&g, Shape { x: px, y: py, w: pw, h: ph, radii: [0; 8] }) {
+            out.push(item);
+        }
+    }
+    if !skip_background && !v.flow.masked {
+        if let Some(item) = crate::backdrop::item(d, b.node, border_box, (px, py, pw, ph)) {
             out.push(item);
         }
     }
@@ -209,6 +223,17 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
     let (ix, iy) = (add(b.x, outer[3]), add(y, outer[0]));
     let (iw, ih) = (sub(b.w, add(outer[1], outer[3])).max(0), sub(h, add(outer[0], outer[2])).max(0));
     ring(out, ix, iy, iw, ih, half, inner_colors, gap);
+}
+
+/// A span's background image over its border box `shape`, placed in its padding box.
+fn span_image(d: &Doc, out: &mut Vec<Item>, s: &crate::Span, v: &visual::Visual, shape: Shape) {
+    let l = if s.first { v.border_left.width } else { 0 };
+    let r = if s.last { v.border_right.width } else { 0 };
+    let (t, b) = (v.border_top.width, v.border_bottom.width);
+    let pad = (add(s.x, l), add(s.y, t), sub(s.w, add(l, r)).max(0), sub(s.h, add(t, b)).max(0));
+    if let Some(item) = crate::backdrop::item(d, s.node, shape, pad) {
+        out.push(item);
+    }
 }
 
 /// What a box's inline content draws: its inline elements' backgrounds and borders, its words
@@ -272,11 +297,17 @@ fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut 
                 if s.first { v.border_left.width } else { 0 },
             ];
             let colors = [v.border_top.color, v.border_right.color, v.border_bottom.color, v.border_left.color];
-            crate::round::decorate(out, Shape { x: s.x, y: s.y, w: s.w, h: s.h, radii }, bg, widths, colors);
+            let shape = Shape { x: s.x, y: s.y, w: s.w, h: s.h, radii };
+            crate::round::decorate(out, shape, bg, [0, 0, 0, 0], colors);
+            if !v.flow.masked {
+                span_image(d, out, s, &v, shape);
+            }
+            crate::round::decorate(out, shape, 0, widths, colors);
             continue;
         }
         if !v.flow.masked {
             fill(out, s.x, s.y, s.w, s.h, v.background);
+            span_image(d, out, s, &v, Shape { x: s.x, y: s.y, w: s.w, h: s.h, radii: [0; 8] });
         }
         fill(out, s.x, s.y, s.w, v.border_top.width, v.border_top.color);
         fill(out, s.x, sub(add(s.y, s.h), v.border_bottom.width), s.w, v.border_bottom.width, v.border_bottom.color);
@@ -562,6 +593,24 @@ enum Layer {
 /// other positioned boxes there by `z-index` (each is drawn as if it made a stacking context).
 pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
+    // The root's background image, or the body's for a root without a background, covers the
+    // canvas, placed in the viewport (CSS Backgrounds 3 §2.11.2).
+    let rv = visual_of(d, root);
+    let source = if rv.decor.back.url.is_some() {
+        Some(root)
+    } else if rv.background >> 24 == 0 {
+        body_of(d, root)
+    } else {
+        None
+    };
+    if let Some(n) = source {
+        let vw = clamp(d.width).saturating_mul(64);
+        let vh = clamp(d.height).saturating_mul(64);
+        let area = Shape { x: 0, y: 0, w: l.width.max(vw), h: l.height.max(vh), radii: [0; 8] };
+        if let Some(item) = crate::backdrop::item(d, n, area, (0, 0, vw, vh)) {
+            out.push(item);
+        }
+    }
     let mut adv = Advances::new();
     let mut work: Vec<Layer> = Vec::new();
     work.push(Layer::Box(0));
@@ -628,6 +677,22 @@ fn picture(c: &mut Canvas, images: &[Bitmap], node: usize, at: (i64, i64, i64, i
                 Some(s) => c.image_in(b.rgba.as_slice(), b.width, b.height, r, s),
                 None => c.image(b.rgba.as_slice(), b.width, b.height, r),
             }
+            break;
+        }
+    }
+}
+
+/// Picture `node` as tiles `(x, y, w, h)` (1/64 pixels), repeated as `repeat` says, inside
+/// `area`; whole-pixel tiles, as Chromium draws them.
+fn tiles(c: &mut Canvas, images: &[Bitmap], node: usize, tile: (i64, i64, i64, i64), area: Shape, repeat: (bool, bool)) {
+    let (x, y, w, h) = tile;
+    for b in images {
+        if b.node == node {
+            let x0 = round_px(x);
+            let y0 = round_px(y);
+            let r = Rect { x: x0, y: y0, w: round_px(w).max(1), h: round_px(h).max(1) };
+            let round = area.radii.iter().any(|&q| q != 0);
+            c.tiled(b.rgba.as_slice(), b.width, b.height, r, raster::shape::bounds(&area), repeat, if round { Some(area) } else { None });
             break;
         }
     }
@@ -706,6 +771,9 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
             }
             Item::Mask { x, y, w, h, cov, argb } => {
                 c.glyph(cov.as_slice(), *w, *h, *x / 64, sub(*y, dy) / 64, *argb);
+            }
+            Item::Tiles { node, x, y, w, h, area, repeat } => {
+                tiles(c, images, *node, (*x, sub(*y, dy), *w, *h), Shape { y: sub(area.y, dy), ..*area }, *repeat);
             }
         }
     }
