@@ -29,8 +29,13 @@ new; the README has what is verified and how it is tested.
 - **Fallback fonts for Thai, Khmer, Myanmar and Telugu.** Fonts with CFF outlines are read for
   their metrics, and Loma and Unifont are fallbacks where installed, in the order Chromium finds
   them, so text in those scripts is laid out the width and height Chromium gives it. Wikipedia's
-  article page lists languages in them: its mismatched boxes went from 133 to 62. (Their
-  outlines aren't drawn yet.)
+  article page lists languages in them: its mismatched boxes went from 133 to 62.
+- **CFF outlines are drawn.** The `font` crate runs Type 2 charstrings (subroutines, hints
+  skipped, flex, CID-keyed fonts) into cubic outlines and the rasterizer draws cubic curves as
+  FreeType does, so Thai (Loma), Khmer, Myanmar and Telugu (Unifont) text is painted, as is any
+  OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
+  every one identical to FreeType's. The graphical browser, Docker image and installers now
+  carry Loma and Unifont.
 - **`:nth-child()` and its family.** `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`
   and `:nth-last-of-type()` with `An+B`, `odd`, `even` and `of S`, so zebra-striped tables and
   alternating layouts get their rules. They used to make the rule invalid.

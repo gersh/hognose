@@ -18,6 +18,15 @@ if [ -f "$wqy" ]; then
   cp "$wqy" "$stage/usr/local/share/hognose/fonts/"
   cp /usr/share/doc/fonts-wqy-zenhei/copyright "$stage/usr/local/share/hognose/fonts/LICENSE.wqy-zenhei"
 fi
+# Loma (Thai; fonts-tlwg-loma-otf) and Unifont (fonts-unifont) where they are installed.
+for f in tlwg/Loma.otf:fonts-tlwg-loma-otf unifont/unifont.otf:fonts-unifont; do
+  path=/usr/share/fonts/opentype/${f%%:*}
+  package=${f##*:}
+  if [ -f "$path" ]; then
+    cp "$path" "$stage/usr/local/share/hognose/fonts/"
+    cp "/usr/share/doc/$package/copyright" "$stage/usr/local/share/hognose/fonts/LICENSE.$package"
+  fi
+done
 chmod 755 "$stage"/usr/local/bin/*
 git -C "$root" rev-parse HEAD > "$stage/usr/local/share/hognose/commit"
 tar -C "$stage" --owner=0 --group=0 -czf "$out" usr

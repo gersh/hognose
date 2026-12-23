@@ -188,8 +188,9 @@ character a face lacks is measured and drawn in a fallback (DejaVu Sans first fo
 and mono faces): FreeSans, Loma (Thai), FreeSerif, WenQuanYi Zen Hei and Unifont (Khmer,
 Myanmar, Telugu), in that order, as fontconfig orders them for Chromium; serif text tries
 FreeSerif before FreeSans. With `line-height: normal` its line is as tall as that font's would
-be. Loma and Unifont have CFF outlines, which aren't drawn yet: their text is laid out right
-and painted blank, and the graphical browser doesn't load them yet.
+be. Loma and Unifont have CFF outlines, drawn by the `font` crate's CFF interpreter; the
+graphical browser loads them where they are installed, and the Docker image and installers
+include them.
 A font that sets USE_TYPO_METRICS has its typographic ascent, descent and gap, as in Skia.
 Two letters either side of an inline element's edge are kerned, as Chromium shapes a run of
 one font across elements, unless the edge has margin, border or padding or the font, size,

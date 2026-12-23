@@ -11,7 +11,7 @@ either `error ...` or one well-formed bitmap per glyph asked for. Where FreeType
 real glyph of the case, how often all those bitmaps agree is counted too (corrupt fonts are where
 rasterizers legitimately differ, so this is reported, not required).
 
-    python3 tests/run_font_fuzz.py FONT.ttf... [--seed N] [--cases N] [--binary PATH]
+    python3 tests/run_font_fuzz.py FONT.ttf|FONT.otf... [--seed N] [--cases N] [--binary PATH]
 """
 import io, os, random, struct, subprocess, sys
 
@@ -134,7 +134,7 @@ def freetype_all(data, glyphs, size, shift):
 
 
 def main():
-    paths = [a for a in sys.argv[1:] if a.endswith(".ttf")]
+    paths = [a for a in sys.argv[1:] if a.endswith((".ttf", ".otf"))]
     binary = arg("--binary", BINARY)
     rng = random.Random(int(arg("--seed", "1")))
     cases = int(arg("--cases", "2000"))

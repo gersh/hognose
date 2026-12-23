@@ -76,7 +76,7 @@ whose build fails unless the proofs check.
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
 | Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does) | `image` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused); 30,000 fuzzed files |
 | Images in the pager with `--ansi`: half-block cells in 24-bit color, sized from `width`/`height` | `layout`, `browse` | total (scaling and drawing) | 16 loopback cases read back cell by cell |
-| Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; 30,000 fuzzed fonts |
+| Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), CFF outlines (a Type 2 charstring interpreter, CID-keyed fonts too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 TrueType fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; on 47 CFF fonts: 353,580 bitmaps identical; 32,000 fuzzed fonts |
 | Painting: a framebuffer with clipped, alpha-blended fills, anti-aliased rounded rectangles, linear gradients, blurred shadows, glyphs, bilinear-scaled images and text (for the GUI) | `raster` | total; every write is inside the canvas | 400 random scripts against a numpy model, every pixel identical |
 | CSS box properties: colors, fonts, `line-height`, margins, borders, padding, sizes and limits, `box-sizing`, `vertical-align`, their shorthands and HTML's presentational attributes (for the GUI) | `visual` | total | through `boxes` |
 | Layout in pixels: the box model, margin collapsing, inline formatting with the fonts' metrics, line breaking, `text-align`, `line-height`, `vertical-align`, inline-blocks and images, lists, tables, floats, flexbox, grid, `calc()`, custom properties, `@supports`, positioning (`relative`, `absolute`, `fixed`), `z-index`, `overflow` clipping, translations, `object-fit`, `visibility`, form controls, borders and backgrounds with rounded corners, linear gradients and box shadows, generated content (`::before`, `::after`), CSS counters and quotes, inside list markers and `<summary>` triangles, painted on the canvas; media queries on the viewport; hit testing | `boxes` | total | every element's box against Chromium within 1 px: 50 hand-written pages at two widths 100/100, random documents (two seeds of 300) 786/800 page layouts (50,014/50,696 elements); property tests on 2,100 random and extreme documents; screenshot goldens, 99.7% of pixels as Chromium paints them (Thai and Khmer text, in fonts whose CFF outlines are not drawn yet, is blank); `elementFromPoint` at 524,744 points, 98.3% agree |
@@ -87,7 +87,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 201 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 204 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -585,7 +585,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `gzip/` | The `gzip` and `deflate` content codings, proved against RFC 1952 and 1950; `zdump` is its test CLI |
 | `third_party/zlib/` | Rattle's verified zlib, decompression only (Apache-2.0; its `NOTICE` and `licenses/` cover the code it derives from) |
 | `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |
-| `font/`, `glyphdump/` | The TrueType reader and rasterizer, and a CLI that prints metrics and glyph bitmaps |
+| `font/`, `glyphdump/` | The TrueType and CFF reader and rasterizer, and a CLI that prints metrics and glyph bitmaps |
 | `raster/`, `paint/` | The framebuffer and painting, and a CLI that runs a drawing script and prints a PPM |
 | `visual/`, `boxes/`, `boxdump/` | CSS box properties, pixel layout and its display list, form controls and hit testing, and a CLI that prints every element's box, paints the page or says what is under a point |
 | `vnc/`, `vncdump/` | The RFB (VNC) server protocol, and a CLI that plays a session from a script |
@@ -595,7 +595,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `shell/`, `gui/` | The graphical browser's bar, keys and frame differences, and the browser itself |
 | `devtools/` | View source and the inspector, for the GUI and `boxdump` |
 | `third_party/dejavu/` | The DejaVu fonts, the GUI's defaults (Bitstream Vera license; DejaVu's changes are public domain) |
-| `third_party/freefont/` | GNU FreeFont's FreeSans and FreeSerif, the fallbacks for characters DejaVu lacks (GPL 3 or later, with the font exception). WenQuanYi Zen Hei, the fallback for Chinese, Japanese and Korean, isn't vendored: it is used where it is installed (`fonts-wqy-zenhei`), and the Docker image and installers include it |
+| `third_party/freefont/` | GNU FreeFont's FreeSans and FreeSerif, the fallbacks for characters DejaVu lacks (GPL 3 or later, with the font exception). WenQuanYi Zen Hei (Chinese, Japanese and Korean), Loma (Thai) and Unifont (Khmer, Myanmar, Telugu and more) aren't vendored: they are used where they are installed (`fonts-wqy-zenhei`, `fonts-tlwg-loma-otf`, `fonts-unifont`, each GPL 2 with a font exception), and the Docker image and installers include them |
 | `docs/` | The README's screenshot |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |

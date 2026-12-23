@@ -39,10 +39,19 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
 
 ## What it does
 
-- **Tables.** `head`, `hhea`, `maxp`, `cmap`, `hmtx`, `loca`, `glyf` and `kern`. A font with
-  CFF outlines (`OTTO`) is read for its metrics, so text in it is laid out, and its glyphs have
-  no outlines yet (the `CFF ` table's place is kept). A font with only bitmaps is refused as
-  unsupported. A collection (`ttcf`) is read as its first font.
+- **Tables.** `head`, `hhea`, `maxp`, `cmap`, `hmtx`, `loca`, `glyf`, `CFF ` and `kern`. A
+  font with only bitmaps is refused as unsupported. A collection (`ttcf`) is read as its first
+  font.
+- **CFF outlines** (`cff.rt`, fonts that start `OTTO`). The `CFF ` table's INDEXes and DICTs
+  are read to find the glyph's charstring, its local and global subroutines, and for a
+  CID-keyed font its Font DICT (FDSelect formats 0 and 3). The Type 2 charstring is run as
+  FreeType's unhinted CFF driver runs it: 16.16 numbers, the width found by the first operator
+  that clears the stack, stem hints counted so `hintmask` and `cntrmask` skip their bytes, the
+  path operators (lines, curves and flex) into a cubic outline in font units, and each contour
+  closed as `ps_builder_close_contour` closes it. It runs with a stack of 48, subroutine calls
+  10 deep and a budget of 2^20 operators, so a charstring that loops is cut off. The Font
+  matrix isn't applied (fonts whose matrix isn't the identity at their `unitsPerEm` are drawn
+  at the wrong size), and CFF2 (variable OpenType) isn't read.
 - **cmap.** The best subtable: Unicode format 12, then format 4, then formats 6 and 0, then the
   Mac Roman one.
 - **kern.** The first horizontal format 0 subtable, searched by binary search. GPOS kerning is
@@ -62,7 +71,7 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
     `ft_smooth_raster_overlap` does (up to 262,144 pixels; a larger one is drawn at 1×).
 - **Cache.** 1,024 slots, direct mapped by glyph, size and shift.
 
-Hinting (the bytecode interpreter), variable fonts (`gvar`), drawing CFF outlines and color glyphs are not done.
+Hinting (the bytecode interpreter and the CFF hinter), variable fonts (`gvar`, CFF2) and color glyphs are not done.
 
 ## How it is tested
 
@@ -86,11 +95,15 @@ and `kern CP CP...` print what the tables say.
   - metrics of 182,999 code points;
   - kerning of 198,610 pairs in the 20 fonts with a `kern` table;
   - 637,460 bitmaps, every one identical to FreeType's;
-  - the two non-TrueType fonts tried (color emoji bitmaps, and a CFF font) refused (measured
-    before CFF metrics were read; Loma and Unifont, both CFF, now have their metrics checked).
+  - the color emoji font (bitmaps only) refused.
+- The same test over the 47 CFF fonts on the test machine (Inter and Inter Display in 36
+  weights and styles, the four Loma faces, and seven Unifont fonts, which are CID-keyed): metrics
+  of 458,898 code points, and 353,580 bitmaps, every one identical to FreeType's.
 - `tests/run_font_fuzz.py FONT...` mutates fonts (cut to printable ASCII, with most mutations in
   the tables the crate reads) and draws every glyph of each. 30,000 cases: no crash, no hang
   and no malformed output. Where FreeType also loaded every glyph (11,180 cases), every bitmap
-  matched in 9,742.
+  matched in 9,742. Over CFF fonts (Loma and Inter), 2,000 cases: no crash, no hang and no
+  malformed output; where FreeType also loaded every glyph (560 cases), every bitmap matched in
+  552.
 
 Both need `pip install freetype-py fonttools numpy`.

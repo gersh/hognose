@@ -53,8 +53,10 @@ COPY jsdom/engine/engine.wasm /usr/local/share/hognose/engine.wasm
 COPY third_party/dejavu /usr/local/share/hognose/fonts
 COPY third_party/freefont/FreeSans.ttf third_party/freefont/FreeSerif.ttf /usr/local/share/hognose/fonts/
 COPY third_party/freefont/LICENSE /usr/local/share/hognose/fonts/LICENSE.freefont
-# WenQuanYi Zen Hei, for Chinese, Japanese and Korean (GPL 2 with the font embedding exception).
+# WenQuanYi Zen Hei, for Chinese, Japanese and Korean (GPL 2 with the font embedding exception);
+# Loma for Thai and Unifont for Khmer, Myanmar, Telugu and more (both GPL 2 with a font exception).
 RUN apt-get update -q && apt-get install -y -q --no-install-recommends fonts-wqy-zenhei \
+    fonts-tlwg-loma-otf fonts-unifont \
  && rm -rf /var/lib/apt/lists/*
 ENV HOGNOSE_ENGINE=/usr/local/share/hognose/engine.wasm
 # The graphical browser's VNC port (`gui`).

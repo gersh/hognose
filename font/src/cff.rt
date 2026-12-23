@@ -1,0 +1,622 @@
+//! CFF outlines (the `CFF ` table of an `OTTO` font): Type 2 charstrings run into an outline of
+//! lines and cubic Béziers, as FreeType's CFF driver builds it without hinting:
+//! - the charstring's coordinates are 16.16 font units, and a point is kept in whole font units
+//!   as FreeType's Adobe engine rounds it (scaled by 1/64 with `FT_MulFix`, then shifted right
+//!   10 bits);
+//! - a contour's last point is dropped if it is on the first, and a contour of one point is
+//!   dropped, as `ps_builder_close_contour` does;
+//! - the points are then scaled to 26.6 pixels with `FT_MulFix` and the `head` scale, as for
+//!   TrueType (FreeType normalizes the font matrix; the fonts this reads have one equal to
+//!   1/units-per-em, which normalizes to the identity: another matrix is not applied).
+//!
+//! Name-keyed fonts (one Private DICT) and CID-keyed ones (an FDArray and an FDSelect of format
+//! 0 or 3) are read. Hints are counted, to skip hint masks, and otherwise ignored; `seac`
+//! accents, the arithmetic operators and `CharstringType` 1 are not supported (a glyph using
+//! one is drawn as far as it got). Every function is total: a malformed font gives an empty or
+//! partial outline.
+
+use crate::{Font, Outline, byte, u16_at};
+use crate::glyf::empty;
+use crate::scan::mul_fix;
+
+/// The most arguments on the stack, subroutine calls nested, operators run for one glyph, and
+/// points in an outline.
+const MAX_STACK: usize = 48;
+const MAX_CALLS: usize = 10;
+const MAX_OPS: usize = 1 << 20;
+const MAX_POINTS: usize = 65536;
+/// Coordinates are kept within ±2^40 (16.16), far past any font's.
+const LIMIT: i64 = 1 << 40;
+
+/// An INDEX: `count` objects, whose offsets (`size` bytes each) are at `offsets`, counted from
+/// `base` (the byte before the first object); `end` is where the INDEX ends.
+#[derive(Clone, Copy, Drop)]
+struct Index {
+    count: usize,
+    size: usize,
+    offsets: usize,
+    base: usize,
+    end: usize,
+}
+
+fn at_most(v: i64) -> i64 {
+    if v < -LIMIT { -LIMIT } else if v > LIMIT { LIMIT } else { v }
+}
+
+/// An unsigned number of `size` bytes (1 to 4) at `at`.
+fn offset(d: &[u8], at: usize, size: usize) -> usize {
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    let mut budget: usize = 4;
+    while budget > 0 {
+        budget -= 1;
+        if k >= size {
+            break;
+        }
+        v = v.wrapping_mul(256).wrapping_add(byte(d, at.saturating_add(k)) as u64);
+        k = k.saturating_add(1);
+    }
+    (v & 0xffff_ffff) as usize
+}
+
+/// The INDEX at `at`.
+fn index(d: &[u8], at: usize) -> Index {
+    let count = u16_at(d, at) as usize;
+    if count == 0 {
+        return Index { count: 0, size: 1, offsets: at, base: at, end: at.saturating_add(2) };
+    }
+    let size = byte(d, at.saturating_add(2)) as usize;
+    let size = if size < 1 || size > 4 { 1 } else { size };
+    let offsets = at.saturating_add(3);
+    let base = offsets.saturating_add(count.saturating_add(1).saturating_mul(size)).saturating_sub(1);
+    let last = offset(d, offsets.saturating_add(count.saturating_mul(size)), size);
+    Index { count, size, offsets, base, end: base.saturating_add(last) }
+}
+
+/// Where object `i` of an INDEX starts and ends in the file; empty if it is not there.
+fn object(d: &[u8], ix: Index, i: usize) -> (usize, usize) {
+    if i >= ix.count {
+        return (0, 0);
+    }
+    let a = offset(d, ix.offsets.saturating_add(i.saturating_mul(ix.size)), ix.size);
+    let b = offset(d, ix.offsets.saturating_add(i.saturating_add(1).saturating_mul(ix.size)), ix.size);
+    let (a, b) = (ix.base.saturating_add(a), ix.base.saturating_add(b));
+    if a < 1 || a > b || b > d.len() {
+        return (0, 0);
+    }
+    (a, b)
+}
+
+/// The operands of operator `key` (an operator byte, or 1200 + the byte after an escape) in
+/// the DICT `d[from..to]`, as integers (a real number reads as 0).
+fn entry(d: &[u8], from: usize, to: usize, key: u32) -> Option<Vec<i64>> {
+    let to = to.min(d.len());
+    let mut args: Vec<i64> = Vec::new();
+    let mut i = from;
+    let mut budget = to.saturating_sub(from);
+    while budget > 0 && i < to {
+        budget -= 1;
+        let b0 = byte(d, i);
+        if b0 <= 21 {
+            let op = if b0 == 12 {
+                i = i.saturating_add(1);
+                1200 + byte(d, i)
+            } else {
+                b0
+            };
+            i = i.saturating_add(1);
+            if op == key {
+                return Some(args);
+            }
+            args = Vec::new();
+        } else if b0 == 28 {
+            let v = u16_at(d, i.saturating_add(1)) as i64;
+            args.push(if v >= 32768 { v - 65536 } else { v });
+            i = i.saturating_add(3);
+        } else if b0 == 29 {
+            let v = (u16_at(d, i.saturating_add(1)) as i64) * 65536 + u16_at(d, i.saturating_add(3)) as i64;
+            args.push(if v >= 1 << 31 { v - (1 << 32) } else { v });
+            i = i.saturating_add(5);
+        } else if b0 == 30 {
+            // A real: nibbles up to one of 0xf.
+            i = i.saturating_add(1);
+            let mut more = true;
+            let mut nibbles = to.saturating_sub(i);
+            while more && nibbles > 0 {
+                nibbles -= 1;
+                let b = byte(d, i);
+                if b & 15 == 15 || b >> 4 == 15 {
+                    more = false;
+                }
+                i = i.saturating_add(1);
+            }
+            args.push(0);
+        } else if b0 >= 32 && b0 <= 246 {
+            args.push(b0 as i64 - 139);
+            i = i.saturating_add(1);
+        } else if b0 >= 247 && b0 <= 250 {
+            args.push((b0 as i64 - 247) * 256 + byte(d, i.saturating_add(1)) as i64 + 108);
+            i = i.saturating_add(2);
+        } else if b0 >= 251 && b0 <= 254 {
+            args.push(-(b0 as i64 - 251) * 256 - byte(d, i.saturating_add(1)) as i64 - 108);
+            i = i.saturating_add(2);
+        } else {
+            i = i.saturating_add(1);
+        }
+        if args.len() > MAX_STACK {
+            args = Vec::new();
+        }
+    }
+    None
+}
+
+fn arg(v: &[i64], i: usize) -> i64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+/// A file position from a DICT operand.
+fn place(v: i64) -> usize {
+    if v < 0 || v > 1 << 32 { 0 } else { v as usize }
+}
+
+/// The local subroutines a Private DICT of `size` bytes at `at` names, or an empty INDEX.
+fn subrs(d: &[u8], at: usize, size: usize) -> Index {
+    match entry(d, at, at.saturating_add(size), 19) {
+        Some(a) if a.len() >= 1 && arg(a.as_slice(), 0) > 0 => index(d, at.saturating_add(place(arg(a.as_slice(), 0)))),
+        _ => Index { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+    }
+}
+
+/// The Private DICT a font DICT `d[from..to]` names (its offset from the CFF table's start,
+/// `cff`): its local subroutines.
+fn private_subrs(d: &[u8], cff: usize, from: usize, to: usize) -> Index {
+    match entry(d, from, to, 18) {
+        Some(a) if a.len() >= 2 => subrs(d, cff.saturating_add(place(arg(a.as_slice(), 1))), place(arg(a.as_slice(), 0))),
+        _ => Index { count: 0, size: 1, offsets: 0, base: 0, end: 0 },
+    }
+}
+
+/// The font DICT of CID-keyed glyph `g`, by the FDSelect at `fs` (format 0 or 3).
+fn fd_of(d: &[u8], fs: usize, g: usize) -> usize {
+    let format = byte(d, fs);
+    if format == 0 {
+        return (byte(d, fs.saturating_add(1).saturating_add(g)) & 255) as usize;
+    }
+    if format != 3 {
+        return 0;
+    }
+    let mut budget = (u16_at(d, fs.saturating_add(1)) & 0xffff) as usize;
+    let mut fd: usize = 0;
+    let mut r = fs.saturating_add(3);
+    while budget > 0 {
+        budget -= 1;
+        if ((u16_at(d, r) & 0xffff) as usize) > g {
+            return fd;
+        }
+        fd = (byte(d, r.saturating_add(2)) & 255) as usize;
+        r = r.saturating_add(3);
+    }
+    fd
+}
+
+/// The subroutine bias for an INDEX of `count`.
+fn bias(count: usize) -> i64 {
+    if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+}
+
+/// The glyph's charstring and its subroutines: (charstring start, end, global, local).
+fn locate(font: &Font, glyph: usize) -> Option<(usize, usize, Index, Index)> {
+    let d = font.data();
+    let start = font.cff as usize;
+    if font.cff_len == 0 || start >= d.len() {
+        return None;
+    }
+    let end = start.saturating_add(font.cff_len as usize).min(d.len());
+    let d = &d[..end];
+    let names = index(d, start.saturating_add(byte(d, start.saturating_add(2)) as usize));
+    let tops = index(d, names.end);
+    let strings = index(d, tops.end);
+    let global = index(d, strings.end);
+    let (t0, t1) = object(d, tops, 0);
+    if t1 <= t0 {
+        return None;
+    }
+    let charstrings = entry(d, t0, t1, 17)?;
+    let cs = index(d, start.saturating_add(place(arg(charstrings.as_slice(), 0))));
+    let (g0, g1) = object(d, cs, glyph);
+    if g1 <= g0 {
+        return None;
+    }
+    let local = match (entry(d, t0, t1, 1236), entry(d, t0, t1, 1237)) {
+        (Some(fa), Some(fsel)) => {
+            // CID-keyed: the glyph's font DICT gives its Private DICT.
+            let fds = index(d, start.saturating_add(place(arg(fa.as_slice(), 0))));
+            let fd = fd_of(d, start.saturating_add(place(arg(fsel.as_slice(), 0))), glyph);
+            let (f0, f1) = object(d, fds, fd);
+            private_subrs(d, start, f0, f1)
+        }
+        _ => private_subrs(d, start, t0, t1),
+    };
+    Some((g0, g1, global, local))
+}
+
+/// The outline being built, in whole font units: its points, and where the open contour
+/// started (none if no contour is open).
+#[derive(Drop)]
+struct Path {
+    xs: Vec<i64>,
+    ys: Vec<i64>,
+    on: Vec<bool>,
+    ends: Vec<usize>,
+    open: bool,
+    first: usize,
+}
+
+/// A 16.16 coordinate in whole font units, as FreeType's Adobe engine rounds it.
+fn unit(v: i64) -> i64 {
+    mul_fix(at_most(v), 0x400) >> 10
+}
+
+fn push(p: &mut Path, x: i64, y: i64, on: bool) {
+    if p.xs.len() < MAX_POINTS {
+        p.xs.push(unit(x));
+        p.ys.push(unit(y));
+        p.on.push(on);
+    }
+}
+
+/// Ends the open contour, as `ps_builder_close_contour`.
+fn close(p: &mut Path) {
+    if !p.open {
+        return;
+    }
+    p.open = false;
+    let n = p.xs.len().min(p.ys.len()).min(p.on.len());
+    if n <= p.first {
+        return;
+    }
+    let last = n - 1;
+    if last > p.first && p.xs[last] == p.xs[p.first] && p.ys[last] == p.ys[p.first] && p.on[last] {
+        p.xs.pop();
+        p.ys.pop();
+        p.on.pop();
+    }
+    let n = p.xs.len().min(p.ys.len()).min(p.on.len());
+    if n <= p.first.saturating_add(1) {
+        // One point: no contour.
+        p.xs.pop();
+        p.ys.pop();
+        p.on.pop();
+        return;
+    }
+    p.ends.push(n);
+}
+
+/// The pen, for the path operators.
+#[derive(Drop)]
+struct Pen {
+    x: i64,
+    y: i64,
+}
+
+fn start(p: &mut Path, pen: &Pen) {
+    if !p.open {
+        p.open = true;
+        p.first = p.xs.len();
+        push(p, pen.x, pen.y, true);
+    }
+}
+
+fn line_to(p: &mut Path, pen: &mut Pen, dx: i64, dy: i64) {
+    start(p, pen);
+    pen.x = at_most(pen.x.wrapping_add(dx));
+    pen.y = at_most(pen.y.wrapping_add(dy));
+    push(p, pen.x, pen.y, true);
+}
+
+/// A cubic Bézier from the pen by three steps.
+fn curve_to(p: &mut Path, pen: &mut Pen, d1: (i64, i64), d2: (i64, i64), d3: (i64, i64)) {
+    start(p, pen);
+    let x1 = at_most(pen.x.wrapping_add(d1.0));
+    let y1 = at_most(pen.y.wrapping_add(d1.1));
+    let x2 = at_most(x1.wrapping_add(d2.0));
+    let y2 = at_most(y1.wrapping_add(d2.1));
+    let x3 = at_most(x2.wrapping_add(d3.0));
+    let y3 = at_most(y2.wrapping_add(d3.1));
+    push(p, x1, y1, false);
+    push(p, x2, y2, false);
+    push(p, x3, y3, true);
+    pen.x = x3;
+    pen.y = y3;
+}
+
+fn move_to(p: &mut Path, pen: &mut Pen, dx: i64, dy: i64) {
+    close(p);
+    pen.x = at_most(pen.x.wrapping_add(dx));
+    pen.y = at_most(pen.y.wrapping_add(dy));
+}
+
+/// The curve of the six arguments from `b`.
+fn six(p: &mut Path, pen: &mut Pen, a: &[i64], b: usize) {
+    let at = |k: usize| arg(a, b.saturating_add(k));
+    curve_to(p, pen, (at(0), at(1)), (at(2), at(3)), (at(4), at(5)));
+}
+
+/// Runs a path operator `op` (one byte, or 1200 + an escaped one) over the arguments `a`.
+fn path_op(p: &mut Path, pen: &mut Pen, op: u32, a: &[i64]) {
+    let n = a.len();
+    match op {
+        21 => move_to(p, pen, arg(a, 0), arg(a, 1)),
+        22 => move_to(p, pen, arg(a, 0), 0),
+        4 => move_to(p, pen, 0, arg(a, 0)),
+        5 => {
+            let mut k: usize = 0;
+            let mut budget = n;
+            while budget > 0 {
+                budget -= 1;
+                if k.saturating_add(1) >= n {
+                    break;
+                }
+                line_to(p, pen, arg(a, k), arg(a, k.saturating_add(1)));
+                k = k.saturating_add(2);
+            }
+        }
+        6 | 7 => {
+            // Alternating horizontal and vertical lines.
+            let mut horizontal = op == 6;
+            for &v in a {
+                if horizontal { line_to(p, pen, v, 0) } else { line_to(p, pen, 0, v) }
+                horizontal = !horizontal;
+            }
+        }
+        8 | 24 => {
+            // Curves, then (rcurveline) a line.
+            let mut budget = if op == 24 { n.saturating_sub(2) / 6 } else { n / 6 };
+            let mut b: usize = 0;
+            while budget > 0 {
+                budget -= 1;
+                six(p, pen, a, b);
+                b = b.saturating_add(6);
+            }
+            if op == 24 && n >= 2 {
+                line_to(p, pen, arg(a, n.saturating_sub(2)), arg(a, n.saturating_sub(1)));
+            }
+        }
+        25 => {
+            // Lines, then a curve.
+            let mut budget = n.saturating_sub(6) / 2;
+            let mut k: usize = 0;
+            while budget > 0 {
+                budget -= 1;
+                line_to(p, pen, arg(a, k), arg(a, k.saturating_add(1)));
+                k = k.saturating_add(2);
+            }
+            if n >= 6 {
+                six(p, pen, a, n.saturating_sub(6));
+            }
+        }
+        27 | 26 => {
+            // hhcurveto and vvcurveto: an odd count starts with the first curve's other step.
+            let mut k: usize = if n % 2 == 1 { 1 } else { 0 };
+            let mut extra = if n % 2 == 1 { arg(a, 0) } else { 0 };
+            let mut budget = n / 4;
+            while budget > 0 {
+                budget -= 1;
+                if k.saturating_add(3) >= n {
+                    break;
+                }
+                let (v0, v1, v2, v3) = (arg(a, k), arg(a, k.saturating_add(1)), arg(a, k.saturating_add(2)), arg(a, k.saturating_add(3)));
+                if op == 27 {
+                    curve_to(p, pen, (v0, extra), (v1, v2), (v3, 0));
+                } else {
+                    curve_to(p, pen, (extra, v0), (v1, v2), (0, v3));
+                }
+                extra = 0;
+                k = k.saturating_add(4);
+            }
+        }
+        31 | 30 => {
+            // hvcurveto and vhcurveto: curves turning between horizontal and vertical, the last
+            // with a fifth step if the count is odd.
+            let mut horizontal = op == 31;
+            let mut k: usize = 0;
+            let mut budget = n / 4;
+            while budget > 0 {
+                budget -= 1;
+                if k.saturating_add(3) >= n {
+                    break;
+                }
+                let (v0, v1, v2, v3) = (arg(a, k), arg(a, k.saturating_add(1)), arg(a, k.saturating_add(2)), arg(a, k.saturating_add(3)));
+                let last = if k.saturating_add(5) == n { arg(a, k.saturating_add(4)) } else { 0 };
+                if horizontal {
+                    curve_to(p, pen, (v0, 0), (v1, v2), (last, v3));
+                } else {
+                    curve_to(p, pen, (0, v0), (v1, v2), (v3, last));
+                }
+                horizontal = !horizontal;
+                k = k.saturating_add(4);
+            }
+        }
+        1235 => {
+            // flex: two curves, the depth ignored.
+            curve_to(p, pen, (arg(a, 0), arg(a, 1)), (arg(a, 2), arg(a, 3)), (arg(a, 4), arg(a, 5)));
+            curve_to(p, pen, (arg(a, 6), arg(a, 7)), (arg(a, 8), arg(a, 9)), (arg(a, 10), arg(a, 11)));
+        }
+        1234 => {
+            // hflex
+            curve_to(p, pen, (arg(a, 0), 0), (arg(a, 1), arg(a, 2)), (arg(a, 3), 0));
+            curve_to(p, pen, (arg(a, 4), 0), (arg(a, 5), 0i64.wrapping_sub(arg(a, 2))), (arg(a, 6), 0));
+        }
+        1236 => {
+            // hflex1
+            let dy = arg(a, 1).wrapping_add(arg(a, 3)).wrapping_add(arg(a, 7));
+            curve_to(p, pen, (arg(a, 0), arg(a, 1)), (arg(a, 2), arg(a, 3)), (arg(a, 4), 0));
+            curve_to(p, pen, (arg(a, 5), 0), (arg(a, 6), arg(a, 7)), (arg(a, 8), 0i64.wrapping_sub(dy)));
+        }
+        1237 => {
+            // flex1: the last step is along the longer side of the whole.
+            let dx = arg(a, 0).wrapping_add(arg(a, 2)).wrapping_add(arg(a, 4)).wrapping_add(arg(a, 6)).wrapping_add(arg(a, 8));
+            let dy = arg(a, 1).wrapping_add(arg(a, 3)).wrapping_add(arg(a, 5)).wrapping_add(arg(a, 7)).wrapping_add(arg(a, 9));
+            let (lx, ly) = if dx.wrapping_abs() > dy.wrapping_abs() { (arg(a, 10), 0i64.wrapping_sub(dy)) } else { (0i64.wrapping_sub(dx), arg(a, 10)) };
+            curve_to(p, pen, (arg(a, 0), arg(a, 1)), (arg(a, 2), arg(a, 3)), (arg(a, 4), arg(a, 5)));
+            curve_to(p, pen, (arg(a, 6), arg(a, 7)), (arg(a, 8), arg(a, 9)), (lx, ly));
+        }
+        _ => {}
+    }
+}
+
+/// Glyph `glyph`'s outline in whole font units (and whether it has one), as `outline` scales.
+fn run(font: &Font, glyph: usize) -> Option<Path> {
+    let (g0, g1, global, local) = locate(font, glyph)?;
+    let d = font.data();
+    let mut p = Path { xs: Vec::new(), ys: Vec::new(), on: Vec::new(), ends: Vec::new(), open: false, first: 0 };
+    let mut pen = Pen { x: 0, y: 0 };
+    let mut stack: Vec<i64> = Vec::new();
+    // Where to go back to after each subroutine.
+    let mut calls: Vec<(usize, usize)> = Vec::new();
+    let mut pos = g0;
+    let mut end = g1.min(d.len());
+    let mut stems: usize = 0;
+    let mut width_seen = false;
+    let mut budget = MAX_OPS;
+    while budget > 0 {
+        budget -= 1;
+        if pos >= end {
+            // A subroutine that ends without `return` returns.
+            match calls.pop() {
+                Some((p0, e0)) => {
+                    pos = p0;
+                    end = e0;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let b0 = byte(d, pos);
+        if b0 == 28 || b0 >= 32 {
+            // A number, in 16.16.
+            let (v, len) = if b0 == 28 {
+                let v = u16_at(d, pos.saturating_add(1)) as i64;
+                ((if v >= 32768 { v - 65536 } else { v }) * 65536, 3)
+            } else if b0 <= 246 {
+                ((b0 as i64 - 139) * 65536, 1)
+            } else if b0 <= 250 {
+                (((b0 as i64 - 247) * 256 + byte(d, pos.saturating_add(1)) as i64 + 108) * 65536, 2)
+            } else if b0 <= 254 {
+                ((-(b0 as i64 - 251) * 256 - byte(d, pos.saturating_add(1)) as i64 - 108) * 65536, 2)
+            } else {
+                let v = (u16_at(d, pos.saturating_add(1)) as i64) * 65536 + u16_at(d, pos.saturating_add(3)) as i64;
+                (if v >= 1 << 31 { v - (1 << 32) } else { v }, 5)
+            };
+            if stack.len() < MAX_STACK {
+                stack.push(v);
+            }
+            pos = pos.saturating_add(len);
+            continue;
+        }
+        let op = if b0 == 12 {
+            pos = pos.saturating_add(1);
+            1200 + byte(d, pos)
+        } else {
+            b0
+        };
+        pos = pos.saturating_add(1);
+        // The first stack-clearing operator may have the glyph's width first.
+        let n = stack.len();
+        let skip = if width_seen {
+            0
+        } else {
+            let odd = match op {
+                1 | 3 | 18 | 23 | 19 | 20 => n % 2 == 1,
+                21 => n > 2,
+                22 | 4 => n > 1,
+                14 => n == 1 || n == 5,
+                _ => false,
+            };
+            if op == 1 || op == 3 || op == 18 || op == 23 || op == 19 || op == 20 || op == 21 || op == 22 || op == 4 || op == 14 {
+                width_seen = true;
+            }
+            if odd { 1 } else { 0 }
+        };
+        let args: &[i64] = if skip <= stack.len() { &stack[skip..] } else { &[] };
+        match op {
+            1 | 3 | 18 | 23 => {
+                stems = stems.saturating_add(args.len() / 2);
+                stack = Vec::new();
+            }
+            19 | 20 => {
+                // A hint mask: implicit vertical stems first, then a bit per stem.
+                stems = stems.saturating_add(args.len() / 2).min(1 << 16);
+                pos = pos.saturating_add((stems + 7) / 8);
+                stack = Vec::new();
+            }
+            10 | 29 => {
+                // callsubr and callgsubr.
+                let ix = if op == 10 { local } else { global };
+                let k = match stack.pop() {
+                    Some(v) => (v >> 16).wrapping_add(bias(ix.count)),
+                    None => -1,
+                };
+                if k < 0 || calls.len() >= MAX_CALLS {
+                    break;
+                }
+                let (s0, s1) = object(d, ix, k as usize);
+                if s1 <= s0 {
+                    break;
+                }
+                calls.push((pos, end));
+                pos = s0;
+                end = s1.min(d.len());
+            }
+            11 => match calls.pop() {
+                Some((p0, e0)) => {
+                    pos = p0;
+                    end = e0;
+                }
+                None => break,
+            },
+            14 => break,
+            21 | 22 | 4 | 5 | 6 | 7 | 8 | 24 | 25 | 26 | 27 | 30 | 31 | 1234 | 1235 | 1236 | 1237 => {
+                path_op(&mut p, &mut pen, op, args);
+                stack = Vec::new();
+            }
+            _ => {
+                // An operator this doesn't run.
+                stack = Vec::new();
+            }
+        }
+    }
+    close(&mut p);
+    Some(p)
+}
+
+/// Glyph `glyph`'s outline, scaled by `scale` (16.16, font units to 26.6 pixels), with its
+/// origin and advance as phantom points; empty if the glyph has no charstring.
+pub fn outline(font: &Font, glyph: usize, scale: i64) -> Outline {
+    let mut out = empty();
+    out.cubic = true;
+    let (advance, _) = font.metrics(glyph);
+    out.pp1 = 0;
+    out.pp2 = mul_fix((advance & 0xffff) as i64, scale);
+    let Some(p) = run(font, glyph) else {
+        return out
+    };
+    let n = p.xs.len().min(p.ys.len()).min(p.on.len());
+    for &x in p.xs.as_slice() {
+        out.xs.push(small(mul_fix(x, scale)));
+    }
+    for &y in p.ys.as_slice() {
+        out.ys.push(small(mul_fix(y, scale)));
+    }
+    for &o in p.on.as_slice() {
+        out.on.push(o);
+    }
+    for &e in p.ends.as_slice() {
+        out.ends.push(e.min(n));
+    }
+    out
+}
+
+fn small(v: i64) -> i32 {
+    if v >= -(1 << 30) && v <= 1 << 30 { v as i32 } else { 0 }
+}

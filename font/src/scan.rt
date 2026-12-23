@@ -242,6 +242,76 @@ fn conic(c: &mut Cells, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64) {
     }
 }
 
+/// A cubic Bézier from `(x0, y0)` through controls 1 and 2 to `(x3, y3)`, in 24.8, as FreeType's
+/// `gray_render_cubic` draws it: split in halves (`gray_split_cubic`) until both controls are
+/// within half a pixel of the chord's trisection points, then each piece is a line.
+fn cubic(c: &mut Cells, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64) {
+    // FreeType's stack of 16 × 3 + 1 points, the end first.
+    let mut xs: [i64; STACK] = [0; STACK];
+    let mut ys: [i64; STACK] = [0; STACK];
+    xs[0] = x3;
+    ys[0] = y3;
+    xs[1] = x2;
+    ys[1] = y2;
+    xs[2] = x1;
+    ys[2] = y1;
+    xs[3] = x0;
+    ys[3] = y0;
+    let mut lx = x0;
+    let mut ly = y0;
+    let mut arc: usize = 0;
+    let mut budget: usize = 1 << 16;
+    while budget > 0 {
+        budget -= 1;
+        if arc > STACK - 7 {
+            break;
+        }
+        let (a0, a1, a2, a3) = (xs[arc], xs[arc + 1], xs[arc + 2], xs[arc + 3]);
+        let (b0, b1, b2, b3) = (ys[arc], ys[arc + 1], ys[arc + 2], ys[arc + 3]);
+        let half: i64 = 128;
+        let far = a0.wrapping_mul(2).wrapping_sub(a1.wrapping_mul(3)).wrapping_add(a3).wrapping_abs() > half
+            || b0.wrapping_mul(2).wrapping_sub(b1.wrapping_mul(3)).wrapping_add(b3).wrapping_abs() > half
+            || a0.wrapping_sub(a2.wrapping_mul(3)).wrapping_add(a3.wrapping_mul(2)).wrapping_abs() > half
+            || b0.wrapping_sub(b2.wrapping_mul(3)).wrapping_add(b3.wrapping_mul(2)).wrapping_abs() > half;
+        // The deepest split FreeType's stack holds is drawn as it is.
+        if far && arc + 9 < STACK {
+            split(&mut xs, arc);
+            split(&mut ys, arc);
+            arc += 3;
+            continue;
+        }
+        line(c, lx, ly, a0, b0);
+        lx = a0;
+        ly = b0;
+        if arc < 3 {
+            return;
+        }
+        arc -= 3;
+    }
+    line(c, lx, ly, x3, y3);
+}
+
+/// The points a cubic's stack holds: 16 halvings of 3 points, and the end.
+const STACK: usize = 16 * 3 + 1;
+
+/// `gray_split_cubic` on one coordinate of the arc at `b`: its two halves at `b` and `b + 3`.
+fn split(v: &mut [i64; STACK], b: usize) {
+    if b > STACK - 7 {
+        return;
+    }
+    v[b + 6] = v[b + 3];
+    let mut a = v[b].wrapping_add(v[b + 1]);
+    let bb = v[b + 1].wrapping_add(v[b + 2]);
+    let mut c = v[b + 2].wrapping_add(v[b + 3]);
+    v[b + 5] = c >> 1;
+    c = c.wrapping_add(bb);
+    v[b + 4] = c >> 2;
+    v[b + 1] = a >> 1;
+    a = a.wrapping_add(bb);
+    v[b + 2] = a >> 2;
+    v[b + 3] = a.wrapping_add(c) >> 3;
+}
+
 fn get(v: &[i32], i: usize) -> i64 {
     if i < v.len() { v[i] as i64 } else { 0 }
 }
@@ -253,7 +323,11 @@ fn on_curve(v: &[bool], i: usize) -> bool {
 /// The outline's contours drawn into `c`; points are in 26.6, already moved so the bitmap's
 /// corner is at 0. Off-curve points in a row have their midpoint between them, as in
 /// FreeType's `FT_Outline_Decompose`.
-fn contours(c: &mut Cells, xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize]) {
+fn contours(c: &mut Cells, xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize], cubics: bool) {
+    if cubics {
+        cubic_contours(c, xs, ys, on, ends);
+        return;
+    }
     let mut first: usize = 0;
     for &end in ends {
         if end <= first || end > xs.len() {
@@ -299,6 +373,52 @@ fn contours(c: &mut Cells, xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize]) 
         match control {
             Some((cx, cy)) => conic(c, px, py, cx.wrapping_mul(4), cy.wrapping_mul(4), sx.wrapping_mul(4), sy.wrapping_mul(4)),
             None => line(c, px, py, sx.wrapping_mul(4), sy.wrapping_mul(4)),
+        }
+        first = end;
+    }
+}
+
+/// An outline of lines and cubic Béziers (each two points off the curve) drawn into `c`, as
+/// `FT_Outline_Decompose` walks it; its contours start on the curve.
+fn cubic_contours(c: &mut Cells, xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize]) {
+    let mut first: usize = 0;
+    for &end in ends {
+        if end <= first || end > xs.len() {
+            first = end.max(first);
+            continue;
+        }
+        let sx = get(xs, first).wrapping_mul(4);
+        let sy = get(ys, first).wrapping_mul(4);
+        let mut px = sx;
+        let mut py = sy;
+        // The controls pending: none, one or two.
+        let mut c1: Option<(i64, i64)> = None;
+        let mut c2: Option<(i64, i64)> = None;
+        let mut i = first.saturating_add(1);
+        while i < end {
+            let qx = get(xs, i).wrapping_mul(4);
+            let qy = get(ys, i).wrapping_mul(4);
+            if on_curve(on, i) {
+                match (c1, c2) {
+                    (Some((ax, ay)), Some((bx, by))) => cubic(c, px, py, ax, ay, bx, by, qx, qy),
+                    (Some((ax, ay)), None) => conic(c, px, py, ax, ay, qx, qy),
+                    _ => line(c, px, py, qx, qy),
+                }
+                c1 = None;
+                c2 = None;
+                px = qx;
+                py = qy;
+            } else if c1.is_none() {
+                c1 = Some((qx, qy));
+            } else {
+                c2 = Some((qx, qy));
+            }
+            i = i.saturating_add(1);
+        }
+        match (c1, c2) {
+            (Some((ax, ay)), Some((bx, by))) => cubic(c, px, py, ax, ay, bx, by, sx, sy),
+            (Some((ax, ay)), None) => conic(c, px, py, ax, ay, sx, sy),
+            _ => line(c, px, py, sx, sy),
         }
         first = end;
     }
@@ -372,7 +492,7 @@ fn draw(o: &Outline, shift: u32) -> Bitmap {
     let ch = height * factor;
     let cells = (cw + 1) * ch;
     let mut c = Cells { width: cw, height: ch, cover: Vec::zeroed(cells), area: Vec::zeroed(cells) };
-    contours(&mut c, xs.as_slice(), ys.as_slice(), o.on.as_slice(), o.ends.as_slice());
+    contours(&mut c, xs.as_slice(), ys.as_slice(), o.on.as_slice(), o.ends.as_slice(), o.cubic);
     // The sweep: a running cover along each row.
     let mut coverage: Vec<u8> = Vec::zeroed(width * height);
     let mut ey: usize = 0;
