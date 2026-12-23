@@ -247,4 +247,6 @@ selector, and termination is plain loop counting.
 - **Quadratic case:** `-of-type` pseudo-classes walk the siblings. 20,000 siblings that all have
   different tag names take 2.5 s.
 - **Not yet:** `<link rel=stylesheet>` sheets come in B4, with networking. HTML presentational
-  hints are covered only through the UA sheet (`align`, `nowrap`, `hidden`, list `type`).
+  hints are covered only through the UA sheet (`align`, on div, p, headings, caption and table
+parts only, as §15.3.3 has it; `nowrap`, `hidden`, list `type`). Form controls don't inherit
+a bold or italic font, as Chromium's `font: -webkit-small-control` resets them.

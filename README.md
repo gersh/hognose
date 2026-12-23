@@ -257,7 +257,7 @@ the running `gui` and scores its window. The scores today, at 1280×800 unless n
 | pub.dev | 91.1% | 100.0% | |
 | hex.pm | 100.0% | 100.0% | |
 | Hackage | 88.2% | 99.6% | |
-| CPAN | 73.9% | 92.8% | |
+| CPAN | 100.0% | 92.8% | |
 | JSR | 99.2% | 100.0% | the logo's squares fly in |
 
 A box score near 0 means an early box differs and moves

@@ -63,7 +63,8 @@ control with the keyboard.
   margins from `ListMarker::InlineMarginsForInside`), or a line of its own where the item starts
   with a block. A `<details>`'s first `<summary>` is such an item, with a triangle pointing right
   or, when open, down (HTML §15.3.12). The symbols are drawn as glyphs, not shapes.
-- Tables: columns from the cells' minimum and maximum widths, percentage widths on cells (CSS
+- Tables: columns from the cells' minimum and maximum widths (a cell's fixed `width` is its
+  widest, so a table with no room squeezes it to its content's narrowest), percentage widths on cells (CSS
   Tables 3's min-content, percentage, specified and max-content guesses, ported from Blink's
   `DistributeInlineSizeToComputedInlineSizeAuto` in `spread.rt`), a `colspan` cell's narrowest
   and widest spread over its columns the same way (shorter spans first; a spanning cell's own
