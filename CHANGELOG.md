@@ -20,6 +20,16 @@ new; the README has what is verified and how it is tested.
   URL while fresh is proved.
 - **Conic gradients.** `conic-gradient` and `repeating-conic-gradient`, with `from` and `at`:
   color wheels, pie charts and checkerboards.
+- **Tailwind CSS v4 pages.** Cascade layers (`@layer`), registered custom properties
+  (`@property`'s `initial-value`), theme variables on `:root, :host`, logical properties
+  (`padding-inline`, `margin-block`, `inset-inline-start` and the rest, for left-to-right
+  text), `aspect-ratio`, `filter: blur()`, pill radii written as `3.40282e38px`, and `var()` in
+  `font-weight`, `display` and `content`. RubyGems, hex.pm and pub.dev went from a quarter to
+  half of their tiles to nearly all.
+- **SVG styled by CSS.** `fill` and `stroke` from the `<style>` inside an SVG (as
+  Illustrator's exports write them) and from `style` attributes, and masks as one strength.
+- **Ten more sites** in the site tests: PyPI, Node.js, Ubuntu, RubyGems, Packagist, pub.dev,
+  hex.pm, Hackage, CPAN and JSR.
 - **Video controls** as Chromium draws them before a video plays: the panel, the gradient, and
   the play, time, mute, fullscreen and menu buttons and the timeline that fit the video's size.
 - **Text shadows.** `text-shadow`, sharp or blurred, several at once, inherited.

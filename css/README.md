@@ -74,8 +74,19 @@ tokens, or the fallback when it has no valid value; with neither the value is in
 computed-value time, and the declaration acts as `unset` (§3.1). One `var()` is replaced a pass,
 at most 64 of them, and a value may grow to 4,096 tokens, so a cycle (`--a: var(--b); --b:
 var(--a)`) runs out and is invalid, as in browsers. `visual` computes custom properties for the
-graphical browser; this crate's own cascade, for the text browser, takes each `var()`'s
-fallback (`vars::fallbacks`).
+graphical browser, and this crate's own cascade for its properties (`display`, `font-weight`
+and the rest), keeping each element's declarations with a `var()` aside (`deferred`) and
+substituting them going down the tree, each still ranked in its place in cascade order.
+`content` substitutes from the custom properties the sheets declared before it (the rule's
+own last), not per element: enough for a rule that sets one and uses it, as Tailwind's do.
+
+**Cascade layers and registered properties.** A rule in an `@layer` block counts where it is in
+the source: layers aren't ranked against each other or against unlayered rules. `@property`
+with an `initial-value` (`property.rt`) becomes a rule before every other one, declaring that
+value on every element and pseudo-element (or on the root, if the property inherits).
+`:host`, `:host()` and `:host-context()` never match (there are no shadow trees), so a list
+like `:root, :host` keeps its `:root`. Numbers take an exponent (`3.40282e38`), held to the
+limit.
 
 ## Tests
 
@@ -183,7 +194,7 @@ selector, and termination is plain loop counting.
   pseudo-element, and aren't otherwise aware of it (it isn't a sibling or a child to them), so
   both cascades style it as the pseudo-element, inheriting from its element, and layout treats
   it as any element. `content` takes strings, `attr()`, `counter()`, `counters()` and the
-  quotes; images in it give nothing and `var()` in it makes it invalid. The text browser
+  quotes; images in it give nothing. The text browser
   doesn't show generated content.
 - **Quotes** (CSS Generated Content 3 §3): `<q>` draws its quotes from the user agent's
   rules (`q::before{content:open-quote}`, `q::after{content:close-quote}`), below every author

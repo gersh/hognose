@@ -5,13 +5,16 @@
 //!
 //! Each declaration is ranked by origin and importance, then specificity, then order: for every
 //! element and property the highest rank wins, and among equal ranks the last. A `style`
-//! attribute ranks above every selector of its origin.
+//! attribute ranks above every selector of its origin. Custom properties are cascaded and
+//! inherited, and a declaration with a `var()` is substituted from its element's (`deferred`).
 
 use html::{Dom, Ns, Quirks};
 use crate::media::Screen;
 use crate::parse::{Decl, lower, media_matches, style_attribute, stylesheet_on};
 use crate::selector::{Tree, parse_list, select, tree};
 use crate::syntax::{Tok, tokenize};
+use crate::deferred::{Deferred, Filed};
+use crate::vars::Vars;
 
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub enum Display {
@@ -155,6 +158,8 @@ struct Set {
 #[derive(Clone, Copy, Drop)]
 struct Win {
     rank: usize,
+    /// The declaration's place in cascade order, which breaks a tie.
+    seq: usize,
     value: Value,
 }
 
@@ -178,7 +183,7 @@ struct Pending {
 fn better(slot: Option<Win>, w: Win) -> Option<Win> {
     match slot {
         Some(old) => {
-            if old.rank > w.rank { Some(old) } else { Some(w) }
+            if old.rank > w.rank || (old.rank == w.rank && old.seq > w.seq) { Some(old) } else { Some(w) }
         }
         None => Some(w),
     }
@@ -314,7 +319,7 @@ fn integer(text: &[u8]) -> Option<usize> {
 
 /// The settings a declaration makes, appended to `out`. An invalid declaration makes none.
 fn settings(d: &Decl, out: &mut Vec<Set>) {
-    // The text browser doesn't compute custom properties: a `var()` takes its fallback.
+    // A `var()` the element hasn't substituted (`deferred`) takes its fallback.
     let has = crate::vars::has_var(d.value.as_slice());
     let replaced: Vec<Tok> = if has { crate::vars::fallbacks(d.value.as_slice()) } else { Vec::new() };
     let v = if has { replaced.as_slice() } else { d.value.as_slice() };
@@ -554,51 +559,94 @@ fn rank(ua: bool, important: bool, specificity: usize) -> usize {
     level(ua, important) * LEVEL + s
 }
 
+/// What declarations `decls` set (each with its place in cascade order), and those each element
+/// settles (`later`): custom or not, `!important`, number.
+fn split(decls: &[Decl], later: &mut Deferred) -> (Vec<(Set, usize)>, Vec<(bool, bool, usize)>) {
+    let mut sets = Vec::new();
+    let mut kept = Vec::new();
+    for d in decls {
+        let seq = later.seq;
+        later.seq = later.seq.saturating_add(1);
+        match later.file(d, seq) {
+            Filed::Kept(custom, k) => kept.push((custom, d.important, k)),
+            Filed::Now => {
+                let mut s = Vec::new();
+                settings(d, &mut s);
+                for &x in s.as_slice() {
+                    sets.push((x, seq));
+                }
+            }
+        }
+    }
+    (sets, kept)
+}
+
+/// Declarations `sets` and `kept` (from `split`) apply to element `e` with specificity
+/// `specificity`.
+fn apply(e: usize, sets: &[(Set, usize)], kept: &[(bool, bool, usize)], ua: bool, specificity: usize, pending: &mut Vec<Pending>, later: &mut Deferred) {
+    for &(s, seq) in sets {
+        let w = Win { rank: rank(ua, s.important, specificity), seq, value: s.value };
+        if e < pending.len() {
+            offer(&mut pending[e], s.prop, w);
+        }
+    }
+    for &(custom, important, k) in kept {
+        later.mark(e, custom, rank(ua, important, specificity), k);
+    }
+}
+
 /// Applies the rules of style sheet `css`.
-fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, screen: Option<Screen>, pending: &mut Vec<Pending>) {
+fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, screen: Option<Screen>, pending: &mut Vec<Pending>, later: &mut Deferred) {
     for rule in stylesheet_on(css, screen) {
         let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
             continue
         };
-        let mut sets = Vec::new();
-        for d in rule.decls.as_slice() {
-            settings(d, &mut sets);
-        }
-        if sets.len() == 0 {
+        let (sets, kept) = split(rule.decls.as_slice(), later);
+        if sets.len() == 0 && kept.len() == 0 {
             continue;
         }
         for sel in selectors.as_slice() {
             let marked = select(dom, t, sel);
             for &e in t.order.as_slice() {
-                if e < marked.len() && marked[e] && e < pending.len() {
-                    for s in sets.as_slice() {
-                        let w = Win { rank: rank(ua, s.important, sel.specificity), value: s.value };
-                        if e < pending.len() {
-                            offer(&mut pending[e], s.prop, w);
-                        }
-                    }
+                if e < marked.len() && marked[e] {
+                    apply(e, sets.as_slice(), kept.as_slice(), ua, sel.specificity, pending, later);
                 }
             }
         }
     }
 }
 
+/// Element `e`'s declarations with a `var()` (in `later`), substituted from its custom properties
+/// `vars`, and offered.
+fn settle(e: usize, vars: &Vars, pending: &mut Vec<Pending>, later: &Deferred) {
+    let Some(uses) = later.uses.get(e) else {
+        return
+    };
+    for &(r, k) in uses.as_slice() {
+        let Some((d, seq)) = later.decls.get(k) else {
+            continue
+        };
+        // A value invalid at computed-value time is `unset`.
+        let value = match crate::vars::substitute(d.value.as_slice(), vars) {
+            Some(v) => v,
+            None => [Tok::Ident(b"unset".to_vec())].to_vec(),
+        };
+        let mut sets = Vec::new();
+        settings(&Decl { name: d.name.clone(), value, important: d.important }, &mut sets);
+        for &s in sets.as_slice() {
+            if e < pending.len() {
+                offer(&mut pending[e], s.prop, Win { rank: r, seq: *seq, value: s.value });
+            }
+        }
+    }
+}
+
 /// Applies the `style` attributes.
-fn apply_attributes(dom: &Dom, t: &Tree, pending: &mut Vec<Pending>) {
+fn apply_attributes(dom: &Dom, t: &Tree, pending: &mut Vec<Pending>, later: &mut Deferred) {
     for &e in t.order.as_slice() {
         if let Some(css) = dom.attribute(e, b"style") {
-            if e < pending.len() {
-                let mut sets = Vec::new();
-                for d in style_attribute(css).as_slice() {
-                    settings(&d, &mut sets);
-                }
-                for s in sets.as_slice() {
-                    let w = Win { rank: rank(false, s.important, STYLE_ATTRIBUTE), value: s.value };
-                    if e < pending.len() {
-                        offer(&mut pending[e], s.prop, w);
-                    }
-                }
-            }
+            let (sets, kept) = split(style_attribute(css).as_slice(), later);
+            apply(e, sets.as_slice(), kept.as_slice(), false, STYLE_ATTRIBUTE, pending, later);
         }
     }
 }
@@ -909,21 +957,49 @@ pub fn compute_on(dom: &Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Scr
     let t = tree(dom, root);
     let mut pending = Vec::new();
     let mut styles = Vec::new();
+    let mut later = Deferred::new();
+    // Per node, its custom properties: a number in `maps`.
+    let mut map_of: Vec<usize> = Vec::new();
+    let mut maps: Vec<Vars> = [Vars::new()].to_vec();
     let mut i: usize = 0;
     while i < n {
         pending.push(empty());
         styles.push(initial());
+        later.grow();
+        map_of.push(0);
         i += 1;
     }
-    apply_sheet(dom, &t, crate::ua::UA, true, screen, &mut pending);
+    apply_sheet(dom, &t, crate::ua::UA, true, screen, &mut pending, &mut later);
     if dom.quirks == Quirks::Quirks {
-        apply_sheet(dom, &t, crate::ua::QUIRKS, true, screen, &mut pending);
+        apply_sheet(dom, &t, crate::ua::QUIRKS, true, screen, &mut pending, &mut later);
     }
     for css in sheets {
-        apply_sheet(dom, &t, css.as_slice(), false, screen, &mut pending);
+        apply_sheet(dom, &t, css.as_slice(), false, screen, &mut pending, &mut later);
     }
-    apply_attributes(dom, &t, &mut pending);
+    apply_attributes(dom, &t, &mut pending, &mut later);
     for &e in t.order.as_slice() {
+        // The custom properties, from the parent's; then the values with a `var()`.
+        let from = match dom.parent(e) {
+            Some(p) => map_of.get(p).copied().unwrap_or(0),
+            None => 0,
+        };
+        let parent_vars = match maps.get(from) {
+            Some(v) => v.clone(),
+            None => Vars::new(),
+        };
+        let mine = match later.vars(e, &parent_vars) {
+            Some(v) => {
+                maps.push(v);
+                maps.len() - 1
+            }
+            None => from,
+        };
+        if let Some(slot) = map_of.get_mut(e) {
+            *slot = mine;
+        }
+        if let Some(v) = maps.get(mine) {
+            settle(e, v, &mut pending, &later);
+        }
         let parent = match dom.parent(e) {
             Some(p) => {
                 if p < styles.len() && dom.element(p).is_some() { styles[p] } else { initial() }

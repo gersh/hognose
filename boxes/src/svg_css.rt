@@ -1,0 +1,142 @@
+//! The paint properties (`fill`, `stroke`, their opacities and the like) CSS gives SVG
+//! elements: the rules of the `<style>` elements inside the `<svg>`, matched by its own
+//! selectors, and the `style` attributes. CSS outranks the presentation attributes; among
+//! declarations the higher specificity wins, then the later. Rules elsewhere in a page aren't
+//! read, nor `!important`.
+
+use crate::Doc;
+use css::parse::{style_attribute, stylesheet_on};
+use css::selector::{parse_list, select, tree};
+use css::syntax::Tok;
+
+/// The rank of a `style` attribute: above every selector's.
+const STYLE: usize = 1 << 30;
+/// The most `<style>` bytes an `<svg>` is read for.
+const MAX_CSS: usize = 1 << 20;
+
+/// A declaration's value as text: enough for the paint properties (colors, numbers, `none`,
+/// `currentColor`).
+fn text(v: &[Tok]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for t in v {
+        match t {
+            Tok::Ident(s) | Tok::Number(s) => out.extend_from_slice(s.as_slice()),
+            Tok::Hash(s, _) => {
+                out.push(b'#');
+                out.extend_from_slice(s.as_slice());
+            }
+            Tok::Percentage(s) => {
+                out.extend_from_slice(s.as_slice());
+                out.push(b'%');
+            }
+            Tok::Dimension(s, u) => {
+                out.extend_from_slice(s.as_slice());
+                out.extend_from_slice(u.as_slice());
+            }
+            Tok::Function(s) => {
+                out.extend_from_slice(s.as_slice());
+                out.push(b'(');
+            }
+            Tok::Url(s) => {
+                out.extend_from_slice(b"url(");
+                out.extend_from_slice(s.as_slice());
+                out.push(b')');
+            }
+            Tok::CloseParen => out.push(b')'),
+            Tok::Comma => out.push(b','),
+            Tok::Delim(c) => out.push(*c),
+            Tok::Whitespace => out.push(b' '),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The paint declarations of `<svg>` `root`'s elements: per node, (rank, name, value).
+#[derive(Drop)]
+pub struct Declared {
+    pub of: Vec<Vec<(usize, Vec<u8>, Vec<u8>)>>,
+}
+
+/// What CSS declares for the elements under `<svg>` `root`.
+pub fn declared(d: &Doc, root: usize) -> Declared {
+    let n = d.dom.len();
+    let mut of: Vec<Vec<(usize, Vec<u8>, Vec<u8>)>> = Vec::new();
+    for _ in 0..n {
+        of.push(Vec::new());
+    }
+    let t = tree(d.dom, root);
+    let mut css: Vec<u8> = Vec::new();
+    for &e in t.order.as_slice() {
+        let Some(el) = d.dom.element(e) else {
+            continue
+        };
+        if el.name.as_slice() == b"style" && css.len() < MAX_CSS {
+            for &c in d.dom.children(e) {
+                if let Some(node) = d.dom.node(c) {
+                    if let html::Data::Text(s) = &node.data {
+                        css.extend_from_slice(s.as_slice());
+                    }
+                }
+            }
+            css.push(b'\n');
+        }
+    }
+    // A rule's rank: its specificity, then its place, so that the later of equals wins.
+    let mut place: usize = 0;
+    if css.len() > 0 {
+        for rule in stylesheet_on(css.as_slice(), None) {
+            let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
+                continue
+            };
+            place = place.saturating_add(1);
+            for sel in selectors.as_slice() {
+                let marked = select(d.dom, &t, sel);
+                let r = sel.specificity.min(65535).saturating_mul(65536).saturating_add(place.min(65535));
+                for &e in t.order.as_slice() {
+                    if e < marked.len() && marked[e] {
+                        if let Some(l) = of.get_mut(e) {
+                            for dc in rule.decls.as_slice() {
+                                l.push((r, dc.name.clone(), text(dc.value.as_slice())));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &e in t.order.as_slice() {
+        if let Some(s) = d.dom.attribute(e, b"style") {
+            if let Some(l) = of.get_mut(e) {
+                for dc in style_attribute(s).as_slice() {
+                    l.push((STYLE, dc.name.clone(), text(dc.value.as_slice())));
+                }
+            }
+        }
+    }
+    Declared { of }
+}
+
+impl Declared {
+    /// Node `n`'s value for property `name`: the winning declaration's, else its attribute's.
+    pub fn get<'a>(&'a self, d: &'a Doc, n: usize, name: &[u8]) -> Option<&'a [u8]> {
+        let mut best: Option<(usize, &'a [u8])> = None;
+        if let Some(list) = self.of.get(n) {
+            for (r, k, v) in list.as_slice() {
+                if k.as_slice() == name {
+                    let take = match best {
+                        Some((b, _)) => *r >= b,
+                        None => true,
+                    };
+                    if take {
+                        best = Some((*r, v.as_slice()));
+                    }
+                }
+            }
+        }
+        match best {
+            Some((_, v)) => Some(v),
+            None => d.dom.attribute(n, name),
+        }
+    }
+}

@@ -252,7 +252,7 @@ def cap(v):
 
 
 def normal(s):
-    """raster::shape::normal: clamped, radii scaled (out of 65536) until each side's corners fit."""
+    """raster::shape::normal: clamped, radii scaled by a fraction until each side's corners fit."""
     x, y, w, h, r = s[0], s[1], s[2], s[3], s[4:]
     w = min(max(w, 0), LIMIT)
     h = min(max(h, 0), LIMIT)
@@ -261,12 +261,13 @@ def normal(s):
     def fit(side, total, limit):
         if total <= side or total == 0:
             return limit
-        return min(side * 65536 // total, limit)
-    q = fit(w, r[0] + r[2], 65536)
+        n, d = limit
+        return (side, total) if side * d < n * total else (n, d)
+    q = fit(w, r[0] + r[2], (1, 1))
     q = fit(h, r[3] + r[5], q)
     q = fit(w, r[4] + r[6], q)
     q = fit(h, r[7] + r[1], q)
-    return (cap(x), cap(y), w, h) + tuple(v * q // 65536 for v in r)
+    return (cap(x), cap(y), w, h) + tuple(v * min(q[0], q[1]) // q[1] for v in r)
 
 
 def in_ellipse(dx, dy, rx, ry):

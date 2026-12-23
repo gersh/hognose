@@ -175,8 +175,10 @@ def compare(ours, theirs):
 
 
 # Differences known and left: a select's background is #efefef to getComputedStyle, but
-# Chromium paints its native look, white, as hognose paints the select's background.
-KNOWN = {('select', 'background-color')}
+# Chromium paints its native look, white, as hognose paints the select's background. A `<style>`
+# inside an `<svg>` is `inline` to getComputedStyle (HTML's sheet is for HTML elements only) and
+# `none` in hognose, so the text browser doesn't show its CSS; neither browser draws it.
+KNOWN = {('select', 'background-color'), ('style', 'display')}
 
 
 def chromium(cases):

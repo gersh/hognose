@@ -112,6 +112,10 @@ pub struct Flow {
     /// A `mask-image` other than `none` that isn't drawn (not a url() image): the box's
     /// background, which the mask would cut into a shape (an icon, often), is not drawn.
     pub masked: bool,
+    /// `filter: blur()`: the Gaussian's deviation, in 1/64 pixels.
+    pub blur: i64,
+    /// `aspect-ratio`, width over height in millionths: 0 for none.
+    pub ratio: i64,
 }
 
 pub fn initial() -> Flow {
@@ -147,6 +151,8 @@ pub fn initial() -> Flow {
         faded: false,
         alpha: 255,
         masked: false,
+        blur: 0,
+        ratio: 0,
     }
 }
 
@@ -185,7 +191,11 @@ pub const COLUMN_COUNT: usize = 28;
 pub const COLUMN_WIDTH: usize = 29;
 /// `text-overflow`.
 pub const TEXT_OVERFLOW: usize = 30;
-pub const COUNT: usize = 31;
+/// `filter`: its `blur()` (other filters are left out).
+pub const BLUR: usize = 31;
+/// `aspect-ratio`: a preferred ratio of width to height (`auto` alone: none).
+pub const ASPECT: usize = 32;
+pub const COUNT: usize = 33;
 
 pub fn index(name: &[u8]) -> Option<usize> {
     let p = match name {
@@ -216,6 +226,8 @@ pub fn index(name: &[u8]) -> Option<usize> {
         b"column-count" | b"columns" => COLUMN_COUNT,
         b"column-width" => COLUMN_WIDTH,
         b"text-overflow" => TEXT_OVERFLOW,
+        b"filter" | b"-webkit-filter" => BLUR,
+        b"aspect-ratio" => ASPECT,
         _ => return None,
     };
     Some(p)
@@ -374,6 +386,8 @@ pub fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
             _ => None,
         },
         MASK => key(if w == b"none" { 0 } else { 1 }),
+        BLUR => blur(v),
+        ASPECT => ratio(v),
         OPACITY => match single(v)? {
             Tok::Number(n) => Some(Spec::Number(number(n.as_slice())?)),
             Tok::Percentage(n) => Some(Spec::Number(number(n.as_slice())? / 100)),
@@ -394,6 +408,77 @@ pub fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         }
         _ => None,
     }
+}
+
+/// A `filter` list's `blur()` deviation in pixels (millionths), 0 if it has none: `none`, or
+/// filter functions. A `blur()` in a unit other than `px` makes it invalid.
+fn blur(v: &[Tok]) -> Option<Spec> {
+    let mut found: i64 = 0;
+    let mut k: usize = 0;
+    while k < v.len() {
+        match &v[k] {
+            Tok::Function(f) if f.to_ascii_lowercase().as_slice() == b"blur" => {
+                let mut j = k + 1;
+                while j < v.len() && matches!(v[j], Tok::Whitespace) {
+                    j += 1;
+                }
+                found = match v.get(j) {
+                    Some(Tok::Dimension(n, u)) if u.to_ascii_lowercase().as_slice() == b"px" => number(n.as_slice())?,
+                    Some(Tok::Number(n)) if number(n.as_slice())? == 0 => 0,
+                    Some(Tok::CloseParen) => 0,
+                    _ => return None,
+                };
+                if found < 0 {
+                    return None;
+                }
+            }
+            Tok::Ident(w) if w.to_ascii_lowercase().as_slice() != b"none" => return None,
+            _ => {}
+        }
+        k += 1;
+    }
+    Some(Spec::Number(found))
+}
+
+/// An `aspect-ratio` value: `auto`, a ratio (`16 / 9`, or `1.5` for `1.5 / 1`), or both; the
+/// ratio in millionths, 0 for `auto` alone. A ratio with a zero side is none.
+fn ratio(v: &[Tok]) -> Option<Spec> {
+    let mut nums: Vec<i64> = Vec::new();
+    let mut slash = false;
+    for t in v {
+        match t {
+            Tok::Whitespace => {}
+            Tok::Ident(w) if w.to_ascii_lowercase().as_slice() == b"auto" => {}
+            Tok::Number(n) => {
+                let x = number(n.as_slice())?;
+                if x < 0 || nums.len() >= 2 {
+                    return None;
+                }
+                nums.push(x);
+            }
+            Tok::Delim(b'/') => {
+                if slash || nums.len() != 1 {
+                    return None;
+                }
+                slash = true;
+            }
+            _ => return None,
+        }
+    }
+    let (w, h) = match (nums.get(0), nums.get(1)) {
+        (Some(&w), Some(&h)) => (w, h),
+        (Some(&w), None) => {
+            if slash {
+                return None;
+            }
+            (w, 1_000_000)
+        }
+        _ => return Some(Spec::Number(0)),
+    };
+    if w <= 0 || h <= 0 {
+        return Some(Spec::Number(0));
+    }
+    Some(Spec::Number((w.min(1_000_000_000_000) / 1000).saturating_mul(1_000_000) / (h.min(1_000_000_000_000) / 1000).max(1)))
 }
 
 fn single(v: &[Tok]) -> Option<&Tok> {
@@ -762,6 +847,16 @@ pub fn resolve(specs: &[Spec], parent: &Flow) -> Flow {
     .max(0)
     .min(255) as u8;
     f.masked = own(MASK) == Some(1);
+    f.ratio = match get(ASPECT) {
+        Spec::Number(x) => x.max(0).min(1_000_000_000_000),
+        Spec::Inherit => parent.ratio,
+        _ => 0,
+    };
+    f.blur = match get(BLUR) {
+        Spec::Number(x) => x.max(0).min(1_000_000_000) * 64 / 1_000_000,
+        Spec::Inherit => parent.blur,
+        _ => 0,
+    };
     let scale = |p: usize, inherited: i64| -> i64 {
         match get(p) {
             Spec::Number(x) => x.max(0).min(1_000_000_000),

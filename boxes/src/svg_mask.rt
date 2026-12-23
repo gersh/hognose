@@ -1,0 +1,161 @@
+//! SVG masks (`mask="url(#id)"`), approximated by one strength for the whole masked element:
+//! the most a `<mask>`'s shape can let through (its last one, if it has several). A shape filled with a color lets through
+//! its alpha; one filled with a gradient, the most of its stops' (`stop-opacity`, and the
+//! stop's color for a luminance mask). A mask this doesn't understand lets everything through.
+
+use crate::Doc;
+use crate::svg::{ONE, number};
+use css::syntax::Tok;
+
+/// The most elements searched for a mask, its shape and its gradient.
+const MAX_SEARCH: usize = 65536;
+
+/// The `#id` of a `url(#id)` value.
+fn target(v: &[u8]) -> Option<Vec<u8>> {
+    let toks = css::syntax::tokenize(v);
+    for t in toks.as_slice() {
+        match t {
+            Tok::Url(u) | Tok::Str(u) => {
+                if u.len() > 1 && u[0] == b'#' {
+                    return Some(u[1..].to_vec());
+                }
+                return None;
+            }
+            Tok::Whitespace | Tok::Function(_) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// An element under `root` with id `id`.
+fn by_id(d: &Doc, root: usize, id: &[u8]) -> Option<usize> {
+    let mut stack: Vec<usize> = [root].to_vec();
+    let mut seen: usize = 0;
+    while seen < MAX_SEARCH {
+        seen += 1;
+        let n = stack.pop()?;
+        if d.dom.attribute(n, b"id") == Some(id) {
+            return Some(n);
+        }
+        stack.extend_from_slice(d.dom.children(n));
+    }
+    None
+}
+
+/// A descendant of `n` that is a shape (the last, for a mask of one shape), with its `fill`.
+fn first_fill(d: &Doc, n: usize) -> Option<Vec<u8>> {
+    let mut stack: Vec<usize> = d.dom.children(n).to_vec();
+    let mut seen: usize = 0;
+    while seen < MAX_SEARCH {
+        seen += 1;
+        let c = stack.pop()?;
+        if let Some(e) = d.dom.element(c) {
+            match e.name.as_slice() {
+                b"rect" | b"circle" | b"ellipse" | b"path" | b"polygon" => {
+                    return Some(d.dom.attribute(c, b"fill").unwrap_or(b"black").to_vec());
+                }
+                _ => {}
+            }
+        }
+        stack.extend_from_slice(d.dom.children(c));
+    }
+    None
+}
+
+/// The alpha (fixed point) and luminance (fixed point) of a color value.
+fn alpha_luma(v: &[u8]) -> Option<(i64, i64)> {
+    let toks = css::syntax::tokenize(v);
+    let mut t: Vec<Tok> = Vec::new();
+    for x in toks.as_slice() {
+        if let Tok::Whitespace = x {
+            continue;
+        }
+        t.push(x.clone());
+    }
+    match visual::values::color(t.as_slice()) {
+        Some(visual::values::Spec::Color(c)) => {
+            let a = ((c >> 24) & 255) as i64 * ONE / 255;
+            let (r, g, b) = (((c >> 16) & 255) as i64, ((c >> 8) & 255) as i64, (c & 255) as i64);
+            let l = (r * 13933 + g * 46871 + b * 4732) / 255;
+            Some((a, l.max(0).min(ONE)))
+        }
+        _ => None,
+    }
+}
+
+fn unit(v: Option<&[u8]>) -> i64 {
+    match v {
+        Some(s) => match number(s, 0) {
+            Some((x, _)) => x.max(0).min(ONE),
+            None => ONE,
+        },
+        None => ONE,
+    }
+}
+
+/// How much of an element with `mask` value `v` shows, in fixed point: one for all of it.
+pub fn strength(d: &Doc, root: usize, v: &[u8]) -> i64 {
+    let Some(id) = target(v) else {
+        return ONE
+    };
+    let Some(m) = by_id(d, root, id.as_slice()) else {
+        return ONE
+    };
+    match d.dom.element(m) {
+        Some(e) if e.name.as_slice() == b"mask" => {}
+        _ => return ONE,
+    }
+    let alpha = match d.dom.attribute(m, b"mask-type") {
+        Some(t) => t == b"alpha",
+        None => match d.dom.attribute(m, b"style") {
+            Some(s) => contains(s, b"mask-type:alpha") || contains(s, b"mask-type: alpha"),
+            None => false,
+        },
+    };
+    let Some(fill) = first_fill(d, m) else {
+        return ONE
+    };
+    if let Some((a, l)) = alpha_luma(fill.as_slice()) {
+        return if alpha { a } else { mul(a, l) };
+    }
+    // A gradient: the most of its stops.
+    let Some(gid) = target(fill.as_slice()) else {
+        return ONE
+    };
+    let Some(g) = by_id(d, root, gid.as_slice()) else {
+        return ONE
+    };
+    let mut most: i64 = 0;
+    let mut any = false;
+    for &s in d.dom.children(g) {
+        let Some(e) = d.dom.element(s) else {
+            continue
+        };
+        if e.name.as_slice() != b"stop" {
+            continue;
+        }
+        any = true;
+        let o = unit(d.dom.attribute(s, b"stop-opacity"));
+        let (a, l) = alpha_luma(d.dom.attribute(s, b"stop-color").unwrap_or(b"black")).unwrap_or((ONE, 0));
+        let k = if alpha { mul(o, a) } else { mul(mul(o, a), l) };
+        most = most.max(k);
+    }
+    if any { most } else { ONE }
+}
+
+fn mul(a: i64, b: i64) -> i64 {
+    a.max(0).min(ONE).saturating_mul(b.max(0).min(ONE)) / ONE
+}
+
+fn contains(s: &[u8], w: &[u8]) -> bool {
+    if w.len() == 0 || s.len() < w.len() {
+        return false;
+    }
+    for i in 0..s.len() - w.len() + 1 {
+        if s.get(i..i + w.len()) == Some(w) {
+            return true;
+        }
+    }
+    false
+}

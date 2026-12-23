@@ -61,6 +61,15 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   tree, an element gets its custom properties (an element that declares none shares its
   parent's), and then its pending values are substituted, parsed and put in their place (as
   `unset` if they're invalid).
+- Logical properties (`logical.rt`), for horizontal text left to right only (writing modes
+  and `direction: rtl` aren't followed): `margin-`, `padding-`, `inset-` and `border-` `block`
+  and `inline` and their `-start`/`-end` sides, `block-size`, `inline-size` and their limits,
+  each set as the physical property it stands for.
+- `aspect-ratio` (`16 / 9`, `1.5`, with or without `auto`), a ratio of width to height; and
+  `filter`, of which only `blur()` in `px` is kept (other filters are taken as none).
+- Cascade layers and registered custom properties (in `css`): rules in `@layer` blocks count
+  in source order, without ranking the layers; `@property`'s `initial-value` is declared on every
+  element (or on the root, if the property inherits) below every author rule.
 - `mask-image` (and `-webkit-mask-image`, `mask`): masks aren't applied, so a box with one
   doesn't paint its background (usually an icon's colour, which the mask would cut to shape).
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
