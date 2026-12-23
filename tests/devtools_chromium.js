@@ -18,7 +18,9 @@ const PROPS = ['display', 'float', 'margin-top', 'margin-right', 'margin-bottom'
     if (path === 'page.html') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: current.html });
     const data = (current.images || {})[path];
     if (data === undefined) return route.fulfill({ status: 404, body: '' });
-    return route.fulfill({ body: Buffer.from(data, 'base64') });
+    // SVG is drawn only when served as SVG.
+    const svg = /\.svg$/i.test(path) ? { contentType: 'image/svg+xml' } : {};
+    return route.fulfill({ ...svg, body: Buffer.from(data, 'base64') });
   });
   const out = [];
   for (const c of cases) {

@@ -91,7 +91,7 @@ control with the keyboard.
 - `<svg>` as a replaced box sized by CSS, its `width`/`height`, or its `viewBox`'s proportions
   (filling the containing block's width when that is all it has). Its shapes (`svg.rt`,
   `svg_paint.rt`): `path` (all commands but arcs, which are drawn as a line to their end),
-  `rect`, `circle`, `ellipse`, `line`, `polyline` and `polygon`, inside `g`, `a` and nested
+  `rect` (with rounded corners), `circle`, `ellipse`, `line`, `polyline` and `polygon`, inside `g`, `a` and nested
   `svg` elements, placed by `viewBox`, `preserveAspectRatio` and `transform` (`matrix`,
   `translate`, `scale`, `rotate`, `skewX`, `skewY`). Each shape's box is the tight box of its
   fill in its own coordinates, its corners mapped to the page, as `getBoundingClientRect`
@@ -125,6 +125,12 @@ control with the keyboard.
   box's sides (an integer square root); stops without a place are spread as CSS Images §3.4.3
   says. A `repeating-linear-gradient` is drawn once, and a list of several gradients shows only
   its top one.
+- SVG files as images (`svg_file.rt`), for `<img>` and `url()` when the file is not PNG, GIF or
+  JPEG: parsed as an `<svg>` element and drawn with the same shapes at the file's size (its
+  `width` and `height`, or one of them and the viewBox's proportions). A file with only a viewBox
+  has proportions and no size: as an `<img>` it fills its containing block's width, like an
+  inline `<svg>`, and as a background it is contained in the area. Drawn over black and over
+  white, which gives each pixel's coverage, so edges and `opacity` stay transparent.
 - Background images from URLs (`backdrop.rt`): tiles sized by `background-size` (`cover`,
   `contain`, lengths and percentages, an `auto` side kept in proportion), the first placed in
   the padding box by `background-position` (keywords, lengths, percentages of the room left,
@@ -277,14 +283,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 57 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 58 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
-    `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes and inline SVG shapes, positioning and
+    `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and SVG files as images, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, quirks mode) at
-    800 and 360 px wide: 114/114 page layouts, 4,578/4,578 elements;
+    800 and 360 px wide: 116/116 page layouts, 4,600/4,600 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    814/828 page layouts with every box within 1 px; 51,310/51,992 elements. The rest are mostly
+    818/832 page layouts with every box within 1 px; 51,354/52,036 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

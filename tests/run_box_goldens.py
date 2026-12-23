@@ -40,7 +40,9 @@ const fs = require('fs');
     if (path === 'page.html') return route.fulfill({ contentType: 'text/html', body: current.html });
     const data = current.images[path];
     if (data === undefined) return route.fulfill({ status: 404, body: '' });
-    return route.fulfill({ body: Buffer.from(data, 'base64') });
+    // SVG is drawn only when served as SVG.
+    const svg = /\.svg$/i.test(path) ? { contentType: 'image/svg+xml' } : {};
+    return route.fulfill({ ...svg, body: Buffer.from(data, 'base64') });
   });
   for (const c of cases) {
     current = c;

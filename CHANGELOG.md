@@ -36,6 +36,10 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **SVG files as images.** An `<img>` or a `url()` background whose file is SVG is drawn with
+  the inline-SVG shapes, transparent where the file draws nothing; a file with only a viewBox
+  fills the width as Chromium does. SVG `rect` draws its rounded corners. The hand page is 100%
+  of Chromium's pixels.
 - **Background images from URLs.** `background-image: url()`, `background-repeat`,
   `background-position` and `background-size`, and those parts of the `background` shorthand,
   on blocks, inline elements and the canvas; the GUI fetches the images the styles name. The

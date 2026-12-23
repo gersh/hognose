@@ -1,0 +1,174 @@
+//! SVG files as images (`<img src="logo.svg">`, `url(icon.svg)`): the file parsed as HTML parses
+//! an `<svg>` inside a page, its shapes drawn at the file's own size as inline SVG draws them,
+//! and their alpha recovered from drawing them on black and on white.
+
+use crate::paint::{Item, paint};
+use crate::svg::{ONE, number};
+use crate::Doc;
+use html::dom::Dom;
+use raster::Canvas;
+
+/// The largest side an SVG file is drawn at.
+pub const MAX_SIDE: i64 = 2048;
+/// The longer side of a file with proportions only.
+const RATIO_SIDE: i64 = 1024;
+
+/// A drawn SVG file: its width and height in pixels and its RGBA bytes.
+#[derive(Drop)]
+pub struct Drawn {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    /// Whether the file gives a width or a height, or has proportions only (a viewBox).
+    pub sized: bool,
+}
+
+/// Whether `bytes` look like an SVG file: an `<svg` among the first 4096 bytes.
+pub fn looks_like(bytes: &[u8]) -> bool {
+    let n = bytes.len().min(4096);
+    let pattern = b"<svg";
+    let mut matched: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let c = match bytes.get(i) {
+            Some(&c) => c,
+            None => return false,
+        };
+        if matched < 4 && c == pattern[matched] {
+            matched += 1;
+            if matched == 4 {
+                return true;
+            }
+        } else {
+            matched = if c == b'<' { 1 } else { 0 };
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A length attribute of the root in whole pixels: a number, or one in `px`; not a percentage.
+fn pixels(dom: &Dom, n: usize, name: &[u8]) -> Option<i64> {
+    let a = dom.attribute(n, name)?;
+    let (v, at) = number(a, 0)?;
+    let rest = match a.get(at..) {
+        Some(r) => r,
+        None => &[],
+    };
+    if rest.len() > 0 && rest != b"px" {
+        return None;
+    }
+    let px = (v.saturating_add(ONE / 2) / ONE).max(0);
+    if px > 0 { Some(px) } else { None }
+}
+
+/// The viewBox's width and height in whole pixels.
+fn view_box(dom: &Dom, n: usize) -> Option<(i64, i64)> {
+    let a = dom.attribute(n, b"viewBox")?;
+    let (_, i) = number(a, 0)?;
+    let (_, i) = number(a, skip_comma(a, i))?;
+    let (w, i) = number(a, skip_comma(a, i))?;
+    let (h, _) = number(a, skip_comma(a, i))?;
+    let w = (w.saturating_add(ONE / 2) / ONE).max(0);
+    let h = (h.saturating_add(ONE / 2) / ONE).max(0);
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
+}
+
+fn skip_comma(a: &[u8], i: usize) -> usize {
+    let mut j = i;
+    while j < a.len() && (a[j] == b' ' || a[j] == b',' || a[j] == b'\t' || a[j] == b'\n' || a[j] == b'\r') {
+        j += 1;
+    }
+    j
+}
+
+/// The first `<svg>` element in `dom`.
+fn root_svg(dom: &Dom) -> Option<usize> {
+    let n = dom.len().min(1_048_576);
+    let mut k: usize = 0;
+    while k < n {
+        if let Some(e) = dom.element(k) {
+            if e.name.as_slice() == b"svg" {
+                return Some(k);
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The size the file is drawn at (CSS Images §4.1, SVG 2 §8.2): its `width` and `height`, a
+/// missing one from the viewBox's proportions; with neither, the viewBox's proportions at
+/// `RATIO_SIDE` along the longer side (drawn large, as it is laid out at its container's
+/// width), else 300 by 150.
+fn size_of(dom: &Dom, svg: usize) -> (i64, i64) {
+    let vb = view_box(dom, svg);
+    let (w, h) = (pixels(dom, svg, b"width"), pixels(dom, svg, b"height"));
+    let (w, h) = match (w, h, vb) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((vw, vh))) => (w, w.saturating_mul(vh) / vw.max(1)),
+        (None, Some(h), Some((vw, vh))) => (h.saturating_mul(vw) / vh.max(1), h),
+        (None, None, Some((vw, vh))) => {
+            if vw >= vh {
+                (RATIO_SIDE, RATIO_SIDE.saturating_mul(vh) / vw.max(1))
+            } else {
+                (RATIO_SIDE.saturating_mul(vw) / vh.max(1), RATIO_SIDE)
+            }
+        }
+        (Some(w), None, None) => (w, 150),
+        (None, Some(h), None) => (300, h),
+        (None, None, None) => (300, 150),
+    };
+    (w.max(1).min(MAX_SIDE), h.max(1).min(MAX_SIDE))
+}
+
+/// SVG file `bytes` drawn at its own size, or None if it has no `<svg>`.
+pub fn decode(bytes: &[u8]) -> Option<Drawn> {
+    if !looks_like(bytes) {
+        return None;
+    }
+    let mut page: Vec<u8> = b"<!DOCTYPE html><body>".to_vec();
+    page.extend_from_slice(bytes);
+    let dom = html::parse(page.as_slice()).dom;
+    let svg = root_svg(&dom)?;
+    let (w, h) = size_of(&dom, svg);
+    let sized = pixels(&dom, svg, b"width").is_some() || pixels(&dom, svg, b"height").is_some() || view_box(&dom, svg).is_none();
+    let grids = visual::grid::no_grids();
+    let d = Doc {
+        dom: &dom,
+        styles: &[],
+        visuals: &[],
+        grids: &grids,
+        fonts: &[],
+        pictures: &[],
+        controls: &[],
+        focus: usize::MAX,
+        width: w,
+        height: h,
+    };
+    let mut items: Vec<Item> = Vec::new();
+    crate::svg_paint::items(&d, svg, (0, 0, w.saturating_mul(64), h.saturating_mul(64)), &mut items);
+    let (wu, hu) = (w.max(1).min(MAX_SIDE) as usize, h.max(1).min(MAX_SIDE) as usize);
+    let mut black = Canvas::new(wu, hu, 0)?;
+    let mut white = Canvas::new(wu, hu, 0xffffff)?;
+    let mut caches = Vec::new();
+    paint(items.as_slice(), &mut black, &[], &mut caches, &[], 0);
+    paint(items.as_slice(), &mut white, &[], &mut caches, &[], 0);
+    let (b, wh) = (black.pixels(), white.pixels());
+    let mut rgba: Vec<u8> = Vec::new();
+    for k in 0..b.len().min(wh.len()) {
+        let (p, q) = (b[k], wh[k]);
+        // On black a channel is c·a; on white, c·a + (1 − a): their difference is 1 − a.
+        let g0 = (p >> 8) & 255;
+        let g1 = (q >> 8) & 255;
+        let a = 255u32.saturating_sub(g1.saturating_sub(g0));
+        let un = |c: u32| -> u8 {
+            if a == 0 { 0 } else { ((c & 255).saturating_mul(255).saturating_add(a / 2) / a).min(255) as u8 }
+        };
+        rgba.push(un(p >> 16));
+        rgba.push(un(p >> 8));
+        rgba.push(un(p));
+        rgba.push(a.min(255) as u8);
+    }
+    Some(Drawn { width: wu, height: hu, rgba, sized })
+}
