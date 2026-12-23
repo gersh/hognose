@@ -292,6 +292,13 @@ BUGS = [
      """    if before.len() == 0 || at == 0 || at > p.frags.len() || !common_wraps(d, node, t) {""",
      """    if before.len() == 0 || at > p.frags.len() || !common_wraps(d, node, t) {""",
      "//boxes"),
+    ("a fieldset's legend is placed without checking its box exists",
+     "boxes/src/fieldset.rt",
+     """    if l < boxes.len() {
+        boxes[l].y = clamp(top);""",
+     """    {
+        boxes[l].y = clamp(top);""",
+     "//boxes"),
     ("a font size in pixels is scaled to 1/65536 px without a bound",
      "visual/src/lib.rt",
      """Spec::Length(x, Unit::Px) => x.max(0).min(1 << 40).saturating_mul(65536) / MICRO,""",

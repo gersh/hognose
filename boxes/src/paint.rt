@@ -99,11 +99,48 @@ fn side_color(b: &Border, shadowed: bool) -> u32 {
     }
 }
 
-/// A box's background and borders.
-fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool) {
+/// The color of the inner half of a border side: a `groove`'s is shaded as `outset`, a
+/// `ridge`'s as `inset` (Chromium draws the outer half as the other); others are one color.
+fn inner_color(b: &Border, shadowed: bool) -> u32 {
+    match b.style {
+        BorderStyle::Groove => shade(b.color, !shadowed),
+        BorderStyle::Ridge => shade(b.color, shadowed),
+        _ => side_color(b, shadowed),
+    }
+}
+
+/// A ring of four sides inside the rectangle at `x`, `y`, `w`, `h`: widths and colors top,
+/// right, bottom, left; the top side broken between `gap`'s two x positions.
+fn ring(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, widths: [i64; 4], colors: [u32; 4], gap: Option<(i64, i64)>) {
+    let [t, r, bo, l] = widths;
+    let inner = sub(h, add(t, bo));
+    match gap {
+        Some((x0, x1)) => {
+            let x0 = x0.max(x).min(add(x, w));
+            let x1 = x1.max(x0).min(add(x, w));
+            fill(out, x, y, sub(x0, x), t, colors[0]);
+            fill(out, x1, y, sub(add(x, w), x1), t, colors[0]);
+        }
+        None => fill(out, x, y, w, t, colors[0]),
+    }
+    fill(out, x, sub(add(y, h), bo), w, bo, colors[2]);
+    fill(out, x, add(y, t), l, inner, colors[3]);
+    fill(out, sub(add(x, w), r), add(y, t), r, inner, colors[1]);
+}
+
+/// A box's background and borders; for a fieldset with a legend, `legend` is how far down its
+/// border is drawn and where along its top the legend breaks it.
+fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend: Option<(i64, i64, i64)>) {
     let v = visual_of(d, b.node);
-    // A table's captions sit above and below its border.
-    let (y, h) = if b.kind == Kind::Table { (add(b.y, b.shift), sub(sub(b.h, b.shift), b.below).max(0)) } else { (b.y, b.h) };
+    // A table's captions sit above and below its border; a fieldset's border goes through its
+    // legend's middle.
+    let (y, h) = if b.kind == Kind::Table {
+        (add(b.y, b.shift), sub(sub(b.h, b.shift), b.below).max(0))
+    } else if let Some((off, _, _)) = legend {
+        (add(b.y, off), sub(b.h, off).max(0))
+    } else {
+        (b.y, b.h)
+    };
     let [t, r, bo, l] = b.border;
     let image = if skip_background || v.flow.masked { None } else { v.decor.gradient };
     let radii = crate::round::radii(&v, b.w, h);
@@ -145,11 +182,30 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool) {
     if insets {
         crate::round::shadows(out, &v, border_box, true);
     }
-    let inner = sub(h, add(t, bo));
-    fill(out, b.x, y, b.w, t, side_color(&v.border_top, false));
-    fill(out, b.x, sub(add(y, h), bo), b.w, bo, side_color(&v.border_bottom, true));
-    fill(out, b.x, add(y, t), l, inner, side_color(&v.border_left, false));
-    fill(out, sub(add(b.x, b.w), r), add(y, t), r, inner, side_color(&v.border_right, true));
+    // The outer half of each side, then the inner half, which differs for `groove` and
+    // `ridge`.
+    let gap = match legend {
+        Some((_, x0, x1)) => Some((x0, x1)),
+        None => None,
+    };
+    let half = [t / 2, r / 2, bo / 2, l / 2];
+    let outer = [sub(t, half[0]), sub(r, half[1]), sub(bo, half[2]), sub(l, half[3])];
+    let outer_colors = [
+        side_color(&v.border_top, false),
+        side_color(&v.border_right, true),
+        side_color(&v.border_bottom, true),
+        side_color(&v.border_left, false),
+    ];
+    let inner_colors = [
+        inner_color(&v.border_top, false),
+        inner_color(&v.border_right, true),
+        inner_color(&v.border_bottom, true),
+        inner_color(&v.border_left, false),
+    ];
+    ring(out, b.x, y, b.w, h, outer, outer_colors, gap);
+    let (ix, iy) = (add(b.x, outer[3]), add(y, outer[0]));
+    let (iw, ih) = (sub(b.w, add(outer[1], outer[3])).max(0), sub(h, add(outer[0], outer[2])).max(0));
+    ring(out, ix, iy, iw, ih, half, inner_colors, gap);
 }
 
 /// What a box's inline content draws: its inline elements' backgrounds and borders, its words
@@ -348,7 +404,14 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
         let propagated = visual_of(d, root).background >> 24 == 0;
         let skip = b.node == root || (propagated && Some(b.node) == body);
         if shown {
-            decorate(d, out, b, skip);
+            let legend = match crate::fieldset::legend(d, l.boxes.as_slice(), i) {
+                Some(g) => match get(l.boxes.as_slice(), g) {
+                    Some(lb) => Some((crate::fieldset::border_offset(l.boxes.as_slice(), i, g), lb.x, add(lb.x, lb.w))),
+                    None => None,
+                },
+                None => None,
+            };
+            decorate(d, out, b, skip, legend);
         }
         if visual_of(d, b.node).flow.clips {
             let (x, y, w, h) = padding_area(b);
