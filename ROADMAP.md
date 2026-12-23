@@ -135,6 +135,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   new formatting context, which keeps its last child's margin inside it; Wikipedia's article
   went from 54.9% to 96.3% of boxes, as everything after its reference list had moved 7 px.)
 - Tables: `rowspan`. Images: SVG, and failed images that keep their `width` and `height`.
+  (Done: images kept in proportion by `min-`/`max-` sizes; `:nth-child()` and its family,
+  which took sfpw from 90.9% to 96.1% of boxes, its hero overlays now on the right side.)
 - More sites in `tests/run_site_tests.py`, so progress is measured on what people visit.
 
 **Done when** Wikipedia and the WHATWG spec reach 95% of tiles, and ten more popular sites are

@@ -26,6 +26,12 @@ new; the README has what is verified and how it is tested.
 - **Collapsed table borders.** `border-collapse: collapse` shares borders between a table and
   its cells, half each, with no spacing; Wikipedia's tables are drawn with single lines and the
   right size. Wikipedia's article 29.3% -> 42.6% of boxes.
+- **`:nth-child()` and its family.** `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`
+  and `:nth-last-of-type()` with `An+B`, `odd`, `even` and `of S`, so zebra-striped tables and
+  alternating layouts get their rules. They used to make the rule invalid.
+- **Images keep their proportions within `min-width`, `max-width`, `min-height` and
+  `max-height`** (the CSS 2.1 §10.4 table): a logo with `max-width: 100%` is scaled down
+  whole, not squashed.
 - **A multi-column container is a new formatting context**: `column-count`, `column-width`
   and `columns` are read, and margins no longer collapse through such a box. Wikipedia's
   article went from 54.9% to 96.3% of boxes in place. (The content is still one column.)

@@ -2,10 +2,11 @@
 //!
 //! Supported: type, universal, `#id`, `.class`, attribute selectors with every operator and the
 //! `i`/`s` flags, the four combinators, the structural pseudo-classes `:first-child`,
-//! `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:root`,
-//! `:empty`, the link pseudo-classes, and `:not()`, `:is()`, `:where()` over compound selectors.
-//! User-action and form-state pseudo-classes, and pseudo-elements other than `::before` and
-//! `::after`, never match. Any other pseudo-class (such as `:nth-child()`) makes the selector
+//! `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`,
+//! `:nth-child()`, `:nth-last-child()`, `:nth-of-type()` and `:nth-last-of-type()` with `An+B`
+//! (not `of S`), `:root`, `:empty`, the link pseudo-classes, and `:not()`, `:is()`, `:where()`
+//! over compound selectors. User-action and form-state pseudo-classes, and pseudo-elements
+//! other than `::before` and `::after`, never match. Any other pseudo-class makes the selector
 //! invalid, which drops its rule.
 //!
 //! `::before` and `::after` match stand-in elements: an element named `::before` or `::after`
@@ -44,6 +45,9 @@ pub enum Pseudo {
     Root,
     Empty,
     Link,
+    /// `:nth-child(An+B)` (kind 0), `:nth-last-child` (1), `:nth-of-type` (2) and
+    /// `:nth-last-of-type` (3), with A and B.
+    Nth(u8, i64, i64),
 }
 
 #[derive(Clone, Drop)]
@@ -68,6 +72,9 @@ pub struct Compound {
     pub simples: Vec<Simple>,
     pub not: Vec<Vec<Vec<Simple>>>,
     pub is: Vec<Vec<Vec<Simple>>>,
+    /// `:nth-child(An+B of S)` (last 0) and `:nth-last-child(An+B of S)` (last 1): A, B, from
+    /// the end, and S's alternatives.
+    pub nth_of: Vec<(i64, i64, bool, Vec<Vec<Simple>>)>,
 }
 
 #[derive(Clone, Copy, Drop, PartialEq)]
@@ -434,6 +441,21 @@ fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts
                     n.c = add(n.c, 1);
                     Some(j + 1)
                 }
+                Tok::Function(name) => {
+                    let kind = match lower(name.as_slice()).as_slice() {
+                        b"nth-child" => 0,
+                        b"nth-last-child" => 1,
+                        b"nth-of-type" => 2,
+                        b"nth-last-of-type" => 3,
+                        _ => return None,
+                    };
+                    let close = close_paren(t, j, end);
+                    let last = if close > j + 1 { close - 1 } else { j + 1 };
+                    let (a, b) = an_b(t, j + 1, last)?;
+                    out.push(Simple::Pseudo(Pseudo::Nth(kind, a, b)));
+                    n.b = add(n.b, 1);
+                    Some(close)
+                }
                 Tok::Ident(name) => match pseudo_class(lower(name.as_slice()).as_slice()) {
                     Some(Some(p)) => {
                         out.push(Simple::Pseudo(p));
@@ -456,7 +478,7 @@ fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts
 
 /// Parses a compound selector from `i`, with `:not()`, `:is()` and `:where()`.
 fn compound(t: &[Tok], i: usize, end: usize, n: &mut Counts) -> Option<(Compound, usize)> {
-    let mut c = Compound { simples: Vec::new(), not: Vec::new(), is: Vec::new() };
+    let mut c = Compound { simples: Vec::new(), not: Vec::new(), is: Vec::new(), nth_of: Vec::new() };
     let mut j = type_selector(t, i, end, &mut c.simples, n)?;
     while j < end && j < t.len() {
         let before = j;
@@ -486,9 +508,21 @@ fn compound(t: &[Tok], i: usize, end: usize, n: &mut Counts) -> Option<(Compound
                             alternatives(t, k + 1, last, true, &mut alts)?;
                             c.is.push(alts);
                         }
-                        _ => return None,
+                        b"nth-child" | b"nth-last-child" if of_at(t, k + 1, last).is_some() => {
+                            let o = of_at(t, k + 1, last).unwrap_or(k + 1);
+                            let (a, b) = an_b(t, k + 1, o)?;
+                            let s = alternatives(t, add(o, 1), last, false, &mut alts)?;
+                            // Its specificity is a pseudo-class's and its most specific choice's.
+                            add_packed(n, s);
+                            n.b = add(n.b, 1);
+                            c.nth_of.push((a, b, name.as_slice() == b"nth-last-child", alts));
+                        }
+                        // The other functions are simple selectors.
+                        _ => function = false,
                     }
-                    j = close;
+                    if function {
+                        j = close;
+                    }
                 }
             }
         }
@@ -767,6 +801,128 @@ fn same_type(dom: &Dom, a: usize, b: usize) -> bool {
 }
 
 /// Whether element `e` has a sibling of its type in the direction `links` points.
+/// The `A` and `B` of an `An+B` in `t[from..to]` (CSS Syntax §6): `odd`, `even`, or an
+/// integer, `n` with a factor, or both, from the tokens' text. Each is kept below 10^9.
+fn an_b(t: &[Tok], from: usize, to: usize) -> Option<(i64, i64)> {
+    let mut text: Vec<u8> = Vec::new();
+    for tok in t.iter().skip(from).take(to.saturating_sub(from)) {
+        match tok {
+            Tok::Whitespace => {}
+            Tok::Ident(x) => text.extend_from_slice(x.as_slice()),
+            Tok::Number(x) => text.extend_from_slice(x.as_slice()),
+            Tok::Dimension(x, u) => {
+                text.extend_from_slice(x.as_slice());
+                text.extend_from_slice(u.as_slice());
+            }
+            Tok::Delim(c) => text.push(*c),
+            _ => return None,
+        }
+    }
+    let text = lower(text.as_slice());
+    let s = text.as_slice();
+    if s == b"odd" {
+        return Some((2, 1));
+    }
+    if s == b"even" {
+        return Some((2, 0));
+    }
+    let mut at_n: Option<usize> = None;
+    let mut k: usize = 0;
+    for &c in s {
+        if c == b'n' && at_n.is_none() {
+            at_n = Some(k);
+        }
+        k = k.saturating_add(1);
+    }
+    match at_n {
+        Some(k) if k < s.len() => {
+            let a = match &s[..k] {
+                b"" | b"+" => 1,
+                b"-" => -1,
+                f => signed(f, true)?,
+            };
+            let b = if k + 1 >= s.len() { 0 } else { signed(&s[k + 1..], false)? };
+            Some((a, b))
+        }
+        _ => Some((0, signed(s, true)?)),
+    }
+}
+
+/// Where the `of` of an `An+B of S` is in `t[from..to]`, if it has one.
+fn of_at(t: &[Tok], from: usize, to: usize) -> Option<usize> {
+    let mut k = from;
+    for tok in t.iter().skip(from).take(to.saturating_sub(from)) {
+        if let Tok::Ident(x) = tok {
+            if eq_ignore_case(x.as_slice(), b"of") {
+                return Some(k);
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    None
+}
+
+/// An integer with a sign (which may be left out where `optional`), below 10^9 in size.
+fn signed(s: &[u8], optional: bool) -> Option<i64> {
+    if s.len() == 0 {
+        return None;
+    }
+    let (neg, digits) = match s[0] {
+        b'+' => (false, &s[1..]),
+        b'-' => (true, &s[1..]),
+        _ => {
+            if !optional {
+                return None;
+            }
+            (false, s)
+        }
+    };
+    if digits.len() == 0 || digits.len() > 9 {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &c in digits {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
+    }
+    Some(if neg { 0i64.saturating_sub(v) } else { v })
+}
+
+/// Element `e`'s place among its siblings, from 1: counting those before it (or after it, by
+/// `links`), of its own type only where `typed`.
+fn place(dom: &Dom, links: &[Option<usize>], e: usize, typed: bool) -> i64 {
+    let mut cur = get(links, e);
+    let mut count: i64 = 1;
+    let mut budget = dom.len();
+    while budget > 0 {
+        budget -= 1;
+        match cur {
+            Some(s) => {
+                if !typed || same_type(dom, s, e) {
+                    count = count.saturating_add(1);
+                }
+                cur = get(links, s);
+            }
+            None => return count,
+        }
+    }
+    count
+}
+
+/// Whether place `p` (from 1) is `An+B` for some `n` of 0 or more.
+fn nth(a: i64, b: i64, p: i64) -> bool {
+    let big: i64 = 1 << 40;
+    let a = a.max(0 - big).min(big);
+    let d = p.max(0 - big).min(big) - b.max(0 - big).min(big);
+    if a == 0 {
+        d == 0
+    } else {
+        d % a == 0 && d / a >= 0
+    }
+}
+
 fn type_sibling(dom: &Dom, links: &[Option<usize>], e: usize) -> bool {
     let mut cur = get(links, e);
     let mut budget = dom.len();
@@ -796,6 +952,10 @@ fn matches_pseudo(dom: &Dom, tree: &Tree, p: Pseudo, e: usize) -> bool {
         Pseudo::LastOfType => !type_sibling(dom, tree.next.as_slice(), e),
         Pseudo::OnlyOfType => {
             !type_sibling(dom, tree.prev.as_slice(), e) && !type_sibling(dom, tree.next.as_slice(), e)
+        }
+        Pseudo::Nth(kind, a, b) => {
+            let links = if kind == 1 || kind == 3 { tree.next.as_slice() } else { tree.prev.as_slice() };
+            nth(a, b, place(dom, links, e, kind >= 2))
         }
         Pseudo::Root => match dom.parent(e) {
             Some(p) => match dom.node(p) {
@@ -904,7 +1064,38 @@ pub fn matches_compound(dom: &Dom, tree: &Tree, c: &Compound, e: usize) -> bool 
             return false;
         }
     }
+    for (a, b, last, alts) in c.nth_of.as_slice() {
+        let alts = alts.as_slice();
+        if !matches_any(dom, tree, alts, e) {
+            return false;
+        }
+        let links = if *last { tree.next.as_slice() } else { tree.prev.as_slice() };
+        if !nth(*a, *b, place_among(dom, tree, links, alts, e)) {
+            return false;
+        }
+    }
     true
+}
+
+/// Element `e`'s place, from 1, among its siblings before it (or after it, by `links`) that
+/// match one of `alts`.
+fn place_among(dom: &Dom, tree: &Tree, links: &[Option<usize>], alts: &[Vec<Simple>], e: usize) -> i64 {
+    let mut cur = get(links, e);
+    let mut count: i64 = 1;
+    let mut budget = dom.len();
+    while budget > 0 {
+        budget -= 1;
+        match cur {
+            Some(s) => {
+                if matches_any(dom, tree, alts, s) {
+                    count = count.saturating_add(1);
+                }
+                cur = get(links, s);
+            }
+            None => return count,
+        }
+    }
+    count
 }
 
 /// The elements `sel` matches, as flags indexed by node.

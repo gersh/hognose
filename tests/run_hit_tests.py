@@ -47,7 +47,7 @@ def main():
     pages = []
     folder = os.path.join(HERE, 'boxes')
     for name in sorted(os.listdir(folder)):
-        if name.endswith('.html') and name != 'images.html':
+        if name.endswith('.html') and name not in ('images.html', 'image-limits.html'):
             pages.append((name, open(os.path.join(folder, name)).read()))
     rng = random.Random(11)
     for k in range(args.random):

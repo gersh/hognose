@@ -167,8 +167,11 @@ selector, and termination is plain loop counting.
 ## Limits and deviations
 
 - **Selectors:**
-  - Not supported: `:nth-child()` and its family, `:has()`, `:lang()`, `:dir()`, and namespaces.
-    Any of these makes the selector invalid, which drops the rule.
+  - `:nth-child()`, `:nth-last-child()`, `:nth-of-type()` and `:nth-last-of-type()` take
+    `An+B`, `odd` and `even`; the first two also `An+B of S`, with S a list of compound
+    selectors. A and B are kept within 10^9.
+  - Not supported: `:has()`, `:lang()`, `:dir()`, and namespaces. Any of these makes the
+    selector invalid, which drops the rule.
   - `:is()`, `:where()` and `:not()` take compound selectors only. A complex argument is dropped
     from `:is()`/`:where()` (they are forgiving) and makes `:not()` invalid.
   - User-action, form-state and other dynamic pseudo-classes never match. So do pseudo-elements
