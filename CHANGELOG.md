@@ -46,6 +46,11 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **Registered properties that don't inherit**, and **`aspect-ratio` on images and SVG.** A
+  property registered with `inherits: false` isn't taken from the parent (Tailwind's
+  `--tw-leading`, `--tw-tracking` and the rest under `leading-*` and `tracking-*`), and an SVG
+  logo with `aspect-ratio` and `w-auto` is as wide as its height makes it. RubyGems went from
+  21% of its boxes in place to 84%.
 - **Column flex items shrink.** In a column flex container too short for them, items that clip
   their content shrink to fit, as card layouts with a fixed height need. pub.dev went from 59%
   of its boxes in place to 91%.

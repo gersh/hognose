@@ -94,7 +94,9 @@ own last), not per element: enough for a rule that sets one and uses it, as Tail
 **Cascade layers and registered properties.** A rule in an `@layer` block counts where it is in
 the source: layers aren't ranked against each other or against unlayered rules. `@property`
 with an `initial-value` (`property.rt`) becomes a rule before every other one, declaring that
-value on every element and pseudo-element (or on the root, if the property inherits).
+value on every element and pseudo-element (or on the root, if the property inherits); one
+that doesn't inherit and has none declares `initial` (guaranteed-invalid) on every element, so
+an element doesn't take its parent's value and `var()`s of it take their fallbacks.
 `:host`, `:host()` and `:host-context()` never match (there are no shadow trees), so a list
 like `:root, :host` keeps its `:root`. Numbers take an exponent (`3.40282e38`), held to the
 limit.
