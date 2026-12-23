@@ -1,0 +1,149 @@
+//! `dashed` and `dotted` border sides, as Chromium draws them (Blink's `StrokeData`): a side is
+//! a row of dashes along its whole length, its first and last at the ends, with the gaps
+//! stretched or shrunk to fit. A dash is three times the border's width if that is under 3
+//! pixels, else twice it, with a nominal gap of twice the width, else once it; a dot is a
+//! square as wide as the border (a circle from 3 pixels), with a gap of the same. And outlines,
+//! drawn the same way around the border box.
+
+use crate::block::{add, clamp, sub};
+use visual::{Border, BorderStyle};
+use crate::paint::Item;
+use raster::Shape;
+
+/// One pixel, in the 1/64 pixels lengths are in.
+const PX: i64 = 64;
+
+/// Three pixels.
+const THREE: i64 = 192;
+
+/// The most dashes a side gets: past this the gaps are too small to see.
+const MAX_DASHES: i64 = 4096;
+
+/// The dash count for a side `len` long: the one of the two counts around the nominal spacing
+/// whose gap is nearer `gap`, or 0 for a side too short for two dashes (drawn solid).
+fn count(len: i64, dash: i64, gap: i64) -> i64 {
+    let (len, dash, gap) = (clamp(len).max(0), clamp(dash).max(1), clamp(gap).max(0));
+    let fewer = (len.saturating_add(gap) / dash.saturating_add(gap).max(1)).min(MAX_DASHES);
+    let mut best: i64 = 0;
+    let mut off: i64 = 0;
+    for n in [fewer, fewer.saturating_add(1)] {
+        if n < 2 {
+            continue;
+        }
+        let left = len.saturating_sub(dash.saturating_mul(n));
+        if left < 0 {
+            continue;
+        }
+        let g = left / (n - 1);
+        let d = (g - gap).abs();
+        if best == 0 || d < off {
+            best = n;
+            off = d;
+        }
+    }
+    best
+}
+
+/// A `dashed` (or, if `dotted`, `dotted`) side from `(x, y)`, `len` long and `thick` thick,
+/// across if `across`, else down, in `argb`.
+pub fn side(out: &mut Vec<Item>, x: i64, y: i64, len: i64, thick: i64, across: bool, argb: u32, dotted: bool) {
+    let (len, thick) = (clamp(len), clamp(thick));
+    if len <= 0 || thick <= 0 || argb >> 24 == 0 {
+        return;
+    }
+    let dash = if dotted { thick } else if thick < THREE { thick.saturating_mul(3) } else { thick.saturating_mul(2) };
+    let gap = if dotted || thick >= THREE { thick } else { thick.saturating_mul(2) };
+    let n = count(len, dash, gap);
+    if n < 2 {
+        put(out, x, y, len, thick, across, argb, false);
+        return;
+    }
+    let left = len.saturating_sub(dash.saturating_mul(n)).max(0);
+    let round = dotted && thick >= THREE;
+    let span = n.saturating_sub(1).max(1);
+    for j in 0..(n.max(0).min(MAX_DASHES) as usize) {
+        let k = j as i64;
+        // Whole pixels, so that dashes don't blur into their gaps.
+        let at = k.saturating_mul(dash).saturating_add(left.saturating_mul(k) / span);
+        let at = at.saturating_add(32) / 64;
+        let at = at.saturating_mul(64);
+        put(out, if across { add(x, at) } else { x }, if across { y } else { add(y, at) }, dash, thick, across, argb, round);
+    }
+}
+
+/// One dash: `len` along the side and `thick` across it, a circle if `round`.
+fn put(out: &mut Vec<Item>, x: i64, y: i64, len: i64, thick: i64, across: bool, argb: u32, round: bool) {
+    let (w, h) = if across { (len, thick) } else { (thick, len) };
+    if round {
+        let r = thick / 2;
+        out.push(Item::Round { shape: Shape { x, y, w, h, radii: [r; 8] }, inner: None, argb });
+    } else {
+        out.push(Item::Fill { x, y, w, h, argb });
+    }
+}
+
+/// Whether border `b` is drawn as dashes.
+fn is_dashed(b: &Border) -> bool {
+    b.style == BorderStyle::Dashed || b.style == BorderStyle::Dotted
+}
+
+/// The dashed and dotted sides of a box with border box `(x, y, w, h)` and side widths
+/// `widths` (top, right, bottom, left); which they are.
+pub fn sides(out: &mut Vec<Item>, v: &visual::Visual, area: (i64, i64, i64, i64), widths: [i64; 4]) -> [bool; 4] {
+    let (x, y, w, h) = area;
+    let [t, r, bo, l] = widths;
+    let top = is_dashed(&v.border_top);
+    let right = is_dashed(&v.border_right);
+    let bottom = is_dashed(&v.border_bottom);
+    let left = is_dashed(&v.border_left);
+    if top {
+        side(out, x, y, w, t, true, v.border_top.color, v.border_top.style == BorderStyle::Dotted);
+    }
+    if right {
+        side(out, sub(add(x, w), r), y, h, r, false, v.border_right.color, v.border_right.style == BorderStyle::Dotted);
+    }
+    if bottom {
+        side(out, x, sub(add(y, h), bo), w, bo, true, v.border_bottom.color, v.border_bottom.style == BorderStyle::Dotted);
+    }
+    if left {
+        side(out, x, y, h, l, false, v.border_left.color, v.border_left.style == BorderStyle::Dotted);
+    }
+    [top, right, bottom, left]
+}
+
+/// `colors`, transparent for the sides in `dashed`.
+pub fn without(colors: [u32; 4], dashed: [bool; 4]) -> [u32; 4] {
+    let [a, b, c, d] = colors;
+    let [p, q, r, s] = dashed;
+    [if p { 0 } else { a }, if q { 0 } else { b }, if r { 0 } else { c }, if s { 0 } else { d }]
+}
+
+/// Box `v`'s outline around its border box `(x, y, w, h)`: `outline-offset` outside it, as a
+/// square ring (not rounded with the box's corners), drawn with the box's own decorations.
+pub fn outline(out: &mut Vec<Item>, v: &visual::Visual, area: (i64, i64, i64, i64)) {
+    let o = v.decor.outline;
+    if o.style == BorderStyle::None || o.width <= 0 || o.argb >> 24 == 0 {
+        return;
+    }
+    let (x, y, w, h) = area;
+    let grow = add(clamp(o.offset), clamp(o.width));
+    let (ox, oy) = (sub(x, grow), sub(y, grow));
+    let (ow, oh) = (add(w, grow.saturating_mul(2)), add(h, grow.saturating_mul(2)));
+    let t = clamp(o.width);
+    if ow <= 0 || oh <= 0 {
+        return;
+    }
+    if o.style == BorderStyle::Dashed || o.style == BorderStyle::Dotted {
+        let dotted = o.style == BorderStyle::Dotted;
+        side(out, ox, oy, ow, t, true, o.argb, dotted);
+        side(out, sub(add(ox, ow), t), oy, oh, t, false, o.argb, dotted);
+        side(out, ox, sub(add(oy, oh), t), ow, t, true, o.argb, dotted);
+        side(out, ox, oy, oh, t, false, o.argb, dotted);
+        return;
+    }
+    let inner = sub(oh, t.saturating_mul(2)).max(0);
+    out.push(Item::Fill { x: ox, y: oy, w: ow, h: t.min(oh), argb: o.argb });
+    out.push(Item::Fill { x: ox, y: sub(add(oy, oh), t).max(oy), w: ow, h: t.min(oh), argb: o.argb });
+    out.push(Item::Fill { x: ox, y: add(oy, t), w: t.min(ow), h: inner, argb: o.argb });
+    out.push(Item::Fill { x: sub(add(ox, ow), t).max(ox), y: add(oy, t), w: t.min(ow), h: inner, argb: o.argb });
+}

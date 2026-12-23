@@ -36,6 +36,10 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **Dashed and dotted borders; outlines.** Sides drawn as Blink strokes them (dash lengths
+  by width, gaps fitted so each side starts and ends with a dash, round dots from 3 px), 99.7%
+  of the hand page's pixels; `outline` and `outline-offset`, 99.9%. The prover caught the new
+  outline properties' numbers overlapping the next family's when they were first added.
 - **Radial and repeating gradients, background layers.** `radial-gradient` (circles and
   ellipses, extent keywords or sizes, `at` a position), `repeating-` gradients, and lists of
   layers: the two topmost gradients and a `url()` image, drawn bottom first, so a gradient over

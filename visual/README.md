@@ -33,6 +33,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `-webkit-` names and the `mask` shorthand are read the same way into a second set (a mask that
   is a gradient isn't kept). And `box-shadow` (and
   `-webkit-box-shadow`): up to 4 shadows, each `inset`, two to four lengths and a color.
+  And `outline` (`outline.rt`): its width, style and color in any order, and `outline-offset`.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (its color,
   a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
   `grid-row`, `grid-column`, `border-radius` (with `/` for elliptical corners, and
