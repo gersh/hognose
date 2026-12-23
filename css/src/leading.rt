@@ -1,0 +1,122 @@
+//! A selector that begins with `:is()` or `:where()` of complex selectors, as CSS nesting and
+//! Tailwind write them (`:is(main h1, main h2):first-child`), made into one selector per
+//! alternative (`main h1:first-child`, `main h2:first-child`). Each has the specificity
+//! `:is()` gives: the most specific alternative's, with the rest of the selector's added; for
+//! `:where()`, only the rest's. `:is()` of compounds stays in the compound (`selector.rt`).
+
+use crate::parse::lower;
+use crate::selector::{Selector, complex};
+use crate::syntax::Tok;
+
+/// The arguments between `t[open]` (a function token) and its `)`, split at the commas outside
+/// nested parentheses, and the index just past the `)`.
+fn arguments(t: &[Tok], open: usize, end: usize) -> (Vec<Vec<Tok>>, usize) {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    let mut close = end;
+    for (k, tok) in t.iter().enumerate() {
+        if k <= open || k >= end {
+            continue;
+        }
+        if close < end {
+            break;
+        }
+        match tok {
+            Tok::Function(_) | Tok::OpenParen => {
+                depth = depth.saturating_add(1);
+                cur.push(tok.clone());
+            }
+            Tok::CloseParen => {
+                if depth == 0 {
+                    close = k + 1;
+                } else {
+                    depth -= 1;
+                    cur.push(tok.clone());
+                }
+            }
+            Tok::Comma => {
+                if depth == 0 {
+                    out.push(cur);
+                    cur = Vec::new();
+                } else {
+                    cur.push(tok.clone());
+                }
+            }
+            _ => cur.push(tok.clone()),
+        }
+    }
+    out.push(cur);
+    (out, close)
+}
+
+/// The selectors `t[from..to]` stands for, if it begins with `:is()` or `:where()` and one of
+/// the alternatives has a combinator; `None` otherwise (or if no alternative is valid).
+pub fn expand(t: &[Tok], from: usize, to: usize) -> Option<Vec<Selector>> {
+    let end = if to < t.len() { to } else { t.len() };
+    let mut i = from;
+    for (k, tok) in t.iter().enumerate() {
+        if k < from || k >= end {
+            continue;
+        }
+        match tok {
+            Tok::Whitespace => i = k + 1,
+            _ => break,
+        }
+    }
+    if i >= end || end - i < 2 {
+        return None;
+    }
+    match &t[i] {
+        Tok::Colon => {}
+        _ => return None,
+    }
+    let name = match &t[i + 1] {
+        Tok::Function(f) => lower(f.as_slice()),
+        _ => return None,
+    };
+    let weighs = match name.as_slice() {
+        b"is" | b"matches" | b"-webkit-any" => true,
+        b"where" => false,
+        _ => return None,
+    };
+    let (alts, close) = arguments(t, i + 1, end);
+    if close > end {
+        return None;
+    }
+    let rest: Vec<Tok> = t[close..end].to_vec();
+    let mut any_complex = false;
+    let mut out: Vec<Selector> = Vec::new();
+    let mut alone: Vec<usize> = Vec::new();
+    for alt in alts.as_slice() {
+        let Some(own) = complex(alt.as_slice(), 0, alt.len()) else {
+            // `:is()` and `:where()` forgive an invalid alternative.
+            continue
+        };
+        if own.parts.len() > 1 {
+            any_complex = true;
+        }
+        let mut whole = alt.clone();
+        whole.extend_from_slice(rest.as_slice());
+        let Some(sel) = complex(whole.as_slice(), 0, whole.len()) else {
+            continue
+        };
+        alone.push(own.specificity);
+        out.push(sel);
+    }
+    if !any_complex || out.len() == 0 {
+        return None;
+    }
+    let mut most: usize = 0;
+    for s in alone.as_slice() {
+        if *s > most {
+            most = *s;
+        }
+    }
+    for (k, sel) in out.iter_mut().enumerate() {
+        let own = if k < alone.len() { alone[k] } else { 0 };
+        let rest_of = sel.specificity.saturating_sub(own);
+        sel.specificity = if weighs { rest_of.saturating_add(most) } else { rest_of };
+    }
+    Some(out)
+}

@@ -14,7 +14,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `border-spacing`, `vertical-align`, `letter-spacing`, `word-spacing` and `font-variant`/`font-variant-caps` (`small-caps`, also from the `font` shorthand); and for floats and flexbox (`flow.rt`): `float`, `clear`,
   `display: flex`/`-webkit-box`/`flow-root`, `flex-direction`, `flex-wrap`, `flex-grow`,
   `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`,
-  `row-gap`, and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):
+  `row-gap`, `order` (an integer, for flex and grid items), and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):
   `display: grid`/`inline-grid`, `grid-template-columns`/`-rows`/`-areas`,
   `grid-auto-columns`/`-rows`, `grid-row-start`/`-end`, `grid-column-start`/`-end`,
   `justify-items`, `justify-self`. Track lists and area maps don't fit in a `Visual` (it is
@@ -50,7 +50,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 - `@media` is evaluated on the viewport (see `css/README.md`).
 - `calc()`, `min()`, `max()` and `clamp()` (`css::calc`) for lengths: margins, padding,
   borders, sizes and their limits, `font-size`, `line-height`, flex bases, gaps, offsets and
-  grid tracks. One in a single unit becomes a plain length; one that mixes them is kept as
+  grid tracks; for `line-height`, also of numbers alone (`calc(1.25 / .875)`), which give a
+  number. Border widths take one in a single unit. One in a single unit becomes a plain length; one that mixes them is kept as
   `Spec::Calc` and computed to pixels plus a percentage (`Len::Pct` has a pixel offset for it).
   A negative result is clamped to 0 where the property can't be negative. A `min()`, `max()` or
   `clamp()` whose arguments are in different units (`max(1em, 10px)`) can't be summed without

@@ -194,8 +194,12 @@ selector, and termination is plain loop counting.
     selectors. A and B are kept within 10^9.
   - Not supported: `:has()`, `:lang()`, `:dir()`, and namespaces. Any of these makes the
     selector invalid, which drops the rule.
-  - `:is()`, `:where()` and `:not()` take compound selectors only. A complex argument is dropped
-    from `:is()`/`:where()` (they are forgiving) and makes `:not()` invalid.
+  - `:is()`, `:where()` and `:not()` take compound selectors, except that a selector that
+    begins with `:is()` or `:where()` may have complex ones in it (`:is(main h1, main h2):first-child`,
+    as CSS nesting and Tailwind write it): it becomes one selector per alternative, with the
+    rest of the selector after each (`leading.rt`), as specific as `:is()` makes it. Elsewhere a
+    complex argument is dropped from `:is()`/`:where()` (they are forgiving) and makes `:not()`
+    invalid.
   - User-action, form-state and other dynamic pseudo-classes never match. So do pseudo-elements
     other than `::before` and `::after` (and those anywhere but at the end of a selector).
 - **Generated content** (`generated.rt`, for the graphical browser): `generate` adds to a copy

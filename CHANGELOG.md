@@ -30,6 +30,12 @@ new; the README has what is verified and how it is tested.
   sites begin with. Floats nested in blocks are cleared by clearfixes and boxes further up,
   and flex items stretched across a line stretch their own items. PyPI went from 87.7% of its
   tiles to 97%.
+- **`:is()` of complex selectors**, at the start of a selector, as CSS nesting and Tailwind
+  write them (`:is(main h1, main h2):first-child`, `:where(.space-y-4 > :not(:last-child))`).
+- **`order`** on flex and grid items, and **`calc()`** in `line-height` (of numbers, as
+  Tailwind's `text-*` sizes write it) and in border widths (`divide-y`'s). JSR's home page went
+  from 37% of its boxes in place to 99%, Node.js's from 55% to 91% (and from 85% to 98% of its
+  tiles), hex.pm's from 34% to 46%.
 - **SVG icons styled by the page.** `fill`, `stroke` and `stroke-width` from the page's style
   sheets reach inline SVG, as icon sets and Tailwind's `fill-*` classes write them: on the
   `<svg>` and inherited, or on a shape, above the presentation attributes. Node.js's logo has
