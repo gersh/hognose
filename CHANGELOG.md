@@ -26,6 +26,10 @@ new; the README has what is verified and how it is tested.
 - **Collapsed table borders.** `border-collapse: collapse` shares borders between a table and
   its cells, half each, with no spacing; Wikipedia's tables are drawn with single lines and the
   right size. Wikipedia's article 29.3% -> 42.6% of boxes.
+- **A multi-column container is a new formatting context**: `column-count`, `column-width`
+  and `columns` are read, and margins no longer collapse through such a box. Wikipedia's
+  article went from 54.9% to 96.3% of boxes in place. (The content is still one column.)
+  The visual crate's hand-numbered property families are now proved not to overlap.
 - **Absolutely positioned children of a flex container** start where its only item would be,
   by `justify-content` and `align-self`, as Chromium places them (CSS Flexbox §4.1): an
   icon button's hidden label sits in its middle.

@@ -131,6 +131,9 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
 - Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder), GSUB/GPOS
   shaping (Indic), bidi, an emoji fallback, `text-decoration` styles. (Fallback to
   FreeSans and FreeSerif, and Arabic joining, are done.)
+- Multi-column layout: content split into balanced columns. (Done: a multicol container is a
+  new formatting context, which keeps its last child's margin inside it; Wikipedia's article
+  went from 54.9% to 96.3% of boxes, as everything after its reference list had moved 7 px.)
 - Tables: `rowspan`. Images: SVG, and failed images that keep their `width` and `height`.
 - More sites in `tests/run_site_tests.py`, so progress is measured on what people visit.
 
