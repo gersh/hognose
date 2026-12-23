@@ -27,7 +27,9 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   layer of a list is kept. A `url()` image (`backdrop.rt`) is numbered in the side table's list
   of URLs, with `background-repeat`, `background-position` (one, two or four values) and
   `background-size`, read from their longhands or the `background` shorthand (the position
-  before a `/`, the size after it). And `box-shadow` (and
+  before a `/`, the size after it). `mask-image`, `-repeat`, `-position` and `-size`, their
+  `-webkit-` names and the `mask` shorthand are read the same way into a second set (a mask that
+  is a gradient isn't kept). And `box-shadow` (and
   `-webkit-box-shadow`): up to 4 shadows, each `inset`, two to four lengths and a color.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (its color,
   a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,

@@ -84,7 +84,7 @@ site match Chromium on 99.7% or more of the picture. Large sites don't yet: Wiki
 
 - background images (rounded corners, linear gradients and shadows are done);
 - `:hover` and `:focus` (generated content is done);
-- partial opacity, scaling and rotation, masks;
+- partial opacity, scaling and rotation, and masks over more than a background color;
 - web fonts (`@font-face`), shaping for Indic conjuncts (Arabic letters join now),
   the order of words on right-to-left lines (bidi), and a fallback font for emoji (FreeSans, FreeSerif and WenQuanYi Zen Hei are the
   fallbacks now);
@@ -127,7 +127,9 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   hand page and 99.9% of its pixels; Wikipedia's main page went from 4.2% to 6.2% of boxes in
   place, and sfpw from 86.5% to 86.7%. Since: counters, nested quotes with `quotes` and
   `<q>`'s own. Not yet: images in `content`, quotes by language, and the text browser.)
-- Partial opacity, `rotate` and text drawn at a `scale`, then masks. (`scale` sizes boxes.)
+- Partial opacity, `rotate` and text drawn at a `scale`, then masks over more than a
+  background color. (`scale` sizes boxes; done: `mask-image` over a background color, as icons
+  use it.)
 - Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder), GSUB/GPOS
   shaping (Indic), bidi, an emoji fallback, `text-decoration` styles. (Fallback to
   FreeSans and FreeSerif, and Arabic joining, are done.)

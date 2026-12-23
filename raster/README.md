@@ -15,6 +15,7 @@ canvas.rounded(shape, inner, argb)                  // a rectangle with elliptic
 canvas.image_in(rgba, iw, ih, rect, shape)          // an image clipped to such a shape
 canvas.tiled(rgba, iw, ih, tile, area, repeat, clip) // tiles the size of `tile`, one at it,
                                                     // repeated across and/or down over area
+canvas.masked(rgba, iw, ih, tile, area, repeat, clip, argb) // color argb through such tiles' alpha
 canvas.gradient(shape, dx, dy, stops)               // a linear gradient over such a shape
 canvas.shadow(shape, sigma, argb, hole, inside)     // a blurred shadow outside (or inside) hole
 text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x

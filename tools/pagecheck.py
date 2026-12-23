@@ -28,6 +28,15 @@ sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import run_box_tests as T
 
 IMAGE_TYPES = {b'\x89PNG': '.png', b'GIF8': '.gif', b'\xff\xd8\xff': '.jpg'}
+
+
+def image_type(data):
+    """The extension a snapshot gives an image with these bytes: PNG, GIF, JPEG, or SVG (an
+    `<svg` in its first 4096 bytes, as boxes::svg_file reads it); None for any other."""
+    ext = next((e for magic, e in IMAGE_TYPES.items() if data.startswith(magic)), None)
+    if ext is None and b'<svg' in data[:4096]:
+        ext = '.svg'
+    return ext
 # The most background images a snapshot fetches.
 MAX_BACKGROUNDS = 40
 
@@ -56,12 +65,12 @@ def load(page):
 
     def get(url):
         """The image at absolute `url` as the snapshot names it, fetched once; None if it
-        could not be fetched or isn't a PNG, GIF or JPEG."""
+        could not be fetched or isn't a PNG, GIF, JPEG or SVG."""
         if url not in seen:
             seen[url] = None
             try:
                 data, _ = fetch(url)
-                ext = next((e for magic, e in IMAGE_TYPES.items() if data.startswith(magic)), None)
+                ext = image_type(data)
                 if ext:
                     seen[url] = f'img{len(images)}{ext}'
                     images.append((seen[url], data))

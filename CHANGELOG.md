@@ -36,6 +36,11 @@ new; the README has what is verified and how it is tested.
   OpenType font with CFF outlines. Over the 47 CFF fonts on the test machine, 353,580 bitmaps,
   every one identical to FreeType's. The graphical browser, Docker image and installers now
   carry Loma and Unifont.
+- **Mask images and `data:` URLs.** `mask-image` (and `-webkit-mask-image`, the `mask`
+  shorthand and its placing longhands) shows a box's background color through an image's
+  alpha, which is how Wikipedia draws its icons; images in `data:` URLs (percent-encoded or
+  base64) are read for `<img>`, backgrounds and masks. The hand page is 99.7% of Chromium's
+  pixels.
 - **SVG files as images.** An `<img>` or a `url()` background whose file is SVG is drawn with
   the inline-SVG shapes, transparent where the file draws nothing; a file with only a viewBox
   fills the width as Chromium does. SVG `rect` draws its rounded corners. The hand page is 100%
