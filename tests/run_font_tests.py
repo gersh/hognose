@@ -12,7 +12,8 @@ For each font given:
   no pixel differs by more than TOLERANCE levels of 255 (0: the crate follows FreeType's
   arithmetic, so every byte should match), and the advance matches.
 
-A font without TrueType outlines (CFF, or bitmaps only) must be refused as unsupported.
+A font with CFF outlines is checked for its metrics and kerning only (its glyphs have no
+outlines here yet). A font with neither (bitmaps only) must be refused as unsupported.
 FreeType is freetype-py's bundled build (2.13.2 when this was written).
 
 Usage: run_font_tests.py FONT.ttf... [--binary PATH] [--glyphs N] [-v]
@@ -196,13 +197,16 @@ def main():
         tt = TTFont(path, fontNumber=0) if path.endswith(".ttc") else TTFont(path)
         refused = dump(binary, ["metrics"], data).decode()
         if refused.startswith("error"):
-            # Only a font without TrueType outlines may be refused.
-            fine = "glyf" not in tt and refused.strip() == "error unsupported"
+            # Only a font without outlines may be refused.
+            fine = "glyf" not in tt and "CFF " not in tt and refused.strip() == "error unsupported"
             print(f"{'ok   ' if fine else 'FAIL '} {os.path.basename(path)}: refused ({refused.strip()}), tables {sorted(t for t in tt.keys() if t != 'GlyphOrder')[:6]}...")
             ok &= fine
             continue
         ok &= check_metrics(binary, path, data, tt)
         ok &= check_kerning(binary, path, data, tt, rng)
+        if "glyf" not in tt:
+            print(f"ok    {os.path.basename(path)}: CFF outlines, not drawn")
+            continue
         ok &= check_rendering(binary, path, data, tt, count, rng, verbose)
     sys.exit(0 if ok else 1)
 

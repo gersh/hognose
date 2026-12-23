@@ -40,7 +40,9 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
 ## What it does
 
 - **Tables.** `head`, `hhea`, `maxp`, `cmap`, `hmtx`, `loca`, `glyf` and `kern`. A font with
-  CFF outlines (`OTTO`), only bitmaps, or a collection (`ttcf`) is refused as unsupported.
+  CFF outlines (`OTTO`) is read for its metrics, so text in it is laid out, and its glyphs have
+  no outlines yet (the `CFF ` table's place is kept). A font with only bitmaps is refused as
+  unsupported. A collection (`ttcf`) is read as its first font.
 - **cmap.** The best subtable: Unicode format 12, then format 4, then formats 6 and 0, then the
   Mac Roman one.
 - **kern.** The first horizontal format 0 subtable, searched by binary search. GPOS kerning is
@@ -60,7 +62,7 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
     `ft_smooth_raster_overlap` does (up to 262,144 pixels; a larger one is drawn at 1×).
 - **Cache.** 1,024 slots, direct mapped by glyph, size and shift.
 
-Hinting (the bytecode interpreter), variable fonts (`gvar`), CFF and color glyphs are not done.
+Hinting (the bytecode interpreter), variable fonts (`gvar`), drawing CFF outlines and color glyphs are not done.
 
 ## How it is tested
 
@@ -84,7 +86,8 @@ and `kern CP CP...` print what the tables say.
   - metrics of 182,999 code points;
   - kerning of 198,610 pairs in the 20 fonts with a `kern` table;
   - 637,460 bitmaps, every one identical to FreeType's;
-  - the two non-TrueType fonts tried (color emoji bitmaps, and a CFF font) refused.
+  - the two non-TrueType fonts tried (color emoji bitmaps, and a CFF font) refused (measured
+    before CFF metrics were read; Loma and Unifont, both CFF, now have their metrics checked).
 - `tests/run_font_fuzz.py FONT...` mutates fonts (cut to printable ASCII, with most mutations in
   the tables the crate reads) and draws every glyph of each. 30,000 cases: no crash, no hang
   and no malformed output. Where FreeType also loaded every glyph (11,180 cases), every bitmap

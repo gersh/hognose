@@ -26,6 +26,11 @@ new; the README has what is verified and how it is tested.
 - **Collapsed table borders.** `border-collapse: collapse` shares borders between a table and
   its cells, half each, with no spacing; Wikipedia's tables are drawn with single lines and the
   right size. Wikipedia's article 29.3% -> 42.6% of boxes.
+- **Fallback fonts for Thai, Khmer, Myanmar and Telugu.** Fonts with CFF outlines are read for
+  their metrics, and Loma and Unifont are fallbacks where installed, in the order Chromium finds
+  them, so text in those scripts is laid out the width and height Chromium gives it. Wikipedia's
+  article page lists languages in them: its mismatched boxes went from 133 to 62. (Their
+  outlines aren't drawn yet.)
 - **`:nth-child()` and its family.** `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`
   and `:nth-last-of-type()` with `An+B`, `odd`, `even` and `of S`, so zebra-striped tables and
   alternating layouts get their rules. They used to make the rule invalid.

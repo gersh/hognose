@@ -22,9 +22,11 @@ FONTS = [open(os.path.join(ROOT, 'third_party/dejavu', f), 'rb').read() for f in
 FONTS += [open(os.path.join(ROOT, 'third_party/freefont', f), 'rb').read() for f in ['FreeSans.ttf', 'FreeSerif.ttf']]
 # WenQuanYi Zen Hei (Chinese, Japanese, Korean) isn't vendored: it is used where it is installed,
 # as it is beside Chromium on the test machine.
-WQY = '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'
-if os.path.isfile(WQY):
-    FONTS.append(open(WQY, 'rb').read())
+# Nor are Loma (Thai) and Unifont (Khmer, Myanmar, Telugu and more), whose outlines are CFF. A
+# missing one's place is taken by FreeSans, which is tried before them.
+for path in ['/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc', '/usr/share/fonts/opentype/tlwg/Loma.otf',
+             '/usr/share/fonts/opentype/unifont/unifont.otf']:
+    FONTS.append(open(path, 'rb').read() if os.path.isfile(path) else FONTS[6])
 SIZES = [(800, 600), (360, 640)]
 
 
