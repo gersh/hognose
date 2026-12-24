@@ -101,6 +101,22 @@ go.onclick = async () => {
     "/broken.html": b"""<title>Broken</title><p id=p>before<script>p.textContent = 'set'; undefinedFunction();</script>""",
 }
 
+# A page whose two policies (in two headers) allow scripts from itself and with a nonce, and
+# nothing else: no inline style, no other origin's script or response.
+CSP_PAGE = b"""<title>CSP</title><style>.up { text-transform: uppercase }</style>
+<p class=up>inline style</p><pre id=out></pre>
+<script>document.getElementById('out').textContent += 'no nonce ran\\n';</script>
+<script nonce=n1>
+const line = (s) => { document.getElementById('out').textContent += s + '\\n'; };
+line('nonce ran');
+const a = document.createElement('script'); a.textContent = "line('inserted ran')"; document.body.appendChild(a);
+const b = document.createElement('script'); b.setAttribute('nonce', 'n1'); b.textContent = "line('inserted with nonce ran')"; document.body.appendChild(b);
+fetch('/api/items?n=1').then((r) => line('self fetch ' + r.status), () => line('self fetch blocked'));
+fetch('http://localhost:PORT/cors/star').then((r) => line('other fetch ' + r.status), () => line('other fetch blocked'));
+</script>
+<script src="/csp.js"></script><script src="http://localhost:PORT/csp2.js"></script>
+<p><button onclick="line('handler ran')">B</button>"""
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def cors(self, path, method):
         """The CORS endpoints, on localhost: what each allows, and what it saw."""
@@ -154,7 +170,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_GET(self):
         path, _, query = self.path.partition("?")
-        if path.startswith("/cors/"):
+        if path == "/csp.html":
+            body = CSP_PAGE.replace(b"PORT", str(self.server.server_address[1]).encode())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'nonce-n1'")
+            self.send_header("Content-Security-Policy", "style-src 'self'; img-src 'none'")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path in ("/csp.js", "/csp2.js"):
+            self.reply(b"line('" + (b"self" if path == "/csp.js" else b"other") + b" script ran');", "text/javascript")
+        elif path.startswith("/cors/"):
             self.cors(path, "GET")
         elif path == "/echo":
             q = urllib.parse.parse_qsl(query, keep_blank_values=True)
@@ -239,6 +266,11 @@ def cases():
                 and "xhr 200 application/json {\"a\":1}" in screens(o)[1] and "cross blocked" in screens(o)[1]),
         ("CORS: another origin's response only where it allows the page", "/cors.html", ["1", "q"],
             lambda o: cors_ok(screens(o)[1])),
+        ("CSP: only what the page's policies allow runs and loads", "/csp.html", ["1", "q"],
+            lambda o: all(w in screens(o)[1] for w in ["inline style", "nonce ran", "inserted with nonce ran", "self fetch 200",
+                "other fetch blocked", "self script ran"])
+                and not any(w in o for w in ["INLINE STYLE", "no nonce ran", "inserted ran\n", "other script ran", "handler ran",
+                "other fetch 200"])),
         ("timers run while the pager waits", "/timer.html", ["w 1000", "q"],
             lambda o: "waiting" in screens(o)[0] and "fired" in screens(o)[1] and "\n3\n" in screens(o)[1]),
         ("a script's location.href loads the page", "/nav.html", ["1", "q"],

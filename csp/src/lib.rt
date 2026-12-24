@@ -1,0 +1,249 @@
+//! Content Security Policy (CSP Level 3), the parts that say what a page may load: a page's
+//! policies (from its `Content-Security-Policy` headers and `<meta http-equiv>` elements), and
+//! whether one lets the page load a URL, or run an inline script or style.
+//!
+//! - Directives: `default-src`, `script-src` (and `-elem`), `style-src` (and `-elem`),
+//!   `img-src`, `connect-src`, `font-src`, `media-src`, `frame-src` (and `child-src`), each
+//!   falling back as §6.8.3 says.
+//! - Sources: `'self'`, `*`, schemes, hosts (with `*.` and a port or `*`, and a path),
+//!   `'unsafe-inline'` and nonces; `'none'` is no source at all. A hash source counts only to
+//!   turn off `'unsafe-inline'`: no inline code is hashed to match it.
+//! - Every policy has to allow a load.
+//!
+//! Proved (with `source::matches`'s contract): a directive with no sources (`'none'`) allows
+//! nothing, loaded or inline; `'self'` lets in only the page's scheme (or `https:` for an
+//! `http:` page); `*` only `http:`, `https:` and the page's scheme; and the keyword sources
+//! match no URL.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod source;
+
+use web::url::Url;
+use cors::same;
+use source::Source;
+
+/// What is loaded.
+pub const SCRIPT: u8 = 0;
+pub const STYLE: u8 = 1;
+pub const IMG: u8 = 2;
+pub const CONNECT: u8 = 3;
+pub const FONT: u8 = 4;
+pub const FRAME: u8 = 5;
+pub const MEDIA: u8 = 6;
+
+const MAX_POLICIES: usize = 16;
+const MAX_DIRECTIVES: usize = 64;
+const MAX_SOURCES: usize = 256;
+
+#[derive(Clone, Drop)]
+pub struct Directive {
+    pub name: Vec<u8>,
+    pub sources: Vec<Source>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Policy {
+    pub directives: Vec<Directive>,
+}
+
+/// A page's policies: none means no restriction.
+#[derive(Clone, Drop)]
+pub struct Policies {
+    pub list: Vec<Policy>,
+}
+
+pub fn none() -> Policies {
+    Policies { list: Vec::new() }
+}
+
+fn white(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 12
+}
+
+/// The tokens of `s`, split at white space.
+fn tokens(s: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for i_c in 0..s.len() {
+        let c = s[i_c];
+        if white(c) {
+            if cur.len() > 0 {
+                out.push(cur);
+                cur = Vec::new();
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur);
+    }
+    out
+}
+
+fn split(s: &[u8], at: u8) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for i_c in 0..s.len() {
+        let c = s[i_c];
+        if c == at {
+            out.push(cur);
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn lowered(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for i_c in 0..s.len() {
+        let c = s[i_c];
+        out.push(if c >= b'A' && c <= b'Z' { c + 32 } else { c });
+    }
+    out
+}
+
+/// Adds the policies in a `Content-Security-Policy` value (several, apart by commas) to `p`.
+pub fn add(p: &mut Policies, value: &[u8]) {
+    let texts = split(value, b',');
+    for i_text in 0..texts.len() {
+        let text = &texts[i_text];
+        if p.list.len() >= MAX_POLICIES {
+            return;
+        }
+        let mut policy = Policy { directives: Vec::new() };
+        let ds = split(text.as_slice(), b';');
+        for i_d in 0..ds.len() {
+            let d = &ds[i_d];
+            let t = tokens(d.as_slice());
+            if t.len() == 0 || policy.directives.len() >= MAX_DIRECTIVES {
+                continue;
+            }
+            let name = lowered(t[0].as_slice());
+            // A directive named twice: the first counts (§2.2.1).
+            let mut seen = false;
+            for i_old in 0..policy.directives.len() {
+                let old = &policy.directives[i_old];
+                if same(old.name.as_slice(), name.as_slice()) {
+                    seen = true;
+                }
+            }
+            if seen {
+                continue;
+            }
+            let mut sources: Vec<Source> = Vec::new();
+            for k in 1..t.len() {
+                if sources.len() < MAX_SOURCES {
+                    if let Some(s) = source::parse(t[k].as_slice()) {
+                        sources.push(s);
+                    }
+                }
+            }
+            policy.directives.push(Directive { name, sources });
+        }
+        if policy.directives.len() > 0 {
+            p.list.push(policy);
+        }
+    }
+}
+
+/// The directives that govern `kind`, most specific first (§6.8.3).
+fn names(kind: u8) -> &'static [&'static [u8]] {
+    if kind == SCRIPT {
+        &[b"script-src-elem", b"script-src", b"default-src"]
+    } else if kind == STYLE {
+        &[b"style-src-elem", b"style-src", b"default-src"]
+    } else if kind == IMG {
+        &[b"img-src", b"default-src"]
+    } else if kind == CONNECT {
+        &[b"connect-src", b"default-src"]
+    } else if kind == FONT {
+        &[b"font-src", b"default-src"]
+    } else if kind == FRAME {
+        &[b"frame-src", b"child-src", b"default-src"]
+    } else {
+        &[b"media-src", b"default-src"]
+    }
+}
+
+/// The directive of `p` that governs `kind`, if it has one.
+fn governing(p: &Policy, kind: u8) -> Option<usize> {
+    let all = names(kind);
+    for n in 0..all.len() {
+        let name = all[n];
+        for i in 0..p.directives.len() {
+            if same(p.directives[i].name.as_slice(), name) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a directive's sources let the page `page` load `url`.
+pub fn list_allows(list: &[Source], url: &Url, page: &Url) -> bool
+    ensures { result ≡ true → 0 < length list.now }
+{
+    for i_s in 0..list.len() {
+        let s = &list[i_s];
+        if source::matches(s, url, page) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a directive's sources let an inline script or style with nonce `nonce` (empty for
+/// none) run: a matching nonce, or `'unsafe-inline'` with no nonce or hash beside it (§6.7.3.3).
+pub fn inline_allows(list: &[Source], nonce: &[u8]) -> bool
+    ensures { result ≡ true → 0 < length list.now }
+{
+    let mut unsafe_inline = false;
+    let mut keyed = false;
+    for i_s in 0..list.len() {
+        let s = &list[i_s];
+        if s.kind == source::NONCE {
+            keyed = true;
+            if nonce.len() > 0 && same(s.host.as_slice(), nonce) {
+                return true;
+            }
+        } else if s.kind == source::HASH {
+            keyed = true;
+        } else if s.kind == source::UNSAFE_INLINE {
+            unsafe_inline = true;
+        }
+    }
+    unsafe_inline && !keyed && list.len() > 0
+}
+
+/// Whether every policy lets page `page` load `url` as a `kind`.
+pub fn allows(p: &Policies, kind: u8, url: &Url, page: &Url) -> bool {
+    for i_policy in 0..p.list.len() {
+        let policy = &p.list[i_policy];
+        if let Some(i) = governing(policy, kind) {
+            if i < policy.directives.len() && !list_allows(policy.directives[i].sources.as_slice(), url, page) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether every policy lets an inline script (`SCRIPT`) or style (`STYLE`) with nonce `nonce`
+/// run.
+pub fn inline(p: &Policies, kind: u8, nonce: &[u8]) -> bool {
+    for i_policy in 0..p.list.len() {
+        let policy = &p.list[i_policy];
+        if let Some(i) = governing(policy, kind) {
+            if i < policy.directives.len() && !inline_allows(policy.directives[i].sources.as_slice(), nonce) {
+                return false;
+            }
+        }
+    }
+    true
+}

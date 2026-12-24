@@ -202,6 +202,12 @@ antialiasing rasterizer (`font::scan`, as FreeType's), blending source over. The
 canvas's pixels as the element's picture. A page has at most 64 canvases, each at most 2²²
 pixels, and that is proved (`resize`, `call`).
 
+**Content Security Policy.** The page's policy (`Page::csp`, set by the loader from its headers
+and `<meta>` elements) is asked through the `POLICY` call before an inline script that a script
+inserted runs, by its nonce, and before an event handler attribute is compiled or a
+`javascript:` URL runs (`inlineAllowed` in `engine/dom.js`). The loader checks the page's own
+scripts, styles, images and requests (see `csp/README.md`). `eval` isn't stopped.
+
 **CORS.** A script's request to another origin goes by the Fetch Standard's CORS protocol
 (`loader::script_fetch`): `Origin` is sent, cookies go only with the `include` credentials mode,
 and a request that isn't simple (a method other than `GET`, `HEAD` and `POST`, or a content type

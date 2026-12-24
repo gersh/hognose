@@ -22,7 +22,7 @@
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
     CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
-    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46;
+    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -307,7 +307,14 @@
     changed();
     owners[node] = doc;
   }
-  // Scripts inserted into a document run when they are connected: here, inline ones do.
+  // Whether the page's Content Security Policy lets inline code run: with `nonce`, a script
+  // carrying it; without, an event handler attribute, a `javascript:` URL, an inserted script.
+  let inlineOK = null;
+  const inlineAllowed = (nonce = '') => (nonce
+    ? dom(POLICY, 0, 0, 0, nonce) === 1
+    : (inlineOK === null ? (inlineOK = dom(POLICY, 0, 0, 0, '') === 1) : inlineOK));
+  // Scripts inserted into a document run when they are connected: here, inline ones do (those
+  // the policy allows).
   function connected(n) {
     if (!running || typeOf(n) !== 1) return;
     if (rootOf(n) !== 0) return;
@@ -316,6 +323,7 @@
     for (const s of scripts) {
       const w = wrap(s), st = state(w);
       if (st.started || doms(GET_ATTR, s, 0, 0, 'src') !== null) continue;
+      if (!inlineAllowed(doms(GET_ATTR, s, 0, 0, 'nonce') || '')) { st.started = true; continue; }
       const type = (doms(GET_ATTR, s, 0, 0, 'type') || '').trim().toLowerCase();
       if (type && !JS_TYPES.includes(type)) continue;
       st.started = true;
@@ -946,7 +954,8 @@
     const src = handlerSource(t, type, h);
     if (src === null) return null;
     if (h.attr !== src) {
-      try { h.compiled = new Function('event', src); } catch (err) { reportError(err); h.compiled = null; }
+      if (!inlineAllowed()) h.compiled = null;
+      else try { h.compiled = new Function('event', src); } catch (err) { reportError(err); h.compiled = null; }
       h.attr = src;
     }
     return h.compiled;
@@ -2891,6 +2900,7 @@
     if (u === null) return;
     // A javascript: URL runs its script, in a task, in the page.
     if (/^javascript:/i.test(u)) {
+      if (!inlineAllowed()) return;
       let src = u.slice(11);
       try { src = decodeURIComponent(src); } catch (e) { /* kept as it is */ }
       setTimer(() => { try { (0, eval)(src); } catch (e) { reportError(e); } }, 0, [], false);

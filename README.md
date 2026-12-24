@@ -73,8 +73,9 @@ whose build fails unless the proofs check.
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
 | XML 1.0 with namespaces: elements, attributes, references, CDATA, comments, processing instructions, the declaration, doctypes (the internal subset skipped); a document that isn't well-formed gives a `parsererror` document (for `DOMParser` and frames) | `xml` | total | 3,216 documents (hand-made and random, some broken) give the same tree as Chromium's `DOMParser` |
 | DOM bindings for page scripts: scripts run in document order, then the load events, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 12,649/13,932 subtests; `dom/events`: 572/679; `fetch/api`: 1,026/1,514; jQuery and Preact pages build the expected tree |
-| The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 19 scripted sessions against a loopback site |
+| The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 20 scripted sessions against a loopback site |
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
+| Content Security Policy (CSP 3): the page's headers and `<meta>` policies, checked before each script, style sheet, image and script request, and each inline script, `<style>`, event handler and `javascript:` URL | `csp`, `loader`, `jsdom` | total; `'none'` is proved to allow nothing, `'self'` only the page's scheme (or `https:` for an `http:` page), `*` only `http:`, `https:` and the page's scheme, and keyword sources no URL | a live session whose page has two policies: an inline style, a script without its nonce, an inserted script, another origin's script and response, and an event handler are all stopped, the rest runs |
 | What a page may load: no `http:` parts on an `https:` page (W3C Mixed Content) but from this machine, and no local files from a web page, checked at every redirect | `cors` (`mixed`), `net` | total; `allowed` is proved to refuse a `file:` URL to a page that isn't one, and an `http:` part of an `https:` page from any host but `localhost` and `127.0.0.1` | an https page's three style sheets over loopback: the two blocked ones are never asked for |
 | CORS for scripts' requests (Fetch §4.10): `Origin`, credentials modes, preflights, the response check | `cors`, `loader` | total; a script is given a response only if it is from the page's own origin or its `Access-Control-Allow-Origin` allows the page (not `*` with credentials, and with `Access-Control-Allow-Credentials: true` when credentials went) | a live session against two origins on loopback: 13 cases, including a preflight, credentials, and a redirect to another origin |
 | `<canvas>` 2D drawing: paths (lines, arcs, curves), fills and strokes, transforms, `getImageData` and `putImageData`, one canvas drawn on another, shown in the window | `jsdom` (`canvas.rt`), `font` | total; a page never has more than 64 canvases, and none is bigger than 2²² pixels; paths are filled by the font rasterizer | a page test that reads pixels back (antialiased edges, blending, a circle's area); a GUI session |
@@ -92,7 +93,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 271 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 274 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -324,7 +325,7 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 4. **More of the web platform for scripts:** done for now (CORS, key events and focus, a lasting
    `localStorage`, the History API, and canvas). Left: canvas text, gradients and images.
 5. **A real window:** native X11, resizing, zoom, find, selection, tabs, signed installers.
-6. **Security:** the same-origin policy proved, Content Security Policy, constant-time crypto
+6. **Security:** the same-origin policy proved, `eval` under CSP, constant-time crypto
    (TLS is now in Rattle, inside the proofs).
 7. **Deeper verification:** layout invariants, memory bounds, conformance against spec models.
 
@@ -598,6 +599,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `cache/` | The HTTP cache's rules and store, with its reuse proved safe |
 | `storage/` | `localStorage`: each origin's items and quota, and the storage file |
 | `cors/` | The same-origin rule and the CORS check for scripts' responses |
+| `csp/` | Content Security Policy: parsing a page's policies, and whether one allows a load or inline code |
 | `gzip/` | The `gzip` and `deflate` content codings, proved against RFC 1952 and 1950; `zdump` is its test CLI |
 | `third_party/zlib/` | Rattle's verified zlib, decompression only (Apache-2.0; its `NOTICE` and `licenses/` cover the code it derives from) |
 | `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |

@@ -7,6 +7,8 @@
 #![targets("x86_64-linux")]
 #![never_panics]
 
+pub mod policy;
+
 use css::{Sheet, sheet_sources};
 use html::{Dom, Tag, parse};
 use net::{Failure, Fetched};
@@ -139,11 +141,20 @@ pub fn parse_fetched(fetched: &Fetched) -> Parsed {
 pub fn sheets_of(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher) -> Vec<Vec<u8>> {
     let mut sheets: Vec<Vec<u8>> = Vec::new();
     let mut fetches: usize = 0;
+    policy::adopt_meta(dom, f);
     for s in sheet_sources(dom, root).as_slice() {
         match s {
-            Sheet::Text(t) => sheets.push(t.clone()),
+            Sheet::Text(t, node) => {
+                if policy::inline_permitted(f, csp::STYLE, dom, *node) {
+                    sheets.push(t.clone());
+                }
+            }
             Sheet::Link(href, media) => {
-                if fetches < MAX_SHEETS {
+                let allowed = match web::url::parse(href.as_slice(), Some(base)) {
+                    Some(u) => policy::permitted(f, csp::STYLE, &u, base),
+                    None => false,
+                };
+                if fetches < MAX_SHEETS && allowed {
                     fetches += 1;
                     if let Some(sheet) = fetch_sheet(href.as_slice(), base, f) {
                         let m = match media {
@@ -218,7 +229,13 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
             continue;
         }
         let mut picture = layout::Picture { width: 0, height: 0, rgba: Vec::new(), sized: true };
-        if let Some(data) = boxes::data_url::bytes(url.as_slice()) {
+        let allowed = match web::url::parse(url.as_slice(), None) {
+            Some(u) => policy::permitted(f, csp::IMG, &u, base),
+            None => false,
+        };
+        if !allowed {
+            // Kept as an image that didn't load.
+        } else if let Some(data) = boxes::data_url::bytes(url.as_slice()) {
             // A data: URL holds its image.
             if let Ok(im) = image::decode(data.as_slice()) {
                 picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true };
@@ -279,17 +296,26 @@ pub const MAX_ROUNDS: usize = 16;
 pub fn script_sources(dom: &Dom, base: &Url, f: &mut Fetcher) -> Vec<(usize, Vec<u8>)> {
     let mut sources: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut fetches: usize = 0;
+    policy::adopt_meta(dom, f);
     for s in jsdom::scripts(dom).as_slice() {
         match &s.src {
             Some(src) => {
-                if fetches < MAX_SCRIPTS {
+                let allowed = match web::url::parse(src.as_slice(), Some(base)) {
+                    Some(u) => policy::permitted(f, csp::SCRIPT, &u, base),
+                    None => false,
+                };
+                if fetches < MAX_SCRIPTS && allowed {
                     fetches += 1;
                     if let Some(code) = fetch_sheet(src.as_slice(), base, f) {
                         sources.push((s.node, code));
                     }
                 }
             }
-            None => sources.push((s.node, s.text.clone())),
+            None => {
+                if policy::inline_permitted(f, csp::SCRIPT, dom, s.node) {
+                    sources.push((s.node, s.text.clone()));
+                }
+            }
         }
     }
     sources
@@ -335,11 +361,16 @@ pub struct Fetcher {
     /// Every origin's `localStorage`, and the file it is kept in, if any.
     pub store: storage::Store,
     pub storage_file: Option<Vec<u8>>,
+    /// The top-level page, its `Content-Security-Policy` values, and its policy with its
+    /// `<meta>` ones (`policy.rt`).
+    pub page: Option<Url>,
+    pub csp_header: Vec<u8>,
+    pub policy: csp::Policies,
 }
 
 /// A fetcher with no cookies or storage kept from before, and no files.
 pub fn new_fetcher(jar: cookie::Jar, cookie_file: Option<Vec<u8>>) -> Fetcher {
-    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None }
+    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none() }
 }
 
 /// Reads the storage file into the fetcher's store, if there is one (a missing file is an
@@ -460,6 +491,9 @@ fn header_of(name: &[u8], value: &[u8]) -> web::http::Header {
 #[partial]
 #[unconfined]
 pub fn script_fetch(page: &Url, u: &Url, r: &jsdom::Request, f: &mut Fetcher) -> Option<Fetched> {
+    if !policy::permitted(f, csp::CONNECT, u, page) {
+        return None;
+    }
     let same = cors::same_origin(u, page);
     if !same && r.same_origin_only {
         return None;
@@ -617,6 +651,7 @@ pub fn open(fetched: &Fetched, parsed: Parsed, f: &mut Fetcher, engine: &[u8], i
     let sources = script_sources(&parsed.dom, &base, f);
     let address = serialize(&fetched.url, false);
     let mut page = jsdom::new_page(parsed.dom);
+    page.csp = f.policy.clone();
     page.cookie_context = Some(cookie::context(&fetched.url, false, true, true, net::now_seconds()));
     let session = jsdom::open(engine, page, address.as_slice(), sources, now_ns());
     let mut doc = Doc { session, root, sheets: Vec::new(), pictures: no_pictures(), url: fetched.url.clone(), status: fetched.status, started: std::time::Instant::try_now().ok() };
@@ -637,8 +672,14 @@ pub fn open(fetched: &Fetched, parsed: Parsed, f: &mut Fetcher, engine: &[u8], i
 #[partial]
 #[unconfined]
 pub fn fetch(url: &Url, form: Option<&Form>, origin: &net::Origin, f: &mut Fetcher) -> Result<Fetched, Failure> {
-    match form {
+    let got = match form {
         Some(form) => send_with(f, url, form.method.as_slice(), form.content_type.as_slice(), form.body.as_slice(), origin),
         None => send_with(f, url, b"GET", b"", b"", origin),
+    };
+    // The page's policy is its own: from its headers (and, once parsed, its `<meta>`).
+    match &got {
+        Ok(page) => policy::adopt(f, &page.url, page.csp.as_slice()),
+        Err(_) => policy::adopt(f, url, b""),
     }
+    got
 }

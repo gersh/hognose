@@ -1,0 +1,274 @@
+//! One source expression of a directive (CSP 3 §2.3.1), and whether a URL matches it (§6.7.2.5).
+
+use web::url::Url;
+use cors::same;
+
+/// The kinds of source expression. `'none'` has none: a directive with no sources allows
+/// nothing.
+pub const SELF: u8 = 1;
+pub const STAR: u8 = 2;
+pub const SCHEME: u8 = 3;
+pub const HOST: u8 = 4;
+pub const UNSAFE_INLINE: u8 = 5;
+pub const UNSAFE_EVAL: u8 = 6;
+pub const NONCE: u8 = 7;
+pub const HASH: u8 = 8;
+/// One this doesn't know (`'strict-dynamic'`, `'report-sample'`, …): it matches nothing.
+pub const OTHER: u8 = 9;
+
+#[derive(Clone, Drop)]
+pub struct Source {
+    pub kind: u8,
+    /// A scheme source's scheme, or a host source's (empty if it has none), lower case.
+    pub scheme: Vec<u8>,
+    /// A host source's host, lower case: `*`, `*.example.com` or `example.com`; a nonce's value.
+    pub host: Vec<u8>,
+    /// A host source's port: none, `*` (any), or a number.
+    pub any_port: bool,
+    pub port: Option<u16>,
+    /// A host source's path, if it has one.
+    pub path: Vec<u8>,
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+fn lowered(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for i_c in 0..s.len() {
+        let c = s[i_c];
+        out.push(lower(c));
+    }
+    out
+}
+
+fn digits(s: &[u8]) -> Option<u16> {
+    if s.len() == 0 || s.len() > 5 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for i_c in 0..s.len() {
+        let c = s[i_c];
+        if c < b'0' || c > b'9' || v > 65535 {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u64;
+    }
+    if v > 65535 { None } else { Some(v as u16) }
+}
+
+fn empty(kind: u8) -> Source {
+    Source { kind, scheme: Vec::new(), host: Vec::new(), any_port: false, port: None, path: Vec::new() }
+}
+
+/// The source expression `t` (a token of a directive's value), or None for `'none'`.
+pub fn parse(t: &[u8]) -> Option<Source> {
+    let l = lowered(t);
+    let s = l.as_slice();
+    if same(s, b"'none'") {
+        return None;
+    }
+    if same(s, b"'self'") {
+        return Some(empty(SELF));
+    }
+    if same(s, b"*") {
+        return Some(empty(STAR));
+    }
+    if same(s, b"'unsafe-inline'") {
+        return Some(empty(UNSAFE_INLINE));
+    }
+    if same(s, b"'unsafe-eval'") || same(s, b"'wasm-unsafe-eval'") {
+        return Some(empty(UNSAFE_EVAL));
+    }
+    if s.starts_with(b"'nonce-") && t.len() > 8 && t[t.len() - 1] == b'\'' {
+        // The nonce keeps its case.
+        let mut n = empty(NONCE);
+        n.host = t[7..t.len() - 1].to_vec();
+        return Some(n);
+    }
+    if s.starts_with(b"'sha256-") || s.starts_with(b"'sha384-") || s.starts_with(b"'sha512-") {
+        return Some(empty(HASH));
+    }
+    if s.len() > 0 && s[0] == b'\'' {
+        return Some(empty(OTHER));
+    }
+    // A scheme source: `https:`.
+    if s.len() > 1 && s[s.len() - 1] == b':' && is_scheme(&s[..s.len() - 1]) {
+        let mut x = empty(SCHEME);
+        x.scheme = s[..s.len() - 1].to_vec();
+        return Some(x);
+    }
+    // A host source: [scheme://]host[:port][path].
+    let mut x = empty(HOST);
+    let mut rest = s;
+    if let Some(i) = find(rest, b"://") {
+        if !is_scheme(&rest[..i]) {
+            return Some(empty(OTHER));
+        }
+        x.scheme = rest[..i].to_vec();
+        rest = &rest[i + 3..];
+    }
+    let mut end = rest.len();
+    for k in 0..rest.len() {
+        if rest[k] == b'/' {
+            end = k;
+            break;
+        }
+    }
+    x.path = rest[end..].to_vec();
+    let hp = &rest[..end];
+    let mut colon = hp.len();
+    for k in 0..hp.len() {
+        if hp[k] == b':' {
+            colon = k;
+            break;
+        }
+    }
+    x.host = hp[..colon].to_vec();
+    if colon < hp.len() {
+        let p = &hp[colon + 1..];
+        if same(p, b"*") {
+            x.any_port = true;
+        } else {
+            match digits(p) {
+                Some(n) => x.port = Some(n),
+                None => return Some(empty(OTHER)),
+            }
+        }
+    }
+    if x.host.len() == 0 {
+        return Some(empty(OTHER));
+    }
+    Some(x)
+}
+
+fn is_scheme(s: &[u8]) -> bool {
+    if s.len() == 0 || !(s[0] >= b'a' && s[0] <= b'z') {
+        return false;
+    }
+    for i_c in 0..s.len() {
+        let c = s[i_c];
+        if !((c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'+' || c == b'-' || c == b'.') {
+            return false;
+        }
+    }
+    true
+}
+
+fn find(s: &[u8], what: &[u8]) -> Option<usize>
+    ensures { elim result [ Some i ↦ i + length what.now ≤ length s.now | None ↦ ⊤ ] }
+{
+    if what.len() == 0 || s.len() < what.len() {
+        return None;
+    }
+    for i in 0..s.len() - what.len() + 1 {
+        if i + what.len() <= s.len() && same(&s[i..i + what.len()], what) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// §6.7.2.6, "scheme-part match": the same scheme, or the secure one a source's `http` (or `ws`)
+/// stands for too.
+fn scheme_match(source: &[u8], url: &[u8]) -> bool {
+    same(source, url) || (same(source, b"http") && same(url, b"https")) || (same(source, b"ws") && (same(url, b"wss") || same(url, b"https") || same(url, b"http")))
+}
+
+/// The URL's path as text: `/a/b`.
+fn path_text(u: &Url) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if u.opaque {
+        for i_seg in 0..u.path.len() {
+            let seg = &u.path[i_seg];
+            out.extend_from_slice(seg.as_slice());
+        }
+        return out;
+    }
+    for i_seg in 0..u.path.len() {
+        let seg = &u.path[i_seg];
+        out.push(b'/');
+        out.extend_from_slice(seg.as_slice());
+    }
+    if out.len() == 0 {
+        out.push(b'/');
+    }
+    out
+}
+
+fn host_match(pattern: &[u8], host: &[u8]) -> bool {
+    if same(pattern, b"*") {
+        return true;
+    }
+    if pattern.len() > 2 && pattern[0] == b'*' && pattern[1] == b'.' {
+        // `*.example.com`: a host under example.com (not example.com itself).
+        let tail = &pattern[1..];
+        return host.len() > tail.len() && same(&host[host.len() - tail.len()..], tail);
+    }
+    same(pattern, host)
+}
+
+/// Whether `url` matches source `s` of a policy on page `page`.
+pub fn matches(s: &Source, url: &Url, page: &Url) -> bool
+    ensures { (s.now.kind ≡ 1) → result ≡ true → (url.now.scheme ≡ page.now.scheme) ⊎ ((page.now.scheme ≡ 104 ∷ 116 ∷ 116 ∷ 112 ∷ []) × (url.now.scheme ≡ 104 ∷ 116 ∷ 116 ∷ 112 ∷ 115 ∷ [])) }
+    ensures { (s.now.kind ≡ 2) → result ≡ true → (url.now.scheme ≡ 104 ∷ 116 ∷ 116 ∷ 112 ∷ []) ⊎ (url.now.scheme ≡ 104 ∷ 116 ∷ 116 ∷ 112 ∷ 115 ∷ []) ⊎ (url.now.scheme ≡ page.now.scheme) }
+    ensures { (s.now.kind ≡ 0) ⊎ (s.now.kind ≡ 5) ⊎ (s.now.kind ≡ 6) ⊎ (s.now.kind ≡ 7) ⊎ (s.now.kind ≡ 8) ⊎ (s.now.kind ≡ 9) → result ≡ false }
+{
+    let scheme = url.scheme.as_slice();
+    if s.kind == SELF {
+        if cors::same_origin(url, page) {
+            return true;
+        }
+        // An `http:` page's `'self'` takes in the same host over `https:`.
+        return same(page.scheme.as_slice(), b"http") && same(scheme, b"https") && match (&url.host, &page.host) {
+            (Some(a), Some(b)) => same(a.as_slice(), b.as_slice()),
+            _ => false,
+        };
+    }
+    if s.kind == STAR {
+        // `*`: any URL with a network scheme, or the page's own scheme (not `data:` or `blob:`).
+        return same(scheme, b"http") || same(scheme, b"https") || same(scheme, page.scheme.as_slice());
+    }
+    if s.kind == SCHEME {
+        return scheme_match(s.scheme.as_slice(), scheme);
+    }
+    if s.kind != HOST {
+        return false;
+    }
+    let Some(host) = &url.host else {
+        return false
+    };
+    // The scheme: the source's, or (with none) the page's.
+    let schemes_ok = if s.scheme.len() > 0 {
+        scheme_match(s.scheme.as_slice(), scheme)
+    } else {
+        scheme_match(page.scheme.as_slice(), scheme)
+    };
+    if !schemes_ok || !host_match(s.host.as_slice(), lowered(host.as_slice()).as_slice()) {
+        return false;
+    }
+    let port = web::http::port_of(url);
+    let default: u16 = if same(scheme, b"https") || same(scheme, b"wss") { 443 } else { 80 };
+    let port_ok = if s.any_port {
+        true
+    } else {
+        match s.port {
+            Some(p) => p == port || (p == 80 && port == 443 && same(scheme, b"https")),
+            None => port == default,
+        }
+    };
+    if !port_ok {
+        return false;
+    }
+    let path = s.path.as_slice();
+    if path.len() == 0 || same(path, b"/") {
+        return true;
+    }
+    let have = path_text(url);
+    if path[path.len() - 1] == b'/' {
+        have.len() >= path.len() && same(&have[..path.len()], path)
+    } else {
+        same(have.as_slice(), path)
+    }
+}

@@ -1412,6 +1412,21 @@ BUGS = [
      "        Some(h) => same(h.as_slice(), b\"localhost\") || same(h.as_slice(), b\"127.0.0.1\"),",
      "        Some(h) => same(h.as_slice(), b\"localhost\") || same(h.as_slice(), b\"127.0.0.1\") || same(h.as_slice(), b\"localhost.\"),",
      "//cors"),
+    ("CSP's 'none' lets a URL in",
+     "csp/src/lib.rt",
+     "            return true;\n        }\n    }\n    false\n}",
+     "            return true;\n        }\n    }\n    list.len() == 0\n}",
+     "//csp"),
+    ("CSP's 'self' on an http page lets in another scheme",
+     "csp/src/source.rt",
+     "        return same(page.scheme.as_slice(), b\"http\") && same(scheme, b\"https\") && match (&url.host, &page.host) {",
+     "        return same(page.scheme.as_slice(), b\"http\") && match (&url.host, &page.host) {",
+     "//csp"),
+    ("CSP's * lets in data: URLs",
+     "csp/src/source.rt",
+     "        return same(scheme, b\"http\") || same(scheme, b\"https\") || same(scheme, page.scheme.as_slice());",
+     "        return same(scheme, b\"http\") || same(scheme, b\"https\") || same(scheme, b\"data\") || same(scheme, page.scheme.as_slice());",
+     "//csp"),
 ]
 
 def main():
