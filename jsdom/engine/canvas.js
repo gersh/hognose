@@ -54,19 +54,42 @@
     ? '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')
     : `rgba(${r}, ${g}, ${b}, ${String(Math.round(a * 1000) / 1000).replace(/^0\./, '0.')})`);
 
-  // A gradient is drawn as its first stop's colour, and a pattern as nothing (see the README).
+  // A gradient: its kind (0 linear, 1 radial, 2 conic), its geometry, and its stops. The host
+  // paints it (jsdom/src/gradient.rt) from a ramp of 256 colours. A pattern paints nothing.
   class CanvasGradient {
-    constructor() { this._stops = []; }
+    constructor(kind, g) { this._kind = kind; this._g = g; this._stops = []; }
+    // The colours at 256 even positions, not premultiplied, times the global alpha.
+    _ramp(alpha) {
+      const out = [], st = this._stops;
+      for (let i = 0; i < 256; i++) {
+        const t = i / 255;
+        let k = 0;
+        while (k < st.length && st[k][0] <= t) k++;
+        let c;
+        if (k === 0) c = st[0][1];
+        else if (k === st.length) c = st[k - 1][1];
+        else {
+          const [o0, c0] = st[k - 1], [o1, c1] = st[k];
+          const f = o1 > o0 ? (t - o0) / (o1 - o0) : 1;
+          c = c0.map((v, j) => v + (c1[j] - v) * f);
+        }
+        out.push(Math.round(c[0]), Math.round(c[1]), Math.round(c[2]), Math.round(c[3] * alpha * 255));
+      }
+      return out;
+    }
     addColorStop(offset, color) {
       offset = Number(offset);
       if (!(offset >= 0 && offset <= 1)) throw new DOMException('The offset is outside 0 to 1', 'IndexSizeError');
       const c = parseColor(color);
       if (!c) throw new DOMException('Not a colour', 'SyntaxError');
       this._stops.push([offset, c]);
+      // Stable: stops at one offset keep their order.
       this._stops.sort((a, b) => a[0] - b[0]);
     }
   }
+  Object.defineProperty(CanvasGradient.prototype, Symbol.toStringTag, { value: 'CanvasGradient' });
   class CanvasPattern { setTransform() {} }
+  Object.defineProperty(CanvasPattern.prototype, Symbol.toStringTag, { value: 'CanvasPattern' });
   class ImageData {
     constructor(a, b, c) {
       let data, w, h;
@@ -333,12 +356,24 @@
 
     // Drawing.
     _color(style) {
-      let c = style instanceof CanvasGradient ? (style._stops[0] ? style._stops[0][1] : [0, 0, 0, 0])
-        : style instanceof CanvasPattern ? [0, 0, 0, 0] : parseColor(style);
+      if (style instanceof CanvasGradient) {
+        if (!style._stops.length) return [0, 0, 0, 0];
+        // The inverse of the transform: device pixels to the gradient's space.
+        const [a, b, c, d, e, f] = this._m, det = a * d - b * c;
+        if (!det) return [0, 0, 0, 0];
+        const inv = [d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det];
+        const fix = (v, s) => Math.max(-4e18, Math.min(4e18, Math.round(v * s)));
+        const head = [style._kind, ...inv.map((v) => fix(v, 1048576)), ...style._g.map((v) => fix(v, 65536)),
+          ...style._ramp(this._alpha)];
+        head.paint = 7;
+        return head;
+      }
+      let c = style instanceof CanvasPattern ? [0, 0, 0, 0] : parseColor(style);
       c = c || [0, 0, 0, 1];
       return [c[0], c[1], c[2], Math.round(c[3] * this._alpha * 255)];
     }
     _send(b, head, polygons) {
+      if (head.paint) b = head.paint;
       const out = [...head];
       let count = 0;
       for (const poly of polygons) {
@@ -475,9 +510,22 @@
         fontBoundingBoxAscent: l.ascent, fontBoundingBoxDescent: l.descent });
       return t;
     }
-    createLinearGradient() { return new CanvasGradient(); }
-    createRadialGradient() { return new CanvasGradient(); }
-    createConicGradient() { return new CanvasGradient(); }
+    createLinearGradient(x0, y0, x1, y1) {
+      [x0, y0, x1, y1] = [x0, y0, x1, y1].map(Number);
+      if (!finite(x0, y0, x1, y1)) throw new TypeError('A gradient needs finite numbers');
+      return new CanvasGradient(0, [x0, y0, x1, y1, 0, 0]);
+    }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) {
+      [x0, y0, r0, x1, y1, r1] = [x0, y0, r0, x1, y1, r1].map(Number);
+      if (!finite(x0, y0, r0, x1, y1, r1)) throw new TypeError('A gradient needs finite numbers');
+      if (r0 < 0 || r1 < 0) throw new DOMException('A radius is negative', 'IndexSizeError');
+      return new CanvasGradient(1, [x0, y0, r0, x1, y1, r1]);
+    }
+    createConicGradient(angle, x, y) {
+      [angle, x, y] = [angle, x, y].map(Number);
+      if (!finite(angle, x, y)) throw new TypeError('A gradient needs finite numbers');
+      return new CanvasGradient(2, [angle, x, y, 0, 0, 0]);
+    }
     createPattern() { return new CanvasPattern(); }
     createImageData(a, b) {
       if (a instanceof ImageData) return new ImageData(a.width, a.height);

@@ -249,11 +249,19 @@ that has it, at its advance and the `kern` table's kerning. It answers the outli
 `middle`), `maxWidth` and the transform. It fills them as one path, or strokes them. The answer
 is proved bounded, at most 2²⁰ numbers, whatever the script asks.
 
-`tests/run_canvas_text_tests.py` draws twelve cases in Chromium (given the same DejaVu files) and
-compares the pixels. Each case is at least 99% the same within 32 of 255, and most are 99.6–100%.
-The cases are faces, kerning, alignment, baselines, colour, strokes, rotation, scaling,
-`maxWidth`, and accents and Greek. Eight `measureText` cases agree: the width within 0.1 px, and
-the bounding boxes exactly.
+**Gradients.** `createLinearGradient`, `createRadialGradient` (two circles, the cone past them
+included) and `createConicGradient` paint fills, strokes and text. `canvas.js` sends the
+gradient's kind and geometry, the inverse of the transform, and its stops as a ramp of 256
+colours, which are interpolated without premultiplying and multiplied by `globalAlpha`. The host
+(`src/gradient.rt`, `CANVAS` 7) takes each pixel's centre back to the gradient's space. In
+floats, it finds the pixel's place on the ramp, padded at the ends. A degenerate gradient gives
+a NaN, and that pixel is left unpainted. The code is total, and every ramp read is in bounds.
+
+`tests/run_canvas_tests.py` draws 20 cases in Chromium (given the same DejaVu files) and compares
+every channel. Each case is at least 99% the same within 32 of 255, and most are 99.7–100%. The
+cases are faces, kerning, alignment, baselines, colour, strokes, rotation, scaling, `maxWidth`,
+accents and Greek, and eight gradients. Eight `measureText` cases agree: the width within
+0.1 px, and the bounding boxes exactly.
 
 **Content Security Policy.** The page's policy (`Page::csp`, set by the loader from its headers
 and `<meta>` elements) is asked through the `POLICY` call before an inline script that a script
@@ -298,8 +306,8 @@ URL pushed is not shown as the page's address.
   a time.
 - **Canvas is partial.** Text is drawn in the six DejaVu faces only: other families map to them,
   there is no `@font-face`, no shaping (Arabic letters stand alone), no `letterSpacing`, and in
-  `jspage` without `--fonts` none is drawn (`measureText` guesses from the size). A gradient
-  fills with its first colour and a pattern with nothing, `drawImage`
+  `jspage` without `--fonts` none is drawn (`measureText` guesses from the size). A pattern
+  fills with nothing, `drawImage`
   draws only another canvas (scripts have no images' pixels), there is no clipping, no shadows,
   no dashes and no composite operation but `source-over`, miter and bevel joins are drawn round,
   and `toDataURL` gives `data:,`. The text browser doesn't show canvases.

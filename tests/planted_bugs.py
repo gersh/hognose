@@ -1462,6 +1462,11 @@ BUGS = [
      "        if one.len() > 4 * MAX_ANSWER || glyphs.len() > 4 * MAX_ANSWER - one.len() {",
      "        if one.len() > 4 * MAX_ANSWER {",
      "//jsdom"),
+    ("a canvas gradient reads its colour ramp past its end",
+     "jsdom/src/gradient.rt",
+     "    if d + 3 >= g.ramp.len() {",
+     "    if d >= g.ramp.len() {",
+     "//jsdom"),
 ]
 
 def main():

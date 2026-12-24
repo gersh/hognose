@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Text on canvases against Chromium: the same drawings, in the same fonts (DejaVu, which
-Chromium is given with @font-face), by jspage (`--fonts`) and by Chromium (Playwright).
+"""Canvas drawing against Chromium: the same drawings by jspage (`--fonts`) and by Chromium
+(Playwright), text in the same fonts (DejaVu, which Chromium is given with @font-face), and
+gradients.
 
-    python3 tests/run_canvas_text_tests.py [-v]
+    python3 tests/run_canvas_tests.py [-v]
 
-Each case draws on a 240x80 canvas and is compared by its alpha channel: the share of pixels
-within 32 of Chromium's (of 255), which must be at least 99%. measureText's numbers for a set of
+Each case draws on a 240x80 canvas and is compared channel by channel (RGBA): the share of
+values within 32 of Chromium's (of 255), which must be at least 99%. measureText's numbers for a set of
 strings and fonts are compared too: the width within 0.1 px, the bounding boxes within 1 px.
 """
 import json, os, subprocess, sys, tempfile
@@ -33,6 +34,23 @@ CASES = [
     ('scaled', "x.font = '12px ' + F.serif; x.scale(2, 1.5); x.fillText('wide', 10, 30);"),
     ('maxWidth', "x.font = '24px ' + F.sans; x.fillText('Squeezed into less', 10, 45, 120);"),
     ('accents and Greek', "x.font = '20px ' + F.serif; x.fillText('Café ñ Ωμέγα', 8, 45);"),
+    ('linear gradient', "const g = x.createLinearGradient(10, 0, 230, 0); g.addColorStop(0, 'red');"
+     " g.addColorStop(0.5, 'rgba(0, 255, 0, 0.5)'); g.addColorStop(1, 'blue'); x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
+    ('diagonal gradient, rotated', "const g = x.createLinearGradient(0, 0, 60, 40); g.addColorStop(0, '#fff');"
+     " g.addColorStop(1, '#000'); x.translate(120, 40); x.rotate(0.5); x.fillStyle = g; x.fillRect(-60, -30, 120, 60);"),
+    ('radial gradient', "const g = x.createRadialGradient(120, 40, 5, 120, 40, 60); g.addColorStop(0, 'yellow');"
+     " g.addColorStop(1, 'rgba(255, 0, 0, 0)'); x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
+    ('two-circle radial', "const g = x.createRadialGradient(60, 30, 10, 140, 40, 70); g.addColorStop(0, 'white');"
+     " g.addColorStop(0.3, 'orange'); g.addColorStop(1, 'navy'); x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
+    ('cone outside the circles', "const g = x.createRadialGradient(40, 40, 30, 100, 40, 10); g.addColorStop(0, 'red');"
+     " g.addColorStop(1, 'blue'); x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
+    ('conic gradient', "const g = x.createConicGradient(0.3, 120, 40); g.addColorStop(0, 'red'); g.addColorStop(0.5, 'lime');"
+     " g.addColorStop(1, 'red'); x.fillStyle = g; x.beginPath(); x.arc(120, 40, 38, 0, 7); x.fill();"),
+    ('gradient stroke and text', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0, 'green');"
+     " g.addColorStop(1, 'purple'); x.strokeStyle = g; x.lineWidth = 6; x.strokeRect(10, 10, 220, 60);"
+     " x.fillStyle = g; x.font = 'bold 30px ' + F.sans; x.fillText('Gradient', 40, 52);"),
+    ('gradient at half alpha, hard stops', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0.5, 'red');"
+     " g.addColorStop(0.5, 'blue'); x.globalAlpha = 0.5; x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
 ]
 
 MEASURE = [
@@ -47,7 +65,7 @@ const c = document.createElement('canvas'); c.width = %d; c.height = %d;
 const draw = (code) => { const x = c.getContext('2d'); x.reset ? x.reset() : (c.width = c.width);
   x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, c.width, c.height); new Function('x', 'F', code)(x, F);
   const d = x.getImageData(0, 0, c.width, c.height).data; let s = '';
-  for (let i = 3; i < d.length; i += 4) s += (d[i] < 16 ? '0' : '') + d[i].toString(16); return s; };
+  for (let i = 0; i < d.length; i++) s += (d[i] < 16 ? '0' : '') + d[i].toString(16); return s; };
 out.cases = CASES.map(([n, code]) => draw(code));
 const x = c.getContext('2d');
 out.measure = MEASURE.map(([f, fam, t]) => { x.font = f + ' ' + F[fam]; const m = x.measureText(t);
@@ -112,7 +130,7 @@ def main():
         pa = [int(mine[i:i + 2], 16) for i in range(0, len(mine), 2)]
         pb = [int(theirs[i:i + 2], 16) for i in range(0, len(theirs), 2)]
         close = sum(abs(u - v) <= 32 for u, v in zip(pa, pb)) / max(1, len(pb))
-        ink = sum(pb) / 255
+        ink = sum(pb[3::4]) / 255
         ok = len(pa) == len(pb) and close >= 0.99 and ink > 0
         failures += not ok
         print('%s  %-20s %6.2f%% of pixels (Chromium covers %.0f)' % ('pass' if ok else 'FAIL', name, close * 100, ink))

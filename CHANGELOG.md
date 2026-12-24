@@ -5,10 +5,14 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Canvas gradients.** Linear, radial (two circles) and conic gradients now paint fills,
+  strokes and text, instead of the first stop's colour. Eight gradient drawings each match
+  Chromium on at least 99% of pixel values.
+
 - **Text on canvases.** `fillText`, `strokeText` and `measureText` now use the browser's fonts.
   That includes kerning, alignment, baselines, `maxWidth` and transforms, and fallback fonts for
   characters a face lacks. Against Chromium with the same fonts, twelve drawings are each at
-  least 99% the same, and `measureText`'s widths agree within 0.1 px. `jspage --fonts DIR` gives
+  least 99% the same (`tests/run_canvas_tests.py`), and `measureText`'s widths agree within 0.1 px. `jspage --fonts DIR` gives
   its pages the fonts.
 
 - **The HTTP cache lasts between runs.** With `--cache FILE` (`browse` and `gui`), what the

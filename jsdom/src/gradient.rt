@@ -1,0 +1,154 @@
+//! Canvas gradients: the colour a linear, radial or conic gradient gives a device pixel. The
+//! scripts' engine sends the gradient as numbers: its kind, the inverse of the transform it was
+//! drawn with (device pixels to the gradient's own space, ×2^20), its geometry (×2^16), and its
+//! colours as a ramp of `STEPS` RGBA entries (alpha already times `globalAlpha`). Each pixel's
+//! centre is taken to the gradient's space and given the ramp's entry at its position: in floats
+//! that may be a NaN (on a degenerate gradient), which then paints nothing.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+/// The ramp's entries, and the numbers before the polygons.
+pub const STEPS: usize = 256;
+pub const HEAD: usize = 13 + 4 * STEPS;
+
+type F = MaybeNan<f64>;
+
+#[derive(Drop)]
+pub struct Gradient {
+    /// 0 linear, 1 radial, 2 conic.
+    pub kind: i64,
+    pub m: [F; 6],
+    pub g: [F; 6],
+    pub ramp: Vec<u8>,
+}
+
+fn at(v: &[i64], i: usize) -> i64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn fl(v: i64, scale: f64) -> F {
+    let x: F = FloatCast::cast(v);
+    x / MaybeNan::new(scale)
+}
+
+/// Whether `x` is below zero (a NaN isn't).
+fn negative(x: F) -> bool {
+    !x.is_nan() && x.to_bits() >> 63 == 1 && x.to_bits() & 0x7fff_ffff_ffff_ffff != 0
+}
+
+/// Whether `x` is zero, either sign.
+fn zero(x: F) -> bool {
+    x.to_bits() & 0x7fff_ffff_ffff_ffff == 0
+}
+
+/// The gradient in `v`, as `canvas.js` sends it.
+pub fn parse(v: &[i64]) -> Gradient {
+    let mut ramp: Vec<u8> = Vec::new();
+    for k in 0..4 * STEPS {
+        let c = at(v, 13 + k);
+        ramp.push(if c < 0 { 0 } else if c > 255 { 255 } else { c as u8 });
+    }
+    Gradient {
+        kind: at(v, 0),
+        m: [fl(at(v, 1), 1048576.0), fl(at(v, 2), 1048576.0), fl(at(v, 3), 1048576.0),
+            fl(at(v, 4), 1048576.0), fl(at(v, 5), 1048576.0), fl(at(v, 6), 1048576.0)],
+        g: [fl(at(v, 7), 65536.0), fl(at(v, 8), 65536.0), fl(at(v, 9), 65536.0),
+            fl(at(v, 10), 65536.0), fl(at(v, 11), 65536.0), fl(at(v, 12), 65536.0)],
+        ramp,
+    }
+}
+
+/// atan2(y, x), within about 1e-5 radians (a polynomial on the first octant).
+fn atan2(y: F, x: F) -> F {
+    let (ax, ay) = (x.abs(), y.abs());
+    let steep = negative(ax - ay);
+    let a = if steep { ax / ay } else { ay / ax };
+    let s = a * a;
+    let mut r = ((MaybeNan::new(-0.0464964749) * s + MaybeNan::new(0.15931422)) * s
+        - MaybeNan::new(0.327622764)) * s * a + a;
+    if steep {
+        r = MaybeNan::new(1.5707963267948966) - r;
+    }
+    if negative(x) {
+        r = MaybeNan::new(3.141592653589793) - r;
+    }
+    if negative(y) {
+        r = -r;
+    }
+    r
+}
+
+/// The gradient's position at the point `(x, y)` of its own space, from 0 to 1 and padded, or
+/// none where it paints nothing.
+fn position(g: &Gradient, x: F, y: F) -> Option<F> {
+    let t = if g.kind == 0 {
+        let (dx, dy) = (g.g[2] - g.g[0], g.g[3] - g.g[1]);
+        let l = dx * dx + dy * dy;
+        if zero(l) {
+            return None;
+        }
+        ((x - g.g[0]) * dx + (y - g.g[1]) * dy) / l
+    } else if g.kind == 1 {
+        // The largest ω whose circle, between the two (and past them), passes through the
+        // point with a radius not below zero.
+        let (cx, cy, dr) = (g.g[3] - g.g[0], g.g[4] - g.g[1], g.g[5] - g.g[2]);
+        let (px, py, r0) = (x - g.g[0], y - g.g[1], g.g[2]);
+        let a = cx * cx + cy * cy - dr * dr;
+        let b = px * cx + py * cy + r0 * dr;
+        let c = px * px + py * py - r0 * r0;
+        if zero(a) {
+            if zero(b) {
+                return None;
+            }
+            let w = c / (MaybeNan::new(2.0) * b);
+            if negative(r0 + w * dr) {
+                return None;
+            }
+            w
+        } else {
+            let d = b * b - a * c;
+            if negative(d) {
+                return None;
+            }
+            let s = d.sqrt();
+            let (w1, w2) = ((b + s) / a, (b - s) / a);
+            let (hi, lo) = if negative(w1 - w2) { (w2, w1) } else { (w1, w2) };
+            if !negative(r0 + hi * dr) {
+                hi
+            } else if !negative(r0 + lo * dr) {
+                lo
+            } else {
+                return None;
+            }
+        }
+    } else {
+        // Conic: the angle from the start angle, clockwise (y down), in turns.
+        let turn = MaybeNan::new(6.283185307179586);
+        let mut a = (atan2(y - g.g[2], x - g.g[1]) - g.g[0]) / turn;
+        let whole: i64 = FloatCast::cast(a);
+        a = a - FloatCast::cast(whole);
+        if negative(a) {
+            a = a + MaybeNan::new(1.0);
+        }
+        a
+    };
+    if t.is_nan() { None } else { Some(t) }
+}
+
+/// The RGBA colour the gradient gives device pixel `(x, y)`, or none.
+pub fn colour(g: &Gradient, x: i64, y: i64) -> Option<(u8, u8, u8, u8)> {
+    let half: F = MaybeNan::new(0.5);
+    let (qx, qy) = (fl(x, 1.0) + half, fl(y, 1.0) + half);
+    let ux = g.m[0] * qx + g.m[2] * qy + g.m[4];
+    let uy = g.m[1] * qx + g.m[3] * qy + g.m[5];
+    let t = position(g, ux, uy)?;
+    // The nearest of the ramp's entries, the ends padding.
+    let k: i64 = FloatCast::cast(t * MaybeNan::new(((STEPS - 1) as f64)) + half);
+    let k = if k < 0 { 0 } else if k > (STEPS - 1) as i64 { STEPS - 1 } else { k as usize };
+    let d = 4 * k;
+    if d + 3 >= g.ramp.len() {
+        return None;
+    }
+    Some((g.ramp[d], g.ramp[d + 1], g.ramp[d + 2], g.ramp[d + 3]))
+}
