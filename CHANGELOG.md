@@ -46,6 +46,12 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **Widths from `aspect-ratio`, image attributes as a ratio, thin lines, stretched grid items.**
+  A box with a definite height and `aspect-ratio` gets its width from them; an `<img>`'s `width`
+  and `height` attributes are an `aspect-ratio` for it (so a logo sized by height alone keeps its
+  shape before it loads). A line made no height by `line-height: 0` still gives its block a
+  baseline (Ubuntu's logo rows sat 16px high). A flex container stretched to its grid row lays
+  its items out again in that height (Ubuntu's performance rails were 0 tall).
 - **Cells on their row's baseline, number line heights to the 1/64 px.** A cell with
   `vertical-align: baseline` moves down to its row's baseline (CSS 2.1 §17.5.3), an absolutely
   positioned caption takes no room in its table, and `line-height: 1.4` at 16px is

@@ -127,6 +127,16 @@ pub fn alt_text<'a>(d: &Doc<'a>, node: usize) -> Option<&'a [u8]> {
     if alt.len() == 0 { None } else { Some(alt) }
 }
 
+/// Element `n`'s visual properties for sizing its box: an `<img>` shown inline by its
+/// alternative text is that text, laid out without the ratio its `width` and `height` give.
+fn sized_visual(d: &Doc, n: usize) -> Visual {
+    let mut v = visual_of(d, n);
+    if alt_text(d, n).is_some() && style_of(d, n).display == css::Display::Inline {
+        v.flow.ratio = 0;
+    }
+    v
+}
+
 pub fn pictured(pictures: &[crate::Picture], n: usize) -> bool {
     for p in pictures {
         if p.node == n {
@@ -541,7 +551,7 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
         }
         let k = boxes[i].kind;
         let node = boxes[i].node;
-        let v = visual_of(d, node);
+        let v = sized_visual(d, node);
         let (mut min, mut max) = if k == Kind::Image {
             // Percentages of a width not yet known don't count. (A percentage would make it
             // compressible, CSS Sizing 3 §5.2.2, but not in the table cells Chromium sizes.)
@@ -592,6 +602,15 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
                     // be squeezed to its content's narrowest when the table has no room.
                     max = min.max(w);
                 } else {
+                    min = w;
+                    max = w;
+                }
+            } else if k != Kind::Cell {
+                // An `aspect-ratio` makes the width from a height that is a length, at least the
+                // content's narrowest while `min-width` is `auto` (CSS Sizing 4 §5.1).
+                let sides = sub(horizontal_px(&v, k), add(px(v.margin.left), px(v.margin.right)));
+                if let Some(w) = ratio_width(&v, None, sides) {
+                    let w = if v.min_width == Len::Auto && !v.flow.clips { w.max(min) } else { w };
                     min = w;
                     max = w;
                 }
@@ -735,7 +754,7 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         let (cw, parent_height) = if boxes[i].out { crate::position::block_size(d, boxes.as_slice(), i) } else { (cw, parent_height) };
         let k = boxes[i].kind;
         let node = boxes[i].node;
-        let v = visual_of(d, node);
+        let v = sized_visual(d, node);
         if styled(k) {
             edges(&mut boxes[i], &v, cw);
         }
@@ -772,7 +791,10 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             let mr = or_zero(v.margin.right, cw);
             let avail = sub(cw, add(add(ml, mr), extra)).max(0);
             let b = &boxes[i];
-            let w = match intrinsic_width(&v, b, avail).or(specified_width(&v, cw, extra)) {
+            let least = b.content_min;
+            let by_ratio = ratio_width(&v, parent_height, extra)
+                .map(|w| if v.min_width == Len::Auto && !v.flow.clips { w.max(least) } else { w });
+            let w = match intrinsic_width(&v, b, avail).or(specified_width(&v, cw, extra)).or(by_ratio) {
                 Some(w) => w,
                 None => match crate::position::stretched(&v, b.out, cw, add(add(ml, mr), extra)) {
                     Some(w) => w,
@@ -796,6 +818,11 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                 v
             };
             let mut width = specified_width(&v, cw, extra);
+            if width.is_none() && k == Kind::Block {
+                let least = boxes[i].content_min;
+                width = ratio_width(&v, parent_height, extra)
+                    .map(|w| if v.min_width == Len::Auto && !v.flow.clips { w.max(least) } else { w });
+            }
             if width.is_none() && k == Kind::Block {
                 let ml = or_zero(v.margin.left, cw);
                 let mr = or_zero(v.margin.right, cw);
@@ -863,6 +890,24 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         }
         width_after(d, boxes, i);
     }
+}
+
+/// The content width an `aspect-ratio` gives a box whose `width` is `auto` and whose height
+/// resolves (its border box's with `box-sizing: border-box`, `hextra` being its sides' borders
+/// and padding): CSS Sizing 4 §5.1, the ratio taking the width from the height, past its
+/// containing block's if need be, as Chromium does.
+pub fn ratio_width(v: &Visual, parent_height: Option<i64>, hextra: i64) -> Option<i64> {
+    let r = v.flow.ratio;
+    if r <= 0 || v.width != Len::Auto {
+        return None;
+    }
+    let h = match v.height {
+        Len::Px(h) => h,
+        Len::Pct(_, _) => resolve(v.height, parent_height?)?,
+        _ => return None,
+    };
+    let w = clamp(h.max(0).min(1 << 40).saturating_mul(r.min(1 << 40)) / 1_000_000);
+    Some(if v.border_box { sub(w, hextra).max(0) } else { w })
 }
 
 /// The content height an `aspect-ratio` gives a box of border box width `w` (content width
@@ -1233,7 +1278,7 @@ fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
         return;
     }
     let k = boxes[i].kind;
-    let v = visual_of(d, boxes[i].node);
+    let v = sized_visual(d, boxes[i].node);
     let b = &mut boxes[i];
     let vextra = b.vertical_extra();
     let mut h = if k == Kind::Image { content } else { b.fixed_height.unwrap_or(content) };

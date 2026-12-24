@@ -28,7 +28,9 @@ control with the keyboard.
   `pre-line`), greedy line breaking at spaces and `<br>`, `text-align`, `line-height` (normal,
   numbers, lengths) with half-leading as Chromium rounds it, `vertical-align` (baseline, sub,
   super, middle, top, bottom, text-top, text-bottom, a length, and a percentage of the line
-  height, `normal` taken as 1.164 em), inline padding, borders and backgrounds.
+  height, `normal` taken as 1.164 em), inline padding, borders and backgrounds. A line with
+  text or an atom on it gives its block a baseline even when `line-height: 0` makes it no
+  height; an empty line gives none.
 - Breaking inside words (`wrap.rt`): `overflow-wrap: break-word` cuts a word that has no room
   on a line where the line ends, beside floats only if a letter fits there; `overflow-wrap:
   anywhere` and `word-break: break-all` let a line break after any letter, which also makes
@@ -103,7 +105,8 @@ control with the keyboard.
   positioned children start where its only item would (§4.1). Text of white space only between
   a flex or grid container's children makes no item, whatever `white-space` says. An item stretched
   across its line has a definite height: a row container stretched so lays its own lines out
-  in it again, and stretches its items (and theirs) too. `order` (`order.rt`) puts a flex or
+  in it again, and stretches its items (and theirs) too; a flex container stretched to its grid
+  area does the same, a column one growing its items into the height. `order` (`order.rt`) puts a flex or
   grid container's children in order-modified document order once the tree is built, so lines,
   `row-reverse` and grid auto-placement all follow it. A column container too short for its
   items shrinks those that clip their content (whose `min-height: auto` is 0) by `flex-shrink`
@@ -202,8 +205,12 @@ control with the keyboard.
 - `aspect-ratio`: a box whose height is `auto` gets it from its width (in the box `box-sizing`
   names), in the flow and when absolutely positioned (where it isn't stretched between `top`
   and `bottom`). On images and SVG it takes the place of the natural ratio (unless it says
-  `auto` too and there is one), so a width follows a height there. Not yet in flex and grid
-  sizing, nor a width from a height for other boxes.
+  `auto` too and there is one), so a width follows a height there. Any other box whose width
+  is `auto` and whose height is definite takes its width from the height, in the flow, as a
+  float or inline-block, and in its container's intrinsic widths (it grows to its content's
+  narrowest while `min-width` is `auto` and it doesn't clip). An `<img>` with `width` and
+  `height` attributes has `aspect-ratio: auto w / h` (HTML's presentational hint), except one
+  showing its alternative text inline, which has no ratio. Not yet in flex and grid sizing.
 - Absolutely positioned boxes with both offsets on an axis and `auto` margins are centred in the
   room their size leaves, whether the size is given or comes from a limit, an image or a ratio.
 - Mask images (`backdrop.rt`): a box with a `mask-image` shows its background color through
@@ -289,7 +296,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 858,672 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 876,561 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -382,14 +389,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 108 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 111 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 216/216 page layouts, 7,278/7,278 elements;
+    800 and 360 px wide: 222/222 page layouts, 7,402/7,402 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    1,018/1,032 page layouts with every box within 1 px; 56,710/57,392 elements. The rest are mostly
+    1,030/1,044 page layouts with every box within 1 px; 56,958/57,640 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
