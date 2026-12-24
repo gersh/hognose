@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds engine.wasm: QuickJS-ng with the DOM prelude, for wasm32-wasip1.
+# Builds engine.wasm: QuickJS-ng with the DOM prelude (dom.js, and fetch.js inside it), for
+# wasm32-wasip1.
 #
 #     jsdom/engine/build.sh QUICKJS SYSROOT RESOURCE_DIR
 #
@@ -10,7 +11,10 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 q=$1; sysroot=$2; res=$3
 out=$(mktemp -d)
-(cd "$here" && "$q/build-native/qjsc" -C -s -N qjsc_dom -n dom.js -o "$out/dom.c" dom.js)
+# dom.js with the files it includes (a line `// @include NAME.js`) put in place.
+awk -v dir="$here" '/^ *\/\/ @include [a-z]+\.js$/ { f = dir "/" $3; while ((getline l < f) > 0) print l; close(f); next } { print }' \
+  "$here/dom.js" > "$out/dom.js"
+(cd "$out" && "$q/build-native/qjsc" -C -s -N qjsc_dom -n dom.js -o "$out/dom.c" dom.js)
 clang --target=wasm32-wasip1 --sysroot="$sysroot" -resource-dir="$res" -O2 \
   -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL -I"$q" \
   "$here/engine.c" "$out/dom.c" "$q/build-wasi/libqjs.a" \

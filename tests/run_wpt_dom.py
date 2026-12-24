@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Runs web-platform-tests from dom/ on the page engine: QuickJS-ng with the DOM bindings, on
-the verified interpreter (bazel-bin/jspage/jspage with jsdom/engine/engine.wasm).
+"""Runs web-platform-tests on the page engine: QuickJS-ng with the DOM bindings, on the
+verified interpreter (bazel-bin/jspage/jspage with jsdom/engine/engine.wasm).
 
     python3 tests/run_wpt_dom.py WPT [-j N] [-v] [DIR_OR_FILE...]
 
 WPT is a checkout of web-platform-tests/wpt with at least resources/, common/ and dom/ (by
-default dom/nodes is run). Each .html test runs as it is; each .window.js and .any.js test runs
-in a page with testharness.js, as wptserve would make. XML documents (.xhtml, .svg, .xml) are
-left out: there is no XML parser. A test's results are its subtests' as testharness.js reports
-them, through a testharnessreport.js that prints them.
+default dom/nodes is run; dom/events and the fetch/api folders run the same way). Each .html
+test runs as it is; each .window.js and .any.js test runs in a page with testharness.js, as
+wptserve would make. The test files that are themselves XML documents (.xhtml, .svg, .xml) are
+left out. Files are served as they are, so a test that asks one of wptserve's Python handlers
+gets the handler's source (most of fetch/api/basic, the cache and CORS tests). A test's results
+are its subtests' as testharness.js reports them, through a testharnessreport.js that prints
+them.
 """
 import json, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor

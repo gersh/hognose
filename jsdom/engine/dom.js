@@ -3033,87 +3033,7 @@
     const a = text.indexOf('\0'), b = text.indexOf('\0', a + 1), c = text.indexOf('\0', b + 1);
     done(+text.slice(0, a), text.slice(a + 1, b), text.slice(b + 1, c), text.slice(c + 1));
   }
-  class Headers {
-    constructor(init) {
-      state(this).map = new Map();
-      if (init instanceof Headers) init.forEach((v, k) => this.append(k, v));
-      else if (Array.isArray(init)) for (const [k, v] of init) this.append(k, v);
-      else if (init && typeof init === 'object') for (const k of Object.keys(init)) this.append(k, init[k]);
-    }
-    append(k, v) { const m = state(this).map; k = String(k).toLowerCase(); m.set(k, m.has(k) ? m.get(k) + ', ' + v : String(v)); }
-    set(k, v) { state(this).map.set(String(k).toLowerCase(), String(v)); }
-    get(k) { const v = state(this).map.get(String(k).toLowerCase()); return v === undefined ? null : v; }
-    has(k) { return state(this).map.has(String(k).toLowerCase()); }
-    delete(k) { state(this).map.delete(String(k).toLowerCase()); }
-    forEach(f, self) { for (const [k, v] of state(this).map) f.call(self, v, k, this); }
-    *entries() { yield* state(this).map.entries(); }
-    *keys() { yield* state(this).map.keys(); }
-    *values() { yield* state(this).map.values(); }
-    [Symbol.iterator]() { return this.entries(); }
-  }
-  class FormData {
-    constructor(form) {
-      state(this).list = form instanceof HTMLFormElement ? formEntries(form, null) : [];
-    }
-    append(k, v) { state(this).list.push([String(k), String(v)]); }
-    set(k, v) { this.delete(k); this.append(k, v); }
-    get(k) { const e = state(this).list.find((x) => x[0] === String(k)); return e ? e[1] : null; }
-    getAll(k) { return state(this).list.filter((x) => x[0] === String(k)).map((x) => x[1]); }
-    has(k) { return state(this).list.some((x) => x[0] === String(k)); }
-    delete(k) { state(this).list = state(this).list.filter((x) => x[0] !== String(k)); }
-    forEach(f, self) { for (const [k, v] of state(this).list) f.call(self, v, k, this); }
-    *entries() { yield* state(this).list.map((x) => [x[0], x[1]]); }
-    *keys() { for (const x of state(this).list) yield x[0]; }
-    *values() { for (const x of state(this).list) yield x[1]; }
-    [Symbol.iterator]() { return this.entries(); }
-  }
-  const urlencode = (list) => list.map(([k, v]) => encodeForm(k) + '=' + encodeForm(v)).join('&');
-  const encodeForm = (s) => encodeURIComponent(String(s).replace(/\r?\n|\r/g, '\r\n')).replace(/%20/g, '+').replace(/[!'()~]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-  // A request body, and its content type.
-  function bodyOf(body) {
-    if (body === undefined || body === null) return ['', ''];
-    if (body instanceof URLSearchParams) return [body.toString(), 'application/x-www-form-urlencoded;charset=UTF-8'];
-    if (body instanceof FormData) return [urlencode(state(body).list), 'application/x-www-form-urlencoded;charset=UTF-8'];
-    return [String(body), 'text/plain;charset=UTF-8'];
-  }
-  class Response {
-    constructor(body = '', init = {}) {
-      Object.assign(state(this), { body: body === null ? '' : String(body), status: init.status === undefined ? 200 : init.status,
-        statusText: init.statusText || '', headers: new Headers(init.headers), url: init.url || '', used: false });
-    }
-    get status() { return state(this).status; }
-    get ok() { const s = state(this).status; return s >= 200 && s < 300; }
-    get statusText() { return state(this).statusText; }
-    get headers() { return state(this).headers; }
-    get url() { return state(this).url; }
-    get redirected() { return false; }
-    get type() { return 'basic'; }
-    get bodyUsed() { return state(this).used; }
-    text() { const s = state(this); if (s.used) return Promise.reject(new TypeError('Body already used')); s.used = true; return Promise.resolve(s.body); }
-    json() { return this.text().then((t) => JSON.parse(t)); }
-    arrayBuffer() { return this.text().then((t) => new TextEncoder().encode(t).buffer); }
-    clone() { const s = state(this); return new Response(s.body, { status: s.status, statusText: s.statusText, headers: s.headers, url: s.url }); }
-  }
-  function fetch(input, init = {}) {
-    init = init || {};
-    const url = input && typeof input === 'object' && 'url' in input ? input.url : input;
-    const method = String(init.method || (input && input.method) || 'GET').toUpperCase();
-    const headers = new Headers(init.headers);
-    const [body, type] = bodyOf(init.body);
-    const signal = init.signal;
-    return new Promise((resolve, reject) => {
-      if (signal && signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
-      let over = false;
-      const ok = request(method, url, headers.get('content-type') || type, method === 'GET' || method === 'HEAD' ? '' : body, (status, ct, u, text) => {
-        if (over) return;
-        over = true;
-        if (!status) reject(new TypeError('Failed to fetch'));
-        else resolve(new Response(text, { status, headers: ct ? { 'content-type': ct } : {}, url: u }));
-      });
-      if (!ok) { reject(new TypeError('Failed to fetch')); return; }
-      if (signal) signal.addEventListener('abort', () => { if (!over) { over = true; reject(new DOMException('Aborted', 'AbortError')); } });
-    });
-  }
+  // @include fetch.js
   class XMLHttpRequest extends EventTarget {
     constructor() {
       super();
@@ -3201,7 +3121,8 @@
     structuredClone: (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x))),
     reportError,
     atob, btoa,
-    fetch, Headers, Response, FormData,
+    fetch, Headers, Request, Response, FormData, Blob, File, ReadableStream, ReadableStreamDefaultReader,
+    ReadableStreamDefaultController,
     alert: (m) => print(1, '[alert] ' + (m === undefined ? '' : String(m))),
     confirm: (m) => { print(1, '[confirm] ' + String(m)); return false; },
     prompt: (m) => { print(1, '[prompt] ' + String(m)); return null; },

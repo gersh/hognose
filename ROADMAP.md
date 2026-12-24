@@ -107,8 +107,9 @@ nothing shows until all of it is in.
 **The window is basic.** It is a fixed-size VNC framebuffer, with one tab and no zoom, find,
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
 
-**Scripts are confined.** There are no cross-origin requests (CORS), no `localStorage`,
-History API, canvas or keyboard events, and `dom/nodes` in WPT passes 91%.
+**Scripts are confined.** There are no cross-origin requests (CORS), no lasting `localStorage`,
+History API, canvas or keyboard events. In WPT, `dom/nodes` passes 91%, `dom/events` 84% and
+the `fetch/api` folders 68%.
 
 ## The plan
 
@@ -210,6 +211,11 @@ fast.
 
 **Done when** WPT `dom/nodes` passes 90%, and the same suites in `dom/events` and `fetch` have a
 runner and a baseline.
+
+*Status:* the measures are met: `dom/nodes` 90.8%; `dom/events` 50.8% at its baseline, now
+84.2%; `fetch/api` 21.2% at its baseline, now 67.8%. Clicks follow activation behavior, and the
+Fetch API's objects follow the standard. CORS, keyboard events and focus, a lasting
+`localStorage`, the History API and canvas are still to do.
 
 ### R5. A real window and the everyday features
 

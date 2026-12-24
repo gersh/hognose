@@ -102,9 +102,10 @@ and aren't checked in.
 | `jquery.html` | jQuery 4.1.0: building with `$()`, `.data`, `.css`, `.addClass`, `.trigger('click')` | 0.9 s |
 | `preact.html` | Preact 10.29 with hooks and htm: renders a list, `useEffect` and `setTimeout` update state | 0.4 s |
 | `frame.html` | frames from the parser and from scripts load a KOI8-R document from the page's origin, one on another origin stays blank, `onload` attributes, `new URL()` | 0.2 s |
+| `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
 | `activation.html` | what a click does: a label's checkbox, a cancelled click put back, radio groups, a button's form submitted with its submitter, reset, a summary's details, `window.event`, a fragment link's `hashchange`, a `javascript:` link, a body's `onload` | 0.2 s |
 
-All six match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
+All seven match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
 
 **WPT `dom/nodes`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT` runs each test file through
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
@@ -157,6 +158,26 @@ changed:
 What still fails: frames that are not fully active (a removed frame's window keeps working), the
 CSS animation and transition events (there are no animations), Shadow DOM, and a click on a
 submit button in a form nested inside another form's button.
+
+**WPT `fetch/api`.** The `headers`, `request`, `response`, `body`, `basic` and `abort` folders of
+`fetch/api` run the same way (`run_wpt_dom.py WPT_CHECKOUT fetch/api/headers …`). Before the work
+below, 269 of 1,270 subtests passed (21.2%), and 5 of 117 files completely. Now **1,026 of 1,514
+pass (67.8%)**, and 49 files completely. (More files report now, so the total is larger.) The
+Fetch Standard's objects are in `engine/fetch.js`:
+
+- `Headers` with its guards: names and values checked, values trimmed, the forbidden request
+  and response headers dropped, `no-cors` requests keeping only CORS-safelisted headers, and
+  iteration sorted and combined with `Set-Cookie` kept apart.
+- `Request`, with every `RequestInit` member checked as the standard says; `Response`, with
+  `error()`, `redirect()` and `json()`; their bodies (`text`, `json`, `arrayBuffer`, `bytes`,
+  `blob`, `formData`) read once, through a `ReadableStream`; `clone()` tees the stream.
+- `Blob` and `File`, `FormData` with files, sent as `multipart/form-data` and parsed back.
+- A `ReadableStream` with a default reader (no BYOB readers, no `WritableStream`).
+- `fetch()` of `data:` URLs, and abort signals that reject a fetch or error its body.
+
+Many of the remaining failures ask wptserve's Python handlers, which the runner serves as plain
+files: the cache-mode tests, the CORS and header-inspection tests, and most of `basic`. The others
+need BYOB readers, `textStream()`, blob URLs, or a service worker.
 
 ## What's missing
 

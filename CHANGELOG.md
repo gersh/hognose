@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **The Fetch API, as the standard has it.** `Headers` with its guards, `Request`, `Response` and
+  their bodies, `Blob`, `File`, multipart `FormData`, `ReadableStream`, and `data:` URLs. WPT
+  `fetch/api` has a baseline: 21.2%, now 67.8%.
 - **What a click does.** Clicks from scripts and from the browser go through the DOM Standard's
   activation behavior: a checkbox changes before the listeners and is put back if they cancel,
   the nearest button submits its form with a `SubmitEvent`, labels click their control, a
