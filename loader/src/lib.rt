@@ -332,6 +332,42 @@ pub struct Fetcher {
     pub pool: net::Pool,
     pub jar: cookie::Jar,
     pub cookie_file: Option<Vec<u8>>,
+    /// Every origin's `localStorage`, and the file it is kept in, if any.
+    pub store: storage::Store,
+    pub storage_file: Option<Vec<u8>>,
+}
+
+/// A fetcher with no cookies or storage kept from before, and no files.
+pub fn new_fetcher(jar: cookie::Jar, cookie_file: Option<Vec<u8>>) -> Fetcher {
+    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None }
+}
+
+/// Reads the storage file into the fetcher's store, if there is one (a missing file is an
+/// empty store).
+#[partial]
+#[unconfined]
+pub fn load_storage(f: &mut Fetcher, path: Option<Vec<u8>>) {
+    if let Some(p) = &path {
+        if let Ok(text) = std::fs::read(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(p.as_slice()))) {
+            f.store = storage::from_text(text.as_slice());
+        }
+    }
+    f.storage_file = path;
+}
+
+/// Lends the page its origin's `localStorage` from the fetcher's store, for its scripts.
+pub fn lend_storage(page: &mut jsdom::Page, f: &mut Fetcher, url: &Url) {
+    let address = serialize(url, false);
+    if let Some(origin) = storage::origin_key(address.as_slice()) {
+        page.local = Some(storage::take(&mut f.store, origin.as_slice()));
+    }
+}
+
+/// Puts the page's `localStorage` back in the fetcher's store.
+pub fn return_storage(page: &mut jsdom::Page, f: &mut Fetcher) {
+    if let Some(a) = page.local.take() {
+        storage::put(&mut f.store, a);
+    }
 }
 
 /// Sends a request with the fetcher's cookies.
@@ -341,15 +377,27 @@ pub fn send_with(f: &mut Fetcher, url: &Url, method: &[u8], content_type: &[u8],
     net::send(url, method, content_type, body, &mut f.jar, origin, &mut f.pool)
 }
 
-/// Writes the jar's persistent cookies to the cookie file, if there is one. Says whether that
-/// went well (with no file, it did).
+/// Writes the jar's persistent cookies to the cookie file, and the `localStorage` to the storage
+/// file, if there are such files. Says whether that went well (with no file, it did).
 #[partial]
 #[unconfined]
 pub fn save_cookies(f: &Fetcher) -> bool {
     let Some(path) = &f.cookie_file else {
-        return true
+        return save_storage(f)
     };
     let text = cookie::to_text(&f.jar, net::now_seconds());
+    let cookies = std::fs::write(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path.as_slice())), text.as_slice()).is_ok();
+    cookies && save_storage(f)
+}
+
+/// Writes every origin's `localStorage` to the storage file, if there is one.
+#[partial]
+#[unconfined]
+pub fn save_storage(f: &Fetcher) -> bool {
+    let Some(path) = &f.storage_file else {
+        return true
+    };
+    let text = storage::to_text(&f.store);
     std::fs::write(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path.as_slice())), text.as_slice()).is_ok()
 }
 
@@ -362,7 +410,9 @@ pub fn settle(doc: &mut Doc, f: &mut Fetcher, t: u64, fuel: u64) {
     if let Some(c) = &mut doc.session.page.cookie_context {
         c.now = net::now_seconds();
     }
+    lend_storage(&mut doc.session.page, f, &doc.url);
     jsdom::settle(&mut doc.session, t, fuel);
+    return_storage(&mut doc.session.page, f);
     f.jar = core::mem::replace(&mut doc.session.page.jar, cookie::new_jar());
 }
 

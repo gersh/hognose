@@ -22,7 +22,7 @@
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
     CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
-    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45;
+    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -64,6 +64,23 @@
     DOMException[c] = DOMException.prototype[c] = CODES[k];
   }
   const fail = (name, message) => { throw new DOMException(message || name, name); };
+  // QuotaExceededError (WebIDL): a DOMException with what was asked for and the quota, if known.
+  class QuotaExceededError extends DOMException {
+    constructor(message = '', options = {}) {
+      super(message, 'QuotaExceededError');
+      const num = (v, what) => {
+        if (v === undefined || v === null) return null;
+        v = Number(v);
+        if (!Number.isFinite(v) || v < 0) throw new RangeError(what + ' must be a finite number, 0 or more');
+        return v;
+      };
+      const q = num(options?.quota, 'quota'), r = num(options?.requested, 'requested');
+      if (q !== null && r !== null && r < q) throw new RangeError('requested must be the quota or more');
+      Object.defineProperty(this, '_q', { value: [q, r] });
+    }
+    get quota() { return this._q[0]; }
+    get requested() { return this._q[1]; }
+  }
 
   // ---- Wrappers ----------------------------------------------------------------------------
 
@@ -578,8 +595,17 @@
   for (const k of KEYS) Object.defineProperty(KeyboardEvent.prototype, k, { get() { return state(this)[k]; }, configurable: true });
   class InputEvent extends UIEvent {
     constructor(type, init) {
-      init = init == null ? {} : init; super(type, init); state(this).data = init.data === undefined ? null : init.data; }
+      init = init == null ? {} : init; super(type, init);
+      const s = state(this);
+      s.data = init.data === undefined || init.data === null ? null : String(init.data);
+      s.inputType = init.inputType === undefined ? '' : String(init.inputType);
+      s.isComposing = !!init.isComposing;
+    }
     get data() { return state(this).data; }
+    get inputType() { return state(this).inputType; }
+    get isComposing() { return state(this).isComposing; }
+    get dataTransfer() { return null; }
+    getTargetRanges() { return []; }
   }
   class ErrorEvent extends Event {
     constructor(type, init) {
@@ -637,11 +663,20 @@
     }
   }
   class StorageEvent extends Event {
-    constructor(type, init) {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) throw new TypeError('StorageEvent needs a type');
       init = init == null ? {} : init;
       super(type, init);
-      Object.assign(state(this), { key: init.key === undefined ? null : init.key, oldValue: init.oldValue === undefined ? null : init.oldValue,
-        newValue: init.newValue === undefined ? null : init.newValue, url: String(init.url || ''), storageArea: init.storageArea || null });
+      const str = (v) => (v === undefined || v === null ? null : String(v));
+      Object.assign(state(this), { key: str(init.key), oldValue: str(init.oldValue), newValue: str(init.newValue),
+        url: init.url === undefined ? '' : String(init.url), storageArea: init.storageArea || null });
+    }
+    initStorageEvent(type, bubbles = false, cancelable = false, key = null, oldValue = null, newValue = null, url = '', storageArea = null) {
+      if (arguments.length < 1) throw new TypeError('initStorageEvent needs a type');
+      if (state(this).dispatching) return;
+      this.initEvent(type, bubbles, cancelable);
+      const str = (v) => (v === null ? null : String(v));
+      Object.assign(state(this), { key: str(key), oldValue: str(oldValue), newValue: str(newValue), url: String(url), storageArea: storageArea || null });
     }
     get key() { const v = state(this).key; return v === undefined ? null : v; }
     get oldValue() { const v = state(this).oldValue; return v === undefined ? null : v; }
@@ -1916,8 +1951,6 @@
         dispatch(this, new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
       } finally { s.clicking = false; }
     }
-    focus() { activeElement = this; }
-    blur() { if (activeElement === this) activeElement = null; }
     get offsetParent() { return null; }
     get offsetTop() { return 0; }
     get offsetLeft() { return 0; }
@@ -2368,7 +2401,7 @@
     }
     get readyState() { return id(this) === 0 ? readyState : 'complete'; }
     get currentScript() { return id(this) === 0 ? currentScript : null; }
-    get activeElement() { return activeElement || this.body; }
+    get activeElement() { return activeElement && activeElement.isConnected ? activeElement : this.body; }
     get defaultView() { return id(this) === 0 ? global : (state(this).win || null); }
     get location() { return id(this) === 0 ? location : null; }
     get referrer() { return ''; }
@@ -2833,24 +2866,7 @@
   }
   const dueTime = () => { const [next] = nextTimer(); return next ? Math.min(Math.ceil(next.at), 0x7fffffff) : -1; };
 
-  const storage = () => {
-    const m = new Map();
-    const o = {
-      get length() { return m.size; },
-      key(i) { return [...m.keys()][i] ?? null; },
-      getItem(k) { k = String(k); return m.has(k) ? m.get(k) : null; },
-      setItem(k, v) { m.set(String(k), String(v)); },
-      removeItem(k) { m.delete(String(k)); },
-      clear() { m.clear(); },
-    };
-    return new Proxy(o, {
-      get(t, k, r) { if (typeof k === 'string' && !(k in t)) return m.has(k) ? m.get(k) : undefined; return Reflect.get(t, k, r); },
-      set(t, k, v) { if (typeof k === 'string' && !(k in t)) { m.set(k, String(v)); return true; } return Reflect.set(t, k, v); },
-      deleteProperty(t, k) { m.delete(String(k)); return true; },
-      ownKeys() { return [...m.keys()]; },
-      getOwnPropertyDescriptor(t, k) { return m.has(k) ? { value: m.get(k), writable: true, enumerable: true, configurable: true } : undefined; },
-    });
-  };
+  // @include storage.js
 
   const parts = urlParts(pageURL);
   const location = {
@@ -3094,6 +3110,8 @@
   const document = wrap(0);
   owners[0] = -1;
 
+  // @include input.js
+
   const win = {
     window: global, self: global, globalThis: global, top: global, parent: global, frames: global,
     document, location, console, performance, customElements,
@@ -3106,11 +3124,11 @@
     innerWidth: 640, innerHeight: 400, outerWidth: 640, outerHeight: 400, devicePixelRatio: 1,
     scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: '', closed: false, opener: null, frameElement: null,
     origin: location.origin, isSecureContext: parts.protocol === 'https:',
-    localStorage: storage(), sessionStorage: storage(),
+    localStorage, sessionStorage, Storage, QuotaExceededError,
     Node, Element, HTMLElement, SVGElement, CharacterData, Text, Comment, CDATASection, ProcessingInstruction,
     Document, HTMLDocument, XMLDocument, DocumentType, DocumentFragment, Attr, NamedNodeMap, NodeList,
     HTMLCollection, DOMTokenList, CSSStyleDeclaration, DOMException, DOMRect, DOMParser, XMLSerializer,
-    Event, CustomEvent, UIEvent, FocusEvent, MouseEvent, WheelEvent, SubmitEvent, KeyboardEvent, InputEvent, ErrorEvent, PopStateEvent,
+    Event, CustomEvent, UIEvent, FocusEvent, MouseEvent, WheelEvent, PointerEvent, SubmitEvent, KeyboardEvent, InputEvent, ErrorEvent, PopStateEvent,
     HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent,
     StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, TreeWalker,
     NodeIterator, NodeFilter, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
@@ -3192,20 +3210,17 @@
   }
   const isSubmit = (e) => (e instanceof HTMLButtonElement && e.type === 'submit') || (e instanceof HTMLInputElement && (e.type === 'submit' || e.type === 'image'));
   // The pager's click: the event, then what the element does if no listener cancels it.
+  // The browser's click: the mouse events, the focus, then what the element (or the nearest
+  // with an activation behavior) does, unless a listener cancels it (`dispatch` does that).
   function activate(el) {
     if (!el || !(el instanceof Element) || el.disabled) return;
-    activeElement = el;
-    // The event, then what the element (or the nearest with an activation behavior) does,
-    // unless a listener cancels it: `dispatch` does both.
-    const e = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, detail: 1 });
-    state(e).isTrusted = true;
-    dispatch(el, e);
+    userClick(el);
   }
   // Text the pager typed into a control: a new value, then input and change. For a select it
   // picks the option with that text or value, or that number (from 1).
   function typeInto(el, text) {
     if (!el || el.disabled || el.readOnly) return;
-    activeElement = el;
+    focusTo(el);
     if (el instanceof HTMLSelectElement) {
       const os = Array.from(el.options);
       let i = os.findIndex((o) => o.text === text || o.value === text);
@@ -3230,16 +3245,21 @@
   // (a select's option picked by its text, and change), but no submission.
   function edit(el, text) {
     if (!el || el.disabled || el.readOnly) return;
-    activeElement = el;
+    focusTo(el);
     if (el instanceof HTMLSelectElement) { typeInto(el, text); return; }
     if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return;
-    el.value = text;
-    dispatch(el, new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+    // A key at a time: keydown, keypress, beforeinput, the value, input, keyup.
+    typeValue(el, text);
   }
   // Enter in a text field (§4.10.21.2, implicit submission): change, then the form's default
   // button is clicked, or, with none, a form with only this field is sent.
   function enter(el) {
     if (!el || el.disabled || !(el instanceof HTMLInputElement)) return;
+    focusTo(el);
+    // The Enter key: a listener that cancels its keydown keeps the form from being sent.
+    let go = false;
+    press(el, 'Enter', () => { go = true; });
+    if (!go) return;
     dispatch(el, new Event('change', { bubbles: true }));
     const form = el.form;
     if (!form || ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'hidden'].includes(el.type)) return;

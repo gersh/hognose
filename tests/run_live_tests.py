@@ -2,8 +2,8 @@
 """Tests of live pages (W5): scripted sessions of `browse --js --interactive --plain` against a
 small site served on loopback. The pages' scripts run in the page engine while the pager runs:
 clicks, typing, forms (GET and POST), fetch and XMLHttpRequest, timers, and navigation from
-scripts. The last check runs a page in a pseudo-terminal, to see a timer redraw the screen while
-the pager waits for a command.
+scripts. Then a page runs in a pseudo-terminal, to see a timer redraw the screen while the pager
+waits for a command, and `localStorage` is checked to last between runs.
 
 Usage: run_live_tests.py [BINARY] [ENGINE] [-v]
 """
@@ -23,6 +23,11 @@ document.getElementById('reset').addEventListener('click', () => { n = 0; docume
 document.getElementById('stay').addEventListener('click', (e) => { e.preventDefault(); document.title = 'Stayed'; });
 </script>""",
     "/other.html": b"<title>Other</title><p>The other page.",
+    "/visits.html": b"""<title>Visits</title><p id=v></p><script>
+const n = Number(localStorage.getItem('visits') || 0) + 1;
+localStorage.setItem('visits', n);
+document.getElementById('v').textContent = 'visit ' + n + ' of ' + location.hostname;
+</script>""",
     "/form.html": b"""<title>Forms</title>
 <form action=/echo><input name=q value=old><label><input type=checkbox name=all> all</label>
 <select name=sort><option>new<option>top</select><button>Search</button></form>
@@ -173,6 +178,19 @@ def pty_check(binary, engine, port):
     text = out.decode("utf-8", "replace")
     return "waiting" in text and "fired" in text
 
+def storage_check(binary, engine, port):
+    """localStorage lasts from one run to the next in the --storage file, and each origin has its
+    own: 127.0.0.1 counts two visits, localhost (another origin, the same server) one."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        file = os.path.join(tmp, "storage")
+        def visit(host):
+            p = subprocess.run([binary, "--js", "--engine", engine, "--dump", "--storage", file,
+                                f"http://{host}:{port}/visits.html"], capture_output=True, timeout=60)
+            return p.stdout.decode()
+        a, b, c = visit("127.0.0.1"), visit("127.0.0.1"), visit("localhost")
+        return "visit 1 of 127.0.0.1" in a and "visit 2 of 127.0.0.1" in b and "visit 1 of localhost" in c
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     verbose = "-v" in sys.argv
@@ -201,7 +219,10 @@ def main():
     ok = pty_check(binary, engine, port)
     failed += not ok
     print(f"{'pass' if ok else 'FAIL'}  a timer redraws the screen while the pager waits (pseudo-terminal)")
-    total = len(cases()) + 1
+    ok = storage_check(binary, engine, port)
+    failed += not ok
+    print(f"{'pass' if ok else 'FAIL'}  localStorage lasts between runs, one area an origin (--storage)")
+    total = len(cases()) + 2
     print(f"{total - failed}/{total} live page tests passed")
     sys.exit(1 if failed else 0)
 

@@ -104,9 +104,11 @@ and aren't checked in.
 | `frame.html` | frames from the parser and from scripts load a KOI8-R document from the page's origin, one on another origin stays blank, `onload` attributes, `new URL()` | 0.2 s |
 | `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
 | `history.html` | `pushState` and `replaceState` (with `location` following), a fragment entry, the origin and clone checks, `back` and `forward` with `popstate` and `hashchange`, `structuredClone` with cycles | 0.2 s |
+| `keys.html` | focus moving with clicks (`focus`, `blur`, `focusin`, `focusout` with `relatedTarget`), key events as keys are pressed (`keydown`, `keypress`, `keyup`, trusted), a key refused by its `keydown`, `beforeinput` and `inputType`, Enter's `charCode` | 0.2 s |
+| `storage.html` | `localStorage` from a storage file: the page's origin's item and not another's, items as properties, the quota's `QuotaExceededError`, `sessionStorage` apart, and the file it leaves | 0.2 s |
 | `activation.html` | what a click does: a label's checkbox, a cancelled click put back, radio groups, a button's form submitted with its submitter, reset, a summary's details, `window.event`, a fragment link's `hashchange`, a `javascript:` link, a body's `onload` | 0.2 s |
 
-All eight match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
+All ten match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
 
 **WPT `dom/nodes`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT` runs each test file through
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
@@ -180,6 +182,16 @@ Many of the remaining failures ask wptserve's Python handlers, which the runner 
 files: the cache-mode tests, the CORS and header-inspection tests, and most of `basic`. The others
 need BYOB readers, `textStream()`, blob URLs, or a service worker.
 
+**Web Storage.** `localStorage` is the browser's: the `STORAGE` call reads and changes the
+page's own origin's area (`Page::local`, from the `storage` crate), which the browser lends the
+page while its scripts run and takes back when they wait. With no area lent (`jspage` without
+`--storage`, or a page with an opaque origin), it is kept in memory, like `sessionStorage`.
+Items are also the object's properties, by WebIDL's rules: a property set is an item set, and
+an item is hidden by a property of the same name on `Storage.prototype`. Past the 5 MB quota,
+`setItem` throws a `QuotaExceededError`. WPT `webstorage`: 622 of 1,293 subtests (48.1%) before,
+**1,259 of 1,297** (97.1%) now. The rest need a second window or a frame on the same origin (`storage` events,
+`window.open`) or a `BroadcastChannel`.
+
 **Session history.** `engine/history.js` keeps the document's own entries: `pushState` and
 `replaceState` (their URL resolved and kept to the document's origin, their state copied by a
 real `structuredClone`), fragment navigations, and `back`, `forward` and `go`, which fire
@@ -195,9 +207,14 @@ URL pushed is not shown as the page's address.
 - **Requests go only to the page's own origin.** A request to another one fails, as if no
   server allowed it by CORS. The browser sends requests when the scripts wait,
   one at a time.
-- **Input is coarse**: a click, or a whole value typed into a field, then `input` and `change`.
-  There are no key events, no focus moves, and no mouse movement. Enter at the end of `N TEXT`
-  submits a form only when it has one text field and no submit button.
+- **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,
+  `keypress`, `beforeinput`, `input` and `keyup`, and a click moves the focus; the pager types a
+  whole value at once, with `input` and `change` only. There is no mouse movement (no
+  `mouseover`, no `:hover`), no Tab between fields, and no IME composition. Enter submits a form
+  only when it has a submit button, or one text field.
+- **`localStorage` is kept** in the browser's store, one area an origin (scheme, host and port;
+  every `file:` page shares one), and in a file with `--storage FILE`. There is no `storage`
+  event, since one page runs at a time. `sessionStorage` lasts as long as the page.
 - **A busy script** runs for a slice of fuel (about six seconds) each time something happens, and
   goes on at the next. The pager never waits for it longer than that.
 - **Named access** (`myId.onclick = ...` for an element with `id="myId"`): before each script,

@@ -1377,6 +1377,11 @@ BUGS = [
      "    while k < 4096 {\n        k += 1;\n        if dom.element(x)",
      "    while k < 4096 {\n        if dom.element(x)",
      "//css"),
+    ("localStorage lets a new item past the origin's quota",
+     "storage/src/lib.rt",
+     "            let used = a.used.saturating_add(size);\n            if used > QUOTA {",
+     "            let used = a.used.saturating_add(size);\n            if used > QUOTA + 1 {",
+     "//storage"),
 ]
 
 def main():

@@ -5,7 +5,7 @@ verified interpreter (bazel-bin/jspage/jspage with jsdom/engine/engine.wasm).
     python3 tests/run_wpt_dom.py WPT [-j N] [-v] [DIR_OR_FILE...]
 
 WPT is a checkout of web-platform-tests/wpt with at least resources/, common/ and dom/ (by
-default dom/nodes is run; dom/events and the fetch/api folders run the same way). Each .html
+default dom/nodes is run; dom/events, the fetch/api folders and webstorage run the same way). Each .html
 test runs as it is; each .window.js and .any.js test runs in a page with testharness.js, as
 wptserve would make. The test files that are themselves XML documents (.xhtml, .svg, .xml) are
 left out. Files are served as they are, so a test that asks one of wptserve's Python handlers
@@ -105,8 +105,8 @@ def run(root, rel):
     except subprocess.TimeoutExpired:
         return rel, 'timeout', []
     out = p.stdout.decode('utf-8', 'replace')
-    results = [json.loads(l[7:]) for l in out.splitlines() if l.startswith('RESULT ')]
-    harness = [json.loads(l[8:]) for l in out.splitlines() if l.startswith('HARNESS ')]
+    results = [json.loads(l[7:]) for l in out.split('\n') if l.startswith('RESULT ')]
+    harness = [json.loads(l[8:]) for l in out.split('\n') if l.startswith('HARNESS ')]
     if p.returncode == 125:
         kind = 'out of fuel' if b'out of fuel' in p.stderr else 'trapped'
     elif not harness:

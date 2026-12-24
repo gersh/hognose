@@ -73,8 +73,9 @@ whose build fails unless the proofs check.
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
 | XML 1.0 with namespaces: elements, attributes, references, CDATA, comments, processing instructions, the declaration, doctypes (the internal subset skipped); a document that isn't well-formed gives a `parsererror` document (for `DOMParser` and frames) | `xml` | total | 3,216 documents (hand-made and random, some broken) give the same tree as Chromium's `DOMParser` |
 | DOM bindings for page scripts: scripts run in document order, then the load events, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 12,649/13,932 subtests; `dom/events`: 572/679; `fetch/api`: 1,026/1,514; jQuery and Preact pages build the expected tree |
-| The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 17 scripted sessions against a loopback site |
+| The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 18 scripted sessions against a loopback site |
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
+| `localStorage` (HTML's Web Storage), kept between pages and runs with `--storage FILE`: a page gets only its own origin's items, within a 5 MB quota | `storage` | total; each origin's area is proved to stay within its quota | WPT `webstorage`: 1,259/1,297 subtests; a page test (what a page sees, the quota, the file it leaves); a live test across runs and origins |
 | Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does) | `image` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused); 30,000 fuzzed files |
 | Images in the pager with `--ansi`: half-block cells in 24-bit color, sized from `width`/`height` | `layout`, `browse` | total (scaling and drawing) | 16 loopback cases read back cell by cell |
 | Fonts: TrueType `cmap`, `hmtx`, `kern`, `glyf` (composites too), CFF outlines (a Type 2 charstring interpreter, CID-keyed fonts too), and anti-aliased glyphs drawn by FreeType's unhinted arithmetic, with a glyph cache (for the graphical browser) | `font` | total | against FreeType and fontTools on 111 TrueType fonts: 637,460 bitmaps byte for byte identical, metrics of 182,999 code points, 198,610 kerning pairs; on 47 CFF fonts: 353,580 bitmaps identical; 32,000 fuzzed fonts |
@@ -88,7 +89,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 264 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 265 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -317,8 +318,8 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
    compressed, and a cache in memory reuses them.)
 3. **Faster JavaScript:** it runs 60–100× slower than native QuickJS today. Tune the
    interpreter, snapshot the engine, and later a verified compiler from WebAssembly.
-4. **More of the web platform for scripts:** CORS, keyboard events, `localStorage`, history,
-   canvas.
+4. **More of the web platform for scripts:** CORS and canvas. (Key events and focus,
+   a lasting `localStorage` and the History API are done.)
 5. **A real window:** native X11, resizing, zoom, find, selection, tabs, signed installers.
 6. **Security:** the same-origin policy proved, Content Security Policy, constant-time crypto
    (TLS is now in Rattle, inside the proofs).
@@ -592,6 +593,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `html5tok/` | The verified CLI |
 | `cli/` | Verified stdin/stdout helpers, vendored from Rattle's `examples/zlib/cli` (Apache-2.0) |
 | `cache/` | The HTTP cache's rules and store, with its reuse proved safe |
+| `storage/` | `localStorage`: each origin's items and quota, and the storage file |
 | `gzip/` | The `gzip` and `deflate` content codings, proved against RFC 1952 and 1950; `zdump` is its test CLI |
 | `third_party/zlib/` | Rattle's verified zlib, decompression only (Apache-2.0; its `NOTICE` and `licenses/` cover the code it derives from) |
 | `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |

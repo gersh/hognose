@@ -1,0 +1,252 @@
+//! Web Storage's `localStorage` (HTML §12.2): for each origin, a list of keys and their values,
+//! kept within a quota.
+//!
+//! The browser holds a `Store`, and a page gets only its own origin's `Area` (`take`), which goes
+//! back (`put`) when its scripts wait. So a page's scripts can't reach another origin's items:
+//! that comes from the shape of the code, not from a proof. What is proved: every function is
+//! total, and each area's count of bytes stays within `QUOTA` (`set`, `remove`, `clear` and
+//! `from_text` keep it there).
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// The bytes of keys and values an origin may keep (browsers allow about 5 MB).
+pub const QUOTA: usize = 5_000_000;
+/// The most origins kept; past that, the one used longest ago is dropped.
+pub const MAX_AREAS: usize = 1024;
+
+#[derive(Drop, Clone)]
+pub struct Item {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// One origin's items, in the order they were first set, and the bytes they take.
+#[derive(Drop, Clone)]
+pub struct Area {
+    pub origin: Vec<u8>,
+    pub items: Vec<Item>,
+    pub used: usize,
+}
+
+#[derive(Drop)]
+pub struct Store {
+    /// The areas, the one used last at the end.
+    pub areas: Vec<Area>,
+}
+
+pub fn new_store() -> Store {
+    Store { areas: Vec::new() }
+}
+
+/// The key `localStorage` is kept under for a page at `url` (a serialized URL): its scheme,
+/// host and port, the URL up to the slash that starts its path. None for a URL with no host
+/// part (`data:`, `about:`), whose origin is opaque.
+pub fn origin_key(url: &[u8]) -> Option<Vec<u8>> {
+    let mut slashes: usize = 0;
+    let mut out: Vec<u8> = Vec::new();
+    for b in url {
+        if *b == b'/' {
+            slashes = slashes.saturating_add(1);
+            if slashes == 3 {
+                return Some(out);
+            }
+        }
+        if slashes == 1 && *b != b'/' {
+            return None;
+        }
+        out.push(*b);
+    }
+    if slashes >= 2 { Some(out) } else { None }
+}
+
+/// The area for `origin`, taken out of the store (an empty one if it has none).
+pub fn take(s: &mut Store, origin: &[u8]) -> Area
+    ensures { result.used ≤ types.QUOTA }
+{
+    let mut found: Option<usize> = None;
+    for i in 0..s.areas.len() {
+        if s.areas[i].origin.as_slice() == origin {
+            found = Some(i);
+        }
+    }
+    if let Some(i) = found {
+        if i < s.areas.len() {
+            let a = s.areas.remove(i);
+            if a.used <= QUOTA {
+                return a;
+            }
+        }
+    }
+    Area { origin: origin.to_vec(), items: Vec::new(), used: 0 }
+}
+
+/// Puts an area back, as the one used last.
+pub fn put(s: &mut Store, a: Area) {
+    if s.areas.len() >= MAX_AREAS && s.areas.len() > 0 {
+        let _ = s.areas.remove(0);
+    }
+    s.areas.push(a);
+}
+
+/// Where `key` is in the area's items.
+pub fn index(a: &Area, key: &[u8]) -> Option<usize> {
+    for i in 0..a.items.len() {
+        if a.items[i].key.as_slice() == key {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn length(a: &Area) -> usize {
+    a.items.len()
+}
+
+/// The `n`th key.
+pub fn key(a: &Area, n: usize) -> Option<Vec<u8>> {
+    if n < a.items.len() { Some(a.items[n].key.clone()) } else { None }
+}
+
+pub fn get(a: &Area, key: &[u8]) -> Option<Vec<u8>> {
+    match index(a, key) {
+        Some(i) => if i < a.items.len() { Some(a.items[i].value.clone()) } else { None },
+        None => None,
+    }
+}
+
+/// Sets `key` to `value`, unless that would take the area past its quota. Says whether it did.
+pub fn set(a: &mut Area, key: &[u8], value: &[u8]) -> bool
+    requires { a.old.used ≤ types.QUOTA }
+    ensures { a.new.used ≤ types.QUOTA }
+{
+    let size = key.len().saturating_add(value.len());
+    match index(a, key) {
+        Some(i) => {
+            if i >= a.items.len() {
+                return false;
+            }
+            let old = a.items[i].key.len().saturating_add(a.items[i].value.len());
+            let used = a.used.saturating_sub(old).saturating_add(size);
+            if used > QUOTA {
+                return false;
+            }
+            a.items[i].value = value.to_vec();
+            a.used = used;
+            true
+        }
+        None => {
+            let used = a.used.saturating_add(size);
+            if used > QUOTA {
+                return false;
+            }
+            a.items.push(Item { key: key.to_vec(), value: value.to_vec() });
+            a.used = used;
+            true
+        }
+    }
+}
+
+/// Removes `key`, if the area has it.
+pub fn remove(a: &mut Area, key: &[u8])
+    requires { a.old.used ≤ types.QUOTA }
+    ensures { a.new.used ≤ types.QUOTA }
+{
+    if let Some(i) = index(a, key) {
+        if i < a.items.len() {
+            let it = a.items.remove(i);
+            a.used = a.used.saturating_sub(it.key.len().saturating_add(it.value.len()));
+        }
+    }
+}
+
+pub fn clear(a: &mut Area)
+    ensures { a.new.used ≡ 0 }
+{
+    a.items = Vec::new();
+    a.used = 0;
+}
+
+const HEX: &[u8] = b"0123456789abcdef";
+
+fn hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    for b in bytes {
+        out.push(HEX[(*b >> 4) as usize & 15]);
+        out.push(HEX[(*b & 15) as usize]);
+    }
+}
+
+/// The store as text for a file: a line `ORIGIN TAB KEY TAB VALUE` an item, key and value in
+/// hex digits.
+pub fn to_text(s: &Store) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for a in &s.areas {
+        for it in &a.items {
+            out.extend_from_slice(a.origin.as_slice());
+            out.push(b'\t');
+            hex(&mut out, it.key.as_slice());
+            out.push(b'\t');
+            hex(&mut out, it.value.as_slice());
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+fn digit(c: u8) -> Option<u8>
+    ensures { elim result [ Some d ↦ d < 16 | None ↦ ⊤ ] }
+{
+    if c >= b'0' && c <= b'9' {
+        Some(c - b'0')
+    } else if c >= b'a' && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else {
+        None
+    }
+}
+
+fn unhex(s: &[u8]) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..s.len() / 2 {
+        let (Some(h), Some(l)) = (digit(s[2 * i]), digit(s[2 * i + 1])) else {
+            return None
+        };
+        out.push(h * 16 + l);
+    }
+    Some(out)
+}
+
+/// Reads a store back from `to_text`'s text. Lines that don't read, and items past an origin's
+/// quota, are left out.
+pub fn from_text(text: &[u8]) -> Store {
+    let mut s = new_store();
+    let mut fields: Vec<Vec<u8>> = Vec::new();
+    let mut field: Vec<u8> = Vec::new();
+    for c in text {
+        if *c == b'\t' {
+            fields.push(core::mem::replace(&mut field, Vec::new()));
+        } else if *c == b'\n' {
+            fields.push(core::mem::replace(&mut field, Vec::new()));
+            line(&mut s, &fields);
+            fields = Vec::new();
+        } else {
+            field.push(*c);
+        }
+    }
+    s
+}
+
+fn line(s: &mut Store, fields: &Vec<Vec<u8>>) {
+    if fields.len() != 3 {
+        return;
+    }
+    let (Some(k), Some(v)) = (unhex(fields[1].as_slice()), unhex(fields[2].as_slice())) else {
+        return
+    };
+    let mut a = take(s, fields[0].as_slice());
+    let _ = set(&mut a, k.as_slice(), v.as_slice());
+    put(s, a);
+}

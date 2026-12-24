@@ -3,7 +3,9 @@
 (the page engine on the verified interpreter), and compares what each prints (the scripts'
 console output, then the document in html5lib-tests' tree format) with NAME.expected. A page
 with NAME.actions is driven by it (`jspage --do`: clicks, typing, waiting); one with NAME.url
-is served from that URL, with the pages' folder as the server's files.
+is served from that URL, with the pages' folder as the server's files. One with NAME.storage
+starts with that localStorage file (`jspage --storage`), and the file as the page left it is
+printed after.
 
     python3 tests/run_page_tests.py [--update]
 
@@ -52,9 +54,19 @@ def main():
         url = os.path.join(PAGES, name[:-5] + '.url')
         if os.path.exists(url):
             more += ['--url', open(url).read().strip(), '--root', PAGES + '/']
+        # A page with NAME.storage starts with that localStorage file, and prints the file after.
+        stored = os.path.join(PAGES, name[:-5] + '.storage')
+        tmp = None
+        if os.path.exists(stored):
+            tmp = tempfile.mkdtemp()
+            shutil.copy(stored, os.path.join(tmp, 'storage'))
+            more += ['--storage', os.path.join(tmp, 'storage')]
         p = subprocess.run([JSPAGE, '--tree'] + more + [ENGINE, os.path.join(PAGES, name)], capture_output=True)
         took = time.time() - start
         got = p.stdout + (b'' if not p.stderr else b'--- stderr\n' + p.stderr)
+        if tmp:
+            got += b'--- storage\n' + open(os.path.join(tmp, 'storage'), 'rb').read()
+            shutil.rmtree(tmp)
         expected_path = os.path.join(PAGES, name[:-5] + '.expected')
         if update:
             with open(expected_path, 'wb') as f:

@@ -1,13 +1,17 @@
-//! `jspage [--fuel N] [--url URL] [--root DIR] [--tree] [--do ACTIONS] ENGINE.wasm PAGE.html` parses
+//! `jspage [--fuel N] [--url URL] [--root DIR] [--storage FILE] [--tree] [--do ACTIONS] ENGINE.wasm
+//! PAGE.html` parses
 //! PAGE, runs its scripts in ENGINE (`jsdom/engine/engine.wasm`, QuickJS-ng with the DOM) on the
 //! verified interpreter, then prints what the scripts printed and the document as they left it:
 //! as markup, or with `--tree` in html5lib-tests' tree format. A script's `src` is read as a file,
 //! relative to PAGE's folder, or to DIR if it starts with `/`. The page's URL is URL (`file:///`
-//! plus PAGE's name by default).
+//! plus PAGE's name by default). With `--storage`, `localStorage` is FILE's (the `storage`
+//! crate's text), and FILE is written again at the end.
 //!
 //! The clock is virtual. After the load events, the ACTIONS file's lines happen, in order:
-//! `click SELECTOR`, `type SELECTOR TEXT` (the selector is one word), `wait MS` (the timers due
-//! meanwhile run), and `show` (prints the document as it is). Then the timers run for up to a
+//! `click SELECTOR`, `type SELECTOR TEXT` (the pager's typing: a whole value; the selector is one
+//! word), `edit SELECTOR VALUE` (the window's typing: the value after one key), `enter SELECTOR`
+//! (the Enter key), `wait MS` (the timers due meanwhile run), and `show` (prints the document as
+//! it is). Then the timers run for up to a
 //! minute more. Requests the scripts make to the page's own origin are answered from files (PAGE's
 //! folder for a `file:` page, DIR otherwise); each is printed as `request: METHOD URL`, and each
 //! page the scripts go to as `navigate: METHOD URL`.
@@ -31,6 +35,7 @@ fn main() -> u8 {
     let mut fuel: u64 = 20_000_000_000;
     let mut url: Option<Vec<u8>> = None;
     let mut tree = false;
+    let mut storage_file: Option<Vec<u8>> = None;
     let mut root: Vec<u8> = b"./".to_vec();
     let mut paths: Vec<Vec<u8>> = Vec::new();
     let mut actions: Option<Vec<u8>> = None;
@@ -53,6 +58,10 @@ fn main() -> u8 {
                 root = d.to_vec();
                 root.push(b'/');
             }
+        } else if a == b"--storage" {
+            if let Some(d) = arguments.next_bytes() {
+                storage_file = Some(d.to_vec());
+            }
         } else if a == b"--tree" {
             tree = true;
         } else if a == b"--do" {
@@ -64,7 +73,7 @@ fn main() -> u8 {
         }
     }
     if paths.len() != 2 {
-        complain(b"jspage: usage: jspage [--fuel N] [--url URL] [--root DIR] [--tree] [--do ACTIONS] ENGINE.wasm PAGE.html");
+        complain(b"jspage: usage: jspage [--fuel N] [--url URL] [--root DIR] [--storage FILE] [--tree] [--do ACTIONS] ENGINE.wasm PAGE.html");
         return 126;
     }
     let Some(engine) = read(paths[0].as_slice()) else {
@@ -86,6 +95,19 @@ fn main() -> u8 {
     let input = tokenizer::normalize_newlines(source.as_slice());
     let parsed = html::parse(input.as_slice());
     let mut page = jsdom::new_page(parsed.dom);
+    // localStorage from the storage file, the page's origin's area lent to it while it runs.
+    let mut store = match &storage_file {
+        Some(p) => match read(p.as_slice()) {
+            Some(text) => storage::from_text(text.as_slice()),
+            None => storage::new_store(),
+        },
+        None => storage::new_store(),
+    };
+    if storage_file.is_some() {
+        if let Some(origin) = storage::origin_key(page_url.as_slice()) {
+            page.local = Some(storage::take(&mut store, origin.as_slice()));
+        }
+    }
     let folder = folder_of(paths[1].as_slice());
     let mut sources: Vec<(usize, Vec<u8>)> = Vec::new();
     for s in jsdom::scripts(&page.dom).as_slice() {
@@ -122,15 +144,23 @@ fn main() -> u8 {
     left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
     for line in lines(script.as_slice()).as_slice() {
         let (word, rest) = word_of(line.as_slice());
-        if word == b"click" || word == b"type" {
-            let (selector, text) = if word == b"click" { (rest, &b""[..]) } else { word_of(rest) };
+        if word == b"click" || word == b"type" || word == b"edit" || word == b"enter" {
+            let (selector, text) = if word == b"click" || word == b"enter" { (rest, &b""[..]) } else { word_of(rest) };
             let found = match jsdom::query(&s.page.dom, 0, selector, false) {
                 Some(list) => if list.len() > 0 { Some(list[0]) } else { None },
                 None => None,
             };
             match found {
                 Some(n) => {
-                    let kind = if word == b"click" { jsdom::CLICK } else { jsdom::INPUT };
+                    let kind = if word == b"click" {
+                        jsdom::CLICK
+                    } else if word == b"edit" {
+                        jsdom::EDIT
+                    } else if word == b"enter" {
+                        jsdom::ENTER
+                    } else {
+                        jsdom::INPUT
+                    };
                     jsdom::push_event(&mut s.page, kind, n, text.to_vec());
                     let now = s.clock;
                     left = jsdom::settle(&mut s, now, left);
@@ -173,6 +203,14 @@ fn main() -> u8 {
     jsdom::close(&mut s, left);
     print_output(&mut s);
     let _ = std::io::stdout().write_all(document(&s.page.dom, tree).as_slice());
+    if let Some(path) = &storage_file {
+        if let Some(a) = s.page.local.take() {
+            storage::put(&mut store, a);
+        }
+        if fs::write(RefPath::new(RefOsStr::from_bytes(path.as_slice())), storage::to_text(&store).as_slice()).is_err() {
+            complain(b"jspage: can't write the storage file");
+        }
+    }
     let r = if s.how == jsdom::BUSY { wasi::ran(OUT_OF_FUEL, 0, b"") } else { s.ran };
     if r.how == EXITED {
         return 0;

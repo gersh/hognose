@@ -5,6 +5,15 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`localStorage` that lasts.** Items are kept for each origin in the browser, and in a file
+  with `--storage FILE` (`browse`, `gui`). A page sees only its own origin's; the new `storage`
+  crate is proved total and to keep each origin within its 5 MB quota, past which `setItem`
+  throws `QuotaExceededError`. Items are also the object's properties. WPT `webstorage`: 48.1%,
+  now 97.1%.
+- **Keys and focus.** A key typed in the window fires `keydown`, `keypress`, `beforeinput`,
+  `input` and `keyup`, and a listener can refuse it; clicks move the focus with `focus`, `blur`,
+  `focusin` and `focusout`; `tabIndex`, `PointerEvent`, and `pointerdown` and `mousedown` before
+  a click.
 - **The History API.** `pushState`, `replaceState`, `back`, `forward` and `go` with `popstate`
   and `hashchange`, and `location` following the entry; `structuredClone` copies cycles, dates,
   maps and sets, and refuses functions. WPT's history-interface tests: 23%, now 57%.

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds engine.wasm: QuickJS-ng with the DOM prelude (dom.js, with fetch.js and history.js), for
-# wasm32-wasip1.
+# Builds engine.wasm for wasm32-wasip1: QuickJS-ng with the DOM prelude (dom.js, with
+# fetch.js, history.js, input.js and storage.js put in).
 #
 #     jsdom/engine/build.sh QUICKJS SYSROOT RESOURCE_DIR
 #
