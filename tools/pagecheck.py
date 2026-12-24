@@ -158,6 +158,8 @@ def main():
     ap.add_argument('-n', type=int, default=20, help='how many differing elements to list')
     ap.add_argument('--inspect', type=int, default=3, help='how many to inspect')
     ap.add_argument('--png', help='a folder for ours.png, chromium.png and compare.png')
+    ap.add_argument('--in-order', action='store_true',
+                    help='list the differing elements in document order, not causes first')
     a = ap.parse_args()
     if not os.path.exists(T.BOXDUMP):
         sys.exit('build boxdump first: bazel build -c opt //boxdump')
@@ -190,6 +192,8 @@ def main():
     has_bad_child = {parents[i] for i in bad}
     first = [i for i in bad if i not in has_bad_child]
     rest = [i for i in bad if i in has_bad_child]
+    if a.in_order:
+        first, rest = bad, []
     r = subprocess.run([T.BOXDUMP], input=T.boxdump_input(html, 'labels', ()), capture_output=True, timeout=300)
     labels = r.stdout.decode('utf-8', 'replace').splitlines()
 

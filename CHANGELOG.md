@@ -46,6 +46,10 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **`:has()`**, for relative selectors of one compound (`:has(.x)`, `:has(> img)`,
+  `:has(+ p)`, `:has(~ .x)`). Alt text that breaks under `overflow-wrap: break-word` fills
+  the room beside the broken-image icon, and the rest of a cut word is measured on its own.
+  PyPI went from 7% of its boxes in place to 12%.
 - **The `align` attribute, form-control fonts, fixed-width cells.** `<table align=center>`
   centres the table, not its text; buttons and inputs don't inherit `bold`; a cell's `width`
   gives way when the table has no room. CPAN went from 74% of its boxes in place to 100%.

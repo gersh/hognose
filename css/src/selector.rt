@@ -75,6 +75,17 @@ pub struct Compound {
     /// `:nth-child(An+B of S)` (last 0) and `:nth-last-child(An+B of S)` (last 1): A, B, from
     /// the end, and S's alternatives.
     pub nth_of: Vec<(i64, i64, bool, Vec<Vec<Simple>>)>,
+    /// `:has()`s, each a list of alternative relative selectors (`has.rt`).
+    pub has: Vec<Vec<crate::has::Relative>>,
+}
+
+/// A compound selector without `:has()`, as the relative selectors in `:has()` are.
+#[derive(Clone, Drop)]
+pub struct Plain {
+    pub simples: Vec<Simple>,
+    pub not: Vec<Vec<Vec<Simple>>>,
+    pub is: Vec<Vec<Vec<Simple>>>,
+    pub nth_of: Vec<(i64, i64, bool, Vec<Vec<Simple>>)>,
 }
 
 #[derive(Clone, Copy, Drop, PartialEq)]
@@ -158,7 +169,7 @@ fn is_ws(t: &Tok) -> bool {
     }
 }
 
-fn skip_ws(t: &[Tok], i: usize, end: usize) -> usize
+pub fn skip_ws(t: &[Tok], i: usize, end: usize) -> usize
     ensures { i ≤ result }
 {
     let mut j = i;
@@ -168,7 +179,7 @@ fn skip_ws(t: &[Tok], i: usize, end: usize) -> usize
     j
 }
 
-fn delim(t: &[Tok], i: usize, c: u8) -> bool {
+pub fn delim(t: &[Tok], i: usize, c: u8) -> bool {
     if i < t.len() {
         if let Tok::Delim(d) = &t[i] {
             return *d == c;
@@ -178,7 +189,7 @@ fn delim(t: &[Tok], i: usize, c: u8) -> bool {
 }
 
 /// The position just after the `)` that closes the function or parenthesis at `i`, or `end`.
-fn close_paren(t: &[Tok], i: usize, end: usize) -> usize
+pub fn close_paren(t: &[Tok], i: usize, end: usize) -> usize
     ensures { i ≤ result }
 {
     let mut depth: usize = 0;
@@ -364,6 +375,19 @@ fn simple_compound(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &m
     Some(j)
 }
 
+/// Parses a compound selector from `i`, for a relative selector of `:has()`: the compound
+/// (with no `:has()` in it, which is invalid there), where it ends, and its packed
+/// specificity.
+pub fn relative_compound(t: &[Tok], i: usize, end: usize) -> Option<(Plain, usize, usize)> {
+    let mut n = Counts { a: 0, b: 0, c: 0 };
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let (c, k) = plain(t, i, end, &mut n, &mut spans)?;
+    if spans.len() > 0 {
+        return None;
+    }
+    Some((Plain { simples: c.simples, not: c.not, is: c.is, nth_of: c.nth_of }, k, pack(n)))
+}
+
 /// Parses an optional type or universal selector at `i`.
 fn type_selector(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
     if i >= end || i >= t.len() {
@@ -484,9 +508,23 @@ fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts
     }
 }
 
-/// Parses a compound selector from `i`, with `:not()`, `:is()` and `:where()`.
+/// Parses a compound selector from `i`, with `:not()`, `:is()`, `:where()` and `:has()`.
 fn compound(t: &[Tok], i: usize, end: usize, n: &mut Counts) -> Option<(Compound, usize)> {
-    let mut c = Compound { simples: Vec::new(), not: Vec::new(), is: Vec::new(), nth_of: Vec::new() };
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let (mut c, j) = plain(t, i, end, n, &mut spans)?;
+    for &(from, to) in spans.as_slice() {
+        let mut rel = Vec::new();
+        let s = crate::has::relatives(t, from, to, &mut rel)?;
+        add_packed(n, s);
+        c.has.push(rel);
+    }
+    Some((c, j))
+}
+
+/// Parses a compound selector from `i`, with `:not()`, `:is()` and `:where()`; a `:has()`'s
+/// argument is left in `spans` (from, to), for `compound`.
+fn plain(t: &[Tok], i: usize, end: usize, n: &mut Counts, spans: &mut Vec<(usize, usize)>) -> Option<(Compound, usize)> {
+    let mut c = Compound { simples: Vec::new(), not: Vec::new(), is: Vec::new(), nth_of: Vec::new(), has: Vec::new() };
     let mut j = type_selector(t, i, end, &mut c.simples, n)?;
     while j < end && j < t.len() {
         let before = j;
@@ -516,6 +554,7 @@ fn compound(t: &[Tok], i: usize, end: usize, n: &mut Counts) -> Option<(Compound
                             alternatives(t, k + 1, last, true, &mut alts)?;
                             c.is.push(alts);
                         }
+                        b"has" => spans.push((k + 1, last)),
                         b"nth-child" | b"nth-last-child" if of_at(t, k + 1, last).is_some() => {
                             let o = of_at(t, k + 1, last).unwrap_or(k + 1);
                             let (a, b) = an_b(t, k + 1, o)?;
@@ -1043,7 +1082,7 @@ fn matches_simple(dom: &Dom, tree: &Tree, s: &Simple, e: usize) -> bool {
     }
 }
 
-fn matches_all(dom: &Dom, tree: &Tree, simples: &[Simple], e: usize) -> bool {
+pub fn matches_all(dom: &Dom, tree: &Tree, simples: &[Simple], e: usize) -> bool {
     for s in simples {
         if !matches_simple(dom, tree, s, e) {
             return false;
@@ -1063,20 +1102,37 @@ fn matches_any(dom: &Dom, tree: &Tree, alts: &[Vec<Simple>], e: usize) -> bool {
 
 /// Whether element `e` matches compound `c`.
 pub fn matches_compound(dom: &Dom, tree: &Tree, c: &Compound, e: usize) -> bool {
-    if !is_element(dom, e) || !matches_all(dom, tree, c.simples.as_slice(), e) {
+    if !matches_fields(dom, tree, c.simples.as_slice(), c.not.as_slice(), c.is.as_slice(), c.nth_of.as_slice(), e) {
         return false;
     }
-    for alts in c.not.as_slice() {
+    for rel in c.has.as_slice() {
+        if !crate::has::matches(dom, tree, rel.as_slice(), e) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether element `e` matches compound `p`.
+pub fn matches_plain(dom: &Dom, tree: &Tree, p: &Plain, e: usize) -> bool {
+    matches_fields(dom, tree, p.simples.as_slice(), p.not.as_slice(), p.is.as_slice(), p.nth_of.as_slice(), e)
+}
+
+fn matches_fields(dom: &Dom, tree: &Tree, simples: &[Simple], not: &[Vec<Vec<Simple>>], is: &[Vec<Vec<Simple>>], nth_of: &[(i64, i64, bool, Vec<Vec<Simple>>)], e: usize) -> bool {
+    if !is_element(dom, e) || !matches_all(dom, tree, simples, e) {
+        return false;
+    }
+    for alts in not {
         if matches_any(dom, tree, alts.as_slice(), e) {
             return false;
         }
     }
-    for alts in c.is.as_slice() {
+    for alts in is {
         if !matches_any(dom, tree, alts.as_slice(), e) {
             return false;
         }
     }
-    for (a, b, last, alts) in c.nth_of.as_slice() {
+    for (a, b, last, alts) in nth_of {
         let alts = alts.as_slice();
         if !matches_any(dom, tree, alts, e) {
             return false;

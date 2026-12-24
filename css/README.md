@@ -194,8 +194,12 @@ selector, and termination is plain loop counting.
   - `:nth-child()`, `:nth-last-child()`, `:nth-of-type()` and `:nth-last-of-type()` take
     `An+B`, `odd` and `even`; the first two also `An+B of S`, with S a list of compound
     selectors. A and B are kept within 10^9.
-  - Not supported: `:has()`, `:lang()`, `:dir()`, and namespaces. Any of these makes the
-    selector invalid, which drops the rule.
+  - `:has()` (`has.rt`) with relative selectors of one compound each (`:not()` and `:is()` in
+    it too): `:has(.x)`, `:has(> img)`, `:has(+ p)`, `:has(~ .x)`, and lists of them. A
+    longer relative selector (`:has(.a .b)`) or a `:has()` inside one makes the selector
+    invalid, as does any other invalid argument (`:has()` isn't forgiving).
+  - Not supported: `:lang()`, `:dir()`, and namespaces. Any of these makes the selector
+    invalid, which drops the rule.
   - `:is()`, `:where()` and `:not()` take compound selectors, except that a selector that
     begins with `:is()` or `:where()` may have complex ones in it (`:is(main h1, main h2):first-child`,
     as CSS nesting and Tailwind write it): it becomes one selector per alternative, with the

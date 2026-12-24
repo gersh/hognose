@@ -1,0 +1,141 @@
+//! `:has()` (Selectors 4 §4.5): an element matches when one of the relative selectors in it
+//! matches from the element. Each relative selector here is one compound (`:not()` and `:is()`
+//! in it too, but not another `:has()`)
+//! with an optional leading combinator: `:has(.x)` (a descendant), `:has(> img)` (a child),
+//! `:has(+ x)` (the next sibling) and `:has(~ x)` (a later sibling). A longer one, such as
+//! `:has(> a img)`, makes the whole selector invalid, as `:has()` isn't forgiving.
+
+use crate::selector::{Comb, Plain, Tree, close_paren, delim, matches_plain, relative_compound, skip_ws};
+use crate::syntax::{Tok, add};
+use html::Dom;
+
+/// One relative selector: how it starts from the element, and the compound it ends in.
+#[derive(Clone, Drop)]
+pub struct Relative {
+    pub comb: Comb,
+    pub compound: Plain,
+}
+
+/// Parses the relative selectors of `:has()` in `t[from..to]`, separated by commas, into
+/// `out`: the packed specificity of the most specific, or None if one is invalid.
+pub fn relatives(t: &[Tok], from: usize, to: usize, out: &mut Vec<Relative>) -> Option<usize> {
+    let end = if to < t.len() { to } else { t.len() };
+    let mut best: usize = 0;
+    let mut i = from;
+    let mut budget = end;
+    while i < end && budget > 0 {
+        budget -= 1;
+        // One relative selector runs to the next top-level comma.
+        let mut j = i;
+        while j < end {
+            match &t[j] {
+                Tok::Comma => break,
+                Tok::Function(_) | Tok::OpenParen => {
+                    let c = close_paren(t, j, end);
+                    j = if c > j { c } else { j + 1 };
+                }
+                _ => j += 1,
+            }
+        }
+        let stop = if j < end { j } else { end };
+        let mut start = skip_ws(t, i, stop);
+        let comb = if delim(t, start, b'>') {
+            Comb::Child
+        } else if delim(t, start, b'+') {
+            Comb::Next
+        } else if delim(t, start, b'~') {
+            Comb::Subsequent
+        } else {
+            Comb::Descendant
+        };
+        if comb != Comb::Descendant {
+            start = skip_ws(t, add(start, 1), stop);
+        }
+        let (compound, k, s) = relative_compound(t, start, stop)?;
+        if k <= start || skip_ws(t, k, stop) < stop {
+            return None;
+        }
+        if s > best {
+            best = s;
+        }
+        out.push(Relative { comb, compound });
+        if j >= end {
+            break;
+        }
+        i = j + 1;
+    }
+    if out.len() == 0 {
+        return None;
+    }
+    Some(best)
+}
+
+/// Whether element `e` has an element that one of `alts` matches from it.
+pub fn matches(dom: &Dom, tree: &Tree, alts: &[Relative], e: usize) -> bool {
+    for r in alts {
+        let found = match r.comb {
+            Comb::Descendant => descendant(dom, tree, &r.compound, e, false),
+            Comb::Child => descendant(dom, tree, &r.compound, e, true),
+            Comb::Next => match tree.next.get(e) {
+                Some(Some(s)) => matches_plain(dom, tree, &r.compound, *s),
+                _ => false,
+            },
+            Comb::Subsequent => later(dom, tree, &r.compound, e),
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an element below `e` (only its children, if `children`) matches `c`.
+fn descendant(dom: &Dom, tree: &Tree, c: &Plain, e: usize, children: bool) -> bool {
+    let mut stack: Vec<usize> = Vec::new();
+    for &c in dom.children(e) {
+        stack.push(c);
+    }
+    let mut budget = dom.len();
+    while budget > 0 {
+        budget -= 1;
+        let Some(n) = stack.pop() else {
+            return false
+        };
+        if crate::selector::is_element(dom, n) {
+            if matches_plain(dom, tree, c, n) {
+                return true;
+            }
+            if !children {
+                for &c in dom.children(n) {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a sibling element after `e` matches `c`.
+fn later(dom: &Dom, tree: &Tree, c: &Plain, e: usize) -> bool {
+    let mut cur = match tree.next.get(e) {
+        Some(x) => *x,
+        None => None,
+    };
+    let mut budget = dom.len();
+    while budget > 0 {
+        budget -= 1;
+        match cur {
+            Some(s) => {
+                if matches_plain(dom, tree, c, s) {
+                    return true;
+                }
+                cur = match tree.next.get(s) {
+                    Some(x) => *x,
+                    None => None,
+                };
+            }
+            None => return false,
+        }
+    }
+    false
+}
