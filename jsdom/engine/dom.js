@@ -21,7 +21,7 @@
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
     CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
-    CONTROL = 41, LAST = 42, COOKIE = 43;
+    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -293,7 +293,7 @@
   function connected(n) {
     if (!running || typeOf(n) !== 1) return;
     if (rootOf(n) !== 0) return;
-    if (loaded) frameLoaded(n);
+    frameLoaded(n);
     const scripts = local(n) === 'script' && dom(NS, n) === 0 ? [n] : (doml(QUERY, n, 1, 0, 'script') || []);
     for (const s of scripts) {
       const w = wrap(s), st = state(w);
@@ -644,6 +644,12 @@
     const es = state(event);
     es.currentTarget = t;
     const ts = state(t);
+    // An element's handler content attribute (`onload="..."` from the parser, say) listens
+    // from the first event it could answer.
+    if (!(ts.handlers && ts.handlers[es.type]) && HANDLER_SET.has(es.type)) {
+      const n = id(t);
+      if (n >= 0 && typeOf(n) === 1 && doms(GET_ATTR, n, 0, 0, 'on' + es.type) !== null) handlerFor(t, es.type);
+    }
     const ls = (ts.listeners || []).slice();
     for (const l of ls) {
       if (l.removed || l.type !== es.type) continue;
@@ -666,6 +672,7 @@
     'pointerdown', 'pointerup', 'pointermove', 'touchstart', 'touchend', 'touchmove', 'animationend',
     'transitionend', 'focusin', 'focusout', 'beforeunload', 'unload', 'hashchange', 'popstate', 'message',
     'readystatechange', 'DOMContentLoaded', 'visibilitychange'];
+  const HANDLER_SET = new Set(HANDLERS);
   function handlerFor(t, type) {
     const s = state(t);
     s.handlers = s.handlers || {};
@@ -1247,6 +1254,8 @@
     attributeChanged(n, name);
   }
   function attributeChanged(n, name) {
+    // A connected frame given a new `src` loads it.
+    if (name === 'src' && running && rootOf(n) === 0 && dom(NS, n) === 0 && ['iframe', 'frame'].includes(local(n))) loadFrame(n);
     const w = wrappers[n];
     if (!w) return;
     const s = state(w);
@@ -1709,7 +1718,8 @@
     text: { get() { return this.textContent; }, set(v) { this.textContent = v; }, configurable: true },
     relList: { get() { const s = state(this); return s.relList || (s.relList = tokenList(id(this), 'rel')); }, configurable: true },
   });
-  // An iframe holds an empty HTML document: there is no loading of other pages into frames.
+  // An iframe holds an empty HTML document until the document of its `src` comes, when that is
+  // on the page's own origin (`loadFrame`); its scripts don't run.
   function frameDocument(f) {
     if (rootOf(id(f)) !== 0) return null;
     const s = state(f);
@@ -1718,18 +1728,63 @@
       const html = dom(CREATE_ELEMENT, 0, 0, 0, 'html'), head = dom(CREATE_ELEMENT, 0, 0, 0, 'head'), body = dom(CREATE_ELEMENT, 0, 0, 0, 'body');
       dom(INSERT, d, html, -1); dom(INSERT, html, head, -1); dom(INSERT, html, body, -1);
       changed();
-      s.doc = wrap(d);
-      Object.setPrototypeOf(s.doc, HTMLDocument.prototype);
-      const w = Object.create(global);
-      Object.defineProperties(w, {
-        document: { value: s.doc }, window: { get() { return w; } }, self: { get() { return w; } },
-        parent: { value: global }, top: { value: global }, frameElement: { value: f },
-        location: { value: { href: 'about:blank', toString() { return 'about:blank'; } } },
-      });
-      s.win = w;
-      state(s.doc).win = w;
+      frameWindow(f, d, 'about:blank', 'UTF-8');
     }
     return s.doc;
+  }
+  function frameWindow(f, d, url, charset) {
+    const s = state(f);
+    s.doc = wrap(d);
+    Object.setPrototypeOf(s.doc, HTMLDocument.prototype);
+    const w = Object.create(global);
+    Object.defineProperties(w, {
+      document: { value: s.doc }, window: { get() { return w; } }, self: { get() { return w; } },
+      parent: { value: global }, top: { value: global }, frameElement: { value: f },
+      location: { value: { href: url, toString() { return url; } } },
+    });
+    s.win = w;
+    Object.assign(state(s.doc), { win: w, url, charset });
+  }
+  // Asks for the document of frame `f`'s `src`, if it is on the page's origin; says whether it
+  // will come. When it comes, it is decoded as the host finds (`DECODE`), and parsed into the
+  // frame, and the frame fires load.
+  function loadFrame(f) {
+    const u = frameURL(f);
+    if (u === null) return false;
+    const w = wrap(f);
+    // With the browser's requests all taken, it waits for one to be answered.
+    if (!askFrame(f, u) && !waitingFrames.includes(f)) waitingFrames.push(f);
+    state(w).asked = true;
+    state(w).loading = true;
+    return true;
+  }
+  const waitingFrames = [];
+  function frameURL(f) {
+    const src = doms(GET_ATTR, f, 0, 0, 'src');
+    if (src === null || src === '') return null;
+    const u = resolveURL(src, document.baseURI || pageURL);
+    return u === null || !sameOrigin(u, pageURL) ? null : u;
+  }
+  function askFrame(f, u) {
+    const w = wrap(f);
+    // The fragment stays here: it isn't sent.
+    return request('GET', u.replace(/#.*$/, ''), '', '', (status, type, url) => {
+      const t = doms(DECODE);
+      const i = t.indexOf('\0');
+      state(w).loading = false;
+      // A frame that waited for room asks now.
+      while (waitingFrames.length && askFrame(waitingFrames[0], frameURL(waitingFrames[0]) || 'about:blank')) waitingFrames.shift();
+      if (rootOf(f) !== 0) return;
+      if (status >= 200 && status < 300) {
+        const d = dom(PARSE_DOCUMENT, 0, 0, 0, t.slice(i + 1));
+        changed();
+        frameWindow(w, d, u, t.slice(0, i));
+      }
+      dispatch(w, new Event('load'));
+    });
+  }
+  function sameOrigin(a, b) {
+    try { const x = new URL(a), y = new URL(b); return x.origin === y.origin && x.origin !== 'null'; } catch (e) { return false; }
   }
   for (const name of ['HTMLIFrameElement', 'HTMLFrameElement', 'HTMLObjectElement']) {
     Object.defineProperties(classes[name].prototype, {
@@ -1741,6 +1796,7 @@
     for (const f of [n].concat(descendantsAll(n))) {
       if (isElement(f) && dom(NS, f) === 0 && ['iframe', 'frame'].includes(local(f))) {
         const w = wrap(f);
+        if (loadFrame(f) || !loaded) continue;
         setTimer(() => { if (rootOf(f) === 0) dispatch(w, new Event('load')); }, 0, [], false);
       }
     }
@@ -1914,7 +1970,7 @@
       return w;
     }
     get implementation() { const s = state(this); return s.impl || (s.impl = makeImplementation(id(this))); }
-    get URL() { return id(this) === 0 ? pageURL : 'about:blank'; }
+    get URL() { return id(this) === 0 ? pageURL : state(this).url || 'about:blank'; }
     get documentURI() { return this.URL; }
     get baseURI() {
       const b = id(this) === 0 ? this.querySelector('base[href]') : null;
@@ -1922,9 +1978,9 @@
       return this.URL;
     }
     get compatMode() { return 'CSS1Compat'; }
-    get characterSet() { return 'UTF-8'; }
-    get charset() { return 'UTF-8'; }
-    get inputEncoding() { return 'UTF-8'; }
+    get characterSet() { return state(this).charset || 'UTF-8'; }
+    get charset() { return this.characterSet; }
+    get inputEncoding() { return this.characterSet; }
     get contentType() { return state(this).contentType || 'text/html'; }
     get doctype() { return wrap(kids(id(this)).find((k) => typeOf(k) === 10)); }
     get documentElement() { return wrap(kids(id(this)).find(isElement)); }
@@ -2242,7 +2298,9 @@
   // ---- URLs, through the browser's URL parser ----------------------------------------------
 
   function resolveURL(s, base) {
-    const r = doms(PARSE_URL, 0, 0, 0, String(s), base === undefined || base === null ? undefined : '\0' + String(base));
+    // With no base, c is -1: the host splits the string at c, where a base follows.
+    const none = base === undefined || base === null;
+    const r = doms(PARSE_URL, 0, 0, none ? -1 : 0, String(s), none ? undefined : '\0' + String(base));
     return r;
   }
   const SPECIAL = { 'ftp:': '21', 'file:': '', 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443' };
@@ -2905,7 +2963,12 @@
     readyState = 'interactive';
     dispatch(document, new Event('readystatechange'));
     dispatch(document, new Event('DOMContentLoaded', { bubbles: true }));
-    for (const f of descendants(0, 'iframe, frame')) dispatch(wrap(f), new Event('load'));
+    // A frame the parser made loads its document now; the rest fire load.
+    for (const f of descendants(0, 'iframe, frame')) {
+      const w = wrap(f);
+      if (state(w).loading || (state(w).asked === undefined && loadFrame(f))) continue;
+      dispatch(w, new Event('load'));
+    }
     loaded = true;
     readyState = 'complete';
     dispatch(document, new Event('readystatechange'));

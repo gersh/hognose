@@ -24,12 +24,38 @@ REPORT = '''add_completion_callback(function (tests, status) {
 STATUS = ['PASS', 'FAIL', 'TIMEOUT', 'NOTRUN', 'PRECONDITION_FAILED']
 
 
+def handled(wpt):
+    """The documents wptserve's Python handlers in dom/nodes would answer, as files named with
+    their queries (which `jspage` serves first): `encoding.py?label=L` for each label that the
+    character-set tests ask for."""
+    import html
+    nodes = os.path.join(wpt, 'dom', 'nodes')
+    labels = set()
+    for f in os.listdir(nodes):
+        if f.startswith('Document-characterSet-normalization'):
+            src = open(os.path.join(nodes, f), encoding='utf-8').read()
+            m = src[src.find('var encodingMap'):]
+            labels |= set(re.findall(r'^\s*"([^"\n]*)",?\s*$', m[:m.find('};')], re.M))
+    for l in sorted(labels):
+        yield 'encoding.py?label=' + l, ('<!doctype html><meta charset="%s">' % html.escape(l)).encode()
+
+
 def make_root(wpt):
     root = tempfile.mkdtemp(prefix='wptroot')
     os.mkdir(os.path.join(root, 'resources'))
     for d in os.listdir(wpt):
-        if d not in ('resources',) and not d.startswith('.'):
+        if d not in ('resources', 'dom') and not d.startswith('.'):
             os.symlink(os.path.join(wpt, d), os.path.join(root, d))
+    # dom/nodes is copied as links, with what wptserve's handlers would make (`handled`).
+    os.makedirs(os.path.join(root, 'dom', 'nodes'))
+    for d in os.listdir(os.path.join(wpt, 'dom')):
+        if d != 'nodes':
+            os.symlink(os.path.join(wpt, 'dom', d), os.path.join(root, 'dom', d))
+    for f in os.listdir(os.path.join(wpt, 'dom', 'nodes')):
+        os.symlink(os.path.join(wpt, 'dom', 'nodes', f), os.path.join(root, 'dom', 'nodes', f))
+    for name, body in handled(wpt):
+        with open(os.path.join(root, 'dom', 'nodes', name), 'wb') as f:
+            f.write(body)
     for f in os.listdir(os.path.join(wpt, 'resources')):
         if f != 'testharnessreport.js':
             os.symlink(os.path.join(wpt, 'resources', f), os.path.join(root, 'resources', f))

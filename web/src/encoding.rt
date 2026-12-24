@@ -1,15 +1,35 @@
 //! Character encodings (the Encoding Standard): which one a document uses, and its decoding to
 //! UTF-8, which the tokenizer reads.
 //!
-//! Two decoders: UTF-8, which replaces each maximal ill-formed subsequence with U+FFFD as the
-//! standard does, and windows-1252, which the standard also uses for the labels `iso-8859-1`,
-//! `latin1`, `us-ascii` and others. A document in any other encoding (Shift_JIS, GBK, UTF-16 …)
-//! is decoded as UTF-8, so its non-ASCII text shows as replacement characters.
+//! Every encoding and label of the standard is known (`encoding_labels`). The decoders: UTF-8,
+//! which replaces each maximal ill-formed subsequence with U+FFFD as the standard does; the
+//! single-byte encodings, from their indexes (`single_byte`: windows-1252, which the labels
+//! `iso-8859-1`, `latin1` and `us-ascii` name too, the other ISO 8859 parts, KOI8, IBM866,
+//! macintosh …); UTF-16BE and UTF-16LE; `replacement`; and `x-user-defined`. A document in one
+//! of the multi-byte East Asian encodings (Shift_JIS, EUC-JP, ISO-2022-JP, GBK, gb18030, Big5,
+//! EUC-KR) is decoded as UTF-8, so its non-ASCII text shows as replacement characters.
 
+use crate::{encoding_labels, single_byte};
+
+/// An encoding, by its number in `encoding_labels`.
 #[derive(Clone, Copy, Drop, PartialEq)]
-pub enum Encoding {
-    Utf8,
-    Windows1252,
+pub struct Encoding {
+    pub number: usize,
+}
+
+/// UTF-8.
+pub fn utf_8() -> Encoding {
+    Encoding { number: encoding_labels::UTF_8 }
+}
+
+/// windows-1252.
+pub fn windows_1252_encoding() -> Encoding {
+    Encoding { number: encoding_labels::WINDOWS_1252 }
+}
+
+/// The name of encoding `e` (as `document.characterSet` gives it).
+pub fn name(e: Encoding) -> Vec<u8> {
+    encoding_labels::name(e.number)
 }
 
 fn lower(c: u8) -> u8 {
@@ -28,7 +48,7 @@ fn lowercase(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The encoding a label names (§4.2), for the two this decoder knows; `None` for any other.
+/// The encoding a label names (§4.2); `None` for a label of none.
 pub fn from_label(label: &[u8]) -> Option<Encoding> {
     let mut start: usize = 0;
     while start < label.len() && is_space(label[start]) {
@@ -42,14 +62,9 @@ pub fn from_label(label: &[u8]) -> Option<Encoding> {
         return None;
     }
     let l = lowercase(&label[start..end]);
-    match l.as_slice() {
-        b"unicode-1-1-utf-8" | b"unicode11utf8" | b"unicode20utf8" | b"utf-8" | b"utf8" | b"x-unicode20utf8" => {
-            Some(Encoding::Utf8)
-        }
-        b"ansi_x3.4-1968" | b"ascii" | b"cp1252" | b"cp819" | b"csisolatin1" | b"ibm819" | b"iso-8859-1"
-        | b"iso-ir-100" | b"iso8859-1" | b"iso88591" | b"iso_8859-1" | b"iso_8859-1:1987" | b"l1" | b"latin1"
-        | b"us-ascii" | b"windows-1252" | b"x-cp1252" => Some(Encoding::Windows1252),
-        _ => None,
+    match encoding_labels::of_label(l.as_slice()) {
+        Some(k) => Some(Encoding { number: k }),
+        None => None,
     }
 }
 
@@ -108,11 +123,16 @@ pub fn prescan(doc: &[u8]) -> Option<Encoding> {
             in_meta = false;
         } else if in_meta && s.len() - i >= 8 && &s[i..i + 8] == b"charset=" {
             let v = value_at(s, i + 8);
-            // A `<meta>` that says UTF-16 means UTF-8 (§13.2.3.2).
-            if v.as_slice() == b"utf-16" || v.as_slice() == b"utf-16le" || v.as_slice() == b"utf-16be" {
-                return Some(Encoding::Utf8);
-            }
             if let Some(e) = from_label(v.as_slice()) {
+                // A `<meta>` that says UTF-16 means UTF-8, and one that says x-user-defined
+                // means windows-1252 (§13.2.3.2).
+                let k = e.number;
+                if k == encoding_labels::UTF_16BE || k == encoding_labels::UTF_16LE {
+                    return Some(utf_8());
+                }
+                if k == encoding_labels::X_USER_DEFINED {
+                    return Some(windows_1252_encoding());
+                }
                 return Some(e);
             }
         }
@@ -197,13 +217,6 @@ pub fn utf8(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The code points of windows-1252's bytes 80–9F (§ index-windows-1252).
-const HIGH: [u16; 32] = [
-    0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152,
-    0x008d, 0x017d, 0x008f, 0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122,
-    0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
-];
-
 fn push_code_point(out: &mut Vec<u8>, c: u32) {
     if c < 0x80 {
         out.push(c as u8);
@@ -214,20 +227,84 @@ fn push_code_point(out: &mut Vec<u8>, c: u32) {
         out.push((0xe0 + c / 4096) as u8);
         out.push((0x80 + (c / 64) % 64) as u8);
         out.push((0x80 + c % 64) as u8);
+    } else if c < 0x110000 {
+        out.push((0xf0 + c / 262144) as u8);
+        out.push((0x80 + (c / 4096) % 64) as u8);
+        out.push((0x80 + (c / 64) % 64) as u8);
+        out.push((0x80 + c % 64) as u8);
     }
+}
+
+const REPLACEMENT_CHARACTER: u32 = 0xfffd;
+
+/// Decodes `s` in single-byte table `t` (§9.1): ASCII as itself, a byte of no code point as
+/// U+FFFD.
+pub fn single(s: &[u8], t: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &c in s {
+        if c < 0x80 {
+            out.push(c);
+        } else {
+            let p = single_byte::code_point(t, c);
+            push_code_point(&mut out, if p == 0 { REPLACEMENT_CHARACTER } else { p });
+        }
+    }
+    out
 }
 
 /// Decodes `s` as windows-1252.
 pub fn windows_1252(s: &[u8]) -> Vec<u8> {
+    match encoding_labels::single_byte(encoding_labels::WINDOWS_1252) {
+        Some(t) => single(s, t),
+        None => utf8(s),
+    }
+}
+
+/// Decodes `s` as UTF-16, big-endian if `big` (§14.2): a lone surrogate, or an odd byte at the
+/// end, as U+FFFD.
+pub fn utf16(s: &[u8], big: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut lead: u32 = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        if i + 1 >= s.len() {
+            out.extend_from_slice(b"\xef\xbf\xbd");
+            break;
+        }
+        let (a, b) = (s[i] as u32, s[i + 1] as u32);
+        let unit = if big { a * 256 + b } else { b * 256 + a };
+        i += 2;
+        if lead != 0 {
+            if unit >= 0xdc00 && unit <= 0xdfff {
+                push_code_point(&mut out, 0x10000 + (lead - 0xd800) * 1024 + (unit - 0xdc00));
+                lead = 0;
+                continue;
+            }
+            out.extend_from_slice(b"\xef\xbf\xbd");
+            lead = 0;
+        }
+        if unit >= 0xd800 && unit <= 0xdbff {
+            lead = unit;
+        } else if unit >= 0xdc00 && unit <= 0xdfff {
+            out.extend_from_slice(b"\xef\xbf\xbd");
+        } else {
+            push_code_point(&mut out, unit);
+        }
+    }
+    if lead != 0 {
+        out.extend_from_slice(b"\xef\xbf\xbd");
+    }
+    out
+}
+
+/// Decodes `s` as x-user-defined (§14.5): bytes 80–FF as U+F780–U+F7FF.
+pub fn user_defined(s: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     for &c in s {
-        if c >= 0x80 && c < 0xa0 {
-            let k = (c - 0x80) as usize;
-            if k < HIGH.len() {
-                push_code_point(&mut out, HIGH[k] as u32);
-            }
+        if c < 0x80 {
+            out.push(c);
         } else {
-            push_code_point(&mut out, c as u32);
+            push_code_point(&mut out, 0xf780 + (c as u32 - 0x80));
         }
     }
     out
@@ -238,7 +315,13 @@ pub fn windows_1252(s: &[u8]) -> Vec<u8> {
 /// UTF-8, else windows-1252.
 pub fn sniff(doc: &[u8], content_type: Option<&[u8]>) -> Encoding {
     if doc.len() >= 3 && doc[0] == 0xef && doc[1] == 0xbb && doc[2] == 0xbf {
-        return Encoding::Utf8;
+        return utf_8();
+    }
+    if doc.len() >= 2 && doc[0] == 0xfe && doc[1] == 0xff {
+        return Encoding { number: encoding_labels::UTF_16BE };
+    }
+    if doc.len() >= 2 && doc[0] == 0xff && doc[1] == 0xfe {
+        return Encoding { number: encoding_labels::UTF_16LE };
     }
     if let Some(ct) = content_type {
         if let Some(label) = charset_param(ct) {
@@ -250,14 +333,40 @@ pub fn sniff(doc: &[u8], content_type: Option<&[u8]>) -> Encoding {
     if let Some(e) = prescan(doc) {
         return e;
     }
-    if is_utf8(doc) { Encoding::Utf8 } else { Encoding::Windows1252 }
+    if is_utf8(doc) { utf_8() } else { windows_1252_encoding() }
 }
 
 /// `doc` as UTF-8, without a byte order mark.
 pub fn decode(doc: &[u8], content_type: Option<&[u8]>) -> Vec<u8> {
-    let body = if doc.len() >= 3 && doc[0] == 0xef && doc[1] == 0xbb && doc[2] == 0xbf { &doc[3..] } else { doc };
-    match sniff(doc, content_type) {
-        Encoding::Utf8 => utf8(body),
-        Encoding::Windows1252 => windows_1252(body),
+    decode_as(doc, sniff(doc, content_type))
+}
+
+/// `doc` decoded in encoding `e`, without a byte order mark.
+pub fn decode_as(doc: &[u8], e: Encoding) -> Vec<u8> {
+    let k = e.number;
+    let bom = if k == encoding_labels::UTF_8 && doc.len() >= 3 && doc[0] == 0xef && doc[1] == 0xbb && doc[2] == 0xbf {
+        3
+    } else if k == encoding_labels::UTF_16BE && doc.len() >= 2 && doc[0] == 0xfe && doc[1] == 0xff {
+        2
+    } else if k == encoding_labels::UTF_16LE && doc.len() >= 2 && doc[0] == 0xff && doc[1] == 0xfe {
+        2
+    } else {
+        0
+    };
+    let body = &doc[bom.min(doc.len())..];
+    if k == encoding_labels::UTF_16BE || k == encoding_labels::UTF_16LE {
+        return utf16(body, k == encoding_labels::UTF_16BE);
+    }
+    if k == encoding_labels::REPLACEMENT {
+        // The whole of it is one error (§14.1).
+        return if body.len() == 0 { Vec::new() } else { b"\xef\xbf\xbd".to_vec() };
+    }
+    if k == encoding_labels::X_USER_DEFINED {
+        return user_defined(body);
+    }
+    match encoding_labels::single_byte(k) {
+        Some(t) => single(body, t),
+        // UTF-8, and the multi-byte encodings this decoder doesn't know.
+        None => utf8(body),
     }
 }

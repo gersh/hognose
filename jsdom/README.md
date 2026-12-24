@@ -101,31 +101,33 @@ and aren't checked in.
 | `todo.html` | clones a `<template>`, `dataset`, a `CustomEvent`, a `MutationObserver` | 0.3 s |
 | `jquery.html` | jQuery 4.1.0: building with `$()`, `.data`, `.css`, `.addClass`, `.trigger('click')` | 0.9 s |
 | `preact.html` | Preact 10.29 with hooks and htm: renders a list, `useEffect` and `setTimeout` update state | 0.4 s |
+| `frame.html` | frames from the parser and from scripts load a KOI8-R document from the page's origin, one on another origin stays blank, `onload` attributes, `new URL()` | 0.2 s |
 
-All four match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
+All five match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
 
 **WPT `dom/nodes`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT` runs each test file through
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
 `.svg` and `.xml` ones are skipped, since there is no XML parser):
 
-- **7,877 of 10,627 subtests pass (74.1%)**, and 116 files pass completely.
-- 231 files report normally. 6 more report a harness timeout, and 1 a harness error.
-- 11 report nothing. Most are crash tests with no subtests, and some need iframes or Shadow DOM.
-- 6 run out of fuel: the `NodeList-static-length-getter-tampered` tests, which loop over a list
-  of thousands of nodes far too often for an interpreter running at about 100× native.
+- **11,623 of 13,937 subtests pass (83.4%)**, and 124 files pass completely. (Before frames
+  loaded their documents it was 7,883 of 10,627: tests that wait for a frame's `load` with its
+  document now report subtests they never reached.)
+- 232 files report normally. 5 more report a harness timeout, and 1 a harness error.
+- 11 report nothing. Most are crash tests with no subtests, and some need Shadow DOM or a
+  frame's own scripts.
+- The 6 `NodeList-static-length-getter-tampered` tests loop over a list of thousands of nodes far
+  too often for an interpreter running at about 100× native: they run out of fuel, or out of
+  the runner's ten minutes.
 
-The subtest total only counts files that reported, so the 17 silent or out-of-fuel files count
+The subtest total only counts files that reported, so the 17 silent or unfinished files count
 for nothing either way.
 
 Where the remaining failures are:
 
 - **Processing-instruction pseudo-attributes** (about 870 subtests): a new, tentative part of the
   DOM standard, not done.
-- **Encodings in frames** (`Document-characterSet-normalization`, about 640): each test loads a
-  frame in one of the Encoding Standard's encodings and reads `characterSet`. Frames are blank,
-  and `characterSet` is always UTF-8.
 - **XML documents loaded into iframes** (about 500 in `Document-createElement` and
-  `Document-createElementNS`): with no XML parser, those frames stay blank.
+  `Document-createElementNS`): with no XML parser, those frames are parsed as HTML.
 - **Attribute namespaces and prefixes** (`case.html`, `attributes.html`, about 230): attributes
   keep only their qualified name.
 - Smaller gaps: `createEvent` for rare interfaces, `Range` editing (`deleteContents` and its
@@ -149,8 +151,13 @@ Where the remaining failures are:
 - **No layout APIs**: `getBoundingClientRect` and friends give zeros, and `getComputedStyle` gives
   the inline style.
 - **No XML parser.** `new Document()`, `createDocument` and `DOMParser` for XML give XML
-  documents that scripts can build, but nothing parses XML text. An `iframe` gets a blank HTML
-  document and fires `load`.
+  documents that scripts can build, but nothing parses XML text.
+- **Frames load documents but don't run them.** An `iframe` or `frame` whose `src` is on the
+  page's origin, when it is connected or its `src` changes, asks the browser for it; the body is
+  decoded by the host as a page is (`DECODE`: `web::encoding`'s sniffing, so `characterSet` is
+  the document's encoding), parsed as HTML (an XML document too), and put in the frame before its
+  `load`. The frame's scripts don't run, and it has no `location` of its own beyond its URL. A
+  frame with no `src`, or one on another origin, keeps a blank document.
 - **Elements in other namespaces** are kept in the `html` crate's `Ns::Other`, with the namespace
   URI and qualified name in the element's name. **Processing instructions** and **CDATA sections**
   are comment and text nodes in the browser's tree, which the prelude marks. Serializing writes them

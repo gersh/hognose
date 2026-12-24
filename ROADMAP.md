@@ -108,7 +108,7 @@ nothing shows until all of it is in.
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
 
 **Scripts are confined.** There are no cross-origin requests (CORS), no `localStorage`,
-History API, canvas or keyboard events, and `dom/nodes` in WPT passes 74%.
+History API, canvas or keyboard events, and `dom/nodes` in WPT passes 83%.
 
 ## The plan
 

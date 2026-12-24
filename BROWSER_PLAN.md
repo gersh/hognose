@@ -126,7 +126,8 @@ tests (html5lib-tests for HTML).
   connection ends. (Since replaced by keep-alive: see `net/README.md`.) Framing still matters: chunked bodies are decoded, `Content-Length` cuts the
   body, and conflicting lengths are an error rather than a guess.
 - **Encoding sniffing, simplified.** BOM, then `charset`, then `<meta>`, then "valid UTF-8 or
-  windows-1252". There are only two decoders. See `web/README.md`.
+  windows-1252". There were only two decoders at first; now every single-byte encoding and
+  UTF-16 are decoded, and the multi-byte East Asian ones are not. See `web/README.md`.
 - **Style sheets in document order.** `css::sheet_sources` lists `<style>` text and
   `<link rel=stylesheet>` hrefs in tree order. `browse` fetches the links (at most 32) and passes
   the sheets to `layout::layout_all`, so a later sheet wins over an earlier one, as in a browser.

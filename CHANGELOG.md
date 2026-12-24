@@ -5,6 +5,14 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Every encoding's name, and most of their decoders.** All 227 labels of the Encoding Standard
+  are known, and documents in any single-byte encoding (the ISO 8859 parts, the windows-125x,
+  KOI8, IBM866, macintosh …) or UTF-16 are decoded, checked against Chromium's decoders. The
+  East Asian multi-byte encodings are still read as UTF-8.
+- **Frames load their documents.** An `iframe` whose `src` is on the page's own origin gets that
+  document, decoded as the browser decodes pages, with its `characterSet` and URL, before its
+  `load`. Its scripts don't run. `onload="..."` on a parsed element now runs, and `new URL()` of
+  one absolute URL no longer loses its first letter.
 - **HTTPS with proofs.** `https:` goes over a TLS 1.3 client written in Rattle (`tls`), with the
   cryptography (`crypto`), certificate validation (`x509`) and the protocol proved against specs
   written from the RFCs. curl and the https helper are gone, from the browsers, the Docker image

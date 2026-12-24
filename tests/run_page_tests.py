@@ -2,7 +2,8 @@
 """Runs the pages in jsdom/tests/pages, which build their content with scripts, through jspage
 (the page engine on the verified interpreter), and compares what each prints (the scripts'
 console output, then the document in html5lib-tests' tree format) with NAME.expected. A page
-with NAME.actions is driven by it (`jspage --do`: clicks, typing, waiting).
+with NAME.actions is driven by it (`jspage --do`: clicks, typing, waiting); one with NAME.url
+is served from that URL, with the pages' folder as the server's files.
 
     python3 tests/run_page_tests.py [--update]
 
@@ -47,6 +48,10 @@ def main():
         start = time.time()
         actions = os.path.join(PAGES, name[:-5] + '.actions')
         more = ['--do', actions] if os.path.exists(actions) else []
+        # A page with NAME.url is at that URL, its folder the server's root.
+        url = os.path.join(PAGES, name[:-5] + '.url')
+        if os.path.exists(url):
+            more += ['--url', open(url).read().strip(), '--root', PAGES + '/']
         p = subprocess.run([JSPAGE, '--tree'] + more + [ENGINE, os.path.join(PAGES, name)], capture_output=True)
         took = time.time() - start
         got = p.stdout + (b'' if not p.stderr else b'--- stderr\n' + p.stderr)

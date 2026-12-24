@@ -58,12 +58,18 @@ overflow, or loop forever, on any input. There are no assumptions.
     the request's URL, keeping the fragment if the target has none.
 - **`encoding`: what a document is in, and its decoding to UTF-8** (Encoding Standard, HTML
   §13.2.3).
-  - The encoding comes from a byte order mark, then `Content-Type`'s `charset`, then a
-    `<meta>` prescan of the first 1024 bytes. Failing those, it is UTF-8 if the bytes are valid
-    UTF-8, and windows-1252 otherwise.
-  - The UTF-8 decoder replaces each maximal ill-formed subsequence with U+FFFD, as the standard
-    does. windows-1252 also covers the labels `iso-8859-1`, `latin1`, `us-ascii` and the rest of
-    that group.
+  - All 40 encodings of the Encoding Standard and their 227 labels are known
+    (`encoding_labels`, which `tools/gen_encodings.py` writes from the standard's data, as the npm
+    packages `text-encoding` and `whatwg-encoding` carry it).
+  - The encoding comes from a byte order mark (UTF-8, UTF-16BE or UTF-16LE), then
+    `Content-Type`'s `charset`, then a `<meta>` prescan of the first 1024 bytes, where a UTF-16
+    label means UTF-8 and x-user-defined means windows-1252. Failing those, it is UTF-8 if the
+    bytes are valid UTF-8, and windows-1252 otherwise. (Chromium takes windows-1252 there.)
+  - Decoders: UTF-8, which replaces each maximal ill-formed subsequence with U+FFFD as the
+    standard does; the 27 single-byte encodings from their indexes (`single_byte`: windows-1252
+    and the rest of the windows-125x, the ISO 8859 parts, KOI8-R and -U, IBM866, macintosh,
+    x-mac-cyrillic, windows-874); UTF-16BE and LE, with surrogate pairs; `replacement`; and
+    x-user-defined.
 
 ## Tests
 
@@ -73,6 +79,7 @@ overflow, or loop forever, on any input. There are no assumptions.
 | WPT `IdnaTestV2.json`, `IdnaTestV2-removed.json` and `toascii.json`, as WPT runs them (`https://INPUT/x`), with `tests/run_idna_tests.py` | **2,782/2,782** |
 | `tests/run_idna_fuzz.py`: random domains of Latin, Hebrew, Arabic, Devanagari, joiners, marks and `xn--` labels, against a reference built from the `idna` package and Python's `unicodedata` and Punycode | **40,000/40,000** over 2 seeds |
 | `tests/run_http_fuzz.py`: generated and mutated responses, `httpdump` against a Python model of the rules above | **12,000/12,000** over 4 seeds |
+| `tests/run_encoding_tests.py`: every label, every byte of every decoded encoding and random bytes, UTF-16 surrogates, and documents' byte order marks, `charset` and `<meta>`, `encdump` against Chromium's `TextDecoder` and `document.characterSet` | **1,159/1,159** |
 | `tests/run_net_tests.py`: `browse` against a loopback server with hand-written raw responses | **34/34** |
 
 WPT generates `IdnaTestV2.json` without its bidi cases (`--exclude-bidi`), so CheckBidi is
@@ -119,8 +126,9 @@ Five planted bugs were refused by the prover (`tests/planted_bugs.py`):
 - Punycode encoding takes time quadratic in a label's distinct code points, as RFC 3492's
   algorithm does: a hostile 20,000-code-point label takes 0.8 s. The proof covers termination,
   not speed, and the URL Standard sets no length limit.
-- No Shift_JIS, GBK, EUC, ISO-8859-2… or UTF-16: such documents decode as
-  UTF-8, so their non-ASCII text shows as U+FFFD.
+- No decoders for the multi-byte East Asian encodings (Shift_JIS, EUC-JP, ISO-2022-JP, GBK,
+  gb18030, Big5, EUC-KR): their names and labels are known, but such documents decode as UTF-8,
+  so their non-ASCII text shows as U+FFFD.
 - No cookies, no authentication, no caching here (cookies are in `cookie`, and compression in
   `gzip`). HTTP/1.0 keep-alive is not asked for.
 - What is proved is safety and termination. Conformance comes from the tests above.
