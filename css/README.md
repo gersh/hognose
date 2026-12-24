@@ -20,7 +20,7 @@ below check that. There are no assumptions: nothing is `assume`d, admitted or tr
 |---|---|
 | `display` | `display` (flex and grid become `block`; inline-flex and inline-grid become `inline-block`) |
 | `visible` | `visibility` |
-| `white_space` | `white-space` |
+| `white_space` | `white-space`, and `text-wrap` and `text-wrap-mode` (`wrap`, `nowrap`; `balance`, `pretty` and `stable` wrap), which `white-space` sets too as its longhand (CSS Text 4 §3); `pre-line` that doesn't wrap stays `pre-line` |
 | `list_style` | `list-style-type`, `list-style` (also `disclosure-closed` and `disclosure-open`) |
 | `inside` | `list-style-position`, `list-style` |
 | `bold` | `font-weight`, `font` (≥ 600, `bold` or `bolder`) |

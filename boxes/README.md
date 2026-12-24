@@ -34,7 +34,8 @@ control with the keyboard.
 - Breaking inside words (`wrap.rt`): `overflow-wrap: break-word` cuts a word that has no room
   on a line where the line ends, beside floats only if a letter fits there; `overflow-wrap:
   anywhere` and `word-break: break-all` let a line break after any letter, which also makes
-  the narrowest the content can be a letter wide. The rest of a cut word is measured on its
+  the narrowest the content can be a letter wide. None of them breaks a word where lines can't
+  wrap (`nowrap`, `pre`). The rest of a cut word is measured on its
   own (no kerning across the cut), and beside a broken image's icon the next word is cut to
   the room there, as beside the float Chromium makes of the icon. Not done: combining marks
   are cut from their letters.
@@ -59,7 +60,9 @@ control with the keyboard.
   (16 px at 1.4 is 22.390625 px). What fits on a line may pass its edge by one layout
   unit, as Blink's line breaker allows.
 - `inline-block` and images as atoms on lines, sized from `width`/`height`, the image or both;
-  block-level images. An inline-block sits on its last line's baseline, an inline flex or grid
+  block-level images. An inline-block sits on its last line's baseline (on its bottom margin
+  edge if its `overflow` isn't `visible`; an image shown by its alternative text in the size
+  it is given, on its text's first line, as in Chromium), an inline flex or grid
   container on its first (its first item's, or that item's bottom when it has no line, in a
   row or a column alike).
 - Lists: markers (disc, circle, square, decimal, alpha, roman, the disclosure triangles),
@@ -119,7 +122,8 @@ control with the keyboard.
   ones too), spans and area names (and their `-start`/`-end` lines), and the rest auto-placed row
   by row; implicit tracks before and after the explicit grid. Track sizing is §12's: base sizes
   and growth limits from single-span items, then from spanning ones, maximizing, `fr` with a
-  definite and an indefinite size, and stretching `auto` tracks. `justify-items`/`-self` and
+  definite and an indefinite size, and stretching `auto` tracks; a scroll container's minimum
+  contribution to an `auto` column is only its edges (§6.6). `justify-items`/`-self` and
   `align-items`/`-self` (stretch, start, end, center, baseline as start), auto margins,
   `gap`; a grid's intrinsic widths. A grid stretched by its container (a grid area or a flex
   line) has a definite height, which its `auto` rows grow to fill (`grid_stretch.rt`). Row
@@ -136,7 +140,11 @@ control with the keyboard.
   `svg_paint.rt`): `path` (all commands; arcs are made cubics in `svg_arc.rt`, from SVG 2's
   endpoint-to-center conversion, with angles found by bisection on the sine and cosine),
   `rect` (with rounded corners), `circle`, `ellipse`, `line`, `polyline` and `polygon`, inside `g`, `a` and nested
-  `svg` elements, placed by `viewBox`, `preserveAspectRatio` and `transform` (`matrix`,
+  `svg` elements and what a `use` draws (an element of the same document by `#id`, moved by
+  its `x` and `y`; a `symbol`'s `viewBox` fitted to the `use`'s `width` and `height`, or the
+  `svg`'s; a `use` in what a `use` draws draws nothing, and so does a reference to another
+  file, which isn't loaded; the `use`'s box is that of what it draws), placed by `viewBox`,
+  `preserveAspectRatio` and `transform` (`matrix`,
   `translate`, `scale`, `rotate`, `skewX`, `skewY`). Each shape's box is the tight box of its
   fill in its own coordinates, its corners mapped to the page, as `getBoundingClientRect`
   gives it; a group's is the union of its shapes'. Fills and strokes come from the `fill`,
@@ -145,7 +153,8 @@ control with the keyboard.
   rule in the content box snapped to whole pixels; a stroke is quadrilaterals along its lines
   and discs at its joins (round joins always; round or butt caps). Hit testing finds the shape
   on top whose fill or stroke is under the point. Not done: `fill-rule: evenodd`,
-  gradients and patterns, dashes, miter joins and square caps, `text`, `use`, `image`, and
+  gradients and patterns, dashes, miter joins and square caps, `text`, `image`, a `use` of
+  another file, and
   the CSS `fill` and `stroke` properties.
 - Positioning (`position.rt`): `relative` (offsets, percentages of the parent's content box),
   `absolute` and `fixed` (taken out of flow; the containing block is the nearest positioned
@@ -247,8 +256,11 @@ control with the keyboard.
   quirks mode too; the root element and body fill the viewport (quirks mode only).
 - Anonymous table parts: a table's children that aren't rows, row groups, columns or captions
   go in anonymous rows, each cell among them its own and each run of other content an
-  anonymous cell; children of rows that aren't cells are still dropped. Captions go above or
-  below (`caption-side`), and the table is at least as wide as their narrowest.
+  anonymous cell; children of rows that aren't cells are still dropped. White space right in a
+  table, a row group or a row shows nothing, as in Chromium, even between inline children that
+  share an anonymous cell. Captions go above or
+  below (`caption-side`), and the table is at least as wide as their narrowest. Not done:
+  `inline-table` is laid out as a block-level `table` (and the inspector shows it as one).
 - Box shadows (`round.rt`): outer ones under the background, bottom first, the border box
   moved, grown by the spread (with round corners growing too) and blurred by half the blur
   radius, cut out of the box; inset ones over the background inside the padding box. Blur
@@ -301,7 +313,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 894,450 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 924,265 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -394,14 +406,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 114 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 119 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 228/228 page layouts, 7,534/7,534 elements;
+    800 and 360 px wide: 238/238 page layouts, 7,718/7,718 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    1,042/1,056 page layouts with every box within 1 px; 57,222/57,904 elements. The rest are mostly
+    1,062/1,076 page layouts with every box within 1 px; 57,590/58,272 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,

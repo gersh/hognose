@@ -46,6 +46,19 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **SVG `<use>`.** Inline SVG draws `<use href="#id">` of an element or a `<symbol>` in the
+  same page (icon sprites), moved, transformed and fitted by the symbol's `viewBox`.
+- **Scroll containers in grid columns.** An item whose `overflow` isn't `visible` no longer
+  widens an `auto` column past the grid's width (nodejs.org's code sample: 91% to 95% of
+  boxes).
+- **`text-wrap: nowrap`, unbroken words under `nowrap`, clipped inline-block baselines.**
+  `text-wrap` and `text-wrap-mode` stop or allow wrapping; `overflow-wrap` and `word-break`
+  don't break words where lines can't wrap; an inline-block that clips its content sits on its
+  bottom edge, and an image shown by its alternative text in a given size on that text's first
+  line (pub.dev: 91% to 98% of boxes).
+- **White space in tables.** Text of white space only right in a table, row group or row
+  shows nothing, even between inline children in one anonymous cell, as in Chromium (Hackage's
+  menu: 88% to 99% of boxes).
 - **Row subgrids.** `grid-template-rows: subgrid` lines cards' titles, texts and buttons up
   across a row, and subgrids nest. A grid stretched by its container grows its `auto` rows to
   fill the height, and an image with a percentage width needs no room at least, so a grid's

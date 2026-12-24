@@ -1,5 +1,6 @@
 //! Inline SVG: the shapes in an `<svg>` (`path`, `rect`, `circle`, `ellipse`, `line`,
-//! `polyline` and `polygon`, inside `g`, `a` and nested `svg` groups), placed by the `viewBox`,
+//! `polyline` and `polygon`, inside `g`, `a` and nested `svg` groups, and what a `use` of the
+//! same document draws), placed by the `viewBox`,
 //! `preserveAspectRatio` and `transform` attributes; measured as `getBoundingClientRect`
 //! measures them (the fill's tight box in the element's own coordinates, its corners mapped to
 //! the page; a group's is the union of its shapes'). `svg_paint` draws their fills and strokes.
@@ -8,7 +9,7 @@
 //! are cut into 16 lines each; arcs are made cubics first (`svg_arc`). Not done:
 //! `fill-rule: evenodd`; gradients and patterns (a `url(...)` paint draws nothing); dashes;
 //! miter and square joins and caps (strokes have round ones, or butt caps when asked);
-//! `text`, `use` and `image`; masks are one strength each (`svg_mask`). The paint properties are read from the attributes and from CSS
+//! `text`, `image` and a `use` of another file; masks are one strength each (`svg_mask`). The paint properties are read from the attributes and from CSS
 //! inside the `<svg>` (`svg_css`).
 
 use crate::{Doc, Span, style_of, visual_of};
@@ -897,18 +898,20 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, round: false, opacity: ONE };
     let top = viewport(d, root, area);
     let c = declared(d, root);
-    let mut stack: Vec<(usize, Matrix, Paint)> = Vec::new();
+    // Each element to draw, with its map to the page, what it paints with, and the `<use>` it
+    // is drawn for, if it is.
+    let mut stack: Vec<(usize, Matrix, Paint, Option<usize>)> = Vec::new();
     let first = paint_of(d, &c, root, base);
     let kids = d.dom.children(root);
     for k in 0..kids.len() {
         if let Some(&c) = kids.get(kids.len() - 1 - k) {
-            stack.push((c, top, first));
+            stack.push((c, top, first, None));
         }
     }
     let mut visited: usize = 0;
     while visited < MAX_ELEMENTS {
         visited += 1;
-        let Some((n, m, p)) = stack.pop() else {
+        let Some((n, m, p, owner)) = stack.pop() else {
             break
         };
         let Some(name) = name_of(d, n) else {
@@ -930,7 +933,33 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             let kids = d.dom.children(n);
             for k in 0..kids.len() {
                 if let Some(&c) = kids.get(kids.len() - 1 - k) {
-                    stack.push((c, m, p));
+                    stack.push((c, m, p, owner));
+                }
+            }
+            continue;
+        }
+        if name == b"use" {
+            // Not inside what another `<use>` draws, so a `<use>` never draws itself.
+            if owner.is_none() {
+                let drawn = used(d, root, n, m, area);
+                if drawn.is_none() {
+                    // What it draws isn't here (another file's, which isn't loaded): an empty
+                    // box where it is, as in Chromium.
+                    let at = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
+                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, round: false, rect: mapped(at, (0, 0, 0, 0)) });
+                }
+                if let Some((t, m)) = drawn {
+                    let symbol = is_symbol(d, t);
+                    if symbol {
+                        let kids = d.dom.children(t);
+                        for k in 0..kids.len() {
+                            if let Some(&c) = kids.get(kids.len() - 1 - k) {
+                                stack.push((c, m, p, Some(n)));
+                            }
+                        }
+                    } else {
+                        stack.push((t, m, p, Some(n)));
+                    }
                 }
             }
             continue;
@@ -945,7 +974,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         let size = if det < 0 { 0i64.saturating_sub(det) } else { det };
         let scale = isqrt(size.min(LIMIT).saturating_mul(ONE));
         out.push(Drawn {
-            node: n,
+            node: owner.unwrap_or(n),
             parts: flatten(segs.as_slice(), m),
             fill: fade(p.fill, p.opacity),
             stroke: fade(p.stroke, p.opacity),
@@ -955,6 +984,53 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         });
     }
     out
+}
+
+fn is_symbol(d: &Doc, n: usize) -> bool {
+    match name_of(d, n) {
+        Some(s) => s.as_slice() == b"symbol",
+        None => false,
+    }
+}
+
+/// What `<use>` `n` (under `<svg>` `root`, laid out in `area`) draws, a same-document reference
+/// `#id`, and the map to the page for it, from `m`: moved by its `x` and `y`, and for a
+/// `<symbol>` with a `viewBox`, that box fitted to the `<use>`'s `width` and `height` (by
+/// default the `<svg>`'s own: its `viewBox`'s, or its box's) (SVG 2 §5.6).
+fn used(d: &Doc, root: usize, n: usize, m: Matrix, area: (i64, i64, i64, i64)) -> Option<(usize, Matrix)> {
+    let h = match d.dom.attribute(n, b"href") {
+        Some(h) => h,
+        None => d.dom.attribute(n, b"xlink:href")?,
+    };
+    if h.len() < 2 || h[0] != b'#' {
+        return None;
+    }
+    let t = crate::svg_mask::by_id(d, 0, &h[1..])?;
+    let m = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
+    let symbol = is_symbol(d, t);
+    if !symbol || d.dom.attribute(t, b"viewBox").is_none() {
+        return Some((t, m));
+    }
+    // The `<svg>`'s size in its own units.
+    let (mut w, mut h) = (lim(area.2.saturating_mul(1024)), lim(area.3.saturating_mul(1024)));
+    if let Some(vb) = d.dom.attribute(root, b"viewBox") {
+        if let Some((v, _)) = numbers(vb, 0, 4) {
+            if v[2] > 0 && v[3] > 0 {
+                w = v[2];
+                h = v[3];
+            }
+        }
+    }
+    if d.dom.attribute(n, b"width").is_some() {
+        w = attr_num(d, n, b"width");
+    }
+    if d.dom.attribute(n, b"height").is_some() {
+        h = attr_num(d, n, b"height");
+    }
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((t, then(m, viewport(d, t, (0, 0, w / 1024, h / 1024)))))
 }
 
 /// The boxes of `<svg>` `root`'s shapes and groups (in 1/64 pixels).
@@ -988,6 +1064,10 @@ pub fn boxes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Span> {
             }
             if !found {
                 out.push(Span { node: n, x: l, y: t, w: r.saturating_sub(l), h: b.saturating_sub(t), first: true, last: true });
+            }
+            // An empty box (a `<use>` of nothing here) adds nothing to its groups'.
+            if r == l && b == t {
+                break;
             }
             match d.dom.parent(n) {
                 Some(q) if q != root => n = q,
