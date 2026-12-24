@@ -46,6 +46,8 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **`<wbr>`.** A line may break at a `<wbr>` where the text around it wraps, even between
+  two `nowrap` runs, and it no longer makes a box. Ubuntu went from 97.5% to 98.0% of boxes.
 - **Flex `align-content`.** A multi-line flex row container of a set height places its
   lines by `align-content` (start, end, center, space-*), not always stretching them, and
   `place-content`, `place-items` and `place-self` are read. Node.js went from 98.8% to 100.0%

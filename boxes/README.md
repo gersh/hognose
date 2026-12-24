@@ -25,7 +25,8 @@ control with the keyboard.
 - Block formatting with margin collapsing: siblings, parent and first or last child, empty
   blocks that margins collapse through, negative margins; the root's margins don't collapse.
 - Inline formatting: white space collapsing and `white-space` (`pre`, `nowrap`, `pre-wrap`,
-  `pre-line`), greedy line breaking at spaces and `<br>` (with `text-wrap: balance`, as
+  `pre-line`), greedy line breaking at spaces, `<wbr>` (even between `nowrap` runs; it has no
+  box, `wbr.rt`) and `<br>` (with `text-wrap: balance`, as
   narrow as the lines can be without taking more of them, up to six lines, as Blink does;
   `balance.rt`), `text-align`, `line-height` (normal,
   numbers, lengths) with half-leading as Chromium rounds it, `vertical-align` (baseline, sub,
@@ -324,7 +325,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 966,006 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 971,969 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -417,14 +418,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 126 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 127 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 252/252 page layouts, 8,128/8,128 elements;
+    800 and 360 px wide: 254/254 page layouts, 8,166/8,166 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    1,090/1,104 page layouts with every box within 1 px; 58,410/59,092 elements. The rest are mostly
+    1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
