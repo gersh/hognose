@@ -12,7 +12,8 @@
   'use strict';
   const dom = global.__dom, doms = global.__doms, doml = global.__doml, print = global.__print;
   delete global.__dom; delete global.__doms; delete global.__doml; delete global.__print;
-  const pageURL = global.__url; delete global.__url;
+  // The document's URL: where it was loaded from, then where pushState or a fragment moved it.
+  let pageURL = global.__url; delete global.__url;
 
   const TYPE = 1, PARENT = 2, CHILDREN = 3, NAME = 4, NS = 5, DATA = 6, SET_DATA = 7,
     ATTR_COUNT = 8, ATTR_NAME = 9, ATTR_VALUE = 10, GET_ATTR = 11, SET_ATTR = 12, REMOVE_ATTR = 13,
@@ -2869,6 +2870,8 @@
     reload() { navigateTo(pageURL); },
     toString() { return pageURL; },
   };
+  // The document's URL moves (a fragment, or the History API): location follows.
+  function setURL(u) { pageURL = u; Object.assign(parts, urlParts(u)); }
   // Going to another page: the browser does it once the scripts wait.
   function navigateTo(v, method = 'GET', type = '', body = '') {
     const u = resolveURL(String(v), document.baseURI || pageURL);
@@ -2888,16 +2891,19 @@
     }
     dom(NAVIGATE, 0, 0, -1, method + '\0' + u + '\0' + type + '\0' + body);
   }
-  const currentURL = () => pageURL.replace(/#.*$/, '') + parts.hash;
+  const currentURL = () => pageURL;
+  // A fragment navigation: a new history entry, and hashchange in a task.
   function fragmentTo(hash) {
     if (hash === '#') hash = '';
-    const oldURL = currentURL();
+    const oldURL = pageURL;
     if (hash === parts.hash && hash !== '') return;
-    parts.hash = hash;
-    const newURL = currentURL();
+    const newURL = pageURL.replace(/#.*$/, '') + (hash === '' ? '#' : hash);
     if (oldURL === newURL) return;
+    pushEntry(newURL, null);
+    setURL(newURL);
     setTimer(() => dispatch(global, new HashChangeEvent('hashchange', { oldURL, newURL })), 0, [], false);
   }
+  // @include history.js
 
   function format(x, depth = 0) {
     if (typeof x === 'string') return depth ? JSON.stringify(x) : x;
@@ -3096,7 +3102,7 @@
       webdriver: false, doNotTrack: '1', userAgentData: undefined, sendBeacon: () => false, clipboard: undefined,
       serviceWorker: undefined, mediaDevices: undefined, permissions: undefined },
     screen: { width: 640, height: 400, availWidth: 640, availHeight: 400, colorDepth: 8, pixelDepth: 8 },
-    history: { length: 1, state: null, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {}, forward() {}, go() {} },
+    history, History,
     innerWidth: 640, innerHeight: 400, outerWidth: 640, outerHeight: 400, devicePixelRatio: 1,
     scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: '', closed: false, opener: null, frameElement: null,
     origin: location.origin, isSecureContext: parts.protocol === 'https:',
@@ -3118,7 +3124,7 @@
     requestIdleCallback: (f) => setTimer(() => f({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false),
     cancelIdleCallback: (i) => { timers.delete(i); },
     queueMicrotask: (f) => { Promise.resolve().then(f); },
-    structuredClone: (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x))),
+    structuredClone: (x) => cloneValue(x),
     reportError,
     atob, btoa,
     fetch, Headers, Request, Response, FormData, Blob, File, ReadableStream, ReadableStreamDefaultReader,

@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **The History API.** `pushState`, `replaceState`, `back`, `forward` and `go` with `popstate`
+  and `hashchange`, and `location` following the entry; `structuredClone` copies cycles, dates,
+  maps and sets, and refuses functions. WPT's history-interface tests: 23%, now 57%.
 - **The Fetch API, as the standard has it.** `Headers` with its guards, `Request`, `Response` and
   their bodies, `Blob`, `File`, multipart `FormData`, `ReadableStream`, and `data:` URLs. WPT
   `fetch/api` has a baseline: 21.2%, now 67.8%.

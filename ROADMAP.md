@@ -108,7 +108,7 @@ nothing shows until all of it is in.
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
 
 **Scripts are confined.** There are no cross-origin requests (CORS), no lasting `localStorage`,
-History API, canvas or keyboard events. In WPT, `dom/nodes` passes 91%, `dom/events` 84% and
+canvas or keyboard events, and the History API's entries stay inside the page. In WPT, `dom/nodes` passes 91%, `dom/events` 84% and
 the `fetch/api` folders 68%.
 
 ## The plan
@@ -214,8 +214,8 @@ runner and a baseline.
 
 *Status:* the measures are met: `dom/nodes` 90.8%; `dom/events` 50.8% at its baseline, now
 84.2%; `fetch/api` 21.2% at its baseline, now 67.8%. Clicks follow activation behavior, and the
-Fetch API's objects follow the standard. CORS, keyboard events and focus, a lasting
-`localStorage`, the History API and canvas are still to do.
+Fetch API's objects follow the standard, and the History API works within a page. CORS,
+keyboard events and focus, a lasting `localStorage` and canvas are still to do.
 
 ### R5. A real window and the everyday features
 

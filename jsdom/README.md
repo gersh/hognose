@@ -103,9 +103,10 @@ and aren't checked in.
 | `preact.html` | Preact 10.29 with hooks and htm: renders a list, `useEffect` and `setTimeout` update state | 0.4 s |
 | `frame.html` | frames from the parser and from scripts load a KOI8-R document from the page's origin, one on another origin stays blank, `onload` attributes, `new URL()` | 0.2 s |
 | `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
+| `history.html` | `pushState` and `replaceState` (with `location` following), a fragment entry, the origin and clone checks, `back` and `forward` with `popstate` and `hashchange`, `structuredClone` with cycles | 0.2 s |
 | `activation.html` | what a click does: a label's checkbox, a cancelled click put back, radio groups, a button's form submitted with its submitter, reset, a summary's details, `window.event`, a fragment link's `hashchange`, a `javascript:` link, a body's `onload` | 0.2 s |
 
-All seven match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
+All eight match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
 
 **WPT `dom/nodes`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT` runs each test file through
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
@@ -178,6 +179,16 @@ Fetch Standard's objects are in `engine/fetch.js`:
 Many of the remaining failures ask wptserve's Python handlers, which the runner serves as plain
 files: the cache-mode tests, the CORS and header-inspection tests, and most of `basic`. The others
 need BYOB readers, `textStream()`, blob URLs, or a service worker.
+
+**Session history.** `engine/history.js` keeps the document's own entries: `pushState` and
+`replaceState` (their URL resolved and kept to the document's origin, their state copied by a
+real `structuredClone`), fragment navigations, and `back`, `forward` and `go`, which fire
+`popstate` (and `hashchange` when only the fragment differs) in a task. `location` and
+`document.URL` follow the entry. WPT `html/browsers/history/the-history-interface`: 31 of 137
+subtests before, **78 of 137** now. Most of the rest load documents into frames whose scripts
+don't run. `the-location-interface` is 33 of 211 (31 before), for the same reason. The entries
+are the page's: the pager's and the window's back go to the previous page they loaded, and a
+URL pushed is not shown as the page's address.
 
 ## What's missing
 
