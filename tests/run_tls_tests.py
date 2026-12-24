@@ -18,7 +18,7 @@ intermediate, leaves), runs `tlsget 127.0.0.1 PORT HOST root.der`, and checks wh
   `HOGNOSE_EXTRA_ROOTS`, and refuses the server without it; and a page and its stylesheet, from
   a server (Python's `ssl`) that keeps connections open, come over one connection.
 """
-import datetime, ssl, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import datetime, http.server, ssl, os, shutil, socket, subprocess, sys, tempfile, threading, time
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -240,7 +240,52 @@ def browser(d, root, root_key):
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} browser: a page and its stylesheet over one TLS connection: "
           f"{keep.connections} connections, {keep.requests} requests{'' if ok else ': ' + str(code) + ' ' + err + out[:300]}")
+    failures += mixed(d, cert, k, roots)
     return failures
+
+
+def mixed(d, cert, k, roots):
+    """An https page's parts: an http style sheet from another host is blocked, one from
+    127.0.0.1 (this machine) is not, and a local file is blocked: none of the blocked ones is
+    even asked for."""
+    asked = []
+
+    class Plain(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append((self.headers.get('Host', ''), self.path))
+            body = {'/a.css': b'.a { text-transform: uppercase }', '/b.css': b'.b { text-transform: uppercase }'}.get(self.path, b'')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/css')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    plain = http.server.ThreadingHTTPServer(('', 0), Plain)
+    threading.Thread(target=plain.serve_forever, daemon=True).start()
+    port = plain.server_address[1]
+    local = os.path.join(d, 'c.css')
+    open(local, 'w').write('.c { text-transform: uppercase }')
+    KeepServer.ROUTES['/mixed.html'] = (b'text/html', (
+        f'<link rel=stylesheet href="http://127.0.0.2:{port}/a.css">'
+        f'<link rel=stylesheet href="http://127.0.0.1:{port}/b.css">'
+        f'<link rel=stylesheet href="file://{local}">'
+        '<p class=a>another host<p class=b>this machine<p class=c>a local file').encode())
+    keep = KeepServer(d, cert, k)
+    try:
+        code, out, err = browse(f'https://localhost:{keep.port}/mixed.html', roots)
+    except subprocess.TimeoutExpired:
+        code, out, err = -1, '', 'timed out'
+    keep.stop()
+    plain.shutdown()
+    paths = sorted(p for _, p in asked)
+    ok = (code == 0 and 'another host' in out and 'THIS MACHINE' in out and 'a local file' in out
+          and paths == ['/b.css'])
+    print(f"{'ok  ' if ok else 'FAIL'} browser: mixed content and local files blocked, loopback allowed: "
+          f"asked for {paths}{'' if ok else ': ' + str(code) + ' ' + err + out[:300]}")
+    return 0 if ok else 1
 
 
 def main():

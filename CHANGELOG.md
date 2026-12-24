@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Mixed content and local files.** An `https:` page no longer loads `http:` images, style
+  sheets, scripts or script requests (but from `localhost` and `127.0.0.1`), and a web page no
+  longer loads `file:` URLs at all, as a part or by a link. It was possible before: a page could
+  pull a local file in as a style sheet or script. `net::send` checks each hop, redirects
+  included, with `cors::mixed::allowed`, which is proved.
 - **Canvas.** Scripts draw on `<canvas>` with a 2D context: paths with lines, arcs, ellipses and
   curves, fills and strokes, transforms, `save` and `restore`, `getImageData`, `putImageData`,
   `drawImage` from another canvas, and `Path2D`. Paths are filled by the font rasterizer, and the

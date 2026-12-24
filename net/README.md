@@ -42,6 +42,12 @@ top-level navigation). On each hop, including after a redirect, it sends the `Co
 it, and it counts as a safe top-level navigation if it is top-level and uses `GET` or `HEAD`.
 `fetch(url)` is `send` with a fresh jar and pool, for the user's own requests.
 
+**What a page may load.** Before each hop of a request a page made (the first, and each a
+redirect leads to), `send` asks `cors::mixed::allowed`, and fails with `Failure::Blocked` if the
+answer is no: a page that isn't a `file:` page loads no `file:` URL, and an `https:` page loads no
+`http:` part but from `localhost` or `127.0.0.1`. The user's own requests have no initiator and
+aren't checked.
+
 **Proved:** the crate is `#![never_panics]`: no function in it can panic, overflow or index out
 of bounds, whatever the network, the file system or the peer does. I/O can't be proved total,
 since a socket can block or a peer can send forever. The bounds above are what stop a fetch.

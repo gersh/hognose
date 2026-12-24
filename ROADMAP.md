@@ -237,9 +237,11 @@ browser.
 ### R6. The security model, and TLS inside the proofs
 
 - Prove the same-origin policy (see "What could be verified next").
-- TLS 1.3 in Rattle, replacing the curl helper: done ([TLS_PLAN.md](TLS_PLAN.md), T5). Left: take
-  the helper and curl out of the installers, and make ECDSA fast enough (T6).
-- Content Security Policy, mixed content blocking, and one process per site.
+- TLS 1.3 in Rattle, replacing the curl helper: done ([TLS_PLAN.md](TLS_PLAN.md), T5 and T6: the
+  helper and curl are gone, and ECDSA is fast enough).
+- Mixed content blocking: done. An `https:` page loads no `http:` parts and a web page no local
+  files, checked at every redirect (`cors::mixed`, proved).
+- Content Security Policy, and one process per site.
 
 **Done when** no unverified code sits between the network and the page except the Wasm-sandboxed
 JavaScript engine.

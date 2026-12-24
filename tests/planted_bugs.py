@@ -1402,6 +1402,16 @@ BUGS = [
      "    if width.saturating_mul(height) > MAX_PIXELS {",
      "    if width.saturating_mul(height) > MAX_PIXELS * 2 {",
      "//jsdom"),
+    ("a web page loads a local file",
+     "cors/src/mixed.rt",
+     "    if same(url.scheme.as_slice(), b\"file\") && !same(page.scheme.as_slice(), b\"file\") {",
+     "    if same(url.scheme.as_slice(), b\"file\") && !same(page.scheme.as_slice(), b\"file\") && top_level {",
+     "//cors"),
+    ("an https page loads http parts from a host that only looks local",
+     "cors/src/mixed.rt",
+     "        Some(h) => same(h.as_slice(), b\"localhost\") || same(h.as_slice(), b\"127.0.0.1\"),",
+     "        Some(h) => same(h.as_slice(), b\"localhost\") || same(h.as_slice(), b\"127.0.0.1\") || same(h.as_slice(), b\"localhost.\"),",
+     "//cors"),
 ]
 
 def main():

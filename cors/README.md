@@ -11,11 +11,17 @@ redirect tainted.
 - `method_allowed`, `header_allowed`: a preflight's `Access-Control-Allow-Methods` and `-Headers`.
 - `admit`: same origin (and not tainted), or `allows` against the page's origin (`null` if
   tainted).
+- `mixed::allowed`: whether a page may load a URL at all, which `net::send` asks at every hop: no
+  `file:` URL from a page that isn't one, and no `http:` part of an `https:` page but from
+  `localhost` or `127.0.0.1` (W3C Mixed Content; the standard also trusts the rest of
+  127.0.0.0/8 and `[::1]`, which this blocks).
 
 The crate is `#![total]`. Proved: `same` is byte equality; `allows` says yes only for a non-empty
 value that is the origin, or `*` without credentials, never `*` with credentials, and with
 credentials only alongside `Access-Control-Allow-Credentials: true`; `same_origin` only for the
 same scheme and (but for `file:`) host; and so `admit` only for an untainted response with the
-page's scheme and host, or one that passes `allows`. Two planted bugs check that the prover bites.
+page's scheme and host, or one that passes `allows`; and `mixed::allowed` says yes to a `file:` URL
+only for a `file:` page, and to an `http:` part of an `https:` page only from `localhost` or
+`127.0.0.1`. Four planted bugs check that the prover bites.
 The contracts leave out the port, which the code compares too. That the loader sends every
 script response through `admit` is held by the code, not proved.
