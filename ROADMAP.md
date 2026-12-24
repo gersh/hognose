@@ -241,8 +241,8 @@ browser.
   helper and curl are gone, and ECDSA is fast enough).
 - Mixed content blocking: done. An `https:` page loads no `http:` parts and a web page no local
   files, checked at every redirect (`cors::mixed`, proved).
-- Content Security Policy: done for loads and inline code (`csp`, with its source matching
-  proved); not for `eval`, `style` attributes or reports.
+- Content Security Policy: done for loads, inline code and `eval` (`csp`, with its source
+  matching proved); not for `style` attributes or reports.
 - One process per site.
 
 **Done when** no unverified code sits between the network and the page except the Wasm-sandboxed

@@ -111,6 +111,10 @@ const line = (s) => { document.getElementById('out').textContent += s + '\\n'; }
 line('nonce ran');
 const a = document.createElement('script'); a.textContent = "line('inserted ran')"; document.body.appendChild(a);
 const b = document.createElement('script'); b.setAttribute('nonce', 'n1'); b.textContent = "line('inserted with nonce ran')"; document.body.appendChild(b);
+try { eval('1'); line('eval ran'); } catch (e) { line('eval refused ' + e.name); }
+try { (() => {}).constructor('return 1')(); line('constructor ran'); } catch (e) { line('constructor refused'); }
+try { (async () => {}).constructor('return 1'); line('async constructor ran'); } catch (e) { line('async constructor refused'); }
+setTimeout("line('string timer ran')", 0);
 fetch('/api/items?n=1').then((r) => line('self fetch ' + r.status), () => line('self fetch blocked'));
 fetch('http://localhost:PORT/cors/star').then((r) => line('other fetch ' + r.status), () => line('other fetch blocked'));
 </script>
@@ -268,9 +272,9 @@ def cases():
             lambda o: cors_ok(screens(o)[1])),
         ("CSP: only what the page's policies allow runs and loads", "/csp.html", ["1", "q"],
             lambda o: all(w in screens(o)[1] for w in ["inline style", "nonce ran", "inserted with nonce ran", "self fetch 200",
-                "other fetch blocked", "self script ran"])
+                "other fetch blocked", "self script ran", "eval refused EvalError", "constructor refused", "async constructor refused"])
                 and not any(w in o for w in ["INLINE STYLE", "no nonce ran", "inserted ran\n", "other script ran", "handler ran",
-                "other fetch 200"])),
+                "other fetch 200", "eval ran", "constructor ran", "string timer ran"])),
         ("timers run while the pager waits", "/timer.html", ["w 1000", "q"],
             lambda o: "waiting" in screens(o)[0] and "fired" in screens(o)[1] and "\n3\n" in screens(o)[1]),
         ("a script's location.href loads the page", "/nav.html", ["1", "q"],
@@ -281,6 +285,8 @@ def cases():
             lambda o: statuses(o)[-1][0] == "Busy"),
         ("a script error leaves the page as far as it got", "/broken.html", ["q"],
             lambda o: "set" in screens(o)[0]),
+        ("a page's policy holds when it is printed too (--dump)", "/csp.html", None,
+            lambda o: "inline style" in o and "INLINE STYLE" not in o),
         ("without --js nothing is numbered but links", "/counter.html", None,
             lambda o: "[More]" in o and "[More][1]" not in o and "Stay[1]" in o),
     ]

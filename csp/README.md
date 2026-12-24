@@ -9,7 +9,9 @@ elements; `loader/src/policy.rt`) and asks this crate before:
   script request (`connect-src`);
 - each of the page's inline scripts and `<style>` elements, by its nonce or `'unsafe-inline'`;
 - and, through the page engine (the `POLICY` call), each inline script a script inserts, each
-  event handler attribute, and each `javascript:` URL.
+  event handler attribute, each `javascript:` URL, and code made from strings: without
+  `'unsafe-eval'`, the page's `eval`, `Function` and the async and generator function
+  constructors throw an `EvalError`, and a timer given a string does nothing.
 
 Every policy must allow a load. `add` parses a header's value (several policies, apart by
 commas; a directive named twice counts once). Sources: `'self'`, `*`, schemes (`https:`), hosts
@@ -18,17 +20,17 @@ is no source at all. A hash source turns `'unsafe-inline'` off but matches no in
 
 The crate is `#![total]`. Proved:
 
-- a directive with no sources (`'none'`) allows no load and no inline code (`list_allows`,
-  `inline_allows`);
+- a directive with no sources (`'none'`) allows no load, no inline code and no `eval`
+  (`list_allows`, `inline_allows`, `eval_allows`);
 - `'self'` lets in only the page's scheme, or `https:` for an `http:` page (`source::matches`);
 - `*` lets in only `http:`, `https:` and the page's own scheme, so never `data:` or `blob:` on
   a web page;
 - `'unsafe-inline'`, `'unsafe-eval'`, nonces, hashes and keywords this doesn't know match no URL.
 
-Three planted bugs check that the prover bites.
+Four planted bugs check that the prover bites.
 
-Not done: `eval` and `new Function` aren't stopped (`'unsafe-eval'`), `style` attributes aren't
-checked, frames, fonts and media aren't loaded so their directives don't come up, there are no
+Not done: `style` attributes aren't checked, `WebAssembly` compiling isn't refused (the engine
+has none), frames, fonts and media aren't loaded so their directives don't come up, there are no
 reports (`report-uri`, `report-to`), `Content-Security-Policy-Report-Only` is ignored, and
 `'strict-dynamic'` is a source that matches nothing. Scripts that scripts insert with a `src`
 aren't loaded at all.

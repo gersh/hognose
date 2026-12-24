@@ -1427,6 +1427,11 @@ BUGS = [
      "        return same(scheme, b\"http\") || same(scheme, b\"https\") || same(scheme, page.scheme.as_slice());",
      "        return same(scheme, b\"http\") || same(scheme, b\"https\") || same(scheme, b\"data\") || same(scheme, page.scheme.as_slice());",
      "//csp"),
+    ("CSP lets a page with script-src 'none' eval strings",
+     "csp/src/lib.rt",
+     "            return true;\n        }\n    }\n    false\n}\n\n/// Whether every policy lets the page make code",
+     "            return true;\n        }\n    }\n    list.len() == 0\n}\n\n/// Whether every policy lets the page make code",
+     "//csp"),
 ]
 
 def main():

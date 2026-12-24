@@ -12,6 +12,8 @@
   'use strict';
   const dom = global.__dom, doms = global.__doms, doml = global.__doml, print = global.__print;
   delete global.__dom; delete global.__doms; delete global.__doml; delete global.__print;
+  // The engine's own eval and Function, kept from a page whose policy takes them away.
+  const realEval = global.eval, RealFunction = Function;
   // The document's URL: where it was loaded from, then where pushState or a fragment moved it.
   let pageURL = global.__url; delete global.__url;
 
@@ -313,6 +315,20 @@
   const inlineAllowed = (nonce = '') => (nonce
     ? dom(POLICY, 0, 0, 0, nonce) === 1
     : (inlineOK === null ? (inlineOK = dom(POLICY, 0, 0, 0, '') === 1) : inlineOK));
+  // Without 'unsafe-eval' in the page's policy, code isn't made from strings: the page's eval,
+  // Function and the async and generator function constructors throw, and a timer given a
+  // string does nothing.
+  const evalAllowed = dom(POLICY, 0, 1, 0, '') === 1;
+  if (!evalAllowed) {
+    const refuse = () => { throw new EvalError("Refused to make code from a string: the page's Content Security Policy has no 'unsafe-eval'"); };
+    const stub = function Function() { refuse(); };
+    stub.prototype = RealFunction.prototype;
+    Object.defineProperty(global, 'eval', { value: function refusedEval() { refuse(); }, writable: true, configurable: true });
+    Object.defineProperty(global, 'Function', { value: stub, writable: true, configurable: true });
+    for (const f of [function () {}, async function () {}, function* () {}, async function* () {}]) {
+      Object.defineProperty(Object.getPrototypeOf(f), 'constructor', { value: stub, writable: true, configurable: true });
+    }
+  }
   // Scripts inserted into a document run when they are connected: here, inline ones do (those
   // the policy allows).
   function connected(n) {
@@ -330,7 +346,7 @@
       const text = doms(TEXT_CONTENT, s) || '';
       const prev = document.currentScript;
       currentScript = w;
-      try { (0, eval)(text); } catch (e) { reportError(e); }
+      try { (0, realEval)(text); } catch (e) { reportError(e); }
       currentScript = prev;
     }
   }
@@ -955,7 +971,7 @@
     if (src === null) return null;
     if (h.attr !== src) {
       if (!inlineAllowed()) h.compiled = null;
-      else try { h.compiled = new Function('event', src); } catch (err) { reportError(err); h.compiled = null; }
+      else try { h.compiled = new RealFunction('event', src); } catch (err) { reportError(err); h.compiled = null; }
       h.attr = src;
     }
     return h.compiled;
@@ -2866,7 +2882,7 @@
     if (!next || next.at > clock) return false;
     if (next.repeat) { next.at = clock + Math.max(next.ms, 1); next.seq = ++timerSeq; } else timers.delete(key);
     try {
-      if (typeof next.f === 'function') next.f(...next.args); else (0, eval)(String(next.f));
+      if (typeof next.f === 'function') next.f(...next.args); else if (evalAllowed) (0, realEval)(String(next.f));
     } catch (e) { reportError(e); }
     return true;
   }
@@ -2903,7 +2919,7 @@
       if (!inlineAllowed()) return;
       let src = u.slice(11);
       try { src = decodeURIComponent(src); } catch (e) { /* kept as it is */ }
-      setTimer(() => { try { (0, eval)(src); } catch (e) { reportError(e); } }, 0, [], false);
+      setTimer(() => { try { (0, realEval)(src); } catch (e) { reportError(e); } }, 0, [], false);
       return;
     }
     // Only the fragment differs: the same document, scrolled, and `hashchange` after.

@@ -9,8 +9,9 @@ new; the README has what is verified and how it is tested.
   now govern its scripts, style sheets, images and script requests, and its inline scripts,
   `<style>` elements, event handler attributes and `javascript:` URLs (by nonce or
   `'unsafe-inline'`). The new `csp` crate is total, and what its sources match is proved (`'none'`
-  nothing, `'self'` the page's scheme, `*` no `data:`). Not yet: `eval`, `style` attributes,
-  reports.
+  nothing, `'self'` the page's scheme, `*` no `data:`). Without `'unsafe-eval'`, `eval`, the
+  function constructors and string timers are refused. Not yet: `style` attributes, reports.
+- `browse --dump` now fetches the page through the loader, so its policy holds there too.
 - **Mixed content and local files.** An `https:` page no longer loads `http:` images, style
   sheets, scripts or script requests (but from `localhost` and `127.0.0.1`), and a web page no
   longer loads `file:` URLs at all, as a part or by a link. It was possible before: a page could
