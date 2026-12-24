@@ -88,6 +88,78 @@
   }
   class TextMetrics {}
 
+  // The CSS `font` shorthand: [style] [variant] [weight] SIZE[/LINE-HEIGHT] FAMILY, as a face
+  // in the browser's order (sans, serif, mono; each regular then bold) and a size in pixels.
+  const SERIF = /^(serif|times|times new roman|georgia|garamond|cambria|palatino|book antiqua|dejavu serif|freeserif)$/;
+  const MONO = /^(monospace|courier|courier new|menlo|monaco|consolas|dejavu sans mono|lucida console|ui-monospace)$/;
+  function parseFont(v) {
+    const m = /^\s*((?:(?:italic|oblique|normal|small-caps|bold|bolder|lighter|[1-9]00|ultra-condensed|condensed|semi-condensed|semi-expanded|expanded)\s+)*)(\d*\.?\d+)(px|pt|pc|in|cm|mm|em|rem|%)(?:\s*\/\s*\S+)?\s+(\S.*?)\s*$/i.exec(v);
+    if (!m) return null;
+    const unit = m[3].toLowerCase();
+    const n = Number(m[2]);
+    const size = unit === 'px' ? n : unit === 'pt' ? n * 4 / 3 : unit === 'pc' ? n * 16 : unit === 'in' ? n * 96
+      : unit === 'cm' ? n * 96 / 2.54 : unit === 'mm' ? n * 96 / 25.4 : n / (unit === '%' ? 100 : 1) * 10;
+    if (!Number.isFinite(size) || size > 10000) return null;
+    const bold = /\b(bold|bolder|[6-9]00)\b/i.test(m[1]);
+    const first = m[4].split(',')[0].trim().replace(/^["']|["']$/g, '').toLowerCase();
+    const family = SERIF.test(first) ? 2 : MONO.test(first) ? 4 : 0;
+    const prefix = m[1].trim().replace(/\s+/g, ' ');
+    return { text: `${prefix ? prefix + ' ' : ''}${+n.toFixed(4)}${unit} ${m[4]}`, face: family + (bold ? 1 : 0), size };
+  }
+  const textCache = new Map();
+  // A glyph contour's points [x, y, on] as a polygon: quadratic (TrueType, with a point implied
+  // between two off the curve) or cubic (CFF, controls in pairs).
+  function flatten(pts, cubic) {
+    const n = pts.length;
+    if (!n) return [];
+    const out = [];
+    const steps = 6;
+    if (cubic) {
+      let k = pts.findIndex((p) => p[2]);
+      if (k < 0) return pts.map(([x, y]) => [x, y]);
+      let cur = pts[k];
+      out.push([cur[0], cur[1]]);
+      for (let i = 1; i <= n;) {
+        const a = pts[(k + i) % n];
+        if (a[2]) { out.push([a[0], a[1]]); cur = a; i += 1; continue; }
+        const b = pts[(k + i + 1) % n], c = pts[(k + i + 2) % n];
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps, u = 1 - t;
+          out.push([u * u * u * cur[0] + 3 * u * u * t * a[0] + 3 * u * t * t * b[0] + t * t * t * c[0],
+            u * u * u * cur[1] + 3 * u * u * t * a[1] + 3 * u * t * t * b[1] + t * t * t * c[1]]);
+        }
+        cur = c; i += 3;
+      }
+      return out;
+    }
+    // Start on a point on the curve, or between the first two off it.
+    let start = pts.findIndex((p) => p[2]);
+    let p0;
+    if (start < 0) { p0 = [(pts[0][0] + pts[1 % n][0]) / 2, (pts[0][1] + pts[1 % n][1]) / 2]; start = 0; }
+    else p0 = [pts[start][0], pts[start][1]];
+    out.push(p0);
+    let cur = p0, ctrl = null;
+    for (let i = 1; i <= n; i++) {
+      const p = pts[(start + i) % n];
+      if (p[2]) {
+        if (ctrl) { quad(out, cur, ctrl, p, steps); ctrl = null; } else out.push([p[0], p[1]]);
+        cur = [p[0], p[1]];
+      } else if (ctrl) {
+        const mid = [(ctrl[0] + p[0]) / 2, (ctrl[1] + p[1]) / 2];
+        quad(out, cur, ctrl, mid, steps);
+        cur = mid; ctrl = p;
+      } else ctrl = p;
+    }
+    if (ctrl) quad(out, cur, ctrl, p0, steps);
+    return out;
+  }
+  function quad(out, a, c, b, steps) {
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps, u = 1 - t;
+      out.push([u * u * a[0] + 2 * u * t * c[0] + t * t * b[0], u * u * a[1] + 2 * u * t * c[1] + t * t * b[1]]);
+    }
+  }
+
   const MAX_POINTS = 100000;
   const finite = (...v) => v.every((x) => Number.isFinite(x));
   const STATE = ['fillStyle', 'strokeStyle', 'globalAlpha', 'lineWidth', 'lineCap', 'lineJoin', 'miterLimit',
@@ -104,7 +176,7 @@
       this._dash = [];
       Object.assign(this, {
         _fill: '#000000', _stroke: '#000000', _alpha: 1, _width: 1, lineCap: 'butt', lineJoin: 'miter',
-        miterLimit: 10, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
+        miterLimit: 10, _font: '10px sans-serif', _face: null, textAlign: 'start', textBaseline: 'alphabetic',
         globalCompositeOperation: 'source-over', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)',
         shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, direction: 'inherit', lineDashOffset: 0,
       });
@@ -306,16 +378,101 @@
     }
     setLineDash(v) { if (Array.isArray(v) && v.every((x) => Number.isFinite(x) && x >= 0)) this._dash = v.length % 2 ? [...v, ...v] : [...v]; }
     getLineDash() { return this._dash.slice(); }
-    // Text isn't drawn (the scripts' side has no fonts); its width is a guess from the font size.
-    fillText() {}
-    strokeText() {}
+    // Text: the host lays it out in the browser's fonts (glyph outlines, CANVAS 6), and this
+    // side places the outlines (alignment, baseline, maxWidth, the transform) and fills them as
+    // paths. Without fonts nothing is drawn, and the width is a guess from the size.
+    get font() { return this._font; }
+    set font(v) { const f = parseFont(String(v)); if (f) { this._font = f.text; this._face = f; } }
+    _layout(text) {
+      const f = this._face || parseFont('10px sans-serif');
+      const key = f.face + ' ' + f.size + ' ' + text;
+      const hit = textCache.get(key);
+      if (hit) return hit;
+      const cps = [];
+      for (const ch of text) { if (cps.length < 4096) cps.push(ch.codePointAt(0)); }
+      const raw = doml(CANVAS, 0, 6, 0, `${f.face} ${Math.round(f.size * 64)} ${cps.join(' ')}`) || [];
+      const v = raw.map((x) => x | 0);
+      let out;
+      if (v.length < 4) {
+        out = { width: cps.length * f.size * 0.5, ascent: f.size * 0.8, descent: f.size * 0.2, glyphs: [], guessed: true,
+          emTop: f.size * 0.8, emBottom: f.size * 0.2 };
+      } else {
+        // The ascent and descent in whole pixels, as Chromium keeps a font's.
+        // The em box's top and bottom: the em split as the ascent and descent are (for the
+        // `top` and `middle` baselines).
+        const sum = v[1] + v[2];
+        out = { width: v[0] / 64, ascent: Math.round(v[1] / 64), descent: Math.round(v[2] / 64), glyphs: [],
+          emTop: sum > 0 ? f.size * v[1] / sum : f.size * 0.8, emBottom: sum > 0 ? f.size * v[2] / sum : f.size * 0.2 };
+        let k = 4;
+        for (let g = 0; g < v[3] && k < v.length; g++) {
+          const pen = v[k++] / 64, cubic = v[k++] === 1, nc = v[k++];
+          const ends = v.slice(k, k + nc); k += nc;
+          const np = v[k++];
+          const pts = [];
+          for (let i = 0; i < np; i++, k += 3) pts.push([v[k] / 64, v[k + 1] / 64, v[k + 2] === 1]);
+          out.glyphs.push({ pen, cubic, ends, pts });
+        }
+      }
+      if (textCache.size > 256) textCache.clear();
+      textCache.set(key, out);
+      return out;
+    }
+    // The contours of `text` at (x, y), as subpaths in device pixels.
+    _textPaths(text, x, y, maxWidth) {
+      const l = this._layout(String(text).replace(/[\t\n\f\r]/g, ' '));
+      let sx = 1;
+      if (maxWidth !== undefined && Number.isFinite(maxWidth) && maxWidth >= 0 && l.width > maxWidth) sx = l.width ? maxWidth / l.width : 0;
+      const w = l.width * sx;
+      const rtl = this.direction === 'rtl';
+      const a = this.textAlign;
+      const dx = a === 'center' ? -w / 2 : (a === 'right' || (a === 'end' && !rtl) || (a === 'start' && rtl)) ? -w : 0;
+      const b = this.textBaseline;
+      const dy = b === 'top' ? l.emTop : b === 'hanging' ? l.ascent * 0.8 : b === 'middle' ? (l.emTop - l.emBottom) / 2
+        : (b === 'bottom' || b === 'ideographic') ? -l.descent : 0;
+      const subs = [];
+      for (const g of l.glyphs) {
+        let first = 0;
+        for (const end of g.ends) {
+          const c = g.pts.slice(first, end);
+          first = end;
+          const flat = flatten(c, g.cubic);
+          if (flat.length < 2) continue;
+          subs.push({ points: flat.map(([px, py]) => this._point(x + dx + (g.pen + px) * sx, y + dy - py)), closed: true });
+        }
+      }
+      return { subs, layout: l };
+    }
+    fillText(text, x, y, maxWidth) {
+      if (!finite(x, y)) return;
+      const { subs } = this._textPaths(text, x, y, maxWidth);
+      this._send(1, this._color(this._fill), subs.map((s) => s.points));
+    }
+    strokeText(text, x, y, maxWidth) {
+      if (!finite(x, y)) return;
+      const { subs } = this._textPaths(text, x, y, maxWidth);
+      this._send(1, this._color(this._stroke), strokePolygons(subs, this._width * Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2])), this.lineCap, this.lineJoin));
+    }
     measureText(text) {
-      const m = /(\d+(?:\.\d+)?)px/.exec(this.font);
-      const size = m ? Number(m[1]) : 10;
+      const l = this._layout(String(text).replace(/[\t\n\f\r]/g, ' '));
+      // Each glyph's bounds in whole pixels (its curves', not its control points'), at its pen.
+      let left = Infinity, right = -Infinity, top = -Infinity, bottom = Infinity;
+      for (const g of l.glyphs) {
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, first = 0;
+        for (const end of g.ends) {
+          for (const [px, py] of flatten(g.pts.slice(first, end), g.cubic)) {
+            x0 = Math.min(x0, px); x1 = Math.max(x1, px); y0 = Math.min(y0, py); y1 = Math.max(y1, py);
+          }
+          first = end;
+        }
+        if (x0 === Infinity) continue;
+        left = Math.min(left, g.pen + Math.floor(x0)); right = Math.max(right, g.pen + Math.ceil(x1));
+        top = Math.max(top, Math.ceil(y1)); bottom = Math.min(bottom, Math.floor(y0));
+      }
+      if (left === Infinity) { left = 0; right = l.guessed ? l.width : 0; top = l.guessed ? l.ascent : 0; bottom = l.guessed ? -l.descent : 0; }
       const t = new TextMetrics();
-      const w = String(text).length * size * 0.5;
-      Object.assign(t, { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: size * 0.8,
-        actualBoundingBoxDescent: size * 0.2, fontBoundingBoxAscent: size * 0.8, fontBoundingBoxDescent: size * 0.2 });
+      Object.assign(t, { width: l.width, actualBoundingBoxLeft: -left, actualBoundingBoxRight: right,
+        actualBoundingBoxAscent: top, actualBoundingBoxDescent: -bottom,
+        fontBoundingBoxAscent: l.ascent, fontBoundingBoxDescent: l.descent });
       return t;
     }
     createLinearGradient() { return new CanvasGradient(); }

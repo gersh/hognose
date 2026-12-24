@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Text on canvases.** `fillText`, `strokeText` and `measureText` now use the browser's fonts.
+  That includes kerning, alignment, baselines, `maxWidth` and transforms, and fallback fonts for
+  characters a face lacks. Against Chromium with the same fonts, twelve drawings are each at
+  least 99% the same, and `measureText`'s widths agree within 0.1 px. `jspage --fonts DIR` gives
+  its pages the fonts.
+
 - **The HTTP cache lasts between runs.** With `--cache FILE` (`browse` and `gui`), what the
   cache holds is written after each page and read at the start. A second run's visit to
   sfpublicworks.org takes 0.28 s, not 1.8 s. Reading the file is proved to keep the cache within

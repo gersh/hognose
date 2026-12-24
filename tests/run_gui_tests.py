@@ -38,9 +38,13 @@ def png(w, h, rgb):
 
 STYLE = "<style>body{margin:0; font-family:'DejaVu Sans'} input,select,button,textarea{font-family:'DejaVu Sans'}</style>"
 SITE = {
-    # A canvas: a red square, a blue disc, and a click that paints the square green.
+    # A canvas: a red square, a blue disc, and a click that paints the square green; and one
+    # with text on it, in the window's fonts.
     '/canvas.html': STYLE + """<canvas id=c width=200 height=100 style='display:block'></canvas>
+<canvas id=t width=200 height=60 style='display:block'></canvas>
 <script>
+const t = document.getElementById('t').getContext('2d');
+t.font = 'bold 48px sans-serif'; t.fillText('IIII', 10, 50);
 const x = document.getElementById('c').getContext('2d');
 x.fillStyle = '#ff0000'; x.fillRect(0, 0, 100, 100);
 x.fillStyle = '#0000ff'; x.beginPath(); x.arc(150, 50, 40, 0, 2 * Math.PI); x.fill();
@@ -511,6 +515,10 @@ def case_canvas(base):
         expect(c, 150, BAR + 50, BLUE, 'the disc')
         expect(c, 150, BAR + 5, WHITE, 'outside the disc')
         expect(c, 300, BAR + 50, WHITE, 'past the canvas')
+        # The text canvas, below: black strokes of the Is, white beside them.
+        row = [at(c, x, BAR + 100 + 30) for x in range(0, 200)]
+        dark = sum(1 for v in row if near(v, 0x000000))
+        assert 20 <= dark <= 120, f'the text on the canvas: {dark} dark pixels across it'
         c.click(20, BAR + 20)
         update(c, 'drawn again')
         expect(c, 20, BAR + 20, GREEN, 'after the click')

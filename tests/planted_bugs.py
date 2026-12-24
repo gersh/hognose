@@ -1457,6 +1457,11 @@ BUGS = [
      "        if c.bytes > MAX_BYTES - size {\n            break;\n        }",
      "        if c.bytes > MAX_BYTES {\n            break;\n        }",
      "//cache"),
+    ("canvas text answers glyphs past its bound (a script could make it grow without end)",
+     "jsdom/src/canvas.rt",
+     "        if one.len() > 4 * MAX_ANSWER || glyphs.len() > 4 * MAX_ANSWER - one.len() {",
+     "        if one.len() > 4 * MAX_ANSWER {",
+     "//jsdom"),
 ]
 
 def main():

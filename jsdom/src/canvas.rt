@@ -314,14 +314,121 @@ fn draw(p: &mut crate::Page, i: usize, v: &[i64])
     }
 }
 
+/// The most characters one text call lays out, and the most numbers it answers.
+const MAX_TEXT: usize = 4096;
+const MAX_ANSWER: usize = 1 << 20;
+
+#[total]
+fn put32(out: &mut Vec<u8>, v: i64)
+    ensures { length out.new ≡ length out.old + 4 }
+{
+    let w = v.max(-(1i64 << 31)).min((1i64 << 32) - 1);
+    let u = (if w < 0 { w + (1i64 << 32) } else { w }) as u64;
+    out.push((u & 0xff) as u8);
+    out.push((u >> 8 & 0xff) as u8);
+    out.push((u >> 16 & 0xff) as u8);
+    out.push((u >> 24 & 0xff) as u8);
+}
+
+/// The font for code point `cp` in face `face`: the face if it has it, else the first font that
+/// does, else the face (whose missing glyph is drawn).
+#[total]
+fn pick(fonts: &[font::Font], face: usize, cp: u32) -> usize {
+    let f = if face < fonts.len() { face } else { 0 };
+    if f < fonts.len() && fonts[f].glyph(cp) != 0 {
+        return f;
+    }
+    for k in 0..fonts.len() {
+        if fonts[k].glyph(cp) != 0 {
+            return k;
+        }
+    }
+    f
+}
+
+/// Text laid out for a canvas: `v` is the face, the size (1/64 pixels per em) and the code
+/// points. The answer, as u32s (signed, in 1/64 pixels, y up): the width, the face's ascent and
+/// descent, the number of glyphs, then each glyph's pen position, whether its curves are cubic,
+/// its contours' ends, and its points (x, y, on the curve). Empty without fonts. It is proved
+/// bounded, whatever the script asks: at most `MAX_ANSWER` numbers and the four first.
+fn text(p: &crate::Page, v: &[i64]) -> Vec<u8>
+    ensures { length result ≤ 4 * types.canvas-MAX_ANSWER + 16 }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let Some(fonts) = &p.fonts else {
+        return out
+    };
+    let fonts = fonts.as_slice();
+    if fonts.len() == 0 {
+        return out;
+    }
+    let face = at(v, 0).max(0).min(1 << 20) as usize;
+    let size = at(v, 1).max(0).min(1 << 20) as u32;
+    let base = if face < fonts.len() { face } else { 0 };
+    let n = if v.len() > 2 { (v.len() - 2).min(MAX_TEXT) } else { 0 };
+    let mut glyphs: Vec<u8> = Vec::new();
+    let mut pen: i64 = 0;
+    let mut count: i64 = 0;
+    let mut last: Option<(usize, usize)> = None;
+    for t in 0..n {
+        let cp = at(v, t.saturating_add(2)).max(0).min(0x10ffff) as u32;
+        let fi = pick(fonts, base, cp);
+        if fi >= fonts.len() {
+            continue;
+        }
+        let f = &fonts[fi];
+        let g = f.glyph(cp);
+        if let Some((lf, lg)) = last {
+            if lf == fi {
+                pen = pen.saturating_add(font::scan::scaled(f, f.kerning(lg, g) as i64, size));
+            }
+        }
+        let o = font::glyf::outline(f, g, font::scan::scale(f, size));
+        // The glyph's numbers, kept only if the answer has room for all of them.
+        let mut one: Vec<u8> = Vec::new();
+        put32(&mut one, pen);
+        put32(&mut one, if o.cubic { 1 } else { 0 });
+        put32(&mut one, int(o.ends.len()));
+        for k in 0..o.ends.len() {
+            put32(&mut one, int(o.ends[k]));
+        }
+        let m = o.xs.len().min(o.ys.len()).min(o.on.len());
+        put32(&mut one, int(m));
+        for k in 0..m {
+            put32(&mut one, (o.xs[k] as i64).saturating_sub(o.pp1));
+            put32(&mut one, o.ys[k] as i64);
+            put32(&mut one, if o.on[k] { 1 } else { 0 });
+        }
+        if one.len() > 4 * MAX_ANSWER || glyphs.len() > 4 * MAX_ANSWER - one.len() {
+            break;
+        }
+        glyphs.extend_from_slice(one.as_slice());
+        count = count.saturating_add(1);
+        let (advance, _) = f.metrics(g);
+        pen = pen.saturating_add(font::scan::scaled(f, advance as i64, size));
+        last = Some((fi, g));
+    }
+    let f = &fonts[base];
+    put32(&mut out, pen);
+    put32(&mut out, font::scan::scaled(f, f.ascender as i64, size));
+    put32(&mut out, font::scan::scaled(f, 0i64.saturating_sub(f.descender as i64), size));
+    put32(&mut out, count);
+    out.extend_from_slice(glyphs.as_slice());
+    out
+}
+
 /// What `CANVAS` does on canvas `node`, by `b` (proved never to take the page past
 /// `MAX_SURFACES` surfaces: it starts with none): 0 makes its surface `s`'s width and height, and
 /// clear; 1 fills polygons; 2 clears where polygons cover; 3 answers a rectangle's pixels (as
-/// u32s, for `doml`); 4 writes pixels; 5 draws another canvas. `s` holds the numbers.
+/// u32s, for `doml`); 4 writes pixels; 5 draws another canvas; 6 lays out text (`text`). `s` holds the numbers.
 pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
     ensures { length p.old.canvases ≤ types.canvas-MAX_SURFACES → length p.new.canvases ≤ types.canvas-MAX_SURFACES }
 {
     let v = numbers(s);
+    if b == 6 {
+        p.out = text(p, v.as_slice());
+        return (p.out.len() / 4) as u64;
+    }
     if b == 0 {
         if p.canvases.len() > MAX_SURFACES {
             return crate::NO;

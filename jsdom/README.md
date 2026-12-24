@@ -239,6 +239,22 @@ antialiasing rasterizer (`font::scan`, as FreeType's), blending source over. The
 canvas's pixels as the element's picture. A page has at most 64 canvases, each at most 2²²
 pixels, and that is proved (`resize`, `call`).
 
+**Text on canvases.** `fillText`, `strokeText` and `measureText` use the browser's fonts. The
+page's `fonts` come from `gui`, and from `jspage --fonts DIR`. `canvas.js` reads the `font`
+shorthand (style, weight, size in any unit, family) as one of the six DejaVu faces: sans, serif
+or mono, each regular or bold. Generic and common family names are mapped to those faces. The
+host (`CANVAS` 6, `text`) lays the string out: each character in the face, or else the first font
+that has it, at its advance and the `kern` table's kerning. It answers the outlines' points, and
+`canvas.js` places them for `textAlign`, `textBaseline` (with Chromium's em box for `top` and
+`middle`), `maxWidth` and the transform. It fills them as one path, or strokes them. The answer
+is proved bounded, at most 2²⁰ numbers, whatever the script asks.
+
+`tests/run_canvas_text_tests.py` draws twelve cases in Chromium (given the same DejaVu files) and
+compares the pixels. Each case is at least 99% the same within 32 of 255, and most are 99.6–100%.
+The cases are faces, kerning, alignment, baselines, colour, strokes, rotation, scaling,
+`maxWidth`, and accents and Greek. Eight `measureText` cases agree: the width within 0.1 px, and
+the bounding boxes exactly.
+
 **Content Security Policy.** The page's policy (`Page::csp`, set by the loader from its headers
 and `<meta>` elements) is asked through the `POLICY` call before an inline script that a script
 inserted runs, by its nonce, and before an event handler attribute is compiled or a
@@ -280,8 +296,10 @@ URL pushed is not shown as the page's address.
   by one (only the last response, against `null` if a redirect tainted it), and scripts see no
   response headers but `Content-Type`. The browser sends requests when the scripts wait, one at
   a time.
-- **Canvas is partial.** Text isn't drawn (`fillText` does nothing, `measureText` guesses from
-  the font size), a gradient fills with its first colour and a pattern with nothing, `drawImage`
+- **Canvas is partial.** Text is drawn in the six DejaVu faces only: other families map to them,
+  there is no `@font-face`, no shaping (Arabic letters stand alone), no `letterSpacing`, and in
+  `jspage` without `--fonts` none is drawn (`measureText` guesses from the size). A gradient
+  fills with its first colour and a pattern with nothing, `drawImage`
   draws only another canvas (scripts have no images' pixels), there is no clipping, no shadows,
   no dashes and no composite operation but `source-over`, miter and bevel joins are drawn round,
   and `toDataURL` gives `data:,`. The text browser doesn't show canvases.
