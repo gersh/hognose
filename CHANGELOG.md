@@ -46,6 +46,10 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **Row subgrids.** `grid-template-rows: subgrid` lines cards' titles, texts and buttons up
+  across a row, and subgrids nest. A grid stretched by its container grows its `auto` rows to
+  fill the height, and an image with a percentage width needs no room at least, so a grid's
+  `auto` column holding one is no wider than the grid. Ubuntu went from 43% of boxes to 93%.
 - **Widths from `aspect-ratio`, image attributes as a ratio, thin lines, stretched grid items.**
   A box with a definite height and `aspect-ratio` gets its width from them; an `<img>`'s `width`
   and `height` attributes are an `aspect-ratio` for it (so a logo sized by height alone keeps its

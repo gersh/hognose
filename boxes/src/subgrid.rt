@@ -1,0 +1,161 @@
+//! Row subgrids (CSS Grid 2 §9): a grid item whose `grid-template-rows` is `subgrid` has no rows
+//! of its own but those of its parent grid that it spans. Its items' heights size the parent's
+//! rows, those on its first and last rows with its margin, border and padding at that edge added
+//! (and those of the subgrids around it whose edge it is at), and the items are placed in those
+//! rows. A subgrid is always stretched over the rows it spans. Subgrids in subgrids share the
+//! rows of the grid they are in.
+//!
+//! Not done: column subgrids; a subgrid's own `row-gap` (the parent's gaps are used); an item
+//! placed past a subgrid's last row is put in its last row; baselines across a subgrid's items.
+
+use crate::block::{add, clamp, get, sub};
+use crate::grid::{Cell, Want, fit, plan, span_size};
+use crate::{Box, Doc, visual_of};
+
+/// A subgrid being laid out: its box, the parent's row it starts at and how many it spans, the
+/// room its top and bottom edges (and those it is at of the subgrids around it) take from the
+/// items on its first and last rows, and its border box's top in the grid's.
+#[derive(Clone, Copy, Drop)]
+struct Sub {
+    k: usize,
+    off: usize,
+    n: usize,
+    top: i64,
+    bottom: i64,
+    origin: i64,
+}
+
+/// The most subgrids one grid's layout goes into.
+const MAX_SUBGRIDS: usize = 4096;
+
+/// Whether box `k` is a grid whose rows are its parent grid's.
+pub fn rows_subgrid(d: &Doc, boxes: &[Box], k: usize) -> bool {
+    let Some(b) = get(boxes, k) else {
+        return false
+    };
+    if !b.grid || b.out {
+        return false;
+    }
+    let g = visual_of(d, b.node).grid;
+    if g.rows == 0 {
+        return false;
+    }
+    match d.grids.tracks.get((g.rows - 1) as usize) {
+        Some(t) => t.subgrid,
+        None => false,
+    }
+}
+
+/// An item's rows in a subgrid of `n` rows: in it, at least one.
+fn within(r0: usize, r1: usize, n: usize) -> (usize, usize) {
+    let a = r0.min(n.saturating_sub(1));
+    (a, r1.max(a.saturating_add(1)).min(n))
+}
+
+/// The subgrids among a grid's items `cells`.
+fn outer(d: &Doc, boxes: &[Box], cells: &[Cell]) -> Vec<Sub> {
+    let mut todo: Vec<Sub> = Vec::new();
+    for c in cells {
+        if rows_subgrid(d, boxes, c.item) && c.r1 > c.r0 && todo.len() < MAX_SUBGRIDS {
+            todo.push(Sub { k: c.item, off: c.r0, n: c.r1.saturating_sub(c.r0), top: 0, bottom: 0, origin: 0 });
+        }
+    }
+    todo
+}
+
+/// What the items of the subgrids among a grid's items `cells` want of its rows, added to `out`.
+pub fn wants(d: &Doc, boxes: &[Box], cells: &[Cell], out: &mut Vec<Want>) {
+    let mut todo = outer(d, boxes, cells);
+    let mut seen: usize = 0;
+    while seen < MAX_SUBGRIDS {
+        seen += 1;
+        let Some(s) = todo.pop() else {
+            return
+        };
+        let Some(b) = get(boxes, s.k) else {
+            continue
+        };
+        let top = add(s.top, add(b.margin[0], b.content_top()));
+        let bottom = add(s.bottom, add(b.margin[2], add(b.border[2], b.padding[2])));
+        let p = plan(d, boxes, s.k, Some(b.content_width()), None);
+        for c in p.cells.as_slice() {
+            let (a, e) = within(c.r0, c.r1, s.n);
+            let edge_top = if a == 0 { top } else { 0 };
+            let edge_bottom = if e == s.n { bottom } else { 0 };
+            if rows_subgrid(d, boxes, c.item) {
+                if todo.len() < MAX_SUBGRIDS {
+                    todo.push(Sub { k: c.item, off: s.off.saturating_add(a), n: e.saturating_sub(a), top: edge_top, bottom: edge_bottom, origin: 0 });
+                }
+            } else if let Some(x) = get(boxes, c.item) {
+                let h = clamp(x.margin[0].saturating_add(x.h).saturating_add(x.margin[2]));
+                let h = add(h, add(edge_top, edge_bottom));
+                out.push(Want { start: s.off.saturating_add(a), end: s.off.saturating_add(e), min: h, max: h });
+            }
+        }
+    }
+}
+
+/// The subgrids among a grid's items `cells`, stretched over their rows, and their items placed
+/// in them: the grid's rows start at `at` and are `sizes` high, its content `top0` down its
+/// border box.
+pub fn place(d: &Doc, boxes: &mut Vec<Box>, cells: &[Cell], at: &[i64], sizes: &[i64], top0: i64) {
+    let mut todo = outer(d, boxes.as_slice(), cells);
+    for s in todo.as_mut_slice() {
+        let Some(b) = get(boxes.as_slice(), s.k) else {
+            continue
+        };
+        let (mt, mb) = (b.margin[0], b.margin[2]);
+        let start = if s.off < at.len() { at[s.off] } else { 0 };
+        let area = span_size(at, sizes, s.off, s.off.saturating_add(s.n));
+        s.origin = clamp(top0.saturating_add(start).saturating_add(mt));
+        if let Some(x) = boxes.get_mut(s.k) {
+            x.h = sub(area, add(mt, mb)).max(0);
+            x.y = s.origin;
+        }
+    }
+    // A row's top and bottom in the grid's border box.
+    let row_top = |r: usize| -> i64 { if r < at.len() { add(top0, at[r]) } else { top0 } };
+    let row_bottom = |r: usize| -> i64 {
+        if r < at.len() && r < sizes.len() { add(top0, add(at[r], sizes[r])) } else { top0 }
+    };
+    let mut seen: usize = 0;
+    while seen < MAX_SUBGRIDS {
+        seen += 1;
+        let Some(s) = todo.pop() else {
+            return
+        };
+        let Some(b) = get(boxes.as_slice(), s.k) else {
+            continue
+        };
+        let content_top = add(s.origin, b.content_top());
+        let content_bottom = sub(add(s.origin, b.h), add(b.border[2], b.padding[2]));
+        let items = visual_of(d, b.node).flow.align_items;
+        let p = plan(d, boxes.as_slice(), s.k, Some(b.content_width()), None);
+        for c in p.cells.as_slice() {
+            let (a, e) = within(c.r0, c.r1, s.n);
+            let k = c.item;
+            let top = if a == 0 { content_top } else { row_top(s.off.saturating_add(a)) };
+            let bottom = if e == s.n { content_bottom } else { row_bottom(s.off.saturating_add(e).saturating_sub(1)) };
+            let area = sub(bottom, top).max(0);
+            if rows_subgrid(d, boxes.as_slice(), k) {
+                let Some(x) = get(boxes.as_slice(), k) else {
+                    continue
+                };
+                let (mt, mb) = (x.margin[0], x.margin[2]);
+                let origin = add(top, mt);
+                if let Some(x) = boxes.get_mut(k) {
+                    x.h = sub(area, add(mt, mb)).max(0);
+                    x.y = sub(origin, s.origin);
+                }
+                if todo.len() < MAX_SUBGRIDS {
+                    todo.push(Sub { k, off: s.off.saturating_add(a), n: e.saturating_sub(a), top: 0, bottom: 0, origin });
+                }
+            } else {
+                let off = fit(d, boxes, k, area, items);
+                if let Some(x) = boxes.get_mut(k) {
+                    x.y = sub(add(top, add(off, x.margin[0])), s.origin);
+                }
+            }
+        }
+    }
+}

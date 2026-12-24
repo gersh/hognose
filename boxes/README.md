@@ -121,7 +121,12 @@ control with the keyboard.
   and growth limits from single-span items, then from spanning ones, maximizing, `fr` with a
   definite and an indefinite size, and stretching `auto` tracks. `justify-items`/`-self` and
   `align-items`/`-self` (stretch, start, end, center, baseline as start), auto margins,
-  `gap`; a grid's intrinsic widths.
+  `gap`; a grid's intrinsic widths. A grid stretched by its container (a grid area or a flex
+  line) has a definite height, which its `auto` rows grow to fill (`grid_stretch.rt`). Row
+  subgrids (`subgrid.rt`, CSS Grid 2 §9): `grid-template-rows: subgrid` gives an item its
+  parent's rows; its items size them (those on its edge rows with its margin, border and padding
+  added) and sit in them, nested subgrids too, and the subgrid is stretched over them. Not yet:
+  column subgrids, a subgrid's own `row-gap`, items past a subgrid's last row.
 - A box that starts a formatting context (the root, floats, inline-blocks, cells, `overflow`
   other than `visible`, `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
   children's margins inside it. The body's `overflow` goes to the viewport when the root's is
@@ -296,13 +301,13 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 876,561 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 894,450 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
 
 Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brackets,
-`justify-content`/`align-content` on a grid, subgrid and baselines shared across a row; opacity on inline elements, rotation and skewing, text at a scale, a negative
+`justify-content`/`align-content` on a grid, column subgrids and baselines shared across a row; opacity on inline elements, rotation and skewing, text at a scale, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `align-content` and
 `wrap-reverse` (as `wrap`), floats painted in their own layer (tree order), a float's
@@ -389,14 +394,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 111 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 114 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 222/222 page layouts, 7,402/7,402 elements;
+    800 and 360 px wide: 228/228 page layouts, 7,534/7,534 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    1,030/1,044 page layouts with every box within 1 px; 56,958/57,640 elements. The rest are mostly
+    1,042/1,056 page layouts with every box within 1 px; 57,222/57,904 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
