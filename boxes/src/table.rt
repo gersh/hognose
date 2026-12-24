@@ -38,6 +38,38 @@ fn cell_visual(d: &Doc, b: &Box) -> visual::Visual {
     if b.kind == Kind::Anonymous { visual::initial() } else { visual_of(d, b.node) }
 }
 
+/// Whether a cell lines up on its row's baseline: `baseline`, and the values that act as it in
+/// a cell (CSS 2.1 §17.5.3: all but `top`, `middle` and `bottom`).
+fn on_baseline(d: &Doc, b: &Box) -> bool {
+    match cell_visual(d, b).valign {
+        VAlign::Top | VAlign::Middle | VAlign::Bottom => false,
+        _ => true,
+    }
+}
+
+/// A cell's baseline from its border box's top: its first line's, or with no line the bottom of
+/// its content box.
+fn cell_baseline(b: &Box) -> i64 {
+    match b.first_baseline {
+        Some(v) => v,
+        None => sub(b.h, add(b.padding[2], b.border[2])),
+    }
+}
+
+/// A row's baseline from its top: the lowest of its baseline-aligned cells' baselines, of the
+/// cells in it alone (one spanning rows stays at its top).
+fn row_baseline(d: &Doc, boxes: &[Box], cells: &[usize]) -> i64 {
+    let mut r: i64 = 0;
+    for &c in cells {
+        if let Some(cb) = get(boxes, c) {
+            if cb.row_span <= 1 && on_baseline(d, cb) {
+                r = r.max(cell_baseline(cb));
+            }
+        }
+    }
+    r
+}
+
 /// A cell's horizontal borders and padding in pixels.
 fn cell_extra(d: &Doc, b: &Box) -> i64 {
     let v = cell_visual(d, b);
@@ -537,10 +569,13 @@ fn row_heights(d: &Doc, boxes: &[Box], rs: &[usize], table_node: usize, sp: i64)
             }
             _ => 0,
         };
+        // A cell on the row's baseline is moved down to it, and the row holds it there.
+        let base = row_baseline(d, boxes, rb.children.as_slice());
         for &c in rb.children.as_slice() {
             if let Some(cb) = get(boxes, c) {
                 if cb.row_span <= 1 {
-                    h = h.max(need(cb));
+                    let down = if on_baseline(d, cb) { sub(base, cell_baseline(cb)).max(0) } else { 0 };
+                    h = h.max(add(need(cb), down));
                     if let visual::Len::Px(_) = cell_visual(d, cb).height {
                         fixed = true;
                     }
@@ -651,7 +686,10 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
     // Captions above the table's border; `shift` keeps how tall they are, for painting.
     let mut y: i64 = 0;
     for &c in kids.as_slice() {
-        if c < boxes.len() && boxes[c].kind != Kind::Row && !visual_of(d, boxes[c].node).caption_bottom {
+        // An absolutely positioned caption takes no room (it is placed later, on its own).
+        if c < boxes.len() && boxes[c].kind != Kind::Row && !visual_of(d, boxes[c].node).caption_bottom
+            && !crate::build::out_of_flow(d, boxes[c].node)
+        {
             let (mt, h, mb) = (boxes[c].margin[0], boxes[c].h, boxes[c].margin[2]);
             boxes[c].y = clamp(y.saturating_add(mt));
             y = clamp(y.saturating_add(mt).saturating_add(h).saturating_add(mb));
@@ -675,6 +713,7 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
             continue;
         }
         let cells = boxes[r].children.clone();
+        let base = row_baseline(d, boxes.as_slice(), cells.as_slice());
         boxes[r].y = y;
         boxes[r].h = h;
         for &c in cells.as_slice() {
@@ -687,7 +726,8 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
             let dy = match cell_visual(d, &boxes[c]).valign {
                 VAlign::Middle => sub(h, ch).max(0) / 2,
                 VAlign::Bottom => sub(h, ch).max(0),
-                _ => 0,
+                VAlign::Top => 0,
+                _ => if boxes[c].row_span <= 1 { sub(base, cell_baseline(&boxes[c])).max(0) } else { 0 },
             };
             shift_content(boxes, ifcs, c, dy);
             if c < boxes.len() {
@@ -697,6 +737,17 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
         }
         y = clamp(y.saturating_add(h).saturating_add(sp));
     }
+    // An absolutely positioned caption's static place is the table's content box's top.
+    let left = match get(boxes.as_slice(), t) {
+        Some(b) => b.content_left(),
+        None => 0,
+    };
+    for &c in kids.as_slice() {
+        if c < boxes.len() && boxes[c].kind != Kind::Row && crate::build::out_of_flow(d, boxes[c].node) {
+            boxes[c].x = clamp(left.saturating_add(boxes[c].margin[3]));
+            boxes[c].y = clamp(top.saturating_add(boxes[c].margin[0]));
+        }
+    }
     // Captions below come after the table's border: `below` keeps how tall they are.
     let start = match get(boxes.as_slice(), t) {
         Some(b) => add(y, add(b.padding[2], b.border[2])),
@@ -704,7 +755,9 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, t: usize) -> 
     };
     let mut below: i64 = 0;
     for &c in kids.as_slice() {
-        if c < boxes.len() && boxes[c].kind != Kind::Row && visual_of(d, boxes[c].node).caption_bottom {
+        if c < boxes.len() && boxes[c].kind != Kind::Row && visual_of(d, boxes[c].node).caption_bottom
+            && !crate::build::out_of_flow(d, boxes[c].node)
+        {
             let (mt, h, mb) = (boxes[c].margin[0], boxes[c].h, boxes[c].margin[2]);
             boxes[c].y = clamp(start.saturating_add(below).saturating_add(mt));
             below = clamp(below.saturating_add(mt).saturating_add(h).saturating_add(mb));

@@ -46,6 +46,11 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **Cells on their row's baseline, number line heights to the 1/64 px.** A cell with
+  `vertical-align: baseline` moves down to its row's baseline (CSS 2.1 §17.5.3), an absolutely
+  positioned caption takes no room in its table, and `line-height: 1.4` at 16px is
+  22.390625px a line, as Chromium makes it, not 22.40625px. PyPI went from 53% of its boxes
+  in place to 98.6%.
 - **Header cells and column flex baselines.** A `<th>` inherits its table's `text-align: left`
   instead of centering, and an inline column flex box sits on its first item's baseline even
   when that item is an image. PyPI went from 12% of its boxes in place to 53%.

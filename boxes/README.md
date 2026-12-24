@@ -52,8 +52,9 @@ control with the keyboard.
   them, each text node's run snapped up to 1/64 px once at its end as Blink snaps a text item
   (each piece's width is how much the snapped total grows), and line heights from the fonts'
   rounded ascent, descent and line gap. Text is shaped at the font size cut to 1/64 px, as
-  FreeType takes it, but a number `line-height` multiplies the finer size Chromium's computed
-  style keeps (14.4 px, not 14.390625) and is rounded to the nearest 1/64 px. What fits on a line may pass its edge by one layout
+  FreeType takes it, but a number `line-height` is, as Chromium has it, a percentage of the
+  font size rounded to 1/64 px (14.4 px is 14.40625), the product cut down to a whole 1/64 px
+  (16 px at 1.4 is 22.390625 px). What fits on a line may pass its edge by one layout
   unit, as Blink's line breaker allows.
 - `inline-block` and images as atoms on lines, sized from `width`/`height`, the image or both;
   block-level images. An inline-block sits on its last line's baseline, an inline flex or grid
@@ -75,7 +76,12 @@ control with the keyboard.
   grows them as Blink does: the rows without a set height by their heights, else the empty ones
   evenly, else all; hit testing puts its rows under it),
   `width` (as a border box), `border-spacing`, captions above the table's border, row groups,
-  `vertical-align` in cells, nested tables, `border` and `cellpadding` attributes.
+  `vertical-align` in cells (a `baseline` cell, and one with a value that acts as it there, is
+  moved down to the lowest first-line baseline in its row, or its content box's bottom where
+  it has no line, and the row grows to hold it; not done: a cell spanning rows stays at its
+  top), nested tables, `border` and `cellpadding` attributes. An absolutely positioned
+  caption takes no room, shrinks to fit and starts at the table's content box's top (not
+  done: Chromium puts it below a `<thead>`).
   `border-collapse: collapse`: no spacing, and the table and its cells each own half of the
   borders they share, the table's side taking the widest of its own and its cells' (with its
   color). Where unequal widths meet inside the table, each cell still keeps half its own, where
@@ -283,7 +289,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 840,783 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 858,672 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -376,14 +382,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 105 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 108 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 210/210 page layouts, 6,502/6,502 elements;
+    800 and 360 px wide: 216/216 page layouts, 7,278/7,278 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    1,006/1,020 page layouts with every box within 1 px; 55,158/55,840 elements. The rest are mostly
+    1,018/1,032 page layouts with every box within 1 px; 56,710/57,392 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
