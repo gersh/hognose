@@ -105,10 +105,11 @@ and aren't checked in.
 | `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
 | `history.html` | `pushState` and `replaceState` (with `location` following), a fragment entry, the origin and clone checks, `back` and `forward` with `popstate` and `hashchange`, `structuredClone` with cycles | 0.2 s |
 | `keys.html` | focus moving with clicks (`focus`, `blur`, `focusin`, `focusout` with `relatedTarget`), key events as keys are pressed (`keydown`, `keypress`, `keyup`, trusted), a key refused by its `keydown`, `beforeinput` and `inputType`, Enter's `charCode` | 0.2 s |
+| `canvas.html` | `<canvas>` 2D: filled and cleared rectangles read back by `getImageData` (an antialiased half pixel, blue at half opacity over red), a circle whose coverage adds up to its area, a stroke, a transform with `save`/`restore`, `putImageData`, one canvas drawn on another, `Path2D` and `isPointInPath`, a resize that clears | 0.7 s |
 | `storage.html` | `localStorage` from a storage file: the page's origin's item and not another's, items as properties, the quota's `QuotaExceededError`, `sessionStorage` apart, and the file it leaves | 0.2 s |
 | `activation.html` | what a click does: a label's checkbox, a cancelled click put back, radio groups, a button's form submitted with its submitter, reset, a summary's details, `window.event`, a fragment link's `hashchange`, a `javascript:` link, a body's `onload` | 0.2 s |
 
-All ten match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
+All eleven match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
 
 **WPT `dom/nodes`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT` runs each test file through
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
@@ -192,6 +193,15 @@ an item is hidden by a property of the same name on `Storage.prototype`. Past th
 **1,259 of 1,297** (97.1%) now. The rest need a second window or a frame on the same origin (`storage` events,
 `window.open`) or a `BroadcastChannel`.
 
+**Canvas.** `engine/canvas.js` keeps a 2D context's state (styles, the transform, `save` and
+`restore`, the path) and turns paths into polygons in device pixels: arcs, ellipses and curves
+become lines about a pixel long, and a stroke becomes a rectangle along each segment and a disc
+at each join, all wound one way so that they fill as their union. The host (`src/canvas.rt`, the
+`CANVAS` call) keeps each canvas's pixels and fills the polygons with the font crate's
+antialiasing rasterizer (`font::scan`, as FreeType's), blending source over. The GUI paints a
+canvas's pixels as the element's picture. A page has at most 64 canvases, each at most 2²²
+pixels, and that is proved (`resize`, `call`).
+
 **CORS.** A script's request to another origin goes by the Fetch Standard's CORS protocol
 (`loader::script_fetch`): `Origin` is sent, cookies go only with the `include` credentials mode,
 and a request that isn't simple (a method other than `GET`, `HEAD` and `POST`, or a content type
@@ -224,6 +234,11 @@ URL pushed is not shown as the page's address.
   by one (only the last response, against `null` if a redirect tainted it), and scripts see no
   response headers but `Content-Type`. The browser sends requests when the scripts wait, one at
   a time.
+- **Canvas is partial.** Text isn't drawn (`fillText` does nothing, `measureText` guesses from
+  the font size), a gradient fills with its first colour and a pattern with nothing, `drawImage`
+  draws only another canvas (scripts have no images' pixels), there is no clipping, no shadows,
+  no dashes and no composite operation but `source-over`, miter and bevel joins are drawn round,
+  and `toDataURL` gives `data:,`. The text browser doesn't show canvases.
 - **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,
   `keypress`, `beforeinput`, `input` and `keyup`, and a click moves the focus; the pager types a
   whole value at once, with `input` and `change` only. There is no mouse movement (no

@@ -1,0 +1,476 @@
+  // `<canvas>` 2D drawing. The host keeps each canvas's pixels (jsdom/src/canvas.rt): this side
+  // keeps the context's state, turns paths into polygons in device pixels (the transform applied,
+  // curves made lines), and sends them as numbers, 1/64 pixels, for the host to fill.
+  const CANVAS = 47;
+  const NAMED_COLORS = {
+    black: [0, 0, 0], white: [255, 255, 255], red: [255, 0, 0], lime: [0, 255, 0], green: [0, 128, 0],
+    blue: [0, 0, 255], yellow: [255, 255, 0], cyan: [0, 255, 255], aqua: [0, 255, 255],
+    magenta: [255, 0, 255], fuchsia: [255, 0, 255], gray: [128, 128, 128], grey: [128, 128, 128],
+    silver: [192, 192, 192], maroon: [128, 0, 0], olive: [128, 128, 0], navy: [0, 0, 128],
+    purple: [128, 0, 128], teal: [0, 128, 128], orange: [255, 165, 0], pink: [255, 192, 203],
+    brown: [165, 42, 42], gold: [255, 215, 0], indigo: [75, 0, 130], violet: [238, 130, 238],
+    darkgray: [169, 169, 169], darkgrey: [169, 169, 169], lightgray: [211, 211, 211],
+    lightgrey: [211, 211, 211], darkred: [139, 0, 0], darkgreen: [0, 100, 0], darkblue: [0, 0, 139],
+    lightblue: [173, 216, 230], steelblue: [70, 130, 180], tomato: [255, 99, 71],
+    coral: [255, 127, 80], salmon: [250, 128, 114], crimson: [220, 20, 60], skyblue: [135, 206, 235],
+    royalblue: [65, 105, 225], forestgreen: [34, 139, 34], seagreen: [46, 139, 87],
+    slategray: [112, 128, 144], whitesmoke: [245, 245, 245], beige: [245, 245, 220],
+  };
+  // A CSS colour as [r, g, b, a] (a from 0 to 1), or null if it isn't one this knows.
+  const parseColor = (text) => {
+    const s = String(text).trim().toLowerCase();
+    if (s === 'transparent') return [0, 0, 0, 0];
+    if (NAMED_COLORS[s]) return [...NAMED_COLORS[s], 1];
+    let m = /^#([0-9a-f]+)$/.exec(s);
+    if (m) {
+      const h = m[1];
+      const d = (i, n) => parseInt(h.substr(i * n, n).repeat(3 - n), 16);
+      if (h.length === 3 || h.length === 4) return [d(0, 1), d(1, 1), d(2, 1), h.length === 4 ? d(3, 1) / 255 : 1];
+      if (h.length === 6 || h.length === 8) return [d(0, 2), d(1, 2), d(2, 2), h.length === 8 ? d(3, 2) / 255 : 1];
+      return null;
+    }
+    m = /^(rgba?|hsla?)\(([^)]*)\)$/.exec(s);
+    if (!m) return null;
+    const parts = m[2].split(/[\s,/]+/).filter((p) => p !== '');
+    if (parts.length < 3) return null;
+    const num = (p, scale) => (p.endsWith('%') ? parseFloat(p) * scale / 100 : parseFloat(p));
+    const alpha = parts.length > 3 ? Math.max(0, Math.min(1, num(parts[3], 1))) : 1;
+    let rgb;
+    if (m[1].startsWith('rgb')) rgb = parts.slice(0, 3).map((p) => num(p, 255));
+    else {
+      const h = ((parseFloat(parts[0]) % 360) + 360) % 360 / 360;
+      const sat = num(parts[1], 1), l = num(parts[2], 1);
+      const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat, p = 2 * l - q;
+      const hue = (t) => {
+        t = (t + 1) % 1;
+        return t < 1 / 6 ? p + (q - p) * 6 * t : t < 1 / 2 ? q : t < 2 / 3 ? p + (q - p) * (2 / 3 - t) * 6 : p;
+      };
+      rgb = [hue(h + 1 / 3), hue(h), hue(h - 1 / 3)].map((v) => v * 255);
+    }
+    if (rgb.some((v) => Number.isNaN(v)) || Number.isNaN(alpha)) return null;
+    return [...rgb.map((v) => Math.round(Math.max(0, Math.min(255, v)))), alpha];
+  };
+  const serializeColor = ([r, g, b, a]) => (a === 1
+    ? '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')
+    : `rgba(${r}, ${g}, ${b}, ${String(Math.round(a * 1000) / 1000).replace(/^0\./, '0.')})`);
+
+  // A gradient is drawn as its first stop's colour, and a pattern as nothing (see the README).
+  class CanvasGradient {
+    constructor() { this._stops = []; }
+    addColorStop(offset, color) {
+      offset = Number(offset);
+      if (!(offset >= 0 && offset <= 1)) throw new DOMException('The offset is outside 0 to 1', 'IndexSizeError');
+      const c = parseColor(color);
+      if (!c) throw new DOMException('Not a colour', 'SyntaxError');
+      this._stops.push([offset, c]);
+      this._stops.sort((a, b) => a[0] - b[0]);
+    }
+  }
+  class CanvasPattern { setTransform() {} }
+  class ImageData {
+    constructor(a, b, c) {
+      let data, w, h;
+      if (a instanceof Uint8ClampedArray) {
+        data = a; w = b >>> 0;
+        if (w === 0 || data.length % 4 || (data.length / 4) % w) throw new DOMException('The data does not fit', 'IndexSizeError');
+        h = c === undefined ? data.length / 4 / w : c >>> 0;
+        if (h * w * 4 !== data.length) throw new DOMException('The data does not fit', 'IndexSizeError');
+      } else {
+        w = a >>> 0; h = b >>> 0;
+        if (w === 0 || h === 0) throw new DOMException('The size is zero', 'IndexSizeError');
+        data = new Uint8ClampedArray(w * h * 4);
+      }
+      Object.defineProperties(this, {
+        width: { value: w, enumerable: true }, height: { value: h, enumerable: true },
+        data: { value: data, enumerable: true }, colorSpace: { value: 'srgb', enumerable: true },
+      });
+    }
+  }
+  class TextMetrics {}
+
+  const MAX_POINTS = 100000;
+  const finite = (...v) => v.every((x) => Number.isFinite(x));
+  const STATE = ['fillStyle', 'strokeStyle', 'globalAlpha', 'lineWidth', 'lineCap', 'lineJoin', 'miterLimit',
+    'font', 'textAlign', 'textBaseline', 'globalCompositeOperation', 'shadowBlur', 'shadowColor',
+    'shadowOffsetX', 'shadowOffsetY', 'imageSmoothingEnabled', 'direction', 'lineDashOffset'];
+  const contexts = new WeakMap();
+
+  class CanvasRenderingContext2D {
+    constructor(canvas) {
+      this._canvas = canvas;
+      this._m = [1, 0, 0, 1, 0, 0];
+      this._paths = [];
+      this._stack = [];
+      this._dash = [];
+      Object.assign(this, {
+        _fill: '#000000', _stroke: '#000000', _alpha: 1, _width: 1, lineCap: 'butt', lineJoin: 'miter',
+        miterLimit: 10, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
+        globalCompositeOperation: 'source-over', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)',
+        shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, direction: 'inherit', lineDashOffset: 0,
+      });
+    }
+    get canvas() { return this._canvas; }
+    get fillStyle() { return this._fill; }
+    set fillStyle(v) { const s = this._style(v); if (s !== null) this._fill = s; }
+    get strokeStyle() { return this._stroke; }
+    set strokeStyle(v) { const s = this._style(v); if (s !== null) this._stroke = s; }
+    _style(v) {
+      if (v instanceof CanvasGradient || v instanceof CanvasPattern) return v;
+      const c = parseColor(v);
+      return c ? serializeColor(c) : null;
+    }
+    get globalAlpha() { return this._alpha; }
+    set globalAlpha(v) { v = Number(v); if (v >= 0 && v <= 1) this._alpha = v; }
+    get lineWidth() { return this._width; }
+    set lineWidth(v) { v = Number(v); if (Number.isFinite(v) && v > 0) this._width = v; }
+    getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; }
+
+    save() {
+      const s = { m: this._m.slice(), dash: this._dash.slice(), _fill: this._fill, _stroke: this._stroke, _alpha: this._alpha, _width: this._width };
+      for (const k of STATE) if (!(('_' + k) in s) && k !== 'fillStyle' && k !== 'strokeStyle' && k !== 'globalAlpha' && k !== 'lineWidth') s[k] = this[k];
+      this._stack.push(s);
+    }
+    restore() {
+      const s = this._stack.pop();
+      if (!s) return;
+      this._m = s.m; this._dash = s.dash;
+      for (const k of Object.keys(s)) if (k !== 'm' && k !== 'dash') this[k] = s[k];
+    }
+    reset() {
+      Object.assign(this, new CanvasRenderingContext2D(this._canvas));
+      surface(this._canvas, true);
+    }
+    isContextLost() { return false; }
+
+    // The transform.
+    _apply(a, b, c, d, e, f) {
+      const [m0, m1, m2, m3, m4, m5] = this._m;
+      this._m = [m0 * a + m2 * b, m1 * a + m3 * b, m0 * c + m2 * d, m1 * c + m3 * d, m0 * e + m2 * f + m4, m1 * e + m3 * f + m5];
+    }
+    transform(a, b, c, d, e, f) { if (finite(a, b, c, d, e, f)) this._apply(a, b, c, d, e, f); }
+    setTransform(a = 1, b = 0, c = 0, d = 1, e = 0, f = 0) {
+      if (typeof a === 'object' && a !== null) ({ a = 1, b = 0, c = 0, d = 1, e = 0, f = 0 } = a);
+      if (finite(a, b, c, d, e, f)) this._m = [a, b, c, d, e, f].map(Number);
+    }
+    resetTransform() { this._m = [1, 0, 0, 1, 0, 0]; }
+    getTransform() { const [a, b, c, d, e, f] = this._m; return typeof DOMMatrix === 'function' ? new DOMMatrix([a, b, c, d, e, f]) : { a, b, c, d, e, f }; }
+    translate(x, y) { if (finite(x, y)) this._apply(1, 0, 0, 1, x, y); }
+    scale(x, y) { if (finite(x, y)) this._apply(x, 0, 0, y, 0, 0); }
+    rotate(t) { if (finite(t)) this._apply(Math.cos(t), Math.sin(t), -Math.sin(t), Math.cos(t), 0, 0); }
+    _point(x, y) { const m = this._m; return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; }
+
+    // Paths: subpaths of points in device pixels, each with whether it is closed.
+    beginPath() { this._paths = []; }
+    _last() { return this._paths[this._paths.length - 1]; }
+    _add(p) {
+      let sub = this._last();
+      if (!sub || sub.closed) { sub = { points: [], closed: false }; this._paths.push(sub); }
+      if (sub.points.length < MAX_POINTS) sub.points.push(p);
+    }
+    moveTo(x, y) { if (finite(x, y)) this._paths.push({ points: [this._point(x, y)], closed: false }); }
+    lineTo(x, y) { if (finite(x, y)) this._add(this._point(x, y)); }
+    closePath() {
+      const sub = this._last();
+      if (sub && sub.points.length) { sub.closed = true; this._paths.push({ points: [sub.points[0]], closed: false }); }
+    }
+    rect(x, y, w, h) {
+      if (!finite(x, y, w, h)) return;
+      this.moveTo(x, y); this.lineTo(x + w, y); this.lineTo(x + w, y + h); this.lineTo(x, y + h); this.closePath();
+    }
+    roundRect(x, y, w, h, r = 0) {
+      const rad = Math.max(0, Math.min(Number(Array.isArray(r) ? r[0] ?? 0 : (typeof r === 'object' ? r.x ?? 0 : r)), Math.abs(w) / 2, Math.abs(h) / 2));
+      if (!finite(x, y, w, h, rad)) return;
+      if (rad === 0) return this.rect(x, y, w, h);
+      this.moveTo(x + rad, y);
+      this.arcTo(x + w, y, x + w, y + h, rad); this.arcTo(x + w, y + h, x, y + h, rad);
+      this.arcTo(x, y + h, x, y, rad); this.arcTo(x, y, x + w, y, rad);
+      this.closePath();
+    }
+    _cursor() {
+      // The last point in user space, for curves (the inverse of the transform).
+      const sub = this._last();
+      if (!sub || !sub.points.length) return null;
+      const [px, py] = sub.points[sub.points.length - 1];
+      const [a, b, c, d, e, f] = this._m;
+      const det = a * d - b * c;
+      if (!det) return null;
+      return [(d * (px - e) - c * (py - f)) / det, (a * (py - f) - b * (px - e)) / det];
+    }
+    _steps(len) { return Math.max(4, Math.min(512, Math.ceil(len * Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2]))))); }
+    quadraticCurveTo(cx, cy, x, y) {
+      if (!finite(cx, cy, x, y)) return;
+      const p0 = this._cursor();
+      if (!p0) { this.moveTo(cx, cy); return this.lineTo(x, y); }
+      const n = this._steps(Math.hypot(cx - p0[0], cy - p0[1]) + Math.hypot(x - cx, y - cy));
+      for (let i = 1; i <= n; i++) {
+        const t = i / n, u = 1 - t;
+        this._add(this._point(u * u * p0[0] + 2 * u * t * cx + t * t * x, u * u * p0[1] + 2 * u * t * cy + t * t * y));
+      }
+    }
+    bezierCurveTo(c1x, c1y, c2x, c2y, x, y) {
+      if (!finite(c1x, c1y, c2x, c2y, x, y)) return;
+      const p0 = this._cursor();
+      if (!p0) { this.moveTo(c1x, c1y); return this.lineTo(x, y); }
+      const n = this._steps(Math.hypot(c1x - p0[0], c1y - p0[1]) + Math.hypot(c2x - c1x, c2y - c1y) + Math.hypot(x - c2x, y - c2y));
+      for (let i = 1; i <= n; i++) {
+        const t = i / n, u = 1 - t;
+        const k0 = u * u * u, k1 = 3 * u * u * t, k2 = 3 * u * t * t, k3 = t * t * t;
+        this._add(this._point(k0 * p0[0] + k1 * c1x + k2 * c2x + k3 * x, k0 * p0[1] + k1 * c1y + k2 * c2y + k3 * y));
+      }
+    }
+    ellipse(x, y, rx, ry, rot, a0, a1, ccw = false) {
+      if (!finite(x, y, rx, ry, rot, a0, a1)) return;
+      if (rx < 0 || ry < 0) throw new DOMException('The radius is negative', 'IndexSizeError');
+      let sweep = a1 - a0;
+      const full = 2 * Math.PI;
+      if (!ccw && sweep >= full) sweep = full;
+      else if (ccw && -sweep >= full) sweep = -full;
+      else if (!ccw) sweep = ((sweep % full) + full) % full;
+      else sweep = -((((-sweep) % full) + full) % full);
+      const n = Math.max(2, Math.ceil(this._steps(Math.max(rx, ry) * Math.abs(sweep)) ));
+      const cr = Math.cos(rot), sr = Math.sin(rot);
+      for (let i = 0; i <= n; i++) {
+        const t = a0 + sweep * i / n;
+        const ex = rx * Math.cos(t), ey = ry * Math.sin(t);
+        const p = this._point(x + ex * cr - ey * sr, y + ex * sr + ey * cr);
+        if (i === 0 && (!this._last() || this._last().closed)) this._paths.push({ points: [p], closed: false });
+        else this._add(p);
+      }
+    }
+    arc(x, y, r, a0, a1, ccw = false) { this.ellipse(x, y, r, r, 0, a0, a1, ccw); }
+    arcTo(x1, y1, x2, y2, r) {
+      if (!finite(x1, y1, x2, y2, r)) return;
+      if (r < 0) throw new DOMException('The radius is negative', 'IndexSizeError');
+      const p0 = this._cursor();
+      if (!p0) return this.moveTo(x1, y1);
+      const [x0, y0] = p0;
+      const v1 = [x0 - x1, y0 - y1], v2 = [x2 - x1, y2 - y1];
+      const l1 = Math.hypot(...v1), l2 = Math.hypot(...v2);
+      const cross = v1[0] * v2[1] - v1[1] * v2[0];
+      if (r === 0 || l1 === 0 || l2 === 0 || Math.abs(cross) < 1e-9) return this.lineTo(x1, y1);
+      const angle = Math.acos(Math.max(-1, Math.min(1, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2))));
+      const dist = r / Math.tan(angle / 2);
+      const t1 = [x1 + v1[0] / l1 * dist, y1 + v1[1] / l1 * dist], t2 = [x1 + v2[0] / l2 * dist, y1 + v2[1] / l2 * dist];
+      const bis = [v1[0] / l1 + v2[0] / l2, v1[1] / l1 + v2[1] / l2], bl = Math.hypot(...bis);
+      const cd = r / Math.sin(angle / 2);
+      const c = [x1 + bis[0] / bl * cd, y1 + bis[1] / bl * cd];
+      this.lineTo(t1[0], t1[1]);
+      const s = Math.atan2(t1[1] - c[1], t1[0] - c[0]), e = Math.atan2(t2[1] - c[1], t2[0] - c[0]);
+      this.arc(c[0], c[1], r, s, e, cross > 0);
+    }
+
+    // Drawing.
+    _color(style) {
+      let c = style instanceof CanvasGradient ? (style._stops[0] ? style._stops[0][1] : [0, 0, 0, 0])
+        : style instanceof CanvasPattern ? [0, 0, 0, 0] : parseColor(style);
+      c = c || [0, 0, 0, 1];
+      return [c[0], c[1], c[2], Math.round(c[3] * this._alpha * 255)];
+    }
+    _send(b, head, polygons) {
+      const out = [...head];
+      let count = 0;
+      for (const poly of polygons) {
+        if (poly.length < 3) continue;
+        for (let i = 0; i < poly.length && count < MAX_POINTS; i++, count++) {
+          out.push(Math.round(poly[i][0] * 64), Math.round(poly[i][1] * 64), i === poly.length - 1 ? 1 : 0);
+        }
+      }
+      if (out.length > head.length) dom(CANVAS, surface(this._canvas), b, 0, out.join(' '));
+    }
+    _fillPolygons() { return this._paths.filter((s) => s.points.length >= 3).map((s) => s.points); }
+    fill(a, b) {
+      const path = a instanceof Path2D ? a : null;
+      const polys = path ? path._polygons(this) : this._fillPolygons();
+      this._send(1, this._color(this._fill), polys);
+    }
+    stroke(a) {
+      const subs = a instanceof Path2D ? a._subpaths(this) : this._paths;
+      this._send(1, this._color(this._stroke), strokePolygons(subs, this._width * Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2])), this.lineCap, this.lineJoin));
+    }
+    clip() {}
+    isPointInPath(a, b, c) {
+      const [x, y] = typeof a === 'object' ? [b, c] : [a, b];
+      const polys = typeof a === 'object' ? a._polygons(this) : this._fillPolygons();
+      let wind = 0;
+      for (const p of polys) wind += winding(p, x, y);
+      return wind !== 0;
+    }
+    isPointInStroke() { return false; }
+    _box(x, y, w, h) { return [this._point(x, y), this._point(x + w, y), this._point(x + w, y + h), this._point(x, y + h)]; }
+    fillRect(x, y, w, h) { if (finite(x, y, w, h) && w && h) this._send(1, this._color(this._fill), [this._box(x, y, w, h)]); }
+    clearRect(x, y, w, h) { if (finite(x, y, w, h) && w && h) this._send(2, [0, 0, 0, 0], [this._box(x, y, w, h)]); }
+    strokeRect(x, y, w, h) {
+      if (!finite(x, y, w, h)) return;
+      const p = this._box(x, y, w, h);
+      this._send(1, this._color(this._stroke), strokePolygons([{ points: p, closed: true }], this._width * Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2])), this.lineCap, this.lineJoin));
+    }
+    setLineDash(v) { if (Array.isArray(v) && v.every((x) => Number.isFinite(x) && x >= 0)) this._dash = v.length % 2 ? [...v, ...v] : [...v]; }
+    getLineDash() { return this._dash.slice(); }
+    // Text isn't drawn (the scripts' side has no fonts); its width is a guess from the font size.
+    fillText() {}
+    strokeText() {}
+    measureText(text) {
+      const m = /(\d+(?:\.\d+)?)px/.exec(this.font);
+      const size = m ? Number(m[1]) : 10;
+      const t = new TextMetrics();
+      const w = String(text).length * size * 0.5;
+      Object.assign(t, { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: size * 0.8,
+        actualBoundingBoxDescent: size * 0.2, fontBoundingBoxAscent: size * 0.8, fontBoundingBoxDescent: size * 0.2 });
+      return t;
+    }
+    createLinearGradient() { return new CanvasGradient(); }
+    createRadialGradient() { return new CanvasGradient(); }
+    createConicGradient() { return new CanvasGradient(); }
+    createPattern() { return new CanvasPattern(); }
+    createImageData(a, b) {
+      if (a instanceof ImageData) return new ImageData(a.width, a.height);
+      return new ImageData(Math.abs(Math.trunc(a)), Math.abs(Math.trunc(b)));
+    }
+    getImageData(x, y, w, h) {
+      [x, y, w, h] = [x, y, w, h].map((v) => Math.trunc(Number(v)));
+      if (!w || !h) throw new DOMException('The size is zero', 'IndexSizeError');
+      if (w < 0) { x += w; w = -w; }
+      if (h < 0) { y += h; h = -h; }
+      const img = new ImageData(w, h);
+      const px = doml(CANVAS, surface(this._canvas), 3, 0, `${x} ${y} ${w} ${h}`) || [];
+      for (let i = 0; i < px.length && i * 4 < img.data.length; i++) {
+        const v = px[i];
+        img.data[i * 4] = v & 255; img.data[i * 4 + 1] = (v >>> 8) & 255;
+        img.data[i * 4 + 2] = (v >>> 16) & 255; img.data[i * 4 + 3] = (v >>> 24) & 255;
+      }
+      return img;
+    }
+    putImageData(img, dx, dy, sx = 0, sy = 0, sw = img.width, sh = img.height) {
+      if (!(img instanceof ImageData)) throw new TypeError('Not an ImageData');
+      [dx, dy, sx, sy, sw, sh] = [dx, dy, sx, sy, sw, sh].map((v) => Math.trunc(Number(v)));
+      if (sw < 0) { sx += sw; sw = -sw; }
+      if (sh < 0) { sy += sh; sh = -sh; }
+      const x0 = Math.max(0, sx), y0 = Math.max(0, sy);
+      const x1 = Math.min(img.width, sx + sw), y1 = Math.min(img.height, sy + sh);
+      if (x1 <= x0 || y1 <= y0) return;
+      const out = [dx + x0, dy + y0, x1 - x0, y1 - y0];
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+        const i = (y * img.width + x) * 4;
+        out.push(img.data[i], img.data[i + 1], img.data[i + 2], img.data[i + 3]);
+      }
+      dom(CANVAS, surface(this._canvas), 4, 0, out.join(' '));
+    }
+    drawImage(src, ...a) {
+      // Only another canvas has pixels here; an image's aren't known to the scripts.
+      if (!(src instanceof classes.HTMLCanvasElement)) return;
+      const sw0 = src.width, sh0 = src.height;
+      let [sx, sy, sw, sh, dx, dy, dw, dh] = a.length >= 8 ? a : a.length >= 4 ? [0, 0, sw0, sh0, ...a.slice(0, 4)] : [0, 0, sw0, sh0, a[0], a[1], sw0, sh0];
+      if (!finite(sx, sy, sw, sh, dx, dy, dw, dh) || !sw0 || !sh0) return;
+      const p = this._box(dx, dy, dw, dh);
+      const xs = p.map((q) => q[0]), ys = p.map((q) => q[1]);
+      const X = Math.round(Math.min(...xs)), Y = Math.round(Math.min(...ys));
+      dom(CANVAS, surface(this._canvas), 5, 0, [surface(src), Math.round(sx), Math.round(sy), Math.round(sw), Math.round(sh),
+        X, Y, Math.round(Math.max(...xs)) - X, Math.round(Math.max(...ys)) - Y, Math.round(this._alpha * 255)].join(' '));
+    }
+  }
+
+  // The winding number of polygon `p` around the point.
+  const winding = (p, x, y) => {
+    let w = 0;
+    for (let i = 0; i < p.length; i++) {
+      const [ax, ay] = p[i], [bx, by] = p[(i + 1) % p.length];
+      if (ay <= y) { if (by > y && (bx - ax) * (y - ay) - (x - ax) * (by - ay) > 0) w++; }
+      else if (by <= y && (bx - ax) * (y - ay) - (x - ax) * (by - ay) < 0) w--;
+    }
+    return w;
+  };
+  const area = (p) => { let s = 0; for (let i = 0; i < p.length; i++) { const [ax, ay] = p[i], [bx, by] = p[(i + 1) % p.length]; s += ax * by - bx * ay; } return s; };
+  // Wound one way, so that the nonzero rule makes their union.
+  const wound = (p) => (area(p) < 0 ? p.reverse() : p);
+  const disc = (c, r) => {
+    const n = Math.max(8, Math.min(64, Math.ceil(r * 2)));
+    const out = [];
+    for (let i = 0; i < n; i++) out.push([c[0] + r * Math.cos(2 * Math.PI * i / n), c[1] + r * Math.sin(2 * Math.PI * i / n)]);
+    return out;
+  };
+  // A stroke as polygons: a rectangle along each segment, and the joins (round, as a disc; a
+  // miter or bevel join is drawn as the round one would be, at most the line's width out).
+  const strokePolygons = (subs, width, cap, join) => {
+    const h = width / 2;
+    const out = [];
+    for (const sub of subs) {
+      const pts = sub.points;
+      if (pts.length < 2) continue;
+      const n = sub.closed ? pts.length : pts.length - 1;
+      for (let i = 0; i < n; i++) {
+        let a = pts[i], b = pts[(i + 1) % pts.length];
+        const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+        if (!len) continue;
+        const nx = -dy / len * h, ny = dx / len * h;
+        if (!sub.closed && cap === 'square') {
+          if (i === 0) a = [a[0] - dx / len * h, a[1] - dy / len * h];
+          if (i === n - 1) b = [b[0] + dx / len * h, b[1] + dy / len * h];
+        }
+        out.push(wound([[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]]));
+      }
+      if (h > 0.75) {
+        const joints = sub.closed ? pts : pts.slice(1, -1);
+        for (const p of joints) out.push(wound(disc(p, h)));
+        if (!sub.closed && cap === 'round') { out.push(wound(disc(pts[0], h))); out.push(wound(disc(pts[pts.length - 1], h))); }
+      }
+    }
+    return out;
+  };
+
+  // A path kept to be drawn later: its calls, replayed on the context that draws it.
+  class Path2D {
+    constructor(p) { this._ops = p instanceof Path2D ? p._ops.slice() : []; }
+    addPath(p) { if (p instanceof Path2D) this._ops.push(...p._ops); }
+    _replay(ctx) {
+      const keep = ctx._paths;
+      ctx._paths = [];
+      for (const [name, args] of this._ops) ctx[name](...args);
+      const subs = ctx._paths;
+      ctx._paths = keep;
+      return subs;
+    }
+    _subpaths(ctx) { return this._replay(ctx); }
+    _polygons(ctx) { return this._replay(ctx).filter((s) => s.points.length >= 3).map((s) => s.points); }
+  }
+  for (const name of ['moveTo', 'lineTo', 'closePath', 'rect', 'roundRect', 'arc', 'arcTo', 'ellipse', 'quadraticCurveTo', 'bezierCurveTo']) {
+    Path2D.prototype[name] = function (...args) { this._ops.push([name, args]); };
+  }
+
+  // The host's surface for canvas `c`, made at its size the first time (or `fresh`, again).
+  const surfaces = new WeakSet();
+  const surface = (c, fresh = false) => {
+    const n = id(c);
+    if (fresh || !surfaces.has(c)) {
+      dom(CANVAS, n, 0, 0, `${c.width} ${c.height}`);
+      surfaces.add(c);
+    }
+    return n;
+  };
+  const canvasSize = (name, fallback) => ({
+    get() {
+      const v = this.getAttribute(name);
+      const n = v === null ? NaN : parseInt(v, 10);
+      return Number.isInteger(n) && n >= 0 && n <= 0x7fffffff ? n : fallback;
+    },
+    set(v) {
+      this.setAttribute(name, String(v >>> 0));
+      const ctx = contexts.get(this);
+      if (ctx) { surface(this, true); ctx._m = [1, 0, 0, 1, 0, 0]; ctx._paths = []; ctx._stack = []; }
+    },
+    configurable: true,
+  });
+  Object.defineProperties(classes.HTMLCanvasElement.prototype, {
+    width: canvasSize('width', 300),
+    height: canvasSize('height', 150),
+    getContext: {
+      value(kind) {
+        if (String(kind) !== '2d') return null;
+        let ctx = contexts.get(this);
+        if (!ctx) { ctx = new CanvasRenderingContext2D(this); contexts.set(this, ctx); surface(this); }
+        return ctx;
+      },
+      configurable: true,
+    },
+    toDataURL: { value() { return 'data:,'; }, configurable: true },
+    toBlob: { value(f) { if (typeof f === "function") Promise.resolve().then(() => f(null)); }, configurable: true },
+  });

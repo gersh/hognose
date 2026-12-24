@@ -1,0 +1,355 @@
+//! `<canvas>` 2D drawing for the page's scripts: the `CANVAS` call. Each canvas the scripts draw
+//! on has a surface here, `width × height` RGBA pixels (not premultiplied), which the browser
+//! paints as the element's picture. The scripts' engine turns a path into polygons (in 1/64
+//! pixels, the transform applied, curves made lines); this fills them with `font::scan`'s
+//! antialiased rasterizer, by the nonzero rule, and blends them in, source over.
+
+use font::Outline;
+
+/// The most pixels a surface has, and the most surfaces a page has.
+pub const MAX_PIXELS: usize = 1 << 22;
+pub const MAX_SURFACES: usize = 64;
+/// The most numbers one call reads.
+const MAX_NUMBERS: usize = 1 << 20;
+
+#[derive(Drop)]
+pub struct Surface {
+    pub node: usize,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// The numbers in `s`, written in decimal (with a `-` for a negative one) and apart by spaces.
+fn numbers(s: &[u8]) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut v: i64 = 0;
+    let mut negative = false;
+    let mut digits = false;
+    for &c in s {
+        if c >= b'0' && c <= b'9' {
+            v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
+            digits = true;
+        } else if c == b'-' && !digits {
+            negative = true;
+        } else {
+            if digits && out.len() < MAX_NUMBERS {
+                out.push(if negative { v.saturating_neg() } else { v });
+            }
+            v = 0;
+            negative = false;
+            digits = false;
+        }
+    }
+    if digits && out.len() < MAX_NUMBERS {
+        out.push(if negative { v.saturating_neg() } else { v });
+    }
+    out
+}
+
+fn at(v: &[i64], i: usize) -> i64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+/// A number made a byte: 0 to 255.
+fn byte(v: i64) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
+}
+
+fn find(p: &crate::Page, node: usize) -> Option<usize> {
+    for i in 0..p.canvases.len() {
+        if p.canvases[i].node == node {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The surface of canvas `node`, made `width × height` and clear (a new one if it has none).
+/// False if that is too large, or the page has too many.
+fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
+    requires { length p.old.canvases ≤ types.canvas-MAX_SURFACES }
+    ensures { length p.new.canvases ≤ types.canvas-MAX_SURFACES }
+    ensures { result ≡ true → width * height ≤ types.canvas-MAX_PIXELS }
+{
+    if width.saturating_mul(height) > MAX_PIXELS {
+        return false;
+    }
+    let rgba: Vec<u8> = Vec::zeroed(width * height * 4);
+    match find(p, node) {
+        Some(i) => {
+            if i < p.canvases.len() {
+                p.canvases[i] = Surface { node, width, height, rgba };
+            }
+            true
+        }
+        None => {
+            if p.canvases.len() >= MAX_SURFACES {
+                return false;
+            }
+            p.canvases.push(Surface { node, width, height, rgba });
+            true
+        }
+    }
+}
+
+/// A coordinate, kept within a billion either way.
+fn coord(v: i64) -> i32 {
+    if v < -1_000_000_000 {
+        -1_000_000_000
+    } else if v > 1_000_000_000 {
+        1_000_000_000
+    } else {
+        v as i32
+    }
+}
+
+/// A count, as an i64 (at most 2^40).
+fn int(n: usize) -> i64 {
+    if n > 1 << 40 { 1 << 40 } else { n as i64 }
+}
+
+/// The polygons from `v[k..]`, as points `x y last`, `last` 1 on each polygon's last point.
+/// (`ends` counts the points up to the end of each, as the rasterizer reads it.)
+/// Their y are negated, for the rasterizer, whose y goes up.
+fn outline(v: &[i64], k: usize) -> Outline {
+    let mut o = Outline { xs: Vec::new(), ys: Vec::new(), on: Vec::new(), ends: Vec::new(), pp1: 0, pp2: 0, overlap: false, cubic: false };
+    let n = if v.len() > k { (v.len() - k) / 3 } else { 0 };
+    for t in 0..n {
+        let i = k.saturating_add(t.saturating_mul(3));
+        o.xs.push(coord(at(v, i)));
+        o.ys.push(coord(at(v, i.saturating_add(1)).saturating_neg()));
+        o.on.push(true);
+        if at(v, i.saturating_add(2)) != 0 || t + 1 == n {
+            o.ends.push(o.xs.len());
+        }
+    }
+    o
+}
+
+/// Source over: colour `(r, g, b)` at opacity `a` (0 to 255 × 255) over the pixel at `d`.
+fn over(px: &mut [u8], d: usize, r: u8, g: u8, b: u8, a: u64) {
+    if d.saturating_add(3) >= px.len() || a == 0 {
+        return;
+    }
+    let sa: u64 = if a > 65025 { 65025 } else { a };
+    let da: u64 = (px[d + 3] as u64) * 255;
+    // In 255 × 255: the result's opacity, and each channel weighed by it.
+    let oa: u64 = sa + da * (65025 - sa) / 65025;
+    if oa == 0 {
+        return;
+    }
+    px[d] = mix(r, px[d], sa, da, oa);
+    px[d + 1] = mix(g, px[d + 1], sa, da, oa);
+    px[d + 2] = mix(b, px[d + 2], sa, da, oa);
+    let alpha = (oa + 127) / 255;
+    px[d + 3] = if alpha > 255 { 255 } else { alpha as u8 };
+}
+
+/// One channel: `s` at opacity `sa` over `t` at `da`, the result's opacity `oa` (all in
+/// 255 × 255, `sa` and `da` at most 65025).
+fn mix(s: u8, t: u8, sa: u64, da: u64, oa: u64) -> u8 {
+    if sa > 65025 || da > 65025 || oa == 0 {
+        return s;
+    }
+    let v = ((s as u64) * sa + (t as u64) * da / 65025 * (65025 - sa)) / oa;
+    if v > 255 { 255 } else { v as u8 }
+}
+
+/// Fills the polygons in `v[5..]` on surface `i` with the colour `v[0..4]` (RGBA), or with
+/// `clear`, takes the colour away where they cover.
+fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool)
+    ensures { length p.new.canvases ≡ length p.old.canvases }
+{
+    if i >= p.canvases.len() {
+        return;
+    }
+    let (r, g, b, a) = (byte(at(v, 0)), byte(at(v, 1)), byte(at(v, 2)), byte(at(v, 3)));
+    let o = outline(v, 4);
+    let bm = font::scan::render_outline(&o, 0);
+    let s = &mut p.canvases[i];
+    let width = int(s.width);
+    let height = int(s.height);
+    let top = -(bm.top as i64);
+    let left = bm.left as i64;
+    for row in 0..bm.height {
+        let y = top.saturating_add(int(row));
+        if y < 0 || y >= height {
+            continue;
+        }
+        for col in 0..bm.width {
+            let x = left.saturating_add(int(col));
+            if x < 0 || x >= width {
+                continue;
+            }
+            let ci = row.saturating_mul(bm.width).saturating_add(col);
+            let cov: u8 = if ci < bm.coverage.len() { bm.coverage[ci] } else { 0 };
+            if cov == 0 {
+                continue;
+            }
+            let d = ((y as usize).saturating_mul(s.width).saturating_add(x as usize)).saturating_mul(4);
+            if d.saturating_add(3) >= s.rgba.len() {
+                continue;
+            }
+            if clear {
+                let keep = 255 - (cov as u32);
+                s.rgba[d + 3] = ((s.rgba[d + 3] as u32) * keep / 255).min(255) as u8;
+                if s.rgba[d + 3] == 0 {
+                    s.rgba[d] = 0;
+                    s.rgba[d + 1] = 0;
+                    s.rgba[d + 2] = 0;
+                }
+            } else {
+                over(s.rgba.as_mut_slice(), d, r, g, b, (cov as u64) * (a as u64));
+            }
+        }
+    }
+}
+
+/// The pixels of the rectangle `v[0..4]` (x, y, width, height) of surface `i`, RGBA, those
+/// outside it transparent black.
+fn pixels(p: &crate::Page, i: usize, v: &[i64]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if i >= p.canvases.len() {
+        return out;
+    }
+    let s = &p.canvases[i];
+    let (x0, y0) = (at(v, 0), at(v, 1));
+    let w = at(v, 2).max(0).min(65536);
+    let h = at(v, 3).max(0).min(65536);
+    if w.saturating_mul(h) > int(MAX_PIXELS) {
+        return out;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = (x0.saturating_add(x), y0.saturating_add(y));
+            if sx >= 0 && sy >= 0 && sx < int(s.width) && sy < int(s.height) {
+                let d = ((sy as usize).saturating_mul(s.width).saturating_add(sx as usize)).saturating_mul(4);
+                if d.saturating_add(3) < s.rgba.len() {
+                    out.push(s.rgba[d]);
+                    out.push(s.rgba[d + 1]);
+                    out.push(s.rgba[d + 2]);
+                    out.push(s.rgba[d + 3]);
+                    continue;
+                }
+            }
+            out.push(0);
+            out.push(0);
+            out.push(0);
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// Writes the pixels `v[4..]` (RGBA, a number each channel) into the rectangle `v[0..4]` of
+/// surface `i`, as they are (no blending), clipped to the surface.
+fn put(p: &mut crate::Page, i: usize, v: &[i64])
+    ensures { length p.new.canvases ≡ length p.old.canvases }
+{
+    if i >= p.canvases.len() {
+        return;
+    }
+    let s = &mut p.canvases[i];
+    let (x0, y0) = (at(v, 0), at(v, 1));
+    let w = at(v, 2).max(0).min(65536);
+    let h = at(v, 3).max(0).min(65536);
+    let mut k: usize = 4;
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = (x0.saturating_add(x), y0.saturating_add(y));
+            if sx >= 0 && sy >= 0 && sx < int(s.width) && sy < int(s.height) {
+                let d = ((sy as usize).saturating_mul(s.width).saturating_add(sx as usize)).saturating_mul(4);
+                if d.saturating_add(3) < s.rgba.len() {
+                    s.rgba[d] = byte(at(v, k));
+                    s.rgba[d + 1] = byte(at(v, k.saturating_add(1)));
+                    s.rgba[d + 2] = byte(at(v, k.saturating_add(2)));
+                    s.rgba[d + 3] = byte(at(v, k.saturating_add(3)));
+                }
+            }
+            k = k.saturating_add(4);
+        }
+    }
+}
+
+/// Draws the rectangle `v[1..5]` (x, y, width, height) of canvas `v[0]`'s surface onto the
+/// rectangle `v[5..9]` of surface `i`, scaled (each pixel the nearest one), source over with
+/// opacity `v[9]` (0 to 255).
+fn draw(p: &mut crate::Page, i: usize, v: &[i64])
+    ensures { length p.new.canvases ≡ length p.old.canvases }
+{
+    let Some(from) = find(p, at(v, 0).max(0) as usize) else {
+        return
+    };
+    let (sx, sy, sw, sh) = (at(v, 1), at(v, 2), at(v, 3).max(0), at(v, 4).max(0));
+    let (dx, dy, dw, dh) = (at(v, 5), at(v, 6), at(v, 7).max(0).min(65536), at(v, 8).max(0).min(65536));
+    let alpha = byte(at(v, 9));
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || dw.saturating_mul(dh) > int(MAX_PIXELS) {
+        return;
+    }
+    let src = pixels(p, from, &[sx, sy, sw, sh]);
+    if i >= p.canvases.len() {
+        return;
+    }
+    let s = &mut p.canvases[i];
+    for y in 0..dh {
+        let ty = dy.saturating_add(y);
+        if ty < 0 || ty >= int(s.height) {
+            continue;
+        }
+        let ry = (y.saturating_mul(sh) / dh).min(sh - 1);
+        for x in 0..dw {
+            let tx = dx.saturating_add(x);
+            if tx < 0 || tx >= int(s.width) {
+                continue;
+            }
+            let rx = (x.saturating_mul(sw) / dw).min(sw - 1);
+            let si = ((ry.saturating_mul(sw).saturating_add(rx)) as usize).saturating_mul(4);
+            if si.saturating_add(3) >= src.len() {
+                continue;
+            }
+            let d = ((ty as usize).saturating_mul(s.width).saturating_add(tx as usize)).saturating_mul(4);
+            over(s.rgba.as_mut_slice(), d, src[si], src[si + 1], src[si + 2], (src[si + 3] as u64) * (alpha as u64));
+        }
+    }
+}
+
+/// What `CANVAS` does on canvas `node`, by `b` (proved never to take the page past
+/// `MAX_SURFACES` surfaces: it starts with none): 0 makes its surface `s`'s width and height, and
+/// clear; 1 fills polygons; 2 clears where polygons cover; 3 answers a rectangle's pixels (as
+/// u32s, for `doml`); 4 writes pixels; 5 draws another canvas. `s` holds the numbers.
+pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
+    ensures { length p.old.canvases ≤ types.canvas-MAX_SURFACES → length p.new.canvases ≤ types.canvas-MAX_SURFACES }
+{
+    let v = numbers(s);
+    if b == 0 {
+        if p.canvases.len() > MAX_SURFACES {
+            return crate::NO;
+        }
+        let w = at(&v, 0).max(0).min(65536) as usize;
+        let h = at(&v, 1).max(0).min(65536) as usize;
+        return if resize(p, node, w, h) { 0 } else { crate::NO };
+    }
+    let Some(i) = find(p, node) else {
+        return crate::NO
+    };
+    if b == 1 || b == 2 {
+        fill(p, i, v.as_slice(), b == 2);
+        return 0;
+    }
+    if b == 3 {
+        let px = pixels(p, i, v.as_slice());
+        let n = (px.len() / 4) as u64;
+        p.out = px;
+        return n;
+    }
+    if b == 4 {
+        put(p, i, v.as_slice());
+        return 0;
+    }
+    if b == 5 {
+        draw(p, i, v.as_slice());
+        return 0;
+    }
+    crate::NO
+}

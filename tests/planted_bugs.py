@@ -1392,6 +1392,16 @@ BUGS = [
      "    if !tainted && same_origin(page, url) {",
      "    if !tainted {",
      "//cors"),
+    ("a page's scripts make one canvas more than the cap",
+     "jsdom/src/canvas.rt",
+     "            if p.canvases.len() >= MAX_SURFACES {",
+     "            if p.canvases.len() > MAX_SURFACES {",
+     "//jsdom"),
+    ("a canvas gets twice the pixels allowed",
+     "jsdom/src/canvas.rt",
+     "    if width.saturating_mul(height) > MAX_PIXELS {",
+     "    if width.saturating_mul(height) > MAX_PIXELS * 2 {",
+     "//jsdom"),
 ]
 
 def main():

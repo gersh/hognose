@@ -37,6 +37,14 @@ def png(w, h, rgb):
 
 STYLE = "<style>body{margin:0; font-family:'DejaVu Sans'} input,select,button,textarea{font-family:'DejaVu Sans'}</style>"
 SITE = {
+    # A canvas: a red square, a blue disc, and a click that paints the square green.
+    '/canvas.html': STYLE + """<canvas id=c width=200 height=100 style='display:block'></canvas>
+<script>
+const x = document.getElementById('c').getContext('2d');
+x.fillStyle = '#ff0000'; x.fillRect(0, 0, 100, 100);
+x.fillStyle = '#0000ff'; x.beginPath(); x.arc(150, 50, 40, 0, 2 * Math.PI); x.fill();
+document.getElementById('c').onclick = () => { x.fillStyle = '#00aa00'; x.fillRect(0, 0, 100, 100); };
+</script>""",
     '/red.html': STYLE + block('#ff0000') + "<p><a id=go href=green.html style='font-size:30px'>green</a>",
     '/green.html': STYLE + block('#00aa00') + "<p><a href=red.html>red</a>",
     '/blue.html': STYLE + block('#0000ff'),
@@ -490,6 +498,22 @@ def case_image(base):
         c = g.connect()
         expect(c, 40, BAR + 20, GREEN, 'the image')
         assert requested('/square.png')
+    finally:
+        g.close()
+
+def case_canvas(base):
+    """What a script draws on a canvas is painted, and painted again when it draws more."""
+    g = Gui(base + '/canvas.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 20, BAR + 20, RED, 'the square')
+        expect(c, 150, BAR + 50, BLUE, 'the disc')
+        expect(c, 150, BAR + 5, WHITE, 'outside the disc')
+        expect(c, 300, BAR + 50, WHITE, 'past the canvas')
+        c.click(20, BAR + 20)
+        update(c, 'drawn again')
+        expect(c, 20, BAR + 20, GREEN, 'after the click')
+        expect(c, 150, BAR + 50, BLUE, 'the disc, kept')
     finally:
         g.close()
 

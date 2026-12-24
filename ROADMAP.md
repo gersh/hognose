@@ -109,7 +109,8 @@ nothing shows until all of it is in.
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
 
 **Scripts are partly confined.** CORS works only in part (no scripts' own request headers, no
-preflight cache), there is no canvas, and the History API's entries stay inside the page. In WPT, `dom/nodes` passes 91%, `dom/events` 84%,
+preflight cache), a canvas draws no text, gradients or images, and the History API's entries
+stay inside the page. In WPT, `dom/nodes` passes 91%, `dom/events` 84%,
 the `fetch/api` folders 68% and `webstorage` 97%.
 
 ## The plan
@@ -219,7 +220,10 @@ Fetch API's objects follow the standard, the History API works within a page, ke
 window fire key and input events with focus following clicks, and `localStorage` lasts (the
 `storage` crate, with the quota proved; WPT `webstorage` 48.1% before, 97.1% now). Requests to
 other origins follow CORS, with a preflight and credentials modes, and `cors::admit` is proved to
-give scripts only same-origin responses or ones that allow the page. Canvas is still to do.
+give scripts only same-origin responses or ones that allow the page. Scripts draw on canvases
+(paths, fills, strokes, transforms, pixels in and out), filled by the font rasterizer and shown
+in the window, with the number and size of canvases proved bounded; text, gradients and drawing
+images on a canvas are still missing.
 
 ### R5. A real window and the everyday features
 

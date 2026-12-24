@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Canvas.** Scripts draw on `<canvas>` with a 2D context: paths with lines, arcs, ellipses and
+  curves, fills and strokes, transforms, `save` and `restore`, `getImageData`, `putImageData`,
+  `drawImage` from another canvas, and `Path2D`. Paths are filled by the font rasterizer, and the
+  window shows the result. A page's canvases are proved bounded in number and size. Not yet:
+  text, gradients, patterns, images, clipping.
 - **CORS.** Scripts can read responses from other origins that allow them: `Origin` is sent,
   cookies go only with `credentials: 'include'` or `withCredentials`, and requests that aren't
   simple wait for a preflight. The new `cors` crate is proved total, and its `admit` to give a

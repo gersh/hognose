@@ -2308,10 +2308,7 @@
     showModal: { value() { this.open = true; }, configurable: true },
     close: { value(r) { this.open = false; if (r !== undefined) this.returnValue = String(r); dispatch(this, new Event('close')); }, configurable: true },
   });
-  Object.defineProperties(classes.HTMLCanvasElement.prototype, {
-    getContext: { value() { return null; }, configurable: true },
-    toDataURL: { value() { return 'data:,'; }, configurable: true },
-  });
+  // @include canvas.js
   for (const name of ['HTMLAudioElement', 'HTMLVideoElement']) {
     Object.defineProperties(classes[name].prototype, {
       play: { value() { return Promise.reject(new DOMException('Media is not supported', 'NotSupportedError')); }, configurable: true },
@@ -3127,6 +3124,7 @@
     scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: '', closed: false, opener: null, frameElement: null,
     origin: location.origin, isSecureContext: parts.protocol === 'https:',
     localStorage, sessionStorage, Storage, QuotaExceededError,
+    CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D, TextMetrics,
     Node, Element, HTMLElement, SVGElement, CharacterData, Text, Comment, CDATASection, ProcessingInstruction,
     Document, HTMLDocument, XMLDocument, DocumentType, DocumentFragment, Attr, NamedNodeMap, NodeList,
     HTMLCollection, DOMTokenList, CSSStyleDeclaration, DOMException, DOMRect, DOMParser, XMLSerializer,
