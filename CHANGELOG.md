@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **A faster WebAssembly interpreter.** Seven common instruction sequences are compiled into one
+  instruction each, and the interpreter dispatches on a dense class number (a jump table). On
+  QuickJS's benchmarks that is 1.05–1.33× faster. Every spec test, fuzzing against wasmtime and
+  QuickJS's tests agree as before; the fuel a unit buys is now up to three instructions.
 - **Content Security Policy.** A page's `Content-Security-Policy` headers and `<meta>` policies
   now govern its scripts, style sheets, images and script requests, and its inline scripts,
   `<style>` elements, event handler attributes and `javascript:` URLs (by nonce or

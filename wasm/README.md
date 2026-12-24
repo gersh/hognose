@@ -114,7 +114,7 @@ python3 tests/run_wasm_spec.py OUT        # OUT as made for run_wasm_tests.py
 
 All of it is `#![total]`, with no assumptions: whatever module and calls it is given, it never
 panics, never reads or writes outside the stack, a memory, a table or a segment, nothing
-overflows, and `run` returns within its fuel (every instruction costs one unit). This doesn't
+overflows, and `run` returns within its fuel (every instruction costs one unit, a fused one too, so a unit is at most three WebAssembly instructions). This doesn't
 rest on validation: the interpreter checks each access it makes, and code that validation would
 have refused traps (as "bad code") rather than doing harm. The proof does not say that those
 checks never fire on validated code; the tests below are what say the code it compiles is right.
@@ -148,3 +148,22 @@ semantic bug for the tests to catch, not a safety one.
   runs them on both, calls each exported function and reads each exported global after every
   call. In 7,500 modules (seeds 1–5, 1,500 each), 7,483 ran the same on both, none differed, and 17 asked for memory past the 1 GiB cap. A planted semantic bug (`memory.copy` copying the wrong way round over overlapping regions) failed 34 spec checks but no fuzz cases, so, as for validation, the spec tests are the sharper check.
 - **Speed.** `wasm/bench.py` runs the W0 spike's two benchmarks. Built with `-c opt`, it takes 5.2–6.3 ns per instruction; the spike, which had only i32 and a few instructions, took 4.9–5.1 ns on the same machine.
+
+### Tuning
+
+Counting what QuickJS runs showed `local.get` at about 23% of instructions, `i32.const` 15%,
+`i32.add` 9%, and the pairs `i32.const`→`add` and `local.get`→`i32.const` at about 8% each. So:
+
+- **Fused instructions.** The compiler turns seven common sequences into one instruction each
+  (`compile::BINI` and the rest): a constant and an i32 operation, a local and a constant (and an
+  operation), two locals (and an operation), a local and `i32.load`, `local.set` then
+  `local.get`. It never fuses across a point a branch can land on (a loop's start, an `else`, a
+  block's end): without that check 96 spec tests fail.
+- **Dispatch by class.** Each instruction carries a small class number above its opcode, so the
+  interpreter's `match` is a jump table rather than a chain of comparisons.
+
+Against the code before, on CPU time (best of five, interleaved): `fib(25)` 1.33× faster, regex
+1.11×, JSON and the element objects 1.05×. A loop of only the hottest instructions, small
+enough to keep its state in registers, gained nothing and was taken out: the backend keeps the
+code pointer, its length and the frame in memory even there. Getting much further needs fewer
+values per instruction (a register-based code) or compiled code; the roadmap has both.

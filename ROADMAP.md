@@ -197,7 +197,9 @@ suite is twice as fast as today.
 ### R3. Faster JavaScript
 
 - Tune the interpreter: a register-based internal code, fused common instruction pairs, and no
-  stack checks the validator has already proved unnecessary. The aim is 2–3× faster.
+  stack checks the validator has already proved unnecessary. The aim is 2–3× faster. Started:
+  fused instructions and dispatch by class give 1.05–1.33× (`wasm/README.md`, Tuning); the
+  backend keeping the loop's state in memory is what limits the rest.
 - Snapshot QuickJS after it starts, so each page skips the start-up work.
 - Research: a verified compiler from WebAssembly to x86-64, so that compiled code inherits the
   sandbox proof. This is a big project and what it would take for heavy apps.

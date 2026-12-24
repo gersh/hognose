@@ -20,6 +20,95 @@ pub const STRIDE: usize = 4;
 /// An entry of a `br_table`: never run as an instruction.
 pub const ENTRY: u32 = 0x1ff;
 
+/// Fused instructions: a common sequence compiled into one, so that the interpreter goes round
+/// its loop fewer times. None spans a point a branch can land on.
+/// `i32.const a` then the i32 binary operation `b`.
+pub const BINI: u32 = 0x120;
+/// `local.get a` then `i32.const b`.
+pub const LGET_I32C: u32 = 0x121;
+/// `local.get a`, `i32.const b`, then the i32 binary operation `d`.
+pub const LGET_BINI: u32 = 0x122;
+/// `local.get a` then `local.get b`.
+pub const LGET2: u32 = 0x123;
+/// `local.get a`, `local.get b`, then the i32 binary operation `d`.
+pub const LGET2_BIN: u32 = 0x124;
+/// `local.get a` then `i32.load` at offset `b` from memory `d`.
+pub const LGET_LOAD: u32 = 0x125;
+/// `local.set a` then `local.get b`.
+pub const LSET_LGET: u32 = 0x126;
+
+/// An instruction's first word is its operation, with its class above `CLASS_SHIFT`: a small
+/// number that the interpreter dispatches on, so that its `match` becomes a jump table.
+pub const CLASS_SHIFT: u32 = 12;
+pub const OP_MASK: u32 = 0xfff;
+
+/// The class of operation `op`, as the interpreter's `match` arms list them.
+#[total]
+pub fn class(op: u32) -> u32 {
+    if op == 0x20 {
+        0
+    } else if op == 0x41 {
+        1
+    } else if op >= 0x121 && op <= 0x124 {
+        2
+    } else if op == BINI {
+        3
+    } else if op == LSET_LGET {
+        4
+    } else if op == LGET_LOAD {
+        5
+    } else if op >= 0x45 && op <= 0xc4 || op >= 0x100 && op <= 0x107 {
+        6
+    } else if op == 0x21 || op == 0x22 {
+        7
+    } else if op >= 0x28 && op <= 0x35 {
+        8
+    } else if op >= 0x36 && op <= 0x3e {
+        9
+    } else if op >= 0x0c && op <= 0x0e {
+        10
+    } else if op == 0x04 {
+        11
+    } else if op >= 0x0f && op <= 0x11 {
+        12
+    } else if op == 0x42 {
+        13
+    } else if op == 0x1a {
+        14
+    } else if op == 0x1b {
+        15
+    } else if op == 0x23 {
+        16
+    } else if op == 0x24 {
+        17
+    } else if op == 0x25 || op == 0x26 {
+        18
+    } else if op == 0x3f || op == 0x40 {
+        19
+    } else if op >= 0x108 && op <= 0x111 {
+        20
+    } else if op == 0x00 {
+        21
+    } else {
+        22
+    }
+}
+
+/// Puts each instruction's class above its operation.
+#[total]
+fn tag(code: Vec<u32>) -> Vec<u32> {
+    let mut code = code;
+    let n = code.len() / STRIDE;
+    for i in 0..n {
+        let k = i * STRIDE;
+        if k < code.len() {
+            let op = code[k] & OP_MASK;
+            code[k] = op | (class(op) << CLASS_SHIFT);
+        }
+    }
+    code
+}
+
 #[derive(Clone, Copy, Drop)]
 struct Frame {
     // 0 the function, else the opcode that opened it (0x05 once an `if` has its `else`).
@@ -44,6 +133,10 @@ struct C {
     frames: Vec<Frame>,
     height: u32,
     dead: bool,
+    // Where the last instruction starts (`NONE` before the first), and the last point a branch
+    // can land on: nothing is fused across it.
+    last: u32,
+    label: u32,
 }
 
 #[total]
@@ -52,11 +145,64 @@ fn here(c: &C) -> u32 {
     if n >= 0xffff_0000 { NONE } else { n as u32 }
 }
 
+/// Whether `op` is an i32 binary operation (a comparison or arithmetic): what the fused forms
+/// take.
+#[total]
+fn i32_binary(op: u32) -> bool {
+    (op >= 0x46 && op <= 0x4f) || (op >= 0x6a && op <= 0x78)
+}
+
+/// Marks the current position as one a branch can land on.
+#[total]
+fn label(c: &mut C) {
+    c.label = here(c);
+}
+
+/// Fuses `op a b d` into the instruction before it, if the two make a fused form and no branch
+/// lands between them. Whether it did.
+#[total]
+fn fuse(c: &mut C, op: u32, a: u32, b: u32, d: u32) -> bool {
+    let n = c.code.len();
+    let l = c.last as usize;
+    if c.last == NONE || n < STRIDE || l != n - STRIDE || c.label as usize == n {
+        return false;
+    }
+    let p = c.code[l];
+    let pa = c.code[l + 1];
+    let pb = c.code[l + 2];
+    let (f, fa, fb, fd) = if p == 0x41 && i32_binary(op) {
+        (BINI, pa, op, 0)
+    } else if p == 0x20 && op == 0x41 {
+        (LGET_I32C, pa, a, 0)
+    } else if p == LGET_I32C && i32_binary(op) {
+        (LGET_BINI, pa, pb, op)
+    } else if p == 0x20 && op == 0x20 {
+        (LGET2, pa, a, 0)
+    } else if p == LGET2 && i32_binary(op) {
+        (LGET2_BIN, pa, pb, op)
+    } else if p == 0x20 && op == 0x28 {
+        (LGET_LOAD, pa, a, d)
+    } else if p == 0x21 && op == 0x20 {
+        (LSET_LGET, pa, a, 0)
+    } else {
+        return false;
+    };
+    c.code[l] = f;
+    c.code[l + 1] = fa;
+    c.code[l + 2] = fb;
+    c.code[l + 3] = fd;
+    true
+}
+
 #[total]
 fn emit(c: &mut C, op: u32, a: u32, b: u32, d: u32) {
     if c.dead {
         return;
     }
+    if fuse(c, op, a, b, d) {
+        return;
+    }
+    c.last = here(c);
     c.code.push(op);
     c.code.push(a);
     c.code.push(b);
@@ -156,6 +302,12 @@ fn at(v: &Vec<u32>, i: u32) -> u32 {
 
 /// The compiled code of the body `body` of function `f`, which has validated.
 #[total]
+pub fn compiled(b: &[u8], m: &Module, body: &Code, f: usize, inst: &Instance, types: &Vec<u32>) -> Vec<u32> {
+    tag(compile(b, m, body, f, inst, types))
+}
+
+/// The same, before `tag`.
+#[total]
 pub fn compile(b: &[u8], m: &Module, body: &Code, f: usize, inst: &Instance, types: &Vec<u32>) -> Vec<u32> {
     let mut results: u32 = 0;
     if f < m.funcs.len() {
@@ -164,7 +316,7 @@ pub fn compile(b: &[u8], m: &Module, body: &Code, f: usize, inst: &Instance, typ
             results = count(m.types[t].results.len());
         }
     }
-    let mut c = C { code: Vec::new(), frames: Vec::new(), height: 0, dead: false };
+    let mut c = C { code: Vec::new(), frames: Vec::new(), height: 0, dead: false, last: NONE, label: 0 };
     c.frames.push(Frame { kind: 0, start: 0, height: 0, params: 0, results, chain: NONE, jump: NONE, live: true });
     if body.body.end > b.len() {
         emit(&mut c, 0x00, 0, 0, 0);
@@ -217,6 +369,7 @@ fn instruction(b: &[u8], pos: usize, m: &Module, inst: &Instance, types: &Vec<u3
             emit(c, 0x04, NONE, 0, 0);
         }
         let start = here(c);
+        label(c);
         c.frames.push(Frame { kind: op, start, height: c.height, params: a.params, results: a.results, chain: NONE, jump, live });
         give(c, a.params);
     } else if op == 0x05 || op == 0x0b {
@@ -236,6 +389,7 @@ fn instruction(b: &[u8], pos: usize, m: &Module, inst: &Instance, types: &Vec<u3
             }
             c.dead = !f.live;
             let to = here(c);
+            label(c);
             patch(c, f.jump, to);
             g.jump = NONE;
             g.kind = 0x05;
@@ -248,6 +402,7 @@ fn instruction(b: &[u8], pos: usize, m: &Module, inst: &Instance, types: &Vec<u3
             c.dead = !f.live;
             // Branches to the function's label go to its `return`.
             let to = here(c);
+            label(c);
             if f.kind == 0 {
                 emit(c, 0x0f, 0, 0, 0);
             }
