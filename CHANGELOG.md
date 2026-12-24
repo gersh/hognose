@@ -46,6 +46,11 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **`transform-origin`.** A scaled box is scaled about its `transform-origin` (`-webkit-`
+  too), not always its center. Ubuntu went from 96.3% to 97.5% of boxes.
+- **Percentages of stretched flex items.** A flex item stretched across its line has a
+  definite height, so its children's percentage heights resolve against it, even in a
+  container of `auto` height (Ubuntu's search button).
 - **Grid `justify-content`.** A grid's columns are placed by `justify-content` (`end`,
   `center`, `space-between`, `space-around`, `space-evenly`), and its `auto` columns are only
   stretched when it is `normal`.
