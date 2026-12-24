@@ -252,5 +252,7 @@ selector, and termination is plain loop counting.
   different tag names take 2.5 s.
 - **Not yet:** `<link rel=stylesheet>` sheets come in B4, with networking. HTML presentational
   hints are covered only through the UA sheet (`align`, on div, p, headings, caption and table
-parts only, as §15.3.3 has it; `nowrap`, `hidden`, list `type`). Form controls don't inherit
+parts only, as §15.3.3 has it; `nowrap`, `hidden`, list `type`). A `<th>` is centered only
+when its parent's `text-align` is the initial `start` (§15.3.8; Chromium's
+`-internal-center`), else it inherits. Form controls don't inherit
 a bold or italic font, as Chromium's `font: -webkit-small-control` resets them.

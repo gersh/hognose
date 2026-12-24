@@ -46,6 +46,9 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **Header cells and column flex baselines.** A `<th>` inherits its table's `text-align: left`
+  instead of centering, and an inline column flex box sits on its first item's baseline even
+  when that item is an image. PyPI went from 12% of its boxes in place to 53%.
 - **`:has()`**, for relative selectors of one compound (`:has(.x)`, `:has(> img)`,
   `:has(+ p)`, `:has(~ .x)`). Alt text that breaks under `overflow-wrap: break-word` fills
   the room beside the broken-image icon, and the rest of a cut word is measured on its own.
