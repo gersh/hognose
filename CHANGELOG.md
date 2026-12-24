@@ -46,6 +46,14 @@ new; the README has what is verified and how it is tested.
 - **`overflow-wrap` and `word-break`.** `break-word` and `anywhere` break a word too wide for
   its line where the line ends, as long URLs and user names need, and `break-all` after any
   letter.
+- **Grid `justify-content`.** A grid's columns are placed by `justify-content` (`end`,
+  `center`, `space-between`, `space-around`, `space-evenly`), and its `auto` columns are only
+  stretched when it is `normal`.
+- **Stretched positioned flex and grid containers.** An absolutely positioned flex or grid
+  container whose `top` and `bottom` make it taller lays its content out again in that height,
+  so `justify-content`, `fr` rows and centring use the room (Ubuntu: 95% to 96% of boxes).
+- **Numeric font weights.** A weight is bold from 550, the nearest of a regular and a bold
+  face as Chromium on Linux picks it (it was 600; Ubuntu: 92.7% to 95% of boxes).
 - **SVG `<use>`.** Inline SVG draws `<use href="#id">` of an element or a `<symbol>` in the
   same page (icon sprites), moved, transformed and fitted by the symbol's `viewBox`.
 - **Scroll containers in grid columns.** An item whose `overflow` isn't `visible` no longer

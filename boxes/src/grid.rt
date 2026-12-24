@@ -3,16 +3,17 @@
 //! sized by the track sizing algorithm (§12): fixed sizes and percentages, `min-content`,
 //! `max-content`, `auto`, `fit-content()`, `minmax()` and `fr`, with intrinsic contributions from
 //! the items, free space shared up to the tracks' limits, flexible tracks, and `auto` tracks
-//! stretched. Items are aligned in their areas by `justify-self`/`justify-items` and
+//! stretched (or else the columns placed by `justify-content`, §10.5). Items are aligned in their areas by `justify-self`/`justify-items` and
 //! `align-self`/`align-items` (stretch, start, end, center).
 //!
 //! Not done: `grid-auto-flow: column` and `dense`, named lines (other than areas'),
-//! baselines, `justify-content` and `align-content` other than `normal`, column subgrids (rows
+//! baselines, `align-content` other than `normal` (and `justify-content: start` is taken for
+//! `normal`), column subgrids (rows
 //! are in `subgrid`).
 
 use crate::block::{add, clamp, edges, get, horizontal_px, limits, or_zero, resolve, specified_width, styled, sub};
 use crate::{Box, Doc, Kind, visual_of};
-use visual::{Area, Len, Line, Place, Size, Track, Visual};
+use visual::{Area, Justify, Len, Line, Place, Size, Track, Visual};
 
 /// The most tracks on an axis, and the most items placed.
 const MAX_TRACKS: usize = 1000;
@@ -460,8 +461,9 @@ fn taken(ts: &[Sizing], a: usize, b: usize, gap: i64, limits: bool) -> i64 {
 }
 
 /// Track sizes (§12.3–12.7) for room `avail` (or, if it is unknown, as their content wants:
-/// at their widest if `widest`, else at their narrowest), with `gap` between tracks.
-fn sizes(tracks: &[Track], collapsed: &[bool], wants: &[Want], avail: Option<i64>, gap: i64, widest: bool) -> Vec<i64> {
+/// at their widest if `widest`, else at their narrowest), with `gap` between tracks; `auto`
+/// tracks share the room left if `stretch` (`justify-content` or `align-content` `normal`).
+fn sizes(tracks: &[Track], collapsed: &[bool], wants: &[Want], avail: Option<i64>, gap: i64, widest: bool, stretch: bool) -> Vec<i64> {
     let mut ts: Vec<Sizing> = Vec::new();
     for (k, t) in tracks.iter().enumerate() {
         let gone = k < collapsed.len() && collapsed[k];
@@ -653,7 +655,7 @@ fn sizes(tracks: &[Track], collapsed: &[bool], wants: &[Want], avail: Option<i64
                 t.base = t.base.max(clamp(unit.saturating_mul(f) / 1_000_000));
             }
         }
-    } else if let Some(room) = avail {
+    } else if let (Some(room), true) = (avail, stretch) {
         // `auto` tracks take what is left (`justify-content: normal`, §12.8).
         let free = sub(room, taken(ts.as_slice(), 0, n, gap, false));
         let mut autos: i64 = 0;
@@ -710,6 +712,25 @@ fn starts(sizes: &[i64], collapsed: &[bool], gap: i64) -> Vec<i64> {
     out
 }
 
+/// Track starts `at` (and the end after them) moved by `justify-content` in `room` (§10.5):
+/// the room the tracks leave goes before them, between them or around them, as a flex line's
+/// does (`crate::flex::spread`); tracks too wide for the room overflow both ends when centred.
+fn spread_tracks(at: &mut Vec<i64>, room: i64, justify: Justify) {
+    let n = at.len().saturating_sub(1);
+    if n == 0 || justify == Justify::Start {
+        return;
+    }
+    let tracks = n.min(1 << 30) as i64;
+    let (first, between) = crate::flex::spread(justify, sub(room, at[n]), tracks);
+    for k in 0..at.len() {
+        // The end after the last track moves with it.
+        let steps = if k < n { k.min(1 << 30) as i64 } else { tracks - 1 };
+        if let Some(x) = at.get_mut(k) {
+            *x = add(*x, add(first, between.saturating_mul(steps)));
+        }
+    }
+}
+
 /// The room from the start of track `a` to the end of track `b - 1`.
 pub fn span_size(at: &[i64], sizes: &[i64], a: usize, b: usize) -> i64 {
     if a >= b || b > sizes.len() || a >= at.len() || b - 1 >= at.len() {
@@ -757,8 +778,8 @@ pub fn intrinsic(d: &Doc, boxes: &[Box], i: usize) -> (i64, i64) {
         let at = starts(s.as_slice(), p.collapsed.as_slice(), g);
         if at.len() > 0 { at[at.len() - 1] } else { 0 }
     };
-    let narrow = sizes(p.cols.as_slice(), p.collapsed.as_slice(), wants.as_slice(), None, g, false);
-    let wide = sizes(p.cols.as_slice(), p.collapsed.as_slice(), wants.as_slice(), None, g, true);
+    let narrow = sizes(p.cols.as_slice(), p.collapsed.as_slice(), wants.as_slice(), None, g, false, true);
+    let wide = sizes(p.cols.as_slice(), p.collapsed.as_slice(), wants.as_slice(), None, g, true, true);
     let (min, max) = (total(&narrow), total(&wide));
     (min, max.max(min))
 }
@@ -782,8 +803,10 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
     let g = gap_of(v.flow.column_gap, cw);
     let p = plan(d, boxes.as_slice(), i, Some(cw), b.fixed_height);
     let wants = widths_wanted(d, boxes.as_slice(), &p, cw);
-    let s = sizes(p.cols.as_slice(), p.collapsed.as_slice(), wants.as_slice(), Some(cw), g, false);
-    let at = starts(s.as_slice(), p.collapsed.as_slice(), g);
+    let justify = v.flow.justify;
+    let s = sizes(p.cols.as_slice(), p.collapsed.as_slice(), wants.as_slice(), Some(cw), g, false, justify == Justify::Start);
+    let mut at = starts(s.as_slice(), p.collapsed.as_slice(), g);
+    spread_tracks(&mut at, cw, justify);
     for c in p.cells.as_slice() {
         let k = c.item;
         if k >= boxes.len() {
@@ -870,7 +893,7 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, i: usize) -> i64 {
     }
     crate::subgrid::wants(d, boxes.as_slice(), p.cells.as_slice(), &mut wants);
     let none: Vec<bool> = Vec::new();
-    let s = sizes(p.rows.as_slice(), none.as_slice(), wants.as_slice(), fixed_h, rg, true);
+    let s = sizes(p.rows.as_slice(), none.as_slice(), wants.as_slice(), fixed_h, rg, true, true);
     let at = starts(s.as_slice(), none.as_slice(), rg);
     let mut first: Option<i64> = None;
     let mut first_row = usize::MAX;
