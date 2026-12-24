@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **The HTTP cache lasts between runs.** With `--cache FILE` (`browse` and `gui`), what the
+  cache holds is written after each page and read at the start. A second run's visit to
+  sfpublicworks.org takes 0.28 s, not 1.8 s. Reading the file is proved to keep the cache within
+  its bounds whatever the file holds, and `Set-Cookie` headers are not written to it.
+
 - **Pages start faster.** The page engine is saved once after its prelude, and each page starts
   from that save instead of running the prelude again: an empty page starts in 0.04 s instead of
   0.29 s. The engine may ask nothing about the page before it is ready, so the save is the same

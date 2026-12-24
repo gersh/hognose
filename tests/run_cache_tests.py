@@ -7,8 +7,11 @@ Each case runs a pager session that visits pages with `g`. The server logs every
 `If-None-Match` and `If-Modified-Since`, and each 200 body says how many it has sent for that path
 (`v1`, `v2`...). A case checks which requests went out, with which validators, and which version
 each visit showed: a stored one, or a new one.
+
+Then the cache in a file (`--cache FILE`): each visit is a run of its own (`--dump`), and what
+one run stored the next uses, revalidates, or (from a damaged file) does without.
 """
-import http.server, os, re, subprocess, sys, threading
+import http.server, os, re, subprocess, sys, tempfile, threading
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 LONG_AGO = "Mon, 01 Jan 2024 00:00:00 GMT"
@@ -38,6 +41,7 @@ ROUTES = {
     "/moved": (301, [("Cache-Control", "max-age=60"), ("Location", "/target")], None),
     "/target": (200, [("Cache-Control", "no-store")], None),
     "/other": (200, [("Cache-Control", "no-store")], None),
+    "/sets-cookie": (200, [("Cache-Control", "max-age=60"), ("Set-Cookie", "kept=1; Max-Age=600")], None),
 }
 
 
@@ -132,6 +136,70 @@ CASES = [
 ]
 
 
+def dump(binary, url, cache, more=()):
+    p = subprocess.run([binary, "--dump", "--cache", cache, *more, url], capture_output=True, timeout=60)
+    found = re.findall(r"([a-z-]+ v\d+)", p.stdout.decode("utf-8", "replace"))
+    return p.returncode, (found[0] if found else None), p.stderr.decode(errors="replace").strip()
+
+
+def file_cases(binary, verbose):
+    """The cache kept in a file, from one run to the next."""
+    passed = total = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        def case(name, run):
+            nonlocal passed, total
+            total += 1
+            s = Server()
+            base = f"http://127.0.0.1:{s.port}"
+            cache = os.path.join(tmp, f"cache{total}")
+            try:
+                ok, detail = run(s, base, cache)
+            except Exception as e:  # a case that can't run fails
+                ok, detail = False, repr(e)
+            passed += ok
+            if not ok or verbose:
+                print(f"{'ok  ' if ok else 'FAIL'} {name}")
+                if not ok:
+                    print(f"    {detail}\n    requests {s.log}")
+            s.http.shutdown()
+
+        def fresh(s, base, cache):
+            a, b = dump(binary, base + "/max-age", cache), dump(binary, base + "/max-age", cache)
+            return a[:2] == (0, "max-age v1") and b[:2] == (0, "max-age v1") and len(s.log) == 1, (a, b)
+        case("a fresh page stored by one run is shown by the next without asking", fresh)
+
+        def revalidate(s, base, cache):
+            a, b = dump(binary, base + "/etag", cache), dump(binary, base + "/etag", cache)
+            ok = b[:2] == (0, "etag v1") and requests(s.log, "/etag") == [(None, None), ('"e1"', None)]
+            return ok, (a, b)
+        case("a stored page the next run must revalidate is asked for with its ETag", revalidate)
+
+        def damaged(s, base, cache):
+            dump(binary, base + "/max-age", cache)
+            data = open(cache, "rb").read()
+            results = []
+            for bad in [data[:len(data) // 2], b"\x00" * 64, b"hgcache1\xff\xff\xff\xff", data[:8] + b"\x01\x00\x00\x00" + b"\xff" * 8]:
+                open(cache, "wb").write(bad)
+                results.append(dump(binary, base + "/max-age", cache))
+            # Cut short, the file still has the entry's start only: each run asks again.
+            ok = all(r[0] == 0 and r[1] and r[1].startswith("max-age v") for r in results) and len(s.log) == 5
+            return ok, results
+        case("a damaged cache file is read as far as it can be, and the pages load", damaged)
+
+        def cookie(s, base, cache):
+            jar1, jar2 = os.path.join(tmp, "jar1"), os.path.join(tmp, "jar2")
+            a = dump(binary, base + "/sets-cookie", cache, ("--cookies", jar1))
+            b = dump(binary, base + "/sets-cookie", cache, ("--cookies", jar2))
+            first = open(jar1).read() if os.path.exists(jar1) else ""
+            second = open(jar2).read() if os.path.exists(jar2) else ""
+            written = open(cache, "rb").read()
+            ok = ("kept" in first and "kept" not in second and b[1] == "sets-cookie v1" and len(s.log) == 1
+                  and b"kept=1" not in written and b"sets-cookie v1" in written)
+            return ok, (a, b, first, second)
+        case("Set-Cookie is not written to the cache file, and a stored page sets no cookies", cookie)
+    return passed, total
+
+
 def main():
     args = [a for a in sys.argv[1:] if a != "-v"]
     verbose = "-v" in sys.argv
@@ -158,8 +226,11 @@ def main():
             if not ok:
                 print(f"    requests {s.log}\n    shown {shown}\n    stderr {p.stderr.decode(errors='replace').strip()[:300]!r}")
         s.http.shutdown()
-    print(f"{passed}/{len(CASES)} cache tests passed")
-    sys.exit(0 if passed == len(CASES) else 1)
+    more, total = file_cases(binary, verbose)
+    passed += more
+    total += len(CASES)
+    print(f"{passed}/{total} cache tests passed")
+    sys.exit(0 if passed == total else 1)
 
 
 main()

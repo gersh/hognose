@@ -369,11 +369,13 @@ pub struct Fetcher {
     /// A snapshot of the page engine after its prelude (`jsdom::snapshot`), or nothing: pages
     /// start from it if it is the engine's.
     pub snapshot: Vec<u8>,
+    /// Where the HTTP cache is kept between runs, if anywhere.
+    pub cache_file: Option<Vec<u8>>,
 }
 
 /// A fetcher with no cookies or storage kept from before, and no files.
 pub fn new_fetcher(jar: cookie::Jar, cookie_file: Option<Vec<u8>>) -> Fetcher {
-    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none(), snapshot: Vec::new() }
+    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none(), snapshot: Vec::new(), cache_file: None }
 }
 
 /// Reads the storage file into the fetcher's store, if there is one (a missing file is an
@@ -387,6 +389,19 @@ pub fn load_storage(f: &mut Fetcher, path: Option<Vec<u8>>) {
         }
     }
     f.storage_file = path;
+}
+
+/// Reads the cache file into the fetcher's HTTP cache, if there is one (a missing or damaged file
+/// is an empty cache, or the entries before the damage).
+#[partial]
+#[unconfined]
+pub fn load_cache(f: &mut Fetcher, path: Option<Vec<u8>>) {
+    if let Some(p) = &path {
+        if let Ok(b) = std::fs::read(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(p.as_slice()))) {
+            f.pool.cache = cache::disk::load(b.as_slice());
+        }
+    }
+    f.cache_file = path;
 }
 
 /// Lends the page its origin's `localStorage` from the fetcher's store, for its scripts.
@@ -411,8 +426,9 @@ pub fn send_with(f: &mut Fetcher, url: &Url, method: &[u8], content_type: &[u8],
     net::send(url, method, content_type, body, &mut f.jar, origin, &mut f.pool)
 }
 
-/// Writes the jar's persistent cookies to the cookie file, and the `localStorage` to the storage
-/// file, if there are such files. Says whether that went well (with no file, it did).
+/// Writes the jar's persistent cookies to the cookie file, the `localStorage` to the storage
+/// file, and the HTTP cache to the cache file, if there are such files. Says whether that went
+/// well (with no file, it did).
 #[partial]
 #[unconfined]
 pub fn save_cookies(f: &Fetcher) -> bool {
@@ -429,10 +445,22 @@ pub fn save_cookies(f: &Fetcher) -> bool {
 #[unconfined]
 pub fn save_storage(f: &Fetcher) -> bool {
     let Some(path) = &f.storage_file else {
-        return true
+        return save_cache(f)
     };
     let text = storage::to_text(&f.store);
-    std::fs::write(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path.as_slice())), text.as_slice()).is_ok()
+    let kept = std::fs::write(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path.as_slice())), text.as_slice()).is_ok();
+    kept && save_cache(f)
+}
+
+/// Writes the HTTP cache to the cache file, if there is one.
+#[partial]
+#[unconfined]
+pub fn save_cache(f: &Fetcher) -> bool {
+    let Some(path) = &f.cache_file else {
+        return true
+    };
+    let b = cache::disk::save(&f.pool.cache);
+    std::fs::write(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path.as_slice())), b.as_slice()).is_ok()
 }
 
 /// Runs the live page's scripts up to `t` ms, with the jar moved into the page meanwhile, so

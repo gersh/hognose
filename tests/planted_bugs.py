@@ -1447,6 +1447,16 @@ BUGS = [
      "if at < bytes.len() || at >= len || CHUNK > len - at || r.at > r.b.len() || CHUNK > r.b.len() - r.at {",
      "if at < bytes.len() || at >= len || CHUNK > len - at {",
      "//jsdom"),
+    ("a cache file loads more entries than the cache may hold",
+     "cache/src/disk.rt",
+     "        if c.entries.len() >= MAX_ENTRIES || size > MAX_ENTRY {",
+     "        if size > MAX_ENTRY {",
+     "//cache"),
+    ("a cache file loads more bodies than the cache's bytes allow",
+     "cache/src/disk.rt",
+     "        if c.bytes > MAX_BYTES - size {\n            break;\n        }",
+     "        if c.bytes > MAX_BYTES {\n            break;\n        }",
+     "//cache"),
 ]
 
 def main():

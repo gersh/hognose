@@ -1,0 +1,172 @@
+//! The cache in a file, so that it lasts from one run to the next.
+//!
+//! `save` writes the entries, oldest first, as lengths and bytes; `load` reads them back. A file
+//! is read as untrusted bytes: a damaged one gives the entries before the damage, never more than
+//! the cache's bounds (proved: at most `MAX_ENTRIES` entries and `MAX_BYTES` of bodies, each body
+//! at most `MAX_ENTRY`), and an entry is used later only as any entry is (fresh for its own URL,
+//! or revalidated). `Set-Cookie` headers are not written: a response read from the file sets no
+//! cookies.
+
+use crate::{Cache, Entry, MAX_BYTES, MAX_ENTRIES, MAX_ENTRY, new_cache};
+use web::http::{Header, Response};
+
+const MAGIC: &'static [u8] = b"hgcache1";
+/// The most headers an entry may have in the file, and the longest key, reason or header.
+const MAX_HEADERS: usize = 256;
+const MAX_FIELD: usize = 65536;
+
+#[total]
+fn put32(out: &mut Vec<u8>, v: usize) {
+    let v = if v > 0xffff_ffff { 0xffff_ffff } else { v as u64 };
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+    out.push((v / 65536 % 256) as u8);
+    out.push((v / 16777216 % 256) as u8);
+}
+
+#[total]
+fn put64(out: &mut Vec<u8>, v: u64) {
+    put32(out, (v % 0x1_0000_0000) as usize);
+    put32(out, (v / 0x1_0000_0000) as usize);
+}
+
+#[total]
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    put32(out, b.len());
+    out.extend_from_slice(b);
+}
+
+/// The file's bytes for `c`.
+pub fn save(c: &Cache) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(MAGIC);
+    put32(&mut out, c.entries.len());
+    for i in 0..c.entries.len() {
+        let e = &c.entries[i];
+        put_bytes(&mut out, e.key.as_slice());
+        put64(&mut out, e.stored);
+        put64(&mut out, e.lifetime);
+        put32(&mut out, e.response.status as usize);
+        put_bytes(&mut out, e.response.reason.as_slice());
+        let h = e.response.headers.as_slice();
+        let mut kept: usize = 0;
+        for j in 0..h.len() {
+            if h[j].name.as_slice() != b"set-cookie" {
+                kept = kept.saturating_add(1);
+            }
+        }
+        put32(&mut out, kept);
+        for j in 0..h.len() {
+            if h[j].name.as_slice() != b"set-cookie" {
+                put_bytes(&mut out, h[j].name.as_slice());
+                put_bytes(&mut out, h[j].value.as_slice());
+            }
+        }
+        put_bytes(&mut out, e.response.body.as_slice());
+    }
+    out
+}
+
+/// A reader over the file: each read is `None` past its end.
+#[derive(Drop)]
+struct R<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+#[total]
+fn byte(r: &mut R) -> Option<u64>
+    ensures { (v : ℕ) → result ≡ Some v → v < 256 }
+{
+    if r.at >= r.b.len() {
+        return None;
+    }
+    let v = r.b[r.at] as u64 % 256;
+    r.at += 1;
+    Some(v)
+}
+
+#[total]
+fn get32(r: &mut R) -> Option<usize> {
+    let a = byte(r)?;
+    let b = byte(r)?;
+    let c = byte(r)?;
+    let d = byte(r)?;
+    Some((a + b * 256 + c * 65536 + d * 16777216) as usize)
+}
+
+#[total]
+fn get64(r: &mut R) -> Option<u64> {
+    let lo = get32(r)? as u64 % 0x1_0000_0000;
+    let hi = get32(r)? as u64 % 0x1_0000_0000;
+    Some(lo + hi * 0x1_0000_0000)
+}
+
+/// The next `n` bytes (`n` at most `max`).
+#[total]
+fn get_bytes(r: &mut R, max: usize) -> Option<Vec<u8>> {
+    let n = get32(r)?;
+    if n > max || r.at > r.b.len() || n > r.b.len() - r.at {
+        return None;
+    }
+    let v = r.b[r.at..r.at + n].to_vec();
+    r.at += n;
+    Some(v)
+}
+
+#[total]
+fn entry(r: &mut R) -> Option<Entry> {
+    let key = get_bytes(r, MAX_FIELD)?;
+    let stored = get64(r)?;
+    let lifetime = get64(r)?;
+    let status = get32(r)?;
+    if status > 999 {
+        return None;
+    }
+    let reason = get_bytes(r, MAX_FIELD)?;
+    let n = get32(r)?;
+    if n > MAX_HEADERS {
+        return None;
+    }
+    let mut headers: Vec<Header> = Vec::new();
+    for _ in 0..n {
+        let name = get_bytes(r, MAX_FIELD)?;
+        let value = get_bytes(r, MAX_FIELD)?;
+        headers.push(Header { name, value });
+    }
+    let body = get_bytes(r, MAX_ENTRY)?;
+    Some(Entry { key, response: Response { status: status as u16, reason, headers, body, truncated: false }, stored, lifetime })
+}
+
+/// The cache in file `b`: its entries up to the first that can't be read or doesn't fit.
+#[total]
+pub fn load(b: &[u8]) -> Cache
+    ensures { length result.entries ≤ types.MAX_ENTRIES }
+    ensures { result.bytes ≤ types.MAX_BYTES }
+{
+    let mut c = new_cache();
+    if b.len() < 8 || &b[..8] != MAGIC {
+        return c;
+    }
+    let mut r = R { b, at: 8 };
+    let Some(n) = get32(&mut r) else {
+        return c
+    };
+    let mut k: usize = 0;
+    while k < n && k < MAX_ENTRIES {
+        k += 1;
+        let Some(e) = entry(&mut r) else {
+            break
+        };
+        let size = e.response.body.len();
+        if c.entries.len() >= MAX_ENTRIES || size > MAX_ENTRY {
+            break;
+        }
+        if c.bytes > MAX_BYTES - size {
+            break;
+        }
+        c.bytes += size;
+        c.entries.push(e);
+    }
+    c
+}
