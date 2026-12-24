@@ -1,0 +1,167 @@
+//! Which responses a page's scripts may read (the Fetch Standard's CORS check, §4.10, and its
+//! same-origin rule). The browser asks `admit` before it gives a script a response: one from the
+//! page's own origin, or one whose `Access-Control-Allow-Origin` names the page's origin (or is
+//! `*`, for a request without credentials, and with credentials only with
+//! `Access-Control-Allow-Credentials: true`). `admit` is proved to say yes to nothing else.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use web::url::Url;
+
+/// Whether two URLs have the same origin: scheme, host and port. Every `file:` URL counts as one
+/// origin. (The contract leaves out the port, which must match too.)
+pub fn same_origin(a: &Url, b: &Url) -> bool
+    ensures { result ≡ true → (a.now.scheme ≡ b.now.scheme) × ((a.now.scheme ≡ 102 ∷ 105 ∷ 108 ∷ 101 ∷ []) ⊎ (a.now.host ≡ b.now.host)) }
+{
+    if !same(a.scheme.as_slice(), b.scheme.as_slice()) {
+        return false;
+    }
+    if same(a.scheme.as_slice(), b"file") {
+        return true;
+    }
+    let hosts = match (&a.host, &b.host) {
+        (Some(x), Some(y)) => same(x.as_slice(), y.as_slice()),
+        (None, None) => true,
+        _ => false,
+    };
+    hosts && web::http::port_of(a) == web::http::port_of(b)
+}
+
+/// A URL's origin as the `Origin` header has it: `scheme://host`, and `:port` if it isn't the
+/// scheme's default; `null` for one with no host (`file:`, `data:`).
+pub fn origin_of(u: &Url) -> Vec<u8> {
+    let Some(host) = &u.host else {
+        return b"null".to_vec()
+    };
+    if host.len() == 0 {
+        return b"null".to_vec();
+    }
+    let mut out = u.scheme.clone();
+    out.extend_from_slice(b"://");
+    out.extend_from_slice(host.as_slice());
+    if let Some(p) = u.port {
+        let default = if u.scheme.as_slice() == b"https" { 443 } else if u.scheme.as_slice() == b"http" { 80 } else { 0 };
+        if p != default {
+            out.push(b':');
+            web::http::push_decimal(&mut out, p as usize);
+        }
+    }
+    out
+}
+
+/// Whether two byte strings are the same.
+pub fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { (result ≡ true) ↔ (a.now ≡ b.now) }
+{
+    a == b
+}
+
+/// The CORS check (Fetch §4.10) of a response's `Access-Control-Allow-Origin` value `allow` and
+/// `Access-Control-Allow-Credentials` value `credentialed` (empty when there is none), for a
+/// request from `origin`, with credentials or not.
+pub fn allows(allow: &[u8], credentialed: &[u8], origin: &[u8], credentials: bool) -> bool
+    ensures not_empty { result ≡ true → 0 < length allow.now }
+    ensures named { result ≡ true → (allow.now ≡ origin.now) ⊎ ((allow.now ≡ 42 ∷ []) × (credentials ≡ false)) }
+    ensures credentials { result ≡ true → credentials ≡ true → credentialed.now ≡ 116 ∷ 114 ∷ 117 ∷ 101 ∷ [] }
+    ensures no_wildcard { result ≡ true → credentials ≡ true → allow.now ≢ 42 ∷ [] }
+{
+    if allow.len() == 0 || origin.len() == 0 {
+        return false;
+    }
+    if credentials {
+        same(credentialed, b"true") && !same(allow, b"*") && same(allow, origin)
+    } else {
+        same(allow, b"*") || same(allow, origin)
+    }
+}
+
+/// Whether the method and content type of a request are CORS-safelisted, so that it needs no
+/// preflight (the scripts' other headers are not sent): GET, HEAD or POST, and for POST one of the
+/// three types a form can send.
+pub fn simple(method: &[u8], content_type: &[u8]) -> bool {
+    if method == b"GET" || method == b"HEAD" {
+        return true;
+    }
+    if method != b"POST" {
+        return false;
+    }
+    let mut essence: Vec<u8> = Vec::new();
+    for c in content_type {
+        if *c == b';' {
+            break;
+        }
+        if *c != b' ' && *c != b'\t' {
+            essence.push(c.to_ascii_lowercase());
+        }
+    }
+    let e = essence.as_slice();
+    e.len() == 0 || e == b"text/plain" || e == b"application/x-www-form-urlencoded" || e == b"multipart/form-data"
+}
+
+/// Whether a preflight's `Access-Control-Allow-Methods` value lets `method` through: a simple
+/// method always does, and otherwise the list names it (case matters), or is `*` without
+/// credentials.
+pub fn method_allowed(allowed: &[u8], method: &[u8], credentials: bool) -> bool {
+    if method == b"GET" || method == b"HEAD" || method == b"POST" {
+        return true;
+    }
+    listed(allowed, method, credentials, false)
+}
+
+/// Whether a preflight's `Access-Control-Allow-Headers` value lets the header `name` (lowercase)
+/// through: the list names it in any case, or is `*` without credentials.
+pub fn header_allowed(allowed: &[u8], name: &[u8], credentials: bool) -> bool {
+    listed(allowed, name, credentials, true)
+}
+
+/// Whether the comma-separated `list` has `item` (in any case, if `fold`), or `*` without
+/// credentials.
+fn listed(list: &[u8], item: &[u8], credentials: bool, fold: bool) -> bool {
+    let mut start: usize = 0;
+    for i in 0..list.len() + 1 {
+        if i == list.len() || list[i] == b',' {
+            if start <= i && i <= list.len() {
+                let e = trim(&list[start..i]);
+                if (!credentials && e == b"*") || (if fold { e.eq_ignore_ascii_case(item) } else { e == item }) {
+                    return true;
+                }
+            }
+            start = i.saturating_add(1);
+        }
+    }
+    false
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut a: usize = 0;
+    let mut b = s.len();
+    while a < b && (s[a] == b' ' || s[a] == b'\t') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t') {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+/// Whether a script of the page at `page` may read a response from `url`, the URL after any
+/// redirects, whose `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` values are
+/// `allow` and `credentialed` (empty when absent). A redirect to another origin makes the origin
+/// the response is checked against `null` (Fetch §4.4, step 10.4), when `tainted`.
+pub fn admit(page: &Url, url: &Url, allow: &[u8], credentialed: &[u8], credentials: bool, tainted: bool) -> bool
+    ensures {
+        result ≡ true →
+            ((tainted ≡ false) × (page.now.scheme ≡ url.now.scheme)
+                × ((page.now.scheme ≡ 102 ∷ 105 ∷ 108 ∷ 101 ∷ []) ⊎ (page.now.host ≡ url.now.host)))
+            ⊎ ((0 < length allow.now)
+                × (credentials ≡ true → allow.now ≢ 42 ∷ [])
+                × (credentials ≡ true → credentialed.now ≡ 116 ∷ 114 ∷ 117 ∷ 101 ∷ []))
+    }
+{
+    if !tainted && same_origin(page, url) {
+        return true;
+    }
+    let origin = if tainted { b"null".to_vec() } else { origin_of(page) };
+    allows(allow, credentialed, origin.as_slice(), credentials)
+}

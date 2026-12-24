@@ -12,7 +12,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::RefPath;
 use std::time::Duration;
 use cookie::Jar;
-use web::http::{self, Response, header, is_method, message_end, parse_response, port_of, redirect, request_conditional};
+use web::http::{self, Header, Response, header, is_method, message_end, parse_response, port_of, redirect};
 use web::url::{Url, percent_decode, path_text, serialize};
 
 pub mod https;
@@ -64,6 +64,41 @@ pub struct Fetched {
     pub body: Vec<u8>,
     /// Whether the body was cut short.
     pub truncated: bool,
+    /// The last response's `Access-Control-Allow-Origin`, `-Credentials`, `-Methods` and
+    /// `-Headers` values, empty when absent.
+    pub allow: Allow,
+    /// Whether a redirect went from an origin not the initiator's to another (Fetch §4.4, HTTP-redirect
+    /// fetch: the CORS check is then against `null`).
+    pub tainted: bool,
+}
+
+/// A response's CORS headers.
+#[derive(Clone, Drop)]
+pub struct Allow {
+    pub origin: Vec<u8>,
+    pub credentials: Vec<u8>,
+    pub methods: Vec<u8>,
+    pub headers: Vec<u8>,
+}
+
+fn no_allow() -> Allow {
+    Allow { origin: Vec::new(), credentials: Vec::new(), methods: Vec::new(), headers: Vec::new() }
+}
+
+fn header_or_empty(r: &Response, name: &[u8]) -> Vec<u8> {
+    match header(r, name) {
+        Some(v) => v.to_vec(),
+        None => Vec::new(),
+    }
+}
+
+fn allow_of(r: &Response) -> Allow {
+    Allow {
+        origin: header_or_empty(r, b"access-control-allow-origin"),
+        credentials: header_or_empty(r, b"access-control-allow-credentials"),
+        methods: header_or_empty(r, b"access-control-allow-methods"),
+        headers: header_or_empty(r, b"access-control-allow-headers"),
+    }
 }
 
 /// Who makes a request, for its cookies.
@@ -75,11 +110,20 @@ pub struct Origin {
     /// Whether it loads a whole page (a link followed, a form sent), not a part of one (a style
     /// sheet, a script's request).
     pub top_level: bool,
+    /// Whether it carries cookies, and its response may set them.
+    pub credentials: bool,
+    /// More headers to send with it (`Origin`, and a preflight's).
+    pub extra: Vec<Header>,
 }
 
 /// A request made by the user.
 pub fn by_user() -> Origin {
-    Origin { initiator: None, top_level: true }
+    Origin { initiator: None, top_level: true, credentials: true, extra: Vec::new() }
+}
+
+/// A request made by a page at `page` (with cookies): a whole page if `top_level`, else a part.
+pub fn by_page(page: &Url, top_level: bool) -> Origin {
+    Origin { initiator: Some(page.clone()), top_level, credentials: true, extra: Vec::new() }
 }
 
 /// Seconds since 1970, or 0 if the clock can't be read.
@@ -167,6 +211,8 @@ fn read_file(url: &Url) -> Result<Fetched, Failure> {
         content_type: Some(file_type(path.as_slice()).to_vec()),
         body,
         truncated: false,
+        allow: no_allow(),
+        tainted: false,
     })
 }
 
@@ -321,14 +367,14 @@ fn roots() -> Vec<Vec<u8>> {
 /// a new one.
 #[partial]
 #[unconfined]
-fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &[u8], tag: &[u8], modified: &[u8], pool: &mut Pool) -> Result<Vec<u8>, Failure> {
+fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &[u8], tag: &[u8], modified: &[u8], extra: &[Header], pool: &mut Pool) -> Result<Vec<u8>, Failure> {
     let secure = url.scheme.as_slice() == b"https";
     let host = match &url.host {
         Some(h) => h.clone(),
         None => Vec::new(),
     };
     let port = port_of(url);
-    let request = request_conditional(url, method, content_type, body, cookie, tag, modified);
+    let request = web::http::request_extra(url, method, content_type, body, cookie, tag, modified, extra);
     let head = method == b"HEAD";
     if let Some(mut k) = take(pool, secure, host.as_slice(), port) {
         if let Ok((raw, keep)) = attempt(&mut k, request.as_slice(), head) {
@@ -412,7 +458,7 @@ fn decoded(r: &Response) -> Result<Vec<u8>, Failure> {
 /// allows. Only responses from the network set cookies.
 #[partial]
 #[unconfined]
-fn cached_send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], sending: &[u8], jar: &mut Jar, r: &cookie::Context, pool: &mut Pool) -> Result<Response, Failure> {
+fn cached_send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], sending: &[u8], jar: &mut Jar, r: &cookie::Context, origin: &Origin, pool: &mut Pool) -> Result<Response, Failure> {
     let k = cache::key(url);
     let now = now_seconds();
     let get = method == b"GET";
@@ -432,13 +478,13 @@ fn cached_send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], sendi
             }
         }
     }
-    let raw = exchange(url, method, content_type, body, sending, tag.as_slice(), modified.as_slice(), pool)?;
+    let raw = exchange(url, method, content_type, body, sending, tag.as_slice(), modified.as_slice(), origin.extra.as_slice(), pool)?;
     let response: Response = match parse_response(raw.as_slice()) {
         Ok(r) => r,
         Err(e) => return Err(Failure::Http(e)),
     };
     for h in response.headers.as_slice() {
-        if h.name.as_slice() == b"set-cookie" {
+        if origin.credentials && h.name.as_slice() == b"set-cookie" {
             let _ = cookie::store(jar, h.value.as_slice(), r);
         }
     }
@@ -487,6 +533,7 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
     let mut method = method.to_vec();
     let mut body = body.to_vec();
     let mut redirects: usize = 0;
+    let mut tainted = false;
     loop {
         let scheme = current.scheme.as_slice();
         if scheme == b"file" {
@@ -501,9 +548,14 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
         if scheme != b"http" && scheme != b"https" {
             return Err(Failure::Scheme(current.scheme.clone()));
         }
-        let sending = cookie::cookie_string(jar, &r);
-        let response = cached_send(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice(), jar, &r, pool)?;
+        let sending = if origin.credentials { cookie::cookie_string(jar, &r) } else { Vec::new() };
+        let response = cached_send(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice(), jar, &r, origin, pool)?;
         if let Some(next) = redirect(&response, &current) {
+            if let Some(i) = &origin.initiator {
+                if !cors::same_origin(&current, &next) && !cors::same_origin(i, &current) {
+                    tainted = true;
+                }
+            }
             if redirects >= MAX_REDIRECTS {
                 return Err(Failure::Redirects);
             }
@@ -526,6 +578,8 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
             content_type,
             body,
             truncated: response.truncated,
+            allow: allow_of(&response),
+            tainted,
         });
     }
 }

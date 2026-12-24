@@ -3037,13 +3037,15 @@
       dispatch(this.signal, new Event('abort'));
     }
   }
-  // The network: a request goes to the browser, which sends it when the scripts wait, if it is to
-  // the page's own origin, and queues the response as an event.
+  // The network: a request goes to the browser, which sends it when the scripts wait, and queues
+  // the response as an event: one from another origin only if it allows the page's (CORS), else a
+  // network error. `how` is the credentials mode (0 same-origin, 1 include, 2 omit), plus 4 for
+  // the same-origin request mode.
   const pending = new Map();
-  function request(method, url, type, body, done) {
+  function request(method, url, type, body, done, how = 0) {
     const u = resolveURL(String(url), document.baseURI || pageURL);
     if (u === null) return false;
-    const n = dom(FETCH, 0, 0, -1, method + '\0' + u + '\0' + type + '\0' + body);
+    const n = dom(FETCH, 0, how, -1, method + '\0' + u + '\0' + type + '\0' + body);
     if (n < 0) return false;
     pending.set(n, done);
     return true;
@@ -3088,7 +3090,7 @@
         this.status = status; this.statusText = status === 200 ? 'OK' : ''; this.responseURL = u; this.responseText = text;
         if (this.responseType === 'json') { try { this.response = JSON.parse(text); } catch (e) { this.response = null; } } else this.response = text;
         this.fire('readystatechange'); this.fire('load'); this.fire('loadend');
-      });
+      }, this.withCredentials ? 1 : 0);
       if (!ok) setTimer(() => { if (s.sent !== sent) return; this.readyState = 4; this.fire('readystatechange'); this.fire('error'); this.fire('loadend'); }, 0, [], false);
     }
     abort() { const s = state(this); s.sent++; if (this.readyState !== 0 && this.readyState !== 4) { this.readyState = 4; this.fire('abort'); } this.readyState = 0; }

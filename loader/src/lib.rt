@@ -226,7 +226,7 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
                 picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized };
             }
         } else if let Some(u) = web::url::parse(url.as_slice(), None) {
-            let origin = net::Origin { initiator: Some(base.clone()), top_level: false };
+            let origin = net::by_page(base, false);
             if let Ok(got) = send_with(f, &u, b"GET", b"", b"", &origin) {
                 if got.status < 400 {
                     if let Ok(im) = image::decode(got.body.as_slice()) {
@@ -310,7 +310,7 @@ pub fn now_ns() -> u64 {
 #[unconfined]
 pub fn fetch_sheet(href: &[u8], base: &Url, f: &mut Fetcher) -> Option<Vec<u8>> {
     let url = web::url::parse(href, Some(base))?;
-    let origin = net::Origin { initiator: Some(base.clone()), top_level: false };
+    let origin = net::by_page(base, false);
     let fetched: Result<Fetched, Failure> = send_with(f, &url, b"GET", b"", b"", &origin);
     let Ok(got) = fetched else {
         return None
@@ -445,17 +445,78 @@ pub fn elapsed(doc: &Doc) -> u64 {
 /// Whether `a` and `b` have the same origin: scheme, host and port (any two `file:` URLs do).
 #[total]
 pub fn same_origin(a: &Url, b: &Url) -> bool {
-    if a.scheme != b.scheme {
-        return false;
-    }
-    if a.scheme.as_slice() == b"file" {
-        return true;
-    }
-    a.host == b.host && web::http::port_of(a) == web::http::port_of(b)
+    cors::same_origin(a, b)
 }
 
-/// Sends the requests the page's scripts made (to its own origin only: others fail, as without
-/// CORS) and gives them the responses, then lets the scripts run, for `MAX_ROUNDS` rounds.
+fn header_of(name: &[u8], value: &[u8]) -> web::http::Header {
+    web::http::Header { name: name.to_vec(), value: value.to_vec() }
+}
+
+/// Sends a script's request `r` for `u` from the page at `page`, as the Fetch Standard's CORS
+/// protocol has it, and gives back the response if the script may read it (`cors::admit`): one
+/// from the page's own origin, or one that allows the page's origin. A request to another origin
+/// carries `Origin`, and cookies only with the `include` credentials mode; one that isn't simple
+/// (`cors::simple`) is sent only after a preflight (`OPTIONS`) allows its method and content type.
+#[partial]
+#[unconfined]
+pub fn script_fetch(page: &Url, u: &Url, r: &jsdom::Request, f: &mut Fetcher) -> Option<Fetched> {
+    let same = cors::same_origin(u, page);
+    if !same && r.same_origin_only {
+        return None;
+    }
+    let credentials = if r.credentials == jsdom::CREDENTIALS_INCLUDE {
+        true
+    } else if r.credentials == jsdom::CREDENTIALS_OMIT {
+        false
+    } else {
+        same
+    };
+    let method = r.method.as_slice();
+    let content_type = r.content_type.as_slice();
+    let mut origin = net::by_page(page, false);
+    origin.credentials = credentials;
+    let unsafe_method = method != b"GET" && method != b"HEAD";
+    if !same || unsafe_method {
+        origin.extra.push(header_of(b"Origin", cors::origin_of(page).as_slice()));
+    }
+    if !same && !cors::simple(method, content_type) {
+        let mut pre = net::by_page(page, false);
+        pre.credentials = false;
+        pre.extra.push(header_of(b"Origin", cors::origin_of(page).as_slice()));
+        pre.extra.push(header_of(b"Access-Control-Request-Method", method));
+        let typed = content_type.len() > 0 && !cors::simple(b"POST", content_type);
+        if typed {
+            pre.extra.push(header_of(b"Access-Control-Request-Headers", b"content-type"));
+        }
+        let answer = match send_with(f, u, b"OPTIONS", b"", b"", &pre) {
+            Ok(a) => a,
+            Err(_) => return None,
+        };
+        let ok = answer.status >= 200 && answer.status < 300
+            && cors::admit(page, &answer.url, answer.allow.origin.as_slice(), answer.allow.credentials.as_slice(), credentials, answer.tainted)
+            && cors::method_allowed(answer.allow.methods.as_slice(), method, credentials)
+            && (!typed || cors::header_allowed(answer.allow.headers.as_slice(), b"content-type", credentials));
+        if !ok {
+            return None;
+        }
+    }
+    let got = match send_with(f, u, method, content_type, r.body.as_slice(), &origin) {
+        Ok(g) => g,
+        Err(_) => return None,
+    };
+    // With the same-origin credentials mode, a response that a redirect brought from another origin
+    // is checked as one without credentials.
+    let checked = if r.credentials == jsdom::CREDENTIALS_SAME_ORIGIN { credentials && cors::same_origin(&got.url, page) } else { credentials };
+    if cors::admit(page, &got.url, got.allow.origin.as_slice(), got.allow.credentials.as_slice(), checked, got.tainted) {
+        Some(got)
+    } else {
+        None
+    }
+}
+
+/// Sends the requests the page's scripts made (by `script_fetch`, which keeps to the same-origin
+/// policy and CORS) and gives them the responses, then lets the scripts run, for `MAX_ROUNDS`
+/// rounds.
 #[partial]
 #[unconfined]
 pub fn serve(doc: &mut Doc, f: &mut Fetcher) {
@@ -471,15 +532,8 @@ pub fn serve(doc: &mut Doc, f: &mut Fetcher) {
             let target = web::url::parse(r.url.as_slice(), None);
             let fetched = match &target {
                 Some(u) => {
-                    if same_origin(u, &doc.url) {
-                        let origin = net::Origin { initiator: Some(doc.url.clone()), top_level: false };
-                        match send_with(f, u, r.method.as_slice(), r.content_type.as_slice(), r.body.as_slice(), &origin) {
-                            Ok(got) => Some(got),
-                            Err(_) => None,
-                        }
-                    } else {
-                        None
-                    }
+                    let page = doc.url.clone();
+                    script_fetch(&page, u, &r, f)
                 }
                 None => None,
             };

@@ -192,6 +192,17 @@ an item is hidden by a property of the same name on `Storage.prototype`. Past th
 **1,259 of 1,297** (97.1%) now. The rest need a second window or a frame on the same origin (`storage` events,
 `window.open`) or a `BroadcastChannel`.
 
+**CORS.** A script's request to another origin goes by the Fetch Standard's CORS protocol
+(`loader::script_fetch`): `Origin` is sent, cookies go only with the `include` credentials mode,
+and a request that isn't simple (a method other than `GET`, `HEAD` and `POST`, or a content type
+a form can't send) waits for an `OPTIONS` preflight that allows its method and content type. Its
+response reaches the script only if `cors::admit` says so, and that is proved to be only for the
+page's own origin, or for a response whose `Access-Control-Allow-Origin` is not empty, is not `*`
+with credentials, and comes with `Access-Control-Allow-Credentials: true` when credentials went.
+This also closes a hole: a request to the page's own origin that redirected to another one used
+to give the script that origin's response. `fetch`'s `mode: 'same-origin'` refuses other
+origins. Tested by a live session against two origins on loopback (`run_live_tests.py`).
+
 **Session history.** `engine/history.js` keeps the document's own entries: `pushState` and
 `replaceState` (their URL resolved and kept to the document's origin, their state copied by a
 real `structuredClone`), fragment navigations, and `back`, `forward` and `go`, which fire
@@ -204,9 +215,15 @@ URL pushed is not shown as the page's address.
 
 ## What's missing
 
-- **Requests go only to the page's own origin.** A request to another one fails, as if no
-  server allowed it by CORS. The browser sends requests when the scripts wait,
-  one at a time.
+- **CORS is partial.** A request to another origin carries `Origin`, cookies only with
+  `credentials: 'include'` (or `withCredentials`), and a preflight when it isn't simple; its
+  response reaches the script only if `cors::admit` allows it. The scripts' own request headers
+  are still not sent (only `Content-Type`), so a preflight asks only for the method and the
+  content type. There is no preflight cache, `no-cors` is treated like `cors` (a refused
+  response is a network error, not an opaque one), the redirects on the way are not checked one
+  by one (only the last response, against `null` if a redirect tainted it), and scripts see no
+  response headers but `Content-Type`. The browser sends requests when the scripts wait, one at
+  a time.
 - **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,
   `keypress`, `beforeinput`, `input` and `keyup`, and a click moves the focus; the pager types a
   whole value at once, with `input` and `change` only. There is no mouse movement (no

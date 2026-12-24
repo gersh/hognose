@@ -66,7 +66,8 @@ A few crates prove more than safety:
 Roughly from cheapest to hardest:
 
 1. **The same-origin policy.** Prove in `jsdom` and `net` that a script's requests and cookie
-   reads follow it, as `cookie` already proves its own policy.
+   reads follow it, as `cookie` already proves its own policy. (Started: `cors::admit`, the check
+   before a script gets a response, is proved; that every response passes through it is not.)
 2. **Layout invariants.** Turn what `tests/run_box_props.py` checks on random pages into
    theorems: boxes are finite, children stay inside a clipping parent, hit testing returns a
    box under the point.
@@ -107,8 +108,8 @@ nothing shows until all of it is in.
 **The window is basic.** It is a fixed-size VNC framebuffer, with one tab and no zoom, find,
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
 
-**Scripts are confined.** There are no cross-origin requests (CORS) and no canvas, and the
-History API's entries stay inside the page. In WPT, `dom/nodes` passes 91%, `dom/events` 84%,
+**Scripts are partly confined.** CORS works only in part (no scripts' own request headers, no
+preflight cache), there is no canvas, and the History API's entries stay inside the page. In WPT, `dom/nodes` passes 91%, `dom/events` 84%,
 the `fetch/api` folders 68% and `webstorage` 97%.
 
 ## The plan
@@ -216,8 +217,9 @@ runner and a baseline.
 84.2%; `fetch/api` 21.2% at its baseline, now 67.8%. Clicks follow activation behavior, and the
 Fetch API's objects follow the standard, the History API works within a page, keys typed in the
 window fire key and input events with focus following clicks, and `localStorage` lasts (the
-`storage` crate, with the quota proved; WPT `webstorage` 48.1% before, 97.1% now). CORS and
-canvas are still to do.
+`storage` crate, with the quota proved; WPT `webstorage` 48.1% before, 97.1% now). Requests to
+other origins follow CORS, with a preflight and credentials modes, and `cors::admit` is proved to
+give scripts only same-origin responses or ones that allow the page. Canvas is still to do.
 
 ### R5. A real window and the everyday features
 

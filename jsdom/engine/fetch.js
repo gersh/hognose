@@ -889,6 +889,7 @@
       if (/^(about|blob|javascript):/i.test(s.url)) { over = true; reject(new TypeError('Failed to fetch')); return; }
       const send = (body) => {
         const type = s.headers.get('content-type') || '';
+        const how = { 'same-origin': 0, include: 1, omit: 2 }[s.credentials] + (s.mode === 'same-origin' ? 4 : 0);
         const ok = request(s.method, s.url, type, body, (status, ct, u, text) => {
           if (over) return;
           over = true;
@@ -897,7 +898,7 @@
           response = make(status, ct, u, utf8Encode(text), REASONS[status] || '');
           if (u !== s.url) state(response).urls = [s.url, u];
           resolve(response);
-        });
+        }, how);
         if (!ok) { over = true; reject(new TypeError('Failed to fetch')); }
       };
       if (s.body === null) send('');

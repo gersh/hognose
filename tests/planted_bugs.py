@@ -1382,6 +1382,16 @@ BUGS = [
      "            let used = a.used.saturating_add(size);\n            if used > QUOTA {",
      "            let used = a.used.saturating_add(size);\n            if used > QUOTA + 1 {",
      "//storage"),
+    ("CORS lets `*` allow a request with credentials",
+     "cors/src/lib.rt",
+     "        same(credentialed, b\"true\") && !same(allow, b\"*\") && same(allow, origin)",
+     "        same(credentialed, b\"true\") && same(allow, origin)",
+     "//cors"),
+    ("a script may read any response a redirect didn't taint, from any origin",
+     "cors/src/lib.rt",
+     "    if !tainted && same_origin(page, url) {",
+     "    if !tainted {",
+     "//cors"),
 ]
 
 def main():

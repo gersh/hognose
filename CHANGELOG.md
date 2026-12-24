@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **CORS.** Scripts can read responses from other origins that allow them: `Origin` is sent,
+  cookies go only with `credentials: 'include'` or `withCredentials`, and requests that aren't
+  simple wait for a preflight. The new `cors` crate is proved total, and its `admit` to give a
+  script only a response from the page's own origin or one whose `Access-Control-Allow-Origin`
+  allows it. A same-origin request that redirected to another origin no longer hands the script
+  that origin's response.
 - **`localStorage` that lasts.** Items are kept for each origin in the browser, and in a file
   with `--storage FILE` (`browse`, `gui`). A page sees only its own origin's; the new `storage`
   crate is proved total and to keep each origin within its 5 MB quota, past which `setItem`

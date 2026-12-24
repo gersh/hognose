@@ -75,6 +75,7 @@ whose build fails unless the proofs check.
 | DOM bindings for page scripts: scripts run in document order, then the load events, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 12,649/13,932 subtests; `dom/events`: 572/679; `fetch/api`: 1,026/1,514; jQuery and Preact pages build the expected tree |
 | The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 18 scripted sessions against a loopback site |
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
+| CORS for scripts' requests (Fetch §4.10): `Origin`, credentials modes, preflights, the response check | `cors`, `loader` | total; a script is given a response only if it is from the page's own origin or its `Access-Control-Allow-Origin` allows the page (not `*` with credentials, and with `Access-Control-Allow-Credentials: true` when credentials went) | a live session against two origins on loopback: 13 cases, including a preflight, credentials, and a redirect to another origin |
 | `localStorage` (HTML's Web Storage), kept between pages and runs with `--storage FILE`: a page gets only its own origin's items, within a 5 MB quota | `storage` | total; each origin's area is proved to stay within its quota | WPT `webstorage`: 1,259/1,297 subtests; a page test (what a page sees, the quota, the file it leaves); a live test across runs and origins |
 | Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does) | `image` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused); 30,000 fuzzed files |
 | Images in the pager with `--ansi`: half-block cells in 24-bit color, sized from `width`/`height` | `layout`, `browse` | total (scaling and drawing) | 16 loopback cases read back cell by cell |
@@ -89,7 +90,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 265 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 267 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -318,8 +319,8 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
    compressed, and a cache in memory reuses them.)
 3. **Faster JavaScript:** it runs 60–100× slower than native QuickJS today. Tune the
    interpreter, snapshot the engine, and later a verified compiler from WebAssembly.
-4. **More of the web platform for scripts:** CORS and canvas. (Key events and focus,
-   a lasting `localStorage` and the History API are done.)
+4. **More of the web platform for scripts:** canvas. (CORS, key events and focus, a lasting
+   `localStorage` and the History API are done.)
 5. **A real window:** native X11, resizing, zoom, find, selection, tabs, signed installers.
 6. **Security:** the same-origin policy proved, Content Security Policy, constant-time crypto
    (TLS is now in Rattle, inside the proofs).
@@ -594,6 +595,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `cli/` | Verified stdin/stdout helpers, vendored from Rattle's `examples/zlib/cli` (Apache-2.0) |
 | `cache/` | The HTTP cache's rules and store, with its reuse proved safe |
 | `storage/` | `localStorage`: each origin's items and quota, and the storage file |
+| `cors/` | The same-origin rule and the CORS check for scripts' responses |
 | `gzip/` | The `gzip` and `deflate` content codings, proved against RFC 1952 and 1950; `zdump` is its test CLI |
 | `third_party/zlib/` | Rattle's verified zlib, decompression only (Apache-2.0; its `NOTICE` and `licenses/` cover the code it derives from) |
 | `image/`, `imgdump/` | The image decoders, and a CLI that prints an image's RGBA pixels |

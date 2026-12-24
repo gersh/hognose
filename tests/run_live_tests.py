@@ -68,10 +68,83 @@ hash.addEventListener('click', () => { location.href = '#end'; });
 spin.onclick = () => { for (;;) {} };
 ok.onclick = () => { s.textContent = 'still here'; };
 </script>""",
+    "/cors.html": b"""<title>CORS</title><p><button id=go>Go</button><pre id=out></pre>
+<script>
+// Served from 127.0.0.1; localhost on the same port is another origin.
+const there = 'http://localhost:' + location.port;
+const out = document.getElementById('out');
+const line = (s) => { out.textContent += s + '\\n'; };
+async function get(name, url, init) {
+  try { const r = await fetch(url, init); line(name + ': ' + r.status + ' ' + (await r.text())); }
+  catch (e) { line(name + ': blocked'); }
+}
+go.onclick = async () => {
+  await get('none', there + '/cors/none');
+  await get('star', there + '/cors/star');
+  await get('star with credentials', there + '/cors/star', { credentials: 'include' });
+  await get('set cookie', there + '/cors/setcookie', { credentials: 'include' });
+  await get('echo', there + '/cors/echo');
+  await get('echo with credentials', there + '/cors/echo', { credentials: 'include' });
+  await get('put', there + '/cors/put', { method: 'PUT', body: 'x' });
+  await get('delete refused', there + '/cors/put', { method: 'DELETE' });
+  await get('json post', there + '/cors/put', { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } });
+  await get('same-origin mode', there + '/cors/star', { mode: 'same-origin' });
+  await get('redirect away', '/cors/away');
+  await get('redirect to a secret', '/cors/away-none');
+  const x = new XMLHttpRequest();
+  x.open('GET', there + '/cors/star');
+  x.onload = () => line('xhr: ' + x.status + ' ' + x.responseText);
+  x.onerror = () => line('xhr: blocked');
+  x.send();
+};
+</script>""",
     "/broken.html": b"""<title>Broken</title><p id=p>before<script>p.textContent = 'set'; undefinedFunction();</script>""",
 }
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    def cors(self, path, method):
+        """The CORS endpoints, on localhost: what each allows, and what it saw."""
+        origin = self.headers.get("Origin", "")
+        cookie = self.headers.get("Cookie", "none")
+        headers, body = [], b""
+        if path == "/cors/star":
+            headers, body = [("Access-Control-Allow-Origin", "*")], b"star"
+        elif path == "/cors/echo":
+            headers = [("Access-Control-Allow-Origin", origin), ("Access-Control-Allow-Credentials", "true")]
+            body = f"origin={origin} cookie={cookie}".encode()
+        elif path == "/cors/setcookie":
+            headers = [("Access-Control-Allow-Origin", origin), ("Access-Control-Allow-Credentials", "true"),
+                       ("Set-Cookie", "k=v; Path=/")]
+            body = b"set"
+        elif path == "/cors/put":
+            headers = [("Access-Control-Allow-Origin", origin)]
+            if method == "OPTIONS":
+                headers += [("Access-Control-Allow-Methods", "PUT"), ("Access-Control-Allow-Headers", "Content-Type")]
+            body = f"{method} {self.headers.get('Content-Type', '')}".encode()
+        elif path in ("/cors/away", "/cors/away-none"):
+            self.send_response(302)
+            to = "star" if path == "/cors/away" else "none"
+            self.send_header("Location", f"http://localhost:{self.server.server_address[1]}/cors/{to}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        else:
+            body = b"none"
+        self.send_response(200)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+    def do_OPTIONS(self):
+        self.cors(self.path, "OPTIONS")
+    def do_PUT(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.cors(self.path, "PUT")
+    def do_DELETE(self):
+        self.cors(self.path, "DELETE")
     def reply(self, body, ctype="text/html"):
         self.send_response(200 if body is not None else 404)
         self.send_header("Content-Type", ctype)
@@ -81,7 +154,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_GET(self):
         path, _, query = self.path.partition("?")
-        if path == "/echo":
+        if path.startswith("/cors/"):
+            self.cors(path, "GET")
+        elif path == "/echo":
             q = urllib.parse.parse_qsl(query, keep_blank_values=True)
             self.reply(b"<title>Echo GET</title><p>" + " ".join(f"{k}={v}" for k, v in q).encode())
         elif path == "/api/items":
@@ -93,7 +168,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n).decode()
         ctype = self.headers.get("Content-Type", "")
-        if self.path == "/echo":
+        if self.path.startswith("/cors/"):
+            self.cors(self.path, "POST")
+        elif self.path == "/echo":
             q = urllib.parse.parse_qsl(body, keep_blank_values=True)
             self.reply(b"<title>Echo POST</title><p>" + " ".join(f"{k}={v}" for k, v in q).encode() + b"<p>" + ctype.encode())
         elif self.path == "/api/echo":
@@ -109,12 +186,33 @@ def statuses(out):
 def screens(out):
     return re.split(r"^-- .*? -- \S+ -- \? help > ", out, flags=re.M)
 
-def session(binary, engine, port, start, commands, rows=24):
+def session(binary, engine, port, start, commands, rows=24, more=()):
     env = dict(os.environ, LINES=str(rows), COLUMNS="80")
     t = time.time()
-    p = subprocess.run([binary, "--js", "--engine", engine, "--interactive", "--plain", f"http://127.0.0.1:{port}{start}"],
+    p = subprocess.run([binary, "--js", "--engine", engine, "--interactive", "--plain", *more, f"http://127.0.0.1:{port}{start}"],
                        input="".join(c + "\n" for c in commands).encode(), capture_output=True, env=env, timeout=120)
     return p.returncode, p.stdout.decode("utf-8", "replace"), time.time() - t
+
+CORS_EXPECTED = [
+    "none: blocked",
+    "star: 200 star",
+    "star with credentials: blocked",
+    "set cookie: 200 set",  # but a cross-site response's cookie without SameSite=None isn't kept
+    "echo: 200 origin=http://127.0.0.1:PORT cookie=none",
+    "echo with credentials: 200 origin=http://127.0.0.1:PORT cookie=seeded=1",
+    "put: 200 PUT text/plain;charset=UTF-8",
+    "delete refused: blocked",
+    "json post: 200 POST application/json",
+    "same-origin mode: blocked",
+    "redirect away: 200 star",
+    "redirect to a secret: blocked",
+    "xhr: 200 star",
+]
+
+def cors_ok(screen):
+    port = re.search(r"127\.0\.0\.1:(\d+)", screen)
+    want = [l.replace("PORT", port.group(1) if port else "?") for l in CORS_EXPECTED]
+    return all(w in screen for w in want)
 
 def cases():
     return [
@@ -139,6 +237,8 @@ def cases():
         ("fetch and XMLHttpRequest, same origin only", "/api.html", ["1", "q"],
             lambda o: "200 application/json" in screens(o)[1] and "item 3" in screens(o)[1]
                 and "xhr 200 application/json {\"a\":1}" in screens(o)[1] and "cross blocked" in screens(o)[1]),
+        ("CORS: another origin's response only where it allows the page", "/cors.html", ["1", "q"],
+            lambda o: cors_ok(screens(o)[1])),
         ("timers run while the pager waits", "/timer.html", ["w 1000", "q"],
             lambda o: "waiting" in screens(o)[0] and "fired" in screens(o)[1] and "\n3\n" in screens(o)[1]),
         ("a script's location.href loads the page", "/nav.html", ["1", "q"],
@@ -206,6 +306,14 @@ def main():
             t = time.time()
             p = subprocess.run([binary, "--dump", f"http://127.0.0.1:{port}{start}"], capture_output=True, env=env, timeout=60)
             code, out, took = p.returncode, p.stdout.decode(), time.time() - t
+        elif start == "/cors.html":
+            # A SameSite=None cookie for localhost, which goes only with credentialed requests.
+            import tempfile
+            with tempfile.TemporaryDirectory() as tmp:
+                jar = os.path.join(tmp, "cookies")
+                with open(jar, "w") as j:
+                    j.write("# hognose cookies 1\nlocalhost\t1\t/\t0\t0\t0\t4102444800\t1\tseeded\t1\n")
+                code, out, took = session(binary, engine, port, start, commands, more=("--cookies", jar))
         else:
             code, out, took = session(binary, engine, port, start, commands)
         try:
