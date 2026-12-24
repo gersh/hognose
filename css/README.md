@@ -113,10 +113,10 @@ python3 tests/run_css_tests.py --runs 2000 --seed 1
 - Random documents are matched against random selectors by `cssdump --match` and by `cssselect`
   1.6.0 with `lxml`.
 - The selectors cover every combinator, attribute operator and structural pseudo-class, plus `:not`,
-  `:is` and `:where`.
+  `:is`, `:where` and `:lang()` (checked with cssselect's `HTMLTranslator`, which reads `lang`).
 - Results over three seeds of 2,000 cases each:
-  - **5590/5590 agree**, and 1,995 of those match at least one element.
-  - 410 cases were skipped because cssselect rejects `:not(a, b)` with a list argument, which this
+  - **5597/5597 agree**, and 2,055 of those match at least one element.
+  - 403 cases were skipped because cssselect rejects `:not(a, b)` with a list argument, which this
     crate supports.
 
 **The cascade, by hand.**
@@ -199,8 +199,17 @@ selector, and termination is plain loop counting.
     it too): `:has(.x)`, `:has(> img)`, `:has(+ p)`, `:has(~ .x)`, and lists of them. A
     longer relative selector (`:has(.a .b)`) or a `:has()` inside one makes the selector
     invalid, as does any other invalid argument (`:has()` isn't forgiving).
-  - Not supported: `:lang()`, `:dir()`, and namespaces. Any of these makes the selector
-    invalid, which drops the rule.
+  - `:lang(L)`: the nearest `xml:lang` or `lang` attribute, on the element or an ancestor, is L
+    or starts with `L-`, ignoring case (an empty one is no language). The document's
+    `Content-Language` isn't consulted.
+  - Namespaces: `*|E` (any namespace) and `|E` (none), for elements and attributes. A named
+    prefix needs `@namespace`, which isn't supported, so it makes the selector invalid; so does
+    `:dir()`.
+  - `:scope` is the element a query runs on (`querySelector`, `matches`), and `:root` in a
+    style sheet.
+  - A pseudo-element browsers don't know (`::example`) makes the selector invalid; the ones
+    they know, and any `::-webkit-` one, are kept. A `]` missing at the very end is taken as
+    there.
   - `:is()`, `:where()` and `:not()` take compound selectors, except that a selector that
     begins with `:is()` or `:where()` may have complex ones in it (`:is(main h1, main h2):first-child`,
     as CSS nesting and Tailwind write it): it becomes one selector per alternative, with the

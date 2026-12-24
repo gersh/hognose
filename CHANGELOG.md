@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **XML.** `DOMParser` and frames parse XML documents (the new `xml` crate, proved total): with
+  namespaces, CDATA sections and processing instructions, and a `parsererror` document for one
+  that isn't well-formed. 3,216 documents give the same tree as in Chromium. Attributes keep
+  their namespaces, and names follow the DOM Standard's newer, wider rules.
+- **Selectors**: `:lang()`, `:scope`, `*|E` and `|E`, and unknown pseudo-elements are refused
+  as browsers refuse them. `createEvent` knows every interface the standard lists but
+  `TouchEvent`. WPT `dom/nodes` passes 90.8%, up from 83.4%.
 - **Every encoding's name, and most of their decoders.** All 227 labels of the Encoding Standard
   are known, and documents in any single-byte encoding (the ISO 8859 parts, the windows-125x,
   KOI8, IBM866, macintosh …) or UTF-16 are decoded, checked against Chromium's decoders. The

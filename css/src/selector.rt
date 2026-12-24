@@ -19,7 +19,7 @@
 //! in tree order. There is no backtracking, and the time is the number of compounds times the
 //! number of nodes (times the siblings, for the `-of-type` pseudo-classes).
 
-use html::{Data, Dom, Ns};
+use html::{Data, Dom, Element, Ns};
 use crate::parse::lower;
 use crate::syntax::{Tok, add};
 
@@ -43,6 +43,8 @@ pub enum Pseudo {
     LastOfType,
     OnlyOfType,
     Root,
+    /// `:scope`: the element a query is run on (`Tree::scope`), else as `:root`.
+    Scope,
     Empty,
     Link,
     /// `:nth-child(An+B)` (kind 0), `:nth-last-child` (1), `:nth-of-type` (2) and
@@ -63,6 +65,10 @@ pub enum Simple {
     Never,
     /// `::before` (1) or `::after` (2), which `complex` takes off the end of a selector.
     Generated(u8),
+    /// `|E` or `|*`: an element in no namespace.
+    NoNamespace,
+    /// `:lang(L)`, lowercase: the element's language, inherited, is L or starts with `L-`.
+    Lang(Vec<u8>),
 }
 
 /// A compound selector: simple selectors, plus `:not()`s and `:is()`s, each a list of
@@ -214,6 +220,12 @@ pub fn close_paren(t: &[Tok], i: usize, end: usize) -> usize
 /// position after its `]`.
 fn attribute(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>) -> Option<usize> {
     let mut j = skip_ws(t, add(i, 1), end);
+    // `*|` (any namespace) or `|` (none) before the name.
+    if delim(t, j, b'*') && delim(t, add(j, 1), b'|') {
+        j = add(j, 2);
+    } else if delim(t, j, b'|') && !delim(t, add(j, 1), b'=') {
+        j = add(j, 1);
+    }
     if j >= end || j >= t.len() {
         return None;
     }
@@ -222,7 +234,12 @@ fn attribute(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>) -> Option<u
         _ => return None,
     };
     j = skip_ws(t, add(j, 1), end);
-    if j >= end || j >= t.len() {
+    // A `]` missing at the very end is taken as there.
+    if j >= t.len() {
+        out.push(Simple::Attr(name, Op::Exists, Vec::new(), false));
+        return Some(j);
+    }
+    if j >= end {
         return None;
     }
     if let Tok::CloseSquare = &t[j] {
@@ -261,7 +278,11 @@ fn attribute(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>) -> Option<u
         _ => return None,
     };
     j = skip_ws(t, add(j, 1), end);
-    if j >= end || j >= t.len() {
+    if j >= t.len() {
+        out.push(Simple::Attr(name, op, value, false));
+        return Some(j);
+    }
+    if j >= end {
         return None;
     }
     let mut insensitive = false;
@@ -274,7 +295,11 @@ fn attribute(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>) -> Option<u
         }
         j = skip_ws(t, add(j, 1), end);
     }
-    if j >= end || j >= t.len() {
+    if j >= t.len() {
+        out.push(Simple::Attr(name, op, value, insensitive));
+        return Some(j);
+    }
+    if j >= end {
         return None;
     }
     if let Tok::CloseSquare = &t[j] {
@@ -282,6 +307,18 @@ fn attribute(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>) -> Option<u
         Some(j + 1)
     } else {
         None
+    }
+}
+
+/// Whether `name` (lowercase) is a pseudo-element browsers know, other than `::before` and
+/// `::after`. Vendor-prefixed (`-webkit-`) ones are taken as known.
+fn pseudo_element(name: &[u8]) -> bool {
+    match name {
+        b"first-line" | b"first-letter" | b"marker" | b"placeholder" | b"selection" | b"backdrop"
+        | b"file-selector-button" | b"cue" | b"cue-region" | b"grammar-error" | b"spelling-error"
+        | b"target-text" | b"details-content" | b"view-transition" | b"scroll-marker"
+        | b"scroll-marker-group" | b"picker-icon" | b"checkmark" | b"column" => true,
+        _ => name.len() > 8 && &name[..8] == b"-webkit-",
     }
 }
 
@@ -296,6 +333,7 @@ fn pseudo_class(name: &[u8]) -> Option<Option<Pseudo>> {
         b"last-of-type" => Some(Some(Pseudo::LastOfType)),
         b"only-of-type" => Some(Some(Pseudo::OnlyOfType)),
         b"root" => Some(Some(Pseudo::Root)),
+        b"scope" => Some(Some(Pseudo::Scope)),
         b"empty" => Some(Some(Pseudo::Empty)),
         b"link" | b"any-link" => Some(Some(Pseudo::Link)),
         b"hover" | b"active" | b"focus" | b"focus-within" | b"focus-visible" | b"visited"
@@ -393,16 +431,32 @@ fn type_selector(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut
     if i >= end || i >= t.len() {
         return Some(i);
     }
-    let j = match &t[i] {
+    // A namespace prefix: `*|` for any namespace, `|` for none. (A named prefix needs an
+    // `@namespace` rule, which isn't supported.)
+    let mut k = i;
+    if delim(t, i, b'|') {
+        out.push(Simple::NoNamespace);
+        k = add(i, 1);
+    } else if delim(t, i, b'*') && delim(t, add(i, 1), b'|') {
+        k = add(i, 2);
+    }
+    if k >= end || k >= t.len() {
+        return if k > i { None } else { Some(i) };
+    }
+    let j = match &t[k] {
         Tok::Ident(name) => {
             out.push(Simple::Type(lower(name.as_slice())));
             n.c = add(n.c, 1);
-            i + 1
+            k + 1
         }
-        Tok::Delim(b'*') => i + 1,
-        _ => i,
+        Tok::Delim(b'*') => k + 1,
+        _ => {
+            if k > i {
+                return None;
+            }
+            k
+        }
     };
-    // Namespace prefixes are not supported.
     if delim(t, j, b'|') {
         return None;
     }
@@ -451,11 +505,22 @@ fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts
                     n.c = add(n.c, 1);
                     match &t[k] {
                         Tok::Ident(name) => {
-                            let g = generated_name(lower(name.as_slice()).as_slice());
+                            let low = lower(name.as_slice());
+                            let g = generated_name(low.as_slice());
+                            if g == 0 && !pseudo_element(low.as_slice()) {
+                                return None;
+                            }
                             out.push(if g > 0 { Simple::Generated(g) } else { Simple::Never });
                             Some(k + 1)
                         }
-                        Tok::Function(_) => {
+                        Tok::Function(name) => {
+                            let low = lower(name.as_slice());
+                            let known = low.as_slice() == b"part" || low.as_slice() == b"slotted"
+                                || low.as_slice() == b"highlight" || low.as_slice() == b"cue"
+                                || pseudo_element(low.as_slice());
+                            if !known {
+                                return None;
+                            }
                             out.push(Simple::Never);
                             Some(close_paren(t, k, end))
                         }
@@ -473,6 +538,17 @@ fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts
                         b"host" | b"host-context" => {
                             // Only in a shadow tree, of which there are none here.
                             out.push(Simple::Never);
+                            n.b = add(n.b, 1);
+                            return Some(close);
+                        }
+                        b"lang" => {
+                            // One language range, an identifier or a string.
+                            let a = skip_ws(t, j + 1, close);
+                            let tag = match t.get(a) {
+                                Some(Tok::Ident(v)) | Some(Tok::Str(v)) => lower(v.as_slice()),
+                                _ => return None,
+                            };
+                            out.push(Simple::Lang(tag));
                             n.b = add(n.b, 1);
                             return Some(close);
                         }
@@ -686,6 +762,8 @@ pub struct Tree {
     pub order: Vec<usize>,
     pub prev: Vec<Option<usize>>,
     pub next: Vec<Option<usize>>,
+    /// The element a query is run on, for `:scope`.
+    pub scope: Option<usize>,
 }
 
 fn nones(n: usize) -> Vec<Option<usize>> {
@@ -760,7 +838,7 @@ pub fn tree(dom: &Dom, root: usize) -> Tree {
             }
         }
     }
-    Tree { order, prev, next }
+    Tree { order, prev, next, scope: None }
 }
 
 fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
@@ -992,6 +1070,43 @@ fn type_sibling(dom: &Dom, links: &[Option<usize>], e: usize) -> bool {
     false
 }
 
+/// The language of element `e`: its own or its nearest ancestor's `lang` (or `xml:lang`)
+/// attribute. `None` when none has one, or the nearest is empty.
+fn language(dom: &Dom, e: usize) -> Option<&[u8]> {
+    let mut x = e;
+    let mut k: usize = 0;
+    while k < 4096 {
+        k += 1;
+        if dom.element(x).is_some() {
+            if let Some(v) = attribute_value(dom, x, b"xml:lang") {
+                return if v.len() > 0 { Some(v) } else { None };
+            }
+            if let Some(v) = attribute_value(dom, x, b"lang") {
+                return if v.len() > 0 { Some(v) } else { None };
+            }
+        }
+        match dom.parent(x) {
+            Some(p) => x = p,
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Whether `e` is a document's element.
+fn is_root(dom: &Dom, e: usize) -> bool {
+    match dom.parent(e) {
+        Some(p) => match dom.node(p) {
+            Some(node) => match &node.data {
+                Data::Document => true,
+                _ => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
 fn matches_pseudo(dom: &Dom, tree: &Tree, p: Pseudo, e: usize) -> bool {
     let first = get(tree.prev.as_slice(), e).is_none();
     let last = get(tree.next.as_slice(), e).is_none();
@@ -1008,16 +1123,11 @@ fn matches_pseudo(dom: &Dom, tree: &Tree, p: Pseudo, e: usize) -> bool {
             let links = if kind == 1 || kind == 3 { tree.next.as_slice() } else { tree.prev.as_slice() };
             nth(a, b, place(dom, links, e, kind >= 2))
         }
-        Pseudo::Root => match dom.parent(e) {
-            Some(p) => match dom.node(p) {
-                Some(node) => match &node.data {
-                    Data::Document => true,
-                    _ => false,
-                },
-                None => false,
-            },
-            None => false,
+        Pseudo::Scope => match tree.scope {
+            Some(x) if dom.element(x).is_some() => x == e,
+            _ => is_root(dom, e),
         },
+        Pseudo::Root => is_root(dom, e),
         Pseudo::Empty => {
             for &c in dom.children(e) {
                 if let Some(node) = dom.node(c) {
@@ -1045,12 +1155,30 @@ fn matches_pseudo(dom: &Dom, tree: &Tree, p: Pseudo, e: usize) -> bool {
     }
 }
 
+/// The name a type selector compares with: an element in another namespace, named
+/// `URI NUL QNAME`, by its local name (after the NUL and any prefix).
+fn type_name(el: &Element) -> &[u8] {
+    let n = el.name.as_slice();
+    if el.ns != Ns::Other {
+        return n;
+    }
+    let mut start: usize = 0;
+    let mut k: usize = 0;
+    for &c in n {
+        k = k.saturating_add(1);
+        if c == 0 || c == b':' {
+            start = k;
+        }
+    }
+    if start <= n.len() { &n[start..] } else { n }
+}
+
 fn matches_simple(dom: &Dom, tree: &Tree, s: &Simple, e: usize) -> bool {
     let Some(el) = dom.element(e) else {
         return false
     };
     match s {
-        Simple::Type(name) => eq_ignore_case(el.name.as_slice(), name.as_slice()),
+        Simple::Type(name) => eq_ignore_case(type_name(el), name.as_slice()),
         Simple::Id(id) => match attribute_value(dom, e, b"id") {
             Some(v) => v == id.as_slice(),
             None => false,
@@ -1079,6 +1207,15 @@ fn matches_simple(dom: &Dom, tree: &Tree, s: &Simple, e: usize) -> bool {
         },
         Simple::Pseudo(p) => matches_pseudo(dom, tree, *p, e),
         Simple::Never | Simple::Generated(_) => false,
+        Simple::NoNamespace => el.ns == Ns::Other && el.name.len() > 0 && el.name[0] == 0,
+        Simple::Lang(tag) => match language(dom, e) {
+            Some(l) => {
+                let l = lower(l);
+                let t = tag.as_slice();
+                l.as_slice() == t || (l.len() > t.len() && &l[..t.len()] == t && l[t.len()] == b'-')
+            }
+            None => false,
+        },
     }
 }
 

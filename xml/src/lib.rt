@@ -1,0 +1,674 @@
+//! A non-validating XML 1.0 parser with namespaces (XML 1.0 and Namespaces in XML 1.0), into
+//! the `html` crate's tree, for the documents scripts read: frames that load an XML document and
+//! `DOMParser` for the XML types.
+//!
+//! It reads the XML declaration, comments, processing instructions, a document type declaration
+//! (its name and identifiers; an internal subset is skipped), elements and their attributes,
+//! character data, CDATA sections (as text), and the five predefined entities and character
+//! references. Elements in the HTML, SVG and MathML namespaces with no prefix get those
+//! namespaces; any other element is `Ns::Other`, named `URI NUL QUALIFIED-NAME`. Attributes keep
+//! their qualified names. A processing instruction is a comment whose data is `NUL TARGET NUL
+//! DATA`, which the script prelude turns back into one.
+//!
+//! A document that is not well-formed (an unclosed or mismatched tag, an unbound prefix, a
+//! duplicate attribute, an unknown entity, text or a second element outside the root, no root)
+//! is replaced, as Firefox does, by one `parsererror` element saying where it went wrong.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use html::{Attribute, Data, Dom, Element, Ns};
+
+pub const XHTML: &[u8] = b"http://www.w3.org/1999/xhtml";
+pub const SVG: &[u8] = b"http://www.w3.org/2000/svg";
+pub const MATHML: &[u8] = b"http://www.w3.org/1998/Math/MathML";
+pub const XML_NS: &[u8] = b"http://www.w3.org/XML/1998/namespace";
+pub const XMLNS_NS: &[u8] = b"http://www.w3.org/2000/xmlns/";
+pub const PARSERERROR: &[u8] = b"http://www.mozilla.org/newlayout/xml/parsererror.xml";
+
+/// The most elements open at once, and the most nodes made, before the document is refused.
+pub const MAX_DEPTH: usize = 4096;
+pub const MAX_NODES: usize = 1 << 20;
+
+/// A parsed document: its tree (node 0 is the document), and whether it was well-formed.
+#[derive(Drop)]
+pub struct Parsed {
+    pub dom: Dom,
+    pub ok: bool,
+}
+
+/// A namespace prefix in scope: bound by an element `depth` deep (1 for the root).
+#[derive(Clone, Drop)]
+struct Binding {
+    prefix: Vec<u8>,
+    uri: Vec<u8>,
+    depth: usize,
+}
+
+fn is_space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r'
+}
+
+/// Whether `p` is in `s` at `i`.
+pub fn starts(s: &[u8], i: usize, p: &[u8]) -> bool {
+    if i > s.len() || s.len() - i < p.len() {
+        return false;
+    }
+    sub(s, i, i.saturating_add(p.len())) == p
+}
+
+/// Where `p` is next in `s`, at `from` or after.
+pub fn find(s: &[u8], from: usize, p: &[u8]) -> Option<usize> {
+    let mut k = from;
+    while k < s.len() {
+        if starts(s, k, p) {
+            return Some(k);
+        }
+        k = k.saturating_add(1);
+    }
+    None
+}
+
+/// The end of the name at `i`: the first space, or one of `/ > = ? " ' <`, or the end.
+fn name_end(s: &[u8], i: usize) -> usize {
+    let mut k = i;
+    while k < s.len() {
+        let c = at(s, k);
+        if is_space(c) || c == b'/' || c == b'>' || c == b'=' || c == b'?' || c == b'"' || c == b'\'' || c == b'<' {
+            return k;
+        }
+        k = k.saturating_add(1);
+    }
+    k
+}
+
+/// After the spaces at `i`.
+fn skip_spaces(s: &[u8], i: usize) -> usize {
+    let mut k = i;
+    while k < s.len() && is_space(at(s, k)) {
+        k = k.saturating_add(1);
+    }
+    k
+}
+
+/// Whether `n` is a qualified name: not empty, not starting with a digit, `-` or `.`, and with
+/// at most one colon, neither first nor last.
+pub fn is_qname(n: &[u8]) -> bool {
+    if n.len() == 0 {
+        return false;
+    }
+    let c = at(n, 0);
+    if (c >= b'0' && c <= b'9') || c == b'-' || c == b'.' || c == b':' || at(n, n.len().saturating_sub(1)) == b':' {
+        return false;
+    }
+    let mut colons: usize = 0;
+    for &b in n {
+        if b == b':' {
+            colons = colons.saturating_add(1);
+        }
+        if b == b'&' || b == b';' || b == b'!' || b == b'"' || b == b'\'' || b == b'(' || b == b')' || b == b',' {
+            return false;
+        }
+    }
+    colons <= 1
+}
+
+/// The prefix and local name of a qualified name.
+pub fn split_qname(n: &[u8]) -> (&[u8], &[u8]) {
+    let mut k: usize = 0;
+    while k < n.len() {
+        if at(n, k) == b':' {
+            return (sub(n, 0, k), sub(n, k.saturating_add(1), n.len()));
+        }
+        k = k.saturating_add(1);
+    }
+    (&[], n)
+}
+
+fn push_code_point(out: &mut Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c as u8);
+    } else if c < 0x800 {
+        out.push((0xc0 + c / 64) as u8);
+        out.push((0x80 + c % 64) as u8);
+    } else if c < 0x10000 {
+        out.push((0xe0 + c / 4096) as u8);
+        out.push((0x80 + (c / 64) % 64) as u8);
+        out.push((0x80 + c % 64) as u8);
+    } else if c < 0x110000 {
+        out.push((0xf0 + c / 262144) as u8);
+        out.push((0x80 + (c / 4096) % 64) as u8);
+        out.push((0x80 + (c / 64) % 64) as u8);
+        out.push((0x80 + c % 64) as u8);
+    }
+}
+
+/// The code point of a character reference's digits (`x` and hex, or decimal), if it names a
+/// character XML allows.
+fn reference(d: &[u8]) -> Option<u32> {
+    let (hex, digits) = if at(d, 0) == b'x' { (true, sub(d, 1, d.len())) } else { (false, d) };
+    if digits.len() == 0 || digits.len() > 8 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for &c in digits {
+        let x = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u32
+        } else if hex && c >= b'a' && c <= b'f' {
+            (c - b'a') as u32 + 10
+        } else if hex && c >= b'A' && c <= b'F' {
+            (c - b'A') as u32 + 10
+        } else {
+            return None;
+        };
+        if v > 0x10_ffff {
+            return None;
+        }
+        v = v * (if hex { 16 } else { 10 }) + x;
+    }
+    let ok = v == 0x9 || v == 0xa || v == 0xd || (v >= 0x20 && v <= 0xd7ff) || (v >= 0xe000 && v <= 0xfffd)
+        || (v >= 0x10000 && v <= 0x10_ffff);
+    if ok { Some(v) } else { None }
+}
+
+/// Character data with its references replaced; in an attribute value (`attr`), white space
+/// becomes a space and `<` is an error. `None` for an unknown entity or a bad reference.
+pub fn unescape(raw: &[u8], attr: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < raw.len() {
+        let c = at(raw, i);
+        if c == b'&' {
+            let semi = find(raw, i.saturating_add(1), b";")?;
+            if semi <= i {
+                return None;
+            }
+            let name = sub(raw, i.saturating_add(1), semi);
+            if name == b"lt" {
+                out.push(b'<');
+            } else if name == b"gt" {
+                out.push(b'>');
+            } else if name == b"amp" {
+                out.push(b'&');
+            } else if name == b"quot" {
+                out.push(b'"');
+            } else if name == b"apos" {
+                out.push(b'\'');
+            } else if name.len() > 1 && at(name, 0) == b'#' {
+                push_code_point(&mut out, reference(sub(name, 1, name.len()))?);
+            } else {
+                return None;
+            }
+            i = semi.saturating_add(1);
+        } else {
+            if attr && c == b'<' {
+                return None;
+            }
+            out.push(if attr && is_space(c) { b' ' } else { c });
+            i = i.saturating_add(1);
+        }
+    }
+    Some(out)
+}
+
+/// The quoted string at `i`: its contents, and where it ends (after the closing quote).
+fn quoted(s: &[u8], i: usize) -> Option<(Vec<u8>, usize)> {
+    let c = at(s, i);
+    if c != b'"' && c != b'\'' {
+        return None;
+    }
+    let q = if c == b'"' { b"\"" as &[u8] } else { b"'" };
+    let e = find(s, i.saturating_add(1), q)?;
+    Some((sub(s, i.saturating_add(1), e).to_vec(), e.saturating_add(1)))
+}
+
+/// The URI bound to `prefix` in `binds` (the innermost first); the empty prefix's is the
+/// default namespace, empty for none.
+fn lookup(binds: &[Binding], prefix: &[u8]) -> Option<Vec<u8>> {
+    if prefix == b"xml" {
+        return Some(XML_NS.to_vec());
+    }
+    for b in binds.iter().rev() {
+        if b.prefix.as_slice() == prefix {
+            return Some(b.uri.clone());
+        }
+    }
+    if prefix.len() == 0 { Some(Vec::new()) } else { None }
+}
+
+/// The element for a qualified name in namespace `uri`.
+fn element(uri: &[u8], qname: &[u8], attrs: Vec<Attribute>) -> Element {
+    let (prefix, local) = split_qname(qname);
+    let (ns, name) = if prefix.len() == 0 && uri == XHTML {
+        (Ns::Html, local.to_vec())
+    } else if prefix.len() == 0 && uri == SVG {
+        (Ns::Svg, local.to_vec())
+    } else if prefix.len() == 0 && uri == MATHML {
+        (Ns::MathMl, local.to_vec())
+    } else {
+        let mut n = uri.to_vec();
+        n.push(0);
+        n.extend_from_slice(qname);
+        (Ns::Other, n)
+    };
+    let tag = if ns == Ns::Other { html::Tag::Other } else { html::tags::tag_of(name.as_slice()) };
+    Element { ns, tag, name, attrs, contents: None, html_point: false }
+}
+
+/// The document a parse error leaves: one `parsererror` element. (`at`, where the error was,
+/// is for a reader of the code: the message doesn't say it.)
+fn error_document(at: usize) -> Parsed {
+    let _ = at;
+    let mut dom = Dom::new();
+    let e = element(PARSERERROR, b"parsererror", Vec::new());
+    let root = dom.add(Data::Element(e));
+    dom.append(0, root);
+    let t = dom.add(Data::Text(b"XML Parsing Error: not well-formed".to_vec()));
+    dom.append(root, t);
+    Parsed { dom, ok: false }
+}
+
+/// Appends text to `parent`, joining it to a text node just before.
+fn add_text(dom: &mut Dom, parent: usize, text: Vec<u8>) {
+    if text.len() == 0 {
+        return;
+    }
+    if let Some(last) = dom.previous(parent, None) {
+        if dom.extend_text(last, text.as_slice()) {
+            return;
+        }
+    }
+    let t = dom.add(Data::Text(text));
+    dom.append(parent, t);
+}
+
+/// Byte `i` of `s`, or 0 past its end.
+fn at(s: &[u8], i: usize) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+/// `s[a..b]`, or nothing if that is not in `s`.
+fn sub(s: &[u8], a: usize, b: usize) -> &[u8] {
+    if a <= b && b <= s.len() { &s[a..b] } else { &[] }
+}
+
+/// The last of `v`, or 0 (the document) for none.
+fn top(v: &[usize]) -> usize {
+    let n = v.len();
+    if n > 0 { v[n - 1] } else { 0 }
+}
+
+/// The last name in `v`, or nothing.
+fn top_name(v: &[Vec<u8>]) -> &[u8] {
+    let n = v.len();
+    if n > 0 { v[n - 1].as_slice() } else { &[] }
+}
+
+/// Ends the scope of the bindings made `depth` deep or deeper.
+fn unbind(binds: &mut Vec<Binding>, depth: usize) {
+    let mut k: usize = 0;
+    while k < MAX_DEPTH {
+        k += 1;
+        let inner = match binds.last() {
+            Some(b) => b.depth >= depth,
+            None => false,
+        };
+        if !inner {
+            return;
+        }
+        binds.pop();
+    }
+}
+
+fn all_space(s: &[u8]) -> bool {
+    for &c in s {
+        if !is_space(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `t` is `xml` in any case.
+fn is_xml_target(t: &[u8]) -> bool {
+    t.len() == 3 && (at(t, 0) | 32) == b'x' && (at(t, 1) | 32) == b'm' && (at(t, 2) | 32) == b'l'
+}
+
+/// The bindings an element's attributes make, `depth` deep; false if one binds a prefix to
+/// nothing.
+fn bind(binds: &mut Vec<Binding>, attrs: &[Attribute], depth: usize) -> bool {
+    for a in attrs {
+        let n = a.name.as_slice();
+        let v = a.value.as_slice();
+        // The xml and xmlns namespaces are bound to their own prefixes only.
+        let reserved = v == XML_NS || v == XMLNS_NS;
+        if n == b"xmlns" {
+            if reserved {
+                return false;
+            }
+            binds.push(Binding { prefix: Vec::new(), uri: a.value.clone(), depth });
+        } else if starts(n, 0, b"xmlns:") {
+            let p = sub(n, 6, n.len());
+            if v.len() == 0 || p == b"xmlns" || ((p == b"xml") != (v == XML_NS)) || (p != b"xml" && reserved) {
+                return false;
+            }
+            binds.push(Binding { prefix: p.to_vec(), uri: a.value.clone(), depth });
+        }
+    }
+    true
+}
+
+/// Whether every prefix of the attributes is bound.
+fn bound(binds: &[Binding], attrs: &[Attribute]) -> bool {
+    for a in attrs {
+        let (p, local) = split_qname(a.name.as_slice());
+        if p.len() > 0 && p != b"xmlns" {
+            let Some(uri) = lookup(binds, p) else { return false };
+            // No two attributes with one namespace and local name.
+            for b in attrs {
+                let (q, other) = split_qname(b.name.as_slice());
+                if q.len() > 0 && q != p && q != b"xmlns" && other == local {
+                    let same = match lookup(binds, q) {
+                        Some(u) => u == uri,
+                        None => false,
+                    };
+                    if same {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The attributes of the start tag whose name ends at `j`: them, where the tag ends, and
+/// whether it is empty (`/>`); `None` if it is not well-formed.
+/// How many of `attrs`, from the front, are namespace declarations.
+fn declarations(attrs: &[Attribute]) -> usize {
+    let mut k: usize = 0;
+    for a in attrs {
+        let n = a.name.as_slice();
+        if n != b"xmlns" && !starts(n, 0, b"xmlns:") {
+            return k;
+        }
+        k = k.saturating_add(1);
+    }
+    k
+}
+
+fn attributes(s: &[u8], from: usize) -> Option<(Vec<Attribute>, usize, bool)> {
+    let mut attrs: Vec<Attribute> = Vec::new();
+    let mut j = from;
+    while j < s.len() {
+        let k = skip_spaces(s, j);
+        if at(s, k) == b'>' {
+            return Some((attrs, k.saturating_add(1), false));
+        }
+        if starts(s, k, b"/>") {
+            return Some((attrs, k.saturating_add(2), true));
+        }
+        // Attributes are separated by white space.
+        if k <= j || k >= s.len() {
+            return None;
+        }
+        let e = name_end(s, k);
+        let name = sub(s, k, e).to_vec();
+        if !is_qname(name.as_slice()) {
+            return None;
+        }
+        let eq = skip_spaces(s, e);
+        if at(s, eq) != b'=' {
+            return None;
+        }
+        let (raw, after) = quoted(s, skip_spaces(s, eq.saturating_add(1)))?;
+        let value = unescape(raw.as_slice(), true)?;
+        if html::dom::find_attribute(attrs.as_slice(), name.as_slice()).is_some() {
+            return None;
+        }
+        // As browsers list them: the default namespace's declaration, then the prefixes',
+        // then the rest.
+        if name.as_slice() == b"xmlns" {
+            attrs.insert(0, Attribute { name, value });
+        } else if starts(name.as_slice(), 0, b"xmlns:") {
+            let at_ = declarations(attrs.as_slice());
+            if at_ <= attrs.len() {
+                attrs.insert(at_, Attribute { name, value });
+            } else {
+                attrs.push(Attribute { name, value });
+            }
+        } else {
+            attrs.push(Attribute { name, value });
+        }
+        if after <= j {
+            return None;
+        }
+        j = after;
+    }
+    None
+}
+
+/// A document type declaration at `i`: the node's data, and where it ends.
+fn doctype(s: &[u8], i: usize) -> Option<(Data, usize)> {
+    let a = skip_spaces(s, i.saturating_add(9));
+    let b = name_end(s, a);
+    let name = sub(s, a, b).to_vec();
+    if name.len() == 0 {
+        return None;
+    }
+    let mut j = skip_spaces(s, b);
+    let mut public: Vec<u8> = Vec::new();
+    let mut system: Vec<u8> = Vec::new();
+    let mut given = false;
+    if starts(s, j, b"PUBLIC") {
+        let (p, after) = quoted(s, skip_spaces(s, j.saturating_add(6)))?;
+        let (y, after2) = quoted(s, skip_spaces(s, after))?;
+        public = p;
+        system = y;
+        given = true;
+        j = skip_spaces(s, after2);
+    } else if starts(s, j, b"SYSTEM") {
+        let (y, after) = quoted(s, skip_spaces(s, j.saturating_add(6)))?;
+        system = y;
+        given = true;
+        j = skip_spaces(s, after);
+    }
+    // An internal subset is skipped.
+    if at(s, j) == b'[' {
+        let e = find(s, j, b"]")?;
+        j = skip_spaces(s, e.saturating_add(1));
+    }
+    if at(s, j) != b'>' {
+        return None;
+    }
+    Some((Data::Doctype(name, public, system, given), j.saturating_add(1)))
+}
+
+/// Whether `d`, after `<?xml`, is a well-formed XML declaration: a version 1.x, then perhaps
+/// an encoding and a standalone of yes or no, in that order.
+fn declaration(d: &[u8]) -> bool {
+    let mut v = d.to_vec();
+    v.push(b'>');
+    let Some((attrs, end, empty)) = attributes(v.as_slice(), 0) else { return false };
+    if empty || end != v.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    let mut versioned = false;
+    for a in attrs.as_slice() {
+        let n = a.name.as_slice();
+        let x = a.value.as_slice();
+        if k == 0 && n == b"version" {
+            if x.len() < 3 || !starts(x, 0, b"1.") || !digits(sub(x, 2, x.len())) {
+                return false;
+            }
+            versioned = true;
+            k = 1;
+        } else if versioned && k <= 1 && n == b"encoding" {
+            if x.len() == 0 || !is_letter(at(x, 0)) {
+                return false;
+            }
+            k = 2;
+        } else if versioned && k <= 2 && n == b"standalone" {
+            if x != b"yes" && x != b"no" {
+                return false;
+            }
+            k = 3;
+        } else {
+            return false;
+        }
+    }
+    versioned
+}
+
+fn digits(s: &[u8]) -> bool {
+    for &c in s {
+        if c < b'0' || c > b'9' {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_letter(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+}
+
+/// Parses `s`, which is UTF-8.
+pub fn parse(s: &[u8]) -> Parsed {
+    let mut dom = Dom::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut binds: Vec<Binding> = Vec::new();
+    let mut rooted = false;
+    let mut doctyped = false;
+    // After a byte order mark.
+    let first: usize = if starts(s, 0, b"\xef\xbb\xbf") { 3 } else { 0 };
+    let mut i = first;
+    while i < s.len() {
+        if dom.len() >= MAX_NODES || open.len() >= MAX_DEPTH {
+            return error_document(i);
+        }
+        let parent = top(open.as_slice());
+        let next: usize;
+        if at(s, i) != b'<' {
+            let end = match find(s, i, b"<") {
+                Some(e) => e,
+                None => s.len(),
+            };
+            let raw = sub(s, i, end);
+            if find(raw, 0, b"]]>").is_some() {
+                return error_document(i);
+            }
+            if open.len() == 0 {
+                if !all_space(raw) {
+                    return error_document(i);
+                }
+            } else {
+                match unescape(raw, false) {
+                    Some(t) => add_text(&mut dom, parent, t),
+                    None => return error_document(i),
+                }
+            }
+            next = end;
+        } else if starts(s, i, b"<!--") {
+            let Some(e) = find(s, i.saturating_add(4), b"-->") else { return error_document(i) };
+            let data = sub(s, i.saturating_add(4), e);
+            // No `--` in a comment, nor `-` at its end.
+            if find(data, 0, b"--").is_some() || at(data, data.len().saturating_sub(1)) == b'-' {
+                return error_document(i);
+            }
+            let c = dom.add(Data::Comment(data.to_vec()));
+            dom.append(parent, c);
+            next = e.saturating_add(3);
+        } else if starts(s, i, b"<![CDATA[") {
+            let Some(e) = find(s, i.saturating_add(9), b"]]>") else { return error_document(i) };
+            if open.len() == 0 {
+                return error_document(i);
+            }
+            // A CDATA section is a comment whose data is NUL NUL DATA (a processing
+            // instruction's target is never empty).
+            let mut data = vec![0u8, 0u8];
+            data.extend_from_slice(sub(s, i.saturating_add(9), e));
+            let c = dom.add(Data::Comment(data));
+            dom.append(parent, c);
+            next = e.saturating_add(3);
+        } else if starts(s, i, b"<!DOCTYPE") {
+            if rooted || doctyped {
+                return error_document(i);
+            }
+            doctyped = true;
+            let Some((d, end)) = doctype(s, i) else { return error_document(i) };
+            let n = dom.add(d);
+            dom.append(0, n);
+            next = end;
+        } else if starts(s, i, b"<?") {
+            let Some(e) = find(s, i.saturating_add(2), b"?>") else { return error_document(i) };
+            let t = name_end(s, i.saturating_add(2));
+            let target = sub(s, i.saturating_add(2), t);
+            // The target is a name without a colon, then white space or the end.
+            if !is_qname(target) || find(target, 0, b":").is_some() || t > e || (t < e && !is_space(at(s, t))) {
+                return error_document(i);
+            }
+            if is_xml_target(target) {
+                // The XML declaration, only at the start.
+                if i != first || target != b"xml" || !declaration(sub(s, t, e)) {
+                    return error_document(i);
+                }
+            } else {
+                let mut data = vec![0u8];
+                data.extend_from_slice(target);
+                data.push(0);
+                data.extend_from_slice(sub(s, skip_spaces(s, t), e));
+                let c = dom.add(Data::Comment(data));
+                dom.append(parent, c);
+            }
+            next = e.saturating_add(2);
+        } else if starts(s, i, b"</") {
+            let a = i.saturating_add(2);
+            let b = name_end(s, a);
+            let gt = skip_spaces(s, b);
+            if at(s, gt) != b'>' || open.len() == 0 || top_name(names.as_slice()) != sub(s, a, b) {
+                return error_document(i);
+            }
+            let depth = open.len();
+            open.pop();
+            names.pop();
+            unbind(&mut binds, depth);
+            next = gt.saturating_add(1);
+        } else {
+            // A start tag.
+            if rooted && open.len() == 0 {
+                return error_document(i);
+            }
+            let a = i.saturating_add(1);
+            let b = name_end(s, a);
+            let qname = sub(s, a, b).to_vec();
+            if !is_qname(qname.as_slice()) {
+                return error_document(i);
+            }
+            let Some((attrs, end, empty)) = attributes(s, b) else { return error_document(i) };
+            let depth = open.len().saturating_add(1);
+            if !bind(&mut binds, attrs.as_slice(), depth) || !bound(binds.as_slice(), attrs.as_slice()) {
+                return error_document(i);
+            }
+            let (prefix, _) = split_qname(qname.as_slice());
+            let Some(uri) = lookup(binds.as_slice(), prefix) else { return error_document(i) };
+            let el = dom.add(Data::Element(element(uri.as_slice(), qname.as_slice(), attrs)));
+            dom.append(parent, el);
+            rooted = true;
+            if empty {
+                unbind(&mut binds, depth);
+            } else {
+                open.push(el);
+                names.push(qname);
+            }
+            next = end;
+        }
+        i = if next > i { next } else { i.saturating_add(1) };
+    }
+    if open.len() > 0 || !rooted {
+        return error_document(s.len());
+    }
+    Parsed { dom, ok: true }
+}

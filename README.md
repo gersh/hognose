@@ -58,7 +58,7 @@ whose build fails unless the proofs check.
 |---|---|---|---|
 | HTML tokenizer (WHATWG §13.2.5) | `tokenizer` | total | html5lib-tests: 7,042/7,046 runs on tokens |
 | HTML tree construction (§13.2.6), with quirks mode, adoption agency, foster parenting, templates, SVG/MathML | `html` | total | html5lib-tests tree construction: 1,777/1,784 |
-| CSS: syntax, selectors (every combinator and attribute operator, structural pseudo-classes, `:is`/`:where`/`:not`), cascade, `<style>`, `<link rel=stylesheet>`, `style=""`, media types | `css` | total | 1,858/1,858 selector cases against cssselect; 31 cascade cases |
+| CSS: syntax, selectors (every combinator and attribute operator, structural pseudo-classes, `:is`/`:where`/`:not`, `:lang`, `:scope`, `*|` and `|` namespaces), cascade, `<style>`, `<link rel=stylesheet>`, `style=""`, media types | `css` | total | 1,861/1,861 selector cases against cssselect; 31 cascade cases |
 | Layout for a terminal: blocks, inline wrapping, lists, tables (`colspan`, `rowspan`, CSS tables, captions), `white-space`, `display`, alignment, numbered links, `#fragment` anchors | `layout` | total | 36 render cases; property tests on 2,000 random documents |
 | URLs (WHATWG URL Standard) with IDNA (UTS #46, NFC, bidi, Punycode) | `web` | total | WPT: 987/987 URL cases, 2,782/2,782 IDNA cases |
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan; all 227 labels; UTF-8, UTF-16 and the 27 single-byte decoders) | `web` | total | 12,000 fuzzed responses against a Python model; 1,159/1,159 encoding checks against Chromium |
@@ -71,7 +71,8 @@ whose build fails unless the proofs check.
 | The pager: paging, links, history, find, `#fragments` | `ui`, `browse` | total / never panics | 32 scripted sessions and a pseudo-terminal check |
 | WebAssembly 2.0 decoder, validator and interpreter (no SIMD), the sandbox for JavaScript | `wasm` | total; the interpreter always returns within its fuel | spec tests: 3,438/3,438 binary modules, 25,241/25,241 run checks; 83,500 fuzz cases agree with wasm-tools, 7,483 random modules run the same as on wasmtime |
 | WASI calls over an in-memory world, so QuickJS-ng runs on the interpreter (`jsrun`) | `wasi` | total | QuickJS-ng's tests: agrees with wasmtime on 112/113; test262 slice: 26,255/26,267 tests give the native result |
-| DOM bindings for page scripts: scripts run in document order, then the load events, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 11,623/13,937 subtests; jQuery and Preact pages build the expected tree |
+| XML 1.0 with namespaces: elements, attributes, references, CDATA, comments, processing instructions, the declaration, doctypes (the internal subset skipped); a document that isn't well-formed gives a `parsererror` document (for `DOMParser` and frames) | `xml` | total | 3,216 documents (hand-made and random, some broken) give the same tree as Chromium's `DOMParser` |
+| DOM bindings for page scripts: scripts run in document order, then the load events, and the page is laid out as they leave it (`browse --js`, `jspage`) | `jsdom` | total | WPT `dom/nodes`: 12,648/13,932 subtests; jQuery and Preact pages build the expected tree |
 | The live page: timers as time passes, clicks, typing into fields, forms, `fetch` and `XMLHttpRequest` | `jsdom`, `browse` | total (the engine's steps) / never panics (the loop) | 17 scripted sessions against a loopback site |
 | Cookies (RFC 6265bis): `Set-Cookie`, the `Cookie` header, `document.cookie`, the Public Suffix List, SameSite, prefixes, `--cookies FILE` | `cookie` | total; what is sent and stored is proved to keep the policy (domain, path, Secure, HttpOnly, SameSite, expiry) | WPT cookies: 751/752 (7 skipped); PSL tests 78/78; dates 70/70; 11 loopback cases, including a login |
 | Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does) | `image` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused); 30,000 fuzzed files |
@@ -87,7 +88,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 261 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 264 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.

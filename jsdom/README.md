@@ -107,30 +107,30 @@ All five match. `browse --js` lays out the todo and Preact pages as their script
 
 **WPT `dom/nodes`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT` runs each test file through
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
-`.svg` and `.xml` ones are skipped, since there is no XML parser):
+`.svg` and `.xml` test files themselves are skipped: the runner loads test files as HTML):
 
-- **11,623 of 13,937 subtests pass (83.4%)**, and 124 files pass completely. (Before frames
-  loaded their documents it was 7,883 of 10,627: tests that wait for a frame's `load` with its
-  document now report subtests they never reached.)
-- 232 files report normally. 5 more report a harness timeout, and 1 a harness error.
+- **12,648 of 13,932 subtests pass (90.8%)**, and 137 files pass completely. (It was 11,623 of
+  13,937 before the XML parser, attribute namespaces and the selector additions, and 7,883 of
+  10,627 before frames loaded their documents.)
+- 233 files report normally. 3 more report a harness timeout, and 1 a harness error.
 - 11 report nothing. Most are crash tests with no subtests, and some need Shadow DOM or a
   frame's own scripts.
 - The 6 `NodeList-static-length-getter-tampered` tests loop over a list of thousands of nodes far
-  too often for an interpreter running at about 100× native: they run out of fuel, or out of
-  the runner's ten minutes.
+  too often for an interpreter running at about 100× native, and run out of fuel or out of the
+  runner's ten minutes; so does `name-validation`, which makes elements and attributes with
+  every code point.
 
-The subtest total only counts files that reported, so the 17 silent or unfinished files count
+The subtest total only counts files that reported, so the 18 silent or unfinished files count
 for nothing either way.
 
 Where the remaining failures are:
 
-- **Processing-instruction pseudo-attributes** (about 870 subtests): a new, tentative part of the
-  DOM standard, not done.
-- **XML documents loaded into iframes** (about 500 in `Document-createElement` and
-  `Document-createElementNS`): with no XML parser, those frames are parsed as HTML.
-- **Attribute namespaces and prefixes** (`case.html`, `attributes.html`, about 230): attributes
-  keep only their qualified name.
-- Smaller gaps: `createEvent` for rare interfaces, `Range` editing (`deleteContents` and its
+- **Processing-instruction pseudo-attributes** (about 900 subtests): a new, tentative part of the
+  DOM standard, not done. (53 of them passed vacuously before the XML parser: `DOMParser` gave an
+  HTML document, and the tests looked at its `head`.)
+- Selectors: `:enabled`, `:disabled`, `:checked` and `:target` never match (they would need the
+  page's state, which the host doesn't see), and `:not()` takes compound selectors only.
+- Smaller gaps: `TouchEvent`, `Range` editing (`deleteContents` and its
   friends are stubs), Shadow DOM, the named properties of `HTMLCollection`, and `:disabled`.
 
 ## What's missing
@@ -150,13 +150,14 @@ Where the remaining failures are:
   60 seconds after the last action.
 - **No layout APIs**: `getBoundingClientRect` and friends give zeros, and `getComputedStyle` gives
   the inline style.
-- **No XML parser.** `new Document()`, `createDocument` and `DOMParser` for XML give XML
-  documents that scripts can build, but nothing parses XML text.
+- **XML** is parsed by the `xml` crate (`PARSE_XML`), for `DOMParser` with an XML type and for a
+  frame whose response is `text/xml`, `application/xml` or `+xml`. Its documents are
+  `XMLDocument`s (an XHTML one is a `Document`) with the type as `contentType`.
 - **Frames load documents but don't run them.** An `iframe` or `frame` whose `src` is on the
   page's origin, when it is connected or its `src` changes, asks the browser for it; the body is
   decoded by the host as a page is (`DECODE`: `web::encoding`'s sniffing, so `characterSet` is
-  the document's encoding), parsed as HTML (an XML document too), and put in the frame before its
-  `load`. The frame's scripts don't run, and it has no `location` of its own beyond its URL. A
+  the document's encoding), parsed as HTML or as XML by its type, and put in the frame before
+  its `load`, and the window's `load` waits for the frames. The frame's scripts don't run, and it has no `location` of its own beyond its URL. A
   frame with no `src`, or one on another origin, keeps a blank document.
 - **Elements in other namespaces** are kept in the `html` crate's `Ns::Other`, with the namespace
   URI and qualified name in the element's name. **Processing instructions** and **CDATA sections**
@@ -164,4 +165,6 @@ Where the remaining failures are:
   back as comments and text.
 - No Shadow DOM, no custom element upgrades, no module scripts, and no `document.write` while the
   page is parsing (it appends instead).
-- Attribute namespaces are only partly kept (`setAttributeNS` stores the qualified name).
+- **Attribute namespaces**: the browser's tree keeps only an attribute's qualified name, so the
+  prelude keeps the namespace and prefix of those that have one (from `setAttributeNS`,
+  `createAttributeNS` and the XML parser's declarations) in a side table.

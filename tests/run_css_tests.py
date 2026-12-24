@@ -11,13 +11,14 @@ import random
 import subprocess
 import sys
 
-from cssselect import GenericTranslator, SelectorError
+from cssselect import GenericTranslator, HTMLTranslator, SelectorError
 from lxml import etree
 
 TAGS = ["div", "span", "section", "article", "em", "b", "i", "aside"]
 IDS = ["x", "y", "z"]
 CLASSES = ["a", "b", "c", "d"]
 VALUES = ["foo", "foo-bar", "bar foo", "Foo", "", "xfoox"]
+LANGS = ["en", "en-US", "EN-gb", "fr", "", "english"]
 
 
 def gen_tree(rng, depth):
@@ -34,6 +35,8 @@ def gen_tree(rng, depth):
             attrs.append(("class", " ".join(rng.sample(CLASSES, rng.randint(1, 3)))))
         if rng.random() < 0.3:
             attrs.append(("data-x", rng.choice(VALUES)))
+        if rng.random() < 0.15:
+            attrs.append(("lang", rng.choice(LANGS)))
         out.append((rng.choice(TAGS), attrs, gen_tree(rng, depth + 1)))
     return out
 
@@ -89,6 +92,8 @@ def gen_compound(rng, nested=False):
                 parts.append(f'[data-x{op}"{rng.choice(VALUES)}"]')
             else:
                 parts.append("[data-x]")
+        elif k < 0.75 and rng.random() < 0.3:
+            parts.append(":lang(%s)" % rng.choice(["en", "en-us", "fr", "e"]))
         elif k < 0.85:
             pseudo = ["first-child", "last-child", "only-child", "empty", "root"]
             if tag:
@@ -115,7 +120,8 @@ def gen_selector(rng):
 
 
 def expected(root, selector):
-    xpath = GenericTranslator().css_to_xpath(selector)
+    # HTMLTranslator's :lang() reads the lang attribute (GenericTranslator's reads xml:lang).
+    xpath = (HTMLTranslator() if ":lang(" in selector else GenericTranslator()).css_to_xpath(selector)
     elements = [e for e in root.iter() if isinstance(e.tag, str)]
     position = {id(e): i for i, e in enumerate(elements)}
     return sorted(position[id(e)] for e in root.xpath(xpath))

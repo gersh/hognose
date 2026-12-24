@@ -1362,6 +1362,21 @@ BUGS = [
      "        Some((ca, _)) => !ca,",
      "        Some((ca, _)) => true,",
      "//x509"),
+    ("the XML parser's byte reader reads one past the end",
+     "xml/src/lib.rt",
+     "    if i < s.len() { s[i] } else { 0 }",
+     "    if i <= s.len() { s[i] } else { 0 }",
+     "//xml"),
+    ("the XML parser's unbinding loop never counts (it may not end)",
+     "xml/src/lib.rt",
+     "    while k < MAX_DEPTH {\n        k += 1;\n        let inner",
+     "    while k < MAX_DEPTH {\n        let inner",
+     "//xml"),
+    (":lang()'s walk up the ancestors never counts (it may not end)",
+     "css/src/selector.rt",
+     "    while k < 4096 {\n        k += 1;\n        if dom.element(x)",
+     "    while k < 4096 {\n        if dom.element(x)",
+     "//css"),
 ]
 
 def main():

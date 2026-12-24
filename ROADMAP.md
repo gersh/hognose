@@ -38,7 +38,7 @@ A few crates prove more than safety:
   from the state machine itself, not from a cap.
 - **VNC:** whatever a client sends, the server neither crashes nor reads out of bounds.
 
-261 bugs were planted on purpose across the crates, and the prover refused every one.
+264 bugs were planted on purpose across the crates, and the prover refused every one.
 `tests/planted_bugs.py` plants them again.
 
 ## What is not verified
@@ -108,7 +108,7 @@ nothing shows until all of it is in.
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
 
 **Scripts are confined.** There are no cross-origin requests (CORS), no `localStorage`,
-History API, canvas or keyboard events, and `dom/nodes` in WPT passes 83%.
+History API, canvas or keyboard events, and `dom/nodes` in WPT passes 91%.
 
 ## The plan
 
