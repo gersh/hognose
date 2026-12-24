@@ -102,14 +102,15 @@ and aren't checked in.
 | `jquery.html` | jQuery 4.1.0: building with `$()`, `.data`, `.css`, `.addClass`, `.trigger('click')` | 0.9 s |
 | `preact.html` | Preact 10.29 with hooks and htm: renders a list, `useEffect` and `setTimeout` update state | 0.4 s |
 | `frame.html` | frames from the parser and from scripts load a KOI8-R document from the page's origin, one on another origin stays blank, `onload` attributes, `new URL()` | 0.2 s |
+| `activation.html` | what a click does: a label's checkbox, a cancelled click put back, radio groups, a button's form submitted with its submitter, reset, a summary's details, `window.event`, a fragment link's `hashchange`, a `javascript:` link, a body's `onload` | 0.2 s |
 
-All five match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
+All six match. `browse --js` lays out the todo and Preact pages as their scripts leave them.
 
 **WPT `dom/nodes`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT` runs each test file through
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
 `.svg` and `.xml` test files themselves are skipped: the runner loads test files as HTML):
 
-- **12,648 of 13,932 subtests pass (90.8%)**, and 137 files pass completely. (It was 11,623 of
+- **12,649 of 13,932 subtests pass (90.8%)**, and 137 files pass completely. (It was 11,623 of
   13,937 before the XML parser, attribute namespaces and the selector additions, and 7,883 of
   10,627 before frames loaded their documents.)
 - 233 files report normally. 3 more report a harness timeout, and 1 a harness error.
@@ -132,6 +133,30 @@ Where the remaining failures are:
   page's state, which the host doesn't see), and `:not()` takes compound selectors only.
 - Smaller gaps: `TouchEvent`, `Range` editing (`deleteContents` and its
   friends are stubs), Shadow DOM, the named properties of `HTMLCollection`, and `:disabled`.
+
+**WPT `dom/events`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/events` runs the 101 files
+the same way. The baseline, before any work on events, was 345 of 679 subtests (50.8%), with 44
+files passing completely. Now **572 of 679 pass (84.2%)**, and 52 files pass completely. What
+changed:
+
+- **Activation behavior** (DOM §2.9) is part of dispatch: a click, from `click()`, from
+  `dispatchEvent` or from the browser, finds its activation target (the target, or the nearest
+  in its path that has one), changes a checkbox or radio button before the listeners run and puts
+  it back if the click is cancelled, then does what that element does: `input` and `change`; a
+  form submitted with a `SubmitEvent` that names its submitter, or reset; a link followed; a
+  label's control clicked; a summary's details opened, with `toggle` after.
+- A link to a fragment of the same page sets `location.hash` and fires `hashchange`; a
+  `javascript:` URL runs its script.
+- Event handler attributes: `onclick` and the rest read back the compiled content attribute; a
+  body's or frameset's `onload`, `onerror`, `onscroll` (and the other window handlers) are the
+  window's; a namespaced `onclick` attribute is not a handler.
+- `window.event`; touch and wheel listeners on the window, document, root and body are passive
+  unless asked not to be; `WheelEvent`, `SubmitEvent`, `KeyboardEvent`'s `isComposing`,
+  `keyCode` and `charCode`; event constructors take `null` as their dictionary.
+
+What still fails: frames that are not fully active (a removed frame's window keeps working), the
+CSS animation and transition events (there are no animations), Shadow DOM, and a click on a
+submit button in a form nested inside another form's button.
 
 ## What's missing
 

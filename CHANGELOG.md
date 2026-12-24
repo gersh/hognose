@@ -5,6 +5,14 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **What a click does.** Clicks from scripts and from the browser go through the DOM Standard's
+  activation behavior: a checkbox changes before the listeners and is put back if they cancel,
+  the nearest button submits its form with a `SubmitEvent`, labels click their control, a
+  `<summary>` opens its `<details>`, links to a fragment fire `hashchange`, and `javascript:`
+  links run. Also `window.event`, passive touch and wheel listeners, `WheelEvent`, and a body's
+  `onload` and friends as the window's handlers. WPT `dom/events` has a baseline: 50.8%, now
+  84.2%.
+
 - **XML.** `DOMParser` and frames parse XML documents (the new `xml` crate, proved total): with
   namespaces, CDATA sections and processing instructions, and a `parsererror` document for one
   that isn't well-formed. 3,216 documents give the same tree as in Chromium. Attributes keep
