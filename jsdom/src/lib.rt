@@ -20,6 +20,7 @@ pub mod edit;
 pub mod frame_text;
 pub mod local;
 pub mod markup;
+pub mod snapshot;
 
 use css::selector;
 use html::{Attribute, Data, Dom, Ns};
@@ -69,6 +70,10 @@ pub const NS_URI: u64 = 35;
 /// has nothing to do until `a` milliseconds after the page started (-1: until an event), and the
 /// run pauses there until the embedder answers with the time, or -1 to end the page.
 pub const WAIT: u64 = 36;
+/// The engine's prelude has run and asked nothing about the page: before this, every call but
+/// this one traps, so the engine may be saved here once and started from here for every page
+/// (`snapshot`).
+pub const READY: u64 = 49;
 /// The next event, as `kind + 16 * x` (0: none), with its text for `TAKE`.
 pub const EVENT: u64 = 37;
 /// A request, `METHOD NUL URL NUL CONTENT-TYPE NUL BODY`, with `b` its credentials mode (plus 4
@@ -506,6 +511,9 @@ pub fn call(p: &mut Page, args: &[u64], mem: &mut Vec<u8>) -> u64 {
         let text = cookie::cookie_string(&p.jar, r);
         return answer(p, text.as_slice());
     }
+    if op == READY {
+        return 0;
+    }
     if op == POLICY {
         let allowed = if arg(args, 2) == 1 { csp::eval(&p.csp) } else { csp::inline(&p.csp, csp::SCRIPT, s.as_slice()) };
         return if allowed { 1 } else { 0 };
@@ -892,6 +900,10 @@ pub struct Live {
     params: usize,
     /// How it ended, once it has.
     pub ended: Option<Ran>,
+    /// Whether the engine has said it is `READY`: until then it may ask nothing about the page.
+    ready: bool,
+    /// Whether to stop at `READY`, to save the engine there.
+    stop_at_ready: bool,
 }
 
 /// How a step stopped. `how` is `WAITING`, `BUSY` (out of the fuel given; it can go on), or how
@@ -940,7 +952,7 @@ pub fn start(b: &[u8], w: Wasi) -> Result<Live, Ran> {
     if !exec::start(&store, &mut thread, entry, &[]) {
         return Err(wasi::ran(FAILED, 0, b"_start takes arguments"));
     }
-    Ok(Live { store, thread, memory, w, waiting: false, params: 0, ended: None })
+    Ok(Live { store, thread, memory, w, waiting: false, params: 0, ended: None, ready: false, stop_at_ready: false })
 }
 
 /// Runs `live` on page `p` for at most `fuel` instructions, until it waits, ends, or runs out.
@@ -986,6 +998,18 @@ pub fn resume(live: &mut Live, p: &mut Page, answer: u64, fuel: u64) -> Step {
             return stop(TRAPPED, 0, b"bad host call", left);
         }
         let args = live.thread.stack[sp - params..sp].to_vec();
+        if id >= wasi::EXTRA && !live.ready {
+            if arg(args.as_slice(), 0) != READY {
+                let what: &'static [u8] = b"the engine asked about the page before it was ready";
+                live.ended = Some(wasi::ran(TRAPPED, 0, what));
+                return stop(TRAPPED, 0, what, left);
+            }
+            live.ready = true;
+            if live.stop_at_ready {
+                live.params = params;
+                return stop(BUSY, 0, b"", left);
+            }
+        }
         if id >= wasi::EXTRA && results == 1 && arg(args.as_slice(), 0) == WAIT {
             live.waiting = true;
             live.params = params;
@@ -1035,6 +1059,8 @@ pub struct Session {
     pub how: u8,
     pub due: u64,
     pub ran: Ran,
+    /// Whether the engine started from the snapshot it was given.
+    pub from_snapshot: bool,
 }
 
 /// The most steps one `settle` takes: each runs the timers due and the events queued.
@@ -1067,9 +1093,18 @@ fn world(url: &[u8], sources: Vec<(usize, Vec<u8>)>, now: u64) -> Wasi {
 /// Starts the scripts `sources` of `page` at `url` in `engine`; nothing runs until `settle`.
 /// The clock starts at `now`, in nanoseconds since 1970.
 pub fn open(engine: &[u8], page: Page, url: &[u8], sources: Vec<(usize, Vec<u8>)>, now: u64) -> Session {
+    open_from(engine, &[], page, url, sources, now)
+}
+
+/// The same, starting from snapshot `snap` of the engine (`snapshot::make`) if it is one of this
+/// engine: then the engine's prelude doesn't run again. An empty or stale `snap` is not used.
+pub fn open_from(engine: &[u8], snap: &[u8], page: Page, url: &[u8], sources: Vec<(usize, Vec<u8>)>, now: u64) -> Session {
     match start(engine, world(url, sources, now)) {
-        Ok(l) => Session { live: Some(l), page, clock: 0, start_ns: now, how: BUSY, due: NO_DUE, ran: wasi::ran(BUSY, 0, b"") },
-        Err(r) => Session { live: None, page, clock: 0, start_ns: now, how: r.how, due: NO_DUE, ran: r },
+        Ok(mut l) => {
+            let from_snapshot = snap.len() > 0 && snapshot::restore(&mut l, engine, snap);
+            Session { live: Some(l), page, clock: 0, start_ns: now, how: BUSY, due: NO_DUE, ran: wasi::ran(BUSY, 0, b""), from_snapshot }
+        }
+        Err(r) => Session { live: None, page, clock: 0, start_ns: now, how: r.how, due: NO_DUE, ran: r, from_snapshot: false },
     }
 }
 
@@ -1225,9 +1260,9 @@ fn push_decimal(out: &mut Vec<u8>, n: usize) {
 /// Runs `sources` (each a script element and its code) in order in `engine`, on page `p` at
 /// `url`, then the load events and the timers, for at most `fuel` instructions in all. The clock
 /// starts at `now` (nanoseconds since 1970).
-pub fn run_scripts(engine: &[u8], p: &mut Page, url: &[u8], sources: Vec<(usize, Vec<u8>)>, fuel: u64, now: u64) -> Outcome {
+pub fn run_scripts(engine: &[u8], snap: &[u8], p: &mut Page, url: &[u8], sources: Vec<(usize, Vec<u8>)>, fuel: u64, now: u64) -> Outcome {
     let page = core::mem::replace(p, new_page(html::Dom::new()));
-    let mut s = open(engine, page, url, sources, now);
+    let mut s = open_from(engine, snap, page, url, sources, now);
     let mut left = settle(&mut s, 0, fuel);
     let mut k: usize = 0;
     while k < MAX_WAITS && s.how == WAITING && s.due != NO_DUE && s.due <= MAX_CLOCK && left > 0 {

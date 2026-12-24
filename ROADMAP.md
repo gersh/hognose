@@ -200,7 +200,11 @@ suite is twice as fast as today.
   stack checks the validator has already proved unnecessary. The aim is 2–3× faster. Started:
   fused instructions and dispatch by class give 1.05–1.33× (`wasm/README.md`, Tuning); the
   backend keeping the loop's state in memory is what limits the rest.
-- Snapshot QuickJS after it starts, so each page skips the start-up work.
+- Snapshot QuickJS after it starts, so each page skips the start-up work. Done: the engine is
+  saved after its prelude (`jsdom/README.md`, Starting from a snapshot). An empty page starts 7×
+  faster, and the page tests run 1.7× faster than before R3 (7.5 s → 4.4 s). What is left of
+  them is mostly the pages' own work: a 5 MB `localStorage` value, jQuery, and decoding and
+  compiling the engine (about 25 ms).
 - Research: a verified compiler from WebAssembly to x86-64, so that compiled code inherits the
   sandbox proof. This is a big project and what it would take for heavy apps.
 

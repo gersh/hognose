@@ -75,5 +75,16 @@
     state(p).b = b;
     return p;
   }
-  const localStorage = makeStorage(dom(STORAGE, 0, 0, 0, '') >= 0 ? hostBackend : memoryBackend());
+  // The browser keeps the page's local storage if it has one for the page's origin; which is
+  // known only when the engine binds to the page.
+  let localBackend = memoryBackend();
+  const localStorage = makeStorage({
+    length: () => localBackend.length(),
+    key: (i) => localBackend.key(i),
+    get: (k) => localBackend.get(k),
+    set: (k, v) => localBackend.set(k, v),
+    remove(k) { localBackend.remove(k); },
+    clear() { localBackend.clear(); },
+  });
+  function bindStorage() { localBackend = dom(STORAGE, 0, 0, 0, '') >= 0 ? hostBackend : memoryBackend(); }
   const sessionStorage = makeStorage(memoryBackend());

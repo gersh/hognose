@@ -1437,6 +1437,16 @@ BUGS = [
      "            return true;\n        }\n    }\n    false\n}\n\n/// Whether every policy lets the page make code",
      "            return true;\n        }\n    }\n    list.len() == 0\n}\n\n/// Whether every policy lets the page make code",
      "//csp"),
+    ("a snapshot's counts are read without the bound they are checked against",
+     "jsdom/src/snapshot.rt",
+     "    if v > max as u64 { None } else { Some(v as usize) }",
+     "    if v > 0xffff_ffff { None } else { Some(v as usize) }",
+     "//jsdom"),
+    ("a snapshot's memory chunk is read past the snapshot's end",
+     "jsdom/src/snapshot.rt",
+     "if at < bytes.len() || at >= len || CHUNK > len - at || r.at > r.b.len() || CHUNK > r.b.len() - r.at {",
+     "if at < bytes.len() || at >= len || CHUNK > len - at {",
+     "//jsdom"),
 ]
 
 def main():

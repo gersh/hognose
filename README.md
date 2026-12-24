@@ -93,7 +93,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 276 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 278 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Collects what the installers ship from this checkout into a tarball: the browsers (built with
-# `bazel build -c opt //gui //browse`), the page engine and the fonts.
+# `bazel build -c opt //gui //browse //jspage`), the page engine, saved after its prelude, and
+# the fonts.
 #     packaging/payload.sh OUT.tar.gz
 set -eu
 out=$(realpath -m "$1")
@@ -9,6 +10,7 @@ stage=$(mktemp -d)
 mkdir -p "$stage/usr/local/bin" "$stage/usr/local/share/hognose/fonts"
 cp "$root/bazel-bin/gui/gui" "$root/bazel-bin/browse/browse" "$stage/usr/local/bin/"
 cp "$root/jsdom/engine/engine.wasm" "$stage/usr/local/share/hognose/"
+"$root/bazel-bin/jspage/jspage" --snapshot "$stage/usr/local/share/hognose/engine.wasm"
 cp "$root"/third_party/dejavu/*.ttf "$root/third_party/dejavu/LICENSE" "$stage/usr/local/share/hognose/fonts/"
 cp "$root"/third_party/freefont/*.ttf "$stage/usr/local/share/hognose/fonts/"
 cp "$root/third_party/freefont/LICENSE" "$stage/usr/local/share/hognose/fonts/LICENSE.freefont"

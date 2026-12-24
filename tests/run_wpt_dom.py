@@ -14,6 +14,7 @@ are its subtests' as testharness.js reports them, through a testharnessreport.js
 them.
 """
 import json, os, re, subprocess, sys, tempfile
+import snapshot
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -134,6 +135,7 @@ def tests_in(wpt, targets):
 
 
 def main():
+    snapshot.make(ENGINE)  # pages start from the engine saved after its prelude
     args = sys.argv[1:]
     wpt = args.pop(0)
     jobs, verbose, targets = os.cpu_count() or 4, False, []

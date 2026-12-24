@@ -10,6 +10,7 @@ errors) and RANDOM documents made from a seed, some of them broken on purpose.
     python3 tests/run_xml_tests.py [RANDOM [SEED]]
 """
 import json, os, random, subprocess, sys, tempfile
+import snapshot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JSPAGE = os.path.join(HERE, '..', 'bazel-bin', 'jspage', 'jspage')
@@ -160,6 +161,7 @@ def split(text):
 
 
 def main():
+    snapshot.make(ENGINE)  # pages start from the engine saved after its prelude
     count = int(sys.argv[1]) if len(sys.argv) > 1 else 300
     rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
     cases = CASES + [random_doc(rng) for _ in range(count)]

@@ -1,0 +1,435 @@
+//! Saving the engine once it has started, and starting pages from what was saved.
+//!
+//! The engine's prelude (dom.js) asks the browser nothing until it calls `READY`; a call before
+//! that traps (see `resume`). So what it has done by then is the same for every page, and the
+//! state it is in (its memories, globals, tables, segments, stack and frames) can be saved once
+//! and put in place of running the prelude again. That saves most of a page's start.
+//!
+//! A snapshot is only data for the interpreter: whatever it holds, the interpreter checks every
+//! access, so a wrong one can't do harm, only start the engine somewhere wrong. It names the
+//! engine and the compiled code its frames run in by a digest, and one that doesn't match is not
+//! used.
+
+use crate::Live;
+use wasm::exec::{self, Frame, STACK};
+use wasm::runtime::{Func, MAX_PAGES, MAX_TABLE, PAGE};
+
+const MAGIC: &'static [u8] = b"hgsnap01";
+/// Memory is saved in chunks of this many bytes, leaving out those that are all zero.
+const CHUNK: usize = 4096;
+/// The most calls a saved thread may be inside.
+const MAX_FRAMES: usize = 20_000;
+
+/// FNV-1a over bytes, as a digest that tells snapshots of different engines apart. (It guards
+/// against a stale snapshot, not a forged one: a snapshot is trusted as the engine is.)
+#[total]
+fn fnv(h: u64, b: &[u8]) -> u64 {
+    let mut h = h;
+    for i in 0..b.len() {
+        h = (h ^ b[i] as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+#[total]
+fn fnv_words(h: u64, w: &[u32]) -> u64 {
+    let mut h = h;
+    for i in 0..w.len() {
+        h = (h ^ w[i] as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// The digest of engine `b` and of the compiled code of function `func` and those `frames` are
+/// in: what a thread stopped there needs to be the same to go on.
+#[total]
+fn digest(b: &[u8], funcs: &Vec<Func>, func: u32, frames: &[Frame]) -> u64 {
+    let mut h = fnv(0xcbf2_9ce4_8422_2325, b);
+    let f = func as usize;
+    if f < funcs.len() {
+        h = fnv_words(h, funcs[f].code.as_slice());
+    }
+    for i in 0..frames.len() {
+        let g = frames[i].func as usize;
+        if g < funcs.len() {
+            h = fnv_words(h, funcs[g].code.as_slice());
+        }
+    }
+    h
+}
+
+#[total]
+fn put32(out: &mut Vec<u8>, v: u64) {
+    let v = v % 0x1_0000_0000;
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+    out.push((v / 65536 % 256) as u8);
+    out.push((v / 16777216 % 256) as u8);
+}
+
+#[total]
+fn put64(out: &mut Vec<u8>, v: u64) {
+    put32(out, v % 0x1_0000_0000);
+    put32(out, v / 0x1_0000_0000);
+}
+
+#[total]
+fn count(n: usize) -> u64 {
+    if n > 0xffff_ffff { 0xffff_ffff } else { n as u64 }
+}
+
+/// Whether `b[at..at + n]` is all zero.
+#[total]
+fn zero(b: &[u8], at: usize, n: usize) -> bool {
+    if at > b.len() || n > b.len() - at {
+        return false;
+    }
+    for i in 0..n {
+        if b[at + i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Starts engine `engine` and runs it to its `READY`, then saves it. `None` if it didn't get
+/// there (it trapped, ended, or asked about the page first).
+pub fn make(engine: &[u8]) -> Option<Vec<u8>> {
+    let w = crate::world(b"about:blank", Vec::new(), 0);
+    let mut live = match crate::start(engine, w) {
+        Ok(l) => l,
+        Err(_) => return None,
+    };
+    live.stop_at_ready = true;
+    let mut page = crate::new_page(html::Dom::new());
+    for _ in 0..1000 {
+        if live.ready {
+            break;
+        }
+        let s = crate::resume(&mut live, &mut page, 0, 1 << 40);
+        if s.how != crate::BUSY && !live.ready {
+            return None;
+        }
+    }
+    if !live.ready {
+        return None;
+    }
+    Some(save(engine, &live))
+}
+
+#[total]
+fn save(engine: &[u8], live: &Live) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(MAGIC);
+    put64(&mut out, digest(engine, &live.store.funcs, live.thread.func, live.thread.frames.as_slice()));
+    put32(&mut out, count(live.params));
+    let st = &live.store.state;
+    put32(&mut out, count(st.globals.len()));
+    for i in 0..st.globals.len() {
+        put64(&mut out, st.globals[i].value);
+    }
+    put32(&mut out, count(st.mems.len()));
+    for i in 0..st.mems.len() {
+        let b = st.mems[i].bytes.as_slice();
+        put64(&mut out, b.len() as u64);
+        let n = b.len() / CHUNK;
+        let mut chunks: u64 = 0;
+        for k in 0..n {
+            if !zero(b, k * CHUNK, CHUNK) {
+                chunks = chunks.saturating_add(1);
+            }
+        }
+        put32(&mut out, chunks);
+        for k in 0..n {
+            if !zero(b, k * CHUNK, CHUNK) {
+                put32(&mut out, count(k));
+                let at = k * CHUNK;
+                if at <= b.len() && CHUNK <= b.len() - at {
+                    out.extend_from_slice(&b[at..at + CHUNK]);
+                }
+            }
+        }
+    }
+    put32(&mut out, count(st.tables.len()));
+    for i in 0..st.tables.len() {
+        let e = st.tables[i].elems.as_slice();
+        put32(&mut out, count(e.len()));
+        for k in 0..e.len() {
+            put64(&mut out, e[k]);
+        }
+    }
+    put32(&mut out, count(st.elems.len()));
+    for i in 0..st.elems.len() {
+        let e = st.elems[i].as_slice();
+        put32(&mut out, count(e.len()));
+        for k in 0..e.len() {
+            put64(&mut out, e[k]);
+        }
+    }
+    put32(&mut out, count(st.datas.len()));
+    for i in 0..st.datas.len() {
+        put32(&mut out, count(st.datas[i].len()));
+        out.extend_from_slice(st.datas[i].as_slice());
+    }
+    let t = &live.thread;
+    put32(&mut out, t.func as u64);
+    put64(&mut out, t.pc as u64);
+    put64(&mut out, t.fp as u64);
+    put64(&mut out, t.base as u64);
+    put64(&mut out, t.sp as u64);
+    put32(&mut out, count(t.frames.len()));
+    for i in 0..t.frames.len() {
+        let f = t.frames[i];
+        put32(&mut out, f.func as u64);
+        put64(&mut out, f.pc as u64);
+        put64(&mut out, f.fp as u64);
+        put64(&mut out, f.base as u64);
+    }
+    let sp = if t.sp < t.stack.len() { t.sp } else { t.stack.len() };
+    for k in 0..sp {
+        put64(&mut out, t.stack[k]);
+    }
+    out
+}
+
+/// A reader over a snapshot: each read is `None` past its end.
+#[derive(Drop)]
+struct R<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+#[total]
+fn byte(r: &mut R) -> Option<u64> {
+    if r.at >= r.b.len() {
+        return None;
+    }
+    let v = r.b[r.at] as u64;
+    r.at += 1;
+    Some(v)
+}
+
+#[total]
+fn get32(r: &mut R) -> Option<u64> {
+    let a = byte(r)? % 256;
+    let b = byte(r)? % 256;
+    let c = byte(r)? % 256;
+    let d = byte(r)? % 256;
+    Some(a + b * 256 + c * 65536 + d * 16777216)
+}
+
+#[total]
+fn get64(r: &mut R) -> Option<u64> {
+    let lo = get32(r)? % 0x1_0000_0000;
+    let hi = get32(r)? % 0x1_0000_0000;
+    Some(lo + hi * 0x1_0000_0000)
+}
+
+/// What a snapshot puts in place, read and checked before any of it is used.
+#[derive(Drop)]
+struct Saved {
+    params: usize,
+    globals: Vec<u64>,
+    mems: Vec<Vec<u8>>,
+    tables: Vec<Vec<u64>>,
+    elems: Vec<Vec<u64>>,
+    datas: Vec<Vec<u8>>,
+    func: u32,
+    pc: usize,
+    fp: usize,
+    base: usize,
+    sp: usize,
+    frames: Vec<Frame>,
+    stack: Vec<u64>,
+}
+
+/// `v`, if it is at most `max`: each count and index a snapshot holds is read with this, so is
+/// never more than what it is checked against.
+#[total]
+fn small(v: u64, max: usize) -> Option<usize>
+    ensures { (n : ℕ) → result ≡ Some n → n ≤ max }
+{
+    if v > max as u64 { None } else { Some(v as usize) }
+}
+
+/// Reads snapshot `b` for `live` (started from `engine`, not yet run): `None` if it isn't one,
+/// is for another engine, or doesn't fit `live`'s store.
+#[total]
+fn read(engine: &[u8], b: &[u8], live: &Live) -> Option<Saved> {
+    if b.len() < MAGIC.len() || &b[..MAGIC.len()] != MAGIC {
+        return None;
+    }
+    let mut r = R { b, at: MAGIC.len() };
+    let want = get64(&mut r)?;
+    let params = small(get32(&mut r)?, 64)?;
+    let st = &live.store.state;
+    let ng = small(get32(&mut r)?, st.globals.len())?;
+    if ng != st.globals.len() {
+        return None;
+    }
+    let mut globals: Vec<u64> = Vec::new();
+    for _ in 0..ng {
+        globals.push(get64(&mut r)?);
+    }
+    let nm = small(get32(&mut r)?, st.mems.len())?;
+    if nm != st.mems.len() {
+        return None;
+    }
+    let mut mems: Vec<Vec<u8>> = Vec::new();
+    for i in 0..nm {
+        let len = small(get64(&mut r)?, MAX_PAGES as usize * PAGE)?;
+        let m = &st.mems[i];
+        if len % PAGE != 0 || (m.has_max && len / PAGE > m.max as usize) {
+            return None;
+        }
+        let chunks = small(get32(&mut r)?, len / CHUNK)?;
+        let mut bytes: Vec<u8> = Vec::new();
+        for _ in 0..chunks {
+            let k = small(get32(&mut r)?, len / CHUNK)?;
+            let at = k * CHUNK;
+            if at < bytes.len() || at >= len || CHUNK > len - at || r.at > r.b.len() || CHUNK > r.b.len() - r.at {
+                return None;
+            }
+            bytes.resize(at, 0);
+            bytes.extend_from_slice(&r.b[r.at..r.at + CHUNK]);
+            r.at += CHUNK;
+        }
+        if bytes.len() > len {
+            return None;
+        }
+        bytes.resize(len, 0);
+        mems.push(bytes);
+    }
+    let nt = small(get32(&mut r)?, st.tables.len())?;
+    if nt != st.tables.len() {
+        return None;
+    }
+    let mut tables: Vec<Vec<u64>> = Vec::new();
+    for i in 0..nt {
+        let n = small(get32(&mut r)?, MAX_TABLE as usize)?;
+        let t = &st.tables[i];
+        if t.has_max && n > t.max as usize {
+            return None;
+        }
+        let mut e: Vec<u64> = Vec::new();
+        for _ in 0..n {
+            e.push(get64(&mut r)?);
+        }
+        tables.push(e);
+    }
+    let ne = small(get32(&mut r)?, st.elems.len())?;
+    if ne != st.elems.len() {
+        return None;
+    }
+    let mut elems: Vec<Vec<u64>> = Vec::new();
+    for _ in 0..ne {
+        let n = small(get32(&mut r)?, MAX_TABLE as usize)?;
+        let mut e: Vec<u64> = Vec::new();
+        for _ in 0..n {
+            e.push(get64(&mut r)?);
+        }
+        elems.push(e);
+    }
+    let nd = small(get32(&mut r)?, st.datas.len())?;
+    if nd != st.datas.len() {
+        return None;
+    }
+    let mut datas: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..nd {
+        let n = small(get32(&mut r)?, MAX_PAGES as usize * PAGE)?;
+        if r.at > r.b.len() || n > r.b.len() - r.at {
+            return None;
+        }
+        datas.push(r.b[r.at..r.at + n].to_vec());
+        r.at += n;
+    }
+    let fv = get32(&mut r)?;
+    if fv >= live.store.funcs.len() as u64 || fv > 0xffff_ffff {
+        return None;
+    }
+    let func = fv as u32;
+    let pc = small(get64(&mut r)?, 0xffff_ffff)?;
+    let fp = small(get64(&mut r)?, STACK)?;
+    let base = small(get64(&mut r)?, STACK)?;
+    let sp = small(get64(&mut r)?, STACK)?;
+    let nf = small(get32(&mut r)?, MAX_FRAMES)?;
+    let mut frames: Vec<Frame> = Vec::new();
+    for _ in 0..nf {
+        let gv = get32(&mut r)?;
+        if gv >= live.store.funcs.len() as u64 || gv > 0xffff_ffff {
+            return None;
+        }
+        let f = gv as u32;
+        let p = small(get64(&mut r)?, 0xffff_ffff)?;
+        let ffp = small(get64(&mut r)?, STACK)?;
+        let fb = small(get64(&mut r)?, STACK)?;
+        frames.push(Frame { func: f, pc: p, fp: ffp, base: fb });
+    }
+    let mut stack: Vec<u64> = Vec::new();
+    for _ in 0..sp {
+        stack.push(get64(&mut r)?);
+    }
+    if r.at != r.b.len() {
+        return None;
+    }
+    if digest(engine, &live.store.funcs, func, frames.as_slice()) != want {
+        return None;
+    }
+    Some(Saved { params, globals, mems, tables, elems, datas, func, pc, fp, base, sp, frames, stack })
+}
+
+/// Puts snapshot `snap` in place in `live`, which was started from `engine` and hasn't run, and
+/// answers its `READY`: then it goes on from there, as if it had run its prelude. Whether it
+/// did; if not, `live` is as it was.
+#[total]
+pub fn restore(live: &mut Live, engine: &[u8], snap: &[u8]) -> bool {
+    let Some(s) = read(engine, snap, live) else {
+        return false
+    };
+    let st = &mut live.store.state;
+    if s.globals.len() != st.globals.len() || s.mems.len() != st.mems.len() || s.tables.len() != st.tables.len()
+        || s.elems.len() != st.elems.len() || s.datas.len() != st.datas.len() || s.sp > live.thread.stack.len() {
+        return false;
+    }
+    for i in 0..s.globals.len() {
+        if i < st.globals.len() {
+            st.globals[i].value = s.globals[i];
+        }
+    }
+    // Moved in from the end, each taken off its list.
+    let mut mems = s.mems;
+    for _ in 0..st.mems.len() {
+        if let Some(m) = mems.pop() {
+            let k = mems.len();
+            if k < st.mems.len() {
+                st.mems[k].bytes = m;
+            }
+        }
+    }
+    let mut tables = s.tables;
+    for _ in 0..st.tables.len() {
+        if let Some(e) = tables.pop() {
+            let k = tables.len();
+            if k < st.tables.len() {
+                st.tables[k].elems = e;
+            }
+        }
+    }
+    st.elems = s.elems;
+    st.datas = s.datas;
+    let t = &mut live.thread;
+    for k in 0..s.stack.len() {
+        if k < t.stack.len() {
+            t.stack[k] = s.stack[k];
+        }
+    }
+    t.func = s.func;
+    t.pc = s.pc;
+    t.fp = s.fp;
+    t.base = s.base;
+    t.sp = s.sp;
+    t.frames = s.frames;
+    live.ready = true;
+    live.params = s.params;
+    exec::finish_host(&mut live.thread, s.params, &[0])
+}

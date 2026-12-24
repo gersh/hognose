@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Pages start faster.** The page engine is saved once after its prelude, and each page starts
+  from that save instead of running the prelude again: an empty page starts in 0.04 s instead of
+  0.29 s. The engine may ask nothing about the page before it is ready, so the save is the same
+  for every page. A save of another engine, or a damaged one, is not used, and reading one is
+  proved never to go out of bounds. `jspage --snapshot` makes it, and the installers ship it.
+
 - **A faster WebAssembly interpreter.** Seven common instruction sequences are compiled into one
   instruction each, and the interpreter dispatches on a dense class number (a jump table). On
   QuickJS's benchmarks that is 1.05–1.33× faster. Every spec test, fuzzing against wasmtime and

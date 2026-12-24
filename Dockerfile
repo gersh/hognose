@@ -41,7 +41,9 @@ RUN cd rattle/rattle && ./bootstrap.sh \
 COPY . /src/hognose
 WORKDIR /src/hognose
 # Bazel's cache is dropped in the same step, so the layer stays small.
-RUN bazel build -c opt //browse //gui && cp bazel-bin/browse/browse /browse && cp bazel-bin/gui/gui /gui \
+# The page engine is saved after its prelude (jsdom/src/snapshot.rt), so that pages start faster.
+RUN bazel build -c opt //browse //gui //jspage && cp bazel-bin/browse/browse /browse && cp bazel-bin/gui/gui /gui \
+ && bazel-bin/jspage/jspage --snapshot jsdom/engine/engine.wasm && cp jsdom/engine/engine.wasm.snap /engine.wasm.snap \
  && bazel shutdown && rm -rf /root/.cache/bazel
 
 # The browsers are static binaries, with TLS and the roots they trust compiled in. The page
@@ -50,6 +52,7 @@ FROM --platform=linux/amd64 ubuntu:24.04
 COPY --from=build /browse /usr/local/bin/browse
 COPY --from=build /gui /usr/local/bin/gui
 COPY jsdom/engine/engine.wasm /usr/local/share/hognose/engine.wasm
+COPY --from=build /engine.wasm.snap /usr/local/share/hognose/engine.wasm.snap
 COPY third_party/dejavu /usr/local/share/hognose/fonts
 COPY third_party/freefont/FreeSans.ttf third_party/freefont/FreeSerif.ttf /usr/local/share/hognose/fonts/
 COPY third_party/freefont/LICENSE /usr/local/share/hognose/fonts/LICENSE.freefont

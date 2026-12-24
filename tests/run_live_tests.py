@@ -8,6 +8,7 @@ waits for a command, and `localStorage` is checked to last between runs.
 Usage: run_live_tests.py [BINARY] [ENGINE] [-v]
 """
 import http.server, os, pty, re, select, subprocess, sys, threading, time, urllib.parse
+import snapshot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..')
@@ -334,6 +335,7 @@ def main():
     verbose = "-v" in sys.argv
     binary = args[0] if args else os.path.join(ROOT, "bazel-bin", "browse", "browse")
     engine = args[1] if len(args) > 1 else os.path.join(ROOT, "jsdom", "engine", "engine.wasm")
+    snapshot.make(engine)  # pages start from the engine saved after its prelude
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]

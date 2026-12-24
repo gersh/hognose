@@ -17,7 +17,8 @@ bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm URL       # the l
 
 - **`engine/engine.c`** is a small C program over QuickJS-ng. It declares the import, offers it to
   JavaScript as `__dom`, `__doms` (string answers) and `__doml` (lists of nodes), and runs the page.
-  It runs the prelude, then each script in document order, then `DOMContentLoaded` and `load`.
+  It runs the prelude, says it is `READY`, then runs each script in document order, then
+  `DOMContentLoaded` and `load`.
   Then the page lives. The engine runs the timers that are due, tells the browser when the next
   one is due, and waits, through the `WAIT` call. The browser answers with the time once something
   happens, and the engine takes the events that came meanwhile (clicks, typing, responses). Promise
@@ -74,19 +75,55 @@ The run of a live page is in the proof too. `resume` always returns within its f
 engine does: each host call costs a unit, so a script that keeps calling the browser still pauses.
 `settle` takes at most `MAX_STEPS` steps, and every queue has a limit (1,024 events, 64 requests).
 
-Six planted bugs in `tests/planted_bugs.py` check that the proofs notice:
+A snapshot (below) is read as untrusted bytes: whatever a snapshot file holds, reading and
+restoring it never panics or reads out of bounds, and each count and index in it is checked
+against what it counts (`small` is proved never to return more than its bound). A snapshot that
+fails a check is not used, and the engine starts as it would without one.
+
+Ten planted bugs in `tests/planted_bugs.py` check that the proofs notice:
 - a serializer loop that pushes a child before the first;
 - a subtree copy with no step budget;
 - an attribute split one byte past its end;
 - a host call that costs no fuel;
 - a lookup of a form control's state that reads one past the list;
-- an event code that can overflow for a large node number.
+- an event code that can overflow for a large node number;
+- a page's scripts making one canvas more than the cap, and a canvas with twice the pixels allowed;
+- a snapshot's counts read without their bound, and a memory chunk read past the snapshot's end.
 
-All six are refused.
+All ten are refused.
 
 **Not proved:** that the bindings do what the DOM standard says, or that the document is still a
 tree after a script runs. Every change goes through the standard's own checks, in Rattle (a node
 can't go inside itself, for example). The tests below check that they do their job.
+
+## Starting from a snapshot
+
+Running the prelude is most of what an empty page costs: about 0.3 s on the interpreter. It is
+the same work for every page, so it is done once and saved. Until the prelude says it is
+`READY` (call 49), the engine may ask nothing about the page. Any other call before then stops
+it ("the engine asked about the page before it was ready"), so what it has done by then can't
+depend on the page. `jspage --snapshot engine.wasm` runs the engine to there, with no page, and
+saves it in `engine.wasm.snap`: its memory (the 4 KB pieces that aren't all zero), globals,
+tables, segments, stack and frames. Then a page's engine is restored from that file and answers
+`READY` as if it had run the prelude itself. The page's address and storage come after that, in
+`__bind`, and so does whether `eval` is allowed. The arguments are read afresh, and the start
+time is set then too.
+
+`jspage`, `browse` and `gui` use `ENGINE.snap` when it is beside the engine. The test runners
+make it first (`tests/snapshot.py`), and the installers and the Docker image ship it. A
+snapshot names its engine and the compiled code that its frames run in by a digest. A snapshot
+of another engine, or of another build of the interpreter, is not used, and neither is one that
+is damaged. `jspage` says so on standard error. The digest guards against stale files, not
+forged ones: it is FNV-1a, not a cryptographic hash, and a snapshot is trusted as much as the
+engine file beside it. Even so, it is only data to the interpreter, which checks every access
+in a snapshot as it does in any engine.
+
+It makes an empty page 7× faster to start (0.29 s → 0.04 s), and the page tests 1.5× faster
+(6.4 s → 4.4 s; 7.5 s before the interpreter's tuning, so 1.7× in all).
+`tests/run_page_tests.py` runs three pages both ways and compares what they print. It also
+checks that a snapshot cut short, one with a byte more, one with a memory piece past the
+memory's end, and one of another engine are refused. And it checks that an engine that asks
+about the page before it is ready is stopped (`tests/engines`).
 
 ## Tests
 

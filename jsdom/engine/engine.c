@@ -2,7 +2,10 @@
  *
  *     engine URL NODE:FILE...
  *
- * Runs the DOM prelude (dom.js, compiled in as bytecode), then each script FILE in order (NODE is
+ * Runs the DOM prelude (dom.js, compiled in as bytecode), which asks the browser nothing, and
+ * tells the browser it is READY: the browser may have saved the engine at that point once and
+ * started this run from there, so the arguments are read afresh after it. Then it binds the
+ * prelude to the page at URL, and runs each script FILE in order (NODE is
  * its script element, or -1), then fires DOMContentLoaded and load, then lives: it runs timers and
  * handles the browser's events, waiting for the browser in between. Every DOM operation is one
  * call of the imported function `dom.call`, answered by the browser (jsdom/src/lib.rt), which
@@ -15,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <wasi/api.h>
+
 #include "quickjs.h"
 
 __attribute__((import_module("dom"), import_name("call")))
@@ -24,6 +29,8 @@ int64_t dom_call(int32_t op, int32_t a, int32_t b, int32_t c, const char *ptr, i
 #define TAKE 0
 /* Operation 36 waits for the browser: see main. */
 #define WAIT 36
+/* Operation 49: the prelude has run and nothing yet is the page's. */
+#define READY 49
 
 extern const uint8_t qjsc_dom[];
 extern const uint32_t qjsc_dom_size;
@@ -279,6 +286,21 @@ static int32_t global_int(JSContext *ctx, const char *name)
     return x;
 }
 
+/* The program's arguments, read from WASI now rather than as libc read them at the start. */
+static char **fresh_args(int *argc)
+{
+    __wasi_size_t n, size;
+    char **v, *buf;
+    if (__wasi_args_sizes_get(&n, &size) != 0)
+        return NULL;
+    v = calloc(n + 1, sizeof(char *));
+    buf = malloc(size ? size : 1);
+    if (!v || !buf || __wasi_args_get((uint8_t **)v, (uint8_t *)buf) != 0)
+        return NULL;
+    *argc = (int)n;
+    return v;
+}
+
 int main(int argc, char **argv)
 {
     JSRuntime *rt = JS_NewRuntime();
@@ -297,7 +319,6 @@ int main(int argc, char **argv)
     JS_SetPropertyStr(ctx, g, "__doms", JS_NewCFunction(ctx, js_doms, "__doms", 6));
     JS_SetPropertyStr(ctx, g, "__doml", JS_NewCFunction(ctx, js_doml, "__doml", 6));
     JS_SetPropertyStr(ctx, g, "__print", JS_NewCFunction(ctx, js_print, "__print", 2));
-    JS_SetPropertyStr(ctx, g, "__url", JS_NewString(ctx, argc > 1 ? argv[1] : "about:blank"));
     JS_FreeValue(ctx, g);
 
     fn = JS_ReadObject(ctx, qjsc_dom, qjsc_dom_size, JS_READ_OBJ_BYTECODE);
@@ -311,6 +332,14 @@ int main(int argc, char **argv)
         return 1;
     }
     JS_FreeValue(ctx, r);
+
+    dom_call(READY, 0, 0, 0, "", 0);
+    argv = fresh_args(&argc);
+    if (!argv)
+        return 1;
+    r = global_call(ctx, "__bind", JS_NewString(ctx, argc > 1 ? argv[1] : "about:blank"));
+    JS_FreeValue(ctx, r);
+    drain(rt);
 
     for (i = 2; i < argc; i++) {
         size_t len;

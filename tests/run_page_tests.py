@@ -7,6 +7,10 @@ is served from that URL, with the pages' folder as the server's files. One with 
 starts with that localStorage file (`jspage --storage`), and the file as the page left it is
 printed after.
 
+The engine starts from its snapshot (made first: tests/snapshot.py). Some pages are run again
+without it, and with snapshots that are damaged or of another engine, which are not used: each
+way, what the page prints is the same.
+
     python3 tests/run_page_tests.py [--update]
 
 Some pages use libraries from npm (jQuery, Preact, htm). They are fetched with `npm pack` into
@@ -14,6 +18,7 @@ jsdom/tests/pages/lib the first time. --update rewrites the .expected files; rea
 before committing one.
 """
 import os, shutil, subprocess, sys, tarfile, tempfile, time
+import snapshot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGES = os.path.join(HERE, '..', 'jsdom', 'tests', 'pages')
@@ -42,9 +47,70 @@ def fetch_libs():
                     shutil.copyfileobj(src, out)
 
 
+# Pages run again without the snapshot, which must print the same.
+WITHOUT = ['hello.html', 'live.html', 'todo.html']
+
+
+def other_engine(tmp):
+    """A copy of the engine with a custom section added: the same code, another engine."""
+    path = os.path.join(tmp, 'other.wasm')
+    body = b'\x05other' + b'.'  # a custom section named "other" holding "." 
+    with open(path, 'wb') as f:
+        f.write(open(ENGINE, 'rb').read() + b'\x00' + bytes([len(body)]) + body)
+    return path
+
+
+def snapshot_cases():
+    """Runs a page with the snapshot, without it, and with ones that must not be used."""
+    failures = 0
+    page = os.path.join(PAGES, 'hello.html')
+    plain = subprocess.run([JSPAGE, '--tree', '--no-snapshot', ENGINE, page], capture_output=True)
+    snap = open(ENGINE + '.snap', 'rb').read()
+    note = b"jspage: the snapshot isn't of this engine; it starts without it\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        cases = []
+        e = os.path.join(tmp, 'engine.wasm')
+        shutil.copyfile(ENGINE, e)
+        cases.append(('the snapshot is used', e, snap, b''))
+        cases.append(('a cut-short snapshot is not', e, snap[:len(snap) // 2], note))
+        cases.append(('a snapshot with a byte more is not', e, snap + b'\x00', note))
+        far = bytearray(snap)
+        # The first memory's first chunk is said to be far past the memory's end.
+        at = snap.index(b'hgsnap01') + 8 + 8 + 4
+        n = int.from_bytes(snap[at:at + 4], 'little')
+        at += 4 + 8 * n + 4 + 8 + 4
+        far[at:at + 4] = (0xffffff).to_bytes(4, 'little')
+        cases.append(('a snapshot with a chunk past the memory is not', e, bytes(far), note))
+        cases.append(('a snapshot of another engine is not', other_engine(tmp), snap, note))
+        for what, engine, data, err in cases:
+            with open(engine + '.snap', 'wb') as f:
+                f.write(data)
+            p = subprocess.run([JSPAGE, '--tree', engine, page], capture_output=True)
+            ok = p.stdout == plain.stdout and p.stderr == err and p.returncode == 0
+            failures += not ok
+            print('%s  snapshot: %s' % ('pass' if ok else 'FAIL', what))
+            if not ok:
+                print(p.stderr.decode(errors='replace')[:500])
+    # An engine may ask nothing about the page before it is READY (jsdom/tests/engines).
+    engines = os.path.join(HERE, '..', 'jsdom', 'tests', 'engines')
+    for name, status, err in [('early', 125, b'jspage: the engine trapped: the engine asked about the page before it was ready\n'),
+                              ('ready', 0, b'')]:
+        p = subprocess.run([JSPAGE, '--no-snapshot', os.path.join(engines, name + '.wasm'), page], capture_output=True)
+        ok = p.returncode == status and p.stderr == err
+        failures += not ok
+        print('%s  an engine that %s' % ('pass' if ok else 'FAIL',
+              'asks about the page before READY stops' if status else 'says READY first runs'))
+        if not ok:
+            print(p.returncode, p.stderr.decode(errors='replace')[:300])
+    return failures
+
+
 def main():
     update = '--update' in sys.argv
     fetch_libs()
+    if not snapshot.make(ENGINE):
+        print('FAIL  the engine could not be saved after its prelude (jspage --snapshot)')
+        sys.exit(1)
     failures = 0
     for name in sorted(n for n in os.listdir(PAGES) if n.endswith('.html')):
         start = time.time()
@@ -63,6 +129,12 @@ def main():
             more += ['--storage', os.path.join(tmp, 'storage')]
         p = subprocess.run([JSPAGE, '--tree'] + more + [ENGINE, os.path.join(PAGES, name)], capture_output=True)
         took = time.time() - start
+        if name in WITHOUT and not update and not tmp:
+            q = subprocess.run([JSPAGE, '--tree', '--no-snapshot'] + more + [ENGINE, os.path.join(PAGES, name)],
+                               capture_output=True)
+            if (q.stdout, q.stderr, q.returncode) != (p.stdout, p.stderr, p.returncode):
+                print('FAIL  %s prints otherwise without the snapshot' % name)
+                failures += 1
         got = p.stdout + (b'' if not p.stderr else b'--- stderr\n' + p.stderr)
         if tmp:
             got += b'--- storage\n' + open(os.path.join(tmp, 'storage'), 'rb').read()
@@ -78,6 +150,7 @@ def main():
         failures += not ok
         print('%s  %-16s %.2fs' % ('pass' if ok else 'FAIL', name, took))
     if not update:
+        failures += snapshot_cases()
         print('%d failed' % failures)
     sys.exit(1 if failures else 0)
 

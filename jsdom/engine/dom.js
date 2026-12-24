@@ -15,7 +15,8 @@
   // The engine's own eval and Function, kept from a page whose policy takes them away.
   const realEval = global.eval, RealFunction = Function;
   // The document's URL: where it was loaded from, then where pushState or a fragment moved it.
-  let pageURL = global.__url; delete global.__url;
+  // Set when the engine binds to its page (`__bind`): nothing before that may ask the browser.
+  let pageURL = 'about:blank';
 
   const TYPE = 1, PARENT = 2, CHILDREN = 3, NAME = 4, NS = 5, DATA = 6, SET_DATA = 7,
     ATTR_COUNT = 8, ATTR_NAME = 9, ATTR_VALUE = 10, GET_ATTR = 11, SET_ATTR = 12, REMOVE_ATTR = 13,
@@ -318,8 +319,10 @@
   // Without 'unsafe-eval' in the page's policy, code isn't made from strings: the page's eval,
   // Function and the async and generator function constructors throw, and a timer given a
   // string does nothing.
-  const evalAllowed = dom(POLICY, 0, 1, 0, '') === 1;
-  if (!evalAllowed) {
+  let evalAllowed = true;
+  function lockEval() {
+    evalAllowed = dom(POLICY, 0, 1, 0, '') === 1;
+    if (evalAllowed) return;
     const refuse = () => { throw new EvalError("Refused to make code from a string: the page's Content Security Policy has no 'unsafe-eval'"); };
     const stub = function Function() { refuse(); };
     stub.prototype = RealFunction.prototype;
@@ -2857,7 +2860,8 @@
 
   // ---- The window --------------------------------------------------------------------------
 
-  const t0 = Date.now();
+  // When the page started: set as the engine binds to it.
+  let t0 = Date.now();
   const now = () => Date.now() - t0;
   const performance = { now, timeOrigin: t0, mark() {}, measure() {}, getEntriesByName() { return []; }, getEntriesByType() { return []; } };
 
@@ -2890,7 +2894,7 @@
 
   // @include storage.js
 
-  const parts = urlParts(pageURL);
+  const parts = urlParts('about:blank');
   const location = {
     get href() { return currentURL(); },
     set href(v) { navigateTo(v); },
@@ -3132,7 +3136,11 @@
     upgrade() {},
   };
 
-  const document = wrap(0);
+  // Node 0 is the page's document: made here without asking the browser, which can't be asked
+  // until the engine binds to the page.
+  const document = Object.create(HTMLDocument.prototype);
+  priv.set(document, { id: 0 });
+  wrappers[0] = document;
   owners[0] = -1;
 
   // @include input.js
@@ -3362,6 +3370,17 @@
     if (body && body.hasAttribute('onload')) handlerFor(global, 'load');
     dispatch(global, new Event('load'));
   }
+  // Binds the engine to its page. Everything above defines things and asks the browser nothing,
+  // so the engine can be saved in that state once and started from it for every page.
+  global.__bind = (url) => {
+    delete global.__bind;
+    t0 = Date.now();
+    performance.timeOrigin = t0;
+    setURL(url);
+    entries[0].url = url;
+    bindStorage();
+    lockEval();
+  };
   global.__timer = runTimer;
   global.__due = dueTime;
   global.__wake = (t) => { if (t > clock) clock = t; };

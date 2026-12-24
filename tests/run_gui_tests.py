@@ -12,6 +12,7 @@ damage the server finds and the copies it sends are checked on every step. With 
 step's frame is saved as a PNG.
 """
 import argparse, http.server, os, struct, subprocess, sys, threading, time, urllib.parse, zlib
+import snapshot
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rfb
@@ -800,6 +801,7 @@ def case_go_while_loading(base):
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith('case_')]
 
 def main():
+    snapshot.make(ENGINE)  # pages start from the engine saved after its prelude
     global SHOW
     ap = argparse.ArgumentParser()
     ap.add_argument('--show')

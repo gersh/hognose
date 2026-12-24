@@ -25,6 +25,7 @@ of this run as the new baselines (after a fix makes them better). --show saves e
 renderings side by side (ours on the left).
 """
 import argparse, json, os, re, shutil, subprocess, sys, tempfile, time
+import snapshot as engine_snapshot
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tests'))
@@ -182,6 +183,7 @@ def gui_score(site, show):
 
 
 def main():
+    engine_snapshot.make(os.path.join(ROOT, 'jsdom/engine/engine.wasm'))  # pages start from the engine saved after its prelude
     ap = argparse.ArgumentParser()
     ap.add_argument('--refresh', action='store_true')
     ap.add_argument('--gui', action='store_true')
