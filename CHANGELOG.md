@@ -16,7 +16,7 @@ new; the README has what is verified and how it is tested.
 - **Selection.** `getSelection()` gives the document's selection (it used to be `null`). It holds
   one live range with a direction, and has `setBaseAndExtent`, `extend`, `collapse`,
   `selectAllChildren`, `containsNode`, `deleteFromDocument` and the rest. A range can now start or
-  end in an `Attr`.
+  end in an `Attr`. WPT `dom/ranges` goes from nearly nothing to 42.5% (3,504 of 8,239).
 
 - **Mutation observers.** A node removed from an observed subtree stays observed until the
   observer is next notified (transient registered observers), `replaceChild` and `outerHTML`

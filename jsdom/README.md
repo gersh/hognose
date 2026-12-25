@@ -178,6 +178,21 @@ Where the remaining failures are:
   adding one.
 - Smaller gaps: `TouchEvent`, Shadow DOM, and the named properties of `HTMLCollection`.
 
+**WPT `dom/ranges`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/ranges` runs its 53
+files. Before `Range` was the standard's live range, nearly every file that reported got 0. With
+live ranges and `Selection`, **3,504 of 8,239 subtests pass (42.5%)**, and 26 files pass completely.
+That includes every `Range-mutations` file that finishes, `selectNode`, `collapse`, `cloneRange`,
+`commonAncestorContainer`, `attribute-nodes` and `StaticRange-constructor`. Where the rest are:
+
+- **Frames' own scripts** (4,672 subtests): `insertNode`, `surroundContents`, `cloneContents`,
+  `extractContents` and `deleteContents` set up their cases in a frame by calling functions its
+  scripts define, and frames here load their document but do not run its scripts.
+- **Shadow DOM** (63 subtests in 12 files).
+- **Too slow** (6 files that never finish, so they count for nothing): `compareBoundaryPoints`,
+  `comparePoint`, `intersectsNode`, `isPointInRange` and `mutations-dataChange` compare every pair
+  of a long list of points, and `Range-set` runs out of fuel. `mutations-replaceData` needs
+  nearly the whole ten minutes.
+
 **WPT `dom/events`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/events` runs the 101 files
 the same way. The baseline, before any work on events, was 345 of 679 subtests (50.8%), with 44
 files passing completely. Now **572 of 679 pass (84.2%)**, and 52 files pass completely. What
