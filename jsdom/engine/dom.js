@@ -34,7 +34,8 @@
   const NAMESPACES = [HTML_NS, SVG_NS, MATHML_NS];
 
   let version = 0;
-  const changed = () => { version++; };
+  // A change to the tree; `n` is the node whose children or attributes changed, for slots.
+  const changed = (n) => { version++; if (hostOf.size && n !== undefined) slotsChanged(n); };
 
   // Processing instructions are comment nodes to the browser, and CDATA sections text nodes;
   // these say which.
@@ -104,6 +105,7 @@
   // ---- Wrappers ----------------------------------------------------------------------------
 
   const wrappers = [];
+  const hostOf = new Map(), shadowOf = new Map(); // a shadow root's host, and a host's shadow root
   const owners = [];        // owners[n]: the document node that made node n, where it isn't its tree's
   const priv = new WeakMap();  // wrapper -> per-node JS state (listeners, caches)
 
@@ -307,6 +309,8 @@
   // Inserts node `node` into `parent` before `before` (-1 for at the end), as the DOM's
   // "pre-insert": the browser checks that the result is still a valid tree.
   function insert(parent, node, before, quiet) {
+    // A host into its own shadow tree (the browser sees only each tree's parents).
+    if (hostOf.size && shadowIncludingAncestor(node, parent)) fail('HierarchyRequestError');
     const isFrag = typeOf(node) === 11;
     const moved = isFrag ? kids(node).slice() : [node];
     const oldParent = isFrag ? -1 : parentOf(node);
@@ -336,7 +340,7 @@
     if (r === -3) fail('HierarchyRequestError', "This node can't go there");
     if (r === -8) fail('NotFoundError', 'The reference node is not a child of this node');
     if (r < 0) fail('HierarchyRequestError');
-    changed();
+    changed(parent);
     const doc = ownerOf(parent) < 0 ? parent : ownerOf(parent);
     for (const m of moved) owners[m] = doc;
     if (isFrag && observers.length && moved.length) {
@@ -363,7 +367,7 @@
     const doc = ownerOf(node);
     transient(node, p);
     dom(REMOVE, node);
-    changed();
+    changed(p);
     owners[node] = doc;
   }
   // Whether the page's Content Security Policy lets inline code run: with `nonce`, a script
@@ -577,7 +581,7 @@
     get cancelBubble() { return state(this).stop; }
     set cancelBubble(v) { if (v) state(this).stop = true; }
     get timeStamp() { return state(this).time; }
-    composedPath() { const s = state(this); return s.dispatching ? s.path.slice() : []; }
+    composedPath() { const s = state(this); return s.dispatching ? composedPathOf(s) : []; }
     stopPropagation() { state(this).stop = true; }
     stopImmediatePropagation() { const s = state(this); s.stop = true; s.stopNow = true; }
     preventDefault() { const s = state(this); if (s.cancelable && !s.passive) s.canceled = true; }
@@ -854,27 +858,37 @@
     const es = state(event);
     es.dispatching = true;
     es.target = target;
-    const path = [];
     // A click's activation target (DOM §2.9): the target, or the nearest in its path with an
     // activation behavior, if it bubbles.
     const activating = event instanceof MouseEvent && es.type === 'click';
     let activation = null;
-    for (let t = target; t; t = eventParent(t, event)) {
-      path.push(t);
+    const structs = eventPath(target, event), path = structs.map((x) => x.item);
+    for (const t of path) {
       if (activating && !activation && (t === target || es.bubbles) && hasActivation(t)) activation = t;
     }
-    es.path = path;
+    es.path = path; es.structs = structs;
+    const related = es.related;
     const undo = activation ? preActivate(activation) : null;
-    es.phase = 1;
-    for (let i = path.length - 1; i > 0 && !es.stop; i--) invoke(path[i], event, 'capture');
-    if (!es.stop) { es.phase = 2; invoke(path[0], event, 'capture'); }
-    if (!es.stop) { es.phase = 2; invoke(path[0], event, 'bubble'); }
-    if (es.bubbles) {
-      es.phase = 3;
-      for (let i = 1; i < path.length && !es.stop; i++) invoke(path[i], event, 'bubble');
+    // Each struct's target (its own, or the nearest before it that has one) and related target.
+    const at = (i) => { let j = i; while (structs[j].target === null) j--; es.target = structs[j].target; es.related = structs[i].related; };
+    for (let i = path.length - 1; i >= 0 && !es.stop; i--) {
+      at(i); es.phase = structs[i].target !== null ? 2 : 1; invoke(path[i], event, 'capture');
     }
+    for (let i = 0; i < path.length && !es.stop; i++) {
+      at(i);
+      if (structs[i].target !== null) es.phase = 2;
+      else if (!es.bubbles) continue;
+      else es.phase = 3;
+      invoke(path[i], event, 'bubble');
+    }
+    // The last struct with a target of its own; a target or related target of it in a shadow
+    // tree is hidden afterwards ("clearTargets").
+    const last = structs.filter((x) => x.target !== null).pop();
+    const hidden = (x) => x instanceof Node && inShadowTree(id(x));
+    if (last) { es.target = last.target; es.related = last.related; } else es.related = related;
+    if (last && (hidden(last.target) || hidden(last.related))) { es.target = null; es.related = null; }
     es.phase = 0; es.currentTarget = null; es.dispatching = false; es.stop = false; es.stopNow = false;
-    es.path = [];
+    es.path = []; es.structs = [];
     if (activation) {
       if (es.canceled) { if (undo) undo(); } else activationBehavior(activation, event, target);
     }
@@ -1093,9 +1107,10 @@
       return '';
     }
     get baseURI() { return document.URL; }
-    get isConnected() { return rootOf(id(this)) === 0; }
+    get isConnected() { return composedRootOf(id(this)) === 0; }
     get ownerDocument() { return wrap(ownerOf(id(this))); }
-    getRootNode() { return wrap(rootOf(id(this))); }
+    getRootNode(options) { return wrap(options && options.composed ? composedRootOf(id(this)) : rootOf(id(this))); }
+    get assignedSlot() { return assignedSlotOf(this); }
     get parentNode() { return wrap(parentOf(id(this))); }
     get parentElement() { const p = parentOf(id(this)); return p >= 0 && isElement(p) ? wrap(p) : null; }
     hasChildNodes() { return kids(id(this)).length > 0; }
@@ -1154,7 +1169,7 @@
       const p = id(this), nn = nodeId(node, 'node'), c = nodeId(child, 'child');
       const pt = typeOf(p);
       if (pt !== 1 && pt !== 9 && pt !== 11) fail('HierarchyRequestError');
-      if (inclusiveAncestor(nn, p)) fail('HierarchyRequestError');
+      if (shadowIncludingAncestor(nn, p)) fail('HierarchyRequestError');
       if (parentOf(c) !== p) fail('NotFoundError', 'The node to replace is not a child of this node');
       const nt = typeOf(nn);
       if (nt === 9 || (nt === 10 && pt !== 9) || ((nt === 3 || nt === 4) && pt === 9)) fail('HierarchyRequestError');
@@ -1173,7 +1188,7 @@
       if (removedNodes.length) {
         transient(c, p);
         dom(REMOVE, c);
-        changed();
+        changed(p);
         owners[c] = doc;
       }
       try { insert(p, nn, ref, true); } catch (e) { if (removedNodes.length) { dom(INSERT, p, c, ref); changed(); } throw e; }
@@ -1187,6 +1202,7 @@
       if (c < 0) fail('NotSupportedError', "This node can't be cloned");
       owners[c] = typeOf(n) === 9 ? -1 : ownerOf(n);
       copyMarks(n, c, deep);
+      if (shadowOf.size) cloneShadows(n, c, deep);
       return wrap(c);
     }
     normalize() {
@@ -1329,17 +1345,17 @@
       // Check first, so that a refused node leaves the children as they were.
       const t = typeOf(node);
       if (t === 9 || (t === 10 && typeOf(n) !== 9)) fail('HierarchyRequestError');
-      if (inclusiveAncestor(node, n)) fail('HierarchyRequestError');
+      if (shadowIncludingAncestor(node, n)) fail('HierarchyRequestError');
     }
     const doc = ownerOf(n) < 0 ? n : ownerOf(n);
     for (const k of removed) { transient(k, n); dom(REMOVE, k); owners[k] = doc; }
-    changed();
+    changed(n);
     if (node >= 0 && typeOf(node) === 11) for (const m of added) rangesRemove(m, node);
     if (node >= 0) {
       const obs = observers.length;
       const r = dom(INSERT, n, node, -1);
       if (r < 0) fail('HierarchyRequestError');
-      changed();
+      changed(n);
       for (const m of added) owners[m] = doc;
       if (obs && typeOf(node) === 11 && added.length) record('childList', node, { removedNodes: makeStatic(added) });
     }
@@ -1703,7 +1719,7 @@
     const old = doms(GET_ATTR, n, 0, 0, name);
     const r = dom(SET_ATTR, n, 0, 0, name, value);
     if (r < 0) fail('InvalidStateError');
-    changed();
+    changed(n);
     record('attributes', n, { attributeName: attrLocal(n, name), attributeNamespace: attrNSOf(n, name), oldValue: old });
     attributeChanged(n, name, attrNSOf(n, name));
   }
@@ -1714,7 +1730,7 @@
     dom(REMOVE_ATTR, n, 0, 0, name);
     const m = attrNS.get(n);
     if (m) m.delete(name);
-    changed();
+    changed(n);
     record('attributes', n, { attributeName: local, attributeNamespace: ns, oldValue: old });
     attributeChanged(n, name, ns);
   }
@@ -2026,6 +2042,8 @@
       const name = a.name; a.value; removeAttribute(id(this), name); detachAttr(id(this), name);
       return a;
     }
+    setHTMLUnsafe(v) { this.innerHTML = v; const n = id(this); declarativeShadow(isTemplate(n) ? dom(CONTENT, n) : n); }
+    getHTML() { return this.innerHTML; }
     get innerHTML() {
       const n = id(this);
       return doms(INNER_HTML, n) || '';
@@ -2091,8 +2109,8 @@
     scrollIntoView() {}
     scrollTo() {}
     scrollBy() {}
-    attachShadow() { fail('NotSupportedError', 'Shadow DOM is not supported'); }
-    get shadowRoot() { return null; }
+    attachShadow(init) { return attachShadowTo(this, init); }
+    get shadowRoot() { const r = shadowOf.get(id(this)); return r !== undefined && shadowState(r).mode === 'open' ? wrap(r) : null; }
   }
   function detachAttrValue(n, name) {
     const s = state(wrap(n));
@@ -2830,6 +2848,7 @@
   // ---- Ranges and traversal (the parts pages use) ------------------------------------------
 
   // @include range.js
+  // @include shadowdom.js
   const SHOW = (n, what) => (what >>> (typeOf(n) - 1)) & 1;
   class TreeWalker {
     constructor(root, what, filter) { this.root = root; this.whatToShow = what >>> 0; this.filter = filter; this.currentNode = root; }
@@ -3394,7 +3413,7 @@
     Document, HTMLDocument, XMLDocument, DocumentType, DocumentFragment, Attr, NamedNodeMap, NodeList,
     HTMLCollection, DOMTokenList, CSSStyleDeclaration, DOMException, DOMRect, DOMParser, XMLSerializer,
     Event, CustomEvent, UIEvent, FocusEvent, MouseEvent, WheelEvent, PointerEvent, SubmitEvent, KeyboardEvent, InputEvent, ErrorEvent, PopStateEvent,
-    HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent, MessageChannel, MessagePort, FileReader,
+    HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent, MessageChannel, MessagePort, FileReader, ShadowRoot,
     StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, AbstractRange, StaticRange, Selection, TreeWalker,
     NodeIterator, NodeFilter, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     XMLHttpRequest, IntersectionObserver, ResizeObserver, Window: function Window() { throw new TypeError('Illegal constructor'); },
@@ -3611,6 +3630,7 @@
     performance.timeOrigin = t0;
     setURL(url);
     entries[0].url = url;
+    declarativeShadow(0);
     bindStorage();
     lockEval();
   };

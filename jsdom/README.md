@@ -143,6 +143,7 @@ and aren't checked in.
 | `messaging.html` | `postMessage` to the window (and not to another origin); a `MessageChannel`; a port transferred and used on the other side; `DataCloneError`, `SyntaxError` and the port's illegal constructor | 0.1 s |
 | `filereader.html`, `textdecoder.html` | `FileReader` as text, `ArrayBuffer` and data URL, a second read refused, `abort()`; `TextDecoder` labels, byte order marks, windows-1252, UTF-16, `fatal` and streaming | 0.1 s |
 | `microtasks.html` | promise jobs run after each listener of an event the browser fires, but not between the listeners of a script's `click()` | 0.1 s |
+| `shadowdom.html`, `shadowdecl.html` | `attachShadow` and its errors; slot assignment and `assignedSlot`; an event's path and targets through a slot, a shadow root and its host; a non-composed event stopping at its root; `composedPath()` outside a closed root; `getRootNode({composed})`; `slotchange` in a microtask; declarative shadow roots, `clonable`, `setHTMLUnsafe` | 0.2 s |
 | `ranges.html`, `selection.html` | live ranges through data changes, `splitText`, removal and `normalize`; extract, clone, delete, `insertNode`, `surroundContents`; `StaticRange`; the selection's direction, `extend`, `containsNode`, `deleteFromDocument`; a range in an `Attr` | 0.2 s |
 | `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
 | `history.html` | `pushState` and `replaceState` (with `location` following), a fragment entry, the origin and clone checks, `back` and `forward` with `popstate` and `hashchange`, `structuredClone` with cycles | 0.2 s |
@@ -157,7 +158,7 @@ All eleven match. `browse --js` lays out the todo and Preact pages as their scri
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
 `.svg` and `.xml` test files themselves are skipped: the runner loads test files as HTML):
 
-- **13,714 of 13,932 subtests pass (98.4%)**, and 154 files pass completely. (It was 13,594 before a real `Range` and transient mutation observers, 13,535 before the attribute and namespace fixes, 13,490 before `:enabled` and `:disabled`, 12,649 before processing instructions in HTML and their attributes, 11,623 of
+- **13,727 of 13,932 subtests pass (98.5%)**, and 160 files pass completely. (It was 13,714 before Shadow DOM, 13,594 before a real `Range` and transient mutation observers, 13,535 before the attribute and namespace fixes, 13,490 before `:enabled` and `:disabled`, 12,649 before processing instructions in HTML and their attributes, 11,623 of
   13,937 before the XML parser, attribute namespaces and the selector additions, and 7,883 of
   10,627 before frames loaded their documents.)
 - 233 files report normally. 3 more report a harness timeout, and 1 a harness error.
@@ -181,12 +182,12 @@ Where the remaining failures are:
   `Element-setAttribute`/`removeAttribute`): the browser's tree keys an element's attributes by
   qualified name, so `setAttributeNS` with a second namespace replaces the first rather than
   adding one.
-- Smaller gaps: `TouchEvent`, Shadow DOM, and the named properties of `HTMLCollection`.
+- Smaller gaps: `TouchEvent` and the named properties of `HTMLCollection`.
 
 **WPT `dom/ranges`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/ranges` runs its 53
 files. Before `Range` was the standard's live range, nearly every file that reported got 0. With
-live ranges, `Selection` and frames that run their own scripts, **3,997 of the 4,060 subtests that
-report pass (98.4%)**, and 28 files pass completely. That includes every `Range-mutations` file that
+live ranges, `Selection`, frames that run their own scripts and Shadow DOM, **4,114 of the 4,135
+subtests that report pass (99.5%)** (3,997 of 4,060 before Shadow DOM), and 36 files pass completely. That includes every `Range-mutations` file that
 finishes, `cloneContents`, `extractContents`, `deleteContents`, `selectNode`, `collapse`,
 `cloneRange`, `commonAncestorContainer`, `attribute-nodes` and `StaticRange-constructor`.
 
@@ -195,7 +196,6 @@ The denominator is smaller than the 8,239 reported before frames ran scripts: `i
 `extractContents` and `deleteContents` were counted twice. Now those two files get past setup but
 do not finish, so they report nothing. Where the rest are:
 
-- **Shadow DOM** (63 subtests in 12 files).
 - **Too slow** (8 files that never finish in ten minutes, so they count for nothing):
   `compareBoundaryPoints`, `comparePoint`, `intersectsNode`, `isPointInRange` and
   `mutations-dataChange` compare every pair of a long list of points; `insertNode` and
@@ -204,7 +204,7 @@ do not finish, so they report nothing. Where the rest are:
 
 **WPT `dom/events`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/events` runs the 101 files
 the same way. The baseline, before any work on events, was 345 of 679 subtests (50.8%), with 44
-files passing completely. Now **578 of 679 pass (85.1%)**, and 52 files pass completely. What
+files passing completely. Now **588 of 687 pass (85.6%)**; 578 of 679 before Shadow DOM. What
 changed:
 
 - **Activation behavior** (DOM §2.9) is part of dispatch: a click, from `click()`, from
@@ -223,7 +223,7 @@ changed:
   `keyCode` and `charCode`; event constructors take `null` as their dictionary.
 
 What still fails: frames that are not fully active (a removed frame's window keeps working), the
-CSS animation and transition events (there are no animations), Shadow DOM, and a click on a
+CSS animation and transition events (there are no animations), and a click on a
 submit button in a form nested inside another form's button.
 
 **WPT `fetch/api`.** The `headers`, `request`, `response`, `body`, `basic` and `abort` folders of
@@ -255,6 +255,22 @@ an item is hidden by a property of the same name on `Storage.prototype`. Past th
 `setItem` throws a `QuotaExceededError`. WPT `webstorage`: 622 of 1,293 subtests (48.1%) before,
 **1,259 of 1,297** (97.1%) now. The rest need a second window or a frame on the same origin (`storage` events,
 `window.open`) or a `BroadcastChannel`.
+
+**Shadow DOM.** `engine/shadowdom.js` has `attachShadow` (open and closed, `named` and `manual`
+slot assignment, `clonable`, `delegatesFocus`, `serializable`), `ShadowRoot` and the slot
+element's `assignedNodes`, `assignedElements` and `assign`. A shadow root is a document fragment
+in the browser's tree, linked to its host by the prelude, so the browser knows nothing about it:
+the tree it lays out is the light tree, without the shadow trees. Events follow DOM §2.9 across
+the boundaries: the path goes through slots and hosts, targets and related targets are
+retargeted, an event that isn't `composed` stops at its shadow root, and `composedPath()` hides
+what is inside closed trees. Slots' assigned nodes are worked out after each change to the tree
+they could depend on, and a slot whose list changed gets `slotchange` in a microtask.
+`<template shadowrootmode>` becomes a declarative shadow root when the page is bound (after its
+parse, not during it) and in `setHTMLUnsafe`. WPT `shadow-dom`: 298 of 775 subtests passed
+before, **642 of 793 now**. Most of what fails needs layout (`elementFromPoint`, `offsetParent`
+across shadow boundaries, `caretPositionFromPoint`), test-driver input, focus navigation, or
+custom element upgrades. Selectors do not cross shadow boundaries (`:host`, `::slotted` and
+`::part` are not supported), and no style applies inside a shadow tree.
 
 **Messaging, files and text.** `engine/messaging.js` has `window.postMessage` (a task firing a
 trusted `message` at the window, dropped unless the target origin is `*`, `/` or the page's) and
@@ -469,7 +485,7 @@ URL pushed is not shown as the page's address.
   and the rest, DOM §4.13) are parsed from the data as xml-stylesheet's rules say, in `pi.js`.
   **CDATA sections** are text nodes in the browser's tree, which the prelude marks; serializing
   writes them back as text.
-- No Shadow DOM, no custom element upgrades, no module scripts, and no `document.write` while the
+- Shadow trees are not laid out or styled (see **Shadow DOM**); no custom element upgrades, no module scripts, and no `document.write` while the
   page is parsing (it appends instead).
 - **Attribute namespaces**: the browser's tree keeps only an attribute's qualified name, so the
   prelude keeps the namespace and prefix of those that have one (from `setAttributeNS`,

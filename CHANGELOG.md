@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Shadow DOM** for scripts: `attachShadow`, `ShadowRoot`, slots and their assignment (named
+  and manual), `slotchange`, events retargeted across shadow boundaries with `composedPath()`,
+  declarative shadow roots and `clonable`. Shadow trees are not laid out or styled yet. WPT
+  `shadow-dom`: 298 of 775 subtests before, 642 of 793 now.
+
 - **Messaging.** `window.postMessage` delivers a `message` event (it used to do nothing), and
   `MessageChannel` and `MessagePort` are new, with ports transferred along with a message.
   `structuredClone` takes a transfer list. WPT `webmessaging`: 10 of 36 subtests before, 32 of
