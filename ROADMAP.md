@@ -221,7 +221,7 @@ fast.
 **Done when** WPT `dom/nodes` passes 90%, and the same suites in `dom/events` and `fetch` have a
 runner and a baseline.
 
-*Status:* the measures are met: `dom/nodes` 97.2%; `dom/events` 50.8% at its baseline, now
+*Status:* the measures are met: `dom/nodes` 97.6%; `dom/events` 50.8% at its baseline, now
 84.2%; `fetch/api` 21.2% at its baseline, now 67.8%. Clicks follow activation behavior, and the
 Fetch API's objects follow the standard, the History API works within a page, keys typed in the
 window fire key and input events with focus following clicks, and `localStorage` lasts (the

@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Mutation observers.** A node removed from an observed subtree stays observed until the
+  observer is next notified (transient registered observers), `replaceChild` and `outerHTML`
+  queue the records the standard says, in its order.
+
 - **Attributes and namespaces.** `setAttributeNode` binds the given `Attr` and returns the one
   it replaced (or throws `InUseAttributeError`), `element.attributes` has its indices and names
   as own properties, `lookupNamespaceURI` follows the standard's "locate a namespace",

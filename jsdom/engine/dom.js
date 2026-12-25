@@ -210,12 +210,22 @@
       if (o.characterDataOldValue && !o.characterData) throw new TypeError('characterDataOldValue needs characterData');
       const s = state(this);
       const t = s.targets.find((x) => x.n === n);
-      if (t) t.o = o; else s.targets.push({ n, o });
+      if (t) {
+        t.o = o;
+        // Its transient registrations go, and those made from them.
+        const gone = new Set([t]);
+        let changedSet = true;
+        while (changedSet && s.transients) {
+          changedSet = false;
+          for (const x of s.transients) if (!gone.has(x) && gone.has(x.source)) { gone.add(x); changedSet = true; }
+        }
+        if (s.transients) s.transients = s.transients.filter((x) => !gone.has(x));
+      } else s.targets.push({ n, o });
       if (!observers.includes(this)) observers.push(this);
     }
     disconnect() {
       const s = state(this);
-      s.targets = []; s.records = [];
+      s.targets = []; s.records = []; s.transients = [];
       const i = observers.indexOf(this);
       if (i >= 0) observers.splice(i, 1);
     }
@@ -230,6 +240,8 @@
     for (const mo of observers.slice()) {
       const s = state(mo);
       const records = s.records; s.records = [];
+      // An observer notified loses its transient registrations (DOM §4.3.2).
+      if (records.length || s.pending) { s.pending = false; s.transients = []; }
       if (records.length) {
         try { s.callback.call(mo, records, mo); } catch (e) { reportError(e); }
       }
@@ -243,7 +255,7 @@
     for (const mo of observers) {
       const s = state(mo);
       let interested = null, oldValue = false;
-      for (const t of s.targets) {
+      for (const t of s.transients && s.transients.length ? s.targets.concat(s.transients) : s.targets) {
         const k = path.indexOf(t.n);
         if (k < 0 || (k > 0 && !t.o.subtree)) continue;
         const o = t.o;
@@ -269,6 +281,24 @@
     }
   }
 
+  // The removing steps' transient registered observers (DOM §4.2.3): an observer of the subtree
+  // `node` is leaving keeps observing it until it is next notified.
+  function transient(node, parent) {
+    if (!observers.length) return;
+    const path = [];
+    for (let a = parent; a >= 0; a = parentOf(a)) path.push(a);
+    for (const mo of observers) {
+      const s = state(mo);
+      const regs = s.transients && s.transients.length ? s.targets.concat(s.transients) : s.targets;
+      for (const t of regs) {
+        if (!t.o.subtree || !path.includes(t.n)) continue;
+        (s.transients = s.transients || []).push({ n: node, o: t.o, source: t });
+        s.pending = true;
+        if (!observersQueued) { observersQueued = true; queueMicrotask(notify); }
+      }
+    }
+  }
+
   // ---- Changing the tree --------------------------------------------------------------------
 
   // Inserts node `node` into `parent` before `before` (-1 for at the end), as the DOM's
@@ -291,6 +321,7 @@
       prevSib = at > 0 ? pk[at - 1] : -1;
       if (prevSib === node) prevSib = at > 1 ? pk[at - 2] : -1;
     }
+    if (oldParent >= 0 && observers.length) transient(node, oldParent);
     const r = dom(INSERT, parent, node, before);
     if (r === -3) fail('HierarchyRequestError', "This node can't go there");
     if (r === -8) fail('NotFoundError', 'The reference node is not a child of this node');
@@ -320,6 +351,7 @@
       });
     }
     const doc = ownerOf(node);
+    transient(node, p);
     dom(REMOVE, node);
     changed();
     owners[node] = doc;
@@ -1115,12 +1147,19 @@
       let prev = i > 0 ? k[i - 1] : -1;
       if (prev === nn) { const j = k.indexOf(nn); prev = j > 0 ? k[j - 1] : -1; }
       const added = nt === 11 ? kids(nn).slice() : [nn];
+      // DOM §4.2.3 "replace": the node leaves its old place first (a record of its own), then
+      // the child goes, without one.
+      if (nt !== 11 && parentOf(nn) >= 0) remove(nn);
+      const removedNodes = parentOf(c) === p ? [c] : [];
       const doc = ownerOf(c);
-      dom(REMOVE, c);
-      changed();
-      owners[c] = doc;
-      try { insert(p, nn, ref, true); } catch (e) { dom(INSERT, p, c, ref); changed(); throw e; }
-      record('childList', p, { addedNodes: makeStatic(added), removedNodes: makeStatic([c]), previousSibling: wrap(prev), nextSibling: wrap(ref) });
+      if (removedNodes.length) {
+        transient(c, p);
+        dom(REMOVE, c);
+        changed();
+        owners[c] = doc;
+      }
+      try { insert(p, nn, ref, true); } catch (e) { if (removedNodes.length) { dom(INSERT, p, c, ref); changed(); } throw e; }
+      record('childList', p, { addedNodes: makeStatic(added), removedNodes: makeStatic(removedNodes), previousSibling: wrap(prev), nextSibling: wrap(ref) });
       return child;
     }
     cloneNode(deep = false) {
@@ -1269,7 +1308,7 @@
       if (inclusiveAncestor(node, n)) fail('HierarchyRequestError');
     }
     const doc = ownerOf(n) < 0 ? n : ownerOf(n);
-    for (const k of removed) { dom(REMOVE, k); owners[k] = doc; }
+    for (const k of removed) { transient(k, n); dom(REMOVE, k); owners[k] = doc; }
     changed();
     if (node >= 0) {
       const obs = observers.length;
@@ -1979,8 +2018,8 @@
       const ctx = typeOf(p) === 11 ? dom(CREATE_ELEMENT, 0, 0, 0, 'body') : p;
       const f = dom(PARSE_FRAGMENT, ctx, 0, 0, String(v));
       owners[f] = docFor(n);
-      insert(p, f, n);
-      remove(n);
+      // "Replace this with fragment within this's parent": one record.
+      wrap(p).replaceChild(wrap(f), this);
     }
     insertAdjacentHTML(where, html) {
       const n = id(this);
