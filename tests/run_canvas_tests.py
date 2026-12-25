@@ -182,6 +182,9 @@ MEASURE = [
     ('20px', 'serif', 'Café ñ Ωμέγα'), ('13px', 'sans', ''),
 ]
 
+# Cases whose drawing is also checked as a PNG file.
+FILES = [i for i, (n, _) in enumerate(CASES) if n in ('shadow, big blur, half alpha', 'shadow of an image, transformed', 'linear gradient')]
+
 SCRIPT = """
 const out = {};
 const c = document.createElement('canvas'); c.width = %d; c.height = %d;
@@ -190,6 +193,8 @@ const draw = (code) => { c.width = c.width; const x = c.getContext('2d');
   const d = x.getImageData(0, 0, c.width, c.height).data; let s = '';
   for (let i = 0; i < d.length; i++) s += (d[i] < 16 ? '0' : '') + d[i].toString(16); return s; };
 out.cases = CASES.map(([n, code]) => draw(code));
+// A few drawings again, as PNG files (toDataURL), to decode and compare with their pixels.
+out.files = FILES.map((k) => { draw(CASES[k][1]); return c.toDataURL(); });
 const x = c.getContext('2d');
 out.measure = MEASURE.map(([f, fam, t]) => { x.font = f + ' ' + F[fam]; const m = x.measureText(t);
   return [m.width, m.actualBoundingBoxLeft, m.actualBoundingBoxRight, m.actualBoundingBoxAscent,
@@ -214,9 +219,9 @@ def picture():
 
 def ours():
     page = ("<script>const F = {sans: 'sans-serif', serif: 'serif', mono: 'monospace'};\n"
-            "const CASES = %s, MEASURE = %s;\nconst IMG = new Image(); IMG.onload = () => {\n%s\n"
+            "const CASES = %s, MEASURE = %s, FILES = %s;\nconst IMG = new Image(); IMG.onload = () => {\n%s\n"
             "console.log('RESULT ' + JSON.stringify(out)); }; IMG.src = 'pic.png';</script>"
-            % (json.dumps(CASES), json.dumps(MEASURE), SCRIPT))
+            % (json.dumps(CASES), json.dumps(MEASURE), json.dumps(FILES), SCRIPT))
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'text.html')
         open(path, 'w').write(page)
@@ -245,15 +250,15 @@ const { chromium } = require('playwright');
   const b = await chromium.launch(); const p = await b.newPage();
   await p.goto('file://' + process.argv[2]);
   await p.evaluate(() => document.fonts.ready);
-  const r = await p.evaluate(async (args) => { const [CASES, MEASURE, PIC] = args;
+  const r = await p.evaluate(async (args) => { const [CASES, MEASURE, PIC, FILES] = args;
     const F = {sans: 'HS', serif: 'HR', mono: 'HM'};
     // A data: URL, which doesn't taint the canvas (a file: one would).
     const IMG = new Image(); IMG.src = PIC; await IMG.decode();
     %s
-    return out; }, [%s, %s, %s]);
+    return out; }, [%s, %s, %s, %s]);
   console.log(JSON.stringify(r)); await b.close();
 })();
-""" % (SCRIPT, json.dumps(CASES), json.dumps(MEASURE), json.dumps('data:image/png;base64,' + base64.b64encode(picture()).decode()))
+""" % (SCRIPT, json.dumps(CASES), json.dumps(MEASURE), json.dumps('data:image/png;base64,' + base64.b64encode(picture()).decode()), json.dumps(FILES))
     with tempfile.TemporaryDirectory() as tmp:
         html = os.path.join(tmp, 'faces.html')
         open(html, 'w').write(page)
@@ -263,6 +268,23 @@ const { chromium } = require('playwright');
     if p.returncode:
         raise SystemExit('Chromium failed: ' + p.stderr.decode()[:500])
     return json.loads(p.stdout)
+
+
+def files(result):
+    """Decodes each toDataURL PNG with Pillow: it must give exactly the pixels getImageData gave."""
+    import io
+    from PIL import Image
+    bad = 0
+    for k, url in zip(FILES, result['files']):
+        name, want = CASES[k][0], bytes.fromhex(result['cases'][k])
+        ok = url.startswith('data:image/png;base64,')
+        if ok:
+            im = Image.open(io.BytesIO(base64.b64decode(url.split(',', 1)[1])))
+            im.load()
+            ok = im.mode == 'RGBA' and im.size == (W, H) and im.tobytes() == want
+        bad += not ok
+        print('%s  toDataURL of %-20s (%d bytes of base64)' % ('pass' if ok else 'FAIL', name, len(url)))
+    return bad
 
 
 def premultiplied(px):
@@ -295,6 +317,7 @@ def main():
         if not ok or verbose:
             print('%s  measureText(%r) in %s %s: %s, Chromium %s' % ('pass' if ok else 'FAIL', text, font, fam,
                   [round(v, 2) for v in mine], [round(v, 2) for v in theirs]))
+    failures += files(a)
     print('%d failed' % failures)
     sys.exit(1 if failures else 0)
 

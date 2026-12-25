@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Canvas files.** `toDataURL` and `toBlob` give a PNG of the canvas, which used to be
+  `data:,` and `null`. Pillow and our own decoder read it back exactly. `jspage` now serves
+  `data:` images.
+
 - **Canvas fill rules.** `fill('evenodd')`, `clip('evenodd')` and `isPointInPath(..., 'evenodd')`.
 
 - **Canvas shadows.** `shadowColor`, `shadowBlur` and `shadowOffsetX`/`Y` work for every

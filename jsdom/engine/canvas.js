@@ -206,6 +206,16 @@
     screen: 12, overlay: 13, darken: 14, lighten: 15, 'color-dodge': 16, 'color-burn': 17, 'hard-light': 18,
     difference: 19, exclusion: 20,
     hue: 21, saturation: 22, color: 23, luminosity: 24 };
+  // The canvas's pixels as a PNG file (jsdom/src/encode.rt), or null if it has none.
+  const pngOf = (c) => {
+    if (!c.width || !c.height) return null;
+    const words = doml(CANVAS, surface(c), 13, 0, '');
+    if (!words || !words.length) return null;
+    const n = words[0] >>> 0;
+    const bytes = new Uint8Array(n);
+    for (let i = 0; i < n; i++) bytes[i] = (words[1 + (i >> 2)] >>> ((i & 3) * 8)) & 255;
+    return n ? bytes : null;
+  };
   const sentOps = new WeakMap(), sentShadows = new WeakMap(), sentRules = new WeakMap();
   // A CanvasFillRule argument: 'nonzero' when left out, and a TypeError for any other string.
   const fillRule = (v) => {
@@ -871,6 +881,20 @@
       },
       configurable: true,
     },
-    toDataURL: { value() { if (tainted(this)) throw new DOMException('The canvas has pixels from another origin', 'SecurityError'); return 'data:,'; }, configurable: true },
-    toBlob: { value(f) { if (tainted(this)) throw new DOMException('The canvas has pixels from another origin', 'SecurityError'); if (typeof f === "function") Promise.resolve().then(() => f(null)); }, configurable: true },
+    // As a PNG, whatever type is asked for (a browser falls back to PNG for types it doesn't
+    // write); `data:,` for a canvas with no pixels.
+    toDataURL: { value() {
+      if (tainted(this)) throw new DOMException('The canvas has pixels from another origin', 'SecurityError');
+      const bytes = pngOf(this);
+      if (!bytes) return 'data:,';
+      let s = '';
+      for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+      return 'data:image/png;base64,' + btoa(s);
+    }, configurable: true },
+    toBlob: { value(f) {
+      if (typeof f !== 'function') throw new TypeError('toBlob takes a callback');
+      if (tainted(this)) throw new DOMException('The canvas has pixels from another origin', 'SecurityError');
+      const bytes = pngOf(this);
+      globalThis.setTimeout(() => f(bytes ? new globalThis.Blob([bytes], { type: 'image/png' }) : null), 0);
+    }, configurable: true },
   });

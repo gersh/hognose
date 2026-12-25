@@ -277,9 +277,17 @@ a pattern.
 An image from another origin, unless CORS allowed it, is tainted, and so is any canvas it is
 drawn on. A canvas drawn from a tainted canvas is tainted too, and a resize doesn't clear the
 taint. `getImageData`, `toDataURL` and `toBlob` then throw a `SecurityError`. The host refuses
-the read itself (`canvas::read`): it is proved to give no pixels of a tainted surface. That a
+the read itself (`canvas::read`, and `canvas::file` for the PNG): each is proved to give no
+pixels of a tainted surface. That a
 draw passes the taint on is code and tests (`images.html`, a live session across two origins),
 not a proof.
+
+**Files.** `toDataURL` and `toBlob` give a PNG, whatever type is asked for, as a browser
+does for types it doesn't write. The host encodes it (`encode.rt`): 8-bit RGBA, no filters,
+stored deflate blocks, so the file is about the size of the pixels. Its Adler-32 is the vendored
+zlib's, proved against RFC 1950, and the CRC-32 is the PNG decoder's. That the file decodes to
+the pixels is tested, not proved: Pillow decodes three of the Chromium drawings to exactly
+`getImageData`'s bytes, and `images.html` reads one back through our decoder.
 
 **Clipping.** `clip()` (of the path, or of a `Path2D`) keeps a coverage mask on the host's
 surface (`CANVAS` 9). Each `clip()` multiplies the mask by the path's antialiased coverage, so
@@ -374,7 +382,7 @@ URL pushed is not shown as the page's address.
   canvas when it is drawn with, not when it was made. Scaling down samples bilinearly with no
   mipmaps. The operators that change what a shape
   doesn't cover draw no shadow, a stroke under a skewing transform has one width,
-  and `toDataURL` gives `data:,`. The text browser doesn't show canvases.
+  `toDataURL` writes only PNG, and uncompressed. The text browser doesn't show canvases.
 - **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,
   `keypress`, `beforeinput`, `input` and `keyup`, and a click moves the focus; the pager types a
   whole value at once, with `input` and `change` only. There is no mouse movement (no

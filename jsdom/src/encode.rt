@@ -1,0 +1,94 @@
+//! A PNG encoder, for a canvas's `toDataURL` and `toBlob`: 8-bit RGBA, no filters, and the
+//! image data in stored (uncompressed) deflate blocks, so the file is about as big as the
+//! pixels. The zlib stream's Adler-32 is the vendored zlib's, proved against RFC 1950. That the
+//! file decodes to the pixels is tested (our decoder and Pillow), not proved.
+
+/// The most bytes a stored deflate block holds.
+const STORED: usize = 65535;
+
+/// Writes `b` at `at` of `out`, if it is there.
+fn put(out: &mut Vec<u8>, at: usize, b: u8) {
+    if at < out.len() {
+        out[at] = b;
+    }
+}
+
+fn put32(out: &mut Vec<u8>, at: usize, v: u32) {
+    put(out, at, ((v >> 24) & 255) as u8);
+    put(out, at.saturating_add(1), ((v >> 16) & 255) as u8);
+    put(out, at.saturating_add(2), ((v >> 8) & 255) as u8);
+    put(out, at.saturating_add(3), (v & 255) as u8);
+}
+
+/// A chunk's length and type at `at`, its data already after them: then its CRC-32 (of type and
+/// data) after the data.
+fn seal(out: &mut Vec<u8>, table: &[u32], at: usize, kind: u32, len: usize) {
+    put32(out, at, (len & 0x7fff_ffff) as u32);
+    put32(out, at.saturating_add(4), kind);
+    let from = at.saturating_add(4);
+    let to = from.saturating_add(4).saturating_add(len);
+    let c = image::png::crc(table, out.as_slice(), from, to);
+    put32(out, to, c);
+}
+
+/// The PNG of the `width × height` RGBA pixels `rgba` (rows top to bottom, not premultiplied),
+/// or nothing if either side is 0, there are more than `MAX_PIXELS`, or too few bytes.
+pub fn png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    if width == 0 || height == 0 || width > image::MAX_PIXELS || height > image::MAX_PIXELS {
+        return Vec::new();
+    }
+    let n = width.saturating_mul(height);
+    if n > image::MAX_PIXELS || rgba.len() < n.saturating_mul(4) {
+        return Vec::new();
+    }
+    // The rows, each after its filter byte (0, none).
+    let row = width.saturating_mul(4);
+    let total = height.saturating_mul(row.saturating_add(1));
+    let mut raw: Vec<u8> = Vec::zeroed(total);
+    for y in 0..height {
+        let from = y.saturating_mul(row);
+        let to = y.saturating_mul(row.saturating_add(1)).saturating_add(1);
+        for k in 0..row {
+            let i = from.saturating_add(k);
+            put(&mut raw, to.saturating_add(k), if i < rgba.len() { rgba[i] } else { 0 });
+        }
+    }
+    let blocks = total.saturating_add(STORED - 1) / STORED;
+    // The zlib stream: a header, stored blocks of 5 bytes and their data, and the Adler-32.
+    let zlen = total.saturating_add(blocks.saturating_mul(5)).saturating_add(6);
+    // The signature, IHDR (12 + 13), IDAT (12 + the stream) and IEND (12).
+    let size = zlen.saturating_add(8 + 25 + 12 + 12);
+    let mut out: Vec<u8> = Vec::zeroed(size);
+    let sig: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    for i in 0..8 {
+        put(&mut out, i, sig[i]);
+    }
+    let table = image::png::crc_table();
+    put32(&mut out, 16, (width & 0xffff_ffff) as u32);
+    put32(&mut out, 20, (height & 0xffff_ffff) as u32);
+    put(&mut out, 24, 8);
+    put(&mut out, 25, 6);
+    seal(&mut out, table.as_slice(), 8, 0x4948_4452, 13);
+    // IDAT's data from 41: the zlib header, then the blocks.
+    put(&mut out, 41, 0x78);
+    put(&mut out, 42, 0x01);
+    for blk in 0..blocks {
+        let start = blk.saturating_mul(STORED);
+        let len = total.saturating_sub(start).min(STORED);
+        let at = 43usize.saturating_add(start).saturating_add(blk.saturating_mul(5));
+        put(&mut out, at, if blk + 1 == blocks { 1 } else { 0 });
+        let (lo, hi) = ((len & 255) as u8, ((len >> 8) & 255) as u8);
+        put(&mut out, at.saturating_add(1), lo);
+        put(&mut out, at.saturating_add(2), hi);
+        put(&mut out, at.saturating_add(3), !lo);
+        put(&mut out, at.saturating_add(4), !hi);
+        for k in 0..len {
+            let i = start.saturating_add(k);
+            put(&mut out, at.saturating_add(5).saturating_add(k), if i < raw.len() { raw[i] } else { 0 });
+        }
+    }
+    put32(&mut out, 41usize.saturating_add(zlen).saturating_sub(4), checksum::adler32(raw.as_slice()));
+    seal(&mut out, table.as_slice(), 33, 0x4944_4154, zlen);
+    seal(&mut out, table.as_slice(), 45usize.saturating_add(zlen), 0x4945_4e44, 0);
+    out
+}
