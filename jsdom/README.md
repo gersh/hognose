@@ -174,6 +174,10 @@ Where the remaining failures are:
   tokenizer states do not say.
 - Selectors: `:checked` and `:target` never match (they would need the
   page's state, which the host doesn't see), and `:not()` takes compound selectors only.
+- **Attributes with the same qualified name** (9 subtests in `attributes.html`, 3 in
+  `Element-setAttribute`/`removeAttribute`): the browser's tree keys an element's attributes by
+  qualified name, so `setAttributeNS` with a second namespace replaces the first rather than
+  adding one.
 - Smaller gaps: `TouchEvent`, `Range` editing (`deleteContents` and its
   friends are stubs), Shadow DOM, and the named properties of `HTMLCollection`.
 

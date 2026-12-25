@@ -63,10 +63,10 @@
 
   const CODES = {
     IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
-    NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11,
+    NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
     SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15,
-    TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, QuotaExceededError: 22,
-    TimeoutError: 23, DataCloneError: 25,
+    ValidationError: 16, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, QuotaExceededError: 22,
+    URLMismatchError: 21, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25,
   };
   class DOMException extends Error {
     constructor(message = '', name = 'Error') {
@@ -76,7 +76,8 @@
     get code() { return CODES[this.name] || 0; }
   }
   for (const k in CODES) {
-    const c = k.replace(/[A-Z]/g, (m, i) => (i ? '_' : '') + m).toUpperCase().replace(/_ERROR$/, '_ERR');
+    const c = { InUseAttributeError: 'INUSE_ATTRIBUTE_ERR', URLMismatchError: 'URL_MISMATCH_ERR' }[k]
+      || k.replace(/[A-Z]/g, (m, i) => (i ? '_' : '') + m).toUpperCase().replace(/_ERROR$/, '_ERR');
     DOMException[c] = DOMException.prototype[c] = CODES[k];
   }
   const fail = (name, message) => { throw new DOMException(message || name, name); };
@@ -1010,7 +1011,9 @@
   // HTML elements made by createElementNS with a prefix: the parser's HTML elements have no
   // prefix, even with a colon in their name.
   const prefixed = new Set();
-  const hasPrefix = (n) => dom(NS, n) !== 0 || prefixed.has(n);
+  // An element createElement made in an XML document has its whole name as its local name.
+  const unprefixed = new Set();
+  const hasPrefix = (n) => (dom(NS, n) !== 0 && !unprefixed.has(n)) || prefixed.has(n);
   function localName(n) {
     const q = local(n);
     const i = !hasPrefix(n) ? -1 : q.indexOf(':');
@@ -1164,18 +1167,34 @@
       const order = [ra].concat(descendantsAll(ra));
       return order.indexOf(a) < order.indexOf(b) ? 2 : 4;
     }
+    // DOM §4.4 "locate a namespace".
     lookupNamespaceURI(prefix) {
-      if (prefix === '') prefix = null;
+      if (prefix === '' || prefix === undefined) prefix = null;
+      let n;
+      if (this instanceof Attr) n = state(this).element;
+      else {
+        n = id(this);
+        const t = typeOf(n);
+        if (t === 9) n = kids(n).find(isElement);
+        else if (t === 10 || t === 11) return null;
+        else if (t !== 1) { n = parentOf(n); if (n !== undefined && n >= 0 && !isElement(n)) return null; }
+      }
+      if (n === undefined || n < 0) return null;
       if (prefix === 'xml') return 'http://www.w3.org/XML/1998/namespace';
       if (prefix === 'xmlns') return 'http://www.w3.org/2000/xmlns/';
-      let n = id(this);
-      const t = typeOf(n);
-      if (t === 9) n = kids(n).find(isElement); else if (t !== 1) n = parentOf(n);
-      for (; n !== undefined && n >= 0; n = parentOf(n)) {
-        if (!isElement(n)) continue;
-        if (prefix === null && dom(NS, n) <= 2) return nsOf(n);
-        const a = doms(GET_ATTR, n, 0, 0, prefix === null ? 'xmlns' : 'xmlns:' + prefix);
-        if (a !== null) return a || null;
+      const XMLNS = 'http://www.w3.org/2000/xmlns/';
+      for (; n !== undefined && n >= 0 && isElement(n); n = parentOf(n)) {
+        const w = wrap(n), ns = nsOf(n);
+        if (ns !== null && w.prefix === prefix) return ns;
+        for (let i = 0, c = dom(ATTR_COUNT, n); i < c; i++) {
+          const q = doms(ATTR_NAME, n, i);
+          if (attrNSOf(n, q) !== XMLNS) continue;
+          const p = attrPrefix(n, q), l = p === null ? q : q.slice(p.length + 1);
+          if ((prefix !== null && p === 'xmlns' && l === prefix) || (prefix === null && p === null && l === 'xmlns')) {
+            const v = doms(ATTR_VALUE, n, i);
+            return v === '' ? null : v;
+          }
+        }
       }
       return null;
     }
@@ -1192,7 +1211,7 @@
 
   // A copy's processing instructions and CDATA sections are marked as the original's are.
   function copyMarks(from, to, deep) {
-    if (!piTargets.size && !cdata.size && !xmlDocs.size && !attrNS.size && !prefixed.size && !nulComments.size) return;
+    if (!piTargets.size && !cdata.size && !xmlDocs.size && !attrNS.size && !prefixed.size && !nulComments.size && !unprefixed.size) return;
     const a = [from].concat(deep ? descendantsAll(from) : []), b = [to].concat(deep ? descendantsAll(to) : []);
     for (let i = 0; i < a.length && i < b.length; i++) {
       if (piTargets.has(a[i])) piTargets.set(b[i], piTargets.get(a[i]));
@@ -1200,6 +1219,7 @@
       if (nulComments.has(a[i])) nulComments.add(b[i]);
       if (attrNS.has(a[i])) attrNS.set(b[i], new Map(attrNS.get(a[i])));
       if (prefixed.has(a[i])) prefixed.add(b[i]);
+      if (unprefixed.has(a[i])) unprefixed.add(b[i]);
     }
     if (xmlDocs.has(from)) xmlDocs.add(to);
   }
@@ -1544,13 +1564,28 @@
       const a = attrNode(n, q); a.value; removeAttribute(n, q); detachAttr(n, q);
       return a;
     }
+    // DOM §4.9.2 "set an attribute".
     setNamedItem(a) {
+      if (!(a instanceof Attr)) throw new TypeError("parameter 1 is not of type 'Attr'");
       const n = state(this).n, as = state(a);
+      if (as.element !== undefined && as.element !== n) fail('InUseAttributeError');
       const ns = as.element === undefined ? (as.ns || null) : attrNSOf(as.element, as.name);
-      const q = ns === null ? a.name : findAttrNS(n, ns, a.localName);
-      const old = q === null ? null : this.getNamedItem(q);
-      if (ns !== null && q === null) setAttrInfo(n, a.name, ns, a.prefix);
-      setAttribute(n, q === null ? a.name : q, a.value);
+      const q = findAttrNS(n, ns, a.localName);
+      if (q !== null && as.element === n && q === as.name) return a;
+      const value = a.value, prefix = a.prefix, name = a.name;
+      let old = null;
+      if (q !== null) {
+        old = attrNode(n, q);
+        old.value;
+        if (q !== name) removeAttribute(n, q);
+        detachAttr(n, q);
+      }
+      if (ns !== null) setAttrInfo(n, name, ns, prefix);
+      setAttribute(n, name, value);
+      as.element = n; as.value = value;
+      const es = state(wrap(n));
+      es.attrs = es.attrs || {};
+      es.attrs[name] = a;
       return old;
     }
     removeNamedItem(name) {
@@ -1682,7 +1717,12 @@
   class DOMTokenList {
     constructor() { throw new TypeError('Illegal constructor'); }
     get _tokens() { const s = state(this); const v = doms(GET_ATTR, s.n, 0, 0, s.attr); return v === null ? [] : [...new Set(tokens(v))]; }
-    _set(t) { const s = state(this); setAttribute(s.n, s.attr, t.join(' ')); }
+    // DOM §7.1's update steps: with no attribute and no tokens, nothing changes.
+    _set(t) {
+      const s = state(this);
+      if (!t.length && doms(GET_ATTR, s.n, 0, 0, s.attr) === null) return;
+      setAttribute(s.n, s.attr, t.join(' '));
+    }
     get length() { return this._tokens.length; }
     item(i) { const t = this._tokens; i >>>= 0; return i < t.length ? t[i] : null; }
     contains(t) { return this._tokens.includes(String(t)); }
@@ -1706,7 +1746,9 @@
       return has;
     }
     replace(a, b) {
-      a = String(a); b = String(b); checkToken(a); checkToken(b);
+      a = String(a); b = String(b);
+      if (a === '' || b === '') fail('SyntaxError', 'The token is empty');
+      checkToken(a); checkToken(b);
       const t = this._tokens;
       const i = t.indexOf(a);
       if (i < 0) return false;
@@ -1853,6 +1895,28 @@
           return Reflect.get(t, k, r);
         },
         has(t, k) { if (isIndex(k)) return +k < t.length; return Reflect.has(t, k) || (typeof k === 'string' && t.getNamedItem(k) !== null); },
+        // The indices, then the qualified names (without those with an uppercase letter on an
+        // HTML element in an HTML document), which are not enumerable.
+        ownKeys(t) {
+          const keys = [], c = dom(ATTR_COUNT, n), html = dom(NS, n) === 0 && ownerIsHTML(n);
+          for (let i = 0; i < c; i++) keys.push(String(i));
+          for (let i = 0; i < c; i++) {
+            const q = doms(ATTR_NAME, n, i);
+            if (!(html && /[A-Z]/.test(q)) && !keys.includes(q) && !(q in t)) keys.push(q);
+          }
+          return keys.concat(Reflect.ownKeys(t));
+        },
+        getOwnPropertyDescriptor(t, k) {
+          if (isIndex(k)) {
+            const a = t.item(+k);
+            return a ? { value: a, writable: false, enumerable: true, configurable: true } : undefined;
+          }
+          if (typeof k === 'string' && !Reflect.getOwnPropertyDescriptor(t, k) && !(k in t)) {
+            const a = t.getNamedItem(k);
+            if (a) return { value: a, writable: false, enumerable: false, configurable: true };
+          }
+          return Reflect.getOwnPropertyDescriptor(t, k);
+        },
       });
       priv.set(p, { n });
       return (s.attributes = p);
@@ -2478,6 +2542,7 @@
       const html = !xml || state(this).contentType === 'application/xhtml+xml';
       const n = html ? dom(CREATE_ELEMENT, 0, 0, 0, xml ? name : name.replace(/[A-Z]+/g, (m) => m.toLowerCase()))
         : dom(CREATE_ELEMENT, 3, 0, 0, '\0' + name);
+      if (!html && name.includes(':')) unprefixed.add(n);
       owners[n] = id(this);
       if (options && typeof options === 'object' && options.is) setAttribute(n, 'is', String(options.is));
       return wrap(n);

@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Attributes and namespaces.** `setAttributeNode` binds the given `Attr` and returns the one
+  it replaced (or throws `InUseAttributeError`), `element.attributes` has its indices and names
+  as own properties, `lookupNamespaceURI` follows the standard's "locate a namespace",
+  `classList.remove` no longer adds an empty `class`, and `createElement('a:b')` in an XML
+  document keeps `a:b` as its local name.
+
 - **`:enabled` and `:disabled`** match, for scripts' selectors and for style sheets, by HTML's
   rules (fieldsets and their first legend included). `:link` no longer matches `<link>`. WPT
   `dom/nodes` 97.2%.
