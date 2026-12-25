@@ -21,6 +21,16 @@ response comes (the server may have closed it while it was idle), it is dropped 
 goes again over a new one. `loader::Fetcher` holds the pool, so a page's style sheets, images,
 scripts and the pages after it share it.
 
+**Several at once.** `send_all(urls, jar, origin, pool)` `GET`s a list as `send` would, six
+exchanges at a time (`PARALLEL`). Only the exchanges run in threads, each on its own connection (a
+kept one if the pool has it, else a new one). The parts that keep state run in order, in the
+calling thread, as `send` has them: looking in the cache, choosing the cookies a request carries,
+storing the response's cookies and putting it in the cache. Redirects are then followed one at a
+time. `loader` uses it for a page's images and, when there are two or more, its linked style
+sheets. On a saved copy of sfpublicworks.org served with 100 ms per response, its 18 resources
+come in 0.78 s, not 9.5 s. (Before, the window also fetched a scripted page's images a second
+time; it now keeps the ones the load thread fetched.)
+
 Every response is parsed by `web::http`, which is proved total.
 
 **A cache.** The `Pool` also holds a `cache::Cache`. A `GET` whose stored response is fresh

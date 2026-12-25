@@ -180,7 +180,10 @@ in the suite with their baselines.
 - Done: load in the background (the GUI's window answers input meanwhile), with a strip moving
   under the bar and a way to stop (the reload button, or Escape).
 - Draw as content arrives.
-- Several resources at once.
+- Done: several resources at once. `net::send_all` sends up to six exchanges together, keeping the
+  cache and cookies in order; a page's images and style sheets use it. A saved sfpublicworks.org,
+  served with 100 ms per response, loads its 18 resources in 0.78 s, not 9.5 s. (The window
+  had also been fetching a scripted page's images twice.)
 - Done: `gzip` and `deflate` (the `gzip` crate, proved against RFC 1952 and 1950 over the verified
   inflate). Requests say `Accept-Encoding: gzip, deflate`; Wikipedia's article page loads in 0.39 s,
   not 0.55 s.

@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Several resources at once**: a page's images and linked style sheets are fetched six at a
+  time (`net::send_all`), with the cache and cookies kept in order. A scripted page's images are
+  no longer fetched twice. A saved sfpublicworks.org, served with 100 ms per response, loads its
+  resources in 0.78 s, not 9.5 s. GUI test `case_parallel`.
+
 - **Resizing** the window from the viewer: the RFB ExtendedDesktopSize extension (SetDesktopSize
   in, the new size out), in the vnc crate and the window, with the protocol fuzz sending it. The Windows app's window
   is now resizable and asks for its size; its client test checks the resize against `gui`.

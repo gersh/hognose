@@ -151,7 +151,9 @@ pub fn sheets_with(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher, fetched:
     let mut sheets: Vec<Vec<u8>> = Vec::new();
     let mut fetches: usize = 0;
     policy::adopt_meta(dom, f);
-    for s in sheet_sources(dom, root).as_slice() {
+    let sources = sheet_sources(dom, root);
+    prefetch_sheets(sources.as_slice(), base, f, fetched);
+    for s in sources.as_slice() {
         match s {
             Sheet::Text(t, node) => {
                 if policy::inline_permitted(f, csp::STYLE, dom, *node) {
@@ -197,6 +199,54 @@ pub fn sheets_with(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher, fetched:
         }
     }
     sheets
+}
+
+/// Fetches together the linked sheets of `sources` that the page may load and `fetched` doesn't
+/// have yet, up to `MAX_SHEETS`, and adds them to it (text, or `None` if one couldn't be
+/// fetched), as `fetch_sheet` would one at a time.
+#[partial]
+#[unconfined]
+fn prefetch_sheets(sources: &[Sheet], base: &Url, f: &mut Fetcher, fetched: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+    let mut urls: Vec<Url> = Vec::new();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for s in sources {
+        let Sheet::Link(href, _) = s else {
+            continue
+        };
+        let Some(u) = web::url::parse(href.as_slice(), Some(base)) else {
+            continue
+        };
+        let key = web::url::serialize(&u, false);
+        if !policy::permitted(f, csp::STYLE, &u, base) || keys.contains(&key) || fetched.iter().any(|(k, _)| *k == key) {
+            continue;
+        }
+        if keys.len().saturating_add(fetched.len()) >= MAX_SHEETS {
+            break;
+        }
+        keys.push(key);
+        urls.push(u);
+    }
+    if urls.len() < 2 {
+        // One at a time is as fast.
+        return;
+    }
+    let origin = net::by_page(base, false);
+    let got = net::send_all(urls.as_slice(), &mut f.jar, &origin, &mut f.pool);
+    for (key, r) in keys.into_iter().zip(got.into_iter()) {
+        let text = match r {
+            Ok(g) if g.status < 400 => {
+                let ct = match &g.content_type {
+                    Some(c) => Some(c.as_slice()),
+                    None => None,
+                };
+                Some(decode(g.body.as_slice(), ct))
+            }
+            _ => None,
+        };
+        if fetched.len() < MAX_SHEETS {
+            fetched.push((key, text));
+        }
+    }
 }
 
 /// The most images fetched for a page.
@@ -250,6 +300,31 @@ pub fn image_sources(dom: &Dom, root: usize, base: &Url) -> Vec<(usize, Vec<u8>)
 #[partial]
 #[unconfined]
 pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher, cache: &mut Pictures) {
+    // The images to get from the network, fetched together first.
+    let mut urls: Vec<Url> = Vec::new();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for (_, url) in sources {
+        if cache.urls.len().saturating_add(keys.len()) >= MAX_IMAGES {
+            break;
+        }
+        if cache.urls.contains(url) || keys.contains(url) || boxes::data_url::is_data(url.as_slice()) {
+            continue;
+        }
+        if let Some(u) = web::url::parse(url.as_slice(), None) {
+            if policy::permitted(f, csp::IMG, &u, base) {
+                keys.push(url.clone());
+                urls.push(u);
+            }
+        }
+    }
+    let origin = net::by_page(base, false);
+    let mut bodies: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    for (key, r) in keys.into_iter().zip(net::send_all(urls.as_slice(), &mut f.jar, &origin, &mut f.pool).into_iter()) {
+        bodies.push((key, match r {
+            Ok(g) if g.status < 400 => Some(g.body),
+            _ => None,
+        }));
+    }
     for (_, url) in sources {
         if cache.urls.len() >= MAX_IMAGES {
             return;
@@ -271,15 +346,12 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
             } else if let Some(s) = boxes::svg_file::decode(data.as_slice()) {
                 picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized };
             }
-        } else if let Some(u) = web::url::parse(url.as_slice(), None) {
-            let origin = net::by_page(base, false);
-            if let Ok(got) = send_with(f, &u, b"GET", b"", b"", &origin) {
-                if got.status < 400 {
-                    if let Ok(im) = image::decode(got.body.as_slice()) {
-                        picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true };
-                    } else if let Some(s) = boxes::svg_file::decode(got.body.as_slice()) {
-                        picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized };
-                    }
+        } else if let Some(k) = bodies.iter().position(|(key, _)| key == url) {
+            if let Some((_, Some(body))) = bodies.get(k) {
+                if let Ok(im) = image::decode(body.as_slice()) {
+                    picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true };
+                } else if let Some(s) = boxes::svg_file::decode(body.as_slice()) {
+                    picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized };
                 }
             }
         }

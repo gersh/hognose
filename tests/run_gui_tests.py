@@ -91,6 +91,7 @@ document.getElementById('box').style.background = c; };</script>""",
     '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
     '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
     '/titled.html': "<title>A  titled\tpage</title>" + STYLE + block('#00aa00'),
+    '/six.html': STYLE + ''.join(f"<img src=/late/{k}.png width=40 height=30 style='display:block;margin-left:{20 + 50 * k}px'>" for k in range(6)),
     '/downloads.html': STYLE + "<p><a href=/files/data.bin style='font-size:30px'>data</a><p><a href=/report style='font-size:30px'>report</a>",
     '/find.html': STYLE + block('#ff0000', 300) + "<p style='font-size:40px; margin:0'>a needle here</p>"
         + block('#ffffff', 1200) + "<p style='font-size:40px; margin:0'>Needle again</p>" + block('#ffffff', 600),
@@ -116,6 +117,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/slow.html':
             time.sleep(SLOW)
             self.reply(f"{STYLE}{block('#00aa00')}<p>slow".encode())
+        elif path.startswith('/late/'):
+            # Each picture takes a while: fetched one at a time, six take six times as long.
+            time.sleep(0.8)
+            Handler.log.append(('LATE', path, time.time()))
+            self.reply(png(8, 4, (0, 0xaa, 0)), 'image/png')
         elif path == '/echo':
             self.reply(f"{STYLE}{block('#0000ff')}<p>{query}".encode())
         elif path in FILES:
@@ -878,6 +884,28 @@ def case_resize(base):
         c.set_desktop_size(50, 50)
         update(c, 'too small')
         assert (c.width, c.height) == (200, 100), f'not kept to the least size: {c.width}x{c.height}'
+    finally:
+        g.close()
+
+def case_parallel(base):
+    """A page's images are fetched together: six that each take 0.8 s to come arrive within
+    about one such wait of each other, not one after another, and are all drawn."""
+    Handler.log.clear()
+    g = Gui(base + '/six.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        # The pictures may already be in the first frame: ask for whole frames until they are.
+        until = time.time() + 15
+        while time.time() < until and not near(at(c, 40, BAR + 8 + 15), GREEN):
+            time.sleep(0.2)
+            c.request(False)
+            c.message()
+        for k in range(6):
+            expect(c, 20 + 50 * k + 20, BAR + 8 + 30 * k + 15, GREEN, f'picture {k}')
+        times = [t for (kind, _, t) in Handler.log if kind == 'LATE']
+        assert len(times) == 6, f'{len(times)} pictures were fetched'
+        spread = max(times) - min(times)
+        assert spread < 1.2, f'the pictures came over {spread:.1f} s: one at a time'
     finally:
         g.close()
 

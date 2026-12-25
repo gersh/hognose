@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::RefPath;
 use std::time::Duration;
+use std::sync::{Arc, Mutex};
 use cookie::Jar;
 use web::http::{self, Header, Response, header, is_method, message_end, parse_response, port_of, redirect};
 use web::url::{Url, percent_decode, path_text, serialize};
@@ -484,27 +485,55 @@ fn decoded(r: &Response) -> Result<Vec<u8>, Failure> {
 #[partial]
 #[unconfined]
 fn cached_send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], sending: &[u8], jar: &mut Jar, r: &cookie::Context, origin: &Origin, pool: &mut Pool) -> Result<Response, Failure> {
+    let p = match prepare(url, method, pool) {
+        Ok(fresh) => return Ok(fresh),
+        Err(p) => p,
+    };
+    let raw = exchange(url, method, content_type, body, sending, p.tag.as_slice(), p.modified.as_slice(), origin.extra.as_slice(), pool)?;
+    finish(url, method, raw.as_slice(), &p, jar, r, origin, pool)
+}
+
+/// What the cache says before a request: its validators, and which stored response they are
+/// of (a stale one, to revalidate).
+#[derive(Clone, Drop)]
+struct Prepared {
+    stale: Option<usize>,
+    tag: Vec<u8>,
+    modified: Vec<u8>,
+}
+
+/// A fresh stored response for the request, or what the request should carry to revalidate.
+#[partial]
+#[unconfined]
+fn prepare(url: &Url, method: &[u8], pool: &Pool) -> Result<Response, Prepared> {
     let k = cache::key(url);
     let now = now_seconds();
-    let get = method == b"GET";
-    let mut stale: Option<usize> = None;
-    let mut tag: Vec<u8> = Vec::new();
-    let mut modified: Vec<u8> = Vec::new();
-    if get {
+    let mut p = Prepared { stale: None, tag: Vec::new(), modified: Vec::new() };
+    if method == b"GET" {
         if let Some(i) = cache::find(&pool.cache, k.as_slice()) {
             if let Some(e) = pool.cache.entries.get(i) {
                 if cache::fresh(e, k.as_slice(), now) {
                     return Ok(cache::served(e, k.as_slice(), now));
                 }
                 let (t, m) = cache::validators(e);
-                tag = t;
-                modified = m;
-                stale = Some(i);
+                p.tag = t;
+                p.modified = m;
+                p.stale = Some(i);
             }
         }
     }
-    let raw = exchange(url, method, content_type, body, sending, tag.as_slice(), modified.as_slice(), origin.extra.as_slice(), pool)?;
-    let response: Response = match parse_response(raw.as_slice()) {
+    Err(p)
+}
+
+/// The response the server sent (`raw`), after cookies and the cache have seen it.
+#[partial]
+#[unconfined]
+fn finish(url: &Url, method: &[u8], raw: &[u8], p: &Prepared, jar: &mut Jar, r: &cookie::Context, origin: &Origin, pool: &mut Pool) -> Result<Response, Failure> {
+    let k = cache::key(url);
+    let now = now_seconds();
+    let get = method == b"GET";
+    let stale = p.stale;
+    let response: Response = match parse_response(raw) {
         Ok(r) => r,
         Err(e) => return Err(Failure::Http(e)),
     };
@@ -551,6 +580,15 @@ pub fn fetch(url: &Url) -> Result<Fetched, Failure> {
 #[partial]
 #[unconfined]
 pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mut Jar, origin: &Origin, pool: &mut Pool) -> Result<Fetched, Failure> {
+    send_after(url, method, content_type, body, jar, origin, pool, None)
+}
+
+/// `send`, with the first hop's response (after the cache and cookies have seen it) already
+/// got, if `first` has it: `send_all` gets it in parallel.
+#[partial]
+#[unconfined]
+fn send_after(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mut Jar, origin: &Origin, pool: &mut Pool, first: Option<Result<Response, Failure>>) -> Result<Fetched, Failure> {
+    let mut first = first;
     if !is_method(method) {
         return Err(Failure::Method);
     }
@@ -580,7 +618,10 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
             return Err(Failure::Scheme(current.scheme.clone()));
         }
         let sending = if origin.credentials { cookie::cookie_string(jar, &r) } else { Vec::new() };
-        let response = cached_send(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice(), jar, &r, origin, pool)?;
+        let response = match first.take() {
+            Some(got) => got?,
+            None => cached_send(&current, method.as_slice(), content_type, body.as_slice(), sending.as_slice(), jar, &r, origin, pool)?,
+        };
         if let Some(next) = redirect(&response, &current) {
             if let Some(i) = &origin.initiator {
                 if !cors::same_origin(&current, &next) && !cors::same_origin(i, &current) {
@@ -618,4 +659,145 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
             },
         });
     }
+}
+
+/// How many exchanges `send_all` has under way at once.
+pub const PARALLEL: usize = 6;
+
+/// A `GET` exchange to do in another thread: its request, and a kept connection to send it
+/// over, if the pool had one.
+#[derive(Drop)]
+struct Job {
+    url: Url,
+    request: Vec<u8>,
+    kept: Option<Kept>,
+}
+
+/// What a job got: the raw response, and the connection, if it can be kept.
+#[derive(Drop)]
+struct Done {
+    raw: Result<Vec<u8>, Failure>,
+    kept: Option<Kept>,
+}
+
+/// Sends a request over `kept`, or a new connection if it has none or that one fails.
+#[partial]
+#[unconfined]
+fn exchange_on(url: &Url, request: &[u8], kept: Option<Kept>) -> Done {
+    if let Some(mut k) = kept {
+        if let Ok((raw, keep)) = attempt(&mut k, request, false) {
+            if raw.len() > 0 {
+                return Done { raw: Ok(raw), kept: if keep { Some(k) } else { None } };
+            }
+        }
+    }
+    let secure = url.scheme.as_slice() == b"https";
+    let host = match &url.host {
+        Some(h) => h.clone(),
+        None => Vec::new(),
+    };
+    let stream = match connect(url) {
+        Ok(s) => s,
+        Err(e) => return Done { raw: Err(e), kept: None },
+    };
+    let mut k = Kept { https: secure, host: host.clone(), port: port_of(url), stream, tls: None };
+    if secure {
+        match https::handshake(&mut k.stream, host.as_slice(), &roots(), now_seconds()) {
+            Ok(c) => k.tls = Some(c),
+            Err(e) => return Done { raw: Err(Failure::Tls(e)), kept: None },
+        }
+    }
+    match attempt(&mut k, request, false) {
+        Ok((raw, keep)) => Done { raw: Ok(raw), kept: if keep { Some(k) } else { None } },
+        Err(e) => Done { raw: Err(e), kept: None },
+    }
+}
+
+/// `GET`s each of `urls` as `send` would, with `origin`, `PARALLEL` exchanges at a time: what
+/// the cache has fresh is used as it is, and the rest go out together, each on its own
+/// connection (a kept one if the pool has it). Cookies and the cache see each response in
+/// order, as `send` has them; redirects are followed one at a time. Results are in the order of
+/// `urls`.
+#[partial]
+#[unconfined]
+pub fn send_all(urls: &[Url], jar: &mut Jar, origin: &Origin, pool: &mut Pool) -> Vec<Result<Fetched, Failure>> {
+    let mut out: Vec<Result<Fetched, Failure>> = Vec::new();
+    let mut start: usize = 0;
+    while start < urls.len() {
+        let end = start.saturating_add(PARALLEL).min(urls.len());
+        // In order: what each needs, from the cache, the jar and the pool.
+        let mut firsts: Vec<Option<Result<Response, Failure>>> = Vec::new();
+        let mut waiting: Vec<(usize, Prepared, cookie::Context, std::thread::JoinHandle<()>, Arc<Mutex<Option<Done>>>)> = Vec::new();
+        for i in start..end {
+            firsts.push(None);
+            let url = &urls[i];
+            let scheme = url.scheme.as_slice();
+            if scheme != b"http" && scheme != b"https" {
+                continue;
+            }
+            if let Some(p) = &origin.initiator {
+                if !cors::mixed::allowed(p, url, origin.top_level) {
+                    continue;
+                }
+            }
+            let p = match prepare(url, b"GET", pool) {
+                Ok(fresh) => {
+                    if let Some(f) = firsts.last_mut() {
+                        *f = Some(Ok(fresh));
+                    }
+                    continue;
+                }
+                Err(p) => p,
+            };
+            let same = match &origin.initiator {
+                Some(i) => cookie::same_site(i, url),
+                None => true,
+            };
+            let r = cookie::context(url, true, same, origin.top_level, now_seconds());
+            let sending = if origin.credentials { cookie::cookie_string(jar, &r) } else { Vec::new() };
+            let request = web::http::request_extra(url, b"GET", b"", b"", sending.as_slice(), p.tag.as_slice(), p.modified.as_slice(), origin.extra.as_slice());
+            let host = match &url.host {
+                Some(h) => h.clone(),
+                None => Vec::new(),
+            };
+            let kept = take(pool, scheme == b"https", host.as_slice(), port_of(url));
+            let job = Job { url: url.clone(), request, kept };
+            let slot: Arc<Mutex<Option<Done>>> = Arc::new(Mutex::new(None));
+            let theirs = slot.clone();
+            let worker = std::thread::spawn(move || {
+                let done = exchange_on(&job.url, job.request.as_slice(), job.kept);
+                let mut g = theirs.lock();
+                *g = Some(done);
+            });
+            waiting.push((i - start, p, r, worker, slot));
+        }
+        // In order again: each response through cookies and the cache.
+        for (k, p, r, worker, slot) in waiting {
+            worker.join();
+            let done = slot.lock().take();
+            let got: Result<Response, Failure> = match done {
+                Some(d) => {
+                    if let Some(kept) = d.kept {
+                        put(pool, kept);
+                    }
+                    match (d.raw, urls.get(start.saturating_add(k))) {
+                        (Ok(raw), Some(u)) => finish(u, b"GET", raw.as_slice(), &p, jar, &r, origin, pool),
+                        (Err(e), _) => Err(e),
+                        (Ok(_), None) => Err(Failure::Lookup),
+                    }
+                }
+                None => Err(Failure::Lookup),
+            };
+            if let Some(f) = firsts.get_mut(k) {
+                *f = Some(got);
+            }
+        }
+        for (k, first) in firsts.into_iter().enumerate() {
+            if let Some(u) = urls.get(start.saturating_add(k)) {
+                out.push(send_after(u, b"GET", b"", b"", jar, origin, pool, first));
+            }
+        }
+        start = end;
+    }
+    out
 }
