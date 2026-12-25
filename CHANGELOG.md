@@ -5,6 +5,15 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Images for scripts, `drawImage` and patterns.** `new Image()` and `<img>` now load, with
+  `naturalWidth`, `complete`, `decode()` and `load` and `error` events. `drawImage` draws
+  images and canvases at any transform, smoothed or not. `createPattern` fills with each kind of
+  repetition. Another origin's image taints the canvas, so `getImageData` and `toDataURL` throw a
+  `SecurityError`, and the host is proved never to give a tainted canvas's pixels to scripts.
+  Eleven image drawings each match Chromium on at least 99% of pixel values.
+- **Fix:** setting a canvas's `width` or `height`, or calling `reset()`, now resets the context's
+  state (font, alignment, alpha, styles), not only its transform.
+
 - **Canvas gradients.** Linear, radial (two circles) and conic gradients now paint fills,
   strokes and text, instead of the first stop's colour. Eight gradient drawings each match
   Chromium on at least 99% of pixel values.

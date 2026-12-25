@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Canvas drawing against Chromium: the same drawings by jspage (`--fonts`) and by Chromium
-(Playwright), text in the same fonts (DejaVu, which Chromium is given with @font-face), and
-gradients.
+(Playwright): text in the same fonts (DejaVu, which Chromium is given with @font-face),
+gradients, and images (`drawImage`, patterns) of a picture made here.
 
     python3 tests/run_canvas_tests.py [-v]
 
@@ -9,7 +9,7 @@ Each case draws on a 240x80 canvas and is compared channel by channel (RGBA): th
 values within 32 of Chromium's (of 255), which must be at least 99%. measureText's numbers for a set of
 strings and fonts are compared too: the width within 0.1 px, the bounding boxes within 1 px.
 """
-import json, os, subprocess, sys, tempfile
+import base64, json, os, struct, subprocess, sys, tempfile, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..')
@@ -49,6 +49,21 @@ CASES = [
     ('gradient stroke and text', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0, 'green');"
      " g.addColorStop(1, 'purple'); x.strokeStyle = g; x.lineWidth = 6; x.strokeRect(10, 10, 220, 60);"
      " x.fillStyle = g; x.font = 'bold 30px ' + F.sans; x.fillText('Gradient', 40, 52);"),
+    ('drawImage at its size', "x.drawImage(IMG, 10, 10); x.drawImage(IMG, 40.5, 10.25);"),
+    ('drawImage scaled up, smoothed', "x.drawImage(IMG, 0, 0, 160, 80);"),
+    ('drawImage scaled up, not smoothed', "x.imageSmoothingEnabled = false; x.drawImage(IMG, 0, 0, 160, 80);"),
+    ('drawImage scaled down', "x.drawImage(IMG, 10, 10, 8, 6); x.drawImage(IMG, 30, 10, 12, 9);"),
+    ('drawImage rotated', "x.translate(120, 40); x.rotate(0.6); x.drawImage(IMG, -40, -30, 80, 60);"),
+    ('drawImage part, flipped', "x.drawImage(IMG, 4, 2, 8, 6, 100, 10, 64, 48); x.scale(-1, 1); x.drawImage(IMG, -90, 10, 48, 36);"),
+    ('drawImage half alpha', "x.fillStyle = 'teal'; x.fillRect(0, 0, 240, 80); x.globalAlpha = 0.5; x.drawImage(IMG, 20, 5, 140, 70);"),
+    ('pattern', "x.fillStyle = x.createPattern(IMG, 'repeat'); x.fillRect(0, 0, 240, 80);"),
+    ('pattern repeat-x, transformed', "const p = x.createPattern(IMG, 'repeat-x'); p.setTransform({a: 2, b: 0, c: 0, d: 2, e: 5, f: 20});"
+     " x.fillStyle = p; x.fillRect(0, 0, 240, 80);"),
+    ('pattern no-repeat in a circle', "x.fillStyle = x.createPattern(IMG, 'no-repeat'); x.translate(30, 10); x.scale(3, 3);"
+     " x.beginPath(); x.arc(8, 6, 9, 0, 7); x.fill();"),
+    ('a canvas drawn on another', "const d = document.createElement('canvas'); d.width = 30; d.height = 20;"
+     " const y = d.getContext('2d'); y.fillStyle = 'orange'; y.fillRect(0, 0, 30, 20); y.drawImage(IMG, 5, 4);"
+     " x.rotate(0.2); x.drawImage(d, 60, 0, 90, 60);"),
     ('gradient at half alpha, hard stops', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0.5, 'red');"
      " g.addColorStop(0.5, 'blue'); x.globalAlpha = 0.5; x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
 ]
@@ -62,8 +77,8 @@ MEASURE = [
 SCRIPT = """
 const out = {};
 const c = document.createElement('canvas'); c.width = %d; c.height = %d;
-const draw = (code) => { const x = c.getContext('2d'); x.reset ? x.reset() : (c.width = c.width);
-  x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, c.width, c.height); new Function('x', 'F', code)(x, F);
+const draw = (code) => { c.width = c.width; const x = c.getContext('2d');
+  new Function('x', 'F', 'IMG', code)(x, F, IMG);
   const d = x.getImageData(0, 0, c.width, c.height).data; let s = '';
   for (let i = 0; i < d.length; i++) s += (d[i] < 16 ? '0' : '') + d[i].toString(16); return s; };
 out.cases = CASES.map(([n, code]) => draw(code));
@@ -74,14 +89,32 @@ out.measure = MEASURE.map(([f, fam, t]) => { x.font = f + ' ' + F[fam]; const m 
 """ % (W, H)
 
 
+def picture():
+    """A 16x12 PNG: colours that change across it, and a corner partly transparent."""
+    w, h = 16, 12
+    rows = b''
+    for y in range(h):
+        rows += b'\0'
+        for x in range(w):
+            a = 255 if x < 12 or y < 8 else 96
+            rows += bytes([x * 16, y * 21, 255 - x * 8 - y * 6, a])
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+
+
 def ours():
     page = ("<script>const F = {sans: 'sans-serif', serif: 'serif', mono: 'monospace'};\n"
-            "const CASES = %s, MEASURE = %s;\n%s\nconsole.log('RESULT ' + JSON.stringify(out));</script>"
+            "const CASES = %s, MEASURE = %s;\nconst IMG = new Image(); IMG.onload = () => {\n%s\n"
+            "console.log('RESULT ' + JSON.stringify(out)); }; IMG.src = 'pic.png';</script>"
             % (json.dumps(CASES), json.dumps(MEASURE), SCRIPT))
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, 'text.html')
         open(path, 'w').write(page)
-        p = subprocess.run([JSPAGE, '--fonts', FONTS, ENGINE, path], capture_output=True, timeout=600)
+        open(os.path.join(tmp, 'pic.png'), 'wb').write(picture())
+        p = subprocess.run([JSPAGE, '--fonts', FONTS, '--url', 'file:///text.html', '--root', tmp + '/', ENGINE, path],
+                           capture_output=True, timeout=600)
     for line in p.stdout.decode().splitlines():
         if line.startswith('RESULT '):
             return json.loads(line[7:])
@@ -104,13 +137,15 @@ const { chromium } = require('playwright');
   const b = await chromium.launch(); const p = await b.newPage();
   await p.goto('file://' + process.argv[2]);
   await p.evaluate(() => document.fonts.ready);
-  const r = await p.evaluate((args) => { const [CASES, MEASURE] = args;
+  const r = await p.evaluate(async (args) => { const [CASES, MEASURE, PIC] = args;
     const F = {sans: 'HS', serif: 'HR', mono: 'HM'};
+    // A data: URL, which doesn't taint the canvas (a file: one would).
+    const IMG = new Image(); IMG.src = PIC; await IMG.decode();
     %s
-    return out; }, [%s, %s]);
+    return out; }, [%s, %s, %s]);
   console.log(JSON.stringify(r)); await b.close();
 })();
-""" % (SCRIPT, json.dumps(CASES), json.dumps(MEASURE))
+""" % (SCRIPT, json.dumps(CASES), json.dumps(MEASURE), json.dumps('data:image/png;base64,' + base64.b64encode(picture()).decode()))
     with tempfile.TemporaryDirectory() as tmp:
         html = os.path.join(tmp, 'faces.html')
         open(html, 'w').write(page)

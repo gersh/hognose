@@ -257,11 +257,38 @@ colours, which are interpolated without premultiplying and multiplied by `global
 floats, it finds the pixel's place on the ramp, padded at the ends. A degenerate gradient gives
 a NaN, and that pixel is left unpainted. The code is total, and every ramp read is in bounds.
 
-`tests/run_canvas_tests.py` draws 20 cases in Chromium (given the same DejaVu files) and compares
-every channel. Each case is at least 99% the same within 32 of 255, and most are 99.7–100%. The
+**Images.** `new Image()` and `<img>` load as they do in a browser. One loads when a script
+sets its `src` or `crossOrigin`. One the parser made loads when a script first asks about it:
+its size, `complete`, `decode()`, a `load` listener or handler attribute, or `drawImage`. Then
+come `naturalWidth`, `naturalHeight`, `currentSrc`, and a `load` or `error` event. The script
+asks with `FETCH`, flagged as an image. The embedder fetches it under the page's `img-src`,
+from any origin without `crossOrigin`, or only as CORS allows with it. It hands the bytes to
+`images::response`, which decodes and keeps them. Scripts never see an image's bytes: they get
+its number and size only. A page keeps at most 256 images in 256 MiB, and that is proved
+(`images::add`).
+
+`drawImage` (every form, any transform, smoothed or not) and `createPattern` (`repeat`,
+`repeat-x`, `repeat-y`, `no-repeat`, `setTransform`) fill the destination with another
+picture's pixels (`src/sample.rt`, `CANVAS` 5). The source is a canvas or a kept image. Each
+pixel's centre is taken to the source and sampled, bilinearly on premultiplied colours as Skia
+does, or at the nearest pixel. Edges are clamped for `drawImage` and repeated or left clear for
+a pattern.
+
+An image from another origin, unless CORS allowed it, is tainted, and so is any canvas it is
+drawn on. A canvas drawn from a tainted canvas is tainted too, and a resize doesn't clear the
+taint. `getImageData`, `toDataURL` and `toBlob` then throw a `SecurityError`. The host refuses
+the read itself (`canvas::read`): it is proved to give no pixels of a tainted surface. That a
+draw passes the taint on is code and tests (`images.html`, a live session across two origins),
+not a proof.
+
+`tests/run_canvas_tests.py` draws 31 cases in Chromium (given the same DejaVu files and the same
+picture) and compares every channel. Each case is at least 99% the same within 32 of 255. The
 cases are faces, kerning, alignment, baselines, colour, strokes, rotation, scaling, `maxWidth`,
-accents and Greek, and eight gradients. Eight `measureText` cases agree: the width within
-0.1 px, and the bounding boxes exactly.
+accents and Greek, eight gradients, and eleven `drawImage` and pattern drawings: at size, at
+fractional positions, scaled up (smoothed or not) and down, rotated, part of the picture,
+flipped, at half alpha, patterns of each repetition with a transform, and a canvas drawn on
+another. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
+exactly.
 
 **Content Security Policy.** The page's policy (`Page::csp`, set by the loader from its headers
 and `<meta>` elements) is asked through the `POLICY` call before an inline script that a script
@@ -306,9 +333,10 @@ URL pushed is not shown as the page's address.
   a time.
 - **Canvas is partial.** Text is drawn in the six DejaVu faces only: other families map to them,
   there is no `@font-face`, no shaping (Arabic letters stand alone), no `letterSpacing`, and in
-  `jspage` without `--fonts` none is drawn (`measureText` guesses from the size). A pattern
-  fills with nothing, `drawImage`
-  draws only another canvas (scripts have no images' pixels), there is no clipping, no shadows,
+  `jspage` without `--fonts` none is drawn (`measureText` guesses from the size). `drawImage`
+  takes canvases and images, not videos or `ImageBitmap`s. A pattern from a canvas reads that
+  canvas when it is drawn with, not when it was made. Scaling down samples bilinearly with no
+  mipmaps. There is no clipping, no shadows,
   no dashes and no composite operation but `source-over`, miter and bevel joins are drawn round,
   and `toDataURL` gives `data:,`. The text browser doesn't show canvases.
 - **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,

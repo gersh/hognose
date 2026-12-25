@@ -18,7 +18,13 @@ pub struct Surface {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
+    /// Whether something from another origin was drawn on it (its origin-clean flag, unset):
+    /// then the scripts can't read its pixels, and it stays so.
+    pub tainted: bool,
 }
+
+/// What reading a tainted canvas's pixels answers: the scripts throw a `SecurityError`.
+pub const TAINTED: u64 = 0xffff_ffff_ffff_fff0;
 
 /// The numbers in `s`, written in decimal (with a `-` for a negative one) and apart by spaces.
 fn numbers(s: &[u8]) -> Vec<i64> {
@@ -79,7 +85,8 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
     match find(p, node) {
         Some(i) => {
             if i < p.canvases.len() {
-                p.canvases[i] = Surface { node, width, height, rgba };
+                let tainted = p.canvases[i].tainted;
+                p.canvases[i] = Surface { node, width, height, rgba, tainted };
             }
             true
         }
@@ -87,7 +94,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
             if p.canvases.len() >= MAX_SURFACES {
                 return false;
             }
-            p.canvases.push(Surface { node, width, height, rgba });
+            p.canvases.push(Surface { node, width, height, rgba, tainted: false });
             true
         }
     }
@@ -158,16 +165,26 @@ fn mix(s: u8, t: u8, sa: u64, da: u64, oa: u64) -> u8 {
 
 /// Fills the polygons in `v[5..]` on surface `i` with the colour `v[0..4]` (RGBA), or with
 /// `clear`, takes the colour away where they cover.
-/// With `paint`, the gradient in `v` gives the colour, and the polygons come after it.
-fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: bool)
+/// With `paint` `GRADIENT`, the gradient in `v` gives the colour, and with `SOURCE` another
+/// picture's pixels (`sample`), the polygons coming after them; drawing a tainted picture
+/// taints the surface.
+fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
     ensures { length p.new.canvases ≡ length p.old.canvases }
 {
     if i >= p.canvases.len() {
         return;
     }
     let (r, g, b, a) = (byte(at(v, 0)), byte(at(v, 1)), byte(at(v, 2)), byte(at(v, 3)));
-    let gradient = if paint { Some(crate::gradient::parse(v)) } else { None };
-    let o = outline(v, if paint { crate::gradient::HEAD } else { 4 });
+    let gradient = if paint == GRADIENT { Some(crate::gradient::parse(v)) } else { None };
+    let mut from_tainted = false;
+    let source = if paint == SOURCE {
+        let (px, w, h, t) = source_pixels(p, v);
+        from_tainted = t;
+        Some(crate::sample::source(v, px, w, h))
+    } else {
+        None
+    };
+    let o = outline(v, if paint == GRADIENT { crate::gradient::HEAD } else if paint == SOURCE { crate::sample::HEAD } else { 4 });
     let bm = font::scan::render_outline(&o, 0);
     let s = &mut p.canvases[i];
     let width = int(s.width);
@@ -205,21 +222,63 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: bool)
                 if let Some((r, g, b, a)) = crate::gradient::colour(gr, x, y) {
                     over(s.rgba.as_mut_slice(), d, r, g, b, (cov as u64) * (a as u64));
                 }
+            } else if let Some(src) = &source {
+                if let Some((r, g, b, a)) = crate::sample::colour(src, x, y) {
+                    over(s.rgba.as_mut_slice(), d, r, g, b, (cov as u64) * (a as u64));
+                }
             } else {
                 over(s.rgba.as_mut_slice(), d, r, g, b, (cov as u64) * (a as u64));
             }
         }
     }
+    if from_tainted {
+        s.tainted = true;
+    }
 }
 
-/// The pixels of the rectangle `v[0..4]` (x, y, width, height) of surface `i`, RGBA, those
-/// outside it transparent black.
-fn pixels(p: &crate::Page, i: usize, v: &[i64]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    if i >= p.canvases.len() {
-        return out;
+/// Paints: a colour, a gradient, or another picture's pixels.
+const COLOUR: u64 = 0;
+const GRADIENT: u64 = 1;
+const SOURCE: u64 = 2;
+
+/// The source `v` names for `sample` (`v[0]` 0: canvas node `v[1]`, 1: image `v[1]`): its
+/// rectangle `v[2..6]`'s pixels, their width and height, and whether the source is tainted.
+fn source_pixels(p: &crate::Page, v: &[i64]) -> (Vec<u8>, i64, i64, bool) {
+    let r = [at(v, 2), at(v, 3), at(v, 4).max(0).min(65536), at(v, 5).max(0).min(65536)];
+    if at(v, 0) == 0 {
+        let Some(i) = find(p, at(v, 1).max(0) as usize) else {
+            return (Vec::new(), 0, 0, false)
+        };
+        if i >= p.canvases.len() {
+            return (Vec::new(), 0, 0, false);
+        }
+        let c = &p.canvases[i];
+        (rect(c.width, c.height, c.rgba.as_slice(), &r), r[2], r[3], c.tainted)
+    } else {
+        let k = at(v, 1).max(0) as usize;
+        if k >= p.images.len() {
+            return (Vec::new(), 0, 0, false);
+        }
+        let im = &p.images[k];
+        (rect(im.width, im.height, im.rgba.as_slice(), &r), r[2], r[3], im.tainted)
     }
-    let s = &p.canvases[i];
+}
+
+/// What the scripts may read of a surface: the pixels of the rectangle `v[0..4]`, or none if
+/// it is tainted (proved: nothing drawn from another origin is read back).
+fn read(s: &Surface, v: &[i64]) -> Option<Vec<u8>>
+    ensures { s.now.tainted ≡ true → result ≡ None }
+{
+    if s.tainted {
+        return None;
+    }
+    Some(rect(s.width, s.height, s.rgba.as_slice(), v))
+}
+
+/// The pixels of the rectangle `v[0..4]` (x, y, width, height) of a `width × height` picture,
+/// RGBA, those outside it transparent black.
+fn rect(width: usize, height: usize, rgba: &[u8], v: &[i64]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
     let (x0, y0) = (at(v, 0), at(v, 1));
     let w = at(v, 2).max(0).min(65536);
     let h = at(v, 3).max(0).min(65536);
@@ -229,13 +288,13 @@ fn pixels(p: &crate::Page, i: usize, v: &[i64]) -> Vec<u8> {
     for y in 0..h {
         for x in 0..w {
             let (sx, sy) = (x0.saturating_add(x), y0.saturating_add(y));
-            if sx >= 0 && sy >= 0 && sx < int(s.width) && sy < int(s.height) {
-                let d = ((sy as usize).saturating_mul(s.width).saturating_add(sx as usize)).saturating_mul(4);
-                if d.saturating_add(3) < s.rgba.len() {
-                    out.push(s.rgba[d]);
-                    out.push(s.rgba[d + 1]);
-                    out.push(s.rgba[d + 2]);
-                    out.push(s.rgba[d + 3]);
+            if sx >= 0 && sy >= 0 && sx < int(width) && sy < int(height) {
+                let d = ((sy as usize).saturating_mul(width).saturating_add(sx as usize)).saturating_mul(4);
+                if d.saturating_add(3) < rgba.len() {
+                    out.push(rgba[d]);
+                    out.push(rgba[d + 1]);
+                    out.push(rgba[d + 2]);
+                    out.push(rgba[d + 3]);
                     continue;
                 }
             }
@@ -274,48 +333,6 @@ fn put(p: &mut crate::Page, i: usize, v: &[i64])
                 }
             }
             k = k.saturating_add(4);
-        }
-    }
-}
-
-/// Draws the rectangle `v[1..5]` (x, y, width, height) of canvas `v[0]`'s surface onto the
-/// rectangle `v[5..9]` of surface `i`, scaled (each pixel the nearest one), source over with
-/// opacity `v[9]` (0 to 255).
-fn draw(p: &mut crate::Page, i: usize, v: &[i64])
-    ensures { length p.new.canvases ≡ length p.old.canvases }
-{
-    let Some(from) = find(p, at(v, 0).max(0) as usize) else {
-        return
-    };
-    let (sx, sy, sw, sh) = (at(v, 1), at(v, 2), at(v, 3).max(0), at(v, 4).max(0));
-    let (dx, dy, dw, dh) = (at(v, 5), at(v, 6), at(v, 7).max(0).min(65536), at(v, 8).max(0).min(65536));
-    let alpha = byte(at(v, 9));
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || dw.saturating_mul(dh) > int(MAX_PIXELS) {
-        return;
-    }
-    let src = pixels(p, from, &[sx, sy, sw, sh]);
-    if i >= p.canvases.len() {
-        return;
-    }
-    let s = &mut p.canvases[i];
-    for y in 0..dh {
-        let ty = dy.saturating_add(y);
-        if ty < 0 || ty >= int(s.height) {
-            continue;
-        }
-        let ry = (y.saturating_mul(sh) / dh).min(sh - 1);
-        for x in 0..dw {
-            let tx = dx.saturating_add(x);
-            if tx < 0 || tx >= int(s.width) {
-                continue;
-            }
-            let rx = (x.saturating_mul(sw) / dw).min(sw - 1);
-            let si = ((ry.saturating_mul(sw).saturating_add(rx)) as usize).saturating_mul(4);
-            if si.saturating_add(3) >= src.len() {
-                continue;
-            }
-            let d = ((ty as usize).saturating_mul(s.width).saturating_add(tx as usize)).saturating_mul(4);
-            over(s.rgba.as_mut_slice(), d, src[si], src[si + 1], src[si + 2], (src[si + 3] as u64) * (alpha as u64));
         }
     }
 }
@@ -426,8 +443,9 @@ fn text(p: &crate::Page, v: &[i64]) -> Vec<u8>
 /// What `CANVAS` does on canvas `node`, by `b` (proved never to take the page past
 /// `MAX_SURFACES` surfaces: it starts with none): 0 makes its surface `s`'s width and height, and
 /// clear; 1 fills polygons; 2 clears where polygons cover; 3 answers a rectangle's pixels (as
-/// u32s, for `doml`); 4 writes pixels; 5 draws another canvas; 6 lays out text (`text`); 7 fills polygons with a
-/// gradient (`gradient`). `s` holds the numbers.
+/// u32s, for `doml`); 4 writes pixels; 5 fills polygons with another picture
+/// (`sample`: a canvas or an image, for `drawImage` and patterns); 6 lays out text (`text`); 7
+/// fills polygons with a gradient (`gradient`); 8 answers whether the canvas is tainted. `s` holds the numbers.
 pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
     ensures { length p.old.canvases ≤ types.canvas-MAX_SURFACES → length p.new.canvases ≤ types.canvas-MAX_SURFACES }
 {
@@ -448,25 +466,33 @@ pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
         return crate::NO
     };
     if b == 1 || b == 2 {
-        fill(p, i, v.as_slice(), b == 2, false);
+        fill(p, i, v.as_slice(), b == 2, COLOUR);
         return 0;
     }
     if b == 7 {
-        fill(p, i, v.as_slice(), false, true);
+        fill(p, i, v.as_slice(), false, GRADIENT);
         return 0;
     }
     if b == 3 {
-        let px = pixels(p, i, v.as_slice());
+        if i >= p.canvases.len() {
+            return crate::NO;
+        }
+        let Some(px) = read(&p.canvases[i], v.as_slice()) else {
+            return TAINTED
+        };
         let n = (px.len() / 4) as u64;
         p.out = px;
         return n;
+    }
+    if b == 8 {
+        return if i < p.canvases.len() && p.canvases[i].tainted { 1 } else { 0 };
     }
     if b == 4 {
         put(p, i, v.as_slice());
         return 0;
     }
     if b == 5 {
-        draw(p, i, v.as_slice());
+        fill(p, i, v.as_slice(), false, SOURCE);
         return 0;
     }
     crate::NO

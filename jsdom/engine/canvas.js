@@ -88,7 +88,15 @@
     }
   }
   Object.defineProperty(CanvasGradient.prototype, Symbol.toStringTag, { value: 'CanvasGradient' });
-  class CanvasPattern { setTransform() {} }
+  // A pattern: its source (a canvas, read when it is drawn with, or an image), how it repeats,
+  // and its own transform.
+  class CanvasPattern {
+    constructor(source, repeat) { this._source = source; this._repeat = repeat; this._m = [1, 0, 0, 1, 0, 0]; }
+    setTransform(m = {}) {
+      const v = [m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0].map(Number);
+      if (v.every(Number.isFinite)) this._m = v;
+    }
+  }
   Object.defineProperty(CanvasPattern.prototype, Symbol.toStringTag, { value: 'CanvasPattern' });
   class ImageData {
     constructor(a, b, c) {
@@ -184,6 +192,8 @@
   }
 
   const MAX_POINTS = 100000;
+  // Whether something from another origin was drawn on the canvas.
+  const tainted = (c) => dom(CANVAS, surface(c), 8, 0, '') === 1;
   const finite = (...v) => v.every((x) => Number.isFinite(x));
   const STATE = ['fillStyle', 'strokeStyle', 'globalAlpha', 'lineWidth', 'lineCap', 'lineJoin', 'miterLimit',
     'font', 'textAlign', 'textBaseline', 'globalCompositeOperation', 'shadowBlur', 'shadowColor',
@@ -193,6 +203,10 @@
   class CanvasRenderingContext2D {
     constructor(canvas) {
       this._canvas = canvas;
+      this._defaults();
+    }
+    // The state a context starts with, and goes back to when its canvas is resized or reset.
+    _defaults() {
       this._m = [1, 0, 0, 1, 0, 0];
       this._paths = [];
       this._stack = [];
@@ -204,6 +218,7 @@
         shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, direction: 'inherit', lineDashOffset: 0,
       });
     }
+    reset() { surface(this._canvas, true); this._defaults(); }
     get canvas() { return this._canvas; }
     get fillStyle() { return this._fill; }
     set fillStyle(v) { const s = this._style(v); if (s !== null) this._fill = s; }
@@ -359,16 +374,25 @@
       if (style instanceof CanvasGradient) {
         if (!style._stops.length) return [0, 0, 0, 0];
         // The inverse of the transform: device pixels to the gradient's space.
-        const [a, b, c, d, e, f] = this._m, det = a * d - b * c;
-        if (!det) return [0, 0, 0, 0];
-        const inv = [d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det];
-        const fix = (v, s) => Math.max(-4e18, Math.min(4e18, Math.round(v * s)));
+        const inv = this._inverse();
+        if (!inv) return [0, 0, 0, 0];
         const head = [style._kind, ...inv.map((v) => fix(v, 1048576)), ...style._g.map((v) => fix(v, 65536)),
           ...style._ramp(this._alpha)];
         head.paint = 7;
         return head;
       }
-      let c = style instanceof CanvasPattern ? [0, 0, 0, 0] : parseColor(style);
+      if (style instanceof CanvasPattern) {
+        // Device pixels to the pattern's own: through the transform, then the pattern's.
+        const inv = this._inverse(), pm = style._m, det = pm[0] * pm[3] - pm[1] * pm[2];
+        if (!inv || !det) return [0, 0, 0, 0];
+        const pinv = [pm[3] / det, -pm[1] / det, -pm[2] / det, pm[0] / det, (pm[2] * pm[5] - pm[3] * pm[4]) / det, (pm[1] * pm[4] - pm[0] * pm[5]) / det];
+        const im = style._source;
+        const head = [im.kind, im.id, 0, 0, im.w, im.h, ...compose(pinv, inv).map((v) => fix(v, 1048576)),
+          Math.round(this._alpha * 255), style._repeat, this.imageSmoothingEnabled ? 1 : 0];
+        head.paint = 5;
+        return head;
+      }
+      let c = parseColor(style);
       c = c || [0, 0, 0, 1];
       return [c[0], c[1], c[2], Math.round(c[3] * this._alpha * 255)];
     }
@@ -526,7 +550,14 @@
       if (!finite(angle, x, y)) throw new TypeError('A gradient needs finite numbers');
       return new CanvasGradient(2, [angle, x, y, 0, 0, 0]);
     }
-    createPattern() { return new CanvasPattern(); }
+    createPattern(image, repetition) {
+      const im = imageSource(image);
+      const r = repetition === null || repetition === undefined ? 'repeat' : String(repetition);
+      const mode = { '': 1, repeat: 1, 'repeat-x': 2, 'repeat-y': 3, 'no-repeat': 4 }[r];
+      if (mode === undefined) throw new DOMException('Not a repetition', 'SyntaxError');
+      if (!im || !im.w || !im.h) return null;
+      return new CanvasPattern(im, mode);
+    }
     createImageData(a, b) {
       if (a instanceof ImageData) return new ImageData(a.width, a.height);
       return new ImageData(Math.abs(Math.trunc(a)), Math.abs(Math.trunc(b)));
@@ -537,8 +568,9 @@
       if (w < 0) { x += w; w = -w; }
       if (h < 0) { y += h; h = -h; }
       const img = new ImageData(w, h);
-      const px = doml(CANVAS, surface(this._canvas), 3, 0, `${x} ${y} ${w} ${h}`) || [];
-      for (let i = 0; i < px.length && i * 4 < img.data.length; i++) {
+      const px = doml(CANVAS, surface(this._canvas), 3, 0, `${x} ${y} ${w} ${h}`);
+      if (px === null && tainted(this._canvas)) throw new DOMException('The canvas has pixels from another origin', 'SecurityError');
+      for (let i = 0; px && i < px.length && i * 4 < img.data.length; i++) {
         const v = px[i];
         img.data[i * 4] = v & 255; img.data[i * 4 + 1] = (v >>> 8) & 255;
         img.data[i * 4 + 2] = (v >>> 16) & 255; img.data[i * 4 + 3] = (v >>> 24) & 255;
@@ -561,18 +593,41 @@
       dom(CANVAS, surface(this._canvas), 4, 0, out.join(' '));
     }
     drawImage(src, ...a) {
-      // Only another canvas has pixels here; an image's aren't known to the scripts.
-      if (!(src instanceof classes.HTMLCanvasElement)) return;
-      const sw0 = src.width, sh0 = src.height;
-      let [sx, sy, sw, sh, dx, dy, dw, dh] = a.length >= 8 ? a : a.length >= 4 ? [0, 0, sw0, sh0, ...a.slice(0, 4)] : [0, 0, sw0, sh0, a[0], a[1], sw0, sh0];
-      if (!finite(sx, sy, sw, sh, dx, dy, dw, dh) || !sw0 || !sh0) return;
-      const p = this._box(dx, dy, dw, dh);
-      const xs = p.map((q) => q[0]), ys = p.map((q) => q[1]);
-      const X = Math.round(Math.min(...xs)), Y = Math.round(Math.min(...ys));
-      dom(CANVAS, surface(this._canvas), 5, 0, [surface(src), Math.round(sx), Math.round(sy), Math.round(sw), Math.round(sh),
-        X, Y, Math.round(Math.max(...xs)) - X, Math.round(Math.max(...ys)) - Y, Math.round(this._alpha * 255)].join(' '));
+      const im = imageSource(src);
+      if (!im || !im.w || !im.h) return;
+      let [sx, sy, sw, sh, dx, dy, dw, dh] = a.length >= 8 ? a : a.length >= 4 ? [0, 0, im.w, im.h, ...a.slice(0, 4)] : [0, 0, im.w, im.h, a[0], a[1], im.w, im.h];
+      [sx, sy, sw, sh, dx, dy, dw, dh] = [sx, sy, sw, sh, dx, dy, dw, dh].map(Number);
+      if (!finite(sx, sy, sw, sh, dx, dy, dw, dh) || !sw || !sh || !dw || !dh) return;
+      if (sw < 0) { sx += sw; sw = -sw; }
+      if (sh < 0) { sy += sh; sh = -sh; }
+      if (dw < 0) { dx += dw; dw = -dw; }
+      if (dh < 0) { dy += dh; dh = -dh; }
+      // The source rectangle clipped to the picture, and the destination with it.
+      const kx = dw / sw, ky = dh / sh;
+      const x0 = Math.max(sx, 0), y0 = Math.max(sy, 0), x1 = Math.min(sx + sw, im.w), y1 = Math.min(sy + sh, im.h);
+      if (x1 <= x0 || y1 <= y0) return;
+      dx += (x0 - sx) * kx; dy += (y0 - sy) * ky; dw = (x1 - x0) * kx; dh = (y1 - y0) * ky;
+      [sx, sy, sw, sh] = [x0, y0, x1 - x0, y1 - y0];
+      // The whole pixels around it go to the host, and the transform from device pixels to them.
+      const rx = Math.floor(sx), ry = Math.floor(sy), rw = Math.ceil(sx + sw) - rx, rh = Math.ceil(sy + sh) - ry;
+      const inv = this._inverse();
+      if (!inv) return;
+      const to = [sw / dw, 0, 0, sh / dh, sx - rx - dx * sw / dw, sy - ry - dy * sh / dh];
+      const head = [im.kind, im.id, rx, ry, rw, rh, ...compose(to, inv).map((v) => fix(v, 1048576)),
+        Math.round(this._alpha * 255), 0, this.imageSmoothingEnabled ? 1 : 0];
+      this._send(5, head, [this._box(dx, dy, dw, dh)]);
+    }
+    _inverse() {
+      const [a, b, c, d, e, f] = this._m, det = a * d - b * c;
+      if (!det) return null;
+      return [d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det];
     }
   }
+
+  // `m` after `n`, as transforms [a, b, c, d, e, f].
+  const compose = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3],
+    m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+  const fix = (v, s) => Math.max(-4e18, Math.min(4e18, Math.round(v * s)));
 
   // The winding number of polygon `p` around the point.
   const winding = (p, x, y) => {
@@ -660,7 +715,7 @@
     set(v) {
       this.setAttribute(name, String(v >>> 0));
       const ctx = contexts.get(this);
-      if (ctx) { surface(this, true); ctx._m = [1, 0, 0, 1, 0, 0]; ctx._paths = []; ctx._stack = []; }
+      if (ctx) ctx.reset();
     },
     configurable: true,
   });
@@ -676,6 +731,6 @@
       },
       configurable: true,
     },
-    toDataURL: { value() { return 'data:,'; }, configurable: true },
-    toBlob: { value(f) { if (typeof f === "function") Promise.resolve().then(() => f(null)); }, configurable: true },
+    toDataURL: { value() { if (tainted(this)) throw new DOMException('The canvas has pixels from another origin', 'SecurityError'); return 'data:,'; }, configurable: true },
+    toBlob: { value(f) { if (tainted(this)) throw new DOMException('The canvas has pixels from another origin', 'SecurityError'); if (typeof f === "function") Promise.resolve().then(() => f(null)); }, configurable: true },
   });

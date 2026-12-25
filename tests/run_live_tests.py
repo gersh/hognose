@@ -24,6 +24,30 @@ document.getElementById('reset').addEventListener('click', () => { n = 0; docume
 document.getElementById('stay').addEventListener('click', (e) => { e.preventDefault(); document.title = 'Stayed'; });
 </script>""",
     "/other.html": b"<title>Other</title><p>The other page.",
+    # Images for scripts: the page's own, another origin's (localhost, which taints the canvas),
+    # and another origin's that CORS allows (with crossOrigin), drawn and read back.
+    "/images.html": b"""<title>Images</title><p><button id=go>Go</button><p id=out>-</p>
+<canvas id=c width=4 height=2></canvas><canvas id=d width=4 height=2></canvas><canvas id=e width=4 height=2></canvas>
+<script>
+const there = 'http://localhost:' + location.port;
+const said = [];
+const say = (s) => { said.push(s); document.getElementById('out').textContent = said.join(' | '); };
+const read = (c) => { try { return Array.from(c.getContext('2d').getImageData(1, 0, 1, 1).data).join(','); } catch (e) { return e.name; } };
+const load = (src, cross) => new Promise((ok) => { const i = new Image(); if (cross) i.crossOrigin = 'anonymous';
+  i.onload = () => ok(i); i.onerror = () => ok(null); i.src = src; });
+go.onclick = async () => {
+  const own = await load('/pic.png');
+  say('own ' + (own ? own.naturalWidth + 'x' + own.naturalHeight : 'failed'));
+  c.getContext('2d').drawImage(own, 0, 0); say('own read ' + read(c));
+  const other = await load(there + '/pic.png');
+  say('other ' + (other ? other.naturalWidth : 'failed'));
+  d.getContext('2d').drawImage(other, 0, 0); say('other read ' + read(d));
+  const allowed = await load(there + '/cors/pic.png', true);
+  e.getContext('2d').drawImage(allowed, 0, 0); say('cors read ' + read(e));
+  const refused = await load(there + '/pic.png', true);
+  say('cors refused ' + (refused ? 'loaded' : 'error'));
+};
+</script>""",
     "/visits.html": b"""<title>Visits</title><p id=v></p><script>
 const n = Number(localStorage.getItem('visits') || 0) + 1;
 localStorage.setItem('visits', n);
@@ -122,6 +146,17 @@ fetch('http://localhost:PORT/cors/star').then((r) => line('other fetch ' + r.sta
 <script src="/csp.js"></script><script src="http://localhost:PORT/csp2.js"></script>
 <p><button onclick="line('handler ran')">B</button>"""
 
+def png(w, h, px):
+    import struct, zlib
+    rows = b"".join(b"\0" + bytes(c for p in px[y * w:(y + 1) * w] for c in p) for y in range(h))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+# 4x2: red, green, blue, black; then the same backwards.
+PIC = png(4, 2, [(255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255), (0, 0, 0, 255),
+                 (0, 0, 0, 255), (0, 0, 255, 255), (0, 255, 0, 255), (255, 0, 0, 255)])
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def cors(self, path, method):
         """The CORS endpoints, on localhost: what each allows, and what it saw."""
@@ -142,6 +177,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if method == "OPTIONS":
                 headers += [("Access-Control-Allow-Methods", "PUT"), ("Access-Control-Allow-Headers", "Content-Type")]
             body = f"{method} {self.headers.get('Content-Type', '')}".encode()
+        elif path == "/cors/pic.png":
+            self.send_response(200)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(PIC)))
+            self.end_headers()
+            self.wfile.write(PIC)
+            return True
         elif path in ("/cors/away", "/cors/away-none"):
             self.send_response(302)
             to = "star" if path == "/cors/away" else "none"
@@ -194,6 +237,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/items":
             n = int(urllib.parse.parse_qs(query).get("n", ["0"])[0])
             self.reply(("[" + ",".join(f'"item {i}"' for i in range(1, n + 1)) + "]").encode(), "application/json")
+        elif path == "/pic.png":
+            self.reply(PIC, "image/png")
         else:
             self.reply(SITE.get(path))
     def do_POST(self):
@@ -269,6 +314,9 @@ def cases():
         ("fetch and XMLHttpRequest, same origin only", "/api.html", ["1", "q"],
             lambda o: "200 application/json" in screens(o)[1] and "item 3" in screens(o)[1]
                 and "xhr 200 application/json {\"a\":1}" in screens(o)[1] and "cross blocked" in screens(o)[1]),
+        ("images: drawn, and another origin's taints the canvas unless CORS allows it", "/images.html", ["1", "q"],
+            lambda o: "own 4x2 | own read 0,255,0,255 | other 4 | other read SecurityError | cors read 0,255,0,255 | cors refused error"
+                in " ".join(screens(o)[1].split())),
         ("CORS: another origin's response only where it allows the page", "/cors.html", ["1", "q"],
             lambda o: cors_ok(screens(o)[1])),
         ("CSP: only what the page's policies allow runs and loads", "/csp.html", ["1", "q"],

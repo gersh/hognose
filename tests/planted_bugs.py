@@ -1467,6 +1467,16 @@ BUGS = [
      "    if d + 3 >= g.ramp.len() {",
      "    if d >= g.ramp.len() {",
      "//jsdom"),
+    ("a tainted canvas's pixels are read back by its scripts",
+     "jsdom/src/canvas.rt",
+     "    if s.tainted {\n        return None;",
+     "    if s.tainted && s.width == 0 {\n        return None;",
+     "//jsdom"),
+    ("a page keeps one image more than the cap",
+     "jsdom/src/images.rt",
+     "    if p.images.len() >= MAX_IMAGES {",
+     "    if p.images.len() > MAX_IMAGES {",
+     "//jsdom"),
 ]
 
 def main():

@@ -109,7 +109,7 @@ nothing shows until all of it is in.
 text selection, copying out, bookmarks or downloads. The installers aren't signed.
 
 **Scripts are partly confined.** CORS works only in part (no scripts' own request headers, no
-preflight cache), a canvas draws no patterns or images, and the History API's entries
+preflight cache), a canvas has no clipping, shadows or composite modes, and the History API's entries
 stay inside the page. In WPT, `dom/nodes` passes 91%, `dom/events` 84%,
 the `fetch/api` folders 68% and `webstorage` 97%.
 
@@ -231,8 +231,10 @@ give scripts only same-origin responses or ones that allow the page. Scripts dra
 (paths, fills, strokes, transforms, pixels in and out), filled by the font rasterizer and shown
 in the window, with the number and size of canvases proved bounded. Text is drawn in the
 browser's fonts, and gradients (linear, radial, conic) are painted. Each of twenty drawings is
-at least 99% of Chromium's pixels (`jsdom/README.md`). Patterns and drawing images on a canvas
-are still missing.
+at least 99% of Chromium's pixels (`jsdom/README.md`). Images load for scripts (`new Image()`,
+`<img>` events), and are drawn with `drawImage` and patterns. Another origin's image taints a
+canvas, and a tainted canvas's pixels are proved never to be read back. Each of 31 drawings is at
+least 99% of Chromium's pixels.
 
 ### R5. A real window and the everyday features
 

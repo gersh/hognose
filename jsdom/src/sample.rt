@@ -1,0 +1,144 @@
+//! Painting with another picture's pixels: `drawImage` and patterns. The scripts' engine sends
+//! the source (a canvas, or an image `images` keeps), the rectangle of it to use, and the
+//! transform from device pixels to that rectangle's own pixels (×2^20). Each device pixel's
+//! centre is taken there and sampled, bilinearly (on premultiplied colours, as Skia does) or at
+//! the nearest pixel, with the rectangle's edges clamped (`drawImage`) or repeated (a pattern).
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+use crate::gradient::{fl, F};
+
+/// How a pattern repeats; `CLAMP` is `drawImage`'s, which repeats the edge.
+pub const CLAMP: i64 = 0;
+pub const REPEAT: i64 = 1;
+pub const REPEAT_X: i64 = 2;
+pub const REPEAT_Y: i64 = 3;
+pub const NO_REPEAT: i64 = 4;
+
+/// The numbers before the polygons: the source's kind and number, its rectangle, the
+/// transform, the opacity, how it repeats, and whether it is smoothed.
+pub const HEAD: usize = 15;
+
+#[derive(Drop)]
+pub struct Source {
+    /// The rectangle's pixels, RGBA, `w × h`.
+    pub px: Vec<u8>,
+    pub w: i64,
+    pub h: i64,
+    pub m: [F; 6],
+    pub alpha: u8,
+    pub repeat: i64,
+    pub smooth: bool,
+}
+
+fn at(v: &[i64], i: usize) -> i64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+/// The transform, opacity and modes in `v`, with the pixels `px` (`w × h`).
+pub fn source(v: &[i64], px: Vec<u8>, w: i64, h: i64) -> Source {
+    let a = at(v, 12);
+    Source {
+        px,
+        w,
+        h,
+        m: [fl(at(v, 6), 1048576.0), fl(at(v, 7), 1048576.0), fl(at(v, 8), 1048576.0),
+            fl(at(v, 9), 1048576.0), fl(at(v, 10), 1048576.0), fl(at(v, 11), 1048576.0)],
+        alpha: if a < 0 { 0 } else if a > 255 { 255 } else { a as u8 },
+        repeat: at(v, 13),
+        smooth: at(v, 14) != 0,
+    }
+}
+
+/// `x` within `0..n`, for a repeating axis.
+fn wrap(x: i64, n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let r = x % n;
+    if r < 0 { r + n } else { r }
+}
+
+/// Pixel `(x, y)` of the rectangle, as premultiplied `(r·a, g·a, b·a, a)`: clamped or repeated
+/// by the mode, and transparent past an edge that neither clamps nor repeats.
+fn texel(s: &Source, x: i64, y: i64) -> (u64, u64, u64, u64)
+    ensures { (result.0 ≤ 65025) × (result.1 ≤ 65025) × (result.2 ≤ 65025) × (result.3 ≤ 255) }
+{
+    if s.w <= 0 || s.h <= 0 {
+        return (0, 0, 0, 0);
+    }
+    let (rx, ry) = (s.repeat == REPEAT || s.repeat == REPEAT_X, s.repeat == REPEAT || s.repeat == REPEAT_Y);
+    let x = if s.repeat == CLAMP { x.max(0).min(s.w - 1) } else if rx { wrap(x, s.w) } else { x };
+    let y = if s.repeat == CLAMP { y.max(0).min(s.h - 1) } else if ry { wrap(y, s.h) } else { y };
+    if x < 0 || y < 0 || x >= s.w || y >= s.h {
+        return (0, 0, 0, 0);
+    }
+    let d = ((y as usize).saturating_mul(s.w as usize).saturating_add(x as usize)).saturating_mul(4);
+    if d.saturating_add(3) >= s.px.len() {
+        return (0, 0, 0, 0);
+    }
+    let a = s.px[d + 3] as u64;
+    ((s.px[d] as u64) * a, (s.px[d + 1] as u64) * a, (s.px[d + 2] as u64) * a, a)
+}
+
+/// `v` in 1/256, made whole: the whole part, rounded down, and the 256ths past it.
+fn split(v: i64) -> (i64, u64)
+    ensures { result.1 ≤ 255 }
+{
+    let v = v.max(-(1i64 << 40)).min(1i64 << 40);
+    let whole = if v >= 0 { v / 256 } else { -((255 - v) / 256) };
+    let part = v - whole * 256;
+    (whole, if part < 0 { 0 } else if part > 255 { 255 } else { part as u64 })
+}
+
+/// The colour the source gives device pixel `(x, y)`, its alpha times the opacity.
+pub fn colour(s: &Source, x: i64, y: i64) -> Option<(u8, u8, u8, u8)> {
+    if s.w <= 0 || s.h <= 0 {
+        return None;
+    }
+    let half: F = MaybeNan::new(0.5);
+    let (qx, qy) = (fl(x, 1.0) + half, fl(y, 1.0) + half);
+    let u = s.m[0] * qx + s.m[2] * qy + s.m[4];
+    let v = s.m[1] * qx + s.m[3] * qy + s.m[5];
+    if u.is_nan() || v.is_nan() {
+        return None;
+    }
+    let (r, g, b, a) = if s.smooth {
+        // The four pixels around the point, weighed by how near (in 256ths).
+        let su: i64 = FloatCast::cast((u - half) * MaybeNan::new(256.0));
+        let sv: i64 = FloatCast::cast((v - half) * MaybeNan::new(256.0));
+        let ((x0, fx), (y0, fy)) = (split(su), split(sv));
+        let (gx, gy) = (256 - fx, 256 - fy);
+        let t = [texel(s, x0, y0), texel(s, x0.saturating_add(1), y0), texel(s, x0, y0.saturating_add(1)),
+                 texel(s, x0.saturating_add(1), y0.saturating_add(1))];
+        let w = [gx * gy, fx * gy, gx * fy, fx * fy];
+        (weigh(t[0].0, t[1].0, t[2].0, t[3].0, w), weigh(t[0].1, t[1].1, t[2].1, t[3].1, w),
+         weigh(t[0].2, t[1].2, t[2].2, t[3].2, w), weigh(t[0].3, t[1].3, t[2].3, t[3].3, w))
+    } else {
+        let iu: i64 = FloatCast::cast(u * MaybeNan::new(256.0));
+        let iv: i64 = FloatCast::cast(v * MaybeNan::new(256.0));
+        texel(s, split(iu).0, split(iv).0)
+    };
+    if a == 0 {
+        return None;
+    }
+    let alpha = (a.min(255) * (s.alpha as u64) + 127) / 255;
+    Some((unmultiply(r, a), unmultiply(g, a), unmultiply(b, a), if alpha > 255 { 255 } else { alpha as u8 }))
+}
+
+/// Four channels' values (each at most 65025), weighed by `w` (in 65536ths, at most 65536 each).
+fn weigh(a: u64, b: u64, c: u64, d: u64, w: [u64; 4]) -> u64 {
+    let (a, b, c, d) = (a.min(65025), b.min(65025), c.min(65025), d.min(65025));
+    let (p, q, r, s) = (w[0].min(65536), w[1].min(65536), w[2].min(65536), w[3].min(65536));
+    (a * p + b * q + c * r + d * s) / 65536
+}
+
+/// A premultiplied channel `c` at opacity `a`, back to a plain one.
+fn unmultiply(c: u64, a: u64) -> u8 {
+    if a == 0 {
+        return 0;
+    }
+    let v = (c.min(1 << 40) + a.min(1 << 40) / 2) / a;
+    if v > 255 { 255 } else { v as u8 }
+}

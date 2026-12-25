@@ -581,6 +581,40 @@ pub fn script_fetch(page: &Url, u: &Url, r: &jsdom::Request, f: &mut Fetcher) ->
     }
 }
 
+/// Fetches an image a script asked for (`Image`, an `<img>`'s `src`), as the page's `img-src`
+/// allows: its status, type, URL and bytes, and whether it is tainted (from another origin, and
+/// not allowed by CORS). Without `cors` (no `crossOrigin`), one from any origin loads, tainted
+/// if it isn't the page's own. With `cors` it loads only if it is the page's own, or CORS
+/// allows the page.
+#[partial]
+#[unconfined]
+pub fn image_fetch(page: &Url, u: &Url, r: &jsdom::Request, f: &mut Fetcher) -> Option<(Fetched, bool)> {
+    if !policy::permitted(f, csp::IMG, u, page) {
+        return None;
+    }
+    let mut origin = net::by_page(page, false);
+    if r.cors {
+        origin.credentials = r.credentials == jsdom::CREDENTIALS_INCLUDE || (r.credentials == jsdom::CREDENTIALS_SAME_ORIGIN && cors::same_origin(u, page));
+        if !cors::same_origin(u, page) {
+            origin.extra.push(header_of(b"Origin", cors::origin_of(page).as_slice()));
+        }
+    }
+    let got = match send_with(f, u, b"GET", b"", b"", &origin) {
+        Ok(g) => g,
+        Err(_) => return None,
+    };
+    let same = cors::same_origin(&got.url, page) && !got.tainted;
+    if !r.cors {
+        return Some((got, !same));
+    }
+    let checked = r.credentials == jsdom::CREDENTIALS_INCLUDE;
+    if same || cors::admit(page, &got.url, got.allow.origin.as_slice(), got.allow.credentials.as_slice(), checked, got.tainted) {
+        Some((got, false))
+    } else {
+        None
+    }
+}
+
 /// Sends the requests the page's scripts made (by `script_fetch`, which keeps to the same-origin
 /// policy and CORS) and gives them the responses, then lets the scripts run, for `MAX_ROUNDS`
 /// rounds.
@@ -595,6 +629,30 @@ pub fn serve(doc: &mut Doc, f: &mut Fetcher) {
             break;
         }
         for r in requests {
+            if r.image {
+                let page = doc.url.clone();
+                let text = if let Some(data) = boxes::data_url::bytes(r.url.as_slice()) {
+                    jsdom::images::response(&mut doc.session.page, 200, b"", r.url.as_slice(), data.as_slice(), false)
+                } else {
+                    let got = match web::url::parse(r.url.as_slice(), None) {
+                        Some(u) => image_fetch(&page, &u, &r, f),
+                        None => None,
+                    };
+                    match got {
+                        Some((g, tainted)) => {
+                            let url = serialize(&g.url, false);
+                            let ct = match &g.content_type {
+                                Some(c) => c.clone(),
+                                None => Vec::new(),
+                            };
+                            jsdom::images::response(&mut doc.session.page, g.status as usize, ct.as_slice(), url.as_slice(), g.body.as_slice(), tainted)
+                        }
+                        None => b"0\0\0\0".to_vec(),
+                    }
+                };
+                jsdom::push_event(&mut doc.session.page, jsdom::RESPONSE, r.id, text);
+                continue;
+            }
             let mut text: Vec<u8> = Vec::new();
             let target = web::url::parse(r.url.as_slice(), None);
             let fetched = match &target {

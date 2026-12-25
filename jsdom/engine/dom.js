@@ -1626,6 +1626,7 @@
     }
     // A connected frame given a new `src` loads it.
     if (name === 'src' && running && rootOf(n) === 0 && dom(NS, n) === 0 && ['iframe', 'frame'].includes(local(n))) loadFrame(n);
+    if (ns === null && dom(NS, n) === 0 && local(n) === 'img') imageChanged(n, name);
     const w = wrappers[n];
     if (!w) return;
     const s = state(w);
@@ -2346,13 +2347,7 @@
       paused: { get() { return true; }, configurable: true },
     });
   }
-  Object.defineProperties(classes.HTMLImageElement.prototype, {
-    complete: { get() { return true; }, configurable: true },
-    naturalWidth: { get() { return 0; }, configurable: true },
-    naturalHeight: { get() { return 0; }, configurable: true },
-    currentSrc: { get() { return this.src; }, configurable: true },
-    decode: { value() { return Promise.resolve(); }, configurable: true },
-  });
+  // @include images.js
   for (const C of [classes.HTMLBodyElement, classes.HTMLFrameSetElement]) {
     for (const type of WINDOW_FORWARDED) {
       Object.defineProperty(C.prototype, 'on' + type, {
@@ -3351,6 +3346,8 @@
     readyState = 'interactive';
     dispatch(document, new Event('readystatechange'));
     dispatch(document, new Event('DOMContentLoaded', { bubbles: true }));
+    // An image the parser made with a load or error handler attribute loads now.
+    for (const n of descendants(0, 'img[onload], img[onerror]')) touchImage(wrap(n));
     // A frame the parser made loads its document now; the rest fire load.
     for (const f of descendants(0, 'iframe, frame')) {
       const w = wrap(f);
