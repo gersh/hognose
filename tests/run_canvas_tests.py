@@ -144,6 +144,18 @@ CASES = [
     ('exclusion', "x.fillStyle = 'rgba(0, 90, 200, 0.8)'; x.fillRect(20, 10, 120, 60); x.drawImage(IMG, 150, 10, 64, 48);"
      " x.globalCompositeOperation = 'exclusion'; x.fillStyle = 'rgba(230, 120, 20, 0.7)'; x.beginPath(); x.arc(110, 40, 32, 0, 7);"
      " x.arc(190, 30, 25, 0, 7); x.fill();"),
+    ('hue', "x.fillStyle = 'rgba(0, 90, 200, 0.8)'; x.fillRect(20, 10, 120, 60); x.drawImage(IMG, 150, 10, 64, 48);"
+     " x.globalCompositeOperation = 'hue'; x.fillStyle = 'rgba(230, 120, 20, 0.7)'; x.beginPath(); x.arc(110, 40, 32, 0, 7);"
+     " x.arc(190, 30, 25, 0, 7); x.fill();"),
+    ('saturation', "x.fillStyle = 'rgba(0, 90, 200, 0.8)'; x.fillRect(20, 10, 120, 60); x.drawImage(IMG, 150, 10, 64, 48);"
+     " x.globalCompositeOperation = 'saturation'; x.fillStyle = 'rgba(230, 120, 20, 0.7)'; x.beginPath(); x.arc(110, 40, 32, 0, 7);"
+     " x.arc(190, 30, 25, 0, 7); x.fill();"),
+    ('color', "x.fillStyle = 'rgba(0, 90, 200, 0.8)'; x.fillRect(20, 10, 120, 60); x.drawImage(IMG, 150, 10, 64, 48);"
+     " x.globalCompositeOperation = 'color'; x.fillStyle = 'rgba(230, 120, 20, 0.7)'; x.beginPath(); x.arc(110, 40, 32, 0, 7);"
+     " x.arc(190, 30, 25, 0, 7); x.fill();"),
+    ('luminosity', "x.fillStyle = 'rgba(0, 90, 200, 0.8)'; x.fillRect(20, 10, 120, 60); x.drawImage(IMG, 150, 10, 64, 48);"
+     " x.globalCompositeOperation = 'luminosity'; x.fillStyle = 'rgba(230, 120, 20, 0.7)'; x.beginPath(); x.arc(110, 40, 32, 0, 7);"
+     " x.arc(190, 30, 25, 0, 7); x.fill();"),
     ('an operator, clipped and restored', "x.fillStyle = 'purple'; x.fillRect(0, 0, 240, 80); x.save(); x.beginPath(); x.rect(40, 0, 160, 80);"
      " x.clip(); x.globalCompositeOperation = 'copy'; x.fillStyle = 'rgba(0, 200, 0, 0.5)'; x.fillRect(80, 20, 80, 40); x.restore();"
      " x.fillStyle = 'white'; x.fillRect(0, 0, 20, 20);"),

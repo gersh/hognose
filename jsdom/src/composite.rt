@@ -25,6 +25,10 @@ pub const COLOR_BURN: u64 = 17;
 pub const HARD_LIGHT: u64 = 18;
 pub const DIFFERENCE: u64 = 19;
 pub const EXCLUSION: u64 = 20;
+pub const HUE: u64 = 21;
+pub const SATURATION: u64 = 22;
+pub const COLOR: u64 = 23;
+pub const LUMINOSITY: u64 = 24;
 
 /// Whether the operator changes what the shape doesn't cover: there the source is transparent,
 /// and these give transparent black, so the whole canvas (within the clip) is drawn.
@@ -80,6 +84,96 @@ fn hard_light(s: u64, d: u64) -> u64
     }
 }
 
+/// A channel kept within -1024 to 1024, so that the sums below stay small.
+fn k(v: i64) -> i64
+    ensures { (pos 0 ≤ℤ result +ℤ pos 1024) × (result ≤ℤ pos 1024) }
+{
+    if v < -1024 { -1024 } else if v > 1024 { 1024 } else { v }
+}
+
+/// `a / b` for a positive `b`, kept within -1024 to 1024; 0 for any other `b`.
+fn quot(a: i64, b: i64) -> i64
+    ensures { (pos 0 ≤ℤ result +ℤ pos 1024) × (result ≤ℤ pos 1024) }
+{
+    if b <= 0 {
+        return 0;
+    }
+    let a = if a < -2_000_000 { -2_000_000 } else if a > 2_000_000 { 2_000_000 } else { a };
+    k(a / b)
+}
+
+/// The luminosity of a colour (channels 0 to 255 ideally): 0.3 r + 0.59 g + 0.11 b.
+fn lum(c: [i64; 3]) -> i64
+    ensures { (pos 0 ≤ℤ result +ℤ pos 1024) × (result ≤ℤ pos 1024) }
+{
+    k((30 * k(c[0]) + 59 * k(c[1]) + 11 * k(c[2])) / 100)
+}
+
+fn max3(c: [i64; 3]) -> i64
+    ensures { (pos 0 ≤ℤ result +ℤ pos 1024) × (result ≤ℤ pos 1024) }
+{
+    k(c[0].max(c[1]).max(c[2]))
+}
+
+fn min3(c: [i64; 3]) -> i64
+    ensures { (pos 0 ≤ℤ result +ℤ pos 1024) × (result ≤ℤ pos 1024) }
+{
+    k(c[0].min(c[1]).min(c[2]))
+}
+
+/// ClipColor: the colour brought within 0 to 255 keeping its luminosity.
+fn clip_colour(c: [i64; 3]) -> [i64; 3] {
+    let l = lum(c);
+    let n = min3(c);
+    let x = max3(c);
+    let mut out: [i64; 3] = [k(c[0]), k(c[1]), k(c[2])];
+    for i in 0..3 {
+        let v = k(out[i]);
+        let mut w = v;
+        if n < 0 && l > n {
+            w = k(l + quot((v - l) * l, l - n));
+        }
+        if x > 255 && x > l {
+            w = k(l + quot((k(w) - l) * (255 - l), x - l));
+        }
+        out[i] = if w < 0 { 0 } else if w > 255 { 255 } else { w };
+    }
+    out
+}
+
+/// SetLum: the colour moved to luminosity `l`.
+fn set_lum(c: [i64; 3], l: i64) -> [i64; 3] {
+    let d = k(k(l) - lum(c));
+    clip_colour([k(c[0]) + d, k(c[1]) + d, k(c[2]) + d])
+}
+
+/// SetSat: the colour with its saturation (max − min) made `s`, its hue kept.
+fn set_sat(c: [i64; 3], s: i64) -> [i64; 3] {
+    let (n, x) = (min3(c), max3(c));
+    let s = k(s);
+    let mut out: [i64; 3] = [0, 0, 0];
+    if x > n {
+        for i in 0..3 {
+            let v = k(c[i]);
+            out[i] = if v >= x { s } else if v <= n { 0 } else { quot((v - n) * s, x - n) };
+        }
+    }
+    out
+}
+
+/// The non-separable blend `B(Cs, Cb)` of hue, saturation, color or luminosity.
+fn blend3(op: u64, s: [i64; 3], b: [i64; 3]) -> [i64; 3] {
+    if op == HUE {
+        set_lum(set_sat(s, max3(b) - min3(b)), lum(b))
+    } else if op == SATURATION {
+        set_lum(set_sat(b, max3(s) - min3(s)), lum(b))
+    } else if op == COLOR {
+        set_lum(s, lum(b))
+    } else {
+        set_lum(b, lum(s))
+    }
+}
+
 /// Source colour `(r, g, b)` at opacity `sa` (0 to 255) onto the pixel at `d` of `px`, by
 /// operator `op`, the result weighed by the clip's coverage `clip` (0 to 255).
 pub fn composite(px: &mut [u8], d: usize, r: u8, g: u8, b: u8, sa: u64, clip: u64, op: u64) {
@@ -93,11 +187,18 @@ pub fn composite(px: &mut [u8], d: usize, r: u8, g: u8, b: u8, sa: u64, clip: u6
     // The result, premultiplied: its channels in 0 to 65025, its opacity 0 to 255.
     let mut out: [u64; 3] = [0, 0, 0];
     let ra: u64;
-    if op >= MULTIPLY && op <= EXCLUSION {
+    if op >= MULTIPLY && op <= LUMINOSITY {
         ra = c8(sa + da - sa * da / 255);
+        let mixed = blend3(op, [src[0] as i64, src[1] as i64, src[2] as i64], [dst[0] as i64, dst[1] as i64, dst[2] as i64]);
         for k in 0..3 {
             let (s, t) = (src[k], dst[k]);
-            out[k] = (s * sa * (255 - da) + t * da * (255 - sa) + blend(op, s, t) * sa * da) / 255;
+            let m = if op >= HUE {
+                let v = mixed[k];
+                if v < 0 { 0 } else { c8(v as u64) }
+            } else {
+                blend(op, s, t)
+            };
+            out[k] = (s * sa * (255 - da) + t * da * (255 - sa) + m * sa * da) / 255;
         }
     } else {
         let (fa, fb): (u64, u64) = if op == SOURCE_IN {

@@ -204,7 +204,8 @@
   const OPERATORS = { 'source-over': 0, 'source-in': 1, 'source-out': 2, 'source-atop': 3, 'destination-over': 4,
     'destination-in': 5, 'destination-out': 6, 'destination-atop': 7, lighter: 8, copy: 9, xor: 10, multiply: 11,
     screen: 12, overlay: 13, darken: 14, lighten: 15, 'color-dodge': 16, 'color-burn': 17, 'hard-light': 18,
-    difference: 19, exclusion: 20 };
+    difference: 19, exclusion: 20,
+    hue: 21, saturation: 22, color: 23, luminosity: 24 };
   const sentOps = new WeakMap();
 
   class CanvasRenderingContext2D {
