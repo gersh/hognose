@@ -298,9 +298,10 @@ control with the keyboard.
   double, dotted, dashed and wavy, with a thickness and an underline offset, placed and sized
   as Chromium does for DejaVu Sans (an `auto` thickness a tenth of the font size, the
   underline's top half of it below the baseline, rounded up; Blink's dash and dot lengths and
-  its wavy curves). The hand page `text-decoration.html` matches 99.8% of Chromium's pixels.
-  Not yet: gaps where descenders cross an underline (`text-decoration-skip-ink`), and dashes
-  and waves that run on from word to word (they start again at each).
+  its wavy curves). The hand page `text-decoration.html` matches 99.9% of Chromium's pixels.
+  Dashes, dots and waves are laid from where the line's content starts, so they run on from
+  word to word. Not yet: gaps where descenders cross an underline
+  (`text-decoration-skip-ink`).
 - `text-overflow: ellipsis` (`ellipsis.rt`): in a box that clips, each line whose words run
   past the content box is cut at the last whole character that leaves room for a "…", which
   is drawn after it; the rest of the line isn't drawn. Not yet: a string value, right-to-left.

@@ -74,17 +74,28 @@ fn rect(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32, round: b
 }
 
 /// The lines on the text of element `n` that `through` asks for, on a word at `(x, y, w)`.
-pub fn draw(out: &mut Vec<Item>, d: &Doc, n: usize, through: bool, word: (i64, i64, i64), size: i64, ascent: i64) {
-    let (x, y, w) = word;
+/// `origin` is where the line's content starts: dashes, dots and waves are laid from there,
+/// so that they run on from word to word.
+pub fn draw(out: &mut Vec<Item>, d: &Doc, n: usize, through: bool, word: (i64, i64, i64, i64), size: i64, ascent: i64) {
+    let (x, y, w, origin) = word;
     for l in lines_of(d, n).as_slice() {
-        items(out, l, through, x, y, w, size, ascent);
+        items(out, l, through, (x, y, w, origin), size, ascent);
     }
+}
+
+/// The first place at or before `x` that is `origin` and a whole number of `period`s.
+fn aligned(x: i64, origin: i64, period: i64) -> i64 {
+    if period <= 0 || x < origin {
+        return x;
+    }
+    sub(x, sub(x, origin) % period)
 }
 
 /// The lines of `line` that `through` asks for (lines through the text, or the others) on a
 /// word `w` wide whose pen starts at `x` on baseline `y`, in a face of `size` with ascent
 /// `ascent` (1/64 pixels).
-pub fn items(out: &mut Vec<Item>, line: &Line, through: bool, x: i64, y: i64, w: i64, size: i64, ascent: i64) {
+pub fn items(out: &mut Vec<Item>, line: &Line, through: bool, word: (i64, i64, i64, i64), size: i64, ascent: i64) {
+    let (x, y, w, origin) = word;
     if w <= 0 || line.argb >> 24 == 0 {
         return;
     }
@@ -105,12 +116,13 @@ pub fn items(out: &mut Vec<Item>, line: &Line, through: bool, x: i64, y: i64, w:
         } else {
             round_px(sub(sub(y, size.saturating_mul(5) / 16), solid / 2))
         };
-        styled(out, line, kind, x, top, w, solid, fine);
+        styled(out, line, kind, (x, w, origin), top, solid, fine);
     }
 }
 
 /// One line, its top at `top` as a solid line of thickness `solid` would be.
-fn styled(out: &mut Vec<Item>, line: &Line, kind: u8, x: i64, top: i64, w: i64, solid: i64, fine: i64) {
+fn styled(out: &mut Vec<Item>, line: &Line, kind: u8, span: (i64, i64, i64), top: i64, solid: i64, fine: i64) {
+    let (x, w, origin) = span;
     let argb = line.argb;
     let center = add(top, solid / 2);
     let t = fine.max(16);
@@ -123,18 +135,20 @@ fn styled(out: &mut Vec<Item>, line: &Line, kind: u8, x: i64, top: i64, w: i64, 
         let dotted = line.style == DOTTED;
         let (on, off) = if dotted { (t, t) } else if t < 192 { (t.saturating_mul(3), t.saturating_mul(2)) } else { (t.saturating_mul(2), t) };
         let round = dotted && t >= 192;
-        let mut at = x;
         let end = add(x, w);
+        let mut at = aligned(x, origin, add(on, off));
         for _ in 0..4096 {
             if at >= end {
                 break;
             }
-            let len = on.min(sub(end, at));
-            rect(out, at, sub(center, t / 2), len, t, argb, round);
+            // The part of this dash on the word.
+            let from = at.max(x);
+            let to = add(at, on).min(end);
+            rect(out, from, sub(center, t / 2), sub(to, from), t, argb, round);
             at = add(at, add(on, off));
         }
     } else if line.style == WAVY {
-        wavy(out, x, add(center, add(t / 2, 64)), w, t, argb);
+        wavy(out, (x, w, origin), add(center, add(t / 2, 64)), t, argb);
     } else {
         out.push(Item::Fill { x, y: top, w, h: solid, argb });
     }
@@ -142,13 +156,18 @@ fn styled(out: &mut Vec<Item>, line: &Line, kind: u8, x: i64, top: i64, w: i64, 
 
 /// Blink's wavy line along `axis`, from `x` for `w`, `t` thick (1/64 pixels): cubic curves a
 /// `step` long, each first down then up, their control points `reach` off the axis.
-fn wavy(out: &mut Vec<Item>, x: i64, axis: i64, w: i64, t: i64, argb: u32) {
+fn wavy(out: &mut Vec<Item>, span: (i64, i64, i64), axis: i64, t: i64, argb: u32) {
+    let (word_x, w, origin) = span;
     // In pixels with 6 fractional bits: step = 1 + 2·round(2t + 1/2), reach = 1/2 + round(3t + 1/2).
     let step = add(64, round_px(add(t.saturating_mul(2), 32)).saturating_mul(2));
     let reach = add(32, round_px(add(t.saturating_mul(3), 32)));
     if step <= 0 || w > (1 << 20) {
         return;
     }
+    // The curves start a whole number of steps from the origin, and are clipped to the word.
+    let x = aligned(word_x, origin, step);
+    let w_word = w;
+    let w = add(w, sub(word_x, x)).max(0).min(1 << 21);
     // The curve, sampled: 16 points a step, in 1/65536 pixels.
     const SAMPLES: i64 = 16;
     let mut pts: Vec<(i64, i64)> = Vec::new();
@@ -160,7 +179,7 @@ fn wavy(out: &mut Vec<Item>, x: i64, axis: i64, w: i64, t: i64, argb: u32) {
             let u = k;
             let n = SAMPLES;
             let v = n - u;
-            let ux = u.saturating_mul(v).saturating_mul(3 * n) / 2 + u.saturating_mul(u).saturating_mul(u);
+            let ux = (u.saturating_mul(v).saturating_mul(3 * n) / 2).saturating_add(u.saturating_mul(u).saturating_mul(u));
             let uy = u.saturating_mul(v).saturating_mul(3).saturating_mul(n - 2 * u);
             let px = add(x0, step.saturating_mul(ux) / (n * n * n));
             let py = add(axis, reach.saturating_mul(uy) / (n * n * n));
@@ -194,7 +213,7 @@ fn wavy(out: &mut Vec<Item>, x: i64, axis: i64, w: i64, t: i64, argb: u32) {
     let ox = x / 64 - 2;
     let oy = add(axis, reach) / 64 + 4;
     // Clipped to the word: the last curve may run past it.
-    out.push(Item::Clip { x, y: sub(axis, add(reach, 128)), w, h: add(reach, 128).saturating_mul(2) });
+    out.push(Item::Clip { x: word_x, y: sub(axis, add(reach, 128)), w: w_word, h: add(reach, 128).saturating_mul(2) });
     crate::svg_paint::mask(parts.as_slice(), argb, false, ox, oy, out);
     out.push(Item::Unclip);
 }
