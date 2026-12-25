@@ -13,6 +13,11 @@ new; the README has what is verified and how it is tested.
   `AbstractRange` are new. `normalize()` queues its records in the newer standard's order, and
   `createElementNS(HTML, 'x:span')` makes an `HTMLSpanElement`.
 
+- **Selection.** `getSelection()` gives the document's selection (it used to be `null`). It holds
+  one live range with a direction, and has `setBaseAndExtent`, `extend`, `collapse`,
+  `selectAllChildren`, `containsNode`, `deleteFromDocument` and the rest. A range can now start or
+  end in an `Attr`.
+
 - **Mutation observers.** A node removed from an observed subtree stays observed until the
   observer is next notified (transient registered observers), `replaceChild` and `outerHTML`
   queue the records the standard says, in its order.

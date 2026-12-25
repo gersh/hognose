@@ -1192,9 +1192,11 @@
         // Each sibling's data is appended (if any) just before it is removed.
         for (const x of merged) {
           const d = dataOf(x);
-          if (d !== '') replaceDataSteps(t, length, 0, d);
-          rangesMerge(t, x, length);
-          length += d.length;
+          if (d !== '') {
+            replaceDataSteps(t, length, 0, d);
+            rangesMerge(t, x, length);
+            length += d.length;
+          }
           remove(x);
         }
       }
@@ -2681,7 +2683,7 @@
     execCommand() { return false; }
     queryCommandSupported() { return false; }
     elementFromPoint() { return null; }
-    getSelection() { return null; }
+    getSelection() { return this.defaultView ? selectionOf(id(this)) : null; }
   }
   parentNodeMixin(Document);
   defineHandlers(Document.prototype, HANDLERS);
@@ -3285,7 +3287,7 @@
     HTMLCollection, DOMTokenList, CSSStyleDeclaration, DOMException, DOMRect, DOMParser, XMLSerializer,
     Event, CustomEvent, UIEvent, FocusEvent, MouseEvent, WheelEvent, PointerEvent, SubmitEvent, KeyboardEvent, InputEvent, ErrorEvent, PopStateEvent,
     HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent,
-    StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, AbstractRange, StaticRange, TreeWalker,
+    StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, AbstractRange, StaticRange, Selection, TreeWalker,
     NodeIterator, NodeFilter, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     XMLHttpRequest, IntersectionObserver, ResizeObserver, Window: function Window() { throw new TypeError('Illegal constructor'); },
     setTimeout: (f, ms, ...args) => setTimer(f, ms, args, false),
@@ -3312,7 +3314,7 @@
     getComputedStyle: (e) => e.style,
     matchMedia: (q) => ({ matches: /print/.test(q) ? false : /prefers-reduced-motion|max-width/.test(q), media: String(q), onchange: null,
       addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } }),
-    getSelection: () => null,
+    getSelection: () => selectionOf(id(document)),
   };
   for (const k in classes) win[k] = classes[k];
   for (const k of Object.keys(win)) {
