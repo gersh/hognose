@@ -91,6 +91,7 @@ document.getElementById('box').style.background = c; };</script>""",
     '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
     '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
     '/titled.html': "<title>A  titled\tpage</title>" + STYLE + block('#00aa00'),
+    '/ahead.html': STYLE + block('#ff0000') + "<img src=/later/a.png width=60 height=40 style='display:block'><p>after",
     '/six.html': STYLE + ''.join(f"<img src=/late/{k}.png width=40 height=30 style='display:block;margin-left:{20 + 50 * k}px'>" for k in range(6)),
     '/downloads.html': STYLE + "<p><a href=/files/data.bin style='font-size:30px'>data</a><p><a href=/report style='font-size:30px'>report</a>",
     '/find.html': STYLE + block('#ff0000', 300) + "<p style='font-size:40px; margin:0'>a needle here</p>"
@@ -117,6 +118,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/slow.html':
             time.sleep(SLOW)
             self.reply(f"{STYLE}{block('#00aa00')}<p>slow".encode())
+        elif path.startswith('/later/'):
+            time.sleep(2.5)
+            self.reply(png(8, 4, (0, 0xaa, 0)), 'image/png')
         elif path.startswith('/late/'):
             # Each picture takes a while: fetched one at a time, six take six times as long.
             time.sleep(0.8)
@@ -908,6 +912,33 @@ def case_parallel(base):
         assert spread < 1.2, f'the pictures came over {spread:.1f} s: one at a time'
     finally:
         g.close()
+
+def case_ahead(base):
+    """A page is drawn before its pictures come: its text and boxes show while a picture that
+    takes 2.5 s is on its way, and the picture shows when it comes."""
+    for args in (['--engine', ENGINE], []):
+        # The first page loads before the window listens: go to this one from another.
+        g = Gui(base + '/blue.html', args)
+        try:
+            c = g.connect()
+            go_to(c, base + '/ahead.html')
+            start = time.time()
+            first = None
+            while time.time() - start < 10:
+                c.request(False)
+                c.message()
+                red = near(at(c, 50, BAR + 10), RED)
+                green = near(at(c, 30, BAR + 78), GREEN)
+                if red and first is None:
+                    first = time.time() - start
+                    assert not green, f'the picture was there with the page: nothing went ahead ({args})'
+                if green:
+                    break
+                time.sleep(0.1)
+            assert first is not None and first < 1.5, f'the page showed only after {first} s ({args})'
+            assert green, f'the picture never showed ({args})'
+        finally:
+            g.close()
 
 def case_noscript(base):
     """With scripts, <noscript> shows nothing; without them, its content."""

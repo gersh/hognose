@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Pages drawn before their pictures**: the window shows a page once its HTML and style sheets
+  are in, then adds its pictures when they come (`case_ahead`, with and without scripts).
+
 - **Several resources at once**: a page's images and linked style sheets are fetched six at a
   time (`net::send_all`), with the cache and cookies kept in order. A scripted page's images are
   no longer fetched twice. A saved sfpublicworks.org, served with 100 ms per response, loads its

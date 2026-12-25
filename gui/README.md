@@ -34,6 +34,8 @@ the page the last one left.
   into the field.
 - **Scrolling:** the wheel, Up and Down, Page Up and Page Down, Space and Shift+Space, Home and
   End. A `#fragment` link scrolls to its element without fetching the page again.
+- **Pages before their pictures:** a page shows as soon as its HTML and style sheets are in, and
+  its pictures (fetched six at a time) are added as they come. Its scripts wait until then.
 - **Resizing:** a viewer that takes ExtendedDesktopSize (TigerVNC, noVNC with "remote
   resizing") is told the window takes SetDesktopSize; asking for a size (kept within 200 × 100 and
   4096 × 4096) lays the page out again for it, and the viewer is told the size it got.

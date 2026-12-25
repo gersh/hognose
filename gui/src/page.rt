@@ -127,7 +127,7 @@ pub struct Browser {
 
 /// A navigation: where, with what form, from where, whether it is a new step in the history,
 /// and whether to show the page's source.
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub struct Going {
     pub url: Url,
     pub form: Option<Form>,
@@ -140,14 +140,27 @@ pub struct Going {
 #[derive(Drop)]
 pub struct Loaded {
     pub f: Fetcher,
-    pub page: Result<Page, Vec<u8>>,
+    pub page: Opened,
 }
+
+/// What a load made: a page, or the pictures of the page it sent ahead (`Loading::early`).
+#[derive(Drop)]
+pub enum Opened {
+    Page(Result<Page, Vec<u8>>),
+    Pictures(loader::Pictures),
+}
+
+/// Where a load puts the page it shows before its pictures have come.
+pub type Early = Arc<Mutex<Option<Page>>>;
 
 /// A page loading in another thread, which puts what it made into `slot`.
 #[derive(Drop)]
 pub struct Loading {
     pub going: Going,
     pub slot: Arc<Mutex<Option<Loaded>>>,
+    /// The page, sent ahead of its pictures, and whether it is shown.
+    pub early: Early,
+    pub shown_early: bool,
     pub worker: Option<JoinHandle<()>>,
     /// Whether the user stopped it: what comes back is dropped.
     pub stopped: bool,
@@ -298,13 +311,15 @@ fn start(b: &mut Browser, going: Going) {
     let engine = b.engine.clone();
     let slot: Arc<Mutex<Option<Loaded>>> = Arc::new(Mutex::new(None));
     let theirs = slot.clone();
+    let early: Early = Arc::new(Mutex::new(None));
+    let ahead = early.clone();
     let url = going.url.clone();
     let form = going.form.clone();
     let origin = going.origin.clone();
     let view = going.view;
     let downloads = b.downloads.clone();
     let worker = std::thread::spawn(move || {
-        let page = open(&mut f, &engine, &url, form.as_ref(), &origin, view, &downloads);
+        let page = open(&mut f, &engine, &url, form.as_ref(), &origin, view, &downloads, &ahead);
         let mut g = theirs.lock();
         *g = Some(Loaded { f, page });
     });
@@ -312,13 +327,24 @@ fn start(b: &mut Browser, going: Going) {
     b.bar.editing = false;
     b.bar.selected = false;
     b.bar.loading = true;
-    b.loading = Some(Loading { going, slot, worker: Some(worker), stopped: false, started: std::time::Instant::try_now().ok() });
+    b.loading = Some(Loading { going, slot, early, shown_early: false, worker: Some(worker), stopped: false, started: std::time::Instant::try_now().ok() });
 }
 
 /// Whether a page is loading.
 #[total]
 pub fn is_loading(b: &Browser) -> bool {
     b.loading.is_some()
+}
+
+/// Whether the page shown was sent ahead of its pictures, which are still coming: until they
+/// come the loading thread has the fetcher, so the page's scripts wait and nothing is fetched
+/// for it here.
+#[total]
+pub fn early_shown(b: &Browser) -> bool {
+    match &b.loading {
+        Some(l) => l.shown_early,
+        None => false,
+    }
 }
 
 /// Stops the page being loaded: what it brings is dropped, and the bar shows the page shown.
@@ -341,6 +367,28 @@ pub fn stop(b: &mut Browser) {
 #[partial]
 #[unconfined]
 pub fn poll(b: &mut Browser) -> bool {
+    // The page sent ahead of its pictures: shown now, unless the load was stopped.
+    let ahead = match &b.loading {
+        Some(l) if !l.stopped && !l.shown_early && b.queued.is_none() => {
+            let mut g = l.early.lock();
+            g.take()
+        }
+        _ => None,
+    };
+    if let Some(page) = ahead {
+        let going = match &mut b.loading {
+            Some(l) => {
+                l.shown_early = true;
+                Some(l.going.clone())
+            }
+            None => None,
+        };
+        if let Some(g) = going {
+            show(b, g.url, g.form, g.push, g.view, Ok(page));
+            b.bar.loading = true;
+            return true;
+        }
+    }
     let done = match &b.loading {
         Some(l) => {
             let mut g = l.slot.lock();
@@ -367,8 +415,26 @@ pub fn poll(b: &mut Browser) -> bool {
         // Stopped: the page shown stays, and so does the frame.
         return false;
     }
-    let going = l.going;
-    show(b, going.url, going.form, going.push, going.view, loaded.page);
+    match loaded.page {
+        Opened::Page(page) => {
+            let going = l.going;
+            show(b, going.url, going.form, going.push, going.view, page);
+        }
+        Opened::Pictures(pictures) => {
+            if !l.shown_early {
+                return false;
+            }
+            // The pictures of the page shown: added, and the page laid out with them.
+            for (url, picture) in pictures.urls.into_iter().zip(pictures.pictures.into_iter()) {
+                if !b.page.images.urls.contains(&url) {
+                    b.page.images.urls.push(url);
+                    b.page.images.pictures.push(picture);
+                }
+            }
+            arrange(b);
+            clamp(b);
+        }
+    }
     true
 }
 
@@ -433,10 +499,36 @@ fn show(b: &mut Browser, url: Url, form: Option<Form>, push: bool, view: bool, o
 
 #[partial]
 #[unconfined]
-pub fn open(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool, downloads: &Option<Vec<u8>>) -> Result<Page, Vec<u8>> {
+pub fn open(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool, downloads: &Option<Vec<u8>>, early: &Early) -> Opened {
+    match open_page(f, engine, url, form, origin, view, downloads, early) {
+        Ok(Some(pictures)) => Opened::Pictures(pictures),
+        Ok(None) => Opened::Page(Err(b"the page went ahead without its pictures".to_vec())),
+        Err(page) => Opened::Page(page),
+    }
+}
+
+/// Sends `page` ahead (to be shown before its pictures come), then fetches the pictures of
+/// `sources`.
+#[partial]
+#[unconfined]
+fn send_ahead(page: Page, sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher, early: &Early) -> loader::Pictures {
+    {
+        let mut g = early.lock();
+        *g = Some(page);
+    }
+    let mut pictures = loader::no_pictures();
+    loader::fetch_pictures(sources, base, f, &mut pictures);
+    pictures
+}
+
+/// `open`: `Err` with the page (or why there is none) when it is done, or `Ok` with the pictures
+/// of a page sent ahead.
+#[partial]
+#[unconfined]
+fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool, downloads: &Option<Vec<u8>>, early: &Early) -> Result<Option<loader::Pictures>, Result<Page, Vec<u8>>> {
     let fetched = match loader::fetch(url, form, origin, f) {
         Ok(g) => g,
-        Err(e) => return Err(net::describe(&e)),
+        Err(e) => return Err(Err(net::describe(&e))),
     };
     if !view && crate::download::is_download(&fetched.content_type, fetched.disposition.as_slice()) {
         let saved = match downloads {
@@ -447,7 +539,7 @@ pub fn open(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Opt
             None => Err(b"no folder for downloads was given (--downloads DIR)".to_vec()),
         };
         let html = crate::download::page(&fetched.url, fetched.body.len(), &saved);
-        return Ok(still(html.as_slice(), Some(fetched.url.clone())));
+        return Err(Ok(still(html.as_slice(), Some(fetched.url.clone()))));
     }
     if view {
         let ct = match &fetched.content_type {
@@ -456,31 +548,32 @@ pub fn open(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Opt
         };
         let text = web::encoding::decode(fetched.body.as_slice(), ct);
         let shown = devtools::source::source_page(text.as_slice(), serialize(&fetched.url, false).as_slice());
-        return Ok(still(shown.as_slice(), Some(fetched.url.clone())));
+        return Err(Ok(still(shown.as_slice(), Some(fetched.url.clone()))));
     }
     let parsed = loader::parse_fetched(&fetched);
     let root = parsed.root;
     let address = Some(fetched.url.clone());
     if let Some(e) = engine {
         if parsed.html {
-            let mut doc = loader::open(&fetched, parsed, f, e.as_slice(), true);
-            // The pictures the load thread fetched, so the window doesn't fetch them again.
-            let images = core::mem::replace(&mut doc.pictures, loader::no_pictures());
+            // Its pictures come after it is shown.
+            let doc = loader::open(&fetched, parsed, f, e.as_slice(), false);
+            let base = loader::base_url(jsdom::view(&doc.session.page), &doc.url);
+            let sources = loader::image_sources(jsdom::view(&doc.session.page), root, &base);
             // Scripts run, so `<noscript>` shows nothing (the parser, scripting off, made
             // elements of its content). A `<noscript>` in `<head>` is not covered: there the
             // parser, scripting off, ends it at its first body element, which then shows.
             let mut sheets: Vec<Vec<u8>> = Vec::new();
             sheets.push(NOSCRIPT.to_vec());
             sheets.extend_from_slice(doc.sheets.as_slice());
-            return Ok(Page { source: Source::Live(doc), root, sheets, images, url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false });
+            let page = Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false };
+            return Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)));
         }
     }
     let base = loader::base_url(&parsed.dom, &fetched.url);
     let sheets = loader::sheets_of(&parsed.dom, root, &base, f);
-    let mut images = loader::no_pictures();
     let sources = loader::image_sources(&parsed.dom, root, &base);
-    loader::fetch_pictures(sources.as_slice(), &base, f, &mut images);
-    Ok(Page { source: Source::Still(parsed.dom), root, sheets, images, url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false })
+    let page = Page { source: Source::Still(parsed.dom), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false };
+    Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)))
 }
 
 /// Where the element a URL's fragment names starts, in page pixels.
@@ -544,8 +637,9 @@ const NOSCRIPT: &[u8] = b"noscript { display: none }";
 #[partial]
 #[unconfined]
 pub fn arrange(b: &mut Browser) {
+    let early = early_shown(b);
     // A live page's scripts may have added or changed style sheets.
-    if let Source::Live(d) = &mut b.page.source {
+    if let (Source::Live(d), false) = (&mut b.page.source, early) {
         if loader::refresh_sheets(d, &mut b.f) {
             let mut sheets: Vec<Vec<u8>> = Vec::new();
             sheets.push(NOSCRIPT.to_vec());
@@ -568,7 +662,7 @@ pub fn arrange(b: &mut Browser) {
         _ => None,
     };
     if let Some((base, v)) = wanted {
-        if v.len() > 0 && b.page.images.urls.len() < loader::MAX_IMAGES {
+        if v.len() > 0 && b.page.images.urls.len() < loader::MAX_IMAGES && !early {
             loader::fetch_pictures(v.as_slice(), &base, &mut b.f, &mut b.page.images);
             arrange_once(b);
         }
@@ -581,8 +675,10 @@ fn arrange_once(b: &mut Browser) {
     let zoom = b.zoom;
     let w = boxes::zoom::unscale(b.width.min(4096) as i64, zoom).max(1);
     let vh = boxes::zoom::unscale(view_height(b), zoom).max(1);
-    // A live page's scripts may have added images: fetch the new ones.
-    if let Source::Live(d) = &b.page.source {
+    // A live page's scripts may have added images: fetch the new ones (not while the page's own
+    // pictures are still coming).
+    let early = early_shown(b);
+    if let (Source::Live(d), false) = (&b.page.source, early) {
         if let Some(u) = &b.page.url {
             let base = loader::base_url(jsdom::view(&d.session.page), u);
             let sources = loader::image_sources(jsdom::view(&d.session.page), b.page.root, &base);
