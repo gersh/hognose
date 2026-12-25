@@ -74,6 +74,34 @@ pub fn key(b: &mut Browser, down: bool, sym: u32) {
             crate::find::zoom_to(b, 100);
             return;
         }
+        Key::Char(c) if command && (c == 0x74 || c == 0x54) => {
+            // Ctrl-T: a new tab.
+            crate::tabs::open(b);
+            return;
+        }
+        Key::Char(c) if command && (c == 0x77 || c == 0x57) => {
+            // Ctrl-W: close this tab.
+            crate::tabs::close(b);
+            return;
+        }
+        Key::Char(c) if command && c >= 0x31 && c <= 0x39 => {
+            // Ctrl-1 to Ctrl-8: that tab; Ctrl-9: the last.
+            let i = if c == 0x39 { crate::tabs::count(b).saturating_sub(1) } else { (c - 0x31) as usize };
+            crate::tabs::show(b, i);
+            return;
+        }
+        Key::Tab if b.modifiers & CONTROL != 0 => {
+            crate::tabs::step(b, b.modifiers & SHIFT == 0);
+            return;
+        }
+        Key::PageDown if b.modifiers & CONTROL != 0 => {
+            crate::tabs::step(b, true);
+            return;
+        }
+        Key::PageUp if b.modifiers & CONTROL != 0 => {
+            crate::tabs::step(b, false);
+            return;
+        }
         Key::Char(c) if command && (c == 0x63 || c == 0x43) => {
             // Ctrl-C: copy what is selected.
             crate::select::copy(b);
@@ -483,7 +511,7 @@ pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
         return;
     }
     // A drag with the button held selects text.
-    if buttons & 1 != 0 && pressed & 1 == 0 && y >= BAR as i64 {
+    if buttons & 1 != 0 && pressed & 1 == 0 && y >= crate::tabs::top(b) {
         crate::select::drag(b, x, y);
         return;
     }
@@ -493,6 +521,13 @@ pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
     }
     if pressed & 16 != 0 {
         scroll_by(b, STEP);
+    }
+    // A middle click on a link opens it in a tab behind.
+    if pressed & 2 != 0 && y >= crate::tabs::top(b) {
+        if let Some(g) = link_under(b, x, y) {
+            crate::tabs::open_behind(b, g);
+        }
+        return;
     }
     if pressed & 1 == 0 {
         return;
@@ -530,9 +565,21 @@ pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
             None => Vec::new(),
         };
     }
+    if y < crate::tabs::top(b) {
+        b.popup = None;
+        crate::tabs::press(b, x);
+        return;
+    }
+    // A Ctrl+click on a link opens it in a tab behind.
+    if b.modifiers & (CONTROL | META) != 0 {
+        if let Some(g) = link_under(b, x, y) {
+            crate::tabs::open_behind(b, g);
+            return;
+        }
+    }
     crate::select::press(b, x, y);
     let px = x;
-    let py = y.saturating_sub(BAR as i64).saturating_add(b.page.scroll);
+    let py = y.saturating_sub(crate::tabs::top(b)).saturating_add(b.page.scroll);
     // A click in the open list picks an option; anywhere else closes it.
     if let Some(p) = &b.popup {
         let inside = px >= p.x && px < p.x.saturating_add(p.w.max(60)) && py > p.y;
@@ -665,6 +712,19 @@ pub fn click(b: &mut Browser, n: usize) {
         run_scripts(b);
         return;
     }
+    if let Some(u) = link_of(b, n) {
+        let origin = match &b.page.url {
+            Some(here) => net::by_page(here, true),
+            None => return,
+        };
+        go(b, u, None, &origin, true);
+    }
+}
+
+/// Where the link around node `n` goes, if it is in one.
+#[partial]
+#[unconfined]
+pub fn link_of(b: &Browser, n: usize) -> Option<Url> {
     let dom = dom_of(&b.page);
     let mut m = n;
     let mut href: Option<Vec<u8>> = None;
@@ -681,15 +741,23 @@ pub fn click(b: &mut Browser, n: usize) {
             None => break,
         }
     }
-    let Some(h) = href else {
-        return
-    };
-    let Some(here) = &b.page.url else {
-        return
-    };
+    let h = href?;
+    let here = b.page.url.as_ref()?;
     let base = loader::base_url(dom, here);
-    let origin = net::by_page(here, true);
-    if let Some(u) = web::url::parse(h.as_slice(), Some(&base)) {
-        go(b, u, None, &origin, true);
-    }
+    web::url::parse(h.as_slice(), Some(&base))
+}
+
+/// The link under window point `(x, y)`, as a load to start.
+#[partial]
+#[unconfined]
+pub fn link_under(b: &Browser, x: i64, y: i64) -> Option<Going> {
+    let py = y.saturating_sub(crate::tabs::top(b)).saturating_add(b.page.scroll);
+    let a = b.page.arranged.as_ref()?;
+    let d = boxes_of(b, a);
+    let z = a.zoom;
+    let n = hit(&d, &a.layout, boxes::zoom::unscale(x.saturating_mul(64), z), boxes::zoom::unscale(py.saturating_mul(64), z))?;
+    let n = page_node(a, dom_of(&b.page).len(), n);
+    let url = link_of(b, n)?;
+    let origin = net::by_page(b.page.url.as_ref()?, true);
+    Some(Going { url, form: None, origin, push: true, view: false })
 }

@@ -1,0 +1,298 @@
+//! Tabs. Each tab has its own history, page, address field, find field, selection and zoom; the
+//! one shown keeps them in the `Browser`'s fields, and the others wait in `Browser::tabs`, in
+//! order, with the shown one's place at `Browser::current`. Ctrl+T opens a tab (its address
+//! field ready for typing), Ctrl+W closes one, Ctrl+Tab and Ctrl+Shift+Tab (or Ctrl+PageDown and
+//! Ctrl+PageUp) go to the next and the one before, and Ctrl+1 to Ctrl+8 to that tab, Ctrl+9 to
+//! the last. A middle click, or a Ctrl+click, on a link opens it in a tab behind this one, which
+//! loads when it is first shown.
+//!
+//! While there are two tabs or more, a strip below the bar shows them, the shown one lit, each
+//! with its title (or address) and a close cross, then a `+` for a new tab. A tab behind is
+//! paused: its scripts' timers wait, and the loader (one fetcher, so one load at a time)
+//! finishes a load under way before another tab is shown.
+
+use boxes::paint::Item;
+use html::Dom;
+use shell::{BAR, Bar};
+use crate::page::*;
+
+/// A tab not shown.
+#[derive(Drop)]
+pub struct Tab {
+    pub history: Vec<Entry>,
+    pub at: usize,
+    pub page: Page,
+    pub bar: Bar,
+    pub find: Option<crate::find::Finding>,
+    pub selection: Option<crate::select::Selection>,
+    pub zoom: i64,
+    /// Where it goes when it is shown (a link opened behind).
+    pub queued: Option<Going>,
+}
+
+/// The strip's height, and the most tabs.
+pub const STRIP: i64 = 28;
+pub const MOST: usize = 64;
+const PLUS_W: i64 = 32;
+const CLOSE_W: i64 = 22;
+
+/// How many tabs there are.
+#[total]
+pub fn count(b: &Browser) -> usize {
+    b.tabs.len().saturating_add(1)
+}
+
+/// Where the page starts in the window: below the bar, and the strip if it shows.
+#[total]
+pub fn top(b: &Browser) -> i64 {
+    if b.tabs.len() > 0 { BAR as i64 + STRIP } else { BAR as i64 }
+}
+
+/// A new tab, empty, its address field ready for typing.
+#[partial]
+#[unconfined]
+fn empty(zoom: i64) -> Tab {
+    Tab {
+        history: Vec::new(),
+        at: 0,
+        page: blank(),
+        bar: Bar { address: Vec::new(), editing: true, selected: false, can_back: false, can_forward: false, loading: false },
+        find: None,
+        selection: None,
+        zoom,
+        queued: None,
+    }
+}
+
+/// Shows tab `t`, giving back the one that was shown.
+#[partial]
+#[unconfined]
+fn swap(b: &mut Browser, t: Tab) -> Tab {
+    let old = Tab {
+        history: core::mem::replace(&mut b.history, t.history),
+        at: core::mem::replace(&mut b.at, t.at),
+        page: core::mem::replace(&mut b.page, t.page),
+        bar: core::mem::replace(&mut b.bar, t.bar),
+        find: core::mem::replace(&mut b.find, t.find),
+        selection: core::mem::replace(&mut b.selection, t.selection),
+        zoom: core::mem::replace(&mut b.zoom, t.zoom),
+        queued: core::mem::replace(&mut b.queued, t.queued),
+    };
+    b.popup = None;
+    b.inspector = None;
+    old
+}
+
+/// After another tab is shown, or the strip came or went: lays it out for the room there is
+/// now, and starts the load it was waiting for.
+#[partial]
+#[unconfined]
+fn settle(b: &mut Browser) {
+    arrange(b);
+    clamp(b);
+    if let Some(g) = b.queued.take() {
+        go_view(b, g.url, g.form, &g.origin, g.push, g.view);
+    }
+}
+
+/// Ctrl+T: a new tab after this one, shown, its address field ready.
+#[partial]
+#[unconfined]
+pub fn open(b: &mut Browser) {
+    if count(b) >= MOST {
+        return;
+    }
+    wait(b);
+    let t = empty(100);
+    let old = swap(b, t);
+    let at = b.current.min(b.tabs.len());
+    b.tabs.insert(at, old);
+    b.current = at.saturating_add(1);
+    settle(b);
+}
+
+/// A middle click on a link: a tab after this one that goes to `url` when shown.
+#[partial]
+#[unconfined]
+pub fn open_behind(b: &mut Browser, going: Going) {
+    if count(b) >= MOST {
+        return;
+    }
+    let mut t = empty(b.zoom);
+    t.bar.editing = false;
+    t.bar.address = address_of(&going.url, going.view);
+    t.queued = Some(going);
+    let first = b.tabs.len() == 0;
+    let at = b.current.min(b.tabs.len());
+    b.tabs.insert(at, t);
+    if first {
+        // The strip appears: less room for the page.
+        arrange(b);
+        clamp(b);
+    }
+}
+
+/// Shows tab `i` (in order, counting the one shown).
+#[partial]
+#[unconfined]
+pub fn show(b: &mut Browser, i: usize) {
+    if i == b.current || i >= count(b) {
+        return;
+    }
+    wait(b);
+    let shown = swap(b, empty(100));
+    let at = b.current.min(b.tabs.len());
+    b.tabs.insert(at, shown);
+    if i < b.tabs.len() {
+        let t = b.tabs.remove(i);
+        let _ = swap(b, t);
+        b.current = i;
+    }
+    settle(b);
+}
+
+/// Ctrl+Tab (or the one before): the next tab, round from the last to the first.
+#[partial]
+#[unconfined]
+pub fn step(b: &mut Browser, forward: bool) {
+    let n = count(b);
+    if n < 2 {
+        return;
+    }
+    let c = b.current.min(n - 1);
+    let i = if forward { if c + 1 >= n { 0 } else { c + 1 } } else if c == 0 { n - 1 } else { c - 1 };
+    show(b, i);
+}
+
+/// Ctrl+W: closes the tab shown, showing the one after it (or before, if it was the last). The
+/// last tab left is emptied instead.
+#[partial]
+#[unconfined]
+pub fn close(b: &mut Browser) {
+    wait(b);
+    if b.tabs.len() == 0 {
+        let _ = swap(b, empty(100));
+        settle(b);
+        return;
+    }
+    let next = if b.current < b.tabs.len() { b.current } else { b.tabs.len() - 1 };
+    let t = b.tabs.remove(next);
+    let _ = swap(b, t);
+    b.current = next;
+    settle(b);
+}
+
+/// The title of the page shown in `page`: its `<title>`'s text, white space collapsed, or else
+/// its address.
+#[partial]
+#[unconfined]
+fn title_of(page: &Page, bar: &Bar) -> Vec<u8> {
+    let dom: &Dom = dom_of(page);
+    let mut out: Vec<u8> = Vec::new();
+    for n in 0..dom.len() {
+        if out.len() == 0 && dom.is_html(n, html::Tag::Title) {
+            let mut gap = false;
+            let mut text: Vec<u8> = Vec::new();
+            for &k in dom.children(n) {
+                if let Some(node) = dom.node(k) {
+                    if let html::Data::Text(t) = &node.data {
+                        text.extend_from_slice(t.as_slice());
+                    }
+                }
+            }
+            for &c in text.as_slice() {
+                if c == b' ' || c == b'\n' || c == b'\t' || c == b'\r' {
+                    gap = out.len() > 0;
+                } else {
+                    if gap {
+                        out.push(b' ');
+                        gap = false;
+                    }
+                    out.push(c);
+                }
+            }
+        }
+    }
+    if out.len() == 0 {
+        out = bar.address.clone();
+    }
+    if out.len() == 0 {
+        out = b"New tab".to_vec();
+    }
+    out
+}
+
+/// Each tab's place on the strip: the first's left and each one's width (pixels).
+#[total]
+fn places(b: &Browser) -> (i64, i64) {
+    let n = count(b).min(MOST).max(1) as i64;
+    let room = (b.width.min(1 << 16) as i64 - PLUS_W).max(n);
+    (0, (room / n).min(220).max(1))
+}
+
+/// Pixels `v` in 1/64 pixels, kept within the window's reach.
+#[total]
+fn at(v: i64) -> i64 {
+    v.max(-(1 << 20)).min(1 << 20) * 64
+}
+
+/// The strip, in window coordinates.
+#[partial]
+#[unconfined]
+pub fn strip(b: &Browser) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    if b.tabs.len() == 0 {
+        return out;
+    }
+    let window = b.width.min(1 << 16) as i64;
+    let y = BAR as i64;
+    out.push(Item::Fill { x: 0, y: at(y), w: at(window), h: at(STRIP), argb: 0xffdee1e6 });
+    let (left, w) = places(b);
+    let n = count(b).min(MOST);
+    let mut k: usize = 0;
+    let mut x = left;
+    for i in 0..n {
+        let shown = i == b.current;
+        let title = if shown {
+            title_of(&b.page, &b.bar)
+        } else {
+            match b.tabs.get(k) {
+                Some(t) => {
+                    k = k.saturating_add(1);
+                    title_of(&t.page, &t.bar)
+                }
+                None => Vec::new(),
+            }
+        };
+        out.push(Item::Fill { x: at(x.saturating_add(1)), y: at(y + 3), w: at(w.saturating_sub(2).max(0)), h: at(STRIP - 3), argb: if shown { 0xffffffff } else { 0xffeceef1 } });
+        out.push(Item::Clip { x: at(x.saturating_add(8)), y: at(y), w: at(w.saturating_sub(8 + CLOSE_W).max(0)), h: at(STRIP) });
+        out.push(Item::Text { x: at(x.saturating_add(8)), y: at(y + 20), face: 0, size: 12 * 64, argb: 0xff20_2124, text: title, italic: false });
+        out.push(Item::Unclip);
+        out.push(Item::Text { x: at(x.saturating_add(w).saturating_sub(CLOSE_W - 5)), y: at(y + 20), face: 0, size: 12 * 64, argb: 0xff5f_6368, text: b"\xc3\x97".to_vec(), italic: false });
+        x = x.saturating_add(w);
+    }
+    out.push(Item::Text { x: at(x.saturating_add(10)), y: at(y + 21), face: 0, size: 18 * 64, argb: 0xff3c_4043, text: b"+".to_vec(), italic: false });
+    out
+}
+
+/// A press on the strip at `x`: shows a tab, closes one (its cross), or opens one (the `+`).
+#[partial]
+#[unconfined]
+pub fn press(b: &mut Browser, x: i64) {
+    let (_, w) = places(b);
+    let w = w.max(1).min(220);
+    let n = count(b).min(MOST) as i64;
+    let x = x.max(0).min(1 << 20);
+    let i = x / w;
+    if i >= n {
+        if x < n * w + PLUS_W {
+            open(b);
+        }
+        return;
+    }
+    let into = x - i * w;
+    show(b, i as usize);
+    if into >= w - CLOSE_W {
+        close(b);
+    }
+}

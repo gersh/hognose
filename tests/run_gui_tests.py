@@ -743,6 +743,43 @@ def case_select(base):
     finally:
         g.close()
 
+STRIP = 28
+
+def case_tabs(base):
+    """A middle click on a link opens it in a tab behind; the strip appears and the page moves
+    down under it. Ctrl+Tab and a click on the strip switch tabs; Ctrl+T opens one with the
+    address ready; Ctrl+1 goes to the first; Ctrl+W closes, and with one tab left the strip goes."""
+    g = Gui(base + '/zoom.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 250, BAR + 50, RED, 'the link block, one tab')
+        c.pointer(250, BAR + 50, 2); c.pointer(250, BAR + 50, 0)  # middle click
+        update(c, 'opened behind')
+        expect(c, 250, BAR + STRIP + 50, RED, 'the page, under the strip')
+        c.key(0xffe3, True); c.tap(0xff09); c.key(0xffe3, False)  # Ctrl+Tab
+        update(c, 'second tab')
+        expect(c, 100, BAR + STRIP + 10, BLUE, 'the link loaded in the second tab')
+        c.pointer(100, BAR + 14, 1); c.pointer(100, BAR + 14, 0)  # the first tab on the strip
+        update(c, 'first tab')
+        expect(c, 250, BAR + STRIP + 50, RED, 'back on the first tab')
+        ctrl(c, 't')
+        for ch in (base.replace('http://', '') + '/green.html').encode():
+            c.tap(ch)
+        c.tap(0xff0d)
+        update(c, 'new tab')
+        expect(c, 100, BAR + STRIP + 10, GREEN, 'the new tab, its address typed')
+        ctrl(c, '1')
+        update(c, 'ctrl-1')
+        expect(c, 250, BAR + STRIP + 50, RED, 'Ctrl+1: the first tab')
+        ctrl(c, 'w')
+        update(c, 'closed')
+        expect(c, 100, BAR + STRIP + 10, GREEN, 'the next tab after closing the first (the new one, opened after it)')
+        ctrl(c, 'w')
+        update(c, 'closed again')
+        expect(c, 100, BAR + 10, BLUE, 'one tab left, no strip')
+    finally:
+        g.close()
+
 def case_noscript(base):
     """With scripts, <noscript> shows nothing; without them, its content."""
     g = Gui(base + '/noscript.html', ['--engine', ENGINE])

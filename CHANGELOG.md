@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Tabs** in the window: Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+1 to 9, a strip of tabs under the
+  bar, and links opened in a tab behind with a middle click or Ctrl+click.
+
 - **Selecting and copying text** in the window: drag to select, to the character, Ctrl+A for the
   page, Ctrl+C to the viewer's clipboard. Selections agree with Chromium's
   (`tests/run_find_tests.py`, 6/6).

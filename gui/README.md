@@ -32,6 +32,14 @@ the page the last one left.
   into the field.
 - **Scrolling:** the wheel, Up and Down, Page Up and Page Down, Space and Shift+Space, Home and
   End. A `#fragment` link scrolls to its element without fetching the page again.
+- **Tabs:** Ctrl+T opens a tab with its address field ready; Ctrl+W closes one; Ctrl+Tab and
+  Ctrl+Shift+Tab (or Ctrl+Page Down and Page Up) go to the next and the one before, Ctrl+1 to
+  Ctrl+8 to that tab and Ctrl+9 to the last. A middle click (or a Ctrl+click) on a link opens it
+  in a tab behind this one, which loads when you first show it. With two tabs or more, a strip
+  under the bar shows them with their titles: click one to show it, its × to close it, `+` for
+  a new one. Each tab has its own history, find, selection and zoom. A tab behind is paused (its
+  scripts' timers wait), and as there is one loader, a load under way finishes before another
+  tab is shown.
 - **Find in page:** Ctrl+F (or Cmd+F) opens a field at the right of the bar. Type, and every
   match in the page's text is lit yellow and the current one orange, with "2 of 5" beside the
   query; Enter (or Ctrl+G) goes to the next, Shift+Enter (or Ctrl+Shift+G) to the one before,
