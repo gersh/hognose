@@ -156,6 +156,14 @@ CASES = [
     ('luminosity', "x.fillStyle = 'rgba(0, 90, 200, 0.8)'; x.fillRect(20, 10, 120, 60); x.drawImage(IMG, 150, 10, 64, 48);"
      " x.globalCompositeOperation = 'luminosity'; x.fillStyle = 'rgba(230, 120, 20, 0.7)'; x.beginPath(); x.arc(110, 40, 32, 0, 7);"
      " x.arc(190, 30, 25, 0, 7); x.fill();"),
+    ('shadow, offset only', "x.shadowColor = 'rgba(0, 0, 0, 0.6)'; x.shadowOffsetX = 8; x.shadowOffsetY = 6; x.fillStyle = 'tomato'; x.fillRect(20, 15, 80, 40);"),
+    ('shadow, blurred', "x.shadowColor = 'navy'; x.shadowBlur = 10; x.fillStyle = 'gold'; x.fillRect(30, 20, 70, 40);"
+     " x.shadowBlur = 4; x.shadowOffsetX = -5; x.shadowOffsetY = 5; x.beginPath(); x.arc(170, 40, 25, 0, 7); x.fill();"),
+    ('shadow of text and a stroke', "x.shadowColor = 'rgba(200, 0, 0, 0.8)'; x.shadowBlur = 6; x.shadowOffsetX = 3; x.shadowOffsetY = 3;"
+     " x.font = 'bold 36px ' + F.sans; x.fillText('Shade', 10, 50); x.lineWidth = 4; x.strokeRect(150, 15, 70, 50);"),
+    ('shadow of an image, transformed', "x.shadowColor = 'rgba(0, 0, 0, 0.5)'; x.shadowBlur = 12; x.shadowOffsetY = 8; x.rotate(0.1);"
+     " x.drawImage(IMG, 60, 5, 96, 64);"),
+    ('shadow, big blur, half alpha', "x.globalAlpha = 0.5; x.shadowColor = 'green'; x.shadowBlur = 30; x.fillStyle = 'black'; x.fillRect(90, 25, 60, 30);"),
     ('an operator, clipped and restored', "x.fillStyle = 'purple'; x.fillRect(0, 0, 240, 80); x.save(); x.beginPath(); x.rect(40, 0, 160, 80);"
      " x.clip(); x.globalCompositeOperation = 'copy'; x.fillStyle = 'rgba(0, 200, 0, 0.5)'; x.fillRect(80, 20, 80, 40); x.restore();"
      " x.fillStyle = 'white'; x.fillRect(0, 0, 20, 20);"),
@@ -252,13 +260,23 @@ const { chromium } = require('playwright');
     return json.loads(p.stdout)
 
 
+def premultiplied(px):
+    """Each channel as it shows: its colour times its opacity. (A colour at opacity 1 to 4 out
+    of 255 is mostly rounding, and browsers round it in different orders.)"""
+    out = list(px)
+    for i in range(0, len(px) - 3, 4):
+        for k in range(3):
+            out[i + k] = (px[i + k] * px[i + 3] + 127) // 255
+    return out
+
+
 def main():
     verbose = '-v' in sys.argv
     a, b = ours(), chromium()
     failures = 0
     for (name, _), mine, theirs in zip(CASES, a['cases'], b['cases']):
-        pa = [int(mine[i:i + 2], 16) for i in range(0, len(mine), 2)]
-        pb = [int(theirs[i:i + 2], 16) for i in range(0, len(theirs), 2)]
+        pa = premultiplied([int(mine[i:i + 2], 16) for i in range(0, len(mine), 2)])
+        pb = premultiplied([int(theirs[i:i + 2], 16) for i in range(0, len(theirs), 2)])
         close = sum(abs(u - v) <= 32 for u, v in zip(pa, pb)) / max(1, len(pb))
         ink = sum(pb[3::4]) / 255
         ok = len(pa) == len(pb) and close >= 0.99 and ink > 0

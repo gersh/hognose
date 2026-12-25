@@ -25,6 +25,8 @@ pub struct Surface {
     pub clip: Vec<u8>,
     /// The compositing operator its drawing uses (`composite`).
     pub op: u64,
+    /// The shadow its drawing casts (`shadow::parse`), or empty for none.
+    pub shadow: Vec<i64>,
 }
 
 /// What reading a tainted canvas's pixels answers: the scripts throw a `SecurityError`.
@@ -90,7 +92,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
         Some(i) => {
             if i < p.canvases.len() {
                 let tainted = p.canvases[i].tainted;
-                p.canvases[i] = Surface { node, width, height, rgba, tainted, clip: Vec::new(), op: 0 };
+                p.canvases[i] = Surface { node, width, height, rgba, tainted, clip: Vec::new(), op: 0, shadow: Vec::new() };
             }
             true
         }
@@ -98,7 +100,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
             if p.canvases.len() >= MAX_SURFACES {
                 return false;
             }
-            p.canvases.push(Surface { node, width, height, rgba, tainted: false, clip: Vec::new(), op: 0 });
+            p.canvases.push(Surface { node, width, height, rgba, tainted: false, clip: Vec::new(), op: 0, shadow: Vec::new() });
             true
         }
     }
@@ -138,6 +140,22 @@ fn outline(v: &[i64], k: usize) -> Outline {
     o
 }
 
+/// The colour a drawing paints at pixel `(x, y)`: its gradient's, its picture's or `colour`.
+fn colour_at(gradient: &Option<crate::gradient::Gradient>, source: &Option<crate::sample::Source>, colour: (u8, u8, u8, u8),
+         x: i64, y: i64) -> (u8, u8, u8, u8) {
+    let c = if let Some(gr) = gradient {
+        crate::gradient::colour(gr, x, y)
+    } else if let Some(src) = source {
+        crate::sample::colour(src, x, y)
+    } else {
+        Some(colour)
+    };
+    match c {
+        Some(c) => c,
+        None => (0, 0, 0, 0),
+    }
+}
+
 /// Fills the polygons in `v[5..]` on surface `i` with the colour `v[0..4]` (RGBA), or with
 /// `clear`, takes the colour away where they cover.
 /// With `paint` `GRADIENT`, the gradient in `v` gives the colour, and with `SOURCE` another
@@ -174,6 +192,26 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
     let (x0, x1) = if all { (0, width) } else { (left.max(0), left.saturating_add(int(bm.width)).min(width)) };
     let rows = if y1 > y0 { y1 - y0 } else { 0 };
     let cols = if x1 > x0 { x1 - x0 } else { 0 };
+    // The shadow first: the drawing's opacities in a mask, blurred, in the shadow's colour.
+    let shadow = if clear || all { None } else { crate::shadow::parse(s.shadow.as_slice()) };
+    if let Some(sh) = &shadow {
+        if let Some(mut m) = crate::shadow::mask(sh, width, height, left, top, int(bm.width), int(bm.height)) {
+            for row in 0..bm.height {
+                for col in 0..bm.width {
+                    let ci = row.saturating_mul(bm.width).saturating_add(col);
+                    let cov: u8 = if ci < bm.coverage.len() { bm.coverage[ci] } else { 0 };
+                    if cov == 0 {
+                        continue;
+                    }
+                    let (x, y) = (left.saturating_add(int(col)), top.saturating_add(int(row)));
+                    let (_, _, _, ca) = colour_at(&gradient, &source, (r, g, b, a), x, y);
+                    crate::shadow::set(&mut m, x, y, ((cov as u64) * (ca as u64) + 127) / 255);
+                }
+            }
+            crate::shadow::blur(sh, &mut m);
+            crate::shadow::draw(s.rgba.as_mut_slice(), s.width, s.clip.as_slice(), op, sh, &m);
+        }
+    }
     for ry in 0..rows {
         let y = y0.saturating_add(ry);
         for rx in 0..cols {
@@ -212,19 +250,7 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
                 }
                 continue;
             }
-            let colour = if cov == 0 {
-                Some((0, 0, 0, 0))
-            } else if let Some(gr) = &gradient {
-                crate::gradient::colour(gr, x, y)
-            } else if let Some(src) = &source {
-                crate::sample::colour(src, x, y)
-            } else {
-                Some((r, g, b, a))
-            };
-            let (cr, cg, cb, ca) = match colour {
-                Some(c) => c,
-                None => (0, 0, 0, 0),
-            };
+            let (cr, cg, cb, ca) = if cov == 0 { (0, 0, 0, 0) } else { colour_at(&gradient, &source, (r, g, b, a), x, y) };
             if ca == 0 && !all {
                 continue;
             }
@@ -494,7 +520,7 @@ fn text(p: &crate::Page, v: &[i64]) -> Vec<u8>
 /// clear; 1 fills polygons; 2 clears where polygons cover; 3 answers a rectangle's pixels (as
 /// u32s, for `doml`); 4 writes pixels; 5 fills polygons with another picture
 /// (`sample`: a canvas or an image, for `drawImage` and patterns); 6 lays out text (`text`); 7
-/// fills polygons with a gradient (`gradient`); 8 answers whether the canvas is tainted; 9 sets the clip (`clip`); 10 sets the compositing operator (`composite`). `s` holds the numbers.
+/// fills polygons with a gradient (`gradient`); 8 answers whether the canvas is tainted; 9 sets the clip (`clip`); 10 sets the compositing operator (`composite`); 11 sets the shadow (`shadow`). `s` holds the numbers.
 pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
     ensures { length p.old.canvases ≤ types.canvas-MAX_SURFACES → length p.new.canvases ≤ types.canvas-MAX_SURFACES }
 {
@@ -538,6 +564,12 @@ pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
     }
     if b == 9 {
         clip(p, i, v.as_slice());
+        return 0;
+    }
+    if b == 11 {
+        if i < p.canvases.len() {
+            p.canvases[i].shadow = if at(&v, 0) == 1 && v.len() == 10 { v } else { Vec::new() };
+        }
         return 0;
     }
     if b == 10 {

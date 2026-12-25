@@ -1,0 +1,189 @@
+//! Canvas shadows: a drawing's opacity, in a mask around it, blurred and then composited in
+//! the shadow's colour at its offset, before the drawing itself. The blur is three box blurs on
+//! each axis (an approximation of a Gaussian of deviation `shadowBlur / 2`). The script works
+//! out their radii.
+
+/// The most a radius can be, and the most pixels a mask can have.
+pub const MAX_RADIUS: usize = 512;
+pub const MAX_MASK: usize = 1 << 23;
+
+#[derive(Drop)]
+pub struct Shadow {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    /// Its colour's opacity, 0 to 255.
+    pub a: u64,
+    /// Its offset in device pixels.
+    pub ox: i64,
+    pub oy: i64,
+    pub radii: [usize; 3],
+}
+
+/// A mask of opacities (0 to 255) over the rectangle at `(x, y)`, `w` by `h`, of the canvas,
+/// as the drawing would be before its offset.
+#[derive(Drop)]
+pub struct Mask {
+    pub x: i64,
+    pub y: i64,
+    pub w: usize,
+    pub h: usize,
+    pub a: Vec<u32>,
+}
+
+fn at(v: &[i64], i: usize) -> i64 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn byte(n: i64) -> u8 {
+    if n < 0 { 0 } else if n > 255 { 255 } else { n as u8 }
+}
+
+fn radius(n: i64) -> usize
+    ensures { result ≤ types.shadow-MAX_RADIUS }
+{
+    if n < 0 { 0 } else if n > MAX_RADIUS as i64 { MAX_RADIUS } else { n as usize }
+}
+
+fn int(n: usize) -> i64 {
+    if n > (1 << 40) { 1 << 40 } else { n as i64 }
+}
+
+/// A coordinate kept within ±2^40.
+fn coord(n: i64) -> i64
+    ensures { (pos 0 ≤ℤ result +ℤ pos 1099511627776) × (result ≤ℤ pos 1099511627776) }
+{
+    if n < -(1 << 40) { -(1 << 40) } else if n > (1 << 40) { 1 << 40 } else { n }
+}
+
+fn offset(n: i64) -> i64 {
+    if n < -100_000 { -100_000 } else if n > 100_000 { 100_000 } else { n }
+}
+
+/// The shadow `v` gives, `[1, r, g, b, a, ox, oy, r1, r2, r3]`, or none.
+pub fn parse(v: &[i64]) -> Option<Shadow> {
+    if at(v, 0) != 1 || at(v, 4) <= 0 {
+        return None;
+    }
+    Some(Shadow {
+        r: byte(at(v, 1)),
+        g: byte(at(v, 2)),
+        b: byte(at(v, 3)),
+        a: byte(at(v, 4)) as u64,
+        ox: offset(at(v, 5)),
+        oy: offset(at(v, 6)),
+        radii: [radius(at(v, 7)), radius(at(v, 8)), radius(at(v, 9))],
+    })
+}
+
+/// How far the blur spreads a pixel.
+pub fn margin(s: &Shadow) -> i64 {
+    int(s.radii[0].min(MAX_RADIUS) + s.radii[1].min(MAX_RADIUS) + s.radii[2].min(MAX_RADIUS) + 1)
+}
+
+/// The mask for a drawing whose pixels are within the rectangle `(left, top, w, h)`, on a canvas
+/// `width` by `height`: that rectangle spread by the blur, and kept to what lands on the canvas.
+/// None if it is empty or too big.
+pub fn mask(s: &Shadow, width: i64, height: i64, left: i64, top: i64, w: i64, h: i64) -> Option<Mask> {
+    let m = coord(margin(s));
+    let (width, height, left, top, w, h) = (coord(width), coord(height), coord(left), coord(top), coord(w), coord(h));
+    let x0 = left.saturating_sub(m).max(0i64.saturating_sub(s.ox).saturating_sub(m));
+    let y0 = top.saturating_sub(m).max(0i64.saturating_sub(s.oy).saturating_sub(m));
+    let x1 = left.saturating_add(w).saturating_add(m).min(width.saturating_sub(s.ox).saturating_add(m));
+    let y1 = top.saturating_add(h).saturating_add(m).min(height.saturating_sub(s.oy).saturating_add(m));
+    let (x0, y0, x1, y1) = (coord(x0), coord(y0), coord(x1), coord(y1));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (mw, mh) = ((x1 - x0) as u64, (y1 - y0) as u64);
+    if mw > MAX_MASK as u64 || mh > MAX_MASK as u64 || mw.saturating_mul(mh) > MAX_MASK as u64 {
+        return None;
+    }
+    let n = (mw as usize).saturating_mul(mh as usize);
+    Some(Mask { x: x0, y: y0, w: mw as usize, h: mh as usize, a: Vec::zeroed(n) })
+}
+
+/// Sets the mask's opacity at canvas pixel `(x, y)`.
+pub fn set(m: &mut Mask, x: i64, y: i64, a: u64) {
+    let (dx, dy) = (x.saturating_sub(m.x), y.saturating_sub(m.y));
+    if dx < 0 || dy < 0 || dx >= int(m.w) || dy >= int(m.h) {
+        return;
+    }
+    let k = (dy as usize).saturating_mul(m.w).saturating_add(dx as usize);
+    if k < m.a.len() {
+        m.a[k] = if a > 255 { 255 } else { a as u32 };
+    }
+}
+
+/// One box blur of radius `r` along the lines of the mask: each value the mean of the `2r + 1`
+/// about it (none past the ends).
+fn pass(m: &mut Mask, r: usize, across: bool) {
+    let r = r.min(MAX_RADIUS);
+    if r == 0 {
+        return;
+    }
+    let (lines, len) = if across { (m.h, m.w) } else { (m.w, m.h) };
+    let mut sums: Vec<u64> = Vec::zeroed(len.saturating_add(1));
+    let win = (2 * (r as u64) + 1) as u64;
+    for l in 0..lines {
+        // The sums of the line's values before each place.
+        let mut total: u64 = 0;
+        for j in 0..len {
+            let k = if across { l.saturating_mul(m.w).saturating_add(j) } else { j.saturating_mul(m.w).saturating_add(l) };
+            let v: u64 = if k < m.a.len() { m.a[k] as u64 } else { 0 };
+            total = total.saturating_add(v);
+            if j + 1 < sums.len() {
+                sums[j + 1] = total;
+            }
+        }
+        for j in 0..len {
+            let hi = j.saturating_add(r).saturating_add(1).min(len);
+            let lo = j.saturating_sub(r);
+            let a: u64 = if hi < sums.len() { sums[hi] } else { 0 };
+            let b: u64 = if lo < sums.len() { sums[lo] } else { 0 };
+            let k = if across { l.saturating_mul(m.w).saturating_add(j) } else { j.saturating_mul(m.w).saturating_add(l) };
+            if k < m.a.len() {
+                let v = a.saturating_sub(b).saturating_add(win / 2) / win;
+                m.a[k] = if v > 255 { 255 } else { v as u32 };
+            }
+        }
+    }
+}
+
+/// Blurs the mask: each radius across and then down.
+pub fn blur(s: &Shadow, m: &mut Mask) {
+    for i in 0..3 {
+        pass(m, s.radii[i], true);
+        pass(m, s.radii[i], false);
+    }
+}
+
+/// Composites the blurred mask in the shadow's colour, at its offset, onto the canvas pixels
+/// `px` (`width` wide), within the clip (`clip`, empty for none), by operator `op`.
+pub fn draw(px: &mut [u8], width: usize, clip: &[u8], op: u64, s: &Shadow, m: &Mask) {
+    let height = if width == 0 { 0 } else { px.len() / 4 / width };
+    for dy in 0..m.h {
+        let y = m.y.saturating_add(int(dy)).saturating_add(s.oy);
+        if y < 0 || y >= int(height) {
+            continue;
+        }
+        for dx in 0..m.w {
+            let x = m.x.saturating_add(int(dx)).saturating_add(s.ox);
+            if x < 0 || x >= int(width) {
+                continue;
+            }
+            let i = dy.saturating_mul(m.w).saturating_add(dx);
+            let a: u64 = if i < m.a.len() { m.a[i] as u64 } else { 0 };
+            if a == 0 {
+                continue;
+            }
+            let k = (y as usize).saturating_mul(width).saturating_add(x as usize);
+            let within: u64 = if clip.len() == 0 { 255 } else if k < clip.len() { clip[k] as u64 } else { 0 };
+            if within == 0 {
+                continue;
+            }
+            let sa = (a.min(255) * s.a.min(255) + 127) / 255;
+            crate::composite::composite(px, k.saturating_mul(4), s.r, s.g, s.b, sa, within, op);
+        }
+    }
+}

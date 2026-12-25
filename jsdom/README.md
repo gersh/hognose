@@ -300,8 +300,16 @@ in whole numbers. For the operators that change what a shape doesn't cover (`sou
 `source-out`, `destination-in`, `destination-atop`, `copy`) the whole canvas within the clip
 is drawn.
 
-`tests/run_canvas_tests.py` draws 66 cases in Chromium (given the same DejaVu files and the same
-picture) and compares every channel. Each case is at least 99% the same within 32 of 255. The
+**Shadows.** A drawing with a shadow first puts its opacity in a mask around it (`shadow.rt`).
+The mask is blurred by three box blurs on each axis, whose radii the script works out to come
+near a Gaussian of deviation `shadowBlur / 2`. It is then composited in `shadowColor`, moved
+by the offsets (in device pixels), and only then is the drawing drawn. The operators that
+change what a shape doesn't cover draw no shadow.
+
+`tests/run_canvas_tests.py` draws 71 cases in Chromium (given the same DejaVu files and the same
+picture) and compares every channel premultiplied: each colour times its opacity, as it shows.
+A colour at opacity 1 to 4 out of 255 is mostly rounding, which browsers do in different orders.
+Each case is at least 99% the same within 32 of 255. The
 cases are faces, kerning, alignment, baselines, colour, strokes, rotation, scaling, `maxWidth`,
 accents and Greek, eight gradients, and eleven `drawImage` and pattern drawings: at size, at
 fractional positions, scaled up (smoothed or not) and down, rotated, part of the picture,
@@ -310,7 +318,8 @@ another. There are also four clips: a circle, two intersected and then restored,
 rectangle over an image and text, and `clearRect` in a clip. Six strokes cover miter joins,
 bevel and round joins and a miter past its limit, square caps, dashes with offsets, dots from
 zero-length dashes, and dashes under a scale. Each of the 24 other operators draws over a
-fill and an image, and one more is clipped and restored. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
+fill and an image, and one more is clipped and restored. Five shadows are offset, blurred (as
+far as 30), of text and strokes, of a rotated image, and at half `globalAlpha`. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
 exactly.
 
 **Content Security Policy.** The page's policy (`Page::csp`, set by the loader from its headers
@@ -359,8 +368,8 @@ URL pushed is not shown as the page's address.
   `jspage` without `--fonts` none is drawn (`measureText` guesses from the size). `drawImage`
   takes canvases and images, not videos or `ImageBitmap`s. A pattern from a canvas reads that
   canvas when it is drawn with, not when it was made. Scaling down samples bilinearly with no
-  mipmaps. `clip()` takes no fill rule (it is nonzero). There are no shadows,
-  a stroke under a skewing transform has one width,
+  mipmaps. `clip()` takes no fill rule (it is nonzero). The operators that change what a shape
+  doesn't cover draw no shadow, a stroke under a skewing transform has one width,
   and `toDataURL` gives `data:,`. The text browser doesn't show canvases.
 - **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,
   `keypress`, `beforeinput`, `input` and `keyup`, and a click moves the focus; the pager types a

@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Canvas shadows.** `shadowColor`, `shadowBlur` and `shadowOffsetX`/`Y` work for every
+  drawing. The blur is three box blurs near a Gaussian. Five shadow drawings each match
+  Chromium. The canvas comparison now compares premultiplied channels.
+
 - **Canvas compositing.** `globalCompositeOperation` supports the Porter-Duff operators and
   all the blend modes (separable and not). Each of the 24 new ones matches Chromium on at least 99% of pixels.
 

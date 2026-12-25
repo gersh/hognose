@@ -206,7 +206,16 @@
     screen: 12, overlay: 13, darken: 14, lighten: 15, 'color-dodge': 16, 'color-burn': 17, 'hard-light': 18,
     difference: 19, exclusion: 20,
     hue: 21, saturation: 22, color: 23, luminosity: 24 };
-  const sentOps = new WeakMap();
+  const sentOps = new WeakMap(), sentShadows = new WeakMap();
+  // The radii of three box blurs that together come near a Gaussian of deviation `sigma`.
+  const boxes = (sigma) => {
+    if (sigma < 0.5) return [0, 0, 0];
+    const ideal = Math.sqrt(12 * sigma * sigma / 3 + 1);
+    let lo = Math.floor(ideal);
+    if (lo % 2 === 0) lo--;
+    const m = Math.round((12 * sigma * sigma - 3 * lo * lo - 12 * lo - 9) / (-4 * lo - 4));
+    return [0, 1, 2].map((i) => Math.min(512, ((i < m ? lo : lo + 2) - 1) / 2));
+  };
 
   class CanvasRenderingContext2D {
     constructor(canvas) {
@@ -223,11 +232,24 @@
       Object.assign(this, {
         _fill: '#000000', _stroke: '#000000', _alpha: 1, _width: 1, lineCap: 'butt', lineJoin: 'miter',
         miterLimit: 10, _font: '10px sans-serif', _face: null, textAlign: 'start', textBaseline: 'alphabetic',
-        _op: 'source-over', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)',
-        shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, direction: 'inherit', lineDashOffset: 0,
+        _op: 'source-over', _sblur: 0, _scolor: 'rgba(0, 0, 0, 0)', _sx: 0, _sy: 0, imageSmoothingEnabled: true, direction: 'inherit', lineDashOffset: 0,
       });
     }
     get canvas() { return this._canvas; }
+    get shadowColor() { return this._scolor; }
+    set shadowColor(v) { const c = parseColor(v); if (c) this._scolor = serializeColor(c); }
+    get shadowBlur() { return this._sblur; }
+    set shadowBlur(v) { v = Number(v); if (Number.isFinite(v) && v >= 0) this._sblur = v; }
+    get shadowOffsetX() { return this._sx; }
+    set shadowOffsetX(v) { v = Number(v); if (Number.isFinite(v)) this._sx = v; }
+    get shadowOffsetY() { return this._sy; }
+    set shadowOffsetY(v) { v = Number(v); if (Number.isFinite(v)) this._sy = v; }
+    // The shadow as the host takes it: none, or its colour, offset and three box radii.
+    _shadow() {
+      const c = parseColor(this._scolor);
+      if (!c || !c[3] || (!this._sblur && !this._sx && !this._sy)) return '0';
+      return [1, c[0], c[1], c[2], Math.round(c[3] * 255), Math.round(this._sx), Math.round(this._sy), ...boxes(this._sblur / 2)].join(' ');
+    }
     get globalCompositeOperation() { return this._op; }
     set globalCompositeOperation(v) { if (Object.hasOwn(OPERATORS, String(v))) this._op = String(v); }
     get fillStyle() { return this._fill; }
@@ -428,6 +450,8 @@
       // The host keeps the operator its surface draws with.
       const op = OPERATORS[this._op];
       if (sentOps.get(this._canvas) !== op) { dom(CANVAS, surface(this._canvas), 10, 0, String(op)); sentOps.set(this._canvas, op); }
+      const shadow = this._shadow();
+      if (sentShadows.get(this._canvas) !== shadow) { dom(CANVAS, surface(this._canvas), 11, 0, shadow); sentShadows.set(this._canvas, shadow); }
       const out = [...head];
       let count = 0;
       for (const poly of polygons) {
@@ -804,7 +828,7 @@
     const n = id(c);
     if (fresh || !surfaces.has(c)) {
       dom(CANVAS, n, 0, 0, `${c.width} ${c.height}`);
-      sentOps.delete(c);
+      sentOps.delete(c); sentShadows.delete(c);
       surfaces.add(c);
     }
     return n;
