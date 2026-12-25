@@ -1,0 +1,200 @@
+//! Drawing `text-decoration` lines as Chromium draws them, for DejaVu Sans and the other faces
+//! measured. A word's lines are those of the element its text is in and of its ancestors,
+//! each in the color of the element that set it, up to the first inline block, float or
+//! positioned box (CSS Text Decoration 4 §2.1). An `auto` thickness is a tenth of the font
+//! size: whole pixels (at least one) for a solid or double line, fractional for dotted, dashed
+//! and wavy ones; an underline's top is half the thickness, rounded up, below the baseline
+//! (`text-underline-offset` below it when given), an overline sits on the font's ascent, and a
+//! line through is centered 5/16 of the size above the baseline. Dashes are 3 thicknesses long
+//! with gaps of 2 (2 and 1 from 3 pixels), dots a thickness wide with gaps as wide (round from
+//! 3 pixels), and a wavy line is Blink's run of cubic curves. Chromium leaves gaps in
+//! underlines where descenders cross them (`text-decoration-skip-ink`); these don't.
+
+use crate::paint::Item;
+use crate::{Doc, style_of, visual_of};
+use crate::svg::isqrt;
+use css::cascade::Display;
+use raster::Shape;
+use visual::flow::{Float, Position};
+use visual::textline::{AUTO, DASHED, DOTTED, DOUBLE, Line, OVER, THROUGH, UNDER, WAVY};
+
+/// The most ancestors looked through, and the most lines a word gets.
+const DEPTH: usize = 64;
+const LINES: usize = 8;
+
+/// The decorations on the text of element `n`, the innermost first.
+pub fn lines_of(d: &Doc, n: usize) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    let mut at = n;
+    for _ in 0..DEPTH {
+        let v = visual_of(d, at);
+        if v.decor.line.kinds != 0 && out.len() < LINES {
+            out.push(v.decor.line);
+        }
+        let atomic = style_of(d, at).display == Display::InlineBlock;
+        let out_of_flow = v.flow.float != Float::None || v.flow.position == Position::Absolute || v.flow.position == Position::Fixed;
+        if atomic || out_of_flow {
+            break;
+        }
+        match d.dom.parent(at) {
+            Some(p) => at = p,
+            None => break,
+        }
+    }
+    out
+}
+
+fn add(a: i64, b: i64) -> i64 {
+    a.saturating_add(b)
+}
+
+fn sub(a: i64, b: i64) -> i64 {
+    a.saturating_sub(b)
+}
+
+/// `v` (1/64 pixels) rounded down, and up, to whole pixels.
+fn floor_px(v: i64) -> i64 {
+    if v >= 0 { v / 64 * 64 } else { v.saturating_sub(63) / 64 * 64 }
+}
+
+fn ceil_px(v: i64) -> i64 {
+    floor_px(v.saturating_add(63))
+}
+
+fn round_px(v: i64) -> i64 {
+    floor_px(add(v, 32))
+}
+
+fn rect(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32, round: bool) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = if round { w.min(h) / 2 } else { 0 };
+    out.push(Item::Round { shape: Shape { x, y, w, h, radii: [r; 8] }, inner: None, argb });
+}
+
+/// The lines on the text of element `n` that `through` asks for, on a word at `(x, y, w)`.
+pub fn draw(out: &mut Vec<Item>, d: &Doc, n: usize, through: bool, word: (i64, i64, i64), size: i64, ascent: i64) {
+    let (x, y, w) = word;
+    for l in lines_of(d, n).as_slice() {
+        items(out, l, through, x, y, w, size, ascent);
+    }
+}
+
+/// The lines of `line` that `through` asks for (lines through the text, or the others) on a
+/// word `w` wide whose pen starts at `x` on baseline `y`, in a face of `size` with ascent
+/// `ascent` (1/64 pixels).
+pub fn items(out: &mut Vec<Item>, line: &Line, through: bool, x: i64, y: i64, w: i64, size: i64, ascent: i64) {
+    if w <= 0 || line.argb >> 24 == 0 {
+        return;
+    }
+    let size = size.max(0).min(1 << 24);
+    // The thickness, fractional, and as a solid line draws it.
+    let fine = if line.thickness == AUTO { size / 10 } else { line.thickness.min(1 << 24) };
+    let solid = floor_px(add(fine, if line.thickness == AUTO { 0 } else { 32 })).max(64);
+    let kinds = [UNDER, OVER, THROUGH];
+    for k in 0..kinds.len() {
+        let kind = kinds[k];
+        if line.kinds & kind == 0 || (kind == THROUGH) != through {
+            continue;
+        }
+        let top = if kind == UNDER {
+            if line.offset == AUTO { add(y, ceil_px(fine / 2)) } else { add(y, round_px(line.offset)) }
+        } else if kind == OVER {
+            sub(sub(y, ascent), solid)
+        } else {
+            round_px(sub(sub(y, size.saturating_mul(5) / 16), solid / 2))
+        };
+        styled(out, line, kind, x, top, w, solid, fine);
+    }
+}
+
+/// One line, its top at `top` as a solid line of thickness `solid` would be.
+fn styled(out: &mut Vec<Item>, line: &Line, kind: u8, x: i64, top: i64, w: i64, solid: i64, fine: i64) {
+    let argb = line.argb;
+    let center = add(top, solid / 2);
+    let t = fine.max(16);
+    if line.style == DOUBLE {
+        let gap = floor_px(solid / 2).max(64);
+        let second = if kind == OVER { sub(top, add(solid, gap)) } else { add(top, add(solid, gap)) };
+        out.push(Item::Fill { x, y: top, w, h: solid, argb });
+        out.push(Item::Fill { x, y: second, w, h: solid, argb });
+    } else if line.style == DASHED || line.style == DOTTED {
+        let dotted = line.style == DOTTED;
+        let (on, off) = if dotted { (t, t) } else if t < 192 { (t.saturating_mul(3), t.saturating_mul(2)) } else { (t.saturating_mul(2), t) };
+        let round = dotted && t >= 192;
+        let mut at = x;
+        let end = add(x, w);
+        for _ in 0..4096 {
+            if at >= end {
+                break;
+            }
+            let len = on.min(sub(end, at));
+            rect(out, at, sub(center, t / 2), len, t, argb, round);
+            at = add(at, add(on, off));
+        }
+    } else if line.style == WAVY {
+        wavy(out, x, add(center, add(t / 2, 64)), w, t, argb);
+    } else {
+        out.push(Item::Fill { x, y: top, w, h: solid, argb });
+    }
+}
+
+/// Blink's wavy line along `axis`, from `x` for `w`, `t` thick (1/64 pixels): cubic curves a
+/// `step` long, each first down then up, their control points `reach` off the axis.
+fn wavy(out: &mut Vec<Item>, x: i64, axis: i64, w: i64, t: i64, argb: u32) {
+    // In pixels with 6 fractional bits: step = 1 + 2·round(2t + 1/2), reach = 1/2 + round(3t + 1/2).
+    let step = add(64, round_px(add(t.saturating_mul(2), 32)).saturating_mul(2));
+    let reach = add(32, round_px(add(t.saturating_mul(3), 32)));
+    if step <= 0 || w > (1 << 20) {
+        return;
+    }
+    // The curve, sampled: 16 points a step, in 1/65536 pixels.
+    const SAMPLES: i64 = 16;
+    let mut pts: Vec<(i64, i64)> = Vec::new();
+    let steps = w / step + 1;
+    for s in 0..steps.max(0).min(4096) {
+        let x0 = add(x, step.saturating_mul(s));
+        for k in 0..SAMPLES {
+            // u in 1/SAMPLES: x(u) = step·(3/2·u(1-u) + u³), y(u) = 3u(1-u)(1-2u)·reach.
+            let u = k;
+            let n = SAMPLES;
+            let v = n - u;
+            let ux = u.saturating_mul(v).saturating_mul(3 * n) / 2 + u.saturating_mul(u).saturating_mul(u);
+            let uy = u.saturating_mul(v).saturating_mul(3).saturating_mul(n - 2 * u);
+            let px = add(x0, step.saturating_mul(ux) / (n * n * n));
+            let py = add(axis, reach.saturating_mul(uy) / (n * n * n));
+            pts.push((px.saturating_mul(1024), py.saturating_mul(1024)));
+        }
+    }
+    let last = add(x, step.saturating_mul(steps.max(0).min(4096)));
+    pts.push((last.saturating_mul(1024), axis.saturating_mul(1024)));
+    // A ribbon `t` thick around the curve: each point moved half of it either way along the
+    // normal, the one side forward and the other back.
+    let half = t.saturating_mul(1024) / 2;
+    let mut upper: Vec<(i64, i64)> = Vec::new();
+    let mut lower: Vec<(i64, i64)> = Vec::new();
+    for i in 0..pts.len() {
+        let (px, py) = pts[i];
+        let (ax, ay) = if i > 0 { pts[i - 1] } else { pts[i] };
+        let (bx, by) = if i + 1 < pts.len() { pts[i + 1] } else { pts[i] };
+        let dx = sub(bx, ax) / 256;
+        let dy = sub(by, ay) / 256;
+        let len = isqrt(add(dx.saturating_mul(dx), dy.saturating_mul(dy))).max(1);
+        let nx = half.saturating_mul(0 - dy) / len;
+        let ny = half.saturating_mul(dx) / len;
+        upper.push((add(px, nx), add(py, ny)));
+        lower.push((sub(px, nx), sub(py, ny)));
+    }
+    let mut ribbon = upper;
+    for i in 0..lower.len() {
+        ribbon.push(lower[lower.len() - 1 - i]);
+    }
+    let parts = [ribbon].to_vec();
+    let ox = x / 64 - 2;
+    let oy = add(axis, reach) / 64 + 4;
+    // Clipped to the word: the last curve may run past it.
+    out.push(Item::Clip { x, y: sub(axis, add(reach, 128)), w, h: add(reach, 128).saturating_mul(2) });
+    crate::svg_paint::mask(parts.as_slice(), argb, false, ox, oy, out);
+    out.push(Item::Unclip);
+}

@@ -38,6 +38,11 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   inherits them down the SVG tree).
   `text-overflow` (`clip` or `ellipsis`) among the flow properties.
   And `outline` (`outline.rt`): its width, style and color in any order, and `outline-offset`.
+  And `text-decoration` (`textline.rt`): `text-decoration-line`, `-style`, `-color` and
+  `-thickness`, the shorthand with its parts in any order, and the inherited
+  `text-underline-offset`; each element keeps its own line (`Decor::line`), and `boxes` gathers
+  its ancestors'. The user-agent sheet underlines links, `u` and `ins`, and strikes `s`,
+  `strike` and `del`, as the `css` crate's does.
   `background-clip` (and `-webkit-`) and `background-origin`, also from the `background`
   shorthand's box keywords (one for both, or the origin then the clip). With
   `background-clip: text`, transparent text in the element is drawn in the color halfway along

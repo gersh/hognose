@@ -148,8 +148,10 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   (`scale` sizes boxes; done: `mask-image` over a background color, as icons use it, and
   partial opacity on boxes, drawn as groups.)
 - Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder), GSUB/GPOS
-  shaping (Indic), bidi, an emoji fallback, `text-decoration` styles. (Fallback to
-  FreeSans and FreeSerif, and Arabic joining, are done.)
+  shaping (Indic), bidi, an emoji fallback, `text-decoration-skip-ink`. (Fallback to
+  FreeSans and FreeSerif, and Arabic joining, are done; `text-decoration` lines in the color
+  of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of
+  the hand page's pixels, which took JSR from 98.3% to 100% of tiles.)
 - Multi-column layout: content split into balanced columns. (Done: a multicol container is a
   new formatting context, which keeps its last child's margin inside it; Wikipedia's article
   went from 54.9% to 96.3% of boxes, as everything after its reference list had moved 7 px.)

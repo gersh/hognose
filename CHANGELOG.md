@@ -15,6 +15,13 @@ new; the README has what is verified and how it is tested.
   are scoped (`:host`, `:host()`, `::slotted()`), and the page's own rules don't reach inside
   them.
 
+- **`text-decoration` in the window.** Lines are drawn in the color of the element that sets
+  them (not each word's own), across the spaces between words, and not into inline blocks,
+  floats or positioned boxes; overlines, the `double`, `dotted`, `dashed` and `wavy` styles,
+  `text-decoration-color` and `-thickness` and `text-underline-offset` are drawn, sized as
+  Chromium sizes them. The hand page matches 99.8% of Chromium's pixels; JSR's snapshot went
+  from 98.3% to 100% of tiles, PyPI's and Tuck's to 100%.
+
 - **Style sheets scripts add later apply.** A `<style>` or `<link>` a script adds or changes
   after the page is first laid out (CSS-in-JS libraries do this), and a shadow tree's sheet, are
   read when the page is laid out again. They were read only once, at load. Linked sheets are

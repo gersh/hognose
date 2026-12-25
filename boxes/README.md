@@ -292,6 +292,15 @@ control with the keyboard.
   border shading as Chromium computes it, `groove` and `ridge` as two halves (the outer
   shaded as `inset`, the inner as `outset`, or the reverse), underline and line-through, and scrolling the painted
   viewport.
+- `text-decoration` (`decoration.rt`): a word's lines are its element's and its ancestors', up
+  to the first inline block, float or positioned box, each in the color of the element that
+  set it, across the spaces between words too; underline, overline and line-through, solid,
+  double, dotted, dashed and wavy, with a thickness and an underline offset, placed and sized
+  as Chromium does for DejaVu Sans (an `auto` thickness a tenth of the font size, the
+  underline's top half of it below the baseline, rounded up; Blink's dash and dot lengths and
+  its wavy curves). The hand page `text-decoration.html` matches 99.8% of Chromium's pixels.
+  Not yet: gaps where descenders cross an underline (`text-decoration-skip-ink`), and dashes
+  and waves that run on from word to word (they start again at each).
 - `text-overflow: ellipsis` (`ellipsis.rt`): in a box that clips, each line whose words run
   past the content box is cut at the last whole character that leaves room for a "…", which
   is drawn after it; the rest of the line isn't drawn. Not yet: a string value, right-to-left.

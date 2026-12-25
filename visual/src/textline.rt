@@ -1,0 +1,243 @@
+//! `text-decoration` (CSS Text Decoration 4 §2–§4): lines under, over or through text. An
+//! element's own line is kept here: which lines, their style, color and thickness, and the
+//! underline's offset; `boxes` gathers the lines of an element's ancestors as it draws its
+//! text, since a line is drawn in the color of the element that sets it, across its
+//! descendants' text, and doesn't reach into inline blocks, floats or positioned boxes. Its
+//! longhands are kept as tokens in their slots (`lib`'s `TEXT_LINE` and on) and resolved here.
+
+use css::syntax::Tok;
+use crate::Len;
+use crate::grid::Raw;
+use crate::values::{Basis, MICRO, Spec, color, components, len_of, length_in};
+
+/// The longhands, numbered from `lib`'s `TEXT_LINE`.
+pub const LINE: usize = 0;
+pub const STYLE: usize = 1;
+pub const COLOR: usize = 2;
+pub const THICKNESS: usize = 3;
+/// `text-underline-offset`, inherited.
+pub const OFFSET: usize = 4;
+pub const COUNT: usize = 5;
+
+/// The lines `Line::kinds` holds.
+pub const UNDER: u8 = 1;
+pub const OVER: u8 = 2;
+pub const THROUGH: u8 = 4;
+
+/// The styles.
+pub const SOLID: u8 = 0;
+pub const DOUBLE: u8 = 1;
+pub const DOTTED: u8 = 2;
+pub const DASHED: u8 = 3;
+pub const WAVY: u8 = 4;
+
+/// `thickness` and `offset` when they are `auto`.
+pub const AUTO: i64 = i64::MIN;
+
+/// An element's own decoration: `kinds` 0 for none. `thickness` and `offset` are in 1/64
+/// pixels, or `AUTO`; `offset` is the element's `text-underline-offset` whether it decorates or
+/// not (it is inherited).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Line {
+    pub kinds: u8,
+    pub style: u8,
+    pub argb: u32,
+    pub thickness: i64,
+    pub offset: i64,
+}
+
+pub fn none() -> Line {
+    Line { kinds: 0, style: SOLID, argb: 0, thickness: AUTO, offset: AUTO }
+}
+
+/// The longhand `name` is, by number.
+pub fn part(name: &[u8]) -> Option<usize> {
+    match name {
+        b"text-decoration-line" | b"-webkit-text-decoration-line" => Some(LINE),
+        b"text-decoration-style" | b"-webkit-text-decoration-style" => Some(STYLE),
+        b"text-decoration-color" | b"-webkit-text-decoration-color" => Some(COLOR),
+        b"text-decoration-thickness" => Some(THICKNESS),
+        b"text-underline-offset" => Some(OFFSET),
+        _ => None,
+    }
+}
+
+/// The longhands a property sets, for the CSS-wide keywords.
+pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
+    if let Some(k) = part(name) {
+        return Some([k].to_vec());
+    }
+    if name == b"text-decoration" || name == b"-webkit-text-decoration" {
+        return Some([LINE, STYLE, COLOR, THICKNESS].to_vec());
+    }
+    None
+}
+
+/// The keyword `t` is, lowered, if it is one identifier.
+fn word(t: &[Tok]) -> Option<Vec<u8>> {
+    match t {
+        [Tok::Ident(w)] => Some(css::parse::lower(w.as_slice())),
+        _ => None,
+    }
+}
+
+fn line_word(w: &[u8]) -> Option<u8> {
+    match w {
+        b"underline" => Some(UNDER),
+        b"overline" => Some(OVER),
+        b"line-through" => Some(THROUGH),
+        b"none" | b"blink" => Some(0),
+        _ => None,
+    }
+}
+
+fn style_word(w: &[u8]) -> Option<u8> {
+    match w {
+        b"solid" => Some(SOLID),
+        b"double" => Some(DOUBLE),
+        b"dotted" => Some(DOTTED),
+        b"dashed" => Some(DASHED),
+        b"wavy" => Some(WAVY),
+        _ => None,
+    }
+}
+
+/// `text-decoration-line`'s value: the lines it names (each at most once), 0 for `none`.
+fn lines_of(v: &[Tok]) -> Option<u8> {
+    let mut kinds: u8 = 0;
+    let mut any = false;
+    let mut none = false;
+    for c in components(v).as_slice() {
+        let k = line_word(word(c.as_slice())?.as_slice())?;
+        // `none` only alone, and each line at most once.
+        if (k == 0 && any) || none || kinds & k != 0 {
+            return None;
+        }
+        kinds |= k;
+        none = k == 0;
+        any = true;
+    }
+    if any { Some(kinds) } else { None }
+}
+
+/// Whether `t` is a thickness: `auto`, `from-font`, a length or a percentage.
+fn is_thickness(t: &[Tok]) -> bool {
+    match word(t) {
+        Some(w) => w.as_slice() == b"auto" || w.as_slice() == b"from-font",
+        None => length_in(t, false).is_some(),
+    }
+}
+
+/// The `text-decoration` shorthand's line, style, color and thickness tokens (CSS Text
+/// Decoration 4 §2.5), each part in any order and at most once, the lines' keywords together;
+/// None if a part is not one of these. A part not given is its initial value.
+pub fn split(v: &[Tok]) -> Option<[Vec<Tok>; 4]> {
+    let mut parts: [Vec<Tok>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut lines: Vec<Tok> = Vec::new();
+    let mut seen = [false; 4];
+    for c in components(v).as_slice() {
+        let c = c.as_slice();
+        let k = match word(c) {
+            Some(w) if line_word(w.as_slice()).is_some() => LINE,
+            Some(w) if style_word(w.as_slice()).is_some() => STYLE,
+            _ if color(c).is_some() => COLOR,
+            _ if is_thickness(c) => THICKNESS,
+            _ => return None,
+        };
+        if k == LINE {
+            if lines.len() > 0 {
+                lines.push(Tok::Whitespace);
+            }
+            lines.extend_from_slice(c);
+            continue;
+        }
+        let Some(s) = seen.get_mut(k) else {
+            return None
+        };
+        if *s {
+            return None;
+        }
+        *s = true;
+        if let Some(slot) = parts.get_mut(k) {
+            *slot = c.to_vec();
+        }
+    }
+    if lines.len() > 0 {
+        lines_of(lines.as_slice())?;
+        parts[LINE] = lines;
+    } else {
+        parts[LINE] = [Tok::Ident(b"none".to_vec())].to_vec();
+    }
+    if parts[STYLE].len() == 0 {
+        parts[STYLE] = [Tok::Ident(b"solid".to_vec())].to_vec();
+    }
+    if parts[COLOR].len() == 0 {
+        parts[COLOR] = [Tok::Ident(b"currentcolor".to_vec())].to_vec();
+    }
+    if parts[THICKNESS].len() == 0 {
+        parts[THICKNESS] = [Tok::Ident(b"auto".to_vec())].to_vec();
+    }
+    Some(parts)
+}
+
+fn tokens(s: Option<&Spec>, table: &[Raw]) -> Option<Vec<Tok>> {
+    match s {
+        Some(Spec::Grid(k)) => match table.get(*k as usize) {
+            Some(Raw::Tokens(v)) => Some(v.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A thickness or an offset: a length, or a percentage of the font size (`b.em`); `AUTO` for
+/// `auto`, `from-font` or anything else.
+fn length_of(v: &[Tok], b: &Basis) -> i64 {
+    match length_in(v, false) {
+        Some(Spec::Percent(p)) => b.em.max(0).min(1 << 30).saturating_mul(p.max(-(1 << 30)).min(1 << 30)) / (100 * MICRO),
+        Some(s) => match len_of(s, b, Len::Auto) {
+            Len::Px(x) => x.max(-(1 << 30)).min(1 << 30),
+            _ => AUTO,
+        },
+        None => AUTO,
+    }
+}
+
+/// The element's own decoration from its cascaded longhands `specs` (line, style, color,
+/// thickness, offset), with `current` its color and `inherited` its parent's
+/// `text-underline-offset`, which it takes when it sets none of its own.
+pub fn resolve(specs: &[Spec], b: &Basis, table: &[Raw], current: u32, inherited: i64) -> Line {
+    let offset = match tokens(specs.get(OFFSET), table) {
+        Some(v) => length_of(v.as_slice(), b),
+        None => if let Some(Spec::Initial) = specs.get(OFFSET) { AUTO } else { inherited },
+    };
+    let kinds = match tokens(specs.get(LINE), table) {
+        Some(v) => lines_of(v.as_slice()).unwrap_or(0),
+        None => 0,
+    };
+    if kinds == 0 {
+        return Line { kinds: 0, style: SOLID, argb: 0, thickness: AUTO, offset };
+    }
+    let style = match tokens(specs.get(STYLE), table) {
+        Some(v) => match word(v.as_slice()) {
+            Some(w) => style_word(w.as_slice()).unwrap_or(SOLID),
+            None => SOLID,
+        },
+        None => SOLID,
+    };
+    let argb = match tokens(specs.get(COLOR), table) {
+        Some(v) => match color(v.as_slice()) {
+            Some(Spec::Color(x)) => x,
+            _ => current,
+        },
+        None => current,
+    };
+    let thickness = match tokens(specs.get(THICKNESS), table) {
+        Some(v) => {
+            let x = length_of(v.as_slice(), b);
+            if x == AUTO { AUTO } else { x.max(0) }
+        }
+        None => AUTO,
+    };
+    Line { kinds, style, argb, thickness, offset }
+}
