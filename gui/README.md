@@ -37,6 +37,11 @@ the page the last one left.
   query; Enter (or Ctrl+G) goes to the next, Shift+Enter (or Ctrl+Shift+G) to the one before,
   scrolling it into view. Matching ignores ASCII case and treats any run of spaces as one, as
   Chromium's does, and crosses elements (`a <b>bold</b>er` finds "bolder"). Escape closes it.
+- **Zoom:** Ctrl+plus (or Ctrl+=) and Ctrl+minus step through 25% to 300%, as Chromium's do,
+  and Ctrl+0 goes back to 100%. The page is laid out at the window's size divided by the zoom
+  (so media queries see the narrower width) and drawn scaled (`boxes::zoom`), with the same
+  part of it kept at the top; clicks land on what is drawn under them. The bar shows the zoom
+  while it isn't 100%.
 - **History:** Alt+Left and Alt+Right (or Cmd+[ and Cmd+]), Backspace for back when no field has
   the keyboard; F5 or Ctrl+R reloads.
 - **Scripts** run as in `browse --js`: the page's scripts load, then clicks and typing are

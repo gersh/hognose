@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Zoom** in the window: Ctrl+plus, Ctrl+minus and Ctrl+0, from 25% to 300%. The page is laid
+  out narrower and drawn larger, as browsers zoom, and clicks follow.
+
 - **Find in page** in the window: Ctrl+F, type, Enter and Shift+Enter between the matches, which
   are lit and scrolled into view. Matches and their boxes agree with Chromium's on every test
   page (`tests/run_find_tests.py`, 10/10).

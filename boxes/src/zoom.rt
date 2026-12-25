@@ -1,0 +1,122 @@
+//! Page zoom: a display list scaled by `z` percent, as a page laid out at the window's size
+//! divided by the zoom is drawn at the window's size. Every length is scaled (positions, sizes,
+//! text sizes, radii, blurs, gradient stops), and a coverage mask is resampled to its scaled
+//! size, nearest pixel. Directions and colors are kept.
+
+use crate::paint::Item;
+use raster::gradient::Stop;
+use raster::shape::Shape;
+
+/// The zooms the window steps through, in percent, as Chromium's are.
+pub const STEPS: [i64; 15] = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+
+/// The largest mask the resampling makes, in pixels.
+const MOST: usize = 1 << 24;
+
+/// `v` scaled by `z` percent, clamped so nothing overflows.
+pub fn len(v: i64, z: i64) -> i64 {
+    let z = z.max(1).min(1000);
+    let v = v.max(-(1 << 40)).min(1 << 40);
+    v * z / 100
+}
+
+/// `v`, a length scaled by `z` percent, back to the page's units.
+pub fn unscale(v: i64, z: i64) -> i64 {
+    let z = z.max(1).min(1000);
+    let v = v.max(-(1 << 40)).min(1 << 40);
+    v * 100 / z
+}
+
+fn shape(s: Shape, z: i64) -> Shape {
+    let mut radii = s.radii;
+    for r in radii.iter_mut() {
+        *r = len(*r, z);
+    }
+    Shape { x: len(s.x, z), y: len(s.y, z), w: len(s.w, z), h: len(s.h, z), radii }
+}
+
+fn stops(v: &[Stop], z: i64) -> Vec<Stop> {
+    let mut out: Vec<Stop> = Vec::new();
+    for s in v {
+        out.push(Stop { argb: s.argb, at: len(s.at, z) });
+    }
+    out
+}
+
+/// A `w × h` coverage mask resampled to its size at `z` percent, nearest pixel.
+fn mask(cov: &[u8], w: usize, h: usize, z: i64) -> (usize, usize, Vec<u8>) {
+    let z = z.max(1).min(1000) as usize;
+    let nw = (w.min(1 << 16) * z).div_ceil(100);
+    let nh = (h.min(1 << 16) * z).div_ceil(100);
+    let mut out: Vec<u8> = Vec::new();
+    if nw == 0 || nh == 0 || nw.saturating_mul(nh) > MOST {
+        return (0, 0, out);
+    }
+    for r in 0..nh {
+        let sr = (r * 100 / z).min(h.saturating_sub(1));
+        for c in 0..nw {
+            let sc = (c * 100 / z).min(w.saturating_sub(1));
+            out.push(match cov.get(sr.saturating_mul(w).saturating_add(sc)) {
+                Some(v) => *v,
+                None => 0,
+            });
+        }
+    }
+    (nw, nh, out)
+}
+
+/// The display list `items` scaled by `z` percent.
+pub fn scale(items: &[Item], z: i64) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    if z == 100 {
+        for it in items {
+            out.push(it.clone());
+        }
+        return out;
+    }
+    for it in items {
+        out.push(match it {
+            Item::Fill { x, y, w, h, argb } => Item::Fill { x: len(*x, z), y: len(*y, z), w: len(*w, z), h: len(*h, z), argb: *argb },
+            Item::Text { x, y, face, size, argb, text, italic } => Item::Text { x: len(*x, z), y: len(*y, z), face: *face, size: len(*size, z), argb: *argb, text: text.clone(), italic: *italic },
+            Item::Picture { node, x, y, w, h } => Item::Picture { node: *node, x: len(*x, z), y: len(*y, z), w: len(*w, z), h: len(*h, z) },
+            Item::Shadowed { x, y, w, face, size, argb, text, italic, sigma } => Item::Shadowed { x: len(*x, z), y: len(*y, z), w: len(*w, z), face: *face, size: len(*size, z), argb: *argb, text: text.clone(), italic: *italic, sigma: len(*sigma, z) },
+            Item::Icon { x, y } => Item::Icon { x: len(*x, z), y: len(*y, z) },
+            Item::Clip { x, y, w, h } => Item::Clip { x: len(*x, z), y: len(*y, z), w: len(*w, z), h: len(*h, z) },
+            Item::Unclip => Item::Unclip,
+            Item::Round { shape: s, inner, argb } => Item::Round { shape: shape(*s, z), inner: match inner { Some(i) => Some(shape(*i, z)), None => None }, argb: *argb },
+            Item::Gradient { shape: s, dx, dy, stops: st, repeat } => Item::Gradient { shape: shape(*s, z), dx: *dx, dy: *dy, stops: stops(st.as_slice(), z), repeat: *repeat },
+            Item::Radial { shape: s, cx, cy, rx, ry, stops: st, repeat } => Item::Radial { shape: shape(*s, z), cx: len(*cx, z), cy: len(*cy, z), rx: len(*rx, z), ry: len(*ry, z), stops: stops(st.as_slice(), z), repeat: *repeat },
+            Item::Conic { shape: s, cx, cy, from, stops: st, repeat } => Item::Conic { shape: shape(*s, z), cx: len(*cx, z), cy: len(*cy, z), from: *from, stops: st.clone(), repeat: *repeat },
+            Item::Shadow { shape: s, sigma, argb, hole, inside } => Item::Shadow { shape: shape(*s, z), sigma: len(*sigma, z), argb: *argb, hole: shape(*hole, z), inside: *inside },
+            Item::Framed { node, x, y, w, h, clip } => Item::Framed { node: *node, x: len(*x, z), y: len(*y, z), w: len(*w, z), h: len(*h, z), clip: shape(*clip, z) },
+            Item::Mask { x, y, w, h, cov, argb } => {
+                let (nw, nh, c) = mask(cov.as_slice(), *w, *h, z);
+                // Whole pixels, as masks are placed.
+                Item::Mask { x: len(*x, z) / 64 * 64, y: len(*y, z) / 64 * 64, w: nw, h: nh, cov: c, argb: *argb }
+            }
+            Item::Tiles { node, x, y, w, h, area, repeat, tint } => Item::Tiles { node: *node, x: len(*x, z), y: len(*y, z), w: len(*w, z), h: len(*h, z), area: shape(*area, z), repeat: *repeat, tint: *tint },
+            Item::Fade { alpha } => Item::Fade { alpha: *alpha },
+            Item::Unfade => Item::Unfade,
+        });
+    }
+    out
+}
+
+/// The zoom after `z` one step in (or out), or `z` at the end of the steps.
+pub fn step(z: i64, inward: bool) -> i64 {
+    let mut out = z;
+    if inward {
+        for s in STEPS.iter().rev() {
+            if *s > z {
+                out = *s;
+            }
+        }
+    } else {
+        for s in STEPS {
+            if s < z {
+                out = s;
+            }
+        }
+    }
+    out
+}

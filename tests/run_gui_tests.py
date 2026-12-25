@@ -88,6 +88,7 @@ document.getElementById('box').style.background = c; };</script>""",
         + "<div style='position:absolute; left:0; top:0; width:200px; height:50px; background:#0000ff'></div></div>",
     '/boxes.html': STYLE + block('#ff0000', 50, id='a')
         + "<div id=b style='height:50px; margin:20px; padding:10px; border:5px solid #000000; background:#0000ff'></div>",
+    '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
     '/find.html': STYLE + block('#ff0000', 300) + "<p style='font-size:40px; margin:0'>a needle here</p>"
         + block('#ffffff', 1200) + "<p style='font-size:40px; margin:0'>Needle again</p>" + block('#ffffff', 600),
 }
@@ -663,6 +664,36 @@ def case_find(base):
         c.tap(0xff1b)  # Escape
         update(c, 'close')
         assert not lit(c, LIT_ORANGE), 'a highlight is left after Escape'
+    finally:
+        g.close()
+
+def case_zoom(base):
+    """Ctrl+= zooms in a step at a time, to 200%: the page is laid out at half the width and
+    drawn twice the size, and a click lands on what is drawn under it. Ctrl+0 resets, Ctrl+-
+    zooms out."""
+    g = Gui(base + '/zoom.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 250, BAR + 50, RED, 'the block at 100%')
+        expect(c, 350, BAR + 50, WHITE, 'beside the block at 100%')
+        for _ in range(6):  # 110, 125, 150, 175, 200, 250
+            ctrl(c, '=')
+        update(c, 'zoom 250%')
+        expect(c, 600, BAR + 200, RED, 'the block at 250% (x 500-750, 250 tall)')
+        ctrl(c, '-')
+        update(c, 'zoom 200%')
+        expect(c, 450, BAR + 150, RED, 'the block at 200% (x 400-600, 200 tall)')
+        expect(c, 350, BAR + 50, WHITE, 'left of the block at 200%')
+        ctrl(c, '0')
+        update(c, 'zoom 100%')
+        expect(c, 450, BAR + 50, WHITE, 'beside the block, back at 100%')
+        expect(c, 250, BAR + 50, RED, 'the block, back at 100%')
+        for _ in range(4):
+            ctrl(c, '=')
+        update(c, 'zoom 175%')
+        c.pointer(500, BAR + 100, 1); c.pointer(500, BAR + 100, 0)  # outside the block at 100%
+        update(c, 'click')
+        expect(c, 100, BAR + 10, BLUE, 'the link followed by a click on it zoomed')
     finally:
         g.close()
 
