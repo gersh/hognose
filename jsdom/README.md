@@ -144,7 +144,7 @@ and aren't checked in.
 | `filereader.html`, `textdecoder.html` | `FileReader` as text, `ArrayBuffer` and data URL, a second read refused, `abort()`; `TextDecoder` labels, byte order marks, windows-1252, UTF-16, `fatal` and streaming | 0.1 s |
 | `microtasks.html` | promise jobs run after each listener of an event the browser fires, but not between the listeners of a script's `click()` | 0.1 s |
 | `shadowtree.html` | the tree the browser lays out (`--composed`): a closed root in its host's place, named slots with their assigned nodes and fallbacks, an unassigned child left out, a declarative root, manual assignment, shadow `<style>`s left out | 0.1 s |
-| `shadowstyle.html` | a shadow tree's sheet rewritten and scoped: `:host`, `:host(.x)`, `::slotted()`, `@media` inside, a change sent again; then the styles `cssdump` computes for the composed tree, where the page's `#card p` doesn't reach the shadow tree's `p` (it does with `css::cascade::in_shadow` ignored: planted bug, tried and reverted) | 0.2 s |
+| `shadowstyle.html` | a shadow tree's sheet rewritten and scoped: `:host`, `:host(.x)`, `::slotted()`, `@media` inside, a change sent again; then the styles `cssdump` computes for the composed tree, where the page's `#card p` doesn't reach the shadow tree's `p`, nor the tree's own `body p` (whose `body` is outside it; scoping only a selector's last compound fails it, tried) (it does with `css::cascade::in_shadow` ignored: planted bug, tried and reverted) | 0.2 s |
 | `shadowdom.html`, `shadowdecl.html` | `attachShadow` and its errors; slot assignment and `assignedSlot`; an event's path and targets through a slot, a shadow root and its host; a non-composed event stopping at its root; `composedPath()` outside a closed root; `getRootNode({composed})`; `slotchange` in a microtask; declarative shadow roots, `clonable`, `setHTMLUnsafe` | 0.2 s |
 | `ranges.html`, `selection.html` | live ranges through data changes, `splitText`, removal and `normalize`; extract, clone, delete, `insertNode`, `surroundContents`; `StaticRange`; the selection's direction, `extend`, `containsNode`, `deleteFromDocument`; a range in an `Attr` | 0.2 s |
 | `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
@@ -284,11 +284,10 @@ rewrites each `<style>` in one and sends it (`SHADOW_CSS`), and the composed tre
 elements: each one of shadow tree R gets `hognose-scope="R"`, R's host `hognose-host="R"`, and
 the nodes R's slots were assigned `hognose-slot="R"`. In the sheet, `:host` and `:host(X)` match
 the host's mark, `:host-context(X)` an `X` above it, `::slotted(X)` an assigned `X`, and every
-other selector's subject gets the tree's mark; `@media`, `@supports`, `@layer` and `@container`
+other compound gets the tree's mark (so in `.a p` both must be in the tree); `@media`, `@supports`, `@layer` and `@container`
 blocks are rewritten too. The document's own rules don't reach elements with a scope mark
 (`css::cascade::in_shadow`), though inherited values still flow down from the host. What is not
-right yet: only a selector's subject is scoped, so `.a p` in a shadow tree also matches when `.a`
-is outside it; `::part` and `:host-context` across several levels are not supported; shadow
+right yet: `::part` and `:host-context` across several levels are not supported; shadow
 and the inspector shows the marks as attributes. The browsers read the sheets again each time
 they lay a live page out (`loader::refresh_sheets`), so a sheet added or changed later applies.
 

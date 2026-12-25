@@ -314,14 +314,14 @@
     const host = `[hognose-host="${r}"]`, scope = `[hognose-scope="${r}"]`, slot = `[hognose-slot="${r}"]`;
     sel = sel.trim();
     if (!sel) return sel;
-    let out = '', i = 0, subjectDone = false;
+    let out = '', i = 0;
     // Rewrite :host, :host(...), :host-context(...) and ::slotted(...) where they appear.
     while (i < sel.length) {
       if (sel.startsWith('::slotted(', i)) {
         const [arg, end] = argAt(sel, i + 9);
         const before = out.trimEnd();
         out = (before && !/[\s>+~]$/.test(out) ? before + ' > ' : out) + arg.trim() + slot;
-        i = end; subjectDone = true; continue;
+        i = end; continue;
       }
       if (sel.startsWith(':host-context(', i)) {
         const [arg, end] = argAt(sel, i + 13);
@@ -334,14 +334,36 @@
       if (sel.startsWith(':host', i) && !/[\w-]/.test(sel[i + 5] || '')) { out += host; i += 5; continue; }
       out += sel[i++];
     }
-    if (subjectDone) return out;
-    // The subject: the last compound. A selector whose subject is the host stays as it is.
-    const parts = splitTop(out, ' >+~');
-    const last = parts[parts.length - 1];
-    if (last.includes(host)) return out;
-    const pe = last.indexOf('::');
-    const at = out.length - last.length + (pe < 0 ? last.length : pe);
-    return out.slice(0, at) + scope + out.slice(at);
+    // Every compound of the tree gets its mark: those after the last one that is the host (a
+    // compound before it is outside the tree, as in :host-context), and not one that ::slotted
+    // made (an assigned node is outside it too).
+    const parts = compounds(out);
+    let from = 0;
+    parts.forEach((c, k) => { if (c.text.includes(host)) from = k + 1; });
+    return parts.map((c, k) => {
+      if (k < from || !c.text || c.text.includes(slot)) return c.text + c.comb;
+      const pe = c.text.indexOf('::');
+      return (pe < 0 ? c.text + scope : c.text.slice(0, pe) + scope + c.text.slice(pe)) + c.comb;
+    }).join('');
+  }
+  // Selector sel as its compounds, each with the combinator after it (' ', ' > ' and so on):
+  // brackets, parentheses and strings are kept whole.
+  function compounds(sel) {
+    const out = [];
+    let cur = '', comb = '', depth = 0, quote = '';
+    for (let i = 0; i < sel.length; i++) {
+      const ch = sel[i];
+      if (quote) { cur += ch; if (ch === '\\') cur += sel[++i] || ''; else if (ch === quote) quote = ''; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === '\\') { cur += ch + (sel[++i] || ''); continue; }
+      if (ch === '(' || ch === '[') depth++;
+      if (ch === ')' || ch === ']') depth--;
+      if (depth === 0 && /[\s>+~]/.test(ch)) { comb += ch; continue; }
+      if (comb) { out.push({ text: cur, comb: comb.trim() ? ' ' + comb.trim() + ' ' : ' ' }); cur = ''; comb = ''; }
+      cur += ch;
+    }
+    out.push({ text: cur, comb: '' });
+    return out;
   }
   // Sheet css with every style rule's selectors scoped to shadow root r, inside @media,
   // @supports, @layer and @container too; other at-rules are kept as they are.
