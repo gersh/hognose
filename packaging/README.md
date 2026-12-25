@@ -83,11 +83,14 @@ To build only the pieces on Linux: [`linux/build-kernel.sh`](linux/build-kernel.
 [`linux/build-rootfs.sh`](linux/build-rootfs.sh) (as root) and [`payload.sh`](payload.sh). Each
 script's header says what it takes. The Windows app builds with any .NET SDK
 (`dotnet build packaging/windows/Hognose.csproj`). Its VNC client has a test that runs against
-`gui` on Linux:
+`gui` on Linux (signing in, drawing, typing, scrolling, pasting, and resizing the frame):
 
 ```bash
 dotnet run --project packaging/windows/test -- bazel-bin/gui/gui third_party/dejavu
 ```
+
+The Windows app's window can be resized and maximized: the browser is asked for the new size
+(RFB SetDesktopSize) and lays the page out for it. The macOS app's window is still a fixed size.
 
 ## Signing
 

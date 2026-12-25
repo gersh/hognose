@@ -171,7 +171,7 @@ the copies. 27 cases, all passing (the vncdotool one is skipped without `--vncdo
 ## Limits
 
 - One viewer at a time. The window follows the viewer's size only for a viewer that sends
-  SetDesktopSize (ExtendedDesktopSize); the installers' own viewers don't yet.
+  SetDesktopSize (ExtendedDesktopSize): the Windows app does; the macOS app doesn't yet.
 - The text caret is at the end of a field (no moving it, no selection in a field). Copying to
   the viewer's clipboard is Latin-1 only.
 - Layout's limits are `boxes`': no partial opacity, italics or background images, and `fixed` boxes scroll with the page;

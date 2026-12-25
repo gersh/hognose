@@ -20,6 +20,8 @@ namespace Hognose
         readonly object bitmapLock = new object();
         Bitmap bitmap;
         RfbClient rfb;
+        // A resize asks the browser for the window's size once the dragging pauses.
+        readonly System.Windows.Forms.Timer resizeTimer = new System.Windows.Forms.Timer { Interval = 250 };
         Process browser;
         int buttons;
         volatile bool closing;
@@ -32,8 +34,9 @@ namespace Hognose
             frameWidth = Math.Max(640, Math.Min(1280, area.Width - 60));
             frameHeight = Math.Max(480, Math.Min(860, area.Height - 100));
             ClientSize = new Size(frameWidth, frameHeight);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MinimumSize = SizeFromClientSize(new Size(200, 100));
+            resizeTimer.Tick += (s, e) => { resizeTimer.Stop(); AskForSize(); };
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.White;
             DoubleBuffered = true;
@@ -73,6 +76,11 @@ namespace Hognose
                 var c = RfbClient.Connect("127.0.0.1", port, password, 30000);
                 lock (bitmapLock) bitmap = new Bitmap(c.Width, c.Height, PixelFormat.Format32bppRgb);
                 c.Updated += Copy;
+                c.Resized += (w, h) =>
+                {
+                    lock (bitmapLock) { bitmap?.Dispose(); bitmap = new Bitmap(w, h, PixelFormat.Format32bppRgb); }
+                    if (!closing) BeginInvoke((Action)(() => Invalidate()));
+                };
                 c.CutText += text => BeginInvoke((Action)(() => { try { if (text.Length > 0) Clipboard.SetText(text); } catch (ExternalException) { } }));
                 c.Closed += error =>
                 {
@@ -86,6 +94,8 @@ namespace Hognose
                     Controls.Remove(status);
                     ClientSize = new Size(c.Width, c.Height);
                     Focus();
+                    // The window may have been resized while the browser started.
+                    resizeTimer.Start();
                 }));
                 c.Start();
             }
@@ -115,11 +125,27 @@ namespace Hognose
             return port;
         }
 
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (rfb != null && WindowState != FormWindowState.Minimized) { resizeTimer.Stop(); resizeTimer.Start(); Invalidate(); }
+        }
+
+        // Asks the browser for a frame the size of the window, if it takes requests.
+        void AskForSize()
+        {
+            var c = rfb;
+            if (c == null || !c.CanResize || WindowState == FormWindowState.Minimized) return;
+            var s = ClientSize;
+            if (s.Width != c.Width || s.Height != c.Height) c.Resize(s.Width, s.Height);
+        }
+
         // Frames: the reading thread copies each changed box into the bitmap.
         void Copy(int x, int y, int w, int h)
         {
             lock (bitmapLock)
             {
+                if (bitmap == null || x + w > bitmap.Width || y + h > bitmap.Height) return;
                 var data = bitmap.LockBits(new Rectangle(x, y, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
                 lock (rfb.FrameLock)
                     for (int j = 0; j < h; j++)
@@ -141,7 +167,14 @@ namespace Hognose
                 {
                     e.Graphics.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
                     e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
-                    e.Graphics.DrawImage(bitmap, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
+                    var r = Rectangle.Intersect(e.ClipRectangle, new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+                    if (r.Width > 0 && r.Height > 0) e.Graphics.DrawImage(bitmap, r, r, GraphicsUnit.Pixel);
+                    // Outside the frame (while a resize is under way): white.
+                    using (var region = new Region(e.ClipRectangle))
+                    {
+                        region.Exclude(new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+                        e.Graphics.FillRegion(Brushes.White, region);
+                    }
                 }
         }
 

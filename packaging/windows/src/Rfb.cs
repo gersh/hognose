@@ -32,6 +32,10 @@ namespace Hognose
         public event Action<int, int, int, int> Updated;
         public event Action<string> CutText;
         public event Action Bell;
+        /// The frame is now Width x Height (a size this viewer asked for, or the server's own).
+        public event Action<int, int> Resized;
+        /// Whether the server takes SetDesktopSize (it said so with an ExtendedDesktopSize).
+        public bool CanResize { get; private set; }
         /// When the connection ends; null if the server closed it cleanly.
         public event Action<Exception> Closed;
 
@@ -87,8 +91,8 @@ namespace Hognose
             Pixels = new int[Width * Height];
             // SetPixelFormat: 32 bits, depth 24, little-endian, true colour, red at 16, green 8, blue 0.
             Write(new byte[] { 0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0 });
-            // SetEncodings: CopyRect (1), Raw (0).
-            Write(new byte[] { 2, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0 });
+            // SetEncodings: CopyRect (1), Raw (0), DesktopSize (-223), ExtendedDesktopSize (-308).
+            Write(new byte[] { 2, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x21, 0xff, 0xff, 0xfe, 0xcc });
             Flush();
         }
 
@@ -185,6 +189,31 @@ namespace Hognose
             {
                 int x = U16(), y = U16(), w = U16(), h = U16();
                 int enc = (int)U32();
+                if (enc == -223 || enc == -308)
+                {
+                    // The frame's new size; for ExtendedDesktopSize, x is the reason and y the
+                    // status (0: done), then the screens.
+                    if (enc == -308)
+                    {
+                        int screens = Read(4)[0];
+                        Read(16 * screens);
+                        CanResize = true;
+                        if (y != 0) continue;
+                    }
+                    if (w <= 0 || h <= 0 || (long)w * h > 64L << 20) throw new RfbException("bad frame size");
+                    if (w != Width || h != Height)
+                    {
+                        lock (FrameLock)
+                        {
+                            Pixels = new int[w * h];
+                            Width = w;
+                            Height = h;
+                        }
+                        x0 = Width; y0 = Height; x1 = 0; y1 = 0;
+                        Resized?.Invoke(w, h);
+                    }
+                    continue;
+                }
                 if (x + w > Width || y + h > Height) throw new RfbException("a rectangle outside the frame");
                 if (enc == 0)
                 {
@@ -221,6 +250,15 @@ namespace Hognose
         public void Request(bool incremental)
         {
             Send(new byte[] { 3, (byte)(incremental ? 1 : 0), 0, 0, 0, 0, (byte)(Width >> 8), (byte)Width, (byte)(Height >> 8), (byte)Height });
+        }
+
+        /// SetDesktopSize: asks for a frame w x h, one screen.
+        public void Resize(int w, int h)
+        {
+            w = Math.Max(1, Math.Min(4096, w));
+            h = Math.Max(1, Math.Min(4096, h));
+            Send(new byte[] { 251, 0, (byte)(w >> 8), (byte)w, (byte)(h >> 8), (byte)h, 1, 0,
+                              0, 0, 0, 0, 0, 0, 0, 0, (byte)(w >> 8), (byte)w, (byte)(h >> 8), (byte)h, 0, 0, 0, 0 });
         }
 
         public void Key(uint sym, bool down)

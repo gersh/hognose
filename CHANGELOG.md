@@ -6,7 +6,8 @@ new; the README has what is verified and how it is tested.
 ## Unreleased
 
 - **Resizing** the window from the viewer: the RFB ExtendedDesktopSize extension (SetDesktopSize
-  in, the new size out), in the vnc crate and the window, with the protocol fuzz sending it.
+  in, the new size out), in the vnc crate and the window, with the protocol fuzz sending it. The Windows app's window
+  is now resizable and asks for its size; its client test checks the resize against `gui`.
 
 - **Downloads** in the window: files the window can't show, and `attachment` responses, are
   saved in `--downloads DIR` under a safe name, with a page saying where.

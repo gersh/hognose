@@ -2,7 +2,8 @@
 //     dotnet run --project packaging/windows/test -- GUI_BINARY FONTS_DIR
 // It serves pages, starts gui with a password, and checks that the client gets in (and that a
 // wrong password does not), sees the page, types an address that loads, scrolls (CopyRect) with
-// a frame equal to a fresh one, and pastes into the address bar.
+// a frame equal to a fresh one, pastes into the address bar, and resizes the frame
+// (ExtendedDesktopSize), with the page laid out across the new width.
 using System;
 using System.Diagnostics;
 using System.Linq;
@@ -98,6 +99,13 @@ static class RfbTest
             c.Paste(base_ + "/");
             c.Key(0xff0d, true); c.Key(0xff0d, false);
             Check(WaitFor(0xcc0000, 100, Bar + 100), "a pasted address loads (red)");
+
+            var resized = new ManualResetEventSlim();
+            c.Resized += (w, h) => resized.Set();
+            Check(c.CanResize, "gui says it takes SetDesktopSize");
+            c.Resize(900, 600);
+            Check(resized.Wait(10000) && c.Width == 900 && c.Height == 600, $"the frame is resized to 900x600 ({c.Width}x{c.Height})");
+            Check(WaitFor(0xcc0000, 880, Bar + 100), "the page fills the wider frame (red at x 880)");
             c.Dispose();
         }
         catch (Exception e) { Check(false, "no exception: " + e); }
