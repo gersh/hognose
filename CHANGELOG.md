@@ -5,6 +5,14 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Ranges.** `Range` is now the standard's live range, where it used to be a stub. Its boundary
+  points follow every change to the tree and to text (`insertData`, `splitText`, insertion,
+  removal, `normalize`). `extractContents`, `cloneContents`, `deleteContents`, `insertNode`,
+  `surroundContents`, `compareBoundaryPoints`, `comparePoint`, `isPointInRange`,
+  `intersectsNode` and `toString` all work as the standard says. `StaticRange` and
+  `AbstractRange` are new. `normalize()` queues its records in the newer standard's order, and
+  `createElementNS(HTML, 'x:span')` makes an `HTMLSpanElement`.
+
 - **Mutation observers.** A node removed from an observed subtree stays observed until the
   observer is next notified (transient registered observers), `replaceChild` and `outerHTML`
   queue the records the standard says, in its order.

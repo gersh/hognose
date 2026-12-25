@@ -122,7 +122,7 @@
     switch (t) {
       case 1: {
         const ns = dom(NS, n);
-        if (ns === 0) proto = (ELEMENT_CLASSES[doms(NAME, n)] || HTMLUnknownElement).prototype;
+        if (ns === 0) proto = (ELEMENT_CLASSES[prefixed.has(n) ? localName(n) : doms(NAME, n)] || HTMLUnknownElement).prototype;
         else if (ns === 1) proto = SVGElement.prototype;
         else proto = Element.prototype;
         break;
@@ -284,6 +284,7 @@
   // The removing steps' transient registered observers (DOM §4.2.3): an observer of the subtree
   // `node` is leaving keeps observing it until it is next notified.
   function transient(node, parent) {
+    rangesRemove(node, parent);
     if (!observers.length) return;
     const path = [];
     for (let a = parent; a >= 0; a = parentOf(a)) path.push(a);
@@ -321,8 +322,15 @@
       prevSib = at > 0 ? pk[at - 1] : -1;
       if (prevSib === node) prevSib = at > 1 ? pk[at - 2] : -1;
     }
-    if (oldParent >= 0 && observers.length) transient(node, oldParent);
+    // The live ranges follow the insertion (DOM §4.2.3 "insert"), put back if it is refused.
+    const saved = liveRanges.size ? saveRanges() : null;
+    if (saved) {
+      if (isFrag) for (const m of moved) rangesRemove(m, node);
+      if (before >= 0 && parentOf(before) === parent) rangesInsert(parent, kids(parent).indexOf(before), moved.length);
+    }
+    if (oldParent >= 0) transient(node, oldParent);
     const r = dom(INSERT, parent, node, before);
+    if (r < 0 && saved) restoreRanges(saved);
     if (r === -3) fail('HierarchyRequestError', "This node can't go there");
     if (r === -8) fail('NotFoundError', 'The reference node is not a child of this node');
     if (r < 0) fail('HierarchyRequestError');
@@ -1173,18 +1181,22 @@
     }
     normalize() {
       const n = id(this);
+      // DOM §4.4, with the live ranges in the merged nodes moving into the first.
+      const nextOf = (x) => { const k = kids(parentOf(x)), i = k.indexOf(x); return i + 1 < k.length ? k[i + 1] : -1; };
       for (const t of descendantsAll(n)) {
         if (typeOf(t) !== 3 || parentOf(t) < 0) continue;
-        let d = doms(DATA, t);
-        if (d === '') { remove(t); continue; }
-        let next = wrap(t).nextSibling;
-        while (next && next.nodeType === 3) {
-          d += next.data;
-          const nx = next.nextSibling;
-          remove(id(next));
-          next = nx;
+        let length = dataOf(t).length;
+        if (length === 0) { remove(t); continue; }
+        const merged = [];
+        for (let x = nextOf(t); x >= 0 && typeOf(x) === 3; x = nextOf(x)) merged.push(x);
+        // Each sibling's data is appended (if any) just before it is removed.
+        for (const x of merged) {
+          const d = dataOf(x);
+          if (d !== '') replaceDataSteps(t, length, 0, d);
+          rangesMerge(t, x, length);
+          length += d.length;
+          remove(x);
         }
-        if (d !== doms(DATA, t)) setData(t, d);
       }
     }
     contains(o) {
@@ -1310,6 +1322,7 @@
     const doc = ownerOf(n) < 0 ? n : ownerOf(n);
     for (const k of removed) { transient(k, n); dom(REMOVE, k); owners[k] = doc; }
     changed();
+    if (node >= 0 && typeOf(node) === 11) for (const m of added) rangesRemove(m, node);
     if (node >= 0) {
       const obs = observers.length;
       const r = dom(INSERT, n, node, -1);
@@ -1331,12 +1344,17 @@
     else if (s.charCodeAt(0) === 0) nulComments.add(n);
     dom(SET_DATA, n, 0, 0, s);
   }
-  function setData(n, s) {
-    const old = dataOf(n);
-    writeData(n, s);
+  // "Replace data" (DOM §4.10), with the live ranges in the node following.
+  function replaceDataSteps(n, offset, count, s) {
+    const d = dataOf(n);
+    if (offset > d.length) fail('IndexSizeError');
+    count = Math.min(count, d.length - offset);
+    writeData(n, d.slice(0, offset) + s + d.slice(offset + count));
     changed();
-    record('characterData', n, { oldValue: old });
+    record('characterData', n, { oldValue: d });
+    rangesReplaceData(n, offset, count, s.length);
   }
+  function setData(n, s) { replaceDataSteps(n, 0, dataOf(n).length, s); }
   function checkDocumentReplace(doc, node, child) {
     const t = typeOf(node);
     const others = kids(doc).filter((k) => k !== child);
@@ -1471,14 +1489,10 @@
       if (offset > d.length) fail('IndexSizeError');
       return d.substring(offset, offset + count);
     }
-    appendData(s) { this.data = this.data + String(s); }
-    insertData(offset, s) { this.replaceData(offset, 0, s); }
-    deleteData(offset, count) { this.replaceData(offset, count, ''); }
-    replaceData(offset, count, s) {
-      const d = this.data; offset >>>= 0; count >>>= 0;
-      if (offset > d.length) fail('IndexSizeError');
-      this.data = d.slice(0, offset) + String(s) + d.slice(Math.min(d.length, offset + count));
-    }
+    appendData(s) { needArgs(arguments, 1); replaceDataSteps(id(this), this.length, 0, String(s)); }
+    insertData(offset, s) { needArgs(arguments, 2); replaceDataSteps(id(this), offset >>> 0, 0, String(s)); }
+    deleteData(offset, count) { needArgs(arguments, 2); replaceDataSteps(id(this), offset >>> 0, count >>> 0, ''); }
+    replaceData(offset, count, s) { needArgs(arguments, 3); replaceDataSteps(id(this), offset >>> 0, count >>> 0, String(s)); }
   }
   childNodeMixin(CharacterData);
   elementSiblingMixin(CharacterData);
@@ -1490,13 +1504,15 @@
       const d = this.data; offset >>>= 0;
       if (offset > d.length) fail('IndexSizeError');
       const n = id(this);
+      // DOM §4.11 "split a Text node".
       const t = createText(d.slice(offset), ownerOf(n));
       const p = parentOf(n);
       if (p >= 0) {
         const k = kids(p);
         insert(p, t, k[k.indexOf(n) + 1] === undefined ? -1 : k[k.indexOf(n) + 1]);
+        rangesSplit(n, t, offset, p);
       }
-      this.data = d.slice(0, offset);
+      replaceDataSteps(n, offset, d.length - offset, '');
       return wrap(t);
     }
     get wholeText() {
@@ -2643,7 +2659,7 @@
       state(e).initialized = false;
       return e;
     }
-    createRange() { return new Range(); }
+    createRange() { return newRange(id(this)); }
     createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return new TreeWalker(root, whatToShow, filter); }
     createNodeIterator(root, whatToShow = 0xffffffff, filter = null) { return new NodeIterator(root, whatToShow, filter); }
     importNode(node, deep = false) {
@@ -2790,32 +2806,7 @@
 
   // ---- Ranges and traversal (the parts pages use) ------------------------------------------
 
-  class Range {
-    constructor() { Object.assign(this, { startContainer: document, startOffset: 0, endContainer: document, endOffset: 0 }); }
-    get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
-    get commonAncestorContainer() { let a = this.startContainer; while (a && !a.contains(this.endContainer)) a = a.parentNode; return a; }
-    setStart(n, o) { this.startContainer = n; this.startOffset = o; }
-    setEnd(n, o) { this.endContainer = n; this.endOffset = o; }
-    setStartBefore(n) { const p = n.parentNode; this.setStart(p, Array.prototype.indexOf.call(p.childNodes, n)); }
-    setStartAfter(n) { const p = n.parentNode; this.setStart(p, Array.prototype.indexOf.call(p.childNodes, n) + 1); }
-    setEndBefore(n) { const p = n.parentNode; this.setEnd(p, Array.prototype.indexOf.call(p.childNodes, n)); }
-    setEndAfter(n) { const p = n.parentNode; this.setEnd(p, Array.prototype.indexOf.call(p.childNodes, n) + 1); }
-    selectNode(n) { this.setStartBefore(n); this.setEndAfter(n); }
-    selectNodeContents(n) { this.setStart(n, 0); this.setEnd(n, n.nodeType === 1 || n.nodeType === 9 || n.nodeType === 11 ? n.childNodes.length : n.length); }
-    collapse(toStart = false) { if (toStart) this.setEnd(this.startContainer, this.startOffset); else this.setStart(this.endContainer, this.endOffset); }
-    cloneRange() { const r = new Range(); r.setStart(this.startContainer, this.startOffset); r.setEnd(this.endContainer, this.endOffset); return r; }
-    detach() {}
-    createContextualFragment(html) {
-      let ctx = this.startContainer;
-      if (ctx.nodeType !== 1) ctx = ctx.parentElement || document.body;
-      const f = dom(PARSE_FRAGMENT, id(ctx), 0, 0, String(html));
-      owners[f] = 0;
-      return wrap(f);
-    }
-    getBoundingClientRect() { return new DOMRect(); }
-    getClientRects() { return []; }
-    toString() { return ''; }
-  }
+  // @include range.js
   const SHOW = (n, what) => (what >>> (typeOf(n) - 1)) & 1;
   class TreeWalker {
     constructor(root, what, filter) { this.root = root; this.whatToShow = what >>> 0; this.filter = filter; this.currentNode = root; }
@@ -3294,7 +3285,7 @@
     HTMLCollection, DOMTokenList, CSSStyleDeclaration, DOMException, DOMRect, DOMParser, XMLSerializer,
     Event, CustomEvent, UIEvent, FocusEvent, MouseEvent, WheelEvent, PointerEvent, SubmitEvent, KeyboardEvent, InputEvent, ErrorEvent, PopStateEvent,
     HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent,
-    StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, TreeWalker,
+    StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, AbstractRange, StaticRange, TreeWalker,
     NodeIterator, NodeFilter, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     XMLHttpRequest, IntersectionObserver, ResizeObserver, Window: function Window() { throw new TypeError('Illegal constructor'); },
     setTimeout: (f, ms, ...args) => setTimer(f, ms, args, false),

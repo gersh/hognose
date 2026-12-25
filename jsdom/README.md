@@ -152,7 +152,7 @@ All eleven match. `browse --js` lays out the todo and Preact pages as their scri
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
 `.svg` and `.xml` test files themselves are skipped: the runner loads test files as HTML):
 
-- **13,594 of 13,932 subtests pass (97.6%)**, and 144 files pass completely. (It was 13,535 before the attribute and namespace fixes, 13,490 before `:enabled` and `:disabled`, 12,649 before processing instructions in HTML and their attributes, 11,623 of
+- **13,714 of 13,932 subtests pass (98.4%)**, and 154 files pass completely. (It was 13,594 before a real `Range` and transient mutation observers, 13,535 before the attribute and namespace fixes, 13,490 before `:enabled` and `:disabled`, 12,649 before processing instructions in HTML and their attributes, 11,623 of
   13,937 before the XML parser, attribute namespaces and the selector additions, and 7,883 of
   10,627 before frames loaded their documents.)
 - 233 files report normally. 3 more report a harness timeout, and 1 a harness error.
@@ -168,9 +168,7 @@ for nothing either way.
 
 Where the remaining failures are:
 
-- **Processing-instruction attributes** now pass but for 85 subtests: 84 need a real `Range`
-  (`cloneContents`, `extractContents`, and live ranges that follow data changes), and one wants
-  the HTML parser to put U+FFFD for a NUL in a processing instruction, which the standard's
+- **Processing-instruction attributes** pass but for one subtest, which wants the HTML parser to put U+FFFD for a NUL in a processing instruction, which the standard's
   tokenizer states do not say.
 - Selectors: `:checked` and `:target` never match (they would need the
   page's state, which the host doesn't see), and `:not()` takes compound selectors only.
@@ -178,8 +176,7 @@ Where the remaining failures are:
   `Element-setAttribute`/`removeAttribute`): the browser's tree keys an element's attributes by
   qualified name, so `setAttributeNS` with a second namespace replaces the first rather than
   adding one.
-- Smaller gaps: `TouchEvent`, `Range` editing (`deleteContents` and its
-  friends are stubs), Shadow DOM, and the named properties of `HTMLCollection`.
+- Smaller gaps: `TouchEvent`, Shadow DOM, and the named properties of `HTMLCollection`.
 
 **WPT `dom/events`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/events` runs the 101 files
 the same way. The baseline, before any work on events, was 345 of 679 subtests (50.8%), with 44
