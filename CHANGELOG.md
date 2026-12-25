@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Canvas clipping.** `clip()` (of the path or a `Path2D`) limits every later drawing. Clips
+  intersect, and `restore` brings back the one saved. Four clip drawings each match Chromium on
+  at least 99% of pixel values.
+
 - **Images for scripts, `drawImage` and patterns.** `new Image()` and `<img>` now load, with
   `naturalWidth`, `complete`, `decode()` and `load` and `error` events. `drawImage` draws
   images and canvases at any transform, smoothed or not. `createPattern` fills with each kind of

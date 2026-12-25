@@ -64,6 +64,13 @@ CASES = [
     ('a canvas drawn on another', "const d = document.createElement('canvas'); d.width = 30; d.height = 20;"
      " const y = d.getContext('2d'); y.fillStyle = 'orange'; y.fillRect(0, 0, 30, 20); y.drawImage(IMG, 5, 4);"
      " x.rotate(0.2); x.drawImage(d, 60, 0, 90, 60);"),
+    ('clip to a circle', "x.beginPath(); x.arc(120, 40, 35, 0, 7); x.clip(); x.fillStyle = 'crimson'; x.fillRect(0, 0, 240, 80);"
+     " x.fillStyle = 'gold'; x.fillRect(100, 0, 20, 80);"),
+    ('clips intersect, then restore', "x.save(); x.rect(20, 10, 120, 50); x.clip(); x.beginPath(); x.arc(140, 40, 40, 0, 7); x.clip();"
+     " x.fillStyle = 'navy'; x.fillRect(0, 0, 240, 80); x.restore(); x.fillStyle = 'rgba(0, 128, 0, 0.5)'; x.fillRect(150, 30, 80, 40);"),
+    ('clip, rotated, then image and text', "x.translate(120, 40); x.rotate(0.4); x.beginPath(); x.rect(-60, -25, 120, 50); x.clip();"
+     " x.setTransform(1, 0, 0, 1, 0, 0); x.drawImage(IMG, 0, 0, 240, 80); x.font = 'bold 40px ' + F.sans; x.fillText('Clipped', 40, 55);"),
+    ('clearRect in a clip', "x.fillStyle = 'black'; x.fillRect(0, 0, 240, 80); x.beginPath(); x.arc(60, 40, 30, 0, 7); x.clip(); x.clearRect(0, 0, 240, 80);"),
     ('gradient at half alpha, hard stops', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0.5, 'red');"
      " g.addColorStop(0.5, 'blue'); x.globalAlpha = 0.5; x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
 ]

@@ -1477,6 +1477,11 @@ BUGS = [
      "    if p.images.len() >= MAX_IMAGES {",
      "    if p.images.len() > MAX_IMAGES {",
      "//jsdom"),
+    ("a canvas clip writes its mask past the end",
+     "jsdom/src/canvas.rt",
+     "            if k >= mask.len() {\n                continue;\n            }\n            let was",
+     "            if k > mask.len() {\n                continue;\n            }\n            let was",
+     "//jsdom"),
 ]
 
 def main():

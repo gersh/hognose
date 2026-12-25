@@ -281,13 +281,20 @@ the read itself (`canvas::read`): it is proved to give no pixels of a tainted su
 draw passes the taint on is code and tests (`images.html`, a live session across two origins),
 not a proof.
 
-`tests/run_canvas_tests.py` draws 31 cases in Chromium (given the same DejaVu files and the same
+**Clipping.** `clip()` (of the path, or of a `Path2D`) keeps a coverage mask on the host's
+surface (`CANVAS` 9). Each `clip()` multiplies the mask by the path's antialiased coverage, so
+clips intersect. Every fill, stroke, text, image and `clearRect` is then weighed by the mask.
+`save` keeps the list of clip paths, and `restore` makes the host's mask again from the paths it
+brings back.
+
+`tests/run_canvas_tests.py` draws 35 cases in Chromium (given the same DejaVu files and the same
 picture) and compares every channel. Each case is at least 99% the same within 32 of 255. The
 cases are faces, kerning, alignment, baselines, colour, strokes, rotation, scaling, `maxWidth`,
 accents and Greek, eight gradients, and eleven `drawImage` and pattern drawings: at size, at
 fractional positions, scaled up (smoothed or not) and down, rotated, part of the picture,
 flipped, at half alpha, patterns of each repetition with a transform, and a canvas drawn on
-another. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
+another. There are also four clips: a circle, two intersected and then restored, a rotated
+rectangle over an image and text, and `clearRect` in a clip. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
 exactly.
 
 **Content Security Policy.** The page's policy (`Page::csp`, set by the loader from its headers
@@ -336,7 +343,7 @@ URL pushed is not shown as the page's address.
   `jspage` without `--fonts` none is drawn (`measureText` guesses from the size). `drawImage`
   takes canvases and images, not videos or `ImageBitmap`s. A pattern from a canvas reads that
   canvas when it is drawn with, not when it was made. Scaling down samples bilinearly with no
-  mipmaps. There is no clipping, no shadows,
+  mipmaps. `clip()` takes no fill rule (it is nonzero). There are no shadows,
   no dashes and no composite operation but `source-over`, miter and bevel joins are drawn round,
   and `toDataURL` gives `data:,`. The text browser doesn't show canvases.
 - **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,

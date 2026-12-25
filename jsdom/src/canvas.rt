@@ -21,6 +21,8 @@ pub struct Surface {
     /// Whether something from another origin was drawn on it (its origin-clean flag, unset):
     /// then the scripts can't read its pixels, and it stays so.
     pub tainted: bool,
+    /// The clip: each pixel's coverage, 0 to 255, or empty for none.
+    pub clip: Vec<u8>,
 }
 
 /// What reading a tainted canvas's pixels answers: the scripts throw a `SecurityError`.
@@ -86,7 +88,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
         Some(i) => {
             if i < p.canvases.len() {
                 let tainted = p.canvases[i].tainted;
-                p.canvases[i] = Surface { node, width, height, rgba, tainted };
+                p.canvases[i] = Surface { node, width, height, rgba, tainted, clip: Vec::new() };
             }
             true
         }
@@ -94,7 +96,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
             if p.canvases.len() >= MAX_SURFACES {
                 return false;
             }
-            p.canvases.push(Surface { node, width, height, rgba, tainted: false });
+            p.canvases.push(Surface { node, width, height, rgba, tainted: false, clip: Vec::new() });
             true
         }
     }
@@ -206,8 +208,20 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
             if cov == 0 {
                 continue;
             }
-            let d = ((y as usize).saturating_mul(s.width).saturating_add(x as usize)).saturating_mul(4);
+            let k = (y as usize).saturating_mul(s.width).saturating_add(x as usize);
+            let d = k.saturating_mul(4);
             if d.saturating_add(3) >= s.rgba.len() {
+                continue;
+            }
+            // Within the clip: its coverage there too.
+            let cov: u8 = if s.clip.len() == 0 {
+                cov
+            } else if k < s.clip.len() {
+                ((cov as u32) * (s.clip[k] as u32) / 255) as u8
+            } else {
+                0
+            };
+            if cov == 0 {
                 continue;
             }
             if clear {
@@ -234,6 +248,54 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
     if from_tainted {
         s.tainted = true;
     }
+}
+
+/// Sets surface `i`'s clip, by `v[0]`: 0 none, 1 where it is and the polygons `v[1..]` cover
+/// (as much as both cover), 2 nowhere.
+fn clip(p: &mut crate::Page, i: usize, v: &[i64])
+    ensures { length p.new.canvases ≡ length p.old.canvases }
+{
+    if i >= p.canvases.len() {
+        return;
+    }
+    let mode = at(v, 0);
+    let o = outline(v, 1);
+    let bm = font::scan::render_outline(&o, 0);
+    let s = &mut p.canvases[i];
+    if mode == 0 {
+        s.clip = Vec::new();
+        return;
+    }
+    let n = s.width.saturating_mul(s.height);
+    let mut mask: Vec<u8> = Vec::zeroed(n.min(MAX_PIXELS));
+    if mode == 2 {
+        s.clip = mask;
+        return;
+    }
+    let top = -(bm.top as i64);
+    let left = bm.left as i64;
+    let (width, height) = (int(s.width), int(s.height));
+    for row in 0..bm.height {
+        let y = top.saturating_add(int(row));
+        if y < 0 || y >= height {
+            continue;
+        }
+        for col in 0..bm.width {
+            let x = left.saturating_add(int(col));
+            if x < 0 || x >= width {
+                continue;
+            }
+            let ci = row.saturating_mul(bm.width).saturating_add(col);
+            let cov: u32 = if ci < bm.coverage.len() { bm.coverage[ci] as u32 } else { 0 };
+            let k = (y as usize).saturating_mul(s.width).saturating_add(x as usize);
+            if k >= mask.len() {
+                continue;
+            }
+            let was: u32 = if s.clip.len() == 0 { 255 } else if k < s.clip.len() { s.clip[k] as u32 } else { 0 };
+            mask[k] = (cov * was / 255).min(255) as u8;
+        }
+    }
+    s.clip = mask;
 }
 
 /// Paints: a colour, a gradient, or another picture's pixels.
@@ -445,7 +507,7 @@ fn text(p: &crate::Page, v: &[i64]) -> Vec<u8>
 /// clear; 1 fills polygons; 2 clears where polygons cover; 3 answers a rectangle's pixels (as
 /// u32s, for `doml`); 4 writes pixels; 5 fills polygons with another picture
 /// (`sample`: a canvas or an image, for `drawImage` and patterns); 6 lays out text (`text`); 7
-/// fills polygons with a gradient (`gradient`); 8 answers whether the canvas is tainted. `s` holds the numbers.
+/// fills polygons with a gradient (`gradient`); 8 answers whether the canvas is tainted; 9 sets the clip (`clip`). `s` holds the numbers.
 pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
     ensures { length p.old.canvases ≤ types.canvas-MAX_SURFACES → length p.new.canvases ≤ types.canvas-MAX_SURFACES }
 {
@@ -486,6 +548,10 @@ pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
     }
     if b == 8 {
         return if i < p.canvases.len() && p.canvases[i].tainted { 1 } else { 0 };
+    }
+    if b == 9 {
+        clip(p, i, v.as_slice());
+        return 0;
     }
     if b == 4 {
         put(p, i, v.as_slice());

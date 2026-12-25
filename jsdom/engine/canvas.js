@@ -208,6 +208,7 @@
     // The state a context starts with, and goes back to when its canvas is resized or reset.
     _defaults() {
       this._m = [1, 0, 0, 1, 0, 0];
+      this._clips = [];
       this._paths = [];
       this._stack = [];
       this._dash = [];
@@ -218,7 +219,6 @@
         shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, direction: 'inherit', lineDashOffset: 0,
       });
     }
-    reset() { surface(this._canvas, true); this._defaults(); }
     get canvas() { return this._canvas; }
     get fillStyle() { return this._fill; }
     set fillStyle(v) { const s = this._style(v); if (s !== null) this._fill = s; }
@@ -236,7 +236,7 @@
     getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; }
 
     save() {
-      const s = { m: this._m.slice(), dash: this._dash.slice(), _fill: this._fill, _stroke: this._stroke, _alpha: this._alpha, _width: this._width };
+      const s = { m: this._m.slice(), dash: this._dash.slice(), clips: this._clips, _fill: this._fill, _stroke: this._stroke, _alpha: this._alpha, _width: this._width };
       for (const k of STATE) if (!(('_' + k) in s) && k !== 'fillStyle' && k !== 'strokeStyle' && k !== 'globalAlpha' && k !== 'lineWidth') s[k] = this[k];
       this._stack.push(s);
     }
@@ -244,7 +244,24 @@
       const s = this._stack.pop();
       if (!s) return;
       this._m = s.m; this._dash = s.dash;
-      for (const k of Object.keys(s)) if (k !== 'm' && k !== 'dash') this[k] = s[k];
+      for (const k of Object.keys(s)) if (k !== 'm' && k !== 'dash' && k !== 'clips') this[k] = s[k];
+      if (s.clips !== this._clips) {
+        // The host keeps one clip: made again from the paths that make the restored one.
+        this._clips = s.clips;
+        dom(CANVAS, surface(this._canvas), 9, 0, '0');
+        for (const polys of this._clips) this._sendClip(polys);
+      }
+    }
+    _sendClip(polys) {
+      const out = [];
+      let count = 0;
+      for (const poly of polys) {
+        if (poly.length < 3) continue;
+        for (let i = 0; i < poly.length && count < MAX_POINTS; i++, count++) {
+          out.push(Math.round(poly[i][0] * 64), Math.round(poly[i][1] * 64), i === poly.length - 1 ? 1 : 0);
+        }
+      }
+      dom(CANVAS, surface(this._canvas), 9, 0, out.length ? '1 ' + out.join(' ') : '2');
     }
     reset() {
       Object.assign(this, new CanvasRenderingContext2D(this._canvas));
@@ -418,7 +435,12 @@
       const subs = a instanceof Path2D ? a._subpaths(this) : this._paths;
       this._send(1, this._color(this._stroke), strokePolygons(subs, this._width * Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2])), this.lineCap, this.lineJoin));
     }
-    clip() {}
+    // The clip is where it was and where the path (or Path2D) covers, until `restore`.
+    clip(a) {
+      const polys = a instanceof Path2D ? a._polygons(this) : this._fillPolygons();
+      this._clips = [...this._clips, polys];
+      this._sendClip(polys);
+    }
     isPointInPath(a, b, c) {
       const [x, y] = typeof a === 'object' ? [b, c] : [a, b];
       const polys = typeof a === 'object' ? a._polygons(this) : this._fillPolygons();
