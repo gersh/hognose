@@ -438,6 +438,9 @@ border box, or paints the page as a PPM (its header comment has the format).
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
+- `tests/run_find_tests.py` compares find in page (`boxes::find`, through `boxdump find`) with
+  Chromium's `window.find` on 10 pages: the same matches, in the same order, each with a box per
+  line and font within 2 px of the selection's client rectangles (10/10).
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
   1,000 "fitting" documents built so nothing is wider than its container, and 100 extreme ones
   (lengths of ±10^30 px, 2,000 nested blocks, 20,000-letter words, 400 columns, `colspan=65535`):

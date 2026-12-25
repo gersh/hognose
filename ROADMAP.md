@@ -247,6 +247,9 @@ miter joins, shadows and every compositing operator work. Each of 73 drawings is
 **Done when** someone can use it for a day of ordinary reading without reaching for another
 browser.
 
+*Status:* find in page works in the window (Ctrl+F; `boxes::find`, its matches and boxes the
+same as Chromium's on the test pages).
+
 ### R6. The security model, and TLS inside the proofs
 
 - Prove the same-origin policy (see "What could be verified next").

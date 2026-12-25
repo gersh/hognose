@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Find in page** in the window: Ctrl+F, type, Enter and Shift+Enter between the matches, which
+  are lit and scrolled into view. Matches and their boxes agree with Chromium's on every test
+  page (`tests/run_find_tests.py`, 10/10).
+
 - **Web workers.** `new Worker(url)` runs a script in a realm of its own (its own built-ins and
   global scope, no `document`), with messages copied each way, ports transferred, timers,
   `importScripts` (blob: and data: URLs), errors reported to the worker and then to the page,

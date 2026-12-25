@@ -88,6 +88,8 @@ document.getElementById('box').style.background = c; };</script>""",
         + "<div style='position:absolute; left:0; top:0; width:200px; height:50px; background:#0000ff'></div></div>",
     '/boxes.html': STYLE + block('#ff0000', 50, id='a')
         + "<div id=b style='height:50px; margin:20px; padding:10px; border:5px solid #000000; background:#0000ff'></div>",
+    '/find.html': STYLE + block('#ff0000', 300) + "<p style='font-size:40px; margin:0'>a needle here</p>"
+        + block('#ffffff', 1200) + "<p style='font-size:40px; margin:0'>Needle again</p>" + block('#ffffff', 600),
 }
 FILES = {'/square.png': (png(8, 4, (0, 0xaa, 0)), 'image/png'), '/color': (b'#00aa00', 'text/plain')}
 
@@ -631,6 +633,38 @@ def ctrl(c, ch, shift=False):
     if shift:
         c.key(0xffe1, False)
     c.key(0xffe3, False)
+
+LIT_ORANGE, LIT_YELLOW = 0xffbd7e, 0xfff580
+
+def lit(c, color):
+    """Whether any pixel of the page shows the highlight colour `color`."""
+    return any(near(at(c, x, y), color, 10) for y in range(BAR, H, 3) for x in range(0, W, 3))
+
+def case_find(base):
+    """Ctrl+F, then typing: the first match is lit orange and scrolled into view; Enter goes to
+    the next (below), Shift+Enter back; Escape closes the field and the highlights go."""
+    g = Gui(base + '/find.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 10, RED, 'the top')
+        ctrl(c, 'f')
+        for ch in 'needle':
+            c.tap(ord(ch))
+        update(c, 'find')
+        assert lit(c, LIT_ORANGE), 'the current match is not lit orange'
+        first = c.fb[:]
+        c.tap(0xff0d)  # Enter: the next match, far below
+        update(c, 'next')
+        assert lit(c, LIT_ORANGE), 'the second match is not lit'
+        assert not near(at(c, 100, BAR + 10), RED), 'the page did not scroll to the second match'
+        c.key(0xffe1, True); c.tap(0xff0d); c.key(0xffe1, False)  # Shift+Enter: back to the first
+        update(c, 'previous')
+        expect(c, 100, BAR + 10, RED, 'back at the first match, near the top')
+        c.tap(0xff1b)  # Escape
+        update(c, 'close')
+        assert not lit(c, LIT_ORANGE), 'a highlight is left after Escape'
+    finally:
+        g.close()
 
 def case_noscript(base):
     """With scripts, <noscript> shows nothing; without them, its content."""

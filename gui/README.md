@@ -32,6 +32,11 @@ the page the last one left.
   into the field.
 - **Scrolling:** the wheel, Up and Down, Page Up and Page Down, Space and Shift+Space, Home and
   End. A `#fragment` link scrolls to its element without fetching the page again.
+- **Find in page:** Ctrl+F (or Cmd+F) opens a field at the right of the bar. Type, and every
+  match in the page's text is lit yellow and the current one orange, with "2 of 5" beside the
+  query; Enter (or Ctrl+G) goes to the next, Shift+Enter (or Ctrl+Shift+G) to the one before,
+  scrolling it into view. Matching ignores ASCII case and treats any run of spaces as one, as
+  Chromium's does, and crosses elements (`a <b>bold</b>er` finds "bolder"). Escape closes it.
 - **History:** Alt+Left and Alt+Right (or Cmd+[ and Cmd+]), Backspace for back when no field has
   the keyboard; F5 or Ctrl+R reloads.
 - **Scripts** run as in `browse --js`: the page's scripts load, then clicks and typing are

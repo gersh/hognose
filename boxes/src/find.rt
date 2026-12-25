@@ -1,0 +1,200 @@
+//! Find in page: where a query's matches are among a display list's runs of text.
+//!
+//! The page's text is its `Text` items in paint order, which is reading order for the runs of
+//! a line. A run that starts where the one before it ended, on the same baseline, goes on the
+//! same word (`<b>he</b>llo`); any other gap is one space, so a query can span words and lines.
+//! Letters match whatever their case (ASCII), and a run of white space in the query matches one
+//! space. Each match is the boxes of its pieces, one for each line it covers in each font (from
+//! its first character's left to its last one's right there), as tall as the font from its ascender to
+//! its descender.
+
+use crate::block::{add, clamp, sub};
+use crate::paint::Item;
+use crate::text::{Advances, width};
+use font::Font;
+
+/// A piece of a match: its box on the page, in 1/64 pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+/// The most matches found, and the most text searched (bytes).
+pub const MOST: usize = 1000;
+pub const TEXT: usize = 1 << 22;
+
+/// A run of text the search reads: its pen and baseline, its font.
+#[derive(Clone, Drop)]
+struct Run {
+    x: i64,
+    y: i64,
+    face: usize,
+    size: i64,
+    text: Vec<u8>,
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 0x0c
+}
+
+/// The query as it is searched for: lowercased, white space runs as one space, trimmed.
+pub fn needle(query: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut gap = false;
+    for &c in query {
+        if space(c) {
+            gap = out.len() > 0;
+            continue;
+        }
+        if gap {
+            out.push(b' ');
+            gap = false;
+        }
+        out.push(lower(c));
+    }
+    out
+}
+
+fn runs(items: &[Item]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for it in items {
+        if let Item::Text { x, y, face, size, text, .. } = it {
+            out.push(Run { x: *x, y: *y, face: *face, size: *size, text: text.clone() });
+        }
+    }
+    out
+}
+
+/// The page's text, lowercased, and for each byte the run it is in and its offset there (the
+/// run `usize::MAX` for a space put between runs).
+fn haystack(fonts: &[Font], adv: &mut Advances, rs: &[Run]) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut text: Vec<u8> = Vec::new();
+    let mut at: Vec<(usize, usize)> = Vec::new();
+    let mut end: Option<(i64, i64)> = None;
+    let mut i: usize = 0;
+    for r in rs {
+        if text.len() >= TEXT {
+            break;
+        }
+        if let Some((ex, ey)) = end {
+            let d = sub(r.x, ex);
+            let joined = ey == r.y && d >= -64 && d <= 64;
+            if !joined && text.last() != Some(&b' ') {
+                text.push(b' ');
+                at.push((usize::MAX, 0));
+            }
+        }
+        let mut k: usize = 0;
+        for &c in r.text.as_slice() {
+            text.push(if space(c) { b' ' } else { lower(c) });
+            at.push((i, k));
+            k = k.saturating_add(1);
+        }
+        end = Some((add(r.x, width(fonts, adv, r.face, r.size, r.text.as_slice())), r.y));
+        i = i.saturating_add(1);
+    }
+    (text, at)
+}
+
+/// Whether `n` occurs in `h` at `s`.
+fn occurs(h: &[u8], n: &[u8], s: usize) -> bool {
+    let mut j: usize = 0;
+    for &c in n {
+        match h.get(s.saturating_add(j)) {
+            Some(&d) if d == c => {}
+            _ => return false,
+        }
+        j += 1;
+    }
+    true
+}
+
+/// The box of bytes `a..b` of run `r`.
+fn piece(fonts: &[Font], adv: &mut Advances, r: &Run, a: usize, b: usize) -> Mark {
+    let before = match r.text.get(0..a) {
+        Some(p) => width(fonts, adv, r.face, r.size, p),
+        None => 0,
+    };
+    let through = match r.text.get(0..b) {
+        Some(p) => width(fonts, adv, r.face, r.size, p),
+        None => before,
+    };
+    let (up, down) = match fonts.get(r.face) {
+        Some(f) => {
+            let em = (f.units_per_em as i64).max(16);
+            (clamp(r.size.saturating_mul(f.ascender as i64) / em), clamp(r.size.saturating_mul(-(f.descender as i64)) / em))
+        }
+        None => (r.size, r.size / 4),
+    };
+    Mark { x: add(r.x, before), y: sub(r.y, up), w: sub(through, before).max(0), h: add(up, down.max(0)) }
+}
+
+/// Pieces on one line (the same top and height) in the same font as one box from the first's left to the last's
+/// right, the spaces between them included, as a selection's client rectangles are.
+fn lines(marks: &[(Mark, usize, i64)]) -> Vec<Mark> {
+    let mut out: Vec<Mark> = Vec::new();
+    let mut font: (usize, i64) = (usize::MAX, 0);
+    for (m, face, size) in marks {
+        match out.last_mut() {
+            Some(l) if l.y == m.y && l.h == m.h && m.x >= l.x && font == (*face, *size) => l.w = sub(add(m.x, m.w), l.x).max(l.w),
+            _ => out.push(*m),
+        }
+        font = (*face, *size);
+    }
+    out
+}
+
+/// The matches of `query` among the display list's text, in reading order: for each, the boxes
+/// of its pieces. None for an empty query; at most `MOST`.
+pub fn find(fonts: &[Font], adv: &mut Advances, items: &[Item], query: &[u8]) -> Vec<Vec<Mark>> {
+    let n = needle(query);
+    let mut out: Vec<Vec<Mark>> = Vec::new();
+    if n.len() == 0 {
+        return out;
+    }
+    let rs = runs(items);
+    let (text, at) = haystack(fonts, adv, rs.as_slice());
+    // Where the next match may start: matches don't overlap.
+    let mut from: usize = 0;
+    for s in 0..text.len() {
+        if s < from || out.len() >= MOST || !occurs(text.as_slice(), n.as_slice(), s) {
+            continue;
+        }
+        let e = s.saturating_add(n.len()).min(text.len());
+        // The pieces: each run's bytes in s..e.
+        let mut marks: Vec<(Mark, usize, i64)> = Vec::new();
+        let mut current: Option<(usize, usize, usize)> = None;
+        for j in s..e {
+            let (r, k) = match at.get(j) {
+                Some(p) => *p,
+                None => (usize::MAX, 0),
+            };
+            match current {
+                Some((cr, a, b)) if cr == r && b == k => current = Some((cr, a, k.saturating_add(1))),
+                _ => {
+                    if let Some((cr, a, b)) = current {
+                        if let Some(run) = rs.get(cr) {
+                            marks.push((piece(fonts, adv, run, a, b), run.face, run.size));
+                        }
+                    }
+                    current = if r == usize::MAX { None } else { Some((r, k, k.saturating_add(1))) };
+                }
+            }
+        }
+        if let Some((cr, a, b)) = current {
+            if let Some(run) = rs.get(cr) {
+                marks.push((piece(fonts, adv, run, a, b), run.face, run.size));
+            }
+        }
+        out.push(lines(marks.as_slice()));
+        from = e;
+    }
+    out
+}
