@@ -38,9 +38,22 @@
   // these say which.
   const piTargets = new Map(), cdata = new Set();
   const xmlDocs = new Set();
+  // A processing instruction is a comment in the host whose data is NUL, the target, NUL and the
+  // data, as the HTML parser makes one (html/src/lib.rt) and the serializers print one. The
+  // comments known not to be one: those looked at, and those of scripts that start with NUL.
+  const plainComments = new Set(), nulComments = new Set();
   function typeOf(n) {
     const t = dom(TYPE, n);
     if (t === 8 && piTargets.has(n)) return 7;
+    if (t === 8 && !plainComments.has(n)) {
+      const d = doms(DATA, n);
+      const i = d.charCodeAt(0) === 0 && !nulComments.has(n) ? d.indexOf('\0', 1) : -1;
+      if (i > 1) {
+        piTargets.set(n, d.slice(1, i));
+        return 7;
+      }
+      plainComments.add(n);
+    }
     if (t === 3 && cdata.has(n)) return 4;
     return t;
   }
@@ -1053,7 +1066,7 @@
     }
     get nodeValue() {
       const t = typeOf(id(this));
-      return isCharData(t) ? doms(DATA, id(this)) : null;
+      return isCharData(t) ? dataOf(id(this)) : null;
     }
     set nodeValue(v) {
       const t = typeOf(id(this));
@@ -1062,7 +1075,7 @@
     get textContent() {
       const n = id(this), t = typeOf(n);
       if (t === 9 || t === 10) return null;
-      if (isCharData(t)) return doms(DATA, n);
+      if (isCharData(t)) return dataOf(n);
       return doms(TEXT_CONTENT, n);
     }
     set textContent(v) {
@@ -1179,11 +1192,12 @@
 
   // A copy's processing instructions and CDATA sections are marked as the original's are.
   function copyMarks(from, to, deep) {
-    if (!piTargets.size && !cdata.size && !xmlDocs.size && !attrNS.size && !prefixed.size) return;
+    if (!piTargets.size && !cdata.size && !xmlDocs.size && !attrNS.size && !prefixed.size && !nulComments.size) return;
     const a = [from].concat(deep ? descendantsAll(from) : []), b = [to].concat(deep ? descendantsAll(to) : []);
     for (let i = 0; i < a.length && i < b.length; i++) {
       if (piTargets.has(a[i])) piTargets.set(b[i], piTargets.get(a[i]));
       if (cdata.has(a[i])) cdata.add(b[i]);
+      if (nulComments.has(a[i])) nulComments.add(b[i]);
       if (attrNS.has(a[i])) attrNS.set(b[i], new Map(attrNS.get(a[i])));
       if (prefixed.has(a[i])) prefixed.add(b[i]);
     }
@@ -1217,7 +1231,7 @@
         if (v === null || v !== doms(ATTR_VALUE, a, i)) return false;
       }
     }
-    if (isCharData(t) && doms(DATA, a) !== doms(DATA, b)) return false;
+    if (isCharData(t) && dataOf(a) !== dataOf(b)) return false;
     if (t === 7 && piTargets.get(a) !== piTargets.get(b)) return false;
     const ka = kids(a), kb = kids(b);
     if (ka.length !== kb.length) return false;
@@ -1248,9 +1262,19 @@
     if (removed.length || added.length) record('childList', n, { addedNodes: makeStatic(added), removedNodes: makeStatic(removed) });
     for (const m of added) connected(m);
   }
-  function setData(n, s) {
-    const old = doms(DATA, n);
+  // A character data node's data, without a processing instruction's mark.
+  function dataOf(n) {
+    const d = doms(DATA, n);
+    return piTargets.has(n) ? d.slice(d.indexOf('\0', 1) + 1) : d;
+  }
+  function writeData(n, s) {
+    if (piTargets.has(n)) s = '\0' + piTargets.get(n) + '\0' + s;
+    else if (s.charCodeAt(0) === 0) nulComments.add(n);
     dom(SET_DATA, n, 0, 0, s);
+  }
+  function setData(n, s) {
+    const old = dataOf(n);
+    writeData(n, s);
     changed();
     record('characterData', n, { oldValue: old });
   }
@@ -1380,7 +1404,7 @@
   // ---- Character data ----------------------------------------------------------------------
 
   class CharacterData extends Node {
-    get data() { return doms(DATA, id(this)); }
+    get data() { return dataOf(id(this)); }
     set data(v) { setData(id(this), v === null ? '' : String(v)); }
     get length() { return this.data.length; }
     substringData(offset, count) {
@@ -1430,6 +1454,8 @@
   class Comment extends CharacterData {
     constructor(data = '') {
       const n = dom(CREATE_COMMENT, 0, 0, 0, String(data));
+      plainComments.add(n);
+      if (String(data).charCodeAt(0) === 0) nulComments.add(n);
       owners[n] = 0;
       return wrap(n);
     }
@@ -1437,6 +1463,8 @@
   class ProcessingInstruction extends CharacterData {
     get target() { return piTargets.get(id(this)); }
   }
+
+  // @include pi.js
 
   class DocumentType extends Node {
     get name() { return doms(NAME, id(this)); }
@@ -2465,7 +2493,13 @@
       return wrap(n);
     }
     createTextNode(s) { return wrap(createText(String(s), id(this))); }
-    createComment(s) { const n = dom(CREATE_COMMENT, 0, 0, 0, String(s)); owners[n] = id(this); return wrap(n); }
+    createComment(s) {
+      const n = dom(CREATE_COMMENT, 0, 0, 0, String(s));
+      plainComments.add(n);
+      if (String(s).charCodeAt(0) === 0) nulComments.add(n);
+      owners[n] = id(this);
+      return wrap(n);
+    }
     createCDATASection(data) {
       if (!xmlDocs.has(id(this))) fail('NotSupportedError', 'CDATA sections are only for XML documents');
       data = String(data);
@@ -2478,7 +2512,7 @@
       target = String(target); data = String(data);
       checkName(target);
       if (data.includes('?>')) fail('InvalidCharacterError');
-      const n = dom(CREATE_COMMENT, 0, 0, 0, data);
+      const n = dom(CREATE_COMMENT, 0, 0, 0, '\0' + target + '\0' + data);
       owners[n] = id(this);
       piTargets.set(n, target);
       return wrap(n);
@@ -2629,10 +2663,6 @@
           cdata.add(c);
           dom(INSERT, parentOf(n), c, n);
           dom(REMOVE, n);
-        } else if (t.charCodeAt(0) === 0) {
-          const i = t.indexOf('\0', 1);
-          piTargets.set(n, t.slice(1, i));
-          dom(SET_DATA, n, 0, 0, t.slice(i + 1));
         }
       }
       for (const k of kids(n)) stack.push([k, scope]);
@@ -2647,8 +2677,9 @@
       const i = nodeId(n);
       const t = typeOf(i);
       if (t === 1) return doms(OUTER_HTML, i);
-      if (t === 3) return doms(DATA, i).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      if (t === 8) return '<!--' + doms(DATA, i) + '-->';
+      if (t === 3) return dataOf(i).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      if (t === 8) return '<!--' + dataOf(i) + '-->';
+      if (t === 7) return '<?' + piTargets.get(i) + ' ' + dataOf(i) + '?>';
       return doms(INNER_HTML, i) || '';
     }
   }

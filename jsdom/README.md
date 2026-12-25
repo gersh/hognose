@@ -152,7 +152,7 @@ All eleven match. `browse --js` lays out the todo and Preact pages as their scri
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
 `.svg` and `.xml` test files themselves are skipped: the runner loads test files as HTML):
 
-- **12,649 of 13,932 subtests pass (90.8%)**, and 137 files pass completely. (It was 11,623 of
+- **13,490 of 13,932 subtests pass (96.8%)**, and 139 files pass completely. (It was 12,649 before processing instructions in HTML and their attributes, 11,623 of
   13,937 before the XML parser, attribute namespaces and the selector additions, and 7,883 of
   10,627 before frames loaded their documents.)
 - 233 files report normally. 3 more report a harness timeout, and 1 a harness error.
@@ -168,9 +168,10 @@ for nothing either way.
 
 Where the remaining failures are:
 
-- **Processing-instruction pseudo-attributes** (about 900 subtests): a new, tentative part of the
-  DOM standard, not done. (53 of them passed vacuously before the XML parser: `DOMParser` gave an
-  HTML document, and the tests looked at its `head`.)
+- **Processing-instruction attributes** now pass but for 85 subtests: 84 need a real `Range`
+  (`cloneContents`, `extractContents`, and live ranges that follow data changes), and one wants
+  the HTML parser to put U+FFFD for a NUL in a processing instruction, which the standard's
+  tokenizer states do not say.
 - Selectors: `:enabled`, `:disabled`, `:checked` and `:target` never match (they would need the
   page's state, which the host doesn't see), and `:not()` takes compound selectors only.
 - Smaller gaps: `TouchEvent`, `Range` editing (`deleteContents` and its
@@ -410,9 +411,13 @@ URL pushed is not shown as the page's address.
   its `load`, and the window's `load` waits for the frames. The frame's scripts don't run, and it has no `location` of its own beyond its URL. A
   frame with no `src`, or one on another origin, keeps a blank document.
 - **Elements in other namespaces** are kept in the `html` crate's `Ns::Other`, with the namespace
-  URI and qualified name in the element's name. **Processing instructions** and **CDATA sections**
-  are comment and text nodes in the browser's tree, which the prelude marks. Serializing writes them
-  back as comments and text.
+  URI and qualified name in the element's name. **Processing instructions**, from the HTML
+  parser, the XML parser or a script, are comments in the browser's tree whose data is NUL, the
+  target, NUL and the data. The prelude takes the mark off for scripts, and `innerHTML` writes one
+  as `<?target data>`. Their pseudo-attributes (`getAttribute`, `setAttribute`, `toggleAttribute`
+  and the rest, DOM §4.13) are parsed from the data as xml-stylesheet's rules say, in `pi.js`.
+  **CDATA sections** are text nodes in the browser's tree, which the prelude marks; serializing
+  writes them back as text.
 - No Shadow DOM, no custom element upgrades, no module scripts, and no `document.write` while the
   page is parsing (it appends instead).
 - **Attribute namespaces**: the browser's tree keeps only an attribute's qualified name, so the

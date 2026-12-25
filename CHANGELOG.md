@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Processing instructions in HTML.** The parser keeps `<?target data>` as a processing
+  instruction, as the standard now says, rather than a bogus comment, and `innerHTML` writes it
+  back. Scripts can read and change its pseudo-attributes (`getAttribute`, `setAttribute`,
+  `toggleAttribute`...). WPT `dom/nodes` goes from 90.8% to 96.8% (841 more subtests).
+
 - **Canvas files.** `toDataURL` and `toBlob` give a PNG of the canvas, which used to be
   `data:,` and `null`. Pillow and our own decoder read it back exactly. `jspage` now serves
   `data:` images.

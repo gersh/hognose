@@ -27,9 +27,10 @@ The 7 failures:
 
 - **3 × `<?…?>`** (`tests1.dat`). The tokenizer follows the current standard, which tokenizes
   processing instructions. These tests predate that change and expect the old bogus comment. The
-  tree builder turns a processing instruction into the comment `?target data`. That matches the
-  old output, except where the instruction ends in `?>` (two tests) or the input ends right after
-  `<?` (one test).
+  tree builder keeps a processing instruction where a comment would go, as a comment whose data is
+  NUL, the target, NUL and the data (a parsed comment never starts with NUL). The test dump prints
+  that as the comment `?target data`. That matches the old output, except where the instruction
+  ends in `?>` (two tests) or the input ends right after `<?` (one test).
 - **4 × `<selectedcontent>`** (`webkit02.dat`). A `selectedcontent` element mirrors the selected
   `option`, and that happens when the option's children are finished being parsed. That isn't
   implemented.
