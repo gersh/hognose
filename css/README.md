@@ -216,7 +216,14 @@ selector, and termination is plain loop counting.
     rest of the selector after each (`leading.rt`), as specific as `:is()` makes it. Elsewhere a
     complex argument is dropped from `:is()`/`:where()` (they are forgiving) and makes `:not()`
     invalid.
-  - User-action, form-state and other dynamic pseudo-classes never match. So do pseudo-elements
+  - `:link` and `:any-link` match an HTML `a` or `area` with an `href` (HTML §16.3.1; a `link`
+    element is not one). `:enabled` and `:disabled` match the form controls, `optgroup`,
+    `option` and `fieldset` by HTML's "disabled": their own `disabled` attribute, an `option`'s
+    disabled `optgroup`, or a disabled `fieldset` around one, unless it is in that fieldset's
+    first `legend`.
+  - User-action, other form-state (`:checked` among them: whether a box is checked is kept by
+    the script engine, which the matcher doesn't see) and other dynamic pseudo-classes never
+    match. So do pseudo-elements
     other than `::before` and `::after` (and those anywhere but at the end of a selector).
 - **Generated content** (`generated.rt`, for the graphical browser): `generate` adds to a copy
   of the document a stand-in element for each `::before` and `::after` whose `content` isn't

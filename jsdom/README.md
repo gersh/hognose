@@ -172,10 +172,10 @@ Where the remaining failures are:
   (`cloneContents`, `extractContents`, and live ranges that follow data changes), and one wants
   the HTML parser to put U+FFFD for a NUL in a processing instruction, which the standard's
   tokenizer states do not say.
-- Selectors: `:enabled`, `:disabled`, `:checked` and `:target` never match (they would need the
+- Selectors: `:checked` and `:target` never match (they would need the
   page's state, which the host doesn't see), and `:not()` takes compound selectors only.
 - Smaller gaps: `TouchEvent`, `Range` editing (`deleteContents` and its
-  friends are stubs), Shadow DOM, the named properties of `HTMLCollection`, and `:disabled`.
+  friends are stubs), Shadow DOM, and the named properties of `HTMLCollection`.
 
 **WPT `dom/events`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/events` runs the 101 files
 the same way. The baseline, before any work on events, was 345 of 679 subtests (50.8%), with 44

@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`:enabled` and `:disabled`** match, for scripts' selectors and for style sheets, by HTML's
+  rules (fieldsets and their first legend included). `:link` no longer matches `<link>`.
+
 - **Processing instructions in HTML.** The parser keeps `<?target data>` as a processing
   instruction, as the standard now says, rather than a bogus comment, and `innerHTML` writes it
   back. Scripts can read and change its pseudo-attributes (`getAttribute`, `setAttribute`,
