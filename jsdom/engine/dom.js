@@ -27,7 +27,7 @@
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
     CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
-    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48, DECODE_BYTES = 50, SHADOW = 51, ASSIGN = 52, SHADOW_CSS = 53;
+    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48, DECODE_BYTES = 50, SHADOW = 51, ASSIGN = 52, SHADOW_CSS = 53, RAW = 54;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -3335,46 +3335,7 @@
   }
   // @include fetch.js
   // @include filereader.js
-  class XMLHttpRequest extends EventTarget {
-    constructor() {
-      super();
-      Object.assign(this, { readyState: 0, status: 0, statusText: '', responseText: '', response: '', responseURL: '', responseType: '', timeout: 0, withCredentials: false });
-      state(this).headers = new Headers();
-    }
-    open(method, url) {
-      Object.assign(state(this), { method: String(method).toUpperCase(), url: String(url), type: '', sent: 0 });
-      state(this).headers = new Headers();
-      this.readyState = 1; this.status = 0; this.responseText = ''; this.response = '';
-      this.fire('readystatechange');
-    }
-    setRequestHeader(k, v) { state(this).headers.append(k, v); }
-    fire(type) {
-      const e = type === 'readystatechange' ? new Event(type) : new ProgressEvent(type);
-      dispatch(this, e);
-      const f = this['on' + type];
-      if (typeof f === 'function') { try { f.call(this, e); } catch (err) { reportError(err); } }
-    }
-    send(b) {
-      const s = state(this);
-      const [body, type] = bodyOf(b);
-      const sent = ++s.sent;
-      this.fire('loadstart');
-      const ok = request(s.method, s.url, s.headers.get('content-type') || type, s.method === 'GET' || s.method === 'HEAD' ? '' : body, (status, ct, u, text) => {
-        if (s.sent !== sent) return;
-        s.ct = ct;
-        this.readyState = 4;
-        if (!status) { this.fire('readystatechange'); this.fire('error'); this.fire('loadend'); return; }
-        this.status = status; this.statusText = status === 200 ? 'OK' : ''; this.responseURL = u; this.responseText = text;
-        if (this.responseType === 'json') { try { this.response = JSON.parse(text); } catch (e) { this.response = null; } } else this.response = text;
-        this.fire('readystatechange'); this.fire('load'); this.fire('loadend');
-      }, this.withCredentials ? 1 : 0);
-      if (!ok) setTimer(() => { if (s.sent !== sent) return; this.readyState = 4; this.fire('readystatechange'); this.fire('error'); this.fire('loadend'); }, 0, [], false);
-    }
-    abort() { const s = state(this); s.sent++; if (this.readyState !== 0 && this.readyState !== 4) { this.readyState = 4; this.fire('abort'); } this.readyState = 0; }
-    getAllResponseHeaders() { const ct = state(this).ct; return ct ? 'content-type: ' + ct + '\r\n' : ''; }
-    getResponseHeader(k) { return String(k).toLowerCase() === 'content-type' ? state(this).ct || null : null; }
-  }
-  XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
+  // @include xhr.js
   class IntersectionObserver { constructor() {} observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
   class ResizeObserver { constructor() {} observe() {} unobserve() {} disconnect() {} }
 
@@ -3413,7 +3374,7 @@
     Document, HTMLDocument, XMLDocument, DocumentType, DocumentFragment, Attr, NamedNodeMap, NodeList,
     HTMLCollection, DOMTokenList, CSSStyleDeclaration, DOMException, DOMRect, DOMParser, XMLSerializer,
     Event, CustomEvent, UIEvent, FocusEvent, MouseEvent, WheelEvent, PointerEvent, SubmitEvent, KeyboardEvent, InputEvent, ErrorEvent, PopStateEvent,
-    HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent, MessageChannel, MessagePort, FileReader, ShadowRoot,
+    HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent, MessageChannel, MessagePort, BroadcastChannel, XMLHttpRequestEventTarget, XMLHttpRequestUpload, FileReader, ShadowRoot,
     StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, AbstractRange, StaticRange, Selection, TreeWalker,
     NodeIterator, NodeFilter, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     XMLHttpRequest, IntersectionObserver, ResizeObserver, Window: function Window() { throw new TypeError('Illegal constructor'); },

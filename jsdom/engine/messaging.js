@@ -124,3 +124,45 @@
       Object.defineProperties(this, { port1: { value: a, enumerable: true }, port2: { value: b, enumerable: true } });
     }
   }
+
+  // BroadcastChannel (HTML §9.6): every other open channel of the same name in this page (the
+  // only same-origin context there is) gets a copy of each message, a task each, in the order
+  // the channels were made; a channel closed before its task runs gets nothing.
+  const channels = [];
+  const channelStates = new WeakMap();
+  class BroadcastChannel extends EventTarget {
+    constructor(name) {
+      needArgs(arguments, 1);
+      super();
+      channelStates.set(this, { name: String(name), closed: false });
+      channels.push(this);
+    }
+    get name() { return channelStates.get(this).name; }
+    postMessage(message) {
+      needArgs(arguments, 1);
+      const s = channelStates.get(this);
+      if (s.closed) throw new DOMException('The channel is closed', 'InvalidStateError');
+      const data = cloneValue(message, new Map());
+      const origin = pageOriginOf();
+      for (const c of channels) {
+        const t = channelStates.get(c);
+        if (c === this || t.closed || t.name !== s.name) continue;
+        setTimer(() => {
+          if (t.closed) return;
+          let copy;
+          try { copy = cloneValue(data, new Map()); } catch (e) {
+            const err = new MessageEvent('messageerror', { origin }); state(err).isTrusted = true;
+            dispatch(c, err); return;
+          }
+          dispatch(c, trustedMessage({ data: copy, origin, source: null }));
+        }, 0, [], false);
+      }
+    }
+    close() {
+      const s = channelStates.get(this);
+      s.closed = true;
+      const i = channels.indexOf(this);
+      if (i >= 0) channels.splice(i, 1);
+    }
+  }
+  defineHandlers(BroadcastChannel.prototype, ['message', 'messageerror']);

@@ -296,6 +296,10 @@ trusted `message` at the window, dropped unless the target origin is `*`, `/` or
 `MessageChannel`, whose ports keep their messages until started and deliver each as a task.
 Messages are copied by the structured clone, and a port in the transfer list moves to the other
 side with the messages waiting in it; `structuredClone` takes a transfer list too.
+`BroadcastChannel` sends a copy of each message to every other open channel of the same name in
+the page, a task each, in the order the channels were made; a channel closed before its task
+runs gets nothing. (A page is the only context of its origin there is, so channels never reach
+another tab, frame or worker.)
 `engine/filereader.js` reads a `Blob` as text, a data URL, an `ArrayBuffer` or a binary string,
 with `loadstart`, `progress`, `load` and `loadend` in their order and `abort()`. Text is decoded
 by the browser's decoders (`web::encoding`, through the `DECODE_BYTES` call), so `TextDecoder`
@@ -307,8 +311,22 @@ promise jobs it queued, as HTML's "clean up after running script" says.
 
 WPT, before and now: `webmessaging` 10 of 36 subtests, now 32 of 37; `FileAPI` (with
 `reading-data-section`, `FileReader` and `blob`) 271 of 415, now 359; `encoding` (the folder's
-own files) 304 of 4,898, now 4,086 of 4,562. What is left there: `BroadcastChannel`, workers,
-cross-site frames, the multi-byte encodings, `XMLHttpRequest.overrideMimeType`, and `encodeInto`.
+own files) 304 of 4,898, now 4,086 of 4,562; `webmessaging/broadcastchannel` 0 of 56, now 22 of
+58. What is left there: workers, frames on other sites or detached, the multi-byte encodings,
+and `encodeInto`.
+
+**XMLHttpRequest.** `engine/xhr.js` follows the XMLHttpRequest Standard's states and send flag:
+`open()` checks the method and URL, `setRequestHeader()` drops forbidden headers and combines
+repeated ones, `readystatechange` fires for each state (`LOADING` only for a body that has
+bytes), progress events fire on the request and on `upload`, and `timeout` and `abort()` run
+the request error steps. The body comes from the browser byte for byte (`RAW`,
+`frame_text::raw_body`), so the response types `arraybuffer` and `blob` keep it exact; text is
+decoded by a byte order mark, else by the charset of the type `overrideMimeType()` gave or the
+response's, else as UTF-8 (`json` always as UTF-8), and `responseXML` parses an XML type (or
+HTML, for `responseType = "document"`). Not done: synchronous requests (they run as
+asynchronous ones), response headers other than `Content-Type`, and `blob:` URLs. WPT `xhr`
+57 of 475 subtests before, **92 of 474** now; most of the rest need wptserve's Python handlers,
+a second host, workers or synchronous requests.
 
 **Canvas.** `engine/canvas.js` keeps a 2D context's state (styles, the transform, `save` and
 `restore`, the path) and turns paths into polygons in device pixels: arcs, ellipses and curves

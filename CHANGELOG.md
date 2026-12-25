@@ -5,6 +5,14 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`XMLHttpRequest` follows the standard**: its states, `open()` and header checks,
+  `overrideMimeType()`, the response types (`arraybuffer`, `blob`, `json`, `document`) with the
+  body kept byte for byte, text decoded by the response's charset, progress events on `upload`,
+  `timeout`, and `abort()`. WPT `xhr`: 57 of 475 subtests before, 92 of 474 now.
+
+- **`BroadcastChannel`** between the channels of a page. WPT `webmessaging/broadcastchannel`:
+  0 of 56 before, 22 of 58 now (the rest need workers or frames).
+
 - **Shadow DOM** for scripts: `attachShadow`, `ShadowRoot`, slots and their assignment (named
   and manual), `slotchange`, events retargeted across shadow boundaries with `composedPath()`,
   declarative shadow roots and `clonable`. WPT `shadow-dom`: 298 of 775 subtests before, 642 of
