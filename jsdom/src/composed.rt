@@ -1,0 +1,269 @@
+//! The tree the browser lays out when a page has shadow roots (DOM §4.2.2's "flat tree"): a
+//! copy of the document, with the same indices, in which a shadow host's children are its shadow
+//! root's, and a slot's are the host's children assigned to it (or its own, as fallback, if none
+//! are). A host's children assigned to no slot are left out. `<style>` elements in shadow trees
+//! are left out too: their rules would apply to the whole page, since the cascade knows no
+//! shadow trees.
+//!
+//! The prelude says which fragments are shadow roots, of which hosts (`SHADOW`), and which
+//! nodes `assign()` gave each slot of a root whose slot assignment is "manual" (`ASSIGN`). Named
+//! slots are worked out here. The prelude is not trusted: a shadow root that is no fragment
+//! without a parent, or whose host is not an HTML element outside it, is ignored, and a tree
+//! that would have a cycle is not used at all.
+
+use html::dom::{Data, Dom, Ns};
+use html::tags::Tag;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Shadow {
+    pub host: usize,
+    pub root: usize,
+    /// Whether its slot assignment is "manual".
+    pub manual: bool,
+}
+
+/// The numbers in `s`, in decimal separated by commas (others are ignored).
+pub fn ids(s: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut n: usize = 0;
+    let mut digits = false;
+    for &b in s {
+        if b >= b'0' && b <= b'9' {
+            if n < 0x8000_0000 {
+                n = n * 10 + (b - b'0') as usize;
+            }
+            digits = true;
+        } else {
+            if digits && n < 0x8000_0000 {
+                out.push(n);
+            }
+            n = 0;
+            digits = false;
+        }
+    }
+    if digits && n < 0x8000_0000 {
+        out.push(n);
+    }
+    out
+}
+
+/// The root of node n's tree.
+pub fn root_of(dom: &Dom, n: usize) -> usize {
+    let mut r = n;
+    for _ in 0..dom.len() {
+        match dom.parent(r) {
+            Some(p) => r = p,
+            None => break,
+        }
+    }
+    r
+}
+
+/// Whether `s` stands for a shadow root this module can use.
+fn usable(dom: &Dom, s: Shadow) -> bool {
+    let fragment = match dom.node(s.root) {
+        Some(node) => match &node.data {
+            Data::Fragment => node.parent.is_none(),
+            _ => false,
+        },
+        None => false,
+    };
+    fragment && dom.ns(s.host) == Some(Ns::Html) && root_of(dom, s.host) != s.root
+}
+
+fn push_reversed(stack: &mut Vec<usize>, v: &[usize]) {
+    for i in 0..v.len() {
+        stack.push(v[v.len() - 1 - i]);
+    }
+}
+
+fn has(v: &[usize], x: usize) -> bool {
+    for &y in v {
+        if y == x {
+            return true;
+        }
+    }
+    false
+}
+
+/// Root r's descendants, in tree order.
+pub fn descendants(dom: &Dom, r: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    push_reversed(&mut stack, dom.children(r));
+    for _ in 0..dom.len() {
+        let Some(x) = stack.pop() else { break };
+        out.push(x);
+        push_reversed(&mut stack, dom.children(x));
+    }
+    out
+}
+
+fn slottable(dom: &Dom, n: usize) -> bool {
+    match dom.node(n) {
+        Some(node) => match &node.data {
+            Data::Element(_) => true,
+            Data::Text(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// The name a slottable asks for: an element's `slot` attribute, or "".
+fn wanted(dom: &Dom, n: usize) -> &[u8] {
+    match dom.attribute(n, b"slot") {
+        Some(v) => v,
+        None => b"",
+    }
+}
+
+fn named(dom: &Dom, n: usize) -> &[u8] {
+    match dom.attribute(n, b"name") {
+        Some(v) => v,
+        None => b"",
+    }
+}
+
+/// The nodes the prelude assigned slot `s`, from `assigned`, the last entry for it winning.
+fn manual_of(assigned: &[(usize, Vec<usize>)], s: usize) -> &[usize] {
+    let mut out: &[usize] = &[];
+    for e in assigned {
+        if e.0 == s {
+            out = e.1.as_slice();
+        }
+    }
+    out
+}
+
+/// For each slot of shadow root `s.root`, its assigned nodes (DOM §4.2.2.3 "find slottables").
+pub fn assignments(dom: &Dom, s: Shadow, assigned: &[(usize, Vec<usize>)]) -> Vec<(usize, Vec<usize>)> {
+    let mut slots: Vec<usize> = Vec::new();
+    for n in descendants(dom, s.root) {
+        if dom.is_html(n, Tag::Slot) {
+            slots.push(n);
+        }
+    }
+    let light = dom.children(s.host);
+    let mut taken: Vec<usize> = Vec::new();
+    let mut earlier: Vec<usize> = Vec::new();
+    let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &slot in slots.as_slice() {
+        let mut got: Vec<usize> = Vec::new();
+        if s.manual {
+            for &c in manual_of(assigned, slot) {
+                if has(light, c) && slottable(dom, c) && !has(taken.as_slice(), c) {
+                    taken.push(c);
+                    got.push(c);
+                }
+            }
+        } else {
+            // Only the first slot of a name gets anything.
+            let mut first = true;
+            for &e in earlier.as_slice() {
+                if named(dom, e) == named(dom, slot) {
+                    first = false;
+                }
+            }
+            if first {
+                for &c in light {
+                    if slottable(dom, c) && wanted(dom, c) == named(dom, slot) {
+                        got.push(c);
+                    }
+                }
+            }
+        }
+        earlier.push(slot);
+        out.push((slot, got));
+    }
+    out
+}
+
+fn set_parent(d: &mut Dom, n: usize, p: Option<usize>) {
+    if n < d.nodes.len() {
+        d.nodes[n].parent = p;
+    }
+}
+
+fn set_children(d: &mut Dom, n: usize, kids: Vec<usize>) {
+    if n < d.nodes.len() {
+        d.nodes[n].children = kids;
+    }
+}
+
+/// Whether every node's chain of parents ends within as many steps as there are nodes (a
+/// chain without a cycle has fewer).
+pub fn acyclic(d: &Dom) -> bool {
+    for n in 0..d.len() {
+        let mut x = n;
+        let mut ended = false;
+        for _ in 0..d.len() {
+            match d.parent(x) {
+                Some(p) => x = p,
+                None => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        if !ended {
+            return false;
+        }
+    }
+    true
+}
+
+/// The tree to lay out, for a document with the shadow roots `shadows`: `None` when there are
+/// none it can use (or the result would have a cycle), so the document itself is the tree.
+pub fn composed(dom: &Dom, shadows: &[Shadow], assigned: &[(usize, Vec<usize>)]) -> Option<Dom> {
+    let mut d = dom.copy();
+    let mut any = false;
+    for &s in shadows {
+        if !usable(dom, s) {
+            continue;
+        }
+        any = true;
+        for &c in dom.children(s.host) {
+            set_parent(&mut d, c, None);
+        }
+        let mut kids: Vec<usize> = Vec::new();
+        for &c in dom.children(s.root) {
+            if dom.is_html(c, Tag::Style) {
+                set_parent(&mut d, c, None);
+            } else {
+                kids.push(c);
+                set_parent(&mut d, c, Some(s.host));
+            }
+        }
+        set_children(&mut d, s.host, kids);
+        // Style elements deeper in the shadow tree.
+        for n in descendants(dom, s.root) {
+            if dom.is_html(n, Tag::Style) {
+                if let Some(p) = dom.parent(n) {
+                    if p != s.root {
+                        let mut rest: Vec<usize> = Vec::new();
+                        for &k in d.children(p) {
+                            if k != n {
+                                rest.push(k);
+                            }
+                        }
+                        set_children(&mut d, p, rest);
+                        set_parent(&mut d, n, None);
+                    }
+                }
+            }
+        }
+        for (slot, got) in assignments(dom, s, assigned) {
+            if got.len() > 0 {
+                for &c in dom.children(slot) {
+                    set_parent(&mut d, c, None);
+                }
+                for &c in got.as_slice() {
+                    set_parent(&mut d, c, Some(slot));
+                }
+                set_children(&mut d, slot, got);
+            }
+        }
+    }
+    if any && acyclic(&d) { Some(d) } else { None }
+}

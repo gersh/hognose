@@ -59,6 +59,8 @@
     const w = wrap(r);
     Object.setPrototypeOf(w, ShadowRoot.prototype);
     state(w).shadow = props;
+    // The browser lays the shadow tree out in its host's place.
+    dom(SHADOW, h, r, props.slotAssignment === 'manual' ? 1 : 0);
     return r;
   }
 
@@ -195,6 +197,7 @@
         if (!list.includes(k)) list.push(k);
       }
       manual.set(n, list);
+      dom(ASSIGN, n, 0, 0, list.join(','));
       slotsChanged(hostOf.get(rootOf(n)) !== undefined ? rootOf(n) : n);
     },
   };

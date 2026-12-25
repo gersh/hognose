@@ -5,7 +5,8 @@ console output, then the document in html5lib-tests' tree format) with NAME.expe
 with NAME.actions is driven by it (`jspage --do`: clicks, typing, waiting); one with NAME.url
 is served from that URL, with the pages' folder as the server's files. One with NAME.storage
 starts with that localStorage file (`jspage --storage`), and the file as the page left it is
-printed after.
+printed after. One whose first line mentions `jspage --composed` prints the tree the browser
+lays out, with the shadow trees in it.
 
 The engine starts from its snapshot (made first: tests/snapshot.py). Some pages are run again
 without it, and with snapshots that are damaged or of another engine, which are not used: each
@@ -116,6 +117,9 @@ def main():
         start = time.time()
         actions = os.path.join(PAGES, name[:-5] + '.actions')
         more = ['--do', actions] if os.path.exists(actions) else []
+        # A page whose first line says `jspage --composed` prints the tree the browser lays out.
+        if b'jspage --composed' in open(os.path.join(PAGES, name), 'rb').readline():
+            more.append('--composed')
         # A page with NAME.url is at that URL, its folder the server's root.
         url = os.path.join(PAGES, name[:-5] + '.url')
         if os.path.exists(url):

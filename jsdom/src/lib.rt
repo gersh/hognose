@@ -16,6 +16,7 @@
 #![total]
 
 pub mod canvas;
+pub mod composed;
 pub mod composite;
 pub mod edit;
 pub mod encode;
@@ -113,6 +114,12 @@ pub const POLICY: u64 = 48;
 /// Bytes decoded as text: `s` is `LABEL NUL BYTES`, answered as `frame_text::decode_bytes` gives,
 /// or `NO` for a label of no encoding.
 pub const DECODE_BYTES: u64 = 50;
+/// Fragment `b` is the shadow root of element `a`, with manual slot assignment if `c` is 1.
+pub const SHADOW: u64 = 51;
+/// Slot `a` was assigned the nodes `s` lists, in decimal separated by commas (`assign()`).
+pub const ASSIGN: u64 = 52;
+/// The most shadow roots, and assignments, a page can make.
+pub const MAX_SHADOWS: usize = 100_000;
 
 /// Event kinds: a click on node `x`, text typed into control `x`, and the response to request
 /// `x` (its text is `STATUS NUL CONTENT-TYPE NUL URL NUL BODY`).
@@ -221,6 +228,29 @@ pub struct Page {
     pub fonts: Option<std::sync::Arc<Vec<font::Font>>>,
     /// The page's Content Security Policy (none: no restriction), which the embedder sets.
     pub csp: csp::Policies,
+    /// The shadow roots the scripts made (`SHADOW`), and what `assign()` gave the slots of
+    /// those with manual assignment (`ASSIGN`).
+    pub shadows: Vec<composed::Shadow>,
+    pub assigned: Vec<(usize, Vec<usize>)>,
+    /// The tree to lay out, with the shadow trees in it (`composed::composed`), made again after
+    /// each `settle`; none while there are no shadow roots, when `dom` is that tree.
+    pub composed: Option<Dom>,
+}
+
+/// The tree the embedder lays out: the document, with its shadow trees in place.
+pub fn view(p: &Page) -> &Dom {
+    match &p.composed {
+        Some(d) => d,
+        None => &p.dom,
+    }
+}
+
+/// The page's tree to lay out, taken out of it.
+pub fn take_view(p: Page) -> Dom {
+    match p.composed {
+        Some(d) => d,
+        None => p.dom,
+    }
 }
 
 pub fn new_page(dom: Dom) -> Page {
@@ -243,6 +273,9 @@ pub fn new_page(dom: Dom) -> Page {
         image_bytes: 0,
         csp: csp::none(),
         fonts: None,
+        shadows: Vec::new(),
+        assigned: Vec::new(),
+        composed: None,
     }
 }
 
@@ -567,6 +600,26 @@ pub fn call(p: &mut Page, args: &[u64], mem: &mut Vec<u8>) -> u64 {
         p.out = e.text;
         let x = if e.x < 0x0800_0000 { e.x as u64 } else { 0 };
         return e.kind % 16 + 16 * x;
+    }
+    if op == SHADOW {
+        let (Some(h), Some(r)) = (a, node(args, 2)) else {
+            return NO
+        };
+        if p.shadows.len() < MAX_SHADOWS {
+            p.shadows.push(composed::Shadow { host: h, root: r, manual: arg(args, 3) == 1 });
+            p.changed = true;
+        }
+        return 0;
+    }
+    if op == ASSIGN {
+        let Some(slot) = a else {
+            return NO
+        };
+        if p.assigned.len() < MAX_SHADOWS {
+            p.assigned.push((slot, composed::ids(s.as_slice())));
+            p.changed = true;
+        }
+        return 0;
     }
     if op == DECODE_BYTES {
         return match frame_text::decode_bytes(s.as_slice()) {
@@ -1171,10 +1224,17 @@ pub fn settle(s: &mut Session, t: u64, fuel: u64) -> u64 {
         s.due = step.due;
         s.ran = step.ran;
         if step.how != WAITING || step.due == NO_DUE || step.due > s.clock {
+            recompose(&mut s.page);
             return left;
         }
     }
+    recompose(&mut s.page);
     left
+}
+
+/// Makes the page's tree to lay out again, if it has shadow roots.
+pub fn recompose(p: &mut Page) {
+    p.composed = if p.shadows.len() > 0 { composed::composed(&p.dom, p.shadows.as_slice(), p.assigned.as_slice()) } else { None };
 }
 
 /// Ends the session's engine (its `WAIT` answers -1), for at most `fuel` instructions.

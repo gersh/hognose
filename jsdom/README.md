@@ -143,6 +143,7 @@ and aren't checked in.
 | `messaging.html` | `postMessage` to the window (and not to another origin); a `MessageChannel`; a port transferred and used on the other side; `DataCloneError`, `SyntaxError` and the port's illegal constructor | 0.1 s |
 | `filereader.html`, `textdecoder.html` | `FileReader` as text, `ArrayBuffer` and data URL, a second read refused, `abort()`; `TextDecoder` labels, byte order marks, windows-1252, UTF-16, `fatal` and streaming | 0.1 s |
 | `microtasks.html` | promise jobs run after each listener of an event the browser fires, but not between the listeners of a script's `click()` | 0.1 s |
+| `shadowtree.html` | the tree the browser lays out (`--composed`): a closed root in its host's place, named slots with their assigned nodes and fallbacks, an unassigned child left out, a declarative root, manual assignment, shadow `<style>`s left out | 0.1 s |
 | `shadowdom.html`, `shadowdecl.html` | `attachShadow` and its errors; slot assignment and `assignedSlot`; an event's path and targets through a slot, a shadow root and its host; a non-composed event stopping at its root; `composedPath()` outside a closed root; `getRootNode({composed})`; `slotchange` in a microtask; declarative shadow roots, `clonable`, `setHTMLUnsafe` | 0.2 s |
 | `ranges.html`, `selection.html` | live ranges through data changes, `splitText`, removal and `normalize`; extract, clone, delete, `insertNode`, `surroundContents`; `StaticRange`; the selection's direction, `extend`, `containsNode`, `deleteFromDocument`; a range in an `Attr` | 0.2 s |
 | `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
@@ -259,8 +260,14 @@ an item is hidden by a property of the same name on `Storage.prototype`. Past th
 **Shadow DOM.** `engine/shadowdom.js` has `attachShadow` (open and closed, `named` and `manual`
 slot assignment, `clonable`, `delegatesFocus`, `serializable`), `ShadowRoot` and the slot
 element's `assignedNodes`, `assignedElements` and `assign`. A shadow root is a document fragment
-in the browser's tree, linked to its host by the prelude, so the browser knows nothing about it:
-the tree it lays out is the light tree, without the shadow trees. Events follow DOM §2.9 across
+in the browser's tree, linked to its host by the prelude, which tells the browser (`SHADOW`, and
+`ASSIGN` for what `assign()` gave a slot). The browser lays out the composed tree
+(`src/composed.rt`): a copy of the document with the same node numbers, so clicks and form
+controls still find their nodes, in which a host's children are its shadow root's and a slot's are
+the nodes assigned to it, or its own as fallback. It works out named slots itself, ignores a
+shadow root it is told about that is not a parentless fragment of an HTML element outside it,
+and lays out the document as it is if the result would have a cycle (`jspage --composed` prints
+this tree). Events follow DOM §2.9 across
 the boundaries: the path goes through slots and hosts, targets and related targets are
 retargeted, an event that isn't `composed` stops at its shadow root, and `composedPath()` hides
 what is inside closed trees. Slots' assigned nodes are worked out after each change to the tree
@@ -269,8 +276,10 @@ they could depend on, and a slot whose list changed gets `slotchange` in a micro
 parse, not during it) and in `setHTMLUnsafe`. WPT `shadow-dom`: 298 of 775 subtests passed
 before, **642 of 793 now**. Most of what fails needs layout (`elementFromPoint`, `offsetParent`
 across shadow boundaries, `caretPositionFromPoint`), test-driver input, focus navigation, or
-custom element upgrades. Selectors do not cross shadow boundaries (`:host`, `::slotted` and
-`::part` are not supported), and no style applies inside a shadow tree.
+custom element upgrades. Styles are not scoped: a shadow tree's `<style>` elements are left out
+of the tree the browser lays out (their rules would apply to the whole page), and the page's own
+rules match inside shadow trees as if there were no boundary (`:host`, `::slotted` and `::part`
+are not supported).
 
 **Messaging, files and text.** `engine/messaging.js` has `window.postMessage` (a task firing a
 trusted `message` at the window, dropped unless the target origin is `*`, `/` or the page's) and
@@ -485,7 +494,7 @@ URL pushed is not shown as the page's address.
   and the rest, DOM §4.13) are parsed from the data as xml-stylesheet's rules say, in `pi.js`.
   **CDATA sections** are text nodes in the browser's tree, which the prelude marks; serializing
   writes them back as text.
-- Shadow trees are not laid out or styled (see **Shadow DOM**); no custom element upgrades, no module scripts, and no `document.write` while the
+- Shadow trees are laid out but not styled on their own (see **Shadow DOM**); no custom element upgrades, no module scripts, and no `document.write` while the
   page is parsing (it appends instead).
 - **Attribute namespaces**: the browser's tree keeps only an attribute's qualified name, so the
   prelude keeps the namespace and prefix of those that have one (from `setAttributeNS`,

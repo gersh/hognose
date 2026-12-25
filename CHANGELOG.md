@@ -7,8 +7,12 @@ new; the README has what is verified and how it is tested.
 
 - **Shadow DOM** for scripts: `attachShadow`, `ShadowRoot`, slots and their assignment (named
   and manual), `slotchange`, events retargeted across shadow boundaries with `composedPath()`,
-  declarative shadow roots and `clonable`. Shadow trees are not laid out or styled yet. WPT
-  `shadow-dom`: 298 of 775 subtests before, 642 of 793 now.
+  declarative shadow roots and `clonable`. WPT `shadow-dom`: 298 of 775 subtests before, 642 of
+  793 now.
+
+- **Shadow trees are drawn.** The browser lays out the composed tree: each host with its shadow
+  tree, and each slot with its assigned nodes or its fallback. Styles are not scoped yet: a
+  shadow tree's own `<style>` elements are left out, and the page's rules reach inside.
 
 - **Messaging.** `window.postMessage` delivers a `message` event (it used to do nothing), and
   `MessageChannel` and `MessagePort` are new, with ports transferred along with a message.
