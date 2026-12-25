@@ -1,9 +1,9 @@
 //! The tree the browser lays out when a page has shadow roots (DOM §4.2.2's "flat tree"): a
 //! copy of the document, with the same indices, in which a shadow host's children are its shadow
 //! root's, and a slot's are the host's children assigned to it (or its own, as fallback, if none
-//! are). A host's children assigned to no slot are left out. `<style>` elements in shadow trees
-//! are left out too: their rules would apply to the whole page, since the cascade knows no
-//! shadow trees.
+//! are). A host's children assigned to no slot are left out. A `<style>` element in a shadow tree
+//! keeps the sheet the prelude wrote for it, its rules scoped to the tree (`SHADOW_CSS`), or is
+//! left out if there is none.
 //!
 //! The prelude says which fragments are shadow roots, of which hosts (`SHADOW`), and which
 //! nodes `assign()` gave each slot of a root whose slot assignment is "manual" (`ASSIGN`). Named
@@ -11,7 +11,7 @@
 //! without a parent, or whose host is not an HTML element outside it, is ignored, and a tree
 //! that would have a cycle is not used at all.
 
-use html::dom::{Data, Dom, Ns};
+use html::dom::{Attribute, Data, Dom, Ns};
 use html::tags::Tag;
 
 #[derive(Clone, Copy, Drop)]
@@ -213,9 +213,84 @@ pub fn acyclic(d: &Dom) -> bool {
     true
 }
 
+/// `list` without its entries for node e.
+pub fn without(list: Vec<(usize, Vec<u8>)>, e: usize) -> Vec<(usize, Vec<u8>)> {
+    let mut kept: Vec<(usize, Vec<u8>)> = Vec::new();
+    for x in list {
+        if x.0 != e {
+            kept.push(x);
+        }
+    }
+    kept
+}
+
+/// Gives element n attribute `name` with value `value`, unless it has one.
+fn mark(d: &mut Dom, n: usize, name: &[u8], value: &[u8]) {
+    if n < d.nodes.len() {
+        if let Data::Element(e) = &mut d.nodes[n].data {
+            if html::dom::find_attribute(e.attrs.as_slice(), name).is_none() {
+                e.attrs.push(Attribute { name: name.to_vec(), value: value.to_vec() });
+            }
+        }
+    }
+}
+
+fn decimal(n: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    crate::push_decimal(&mut v, n);
+    v
+}
+
+/// The style sheet the prelude wrote for shadow tree `<style>` element n, its rules scoped to
+/// the tree (the last entry for it winning).
+fn sheet_of(css: &[(usize, Vec<u8>)], n: usize) -> Option<&[u8]> {
+    let mut out: Option<&[u8]> = None;
+    for e in css {
+        if e.0 == n {
+            out = Some(e.1.as_slice());
+        }
+    }
+    out
+}
+
+/// In copy d, style element n of a shadow tree: given the text `sheet` (with the comment that
+/// marks a shadow tree's sheet) if the prelude wrote one, else left out of the tree.
+fn restyle(d: &mut Dom, n: usize, css: &[(usize, Vec<u8>)], keep_in: Option<usize>) {
+    match sheet_of(css, n) {
+        Some(text) => {
+            let mut t = css::cascade::SHADOW_SHEET.to_vec();
+            t.extend_from_slice(text);
+            for &c in d.children(n).to_vec().as_slice() {
+                set_parent(d, c, None);
+            }
+            let k = d.add(Data::Text(t));
+            set_parent(d, k, Some(n));
+            set_children(d, n, [k].to_vec());
+        }
+        None => {
+            if let Some(p) = keep_in {
+                let mut rest: Vec<usize> = Vec::new();
+                for &k in d.children(p) {
+                    if k != n {
+                        rest.push(k);
+                    }
+                }
+                set_children(d, p, rest);
+            }
+            set_parent(d, n, None);
+        }
+    }
+}
+
 /// The tree to lay out, for a document with the shadow roots `shadows`: `None` when there are
 /// none it can use (or the result would have a cycle), so the document itself is the tree.
-pub fn composed(dom: &Dom, shadows: &[Shadow], assigned: &[(usize, Vec<usize>)]) -> Option<Dom> {
+///
+/// Its elements are marked for the cascade: each one in shadow tree R with `hognose-scope="R"`
+/// (`css::cascade::SCOPE`, which keeps the document's own rules off it), R's host with
+/// `hognose-host="R"` and the nodes R's slots were assigned with `hognose-slot="R"`. The
+/// prelude's sheets (`css`) match those: `:host` as the host's mark, `::slotted()` as the
+/// slot's.
+pub fn composed(dom: &Dom, shadows: &[Shadow], assigned: &[(usize, Vec<usize>)], css: &[(usize, Vec<u8>)]) -> Option<Dom> {
     let mut d = dom.copy();
     let mut any = false;
     for &s in shadows {
@@ -223,12 +298,14 @@ pub fn composed(dom: &Dom, shadows: &[Shadow], assigned: &[(usize, Vec<usize>)])
             continue;
         }
         any = true;
+        let r = decimal(s.root);
         for &c in dom.children(s.host) {
             set_parent(&mut d, c, None);
         }
+        mark(&mut d, s.host, b"hognose-host", r.as_slice());
         let mut kids: Vec<usize> = Vec::new();
         for &c in dom.children(s.root) {
-            if dom.is_html(c, Tag::Style) {
+            if dom.is_html(c, Tag::Style) && sheet_of(css, c).is_none() {
                 set_parent(&mut d, c, None);
             } else {
                 kids.push(c);
@@ -236,21 +313,15 @@ pub fn composed(dom: &Dom, shadows: &[Shadow], assigned: &[(usize, Vec<usize>)])
             }
         }
         set_children(&mut d, s.host, kids);
-        // Style elements deeper in the shadow tree.
         for n in descendants(dom, s.root) {
+            mark(&mut d, n, css::cascade::SCOPE, r.as_slice());
             if dom.is_html(n, Tag::Style) {
-                if let Some(p) = dom.parent(n) {
-                    if p != s.root {
-                        let mut rest: Vec<usize> = Vec::new();
-                        for &k in d.children(p) {
-                            if k != n {
-                                rest.push(k);
-                            }
-                        }
-                        set_children(&mut d, p, rest);
-                        set_parent(&mut d, n, None);
-                    }
-                }
+                let p = dom.parent(n);
+                let keep_in = match p {
+                    Some(q) => if q == s.root { Some(s.host) } else { Some(q) },
+                    None => None,
+                };
+                restyle(&mut d, n, css, keep_in);
             }
         }
         for (slot, got) in assignments(dom, s, assigned) {
@@ -260,6 +331,7 @@ pub fn composed(dom: &Dom, shadows: &[Shadow], assigned: &[(usize, Vec<usize>)])
                 }
                 for &c in got.as_slice() {
                     set_parent(&mut d, c, Some(slot));
+                    mark(&mut d, c, b"hognose-slot", r.as_slice());
                 }
                 set_children(&mut d, slot, got);
             }

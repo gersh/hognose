@@ -234,7 +234,7 @@ browser's fonts, and gradients (linear, radial, conic) are painted. Each of twen
 at least 99% of Chromium's pixels (`jsdom/README.md`). Images load for scripts (`new Image()`,
 `<img>` events), and are drawn with `drawImage` and patterns. Another origin's image taints a
 canvas, and a tainted canvas's pixels are proved never to be read back. Clipping, dashes and
-miter joins, shadows and every compositing operator work. Each of 73 drawings is at least 99% of Chromium's pixels. Pages post messages to their window and over `MessageChannel` ports, read blobs with `FileReader`, and decode text with `TextDecoder` in every single-byte encoding and UTF-16, and build shadow trees with slots and retargeted events, which are laid out (WPT `shadow-dom` 642/793; styles not yet scoped) (WPT `webmessaging` 32/37, `FileAPI` 359/415, `encoding` 4,086/4,562).
+miter joins, shadows and every compositing operator work. Each of 73 drawings is at least 99% of Chromium's pixels. Pages post messages to their window and over `MessageChannel` ports, read blobs with `FileReader`, and decode text with `TextDecoder` in every single-byte encoding and UTF-16, and build shadow trees with slots and retargeted events, which are laid out with their style sheets scoped (WPT `shadow-dom` 642/793) (WPT `webmessaging` 32/37, `FileAPI` 359/415, `encoding` 4,086/4,562).
 
 ### R5. A real window and the everyday features
 

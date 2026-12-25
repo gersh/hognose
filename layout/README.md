@@ -80,7 +80,7 @@ enclosing table copies a nested one in as finished lines.
 
 | What | Result |
 |---|---|
-| `tests/run_render_tests.py`: 36 golden cases (`tests/render/render.txt`) | **36/36** |
+| `tests/run_render_tests.py`: 37 golden cases (`tests/render/render.txt`) | **37/37** |
 | `tests/run_layout_props.py`: random documents, 3 seeds × 2,000 | **6000/6000** on every property |
 | tag-soup fuzzing, random `display`/`white-space` styles, widths 0 to 5000 | 10,000 runs, all clean |
 

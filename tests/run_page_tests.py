@@ -6,7 +6,8 @@ with NAME.actions is driven by it (`jspage --do`: clicks, typing, waiting); one 
 is served from that URL, with the pages' folder as the server's files. One with NAME.storage
 starts with that localStorage file (`jspage --storage`), and the file as the page left it is
 printed after. One whose first line mentions `jspage --composed` prints the tree the browser
-lays out, with the shadow trees in it.
+lays out, with the shadow trees in it; one whose first line mentions `cssdump` also prints the
+styles cssdump computes for that tree.
 
 The engine starts from its snapshot (made first: tests/snapshot.py). Some pages are run again
 without it, and with snapshots that are damaged or of another engine, which are not used: each
@@ -18,12 +19,13 @@ Some pages use libraries from npm (jQuery, Preact, htm). They are fetched with `
 jsdom/tests/pages/lib the first time. --update rewrites the .expected files; read the diff
 before committing one.
 """
-import os, shutil, subprocess, sys, tarfile, tempfile, time
+import os, re, shutil, subprocess, sys, tarfile, tempfile, time
 import snapshot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGES = os.path.join(HERE, '..', 'jsdom', 'tests', 'pages')
 JSPAGE = os.path.join(HERE, '..', 'bazel-bin', 'jspage', 'jspage')
+CSSDUMP = os.path.join(HERE, '..', 'bazel-bin', 'cssdump', 'cssdump')
 ENGINE = os.path.join(HERE, '..', 'jsdom', 'engine', 'engine.wasm')
 LIBS = {  # file in lib/: (npm package, path in the package)
     'jquery.js': ('jquery@4.1.0', 'package/dist/jquery.js'),
@@ -118,7 +120,8 @@ def main():
         actions = os.path.join(PAGES, name[:-5] + '.actions')
         more = ['--do', actions] if os.path.exists(actions) else []
         # A page whose first line says `jspage --composed` prints the tree the browser lays out.
-        if b'jspage --composed' in open(os.path.join(PAGES, name), 'rb').readline():
+        first = open(os.path.join(PAGES, name), 'rb').readline()
+        if b'jspage --composed' in first:
             more.append('--composed')
         # A page with NAME.url is at that URL, its folder the server's root.
         url = os.path.join(PAGES, name[:-5] + '.url')
@@ -140,6 +143,11 @@ def main():
                 print('FAIL  %s prints otherwise without the snapshot' % name)
                 failures += 1
         got = p.stdout + (b'' if not p.stderr else b'--- stderr\n' + p.stderr)
+        if b'cssdump' in first:
+            # The styles the browser computes for that tree, its scripts left out.
+            q = subprocess.run([JSPAGE, '--composed'] + [x for x in more if x != '--composed'] + [ENGINE, os.path.join(PAGES, name)], capture_output=True)
+            markup = re.sub(rb'<script>.*?</script>', b'', q.stdout, flags=re.S)
+            got += b'--- cssdump\n' + subprocess.run([CSSDUMP], input=markup, capture_output=True).stdout
         if tmp:
             got += b'--- storage\n' + open(os.path.join(tmp, 'storage'), 'rb').read()
             shutil.rmtree(tmp)

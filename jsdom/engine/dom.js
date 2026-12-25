@@ -27,7 +27,7 @@
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
     CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
-    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48, DECODE_BYTES = 50, SHADOW = 51, ASSIGN = 52;
+    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48, DECODE_BYTES = 50, SHADOW = 51, ASSIGN = 52, SHADOW_CSS = 53;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -1378,7 +1378,7 @@
     if (offset > d.length) fail('IndexSizeError');
     count = Math.min(count, d.length - offset);
     writeData(n, d.slice(0, offset) + s + d.slice(offset + count));
-    changed();
+    changed(n);
     record('characterData', n, { oldValue: d });
     rangesReplaceData(n, offset, count, s.length);
   }

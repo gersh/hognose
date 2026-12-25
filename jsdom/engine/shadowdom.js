@@ -236,7 +236,7 @@
   function slotsChanged(n) {
     const roots = new Set();
     const r = rootOf(n);
-    if (hostOf.has(r)) roots.add(r);
+    if (hostOf.has(r)) { roots.add(r); styleChanged(r); }
     if (shadowOf.has(n)) roots.add(shadowOf.get(n));
     const p = parentOf(n);
     if (p >= 0 && shadowOf.has(p)) roots.add(shadowOf.get(p));
@@ -262,6 +262,112 @@
   function assignedSlotOf(node) {
     const s = findSlot(id(node), true);
     return s < 0 ? null : wrap(s);
+  }
+
+  // ---- Style sheets of shadow trees ----
+  // The browser's cascade knows no shadow trees, so each <style> in one is sent to it rewritten
+  // (SHADOW_CSS), its rules scoped by the marks the browser gives the tree it lays out
+  // (jsdom::composed): `:host` and `:host(X)` match the host, `::slotted(X)` the nodes assigned to
+  // the tree's slots, and any other selector's subject only elements of the tree.
+  const cssDirty = new Set();
+  let cssTask = false;
+  function styleChanged(r) {
+    cssDirty.add(r);
+    if (!cssTask) { cssTask = true; queueMicrotask(sendSheets); }
+  }
+  function sendSheets() {
+    cssTask = false;
+    for (const r of cssDirty) {
+      for (const n of descendantsAll(r)) {
+        if (typeOf(n) === 1 && dom(NS, n) === 0 && localName(n) === 'style') {
+          dom(SHADOW_CSS, n, 0, 0, scopeSheet(kids(n).filter((k) => typeOf(k) === 3).map((k) => wrap(k).data).join(''), r));
+        }
+      }
+    }
+    cssDirty.clear();
+  }
+  // Splits s at top-level occurrences of the characters in `at` (outside strings, parentheses
+  // and brackets).
+  function splitTop(s, at) {
+    const out = []; let depth = 0, q = '', start = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+      if (c === '"' || c === "'") q = c;
+      else if (c === '(' || c === '[') depth++;
+      else if (c === ')' || c === ']') depth--;
+      else if (depth === 0 && at.includes(c)) { out.push(s.slice(start, i)); start = i + 1; }
+    }
+    out.push(s.slice(start));
+    return out;
+  }
+  // The argument of `name(` at i in s, and where it ends.
+  function argAt(s, i) {
+    let depth = 0;
+    for (let j = i; j < s.length; j++) {
+      if (s[j] === '(') depth++;
+      else if (s[j] === ')' && --depth === 0) return [s.slice(i + 1, j), j + 1];
+    }
+    return [s.slice(i + 1), s.length];
+  }
+  function scopeSelector(sel, r) {
+    const host = `[hognose-host="${r}"]`, scope = `[hognose-scope="${r}"]`, slot = `[hognose-slot="${r}"]`;
+    sel = sel.trim();
+    if (!sel) return sel;
+    let out = '', i = 0, subjectDone = false;
+    // Rewrite :host, :host(...), :host-context(...) and ::slotted(...) where they appear.
+    while (i < sel.length) {
+      if (sel.startsWith('::slotted(', i)) {
+        const [arg, end] = argAt(sel, i + 9);
+        const before = out.trimEnd();
+        out = (before && !/[\s>+~]$/.test(out) ? before + ' > ' : out) + arg.trim() + slot;
+        i = end; subjectDone = true; continue;
+      }
+      if (sel.startsWith(':host-context(', i)) {
+        const [arg, end] = argAt(sel, i + 13);
+        out += arg.trim() + ' ' + host; i = end; continue;
+      }
+      if (sel.startsWith(':host(', i)) {
+        const [arg, end] = argAt(sel, i + 5);
+        out += arg.trim() + host; i = end; continue;
+      }
+      if (sel.startsWith(':host', i) && !/[\w-]/.test(sel[i + 5] || '')) { out += host; i += 5; continue; }
+      out += sel[i++];
+    }
+    if (subjectDone) return out;
+    // The subject: the last compound. A selector whose subject is the host stays as it is.
+    const parts = splitTop(out, ' >+~');
+    const last = parts[parts.length - 1];
+    if (last.includes(host)) return out;
+    const pe = last.indexOf('::');
+    const at = out.length - last.length + (pe < 0 ? last.length : pe);
+    return out.slice(0, at) + scope + out.slice(at);
+  }
+  // Sheet css with every style rule's selectors scoped to shadow root r, inside @media,
+  // @supports, @layer and @container too; other at-rules are kept as they are.
+  function scopeSheet(css, r) {
+    css = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    let out = '', i = 0;
+    while (i < css.length) {
+      const open = css.indexOf('{', i);
+      if (open < 0) { out += css.slice(i); break; }
+      const semi = css.indexOf(';', i);
+      if (semi >= 0 && semi < open && css.slice(i, semi).trim().startsWith('@')) { out += css.slice(i, semi + 1); i = semi + 1; continue; }
+      let depth = 0, close = open;
+      for (; close < css.length; close++) {
+        if (css[close] === '{') depth++;
+        else if (css[close] === '}' && --depth === 0) break;
+      }
+      const prelude = css.slice(i, open).trim(), body = css.slice(open + 1, close);
+      if (prelude.startsWith('@')) {
+        const nested = /^@(media|supports|layer|container)\b/i.test(prelude);
+        out += prelude + '{' + (nested ? scopeSheet(body, r) : body) + '}';
+      } else {
+        out += splitTop(prelude, ',').map((x) => scopeSelector(x, r)).join(', ') + '{' + body + '}';
+      }
+      i = close + 1;
+    }
+    return out;
   }
 
   // ---- Events across shadow boundaries (DOM §2.9, §2.5) ----

@@ -11,8 +11,12 @@ new; the README has what is verified and how it is tested.
   793 now.
 
 - **Shadow trees are drawn.** The browser lays out the composed tree: each host with its shadow
-  tree, and each slot with its assigned nodes or its fallback. Styles are not scoped yet: a
-  shadow tree's own `<style>` elements are left out, and the page's rules reach inside.
+  tree, and each slot with its assigned nodes or its fallback. Shadow trees' style sheets
+  are scoped (`:host`, `:host()`, `::slotted()`), and the page's own rules don't reach inside
+  them.
+
+- **Fixed:** in the text browser, text directly inside an element with `display: table` (one that
+  is not a `<table>`) was not shown.
 
 - **Messaging.** `window.postMessage` delivers a `message` event (it used to do nothing), and
   `MessageChannel` and `MessagePort` are new, with ports transferred along with a message.
