@@ -6,7 +6,8 @@ new; the README has what is verified and how it is tested.
 ## Unreleased
 
 - **`:enabled` and `:disabled`** match, for scripts' selectors and for style sheets, by HTML's
-  rules (fieldsets and their first legend included). `:link` no longer matches `<link>`.
+  rules (fieldsets and their first legend included). `:link` no longer matches `<link>`. WPT
+  `dom/nodes` 97.2%.
 
 - **Processing instructions in HTML.** The parser keeps `<?target data>` as a processing
   instruction, as the standard now says, rather than a bogus comment, and `innerHTML` writes it
