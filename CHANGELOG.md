@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Frames run their scripts.** A same-origin frame's scripts, inline and fetched, run before its
+  `load`, with the frame's window as their global scope. Their top-level declarations are live on
+  `contentWindow`, and their errors go to the frame's own `onerror`. The frame still shares the
+  page's built-ins rather than having a realm of its own.
+
 - **Ranges.** `Range` is now the standard's live range, where it used to be a stub. Its boundary
   points follow every change to the tree and to text (`insertData`, `splitText`, insertion,
   removal, `normalize`). `extractContents`, `cloneContents`, `deleteContents`, `insertNode`,

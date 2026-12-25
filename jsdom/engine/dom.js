@@ -2265,7 +2265,7 @@
     relList: { get() { const s = state(this); return s.relList || (s.relList = tokenList(id(this), 'rel')); }, configurable: true },
   });
   // An iframe holds an empty HTML document until the document of its `src` comes, when that is
-  // on the page's own origin (`loadFrame`); its scripts don't run.
+  // on the page's own origin (`loadFrame`); its scripts run then (frames.js).
   function frameDocument(f) {
     if (rootOf(id(f)) !== 0) return null;
     const s = state(f);
@@ -2287,6 +2287,8 @@
       document: { value: s.doc }, window: { get() { return w; } }, self: { get() { return w; } },
       parent: { value: global }, top: { value: global }, frameElement: { value: f },
       location: { value: { href: url, toString() { return url; } } },
+      // Its own, so that setting it doesn't reach the page's.
+      onerror: { value: null, writable: true, configurable: true },
     });
     s.win = w;
     Object.assign(state(s.doc), { win: w, url, charset });
@@ -2336,11 +2338,20 @@
         const d = xml ? id(xmlDocument(t.slice(i + 1), kind)) : dom(PARSE_DOCUMENT, 0, 0, 0, t.slice(i + 1));
         changed();
         frameWindow(w, d, u, t.slice(0, i), xml ? kind : null);
+        if (!xml) {
+          runFrameScripts(state(w).win, u, (onload) => {
+            if (onload) onload();
+            if (rootOf(f) === 0) dispatch(w, new Event('load'));
+            frameDone(w);
+          });
+          return;
+        }
       }
       dispatch(w, new Event('load'));
       frameDone(w);
     });
   }
+  // @include frames.js
   function sameOrigin(a, b) {
     try { const x = new URL(a), y = new URL(b); return x.origin === y.origin && x.origin !== 'null'; } catch (e) { return false; }
   }
@@ -3118,9 +3129,19 @@
     group: (...a) => { if (a.length) out(1, a); }, groupCollapsed: (...a) => { if (a.length) out(1, a); }, groupEnd: () => {},
     clear: () => {},
   };
-  function reportError(e) {
+  // Reports an uncaught exception to the window whose script threw: the page's, or a frame's
+  // (`win`), which has only its own `onerror`.
+  function reportError(e, win) {
     let s = 'Uncaught ' + (e && e.name ? e.name + ': ' + e.message : String(e));
     if (e && e.stack) s += '\n' + e.stack;
+    if (win) {
+      // A handler that returns true cancels the error: it isn't reported.
+      const h = Object.getOwnPropertyDescriptor(win, 'onerror');
+      let cancelled = false;
+      try { if (h && typeof h.value === 'function') cancelled = h.value.call(win, e && e.message ? e.message : String(e), '', 0, 0, e) === true; } catch (x) {}
+      if (!cancelled) print(2, s.replace(/\n$/, ''));
+      return;
+    }
     print(2, s.replace(/\n$/, ''));
     try {
       const ev = new ErrorEvent('error', { message: e && e.message ? e.message : String(e), error: e, cancelable: true });

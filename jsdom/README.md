@@ -139,6 +139,8 @@ and aren't checked in.
 | `jquery.html` | jQuery 4.1.0: building with `$()`, `.data`, `.css`, `.addClass`, `.trigger('click')` | 0.9 s |
 | `preact.html` | Preact 10.29 with hooks and htm: renders a list, `useEffect` and `setTimeout` update state | 0.4 s |
 | `frame.html` | frames from the parser and from scripts load a KOI8-R document from the page's origin, one on another origin stays blank, `onload` attributes, `new URL()` | 0.2 s |
+| `framescripts.html` | a frame runs its scripts (one fetched, one inline in strict mode) and its body's `onload`; their top-level `var`, `let`, `const`, `function` and `class` are live on `contentWindow` both ways; an error goes to the frame's `onerror`, not the page's | 0.2 s |
+| `ranges.html`, `selection.html` | live ranges through data changes, `splitText`, removal and `normalize`; extract, clone, delete, `insertNode`, `surroundContents`; `StaticRange`; the selection's direction, `extend`, `containsNode`, `deleteFromDocument`; a range in an `Attr` | 0.2 s |
 | `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
 | `history.html` | `pushState` and `replaceState` (with `location` following), a fragment entry, the origin and clone checks, `back` and `forward` with `popstate` and `hashchange`, `structuredClone` with cycles | 0.2 s |
 | `keys.html` | focus moving with clicks (`focus`, `blur`, `focusin`, `focusout` with `relatedTarget`), key events as keys are pressed (`keydown`, `keypress`, `keyup`, trusted), a key refused by its `keydown`, `beforeinput` and `inputType`, Enter's `charCode` | 0.2 s |
@@ -376,8 +378,9 @@ origins. Tested by a live session against two origins on loopback (`run_live_tes
 real `structuredClone`), fragment navigations, and `back`, `forward` and `go`, which fire
 `popstate` (and `hashchange` when only the fragment differs) in a task. `location` and
 `document.URL` follow the entry. WPT `html/browsers/history/the-history-interface`: 31 of 137
-subtests before, **78 of 137** now. Most of the rest load documents into frames whose scripts
-don't run. `the-location-interface` is 33 of 211 (31 before), for the same reason. The entries
+subtests before, **78 of 137** now. Most of the rest load documents into frames, which (when
+this was measured) did not run their scripts. `the-location-interface` is 33 of 211 (31 before),
+for the same reason. The entries
 are the page's: the pager's and the window's back go to the previous page they loaded, and a
 URL pushed is not shown as the page's address.
 
@@ -420,11 +423,17 @@ URL pushed is not shown as the page's address.
 - **XML** is parsed by the `xml` crate (`PARSE_XML`), for `DOMParser` with an XML type and for a
   frame whose response is `text/xml`, `application/xml` or `+xml`. Its documents are
   `XMLDocument`s (an XHTML one is a `Document`) with the type as `contentType`.
-- **Frames load documents but don't run them.** An `iframe` or `frame` whose `src` is on the
+- **Frames load documents and run their scripts.** An `iframe` or `frame` whose `src` is on the
   page's origin, when it is connected or its `src` changes, asks the browser for it; the body is
   decoded by the host as a page is (`DECODE`: `web::encoding`'s sniffing, so `characterSet` is
   the document's encoding), parsed as HTML or as XML by its type, and put in the frame before
-  its `load`, and the window's `load` waits for the frames. The frame's scripts don't run, and it has no `location` of its own beyond its URL. A
+  its `load`, and the window's `load` waits for the frames. Before that `load`, the document's
+  scripts run in order (those with a `src` fetched from the page's origin), then its body's
+  `onload`. They run in the page's engine with the frame's window as their global scope, and
+  what each declares at its top level is a live property of that window (a scanner finds the
+  names, `frames.js`), so `contentWindow.f()` and `contentWindow.x = 1` reach them. It is not a
+  realm of its own: the frame has the page's built-ins (`Array`, `Node`), and it has no
+  `location` of its own beyond its URL. Its uncaught errors go to its own `onerror`. A
   frame with no `src`, or one on another origin, keeps a blank document.
 - **Elements in other namespaces** are kept in the `html` crate's `Ns::Other`, with the namespace
   URI and qualified name in the element's name. **Processing instructions**, from the HTML
