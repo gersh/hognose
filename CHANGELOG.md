@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Selecting and copying text** in the window: drag to select, to the character, Ctrl+A for the
+  page, Ctrl+C to the viewer's clipboard. Selections agree with Chromium's
+  (`tests/run_find_tests.py`, 6/6).
+
 - **Zoom** in the window: Ctrl+plus, Ctrl+minus and Ctrl+0, from 25% to 300%. The page is laid
   out narrower and drawn larger, as browsers zoom, and clicks follow.
 

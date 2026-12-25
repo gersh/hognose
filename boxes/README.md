@@ -440,7 +440,10 @@ border box, or paints the page as a PPM (its header comment has the format).
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_find_tests.py` compares find in page (`boxes::find`, through `boxdump find`) with
   Chromium's `window.find` on 10 pages: the same matches, in the same order, each with a box per
-  line and font within 2 px of the selection's client rectangles (10/10).
+  line and font within 2 px of the selection's client rectangles (10/10). It then compares 6
+  selections dragged between two points (`boxdump select`) with Chromium's between the carets
+  there: the same text (runs of line breaks counted as one) and the same area lit on each line
+  (6/6).
 - `tests/run_box_props.py` checks properties with no browser, on 1,000 random documents,
   1,000 "fitting" documents built so nothing is wider than its container, and 100 extreme ones
   (lengths of ±10^30 px, 2,000 nested blocks, 20,000-letter words, 400 columns, `colspan=65535`):

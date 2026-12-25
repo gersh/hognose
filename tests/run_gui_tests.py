@@ -89,6 +89,7 @@ document.getElementById('box').style.background = c; };</script>""",
     '/boxes.html': STYLE + block('#ff0000', 50, id='a')
         + "<div id=b style='height:50px; margin:20px; padding:10px; border:5px solid #000000; background:#0000ff'></div>",
     '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
+    '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
     '/find.html': STYLE + block('#ff0000', 300) + "<p style='font-size:40px; margin:0'>a needle here</p>"
         + block('#ffffff', 1200) + "<p style='font-size:40px; margin:0'>Needle again</p>" + block('#ffffff', 600),
 }
@@ -694,6 +695,51 @@ def case_zoom(base):
         c.pointer(500, BAR + 100, 1); c.pointer(500, BAR + 100, 0)  # outside the block at 100%
         update(c, 'click')
         expect(c, 100, BAR + 10, BLUE, 'the link followed by a click on it zoomed')
+    finally:
+        g.close()
+
+LIT_SELECTION = 0xa5cbff
+
+def copied(c):
+    """Takes server messages until a ServerCutText comes; its text."""
+    c.sock.settimeout(5)
+    while True:
+        m = c.message()
+        if m[0] == 'cut':
+            return m[1]
+
+def case_select(base):
+    """A drag across text selects it, lit blue, to the character under the pointer; Ctrl+C
+    puts it on the viewer's clipboard; Ctrl+A selects the page; a click clears it."""
+    from PIL import ImageFont
+    face = ImageFont.truetype(os.path.join(ROOT, 'third_party/dejavu/DejaVuSans.ttf'), 40)
+    g = Gui(base + '/select.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        y = BAR + 25
+        c.pointer(1, y, 1); c.pointer(100, y, 1)
+        update(c, 'part of a drag')
+        c.pointer(300, y, 1); c.pointer(W - 5, y, 1); c.pointer(W - 5, y, 0)
+        update(c, 'drag')
+        assert lit(c, LIT_SELECTION), 'the selection is not lit'
+        ctrl(c, 'c')
+        got = copied(c)
+        assert got == b'hello wide world', f'copied {got!r}'
+        # To just past the middle of the "d" of "wide".
+        x = int(face.getlength('hello wid')) - 4
+        c.pointer(1, y, 1); c.pointer(x, y, 1); c.pointer(x, y, 0)
+        update(c, 'drag to a character')
+        ctrl(c, 'c')
+        got = copied(c)
+        assert got == b'hello wid', f'copied {got!r}'
+        ctrl(c, 'a')
+        update(c, 'select all')
+        ctrl(c, 'c')
+        got = copied(c)
+        assert got == b'hello wide world\nsecond line', f'copied {got!r}'
+        c.pointer(300, H - 20, 1); c.pointer(300, H - 20, 0)
+        update(c, 'click')
+        assert not lit(c, LIT_SELECTION), 'the selection is still lit after a click'
     finally:
         g.close()
 

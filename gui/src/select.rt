@@ -1,0 +1,143 @@
+//! Selecting and copying text: press on the page and drag, and the text between the two points
+//! is lit (`boxes::find::select`); Ctrl+A selects the whole page; Ctrl+C (or Cmd+C) puts what
+//! is selected on the viewer's clipboard (RFB's ServerCutText, in Latin-1). A press without a
+//! drag clears the selection.
+
+use boxes::find::{Mark, select, select_all};
+use boxes::paint::Item;
+use crate::page::*;
+
+/// A selection: where the drag started and where it is now (on the page as drawn, 1/64
+/// pixels), and what lies between.
+#[derive(Drop)]
+pub struct Selection {
+    pub from: (i64, i64),
+    pub to: (i64, i64),
+    pub marks: Vec<Mark>,
+    pub text: Vec<u8>,
+    /// How many items the display list had when it was worked out.
+    pub seen: usize,
+    /// Whether it is the whole page (Ctrl+A), whatever its ends.
+    pub whole: bool,
+}
+
+const LIT: u32 = 0x6033_90ff;
+
+/// The page point under window point `(x, y)`.
+#[total]
+fn on_page(b: &Browser, x: i64, y: i64) -> (i64, i64) {
+    let py = y.saturating_sub(shell::BAR as i64).saturating_add(b.page.scroll);
+    (x.max(0).min(1 << 20) * 64, py.max(-(1 << 20)).min(1 << 30) * 64)
+}
+
+/// Works out what lies between the selection's ends.
+#[partial]
+#[unconfined]
+fn work_out(b: &mut Browser) {
+    let Some(s) = &mut b.selection else {
+        return
+    };
+    let Some(a) = &b.page.arranged else {
+        return
+    };
+    let (marks, text) = if s.whole {
+        select_all(b.fonts.as_slice(), &mut b.adv, a.items.as_slice())
+    } else {
+        select(b.fonts.as_slice(), &mut b.adv, a.items.as_slice(), s.from, s.to)
+    };
+    s.marks = marks;
+    s.text = text;
+    s.seen = a.items.len();
+}
+
+/// A press on the page at window point `(x, y)`: a selection starts there, empty.
+#[partial]
+#[unconfined]
+pub fn press(b: &mut Browser, x: i64, y: i64) {
+    let p = on_page(b, x, y);
+    b.selection = Some(Selection { from: p, to: p, marks: Vec::new(), text: Vec::new(), seen: usize::MAX, whole: false });
+}
+
+/// The pointer moved to `(x, y)` with the button held: the selection's end follows it.
+#[partial]
+#[unconfined]
+pub fn drag(b: &mut Browser, x: i64, y: i64) -> bool {
+    let p = on_page(b, x, y);
+    match &mut b.selection {
+        Some(s) if s.to != p => {
+            s.to = p;
+            s.whole = false;
+        }
+        _ => return false,
+    }
+    work_out(b);
+    true
+}
+
+/// Ctrl+A: the whole page.
+#[partial]
+#[unconfined]
+pub fn all(b: &mut Browser) {
+    b.selection = Some(Selection { from: (0, 0), to: (0, 0), marks: Vec::new(), text: Vec::new(), seen: usize::MAX, whole: true });
+    work_out(b);
+}
+
+/// Ctrl+C: what is selected, to be sent to the viewer's clipboard.
+#[total]
+pub fn copy(b: &mut Browser) {
+    if let Some(s) = &b.selection {
+        if s.text.len() > 0 {
+            b.copied = Some(latin1(s.text.as_slice()));
+        }
+    }
+}
+
+/// UTF-8 text as Latin-1, as RFB's clipboard carries it: a character beyond it as `?`.
+#[total]
+pub fn latin1(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // The lead byte of a two-byte sequence for U+0080 to U+00FF, awaiting its second byte.
+    let mut lead: u8 = 0;
+    for &c in s {
+        if c < 0x80 {
+            out.push(c);
+            lead = 0;
+        } else if c & 0xc0 == 0x80 {
+            if lead != 0 {
+                out.push(((lead & 0x1f) << 6) | (c & 0x3f));
+            }
+            lead = 0;
+        } else if c == 0xc2 || c == 0xc3 {
+            lead = c;
+        } else {
+            out.push(b'?');
+            lead = 0;
+        }
+    }
+    out
+}
+
+/// Works the selection out again if the page has been laid out again since.
+#[partial]
+#[unconfined]
+pub fn keep_up(b: &mut Browser) {
+    let stale = match (&b.selection, &b.page.arranged) {
+        (Some(s), Some(a)) => s.seen != a.items.len(),
+        _ => false,
+    };
+    if stale {
+        work_out(b);
+    }
+}
+
+/// The selection's highlight, on the page.
+#[total]
+pub fn highlights(b: &Browser) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    if let Some(s) = &b.selection {
+        for m in s.marks.as_slice() {
+            out.push(Item::Fill { x: m.x, y: m.y, w: m.w, h: m.h, argb: LIT });
+        }
+    }
+    out
+}

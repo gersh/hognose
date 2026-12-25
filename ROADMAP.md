@@ -247,7 +247,7 @@ miter joins, shadows and every compositing operator work. Each of 73 drawings is
 **Done when** someone can use it for a day of ordinary reading without reaching for another
 browser.
 
-*Status:* zoom works in the window (Ctrl+plus and Ctrl+minus, laid out at the window's size
+*Status:* text selection and copying work in the window (drag, Ctrl+A, Ctrl+C), zoom (Ctrl+plus and Ctrl+minus, laid out at the window's size
 divided by the zoom and drawn scaled), and find in page (Ctrl+F; `boxes::find`, its matches and boxes the
 same as Chromium's on the test pages).
 

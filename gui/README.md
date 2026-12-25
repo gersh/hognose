@@ -37,6 +37,11 @@ the page the last one left.
   query; Enter (or Ctrl+G) goes to the next, Shift+Enter (or Ctrl+Shift+G) to the one before,
   scrolling it into view. Matching ignores ASCII case and treats any run of spaces as one, as
   Chromium's does, and crosses elements (`a <b>bold</b>er` finds "bolder"). Escape closes it.
+- **Selecting and copying:** press on the page and drag; the text between, to the character
+  under the pointer, is lit blue. Ctrl+A selects the whole page, and Ctrl+C (or Cmd+C) puts the
+  selection on the viewer's clipboard (RFB carries Latin-1, so other characters become `?`).
+  Lines are copied as lines, one line break between paragraphs where Chromium puts a blank line.
+  A press on a link follows it rather than starting a selection, and a click clears it.
 - **Zoom:** Ctrl+plus (or Ctrl+=) and Ctrl+minus step through 25% to 300%, as Chromium's do,
   and Ctrl+0 goes back to 100%. The page is laid out at the window's size divided by the zoom
   (so media queries see the narrower width) and drawn scaled (`boxes::zoom`), with the same
