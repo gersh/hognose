@@ -15,6 +15,7 @@ Then connect a VNC viewer to `127.0.0.1:5900`: on a Mac, Finder's Go, Connect to
 | `--fonts DIR` | the DejaVu fonts: `third_party/dejavu` or `/usr/share/fonts/truetype/dejavu` unless told |
 | `--engine FILE` / `--no-js` | the page engine for scripts (`HOGNOSE_ENGINE`, else `jsdom/engine/engine.wasm`), or none |
 | `--cookies FILE` | as `browse` has it: a file to keep cookies in |
+| `--downloads DIR` | where downloads are saved (without it, they are not) |
 | `--bookmarks FILE` | a file to keep the bookmarks in (Ctrl+D), a line each: address, tab, title |
 | `HOGNOSE_VNC_PASSWORD` | a password, with VNC Authentication (macOS's Screen Sharing asks for one) |
 
@@ -33,6 +34,13 @@ the page the last one left.
   into the field.
 - **Scrolling:** the wheel, Up and Down, Page Up and Page Down, Space and Shift+Space, Home and
   End. A `#fragment` link scrolls to its element without fetching the page again.
+- **Downloads:** a link to a file the window can't show (not HTML, XML, text or an image it
+  decodes), or one sent with `Content-Disposition: attachment`, is saved in the `--downloads`
+  folder (`/root/Downloads` inside the installers' Linux system), and a page says where. The name
+  is the header's `filename*` or `filename`, else the URL's last segment, made safe (no path
+  separators or control characters, no leading dot) and numbered ` (1)`, ` (2)`… if taken. The
+  page is in the history (Back returns to where you were); the file is in the VM, not on your
+  computer's disk.
 - **Bookmarks:** Ctrl+D bookmarks the page (a blue star shows in the address field), and again
   takes the bookmark away. Ctrl+Shift+O, or the address `about:bookmarks`, shows them all as a
   page of links, newest first. `--bookmarks FILE` keeps them between runs, a line each: the

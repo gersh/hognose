@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Downloads** in the window: files the window can't show, and `attachment` responses, are
+  saved in `--downloads DIR` under a safe name, with a page saying where.
+
 - **Bookmarks** in the window: Ctrl+D, a star for a bookmarked page, Ctrl+Shift+O (or
   `about:bookmarks`) for the list, kept in `--bookmarks FILE`.
 

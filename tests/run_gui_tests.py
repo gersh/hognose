@@ -91,16 +91,21 @@ document.getElementById('box').style.background = c; };</script>""",
     '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
     '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
     '/titled.html': "<title>A  titled\tpage</title>" + STYLE + block('#00aa00'),
+    '/downloads.html': STYLE + "<p><a href=/files/data.bin style='font-size:30px'>data</a><p><a href=/report style='font-size:30px'>report</a>",
     '/find.html': STYLE + block('#ff0000', 300) + "<p style='font-size:40px; margin:0'>a needle here</p>"
         + block('#ffffff', 1200) + "<p style='font-size:40px; margin:0'>Needle again</p>" + block('#ffffff', 600),
 }
-FILES = {'/square.png': (png(8, 4, (0, 0xaa, 0)), 'image/png'), '/color': (b'#00aa00', 'text/plain')}
+FILES = {'/square.png': (png(8, 4, (0, 0xaa, 0)), 'image/png'), '/color': (b'#00aa00', 'text/plain'),
+         '/files/data.bin': (bytes(range(256)) * 4, 'application/octet-stream'),
+         '/report': (b'col\n1\n', 'text/csv', "attachment; filename*=UTF-8''r%C3%A9port%20..%2F2026.csv; filename=\"fallback.csv\"")}
 
 class Handler(http.server.BaseHTTPRequestHandler):
     log = []
-    def reply(self, body, ctype='text/html'):
+    def reply(self, body, ctype='text/html', disposition=None):
         self.send_response(200 if body is not None else 404)
         self.send_header('Content-Type', ctype)
+        if disposition:
+            self.send_header('Content-Disposition', disposition)
         body = body if body is not None else b'<p>not found'
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -822,6 +827,34 @@ def case_bookmarks(base):
         c.pointer(30, found + 3, 1); c.pointer(30, found + 3, 0)
         update(c, 'followed')
         expect(c, 100, BAR + 10, GREEN, 'the bookmarked page, from its link')
+    finally:
+        g.close()
+
+def case_downloads(base):
+    """A link to a type the window can't show saves the file in --downloads DIR and shows where;
+    one with Content-Disposition: attachment is saved under its filename* (made safe: no path
+    separators), and the same file again gets a numbered name."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    g = Gui(base + '/downloads.html', ['--engine', ENGINE, '--downloads', d])
+    try:
+        c = g.connect()
+        c.pointer(20, BAR + 30, 1); c.pointer(20, BAR + 30, 0)
+        update(c, 'downloaded')
+        got = open(os.path.join(d, 'data.bin'), 'rb').read()
+        assert got == bytes(range(256)) * 4, 'data.bin was not saved byte for byte'
+        c.key(0xffe9, True); c.tap(0xff51); c.key(0xffe9, False)  # Alt+Left: back
+        update(c, 'back')
+        c.pointer(20, BAR + 80, 1); c.pointer(20, BAR + 80, 0)
+        update(c, 'report')
+        names = sorted(os.listdir(d))
+        assert names == ['data.bin', 'r\u00e9port .._2026.csv'], f'the folder has {names}'
+        c.key(0xffe9, True); c.tap(0xff51); c.key(0xffe9, False)
+        update(c, 'back again')
+        c.pointer(20, BAR + 80, 1); c.pointer(20, BAR + 80, 0)
+        update(c, 'report again')
+        names = sorted(os.listdir(d))
+        assert 'r\u00e9port .._2026 (1).csv' in names, f'the second copy is not numbered: {names}'
     finally:
         g.close()
 

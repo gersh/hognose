@@ -1,0 +1,218 @@
+//! Downloads: a response with `Content-Disposition: attachment`, or of a type the window can't
+//! show (not HTML, XML, text or an image it decodes), is saved in the `--downloads DIR` folder
+//! instead of shown, and a page says where (or why it wasn't). The file's name comes from the
+//! header's `filename*` (UTF-8, percent-encoded) or `filename`, else the URL's last path segment,
+//! made safe: no `/`, `\` or control characters, no leading dot, at most 200 bytes, `download` if
+//! nothing is left; and ` (1)`, ` (2)`… before its extension if the name is taken.
+
+use web::url::{Url, serialize};
+
+/// The longest name kept (bytes), and how many numbered names are tried.
+const NAME: usize = 200;
+const TRIES: usize = 100;
+
+#[total]
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+/// `s` lowercased, without leading spaces.
+#[total]
+fn folded(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        if out.len() == 0 && (c == b' ' || c == b'\t') {
+            continue;
+        }
+        out.push(lower(c));
+    }
+    out
+}
+
+/// Whether a response is a download: its disposition says `attachment`, or its type is one the
+/// window doesn't show. No type is shown (as HTML, sniffed).
+#[total]
+pub fn is_download(content_type: &Option<Vec<u8>>, disposition: &[u8]) -> bool {
+    if folded(disposition).starts_with(b"attachment") {
+        return true;
+    }
+    let Some(ct) = content_type else {
+        return false
+    };
+    let t = folded(ct.as_slice());
+    let shown: [&[u8]; 9] = [b"text/", b"image/png", b"image/gif", b"image/jpeg", b"image/svg+xml", b"application/xhtml+xml", b"application/xml", b"application/json", b"image/jpg"];
+    for s in shown {
+        if t.starts_with(s) {
+            return false;
+        }
+    }
+    t.len() > 0
+}
+
+#[total]
+fn hex(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `s` with its `%XX` escapes decoded.
+#[total]
+fn unescape(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let c = s[i];
+        if c == b'%' {
+            let h = match s.get(i + 1) {
+                Some(c) => hex(*c),
+                None => None,
+            };
+            let l = match s.get(i + 2) {
+                Some(c) => hex(*c),
+                None => None,
+            };
+            if let (Some(h), Some(l)) = (h, l) {
+                out.push(((h & 15) * 16) | (l & 15));
+                i += 3;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// The value of parameter `name` (lowercase) in a `Content-Disposition`, unquoted.
+#[total]
+fn parameter(disposition: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    for part in disposition.split(|c| *c == b';') {
+        let mut kv = part.splitn(2, |c| *c == b'=');
+        let k = folded(kv.next().unwrap_or(&[]));
+        let k: Vec<u8> = k.into_iter().filter(|c| *c != b' ' && *c != b'\t').collect();
+        if k.as_slice() != name {
+            continue;
+        }
+        let v = kv.next().unwrap_or(&[]);
+        let v: Vec<u8> = v.iter().copied().skip_while(|c| *c == b' ').collect();
+        let v = if v.len() >= 2 && v[0] == b'"' && v[v.len() - 1] == b'"' { v[1..v.len() - 1].to_vec() } else { v };
+        return Some(v);
+    }
+    None
+}
+
+/// A name made safe for a file in the downloads folder: path separators, control characters
+/// and quotes become `_`, leading dots and spaces go, at most `NAME` bytes (cut at a
+/// character's start), and `download` if nothing is left.
+#[total]
+pub fn safe_name(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        if out.len() >= NAME && c & 0xc0 != 0x80 {
+            break;
+        }
+        if out.len() == 0 && (c == b'.' || c == b' ') {
+            continue;
+        }
+        let bad = c < 0x20 || c == 0x7f || c == b'/' || c == b'\\' || c == b'"' || c == b':' || c == b'*' || c == b'?' || c == b'<' || c == b'>' || c == b'|';
+        out.push(if bad { b'_' } else { c });
+    }
+    if out.len() == 0 {
+        out = b"download".to_vec();
+    }
+    out
+}
+
+/// The file's name for a download from `url` with disposition `disposition`.
+#[partial]
+#[unconfined]
+pub fn file_name(disposition: &[u8], url: &Url) -> Vec<u8> {
+    if let Some(v) = parameter(disposition, b"filename*") {
+        // RFC 8187: charset'language'value.
+        let mut parts = v.splitn(3, |c| *c == b'\'');
+        let charset = folded(parts.next().unwrap_or(&[]));
+        let _ = parts.next();
+        if let Some(value) = parts.next() {
+            if charset.as_slice() == b"utf-8" {
+                return safe_name(unescape(value).as_slice());
+            }
+        }
+    }
+    if let Some(v) = parameter(disposition, b"filename") {
+        if v.len() > 0 {
+            return safe_name(v.as_slice());
+        }
+    }
+    let whole = serialize(url, false);
+    let path = whole.split(|c| *c == b'?' || *c == b'#').next().unwrap_or(&[]);
+    let last = path.rsplit(|c| *c == b'/').next().unwrap_or(&[]);
+    safe_name(unescape(last).as_slice())
+}
+
+/// `name` numbered `k`: ` (k)` before its extension.
+#[total]
+pub fn numbered(name: &[u8], k: usize) -> Vec<u8> {
+    let dot = name.iter().rposition(|c| *c == b'.').filter(|d| *d > 0);
+    let (stem, ext) = match dot {
+        Some(d) => (&name[..d], &name[d..]),
+        None => (name, &name[name.len()..]),
+    };
+    let mut out = stem.to_vec();
+    out.extend_from_slice(format!(" ({})", k).as_bytes());
+    out.extend_from_slice(ext);
+    out
+}
+
+/// Saves `body` in folder `dir` as `name`, or a numbered name if that is taken. The path it was
+/// saved at, or why it wasn't.
+#[partial]
+#[unconfined]
+pub fn save(dir: &[u8], name: &[u8], body: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    let _ = std::fs::create_dir_all(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(dir)));
+    for k in 0..TRIES {
+        let n = if k == 0 { name.to_vec() } else { numbered(name, k) };
+        let mut path = dir.to_vec();
+        if path.last() != Some(&b'/') {
+            path.push(b'/');
+        }
+        path.extend_from_slice(n.as_slice());
+        let p = std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path.as_slice()));
+        if p.exists() {
+            continue;
+        }
+        return match std::fs::write(p, body) {
+            Ok(()) => Ok(path),
+            Err(_) => Err(b"the file couldn't be written".to_vec()),
+        };
+    }
+    Err(b"every name for it is taken".to_vec())
+}
+
+/// The page that says what became of a download.
+#[partial]
+#[unconfined]
+pub fn page(url: &Url, size: usize, saved: &Result<Vec<u8>, Vec<u8>>) -> Vec<u8> {
+    let mut html = b"<!DOCTYPE html><title>Download</title><body style='font-family: DejaVu Sans; padding: 40px'>".to_vec();
+    match saved {
+        Ok(path) => {
+            html.extend_from_slice(b"<h2>Downloaded</h2><p id=path>");
+            loader::escape(&mut html, path.as_slice());
+            html.extend_from_slice(format!("</p><p style='color: #5f6368'>{} bytes, from ", size).as_bytes());
+        }
+        Err(why) => {
+            html.extend_from_slice(b"<h2>Not downloaded</h2><p>");
+            loader::escape(&mut html, why.as_slice());
+            html.extend_from_slice(b"</p><p style='color: #5f6368'>From ");
+        }
+    }
+    loader::escape(&mut html, serialize(url, false).as_slice());
+    html.extend_from_slice(b"</p>");
+    html
+}
