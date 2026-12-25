@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Bookmarks** in the window: Ctrl+D, a star for a bookmarked page, Ctrl+Shift+O (or
+  `about:bookmarks`) for the list, kept in `--bookmarks FILE`.
+
 - **Tabs** in the window: Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+1 to 9, a strip of tabs under the
   bar, and links opened in a tab behind with a middle click or Ctrl+click.
 

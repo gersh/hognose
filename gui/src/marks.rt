@@ -1,0 +1,177 @@
+//! Bookmarks: Ctrl+D (or Cmd+D) bookmarks the page shown, or takes its bookmark away if it has
+//! one, and a star in the address field shows that it is bookmarked. Ctrl+Shift+O (or the
+//! address `about:bookmarks`) shows them all as a page of links, newest first. They are kept in
+//! the file `--bookmarks FILE` names, a line each: the address, a tab, the title.
+
+use boxes::paint::Item;
+use crate::page::*;
+
+/// The page that lists them.
+pub const ADDRESS: &[u8] = b"about:bookmarks";
+/// The most bookmarks, and the longest title kept (bytes).
+pub const MOST: usize = 10_000;
+const TITLE: usize = 300;
+
+#[derive(Clone, Drop, PartialEq)]
+pub struct Bookmark {
+    pub url: Vec<u8>,
+    pub title: Vec<u8>,
+}
+
+/// `s` without tabs, line breaks or other control characters (spaces instead), at most `most`
+/// bytes (cut at a character's start).
+#[total]
+fn clean(s: &[u8], most: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        if out.len() >= most && c & 0xc0 != 0x80 {
+            break;
+        }
+        out.push(if c < 0x20 || c == 0x7f { b' ' } else { c });
+    }
+    out
+}
+
+/// The bookmarks in a file's text: a line each, the address, a tab, the title. Lines without an
+/// address are skipped.
+#[total]
+pub fn parse(text: &[u8]) -> Vec<Bookmark> {
+    let mut out: Vec<Bookmark> = Vec::new();
+    for line in text.split(|c| *c == b'\n') {
+        if out.len() >= MOST {
+            break;
+        }
+        let line = match line.last() {
+            Some(b'\r') => &line[..line.len() - 1],
+            _ => line,
+        };
+        let mut parts = line.splitn(2, |c| *c == b'\t');
+        let url = parts.next().unwrap_or(&[]);
+        let title = parts.next().unwrap_or(&[]);
+        if url.len() > 0 {
+            out.push(Bookmark { url: clean(url, 8192), title: clean(title, TITLE) });
+        }
+    }
+    out
+}
+
+/// The file's text for `marks`.
+#[total]
+pub fn serialize(marks: &[Bookmark]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for m in marks {
+        out.extend_from_slice(clean(m.url.as_slice(), 8192).as_slice());
+        out.push(b'\t');
+        out.extend_from_slice(clean(m.title.as_slice(), TITLE).as_slice());
+        out.push(b'\n');
+    }
+    out
+}
+
+/// `s` with `&`, `<`, `>` and `"` escaped, for HTML text and attribute values.
+#[total]
+fn escape(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        match c {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'"' => out.extend_from_slice(b"&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The page that lists `marks`, newest first: each a link with its title and its address.
+#[total]
+pub fn page(marks: &[Bookmark]) -> Vec<u8> {
+    let mut out: Vec<u8> = b"<!doctype html><title>Bookmarks</title><style>body{font-family:'DejaVu Sans';margin:16px}\
+a{display:block;font-size:16px;margin:0 0 2px}p{margin:0 0 12px;color:#5f6368;font-size:12px}</style><h1>Bookmarks</h1>".to_vec();
+    if marks.len() == 0 {
+        out.extend_from_slice(b"<p>None yet: Ctrl+D bookmarks the page you are on.</p>");
+    }
+    for m in marks.iter().rev() {
+        let title = if m.title.len() > 0 { escape(m.title.as_slice()) } else { escape(m.url.as_slice()) };
+        out.extend_from_slice(b"<a href=\"");
+        out.extend_from_slice(escape(m.url.as_slice()).as_slice());
+        out.extend_from_slice(b"\">");
+        out.extend_from_slice(title.as_slice());
+        out.extend_from_slice(b"</a><p>");
+        out.extend_from_slice(escape(m.url.as_slice()).as_slice());
+        out.extend_from_slice(b"</p>");
+    }
+    out
+}
+
+/// The page's address as bookmarked (none for an empty page or the bookmarks page).
+#[partial]
+#[unconfined]
+fn here(b: &Browser) -> Option<Vec<u8>> {
+    let u = b.page.url.as_ref()?;
+    let s = address_of(u, b.page.view);
+    if s.as_slice() == ADDRESS { None } else { Some(s) }
+}
+
+/// Whether the page shown is bookmarked.
+#[partial]
+#[unconfined]
+pub fn marked(b: &Browser) -> bool {
+    match here(b) {
+        Some(u) => b.bookmarks.iter().any(|m| m.url == u),
+        None => false,
+    }
+}
+
+/// Writes the bookmarks to their file, if there is one.
+#[partial]
+#[unconfined]
+fn keep(b: &Browser) {
+    if let Some(path) = &b.bookmark_file {
+        let text = serialize(b.bookmarks.as_slice());
+        if std::fs::write(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path.as_slice())), text.as_slice()).is_err() {
+            crate::complain(b"gui: can't write the bookmarks file");
+        }
+    }
+}
+
+/// Ctrl+D: bookmarks the page shown, or takes its bookmark away.
+#[partial]
+#[unconfined]
+pub fn toggle(b: &mut Browser) {
+    let Some(u) = here(b) else {
+        return
+    };
+    if b.bookmarks.iter().any(|m| m.url == u) {
+        b.bookmarks.retain(|m| m.url != u);
+    } else if b.bookmarks.len() < MOST {
+        let title = crate::tabs::title_of(&b.page, &b.bar);
+        b.bookmarks.push(Bookmark { url: u, title: clean(title.as_slice(), TITLE) });
+    }
+    keep(b);
+}
+
+/// Ctrl+Shift+O: the bookmarks page, as a page in the history.
+#[partial]
+#[unconfined]
+pub fn show(b: &mut Browser) {
+    if let Some(u) = web::url::parse(ADDRESS, None) {
+        go_view(b, u, None, &net::by_user(), true, false);
+    }
+}
+
+/// The star in the address field while the page is bookmarked, in window coordinates.
+#[partial]
+#[unconfined]
+pub fn star(b: &Browser) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    if b.bar.editing || !marked(b) {
+        return out;
+    }
+    let window = b.width.min(1 << 16) as i64;
+    let base = (shell::BAR as i64 - 11) * 64;
+    let x = if b.zoom != 100 && b.find.is_none() { window - 84 } else { window - 34 };
+    out.push(Item::Text { x: x.max(0) * 64, y: base, face: 0, size: 16 * 64, argb: 0xff1a_73e8, text: b"\xe2\x98\x85".to_vec(), italic: false });
+    out
+}

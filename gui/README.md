@@ -15,6 +15,7 @@ Then connect a VNC viewer to `127.0.0.1:5900`: on a Mac, Finder's Go, Connect to
 | `--fonts DIR` | the DejaVu fonts: `third_party/dejavu` or `/usr/share/fonts/truetype/dejavu` unless told |
 | `--engine FILE` / `--no-js` | the page engine for scripts (`HOGNOSE_ENGINE`, else `jsdom/engine/engine.wasm`), or none |
 | `--cookies FILE` | as `browse` has it: a file to keep cookies in |
+| `--bookmarks FILE` | a file to keep the bookmarks in (Ctrl+D), a line each: address, tab, title |
 | `HOGNOSE_VNC_PASSWORD` | a password, with VNC Authentication (macOS's Screen Sharing asks for one) |
 
 One client is served at a time; the window and its pages outlive a client, so the next one sees
@@ -32,6 +33,10 @@ the page the last one left.
   into the field.
 - **Scrolling:** the wheel, Up and Down, Page Up and Page Down, Space and Shift+Space, Home and
   End. A `#fragment` link scrolls to its element without fetching the page again.
+- **Bookmarks:** Ctrl+D bookmarks the page (a blue star shows in the address field), and again
+  takes the bookmark away. Ctrl+Shift+O, or the address `about:bookmarks`, shows them all as a
+  page of links, newest first. `--bookmarks FILE` keeps them between runs, a line each: the
+  address, a tab, the title (the installers keep them in `/root/hognose-bookmarks.txt`).
 - **Tabs:** Ctrl+T opens a tab with its address field ready; Ctrl+W closes one; Ctrl+Tab and
   Ctrl+Shift+Tab (or Ctrl+Page Down and Page Up) go to the next and the one before, Ctrl+1 to
   Ctrl+8 to that tab and Ctrl+9 to the last. A middle click (or a Ctrl+click) on a link opens it

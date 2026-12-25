@@ -90,6 +90,7 @@ document.getElementById('box').style.background = c; };</script>""",
         + "<div id=b style='height:50px; margin:20px; padding:10px; border:5px solid #000000; background:#0000ff'></div>",
     '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
     '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
+    '/titled.html': "<title>A  titled\tpage</title>" + STYLE + block('#00aa00'),
     '/find.html': STYLE + block('#ff0000', 300) + "<p style='font-size:40px; margin:0'>a needle here</p>"
         + block('#ffffff', 1200) + "<p style='font-size:40px; margin:0'>Needle again</p>" + block('#ffffff', 600),
 }
@@ -777,6 +778,50 @@ def case_tabs(base):
         ctrl(c, 'w')
         update(c, 'closed again')
         expect(c, 100, BAR + 10, BLUE, 'one tab left, no strip')
+    finally:
+        g.close()
+
+def case_bookmarks(base):
+    """Ctrl+D bookmarks the page (its address and title go to the --bookmarks file), and again
+    takes it away; Ctrl+Shift+O shows the bookmarks as links, which go where they say; the file
+    is read back by the next run."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, 'bookmarks.txt')
+    g = Gui(base + '/titled.html', ['--engine', ENGINE, '--bookmarks', path])
+    try:
+        c = g.connect()
+        ctrl(c, 'd')
+        update(c, 'bookmarked')
+        want = base + '/titled.html\tA titled page\n'
+        got = open(path).read()
+        assert got == want, f'the file has {got!r}'
+        ctrl(c, 'd')
+        update(c, 'unbookmarked')
+        got = open(path).read()
+        assert got == '', f'after a second Ctrl+D the file has {got!r}'
+        ctrl(c, 'd')
+        update(c, 'bookmarked again')
+        ctrl(c, 'o', shift=True)
+        update(c, 'the bookmarks page')
+        expect(c, 30, BAR + 20, WHITE, 'the bookmarks page, not the green page')
+    finally:
+        g.close()
+    g = Gui(None, ['--engine', ENGINE, '--bookmarks', path])
+    try:
+        c = g.connect()
+        ctrl(c, 'o', shift=True)
+        update(c, 'the bookmarks page, read back')
+        # The first link, below the heading: "A titled page".
+        found = None
+        for y in range(BAR + 40, BAR + 140):
+            if any(near(at(c, x, y), 0x0000ee, 60) for x in range(16, 120)):
+                found = y
+                break
+        assert found, 'no link on the bookmarks page'
+        c.pointer(30, found + 3, 1); c.pointer(30, found + 3, 0)
+        update(c, 'followed')
+        expect(c, 100, BAR + 10, GREEN, 'the bookmarked page, from its link')
     finally:
         g.close()
 
