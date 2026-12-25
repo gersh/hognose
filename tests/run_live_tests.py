@@ -24,6 +24,19 @@ document.getElementById('reset').addEventListener('click', () => { n = 0; docume
 document.getElementById('stay').addEventListener('click', (e) => { e.preventDefault(); document.title = 'Stayed'; });
 </script>""",
     "/other.html": b"<title>Other</title><p>The other page.",
+    # Style sheets the scripts add after the page is laid out: a <style> element, and a
+    # shadow tree's own sheet.
+    "/style.html": b"""<title>Style</title><p><button id=go>Go</button> <span id=gone>VISIBLE-BEFORE</span>
+<div id=host><b>light</b></div>
+<script>
+go.onclick = () => {
+  const s = document.createElement('style');
+  s.textContent = '#gone { display: none }';
+  document.head.appendChild(s);
+  const r = document.getElementById('host').attachShadow({mode: 'open'});
+  r.innerHTML = '<style>.hide { display: none }</style><i class=hide>SHADOW-HIDDEN</i><i>shadow shown</i><slot></slot>';
+};
+</script>""",
     # Images for scripts: the page's own, another origin's (localhost, which taints the canvas),
     # and another origin's that CORS allows (with crossOrigin), drawn and read back.
     "/images.html": b"""<title>Images</title><p><button id=go>Go</button><p id=out>-</p>
@@ -297,6 +310,9 @@ def cases():
             lambda o: "Count: 0 [More][1] reset[2]" in o and "Count: 2" in screens(o)[2]),
         ("an element with a click listener is numbered", "/counter.html", ["1", "2", "q"],
             lambda o: "Count: 1" in screens(o)[1] and "Count: 0" in screens(o)[2]),
+        ("a style sheet a script adds later applies, a shadow tree's too", "/style.html", ["1", "q"],
+            lambda o: "VISIBLE-BEFORE" in screens(o)[0] and "VISIBLE-BEFORE" not in screens(o)[1]
+                and "shadow shown" in screens(o)[1] and "light" in screens(o)[1] and "SHADOW-HIDDEN" not in screens(o)[1]),
         ("a cancelled link stays, and the handler ran", "/counter.html", ["3", "q"],
             lambda o: statuses(o)[1][0] == "Stayed" and "loading" not in o),
         ("a link the scripts don't cancel is followed", "/counter.html", ["4", "u", "q"],

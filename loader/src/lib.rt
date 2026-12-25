@@ -139,6 +139,15 @@ pub fn parse_fetched(fetched: &Fetched) -> Parsed {
 #[partial]
 #[unconfined]
 pub fn sheets_of(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher) -> Vec<Vec<u8>> {
+    let mut fetched: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    sheets_with(dom, root, base, f, &mut fetched)
+}
+
+/// `sheets_of`, a linked sheet fetched only if `fetched` (resolved URL, text if it came) does
+/// not have it, and added to it if it is fetched.
+#[partial]
+#[unconfined]
+pub fn sheets_with(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher, fetched: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Vec<Vec<u8>> {
     let mut sheets: Vec<Vec<u8>> = Vec::new();
     let mut fetches: usize = 0;
     policy::adopt_meta(dom, f);
@@ -150,13 +159,33 @@ pub fn sheets_of(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher) -> Vec<Vec
                 }
             }
             Sheet::Link(href, media) => {
-                let allowed = match web::url::parse(href.as_slice(), Some(base)) {
-                    Some(u) => policy::permitted(f, csp::STYLE, &u, base),
-                    None => false,
+                let (allowed, key) = match web::url::parse(href.as_slice(), Some(base)) {
+                    Some(u) => (policy::permitted(f, csp::STYLE, &u, base), web::url::serialize(&u, false)),
+                    None => (false, Vec::new()),
                 };
-                if fetches < MAX_SHEETS && allowed {
-                    fetches += 1;
-                    if let Some(sheet) = fetch_sheet(href.as_slice(), base, f) {
+                let mut known: Option<Option<Vec<u8>>> = None;
+                for (k, text) in fetched.as_slice() {
+                    if *k == key {
+                        known = Some(text.clone());
+                    }
+                }
+                let got = match known {
+                    Some(text) => text,
+                    None => {
+                        if fetches < MAX_SHEETS && allowed {
+                            fetches += 1;
+                            let text = fetch_sheet(href.as_slice(), base, f);
+                            if fetched.len() < MAX_SHEETS {
+                                fetched.push((key, text.clone()));
+                            }
+                            text
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if allowed {
+                    if let Some(sheet) = got {
                         let m = match media {
                             Some(m) => Some(m.as_slice()),
                             None => None,
@@ -486,10 +515,34 @@ pub struct Doc {
     pub session: jsdom::Session,
     pub root: usize,
     pub sheets: Vec<Vec<u8>>,
+    /// The linked style sheets fetched for the page (`sheets_with`), so that reading the sheets
+    /// again after the scripts change them (`refresh_sheets`) fetches only new ones.
+    pub fetched_sheets: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub pictures: Pictures,
     pub url: Url,
     pub status: u16,
     pub started: Option<std::time::Instant>,
+}
+
+/// Reads the page's style sheets again, as its scripts have left the document (a `<style>` added
+/// or changed, a shadow tree's sheet, a new `<link>`); says whether they changed.
+#[partial]
+#[unconfined]
+pub fn refresh_sheets(doc: &mut Doc, f: &mut Fetcher) -> bool {
+    let base = base_url(jsdom::view(&doc.session.page), &doc.url);
+    let sheets = sheets_with(jsdom::view(&doc.session.page), doc.root, &base, f, &mut doc.fetched_sheets);
+    let mut same = sheets.len() == doc.sheets.len();
+    let mut i: usize = 0;
+    while same && i < sheets.len() && i < doc.sheets.len() {
+        if sheets[i] != doc.sheets[i] {
+            same = false;
+        }
+        i += 1;
+    }
+    if !same {
+        doc.sheets = sheets;
+    }
+    !same
 }
 
 /// Milliseconds since the page started.
@@ -746,12 +799,12 @@ pub fn open(fetched: &Fetched, parsed: Parsed, f: &mut Fetcher, engine: &[u8], i
     page.csp = f.policy.clone();
     page.cookie_context = Some(cookie::context(&fetched.url, false, true, true, net::now_seconds()));
     let session = jsdom::open_from(engine, f.snapshot.as_slice(), page, address.as_slice(), sources, now_ns());
-    let mut doc = Doc { session, root, sheets: Vec::new(), pictures: no_pictures(), url: fetched.url.clone(), status: fetched.status, started: std::time::Instant::try_now().ok() };
+    let mut doc = Doc { session, root, sheets: Vec::new(), fetched_sheets: Vec::new(), pictures: no_pictures(), url: fetched.url.clone(), status: fetched.status, started: std::time::Instant::try_now().ok() };
     settle(&mut doc, f, 0, SCRIPT_FUEL);
     serve(&mut doc, f);
     let _ = jsdom::take_output(&mut doc.session);
     let base = base_url(jsdom::view(&doc.session.page), &fetched.url);
-    doc.sheets = sheets_of(jsdom::view(&doc.session.page), root, &base, f);
+    doc.sheets = sheets_with(jsdom::view(&doc.session.page), root, &base, f, &mut doc.fetched_sheets);
     if images {
         let sources = image_sources(jsdom::view(&doc.session.page), root, &base);
         fetch_pictures(sources.as_slice(), &base, f, &mut doc.pictures);

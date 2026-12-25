@@ -289,9 +289,8 @@ blocks are rewritten too. The document's own rules don't reach elements with a s
 (`css::cascade::in_shadow`), though inherited values still flow down from the host. What is not
 right yet: only a selector's subject is scoped, so `.a p` in a shadow tree also matches when `.a`
 is outside it; `::part` and `:host-context` across several levels are not supported; shadow
-sheets are read with the page's other sheets when the page is first laid out, so a `<style>`
-changed after that is not seen until the page is loaded again; and the inspector shows the marks
-as attributes.
+and the inspector shows the marks as attributes. The browsers read the sheets again each time
+they lay a live page out (`loader::refresh_sheets`), so a sheet added or changed later applies.
 
 **Messaging, files and text.** `engine/messaging.js` has `window.postMessage` (a task firing a
 trusted `message` at the window, dropped unless the target origin is `*`, `/` or the page's) and

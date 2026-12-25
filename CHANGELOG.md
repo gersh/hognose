@@ -15,6 +15,11 @@ new; the README has what is verified and how it is tested.
   are scoped (`:host`, `:host()`, `::slotted()`), and the page's own rules don't reach inside
   them.
 
+- **Style sheets scripts add later apply.** A `<style>` or `<link>` a script adds or changes
+  after the page is first laid out (CSS-in-JS libraries do this), and a shadow tree's sheet, are
+  read when the page is laid out again. They were read only once, at load. Linked sheets are
+  fetched once per page.
+
 - **Fixed:** in the text browser, text directly inside an element with `display: table` (one that
   is not a `<table>`) was not shown.
 
