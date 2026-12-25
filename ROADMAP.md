@@ -233,8 +233,8 @@ in the window, with the number and size of canvases proved bounded. Text is draw
 browser's fonts, and gradients (linear, radial, conic) are painted. Each of twenty drawings is
 at least 99% of Chromium's pixels (`jsdom/README.md`). Images load for scripts (`new Image()`,
 `<img>` events), and are drawn with `drawImage` and patterns. Another origin's image taints a
-canvas, and a tainted canvas's pixels are proved never to be read back. Clipping works. Each of
-35 drawings is at least 99% of Chromium's pixels.
+canvas, and a tainted canvas's pixels are proved never to be read back. Clipping, dashes and
+miter joins work. Each of 41 drawings is at least 99% of Chromium's pixels.
 
 ### R5. A real window and the everyday features
 

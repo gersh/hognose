@@ -287,14 +287,21 @@ clips intersect. Every fill, stroke, text, image and `clearRect` is then weighed
 `save` keeps the list of clip paths, and `restore` makes the host's mask again from the paths it
 brings back.
 
-`tests/run_canvas_tests.py` draws 35 cases in Chromium (given the same DejaVu files and the same
+**Strokes.** A stroke is a rectangle along each segment, plus its joins and caps. A round join
+or cap is a disc. A miter join is the corner past the outer edges, or a bevel past
+`miterLimit`. `setLineDash` and `lineDashOffset` cut the path into dashes first, scaled with
+the transform, and each dash gets its caps.
+
+`tests/run_canvas_tests.py` draws 41 cases in Chromium (given the same DejaVu files and the same
 picture) and compares every channel. Each case is at least 99% the same within 32 of 255. The
 cases are faces, kerning, alignment, baselines, colour, strokes, rotation, scaling, `maxWidth`,
 accents and Greek, eight gradients, and eleven `drawImage` and pattern drawings: at size, at
 fractional positions, scaled up (smoothed or not) and down, rotated, part of the picture,
 flipped, at half alpha, patterns of each repetition with a transform, and a canvas drawn on
 another. There are also four clips: a circle, two intersected and then restored, a rotated
-rectangle over an image and text, and `clearRect` in a clip. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
+rectangle over an image and text, and `clearRect` in a clip. Six strokes cover miter joins,
+bevel and round joins and a miter past its limit, square caps, dashes with offsets, dots from
+zero-length dashes, and dashes under a scale. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
 exactly.
 
 **Content Security Policy.** The page's policy (`Page::csp`, set by the loader from its headers
@@ -344,7 +351,7 @@ URL pushed is not shown as the page's address.
   takes canvases and images, not videos or `ImageBitmap`s. A pattern from a canvas reads that
   canvas when it is drawn with, not when it was made. Scaling down samples bilinearly with no
   mipmaps. `clip()` takes no fill rule (it is nonzero). There are no shadows,
-  no dashes and no composite operation but `source-over`, miter and bevel joins are drawn round,
+  no composite operation but `source-over`, a stroke under a skewing transform has one width,
   and `toDataURL` gives `data:,`. The text browser doesn't show canvases.
 - **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,
   `keypress`, `beforeinput`, `input` and `keyup`, and a click moves the focus; the pager types a

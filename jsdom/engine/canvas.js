@@ -425,6 +425,14 @@
       }
       if (out.length > head.length) dom(CANVAS, surface(this._canvas), b, 0, out.join(' '));
     }
+    // The stroke of subpaths (in device pixels) as polygons, in the line's width, caps, joins
+    // and dashes, all scaled by the transform.
+    _strokeOf(subs) {
+      const k = Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2]));
+      const dash = this._dash.reduce((a, b) => a + b, 0) > 0 ? this._dash.map((v) => v * k) : [];
+      return strokePolygons(dash.length ? dashed(subs, dash, this.lineDashOffset * k) : subs, this._width * k,
+        this.lineCap, this.lineJoin, this.miterLimit);
+    }
     _fillPolygons() { return this._paths.filter((s) => s.points.length >= 3).map((s) => s.points); }
     fill(a, b) {
       const path = a instanceof Path2D ? a : null;
@@ -433,7 +441,7 @@
     }
     stroke(a) {
       const subs = a instanceof Path2D ? a._subpaths(this) : this._paths;
-      this._send(1, this._color(this._stroke), strokePolygons(subs, this._width * Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2])), this.lineCap, this.lineJoin));
+      this._send(1, this._color(this._stroke), this._strokeOf(subs));
     }
     // The clip is where it was and where the path (or Path2D) covers, until `restore`.
     clip(a) {
@@ -455,7 +463,7 @@
     strokeRect(x, y, w, h) {
       if (!finite(x, y, w, h)) return;
       const p = this._box(x, y, w, h);
-      this._send(1, this._color(this._stroke), strokePolygons([{ points: p, closed: true }], this._width * Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2])), this.lineCap, this.lineJoin));
+      this._send(1, this._color(this._stroke), this._strokeOf([{ points: p, closed: true }]));
     }
     setLineDash(v) { if (Array.isArray(v) && v.every((x) => Number.isFinite(x) && x >= 0)) this._dash = v.length % 2 ? [...v, ...v] : [...v]; }
     getLineDash() { return this._dash.slice(); }
@@ -531,7 +539,7 @@
     strokeText(text, x, y, maxWidth) {
       if (!finite(x, y)) return;
       const { subs } = this._textPaths(text, x, y, maxWidth);
-      this._send(1, this._color(this._stroke), strokePolygons(subs, this._width * Math.sqrt(Math.abs(this._m[0] * this._m[3] - this._m[1] * this._m[2])), this.lineCap, this.lineJoin));
+      this._send(1, this._color(this._stroke), this._strokeOf(subs));
     }
     measureText(text) {
       const l = this._layout(String(text).replace(/[\t\n\f\r]/g, ' '));
@@ -670,31 +678,90 @@
     for (let i = 0; i < n; i++) out.push([c[0] + r * Math.cos(2 * Math.PI * i / n), c[1] + r * Math.sin(2 * Math.PI * i / n)]);
     return out;
   };
-  // A stroke as polygons: a rectangle along each segment, and the joins (round, as a disc; a
-  // miter or bevel join is drawn as the round one would be, at most the line's width out).
-  const strokePolygons = (subs, width, cap, join) => {
+  // A stroke as polygons: a rectangle along each segment, and the joins and caps. A round join
+  // or cap is a disc. A miter join is the corner past the outer edges, if it is no longer than
+  // `miterLimit` half-widths, and else a bevel: the triangle between them. All are wound one way,
+  // so that the nonzero rule fills their union.
+  const strokePolygons = (subs, width, cap, join, miterLimit = 10) => {
     const h = width / 2;
     const out = [];
     for (const sub of subs) {
-      const pts = sub.points;
-      if (pts.length < 2) continue;
+      // Without repeated points, which have no direction.
+      const pts = sub.points.filter((p, i, a) => i === 0 || p[0] !== a[i - 1][0] || p[1] !== a[i - 1][1]);
+      if (sub.closed && pts.length > 1 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1]) pts.pop();
+      if (pts.length < 2) {
+        // A zero-length subpath: a dot for round or square caps.
+        if (pts.length === 1 && !sub.closed && cap === 'round') out.push(wound(disc(pts[0], h)));
+        else if (pts.length === 1 && !sub.closed && cap === 'square') { const [x, y] = pts[0]; out.push(wound([[x - h, y - h], [x + h, y - h], [x + h, y + h], [x - h, y + h]])); }
+        continue;
+      }
       const n = sub.closed ? pts.length : pts.length - 1;
+      const normal = (i) => {
+        const a = pts[i], b = pts[(i + 1) % pts.length];
+        const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+        return [-dy / len * h, dx / len * h, dx / len, dy / len];
+      };
       for (let i = 0; i < n; i++) {
         let a = pts[i], b = pts[(i + 1) % pts.length];
-        const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
-        if (!len) continue;
-        const nx = -dy / len * h, ny = dx / len * h;
+        const [nx, ny, ux, uy] = normal(i);
         if (!sub.closed && cap === 'square') {
-          if (i === 0) a = [a[0] - dx / len * h, a[1] - dy / len * h];
-          if (i === n - 1) b = [b[0] + dx / len * h, b[1] + dy / len * h];
+          if (i === 0) a = [a[0] - ux * h, a[1] - uy * h];
+          if (i === n - 1) b = [b[0] + ux * h, b[1] + uy * h];
         }
         out.push(wound([[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]]));
       }
-      if (h > 0.75) {
-        const joints = sub.closed ? pts : pts.slice(1, -1);
-        for (const p of joints) out.push(wound(disc(p, h)));
-        if (!sub.closed && cap === 'round') { out.push(wound(disc(pts[0], h))); out.push(wound(disc(pts[pts.length - 1], h))); }
+      // The joins: at every point of a closed subpath, else between its segments.
+      for (let j = sub.closed ? 0 : 1; j < (sub.closed ? pts.length : pts.length - 1); j++) {
+        const p = pts[j];
+        const [ax, ay, aux, auy] = normal((j - 1 + pts.length) % pts.length), [bx, by, bux, buy] = normal(j);
+        const cross = aux * buy - auy * bux;
+        if (join === 'round') { if (h > 0.25) out.push(wound(disc(p, h))); continue; }
+        if (Math.abs(cross) < 1e-9 && aux * bux + auy * buy > 0) continue;
+        // The outer side is away from the turn.
+        const s = cross > 0 ? -1 : 1;
+        const p1 = [p[0] + s * ax, p[1] + s * ay], p2 = [p[0] + s * bx, p[1] + s * by];
+        const cos = aux * bux + auy * buy;
+        const miter = 1 / Math.sqrt(Math.max(1e-12, (1 + cos) / 2));
+        if (join === 'miter' && miter <= miterLimit) {
+          // The corner: along the bisector of the two normals, `miter` half-widths out.
+          const mx = (s * ax + s * bx), my = (s * ay + s * by), ml = Math.hypot(mx, my);
+          const tip = ml > 0 ? [p[0] + mx / ml * h * miter, p[1] + my / ml * h * miter] : p1;
+          out.push(wound([p, p1, tip, p2]));
+        } else {
+          out.push(wound([p, p1, p2]));
+        }
       }
+      if (!sub.closed && cap === 'round') { out.push(wound(disc(pts[0], h))); out.push(wound(disc(pts[pts.length - 1], h))); }
+    }
+    return out;
+  };
+  // Subpaths cut into dashes: `dash` the lengths on and off (an even count), from `offset`.
+  const dashed = (subs, dash, offset) => {
+    const total = dash.reduce((a, b) => a + b, 0);
+    const out = [];
+    for (const sub of subs) {
+      const pts = sub.closed && sub.points.length > 1 ? [...sub.points, sub.points[0]] : sub.points;
+      // Where in the pattern the subpath starts.
+      let at = ((offset % total) + total) % total, k = 0;
+      while (at >= dash[k]) { at -= dash[k]; k = (k + 1) % dash.length; }
+      let left = dash[k] - at, on = k % 2 === 0, cur = on ? [pts[0]] : null;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        let a = pts[i];
+        const b = pts[i + 1];
+        let len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        while (len > left) {
+          const t = left / len;
+          const m = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+          if (on) { cur.push(m); out.push({ points: cur, closed: false }); cur = null; } else cur = [m];
+          on = !on;
+          len -= left; a = m;
+          k = (k + 1) % dash.length; left = dash[k];
+          if (out.length > 100000) return out;
+        }
+        left -= len;
+        if (on) cur.push(b);
+      }
+      if (on && cur && cur.length > 1) out.push({ points: cur, closed: false });
     }
     return out;
   };

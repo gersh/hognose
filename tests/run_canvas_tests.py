@@ -71,6 +71,19 @@ CASES = [
     ('clip, rotated, then image and text', "x.translate(120, 40); x.rotate(0.4); x.beginPath(); x.rect(-60, -25, 120, 50); x.clip();"
      " x.setTransform(1, 0, 0, 1, 0, 0); x.drawImage(IMG, 0, 0, 240, 80); x.font = 'bold 40px ' + F.sans; x.fillText('Clipped', 40, 55);"),
     ('clearRect in a clip', "x.fillStyle = 'black'; x.fillRect(0, 0, 240, 80); x.beginPath(); x.arc(60, 40, 30, 0, 7); x.clip(); x.clearRect(0, 0, 240, 80);"),
+    ('miter joins', "x.lineWidth = 10; x.beginPath(); x.moveTo(10, 70); x.lineTo(40, 10); x.lineTo(70, 70); x.lineTo(110, 30);"
+     " x.lineTo(150, 60); x.lineTo(230, 20); x.stroke();"),
+    ('a miter past its limit, bevel and round', "x.lineWidth = 12; x.miterLimit = 3; x.beginPath(); x.moveTo(10, 70); x.lineTo(30, 10);"
+     " x.lineTo(50, 70); x.stroke(); x.lineJoin = 'bevel'; x.beginPath(); x.moveTo(80, 70); x.lineTo(110, 15); x.lineTo(140, 70); x.stroke();"
+     " x.lineJoin = 'round'; x.beginPath(); x.moveTo(170, 70); x.lineTo(200, 15); x.lineTo(230, 70); x.stroke();"),
+    ('a closed miter path and square caps', "x.lineWidth = 8; x.strokeRect(20, 15, 80, 50); x.lineCap = 'square';"
+     " x.beginPath(); x.moveTo(130, 20); x.lineTo(220, 20); x.moveTo(130, 60); x.lineTo(200, 40); x.stroke();"),
+    ('dashes', "x.lineWidth = 3; x.setLineDash([12, 6]); x.beginPath(); x.moveTo(10, 15); x.lineTo(230, 15); x.stroke();"
+     " x.lineDashOffset = 5; x.setLineDash([4, 3, 10, 3]); x.beginPath(); x.moveTo(10, 35); x.lineTo(120, 75); x.lineTo(230, 35); x.stroke();"),
+    ('dashed circle, round caps', "x.lineWidth = 6; x.lineCap = 'round'; x.setLineDash([0, 12]); x.beginPath(); x.arc(60, 40, 30, 0, 2 * Math.PI); x.stroke();"
+     " x.lineCap = 'butt'; x.setLineDash([20, 8]); x.strokeRect(120, 10, 100, 60);"),
+    ('scaled dashes', "x.scale(2, 2); x.setLineDash([5, 5]); x.lineWidth = 2; x.beginPath(); x.moveTo(5, 10); x.lineTo(115, 10);"
+     " x.quadraticCurveTo(60, 60, 5, 30); x.stroke();"),
     ('gradient at half alpha, hard stops', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0.5, 'red');"
      " g.addColorStop(0.5, 'blue'); x.globalAlpha = 0.5; x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
 ]

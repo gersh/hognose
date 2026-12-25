@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Canvas strokes.** Miter and bevel joins (with `miterLimit`) are now drawn as such instead of
+  round. `setLineDash` and `lineDashOffset` work. Six stroke drawings each match Chromium.
+
 - **Canvas clipping.** `clip()` (of the path or a `Path2D`) limits every later drawing. Clips
   intersect, and `restore` brings back the one saved. Four clip drawings each match Chromium on
   at least 99% of pixel values.
