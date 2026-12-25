@@ -1,0 +1,225 @@
+//! Going through a proxy, as `https_proxy`, `http_proxy` and `no_proxy` say (curl's convention,
+//! either case): a connection to a host not excluded by `no_proxy` is made to the proxy, which is
+//! asked with `CONNECT host:port` for a tunnel to the host. TLS then runs through the tunnel as it
+//! would over a direct connection, so the certificate checks are the same. Only `http://` proxies
+//! without a user name are used. The parsing and matching here are proved total.
+
+
+/// A proxy: its host (an IPv6 address without brackets) and port.
+#[derive(Clone, Drop, PartialEq)]
+pub struct Proxy {
+    pub host: Vec<u8>,
+    pub port: u16,
+}
+
+#[total]
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+#[total]
+fn lowered(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        out.push(lower(c));
+    }
+    out
+}
+
+/// The decimal number `s`, if it is one below 65536.
+#[total]
+fn port_number(s: &[u8]) -> Option<u16> {
+    if s.len() == 0 || s.len() > 5 {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for &c in s {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add((c - b'0') as u32);
+    }
+    if n > 65535 { None } else { Some(n as u16) }
+}
+
+/// A proxy setting, `http://host[:port][/]` or `host[:port]` (port 80 if none): `None` for an
+/// empty setting, another scheme, a user name, or a bad port.
+#[total]
+pub fn parse(setting: &[u8]) -> Option<Proxy> {
+    let s = setting.trim_ascii();
+    let l = lowered(s);
+    let rest: &[u8] = if l.starts_with(b"http://") {
+        s.get(7..).unwrap_or(&[])
+    } else if l.windows(3).any(|w| w == b"://") {
+        return None;
+    } else {
+        s
+    };
+    let end = rest.iter().position(|c| *c == b'/').unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.len() == 0 || authority.contains(&b'@') {
+        return None;
+    }
+    // [v6]:port, or host:port, or host.
+    if authority[0] == b'[' {
+        let close = authority.iter().position(|c| *c == b']')?;
+        let host = authority.get(1..close).unwrap_or(&[]).to_vec();
+        let after = &authority[close + 1..];
+        let port = if after.len() == 0 {
+            80
+        } else if after[0] == b':' {
+            port_number(&after[1..])?
+        } else {
+            return None;
+        };
+        if host.len() == 0 {
+            return None;
+        }
+        return Some(Proxy { host: lowered(host.as_slice()), port });
+    }
+    let (host, port) = match authority.iter().rposition(|c| *c == b':') {
+        Some(k) => (&authority[..k], port_number(&authority[k + 1..])?),
+        None => (authority, 80),
+    };
+    if host.len() == 0 {
+        return None;
+    }
+    Some(Proxy { host: lowered(host), port })
+}
+
+/// The four bytes of a dotted IPv4 address.
+#[total]
+fn ipv4(s: &[u8]) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut k: usize = 0;
+    for part in s.split(|c| *c == b'.') {
+        if k >= 4 || part.len() == 0 || part.len() > 3 {
+            return None;
+        }
+        let mut n: u32 = 0;
+        for &c in part {
+            if c < b'0' || c > b'9' {
+                return None;
+            }
+            n = n.saturating_mul(10).saturating_add((c - b'0') as u32);
+        }
+        if n > 255 {
+            return None;
+        }
+        out[k] = n as u8;
+        k += 1;
+    }
+    if k == 4 { Some(out) } else { None }
+}
+
+/// Whether IPv4 address `a` is in `net`/`bits`.
+#[total]
+fn in_range(a: [u8; 4], net: [u8; 4], bits: u32) -> bool {
+    let x = u32::from_be_bytes(a);
+    let y = u32::from_be_bytes(net);
+    let b = bits.min(32);
+    if b == 0 {
+        return true;
+    }
+    let mask: u32 = if b >= 32 { u32::MAX } else { !(u32::MAX >> b) };
+    x & mask == y & mask
+}
+
+/// Whether `no_proxy` (a list split by commas or spaces) excludes `host`: `*` excludes every
+/// host; an entry excludes the host it names and, as a domain, the hosts under it (a leading `.`
+/// or `*.` is the same); an IPv4 range `a.b.c.d/n` excludes the addresses in it. Ports in entries
+/// are ignored; case is not significant.
+#[total]
+pub fn excluded(no_proxy: &[u8], host: &[u8]) -> bool {
+    let h = lowered(host);
+    let h = if h.len() >= 2 && h[0] == b'[' && h[h.len() - 1] == b']' { h[1..h.len() - 1].to_vec() } else { h };
+    let address = ipv4(h.as_slice());
+    for raw in no_proxy.split(|c| *c == b',' || *c == b' ' || *c == b'\t') {
+        let e = lowered(raw.trim_ascii());
+        if e.len() == 0 {
+            continue;
+        }
+        if e.as_slice() == b"*" {
+            return true;
+        }
+        if let Some(slash) = e.iter().position(|c| *c == b'/') {
+            if let (Some(a), Some(net), Some(bits)) = (address, ipv4(&e[..slash]), port_number(&e[slash + 1..])) {
+                if bits <= 32 && in_range(a, net, bits as u32) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        let name: &[u8] = if e.starts_with(b"*.") {
+            &e[2..]
+        } else if e.starts_with(b".") {
+            &e[1..]
+        } else {
+            e.as_slice()
+        };
+        // An entry with a port (not an IPv6 address): the port is ignored.
+        let name: &[u8] = match name.iter().rposition(|c| *c == b':') {
+            Some(k) if !name[..k].contains(&b':') && port_number(&name[k + 1..]).is_some() => &name[..k],
+            _ => name,
+        };
+        if name.len() == 0 {
+            continue;
+        }
+        if h.as_slice() == name {
+            return true;
+        }
+        if h.len() > name.len() && h.ends_with(name) && h[h.len() - name.len() - 1] == b'.' {
+            return true;
+        }
+    }
+    false
+}
+
+/// The `CONNECT` request for a tunnel to `host:port` (an IPv6 address in brackets).
+#[total]
+pub fn connect_request(host: &[u8], port: u16) -> Vec<u8> {
+    let mut target: Vec<u8> = Vec::new();
+    let v6 = host.contains(&b':');
+    if v6 {
+        target.push(b'[');
+    }
+    target.extend_from_slice(host);
+    if v6 {
+        target.push(b']');
+    }
+    target.push(b':');
+    target.extend_from_slice(format!("{}", port).as_bytes());
+    let mut out = b"CONNECT ".to_vec();
+    out.extend_from_slice(target.as_slice());
+    out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    out.extend_from_slice(target.as_slice());
+    out.extend_from_slice(b"\r\n\r\n");
+    out
+}
+
+/// What the proxy said to `CONNECT`, from the bytes it sent so far: `None` while its head has
+/// not ended (a blank line), else whether it opened the tunnel (a 2xx status) and the status.
+#[total]
+pub fn connect_answer(got: &[u8]) -> Option<(bool, u16)> {
+    let end = got.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = &got[..end];
+    let line_end = head.iter().position(|c| *c == b'\r').unwrap_or(head.len());
+    let line = &head[..line_end];
+    if !line.starts_with(b"HTTP/1.") {
+        return Some((false, 0));
+    }
+    // `HTTP/1.x`, a space, three digits.
+    let Some(space) = line.iter().position(|c| *c == b' ') else {
+        return Some((false, 0))
+    };
+    let code = line.get(space.saturating_add(1)..space.saturating_add(4)).unwrap_or(&[]);
+    let after = line.get(space.saturating_add(4)).copied();
+    if code.len() != 3 || (after.is_some() && after != Some(b' ')) {
+        return Some((false, 0));
+    }
+    let status = match port_number(code) {
+        Some(n) => n,
+        None => return Some((false, 0)),
+    };
+    Some((status >= 200 && status < 300, status))
+}

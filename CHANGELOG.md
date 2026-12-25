@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Proxies**: `https_proxy`, `http_proxy` and `no_proxy` are followed, with a `CONNECT`
+  tunnel through which TLS still runs end to end (7 new cases in `run_net_tests.py`). Through
+  this setup's own proxy, Wikipedia's HTML5 article loads in full.
+
 - **Pages drawn before their pictures**: the window shows a page once its HTML and style sheets
   are in, then adds its pictures when they come (`case_ahead`, with and without scripts).
 

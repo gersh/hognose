@@ -79,3 +79,18 @@ byte of the page has passed `Session::open`. The key comes from `getrandom`, as 
 
 `HOGNOSE_EXTRA_ROOTS`, if set, names a PEM file of more roots to trust (`pem.rt` reads it), for
 a network whose proxy inspects TLS, or for tests (`tests/run_tls_tests.py`).
+
+## Proxies
+
+`https_proxy` and `http_proxy` (or the same names in capitals) name a proxy, `http://host:port`,
+for `https:` and `http:` URLs. `no_proxy` lists the hosts that go direct: a name (and the names
+under it, with or without a leading `.` or `*.`), an IPv4 range like `10.0.0.0/8`, or `*` for
+all. A connection through a proxy asks it, with `CONNECT host:port`, for a tunnel to the host;
+TLS then runs inside the tunnel just as it would over a direct connection, so the proxy sees
+only encrypted bytes, unless it inspects TLS, which works only if its root is trusted
+(`HOGNOSE_EXTRA_ROOTS`). A plain `http:` request goes through a tunnel too, not as a
+proxy-form request. Proxies with a user name and password, and `https://` or SOCKS proxies, are
+not used: such a setting is ignored and the connection goes direct.
+
+`proxy.rt` parses the settings, matches `no_proxy`, and reads the proxy's answer, and is proved
+total. `run_net_tests.py` checks each case against a CONNECT proxy on loopback.

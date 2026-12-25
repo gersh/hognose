@@ -5,7 +5,7 @@ A second server keeps connections open, and counts them, for the tests of connec
 
 Usage: run_net_tests.py [BINARY] [-v]
 """
-import gzip, socket, subprocess, sys, threading, zlib
+import gzip, os, socket, subprocess, sys, threading, zlib
 
 def chunked(*parts, trailer=b""):
     out = b""
@@ -202,6 +202,88 @@ def keep_cases(binary, verbose):
                 print(f"    got  {got!r}\n    want {want!r}\n    stderr {p.stderr.decode(errors='replace').strip()!r}")
     return passed
 
+# The environment without proxy settings, so the cases above go direct whatever the machine's.
+PROXY_VARS = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY")
+CLEAN = {k: v for k, v in os.environ.items() if k not in PROXY_VARS}
+
+class Proxy:
+    """A CONNECT proxy on loopback: it logs each tunnel's target and pipes the bytes, or answers
+    every CONNECT with `refuse` (a status line) if that is set."""
+    def __init__(self, refuse=None):
+        self.refuse, self.log = refuse, []
+        self.s = socket.socket()
+        self.s.bind(("127.0.0.1", 0))
+        self.s.listen(16)
+        self.port = self.s.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+    def serve(self):
+        while True:
+            c, _ = self.s.accept()
+            threading.Thread(target=self.tunnel, args=(c,), daemon=True).start()
+    def tunnel(self, c):
+        head = b""
+        while b"\r\n\r\n" not in head:
+            b = c.recv(1)
+            if not b:
+                return
+            head += b
+        line = head.split(b"\r\n")[0].split()
+        self.log.append(line[1].decode())
+        if self.refuse or line[0] != b"CONNECT":
+            c.sendall(b"HTTP/1.1 " + (self.refuse or b"405 No") + b"\r\nContent-Length: 0\r\n\r\n")
+            c.close()
+            return
+        host, port = line[1].decode().rsplit(":", 1)
+        u = socket.create_connection((host, int(port)))
+        c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        def pipe(a, b):
+            try:
+                while True:
+                    d = a.recv(65536)
+                    if not d:
+                        break
+                    b.sendall(d)
+            except OSError:
+                pass
+            for x in (a, b):
+                try:
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+        pipe(u, c)
+
+def proxy_cases(binary, verbose):
+    """Through a proxy: `http_proxy` sends the request through a CONNECT tunnel; `no_proxy`
+    (an exact host, a range, `*`) goes direct; a proxy's refusal is reported with its status;
+    `https_proxy` alone leaves `http:` direct."""
+    url = f"http://127.0.0.1:{PORT}/plain"
+    good, bad = Proxy(), Proxy(refuse=b"403 Forbidden")
+    cases = [
+        ("through the proxy", {"http_proxy": f"http://127.0.0.1:{good.port}"}, good, [f"127.0.0.1:{PORT}"], 0, "Hello, world."),
+        ("upper-case name, no scheme", {"HTTP_PROXY": f"127.0.0.1:{good.port}/"}, good, [f"127.0.0.1:{PORT}"], 0, "Hello, world."),
+        ("no_proxy host", {"http_proxy": f"http://127.0.0.1:{good.port}", "no_proxy": "example.com, 127.0.0.1"}, good, [], 0, "Hello, world."),
+        ("no_proxy range", {"http_proxy": f"http://127.0.0.1:{good.port}", "NO_PROXY": "10.0.0.0/8,127.0.0.0/8"}, good, [], 0, "Hello, world."),
+        ("no_proxy star", {"http_proxy": f"http://127.0.0.1:{good.port}", "no_proxy": "*"}, good, [], 0, "Hello, world."),
+        ("https_proxy only", {"https_proxy": f"http://127.0.0.1:{good.port}"}, good, [], 0, "Hello, world."),
+        ("refused", {"http_proxy": f"http://127.0.0.1:{bad.port}"}, bad, [f"127.0.0.1:{PORT}"], 1, None),
+    ]
+    passed = 0
+    for name, extra, proxy, tunnels, status, want in cases:
+        proxy.log.clear()
+        p = subprocess.run([binary, "--width", "60", url], capture_output=True, timeout=30, env={**CLEAN, **extra})
+        got = p.stdout.decode("utf-8", "replace").strip("\n")
+        err = p.stderr.decode("utf-8", "replace")
+        ok = p.returncode == status and proxy.log == tunnels and (want is None or got == want)
+        if status and "proxy refused the connection (403)" not in err:
+            ok = False
+        passed += ok
+        if not ok or verbose:
+            print(f"{'ok  ' if ok else 'FAIL'} proxy: {name}: exit {p.returncode}, tunnels {proxy.log}")
+            if not ok:
+                print(f"    got {got!r} stderr {err.strip()!r}")
+    return passed, len(cases)
+
 def main():
     global PORT
     args = [a for a in sys.argv[1:] if a != "-v"]
@@ -216,7 +298,7 @@ def main():
     threading.Thread(target=serve, args=(listener,), daemon=True).start()
     passed = 0
     for path, status, want in CASES:
-        p = subprocess.run([binary, "--width", "60", f"http://127.0.0.1:{PORT}{path}"], capture_output=True, timeout=30)
+        p = subprocess.run([binary, "--width", "60", f"http://127.0.0.1:{PORT}{path}"], capture_output=True, timeout=30, env=CLEAN)
         got = p.stdout.decode("utf-8", "replace").strip("\n")
         ok = p.returncode == status and (want is None or got == want.format(port=PORT))
         passed += ok
@@ -225,7 +307,9 @@ def main():
             if not ok:
                 print(f"    got  {got!r}\n    want {want!r}\n    stderr {p.stderr.decode(errors='replace').strip()!r}")
     passed += keep_cases(binary, verbose)
-    total = len(CASES) + len(KEEP_CASES)
+    got, more = proxy_cases(binary, verbose)
+    passed += got
+    total = len(CASES) + len(KEEP_CASES) + more
     print(f"{passed}/{total} network tests passed")
     sys.exit(0 if passed == total else 1)
 

@@ -193,8 +193,9 @@ goes over TLS 1.3 in Rattle, checked against Mozilla's roots:
 bazel-bin/browse/browse https://news.ycombinator.com/
 ```
 
-On a network whose proxy inspects TLS, the proxy's CA has to be trusted too: set
-`HOGNOSE_EXTRA_ROOTS` to a PEM file of extra roots (both browsers read it).
+Both browsers go through the proxy that `https_proxy`, `http_proxy` and `no_proxy` name, as
+curl does (`net/README.md`). On a network whose proxy inspects TLS, the proxy's CA has to be
+trusted too: set `HOGNOSE_EXTRA_ROOTS` to a PEM file of extra roots.
 
 Scripts are off by default. With `--js` the browser runs a page's scripts in the sandboxed
 engine (checked in at `jsdom/engine/engine.wasm`), and then lays out the page as they leave it.
