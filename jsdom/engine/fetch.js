@@ -886,6 +886,11 @@
         setTimer(() => { if (over) return; over = true; response = make(200, d.type, s.url, d.bytes, 'OK'); resolve(response); }, 0, [], false);
         return;
       }
+      if (/^blob:/i.test(s.url) && s.method === 'GET' && blobOf(s.url)) {
+        const b = blobOf(s.url);
+        setTimer(() => { if (over) return; over = true; response = make(200, state(b).type, s.url, state(b).bytes.slice(), 'OK'); resolve(response); }, 0, [], false);
+        return;
+      }
       if (/^(about|blob|javascript):/i.test(s.url)) { over = true; reject(new TypeError('Failed to fetch')); return; }
       const send = (body) => {
         const type = s.headers.get('content-type') || '';

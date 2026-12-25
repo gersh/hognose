@@ -152,6 +152,66 @@ static JSValue js_doml(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     return arr;
 }
 
+/* Realms for workers: each a context of its own in the page's runtime, with its own built-ins and
+ * global object. The prelude makes the global a worker's (`workers.js`); objects pass between
+ * realms as values do between frames, and messages are copied by the prelude. */
+#define MAX_REALMS 64
+static JSContext *realms[MAX_REALMS];
+static JSValue realm_globals[MAX_REALMS];
+static int nrealms;
+
+/* __realm(): a new realm's global object, or null when there are too many. */
+static JSValue js_realm(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSContext *c;
+    if (nrealms >= MAX_REALMS)
+        return JS_NULL;
+    c = JS_NewContext(JS_GetRuntime(ctx));
+    if (!c)
+        return JS_NULL;
+    realms[nrealms] = c;
+    realm_globals[nrealms] = JS_GetGlobalObject(c);
+    return JS_DupValue(ctx, realm_globals[nrealms++]);
+}
+
+/* __evalIn(global, source, name): runs the script in the realm whose global object it is, and
+ * throws what it throws; for a script that doesn't parse, returns the SyntaxError instead. */
+static JSValue js_eval_in(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSContext *c = NULL;
+    const char *src, *name;
+    size_t n;
+    JSValue r;
+    int i;
+    if (argc < 3 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "__evalIn: no realm");
+    for (i = 0; i < nrealms; i++)
+        if (JS_VALUE_GET_PTR(realm_globals[i]) == JS_VALUE_GET_PTR(argv[0]))
+            c = realms[i];
+    if (!c)
+        return JS_ThrowTypeError(ctx, "__evalIn: no realm");
+    src = JS_ToCStringLen(ctx, &n, argv[1]);
+    if (!src)
+        return JS_EXCEPTION;
+    name = JS_ToCString(ctx, argv[2]);
+    if (!name) {
+        JS_FreeCString(ctx, src);
+        return JS_EXCEPTION;
+    }
+    r = JS_Eval(c, src, n, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    JS_FreeCString(ctx, src);
+    JS_FreeCString(ctx, name);
+    if (JS_IsException(r)) {
+        /* A script that doesn't parse: its error, not thrown (HTML tells it from one thrown). */
+        return JS_GetException(c);
+    }
+    r = JS_EvalFunction(c, r);
+    if (JS_IsException(r))
+        return JS_Throw(ctx, JS_GetException(c));
+    JS_FreeValue(c, r);
+    return JS_UNDEFINED;
+}
+
 /* __print(fd, string) */
 static void drain(JSRuntime *rt);
 /* __drain(): runs the queued promise jobs now (a microtask checkpoint, HTML "clean up after
@@ -329,6 +389,8 @@ int main(int argc, char **argv)
     JS_SetPropertyStr(ctx, g, "__doml", JS_NewCFunction(ctx, js_doml, "__doml", 6));
     JS_SetPropertyStr(ctx, g, "__print", JS_NewCFunction(ctx, js_print, "__print", 2));
     JS_SetPropertyStr(ctx, g, "__drain", JS_NewCFunction(ctx, js_drain, "__drain", 0));
+    JS_SetPropertyStr(ctx, g, "__realm", JS_NewCFunction(ctx, js_realm, "__realm", 0));
+    JS_SetPropertyStr(ctx, g, "__evalIn", JS_NewCFunction(ctx, js_eval_in, "__evalIn", 3));
     JS_FreeValue(ctx, g);
 
     fn = JS_ReadObject(ctx, qjsc_dom, qjsc_dom_size, JS_READ_OBJ_BYTECODE);

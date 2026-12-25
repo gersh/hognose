@@ -298,8 +298,8 @@ Messages are copied by the structured clone, and a port in the transfer list mov
 side with the messages waiting in it; `structuredClone` takes a transfer list too.
 `BroadcastChannel` sends a copy of each message to every other open channel of the same name in
 the page, a task each, in the order the channels were made; a channel closed before its task
-runs gets nothing. (A page is the only context of its origin there is, so channels never reach
-another tab, frame or worker.)
+runs gets nothing. Channels reach the page's workers too, which run in the same engine, but not
+another tab.
 `engine/filereader.js` reads a `Blob` as text, a data URL, an `ArrayBuffer` or a binary string,
 with `loadstart`, `progress`, `load` and `loadend` in their order and `abort()`. Text is decoded
 by the browser's decoders (`web::encoding`, through the `DECODE_BYTES` call), so `TextDecoder`
@@ -312,8 +312,27 @@ promise jobs it queued, as HTML's "clean up after running script" says.
 WPT, before and now: `webmessaging` 10 of 36 subtests, now 32 of 37; `FileAPI` (with
 `reading-data-section`, `FileReader` and `blob`) 271 of 415, now 359; `encoding` (the folder's
 own files) 304 of 4,898, now 4,086 of 4,562; `webmessaging/broadcastchannel` 0 of 56, now 22 of
-58. What is left there: workers, frames on other sites or detached, the multi-byte encodings,
-and `encodeInto`.
+58 (23 with workers). What is left there: shared and service workers, frames on other
+sites or detached, the multi-byte encodings, and `encodeInto`.
+
+**Workers.** `engine/workers.js` has dedicated workers. Each runs in a realm of its own: the
+engine makes a QuickJS context in the page's runtime (`__realm`, `__evalIn` in `engine.c`), with
+its own built-ins and global object, and the prelude makes that global the worker's scope:
+`postMessage`, `onmessage`, `close()`, timers, `importScripts`, `location`, `navigator`, and the
+APIs a worker has (`fetch`, `XMLHttpRequest`, `TextDecoder`, `Blob`, `FileReader`, channels and
+ports; no `document`). Messages are copied by the structured clone into the receiving realm, so
+an array the page sends is the worker's own `Array`; ports in the transfer list move. Messages
+sent before the script has run wait for it. An uncaught error goes to the worker's `onerror`,
+then, unless that cancels it, to an `ErrorEvent` at the `Worker` (an error inside the worker's
+own handler goes straight there); a script that doesn't parse, or fails to load, fires a plain
+`error` event. `terminate()` drops the worker's timers and messages. A worker's script comes
+from the page's origin or from a `blob:` or `data:` URL; `URL.createObjectURL` keeps a blob for
+its URL (`fetch` reads it too). What is not real: the worker runs on the page's event loop,
+between the page's tasks, not on a thread of its own, so a busy worker holds the page up; its
+APIs are the page's (their objects come from the page's realm); `importScripts` takes `blob:` and
+`data:` URLs only; and there are no module, shared or service workers. WPT `workers` and
+`webmessaging/broadcastchannel` (their folders, without `modules`): 23 of 396 subtests before,
+**150 of 414** now; most of the rest need `SharedWorker`, frames, modules or a second host.
 
 **XMLHttpRequest.** `engine/xhr.js` follows the XMLHttpRequest Standard's states and send flag:
 `open()` checks the method and URL, `setRequestHeader()` drops forbidden headers and combines

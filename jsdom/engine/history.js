@@ -4,35 +4,56 @@
   // knows only the pages it loaded.
 
   // StructuredSerialize and StructuredDeserialize, in one step: a deep copy that keeps cycles,
-  // and refuses what can't be copied (functions, symbols, DOM nodes) with a DataCloneError.
-  function cloneValue(v, seen = new Map()) {
+  // and refuses what can't be copied (functions, symbols, DOM nodes) with a DataCloneError. The
+  // copy is made of realm `R`'s objects (a worker's global, or the page's), and values of any
+  // realm are recognized by their internal slots, not by `instanceof`.
+  const brand = (f, v) => { try { f.call(v); return true; } catch (e) { return false; } };
+  const getter = (C, k) => Object.getOwnPropertyDescriptor(C.prototype, k).get;
+  const BRANDS = {
+    Date: (v) => brand(Date.prototype.getTime, v),
+    RegExp: (v) => brand(getter(RegExp, 'flags'), v) && Object.prototype.toString.call(v) === '[object RegExp]',
+    ArrayBuffer: (v) => brand(getter(ArrayBuffer, 'byteLength'), v),
+    Map: (v) => brand(getter(Map, 'size'), v),
+    Set: (v) => brand(getter(Set, 'size'), v),
+    WeakMap: (v) => brand(function () { return WeakMap.prototype.has.call(this, {}); }, v),
+    WeakSet: (v) => brand(function () { return WeakSet.prototype.has.call(this, {}); }, v),
+    Boolean: (v) => brand(Boolean.prototype.valueOf, v),
+    Number: (v) => brand(Number.prototype.valueOf, v),
+    String: (v) => brand(String.prototype.valueOf, v),
+    BigInt: (v) => brand(BigInt.prototype.valueOf, v),
+    Promise: (v) => Object.prototype.toString.call(v) === '[object Promise]',
+    Error: (v) => Object.prototype.toString.call(v) === '[object Error]',
+  };
+  function cloneValue(v, seen = new Map(), R = global) {
     if (v === null || (typeof v !== 'object' && typeof v !== 'function' && typeof v !== 'symbol')) return v;
     if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException(String(typeof v) + ' cannot be cloned', 'DataCloneError');
     if (seen.has(v)) return seen.get(v);
     const put = (c) => { seen.set(v, c); return c; };
-    if (v instanceof Boolean || v instanceof Number || v instanceof String || v instanceof BigInt) return put(Object(v.valueOf()));
-    if (v instanceof Date) return put(new Date(v.getTime()));
-    if (v instanceof RegExp) return put(new RegExp(v.source, v.flags));
-    if (v instanceof ArrayBuffer) return put(v.slice(0));
+    const again = (x) => cloneValue(x, seen, R);
+    if (BRANDS.Boolean(v) || BRANDS.Number(v) || BRANDS.String(v) || BRANDS.BigInt(v)) return put(R.Object(v.valueOf()));
+    if (BRANDS.Date(v)) return put(new R.Date(Date.prototype.getTime.call(v)));
+    if (BRANDS.RegExp(v)) return put(new R.RegExp(v.source, v.flags));
+    if (BRANDS.ArrayBuffer(v)) { const b = new R.ArrayBuffer(v.byteLength); new R.Uint8Array(b).set(new Uint8Array(v)); return put(b); }
     if (ArrayBuffer.isView(v)) {
-      const buffer = cloneValue(v.buffer, seen);
-      return put(v instanceof DataView ? new DataView(buffer, v.byteOffset, v.byteLength) : new v.constructor(buffer, v.byteOffset, v.length));
+      const tag = Object.prototype.toString.call(v).slice(8, -1);
+      const buffer = again(v.buffer);
+      return put(tag === 'DataView' ? new R.DataView(buffer, v.byteOffset, v.byteLength) : new R[tag](buffer, v.byteOffset, v.length));
     }
     if (v instanceof Blob) { const b = new Blob([v], { type: v.type }); return put(v instanceof File ? new File([b], v.name, { type: v.type, lastModified: v.lastModified }) : b); }
-    if (v instanceof Error) {
+    if (BRANDS.Error(v)) {
       const names = ['Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError'];
-      const C = global[names.includes(v.name) ? v.name : 'Error'];
+      const C = R[names.includes(v.name) ? v.name : 'Error'];
       const e = put(new C(v.message));
       if (v.stack !== undefined) e.stack = String(v.stack);
       return e;
     }
-    if (v instanceof Map) { const m = put(new Map()); for (const [k, x] of v) m.set(cloneValue(k, seen), cloneValue(x, seen)); return m; }
-    if (v instanceof Set) { const s = put(new Set()); for (const x of v) s.add(cloneValue(x, seen)); return s; }
-    if (v instanceof Node || v instanceof EventTarget || v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet) {
+    if (BRANDS.Map(v)) { const m = put(new R.Map()); for (const [k, x] of Map.prototype.entries.call(v)) m.set(again(k), again(x)); return m; }
+    if (BRANDS.Set(v)) { const s = put(new R.Set()); for (const x of Set.prototype.values.call(v)) s.add(again(x)); return s; }
+    if (v instanceof Node || v instanceof EventTarget || BRANDS.Promise(v) || BRANDS.WeakMap(v) || BRANDS.WeakSet(v) || isGlobalScope(v)) {
       throw new DOMException((v.constructor && v.constructor.name) + ' cannot be cloned', 'DataCloneError');
     }
-    const out = put(Array.isArray(v) ? new Array(v.length) : {});
-    for (const k of Object.keys(v)) out[k] = cloneValue(v[k], seen);
+    const out = put(Array.isArray(v) ? new R.Array(v.length) : new R.Object());
+    for (const k of Object.keys(v)) out[k] = again(v[k]);
     return out;
   }
 

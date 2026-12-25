@@ -21,10 +21,10 @@
   // A copy of `value` by the structured clone, with the ports in `transfer` moved: each gets a
   // new port on the receiving side that takes over its entanglement and the messages waiting in
   // it, and the old one is left detached. Nothing moves if the copy fails.
-  function cloneWithTransfer(value, transfer, self) {
+  function cloneWithTransfer(value, transfer, self, R = global) {
     const ports = transferList(transfer, self);
     const fresh = ports.map(() => new MessagePort(PORT_KEY));
-    const data = cloneValue(value, new Map(ports.map((p, i) => [p, fresh[i]])));
+    const data = cloneValue(value, new Map(ports.map((p, i) => [p, fresh[i]])), R);
     ports.forEach((p, i) => {
       const o = portState(p), n = portState(fresh[i]);
       n.queue = o.queue; o.queue = [];

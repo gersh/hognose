@@ -14,6 +14,12 @@
   const drainJobs = global.__drain;
   delete global.__dom; delete global.__doms; delete global.__doml; delete global.__print;
   delete global.__drain;
+  const __realm = global.__realm, __evalIn = global.__evalIn;
+  delete global.__realm; delete global.__evalIn;
+  // The worker whose code is running, if one's is (`workers.js`), and whether an object is a
+  // global scope: the window's or a worker's.
+  let activeWorker = null;
+  let isGlobalScope = (v) => v === global;
   // The engine's own eval and Function, kept from a page whose policy takes them away.
   const realEval = global.eval, RealFunction = Function;
   // The document's URL: where it was loaded from, then where pushState or a fragment moved it.
@@ -1022,7 +1028,7 @@
     addListener(t, type, function (e) {
       const f = handlerValue(t, type);
       if (typeof f !== 'function') return;
-      const r = type === 'error' && t === global && e instanceof ErrorEvent
+      const r = type === 'error' && isGlobalScope(t) && e instanceof ErrorEvent
         ? f.call(t, e.message, e.filename, e.lineno, e.colno, e.error) : f.call(t, e);
       if (type === 'beforeunload' ? r !== undefined && r !== null : r === false) e.preventDefault();
     });
@@ -3167,6 +3173,7 @@
   // Reports an uncaught exception to the window whose script threw: the page's, or a frame's
   // (`win`), which has only its own `onerror`.
   function reportError(e, win) {
+    if (!win && activeWorker) { workerFault(activeWorker, e); return; }
     let s = 'Uncaught ' + (e && e.name ? e.name + ': ' + e.message : String(e));
     if (e && e.stack) s += '\n' + e.stack;
     if (win) {
@@ -3336,6 +3343,7 @@
   // @include fetch.js
   // @include filereader.js
   // @include xhr.js
+  // @include workers.js
   class IntersectionObserver { constructor() {} observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
   class ResizeObserver { constructor() {} observe() {} unobserve() {} disconnect() {} }
 
@@ -3374,7 +3382,7 @@
     Document, HTMLDocument, XMLDocument, DocumentType, DocumentFragment, Attr, NamedNodeMap, NodeList,
     HTMLCollection, DOMTokenList, CSSStyleDeclaration, DOMException, DOMRect, DOMParser, XMLSerializer,
     Event, CustomEvent, UIEvent, FocusEvent, MouseEvent, WheelEvent, PointerEvent, SubmitEvent, KeyboardEvent, InputEvent, ErrorEvent, PopStateEvent,
-    HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent, MessageChannel, MessagePort, BroadcastChannel, XMLHttpRequestEventTarget, XMLHttpRequestUpload, FileReader, ShadowRoot,
+    HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent, MessageChannel, MessagePort, BroadcastChannel, XMLHttpRequestEventTarget, XMLHttpRequestUpload, Worker, FileReader, ShadowRoot,
     StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, AbstractRange, StaticRange, Selection, TreeWalker,
     NodeIterator, NodeFilter, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     XMLHttpRequest, IntersectionObserver, ResizeObserver, Window: function Window() { throw new TypeError('Illegal constructor'); },

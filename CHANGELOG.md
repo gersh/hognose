@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Web workers.** `new Worker(url)` runs a script in a realm of its own (its own built-ins and
+  global scope, no `document`), with messages copied each way, ports transferred, timers,
+  `importScripts` (blob: and data: URLs), errors reported to the worker and then to the page,
+  and `terminate()`. Workers share the page's event loop rather than a thread. `URL.createObjectURL`
+  now gives real blob URLs, which workers and `fetch` read. WPT `workers` (with
+  `broadcastchannel`): 23 of 396 subtests before, 150 of 414 now.
+
 - **`XMLHttpRequest` follows the standard**: its states, `open()` and header checks,
   `overrideMimeType()`, the response types (`arraybuffer`, `blob`, `json`, `document`) with the
   body kept byte for byte, text decoded by the response's charset, progress events on `upload`,
