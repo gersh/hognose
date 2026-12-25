@@ -1,0 +1,142 @@
+//! Compositing a canvas drawing's colour onto a pixel, by `globalCompositeOperation`: the
+//! Porter-Duff operators and the separable blend modes of Compositing and Blending Level 1. The
+//! source's opacity already has the shape's coverage in it. The result is then weighed by the
+//! clip's coverage. Pixels are kept not premultiplied, and the arithmetic is premultiplied, in
+//! whole numbers.
+
+pub const SOURCE_OVER: u64 = 0;
+pub const SOURCE_IN: u64 = 1;
+pub const SOURCE_OUT: u64 = 2;
+pub const SOURCE_ATOP: u64 = 3;
+pub const DESTINATION_OVER: u64 = 4;
+pub const DESTINATION_IN: u64 = 5;
+pub const DESTINATION_OUT: u64 = 6;
+pub const DESTINATION_ATOP: u64 = 7;
+pub const LIGHTER: u64 = 8;
+pub const COPY: u64 = 9;
+pub const XOR: u64 = 10;
+pub const MULTIPLY: u64 = 11;
+pub const SCREEN: u64 = 12;
+pub const OVERLAY: u64 = 13;
+pub const DARKEN: u64 = 14;
+pub const LIGHTEN: u64 = 15;
+pub const COLOR_DODGE: u64 = 16;
+pub const COLOR_BURN: u64 = 17;
+pub const HARD_LIGHT: u64 = 18;
+pub const DIFFERENCE: u64 = 19;
+pub const EXCLUSION: u64 = 20;
+
+/// Whether the operator changes what the shape doesn't cover: there the source is transparent,
+/// and these give transparent black, so the whole canvas (within the clip) is drawn.
+pub fn unbounded(op: u64) -> bool {
+    op == SOURCE_IN || op == SOURCE_OUT || op == DESTINATION_IN || op == DESTINATION_ATOP || op == COPY
+}
+
+fn c8(v: u64) -> u64
+    ensures { result ≤ 255 }
+{
+    if v > 255 { 255 } else { v }
+}
+
+/// The blend function `B(s, d)` of a separable mode, on channels 0 to 255.
+fn blend(op: u64, s: u64, d: u64) -> u64
+    ensures { result ≤ 255 }
+{
+    let (s, d) = (c8(s), c8(d));
+    if op == MULTIPLY {
+        c8(s * d / 255)
+    } else if op == SCREEN {
+        c8(s + d - s * d / 255)
+    } else if op == OVERLAY {
+        hard_light(d, s)
+    } else if op == DARKEN {
+        c8(s.min(d))
+    } else if op == LIGHTEN {
+        c8(s.max(d))
+    } else if op == COLOR_DODGE {
+        if d == 0 { 0 } else if s == 255 { 255 } else { c8(d * 255 / (255 - s)) }
+    } else if op == COLOR_BURN {
+        if d == 255 { 255 } else if s == 0 { 0 } else { 255 - c8((255 - d) * 255 / s) }
+    } else if op == HARD_LIGHT {
+        hard_light(s, d)
+    } else if op == DIFFERENCE {
+        c8(if s > d { s - d } else { d - s })
+    } else if op == EXCLUSION {
+        c8((s + d).saturating_sub(2 * s * d / 255))
+    } else {
+        s
+    }
+}
+
+fn hard_light(s: u64, d: u64) -> u64
+    ensures { result ≤ 255 }
+{
+    let (s, d) = (c8(s), c8(d));
+    if s <= 127 {
+        c8(d * (2 * s) / 255)
+    } else {
+        let t = 2 * s - 255;
+        c8(d + t - d * t / 255)
+    }
+}
+
+/// Source colour `(r, g, b)` at opacity `sa` (0 to 255) onto the pixel at `d` of `px`, by
+/// operator `op`, the result weighed by the clip's coverage `clip` (0 to 255).
+pub fn composite(px: &mut [u8], d: usize, r: u8, g: u8, b: u8, sa: u64, clip: u64, op: u64) {
+    if d.saturating_add(3) >= px.len() {
+        return;
+    }
+    let (sa, clip) = (c8(sa), c8(clip));
+    let da = px[d + 3] as u64;
+    let src = [r as u64, g as u64, b as u64];
+    let dst = [px[d] as u64, px[d + 1] as u64, px[d + 2] as u64];
+    // The result, premultiplied: its channels in 0 to 65025, its opacity 0 to 255.
+    let mut out: [u64; 3] = [0, 0, 0];
+    let ra: u64;
+    if op >= MULTIPLY && op <= EXCLUSION {
+        ra = c8(sa + da - sa * da / 255);
+        for k in 0..3 {
+            let (s, t) = (src[k], dst[k]);
+            out[k] = (s * sa * (255 - da) + t * da * (255 - sa) + blend(op, s, t) * sa * da) / 255;
+        }
+    } else {
+        let (fa, fb): (u64, u64) = if op == SOURCE_IN {
+            (da, 0)
+        } else if op == SOURCE_OUT {
+            (255 - da, 0)
+        } else if op == SOURCE_ATOP {
+            (da, 255 - sa)
+        } else if op == DESTINATION_OVER {
+            (255 - da, 255)
+        } else if op == DESTINATION_IN {
+            (0, sa)
+        } else if op == DESTINATION_OUT {
+            (0, 255 - sa)
+        } else if op == DESTINATION_ATOP {
+            (255 - da, sa)
+        } else if op == LIGHTER {
+            (255, 255)
+        } else if op == COPY {
+            (255, 0)
+        } else if op == XOR {
+            (255 - da, 255 - sa)
+        } else {
+            (255, 255 - sa)
+        };
+        ra = c8((sa * fa + da * fb) / 255);
+        for k in 0..3 {
+            out[k] = (src[k] * sa * fa + dst[k] * da * fb) / 255;
+            if out[k] > 65025 {
+                out[k] = 65025;
+            }
+        }
+    }
+    // Weighed by the clip: between the pixel as it was and the result.
+    let ka = c8((ra * clip + da * (255 - clip)) / 255);
+    for k in 0..3 {
+        let was = dst[k] * da;
+        let v = (out[k].min(65025) * clip + was * (255 - clip)) / 255;
+        px[d + k] = if ka == 0 { 0 } else { c8((v + ka / 2) / ka) as u8 };
+    }
+    px[d + 3] = ka as u8;
+}

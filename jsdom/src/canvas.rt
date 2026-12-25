@@ -23,6 +23,8 @@ pub struct Surface {
     pub tainted: bool,
     /// The clip: each pixel's coverage, 0 to 255, or empty for none.
     pub clip: Vec<u8>,
+    /// The compositing operator its drawing uses (`composite`).
+    pub op: u64,
 }
 
 /// What reading a tainted canvas's pixels answers: the scripts throw a `SecurityError`.
@@ -88,7 +90,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
         Some(i) => {
             if i < p.canvases.len() {
                 let tainted = p.canvases[i].tainted;
-                p.canvases[i] = Surface { node, width, height, rgba, tainted, clip: Vec::new() };
+                p.canvases[i] = Surface { node, width, height, rgba, tainted, clip: Vec::new(), op: 0 };
             }
             true
         }
@@ -96,7 +98,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
             if p.canvases.len() >= MAX_SURFACES {
                 return false;
             }
-            p.canvases.push(Surface { node, width, height, rgba, tainted: false, clip: Vec::new() });
+            p.canvases.push(Surface { node, width, height, rgba, tainted: false, clip: Vec::new(), op: 0 });
             true
         }
     }
@@ -136,35 +138,6 @@ fn outline(v: &[i64], k: usize) -> Outline {
     o
 }
 
-/// Source over: colour `(r, g, b)` at opacity `a` (0 to 255 × 255) over the pixel at `d`.
-fn over(px: &mut [u8], d: usize, r: u8, g: u8, b: u8, a: u64) {
-    if d.saturating_add(3) >= px.len() || a == 0 {
-        return;
-    }
-    let sa: u64 = if a > 65025 { 65025 } else { a };
-    let da: u64 = (px[d + 3] as u64) * 255;
-    // In 255 × 255: the result's opacity, and each channel weighed by it.
-    let oa: u64 = sa + da * (65025 - sa) / 65025;
-    if oa == 0 {
-        return;
-    }
-    px[d] = mix(r, px[d], sa, da, oa);
-    px[d + 1] = mix(g, px[d + 1], sa, da, oa);
-    px[d + 2] = mix(b, px[d + 2], sa, da, oa);
-    let alpha = (oa + 127) / 255;
-    px[d + 3] = if alpha > 255 { 255 } else { alpha as u8 };
-}
-
-/// One channel: `s` at opacity `sa` over `t` at `da`, the result's opacity `oa` (all in
-/// 255 × 255, `sa` and `da` at most 65025).
-fn mix(s: u8, t: u8, sa: u64, da: u64, oa: u64) -> u8 {
-    if sa > 65025 || da > 65025 || oa == 0 {
-        return s;
-    }
-    let v = ((s as u64) * sa + (t as u64) * da / 65025 * (65025 - sa)) / oa;
-    if v > 255 { 255 } else { v as u8 }
-}
-
 /// Fills the polygons in `v[5..]` on surface `i` with the colour `v[0..4]` (RGBA), or with
 /// `clear`, takes the colour away where they cover.
 /// With `paint` `GRADIENT`, the gradient in `v` gives the colour, and with `SOURCE` another
@@ -193,19 +166,29 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
     let height = int(s.height);
     let top = -(bm.top as i64);
     let left = bm.left as i64;
-    for row in 0..bm.height {
-        let y = top.saturating_add(int(row));
-        if y < 0 || y >= height {
-            continue;
-        }
-        for col in 0..bm.width {
-            let x = left.saturating_add(int(col));
-            if x < 0 || x >= width {
+    let op = s.op;
+    // The pixels to visit: those the shape covers, or, for an operator that changes the rest,
+    // the whole surface (where the shape doesn't cover, its source is transparent).
+    let all = !clear && crate::composite::unbounded(op);
+    let (y0, y1) = if all { (0, height) } else { (top.max(0), top.saturating_add(int(bm.height)).min(height)) };
+    let (x0, x1) = if all { (0, width) } else { (left.max(0), left.saturating_add(int(bm.width)).min(width)) };
+    let rows = if y1 > y0 { y1 - y0 } else { 0 };
+    let cols = if x1 > x0 { x1 - x0 } else { 0 };
+    for ry in 0..rows {
+        let y = y0.saturating_add(ry);
+        for rx in 0..cols {
+            let x = x0.saturating_add(rx);
+            let (row, col) = (y.saturating_sub(top), x.saturating_sub(left));
+            let cov: u8 = if row >= 0 && col >= 0 && row < int(bm.height) && col < int(bm.width) {
+                let ci = (row as usize).saturating_mul(bm.width).saturating_add(col as usize);
+                if ci < bm.coverage.len() { bm.coverage[ci] } else { 0 }
+            } else {
+                0
+            };
+            if cov == 0 && !all {
                 continue;
             }
-            let ci = row.saturating_mul(bm.width).saturating_add(col);
-            let cov: u8 = if ci < bm.coverage.len() { bm.coverage[ci] } else { 0 };
-            if cov == 0 {
+            if x < 0 || y < 0 {
                 continue;
             }
             let k = (y as usize).saturating_mul(s.width).saturating_add(x as usize);
@@ -213,36 +196,40 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
             if d.saturating_add(3) >= s.rgba.len() {
                 continue;
             }
-            // Within the clip: its coverage there too.
-            let cov: u8 = if s.clip.len() == 0 {
-                cov
-            } else if k < s.clip.len() {
-                ((cov as u32) * (s.clip[k] as u32) / 255) as u8
-            } else {
-                0
-            };
-            if cov == 0 {
+            // The clip's coverage there.
+            let within: u64 = if s.clip.len() == 0 { 255 } else if k < s.clip.len() { s.clip[k] as u64 } else { 0 };
+            if within == 0 {
                 continue;
             }
             if clear {
-                let keep = 255 - (cov as u32);
-                s.rgba[d + 3] = ((s.rgba[d + 3] as u32) * keep / 255).min(255) as u8;
+                let c = (cov as u64) * within.min(255) / 255;
+                let keep = 255 - c.min(255);
+                s.rgba[d + 3] = ((s.rgba[d + 3] as u64) * keep / 255).min(255) as u8;
                 if s.rgba[d + 3] == 0 {
                     s.rgba[d] = 0;
                     s.rgba[d + 1] = 0;
                     s.rgba[d + 2] = 0;
                 }
-            } else if let Some(gr) = &gradient {
-                if let Some((r, g, b, a)) = crate::gradient::colour(gr, x, y) {
-                    over(s.rgba.as_mut_slice(), d, r, g, b, (cov as u64) * (a as u64));
-                }
-            } else if let Some(src) = &source {
-                if let Some((r, g, b, a)) = crate::sample::colour(src, x, y) {
-                    over(s.rgba.as_mut_slice(), d, r, g, b, (cov as u64) * (a as u64));
-                }
-            } else {
-                over(s.rgba.as_mut_slice(), d, r, g, b, (cov as u64) * (a as u64));
+                continue;
             }
+            let colour = if cov == 0 {
+                Some((0, 0, 0, 0))
+            } else if let Some(gr) = &gradient {
+                crate::gradient::colour(gr, x, y)
+            } else if let Some(src) = &source {
+                crate::sample::colour(src, x, y)
+            } else {
+                Some((r, g, b, a))
+            };
+            let (cr, cg, cb, ca) = match colour {
+                Some(c) => c,
+                None => (0, 0, 0, 0),
+            };
+            if ca == 0 && !all {
+                continue;
+            }
+            let sa = ((cov as u64) * (ca as u64) + 127) / 255;
+            crate::composite::composite(s.rgba.as_mut_slice(), d, cr, cg, cb, sa, within, op);
         }
     }
     if from_tainted {
@@ -507,7 +494,7 @@ fn text(p: &crate::Page, v: &[i64]) -> Vec<u8>
 /// clear; 1 fills polygons; 2 clears where polygons cover; 3 answers a rectangle's pixels (as
 /// u32s, for `doml`); 4 writes pixels; 5 fills polygons with another picture
 /// (`sample`: a canvas or an image, for `drawImage` and patterns); 6 lays out text (`text`); 7
-/// fills polygons with a gradient (`gradient`); 8 answers whether the canvas is tainted; 9 sets the clip (`clip`). `s` holds the numbers.
+/// fills polygons with a gradient (`gradient`); 8 answers whether the canvas is tainted; 9 sets the clip (`clip`); 10 sets the compositing operator (`composite`). `s` holds the numbers.
 pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
     ensures { length p.old.canvases ≤ types.canvas-MAX_SURFACES → length p.new.canvases ≤ types.canvas-MAX_SURFACES }
 {
@@ -551,6 +538,13 @@ pub fn call(p: &mut crate::Page, node: usize, b: u64, s: &[u8]) -> u64
     }
     if b == 9 {
         clip(p, i, v.as_slice());
+        return 0;
+    }
+    if b == 10 {
+        let op = at(&v, 0);
+        if i < p.canvases.len() && op >= 0 && op <= crate::composite::EXCLUSION as i64 {
+            p.canvases[i].op = op as u64;
+        }
         return 0;
     }
     if b == 4 {

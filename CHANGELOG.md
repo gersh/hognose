@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Canvas compositing.** `globalCompositeOperation` supports the Porter-Duff operators and
+  the separable blend modes. Each of the 20 new ones matches Chromium on at least 99% of pixels.
+
 - **Canvas strokes.** Miter and bevel joins (with `miterLimit`) are now drawn as such instead of
   round. `setLineDash` and `lineDashOffset` work. Six stroke drawings each match Chromium.
 

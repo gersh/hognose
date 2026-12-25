@@ -199,6 +199,13 @@
     'font', 'textAlign', 'textBaseline', 'globalCompositeOperation', 'shadowBlur', 'shadowColor',
     'shadowOffsetX', 'shadowOffsetY', 'imageSmoothingEnabled', 'direction', 'lineDashOffset'];
   const contexts = new WeakMap();
+  // globalCompositeOperation's values, as the host numbers them (jsdom/src/composite.rt), and
+  // the one each canvas's surface has.
+  const OPERATORS = { 'source-over': 0, 'source-in': 1, 'source-out': 2, 'source-atop': 3, 'destination-over': 4,
+    'destination-in': 5, 'destination-out': 6, 'destination-atop': 7, lighter: 8, copy: 9, xor: 10, multiply: 11,
+    screen: 12, overlay: 13, darken: 14, lighten: 15, 'color-dodge': 16, 'color-burn': 17, 'hard-light': 18,
+    difference: 19, exclusion: 20 };
+  const sentOps = new WeakMap();
 
   class CanvasRenderingContext2D {
     constructor(canvas) {
@@ -215,11 +222,13 @@
       Object.assign(this, {
         _fill: '#000000', _stroke: '#000000', _alpha: 1, _width: 1, lineCap: 'butt', lineJoin: 'miter',
         miterLimit: 10, _font: '10px sans-serif', _face: null, textAlign: 'start', textBaseline: 'alphabetic',
-        globalCompositeOperation: 'source-over', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)',
+        _op: 'source-over', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)',
         shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, direction: 'inherit', lineDashOffset: 0,
       });
     }
     get canvas() { return this._canvas; }
+    get globalCompositeOperation() { return this._op; }
+    set globalCompositeOperation(v) { if (Object.hasOwn(OPERATORS, String(v))) this._op = String(v); }
     get fillStyle() { return this._fill; }
     set fillStyle(v) { const s = this._style(v); if (s !== null) this._fill = s; }
     get strokeStyle() { return this._stroke; }
@@ -415,6 +424,9 @@
     }
     _send(b, head, polygons) {
       if (head.paint) b = head.paint;
+      // The host keeps the operator its surface draws with.
+      const op = OPERATORS[this._op];
+      if (sentOps.get(this._canvas) !== op) { dom(CANVAS, surface(this._canvas), 10, 0, String(op)); sentOps.set(this._canvas, op); }
       const out = [...head];
       let count = 0;
       for (const poly of polygons) {
@@ -791,6 +803,7 @@
     const n = id(c);
     if (fresh || !surfaces.has(c)) {
       dom(CANVAS, n, 0, 0, `${c.width} ${c.height}`);
+      sentOps.delete(c);
       surfaces.add(c);
     }
     return n;
