@@ -140,6 +140,9 @@ and aren't checked in.
 | `preact.html` | Preact 10.29 with hooks and htm: renders a list, `useEffect` and `setTimeout` update state | 0.4 s |
 | `frame.html` | frames from the parser and from scripts load a KOI8-R document from the page's origin, one on another origin stays blank, `onload` attributes, `new URL()` | 0.2 s |
 | `framescripts.html` | a frame runs its scripts (one fetched, one inline in strict mode) and its body's `onload`; their top-level `var`, `let`, `const`, `function` and `class` are live on `contentWindow` both ways; an error goes to the frame's `onerror`, not the page's | 0.2 s |
+| `messaging.html` | `postMessage` to the window (and not to another origin); a `MessageChannel`; a port transferred and used on the other side; `DataCloneError`, `SyntaxError` and the port's illegal constructor | 0.1 s |
+| `filereader.html`, `textdecoder.html` | `FileReader` as text, `ArrayBuffer` and data URL, a second read refused, `abort()`; `TextDecoder` labels, byte order marks, windows-1252, UTF-16, `fatal` and streaming | 0.1 s |
+| `microtasks.html` | promise jobs run after each listener of an event the browser fires, but not between the listeners of a script's `click()` | 0.1 s |
 | `ranges.html`, `selection.html` | live ranges through data changes, `splitText`, removal and `normalize`; extract, clone, delete, `insertNode`, `surroundContents`; `StaticRange`; the selection's direction, `extend`, `containsNode`, `deleteFromDocument`; a range in an `Attr` | 0.2 s |
 | `fetchapi.html` | `Headers` (checked names, trimmed values, sorted iteration, `getSetCookie`), `Request` guards and errors, `Response` and its statics, bodies read once, `Blob`, a multipart `FormData` round trip, a `ReadableStream` body, a `data:` URL, a fetch of the page's own file, an aborted fetch | 0.3 s |
 | `history.html` | `pushState` and `replaceState` (with `location` following), a fragment entry, the origin and clone checks, `back` and `forward` with `popstate` and `hashchange`, `structuredClone` with cycles | 0.2 s |
@@ -201,7 +204,7 @@ do not finish, so they report nothing. Where the rest are:
 
 **WPT `dom/events`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/events` runs the 101 files
 the same way. The baseline, before any work on events, was 345 of 679 subtests (50.8%), with 44
-files passing completely. Now **572 of 679 pass (84.2%)**, and 52 files pass completely. What
+files passing completely. Now **578 of 679 pass (85.1%)**, and 52 files pass completely. What
 changed:
 
 - **Activation behavior** (DOM §2.9) is part of dispatch: a click, from `click()`, from
@@ -252,6 +255,25 @@ an item is hidden by a property of the same name on `Storage.prototype`. Past th
 `setItem` throws a `QuotaExceededError`. WPT `webstorage`: 622 of 1,293 subtests (48.1%) before,
 **1,259 of 1,297** (97.1%) now. The rest need a second window or a frame on the same origin (`storage` events,
 `window.open`) or a `BroadcastChannel`.
+
+**Messaging, files and text.** `engine/messaging.js` has `window.postMessage` (a task firing a
+trusted `message` at the window, dropped unless the target origin is `*`, `/` or the page's) and
+`MessageChannel`, whose ports keep their messages until started and deliver each as a task.
+Messages are copied by the structured clone, and a port in the transfer list moves to the other
+side with the messages waiting in it; `structuredClone` takes a transfer list too.
+`engine/filereader.js` reads a `Blob` as text, a data URL, an `ArrayBuffer` or a binary string,
+with `loadstart`, `progress`, `load` and `loadend` in their order and `abort()`. Text is decoded
+by the browser's decoders (`web::encoding`, through the `DECODE_BYTES` call), so `TextDecoder`
+knows every label of the Encoding Standard and decodes the single-byte encodings, UTF-8, UTF-16
+and x-user-defined as the standard does, with `fatal`, `ignoreBOM` and streaming. The East Asian
+multi-byte encodings (Big5, GBK, Shift_JIS and the rest) are decoded as UTF-8. A listener the
+browser calls (an event from a task, not from a script's `dispatchEvent`) is followed by the
+promise jobs it queued, as HTML's "clean up after running script" says.
+
+WPT, before and now: `webmessaging` 10 of 36 subtests, now 32 of 37; `FileAPI` (with
+`reading-data-section`, `FileReader` and `blob`) 271 of 415, now 359; `encoding` (the folder's
+own files) 304 of 4,898, now 4,086 of 4,562. What is left there: `BroadcastChannel`, workers,
+cross-site frames, the multi-byte encodings, `XMLHttpRequest.overrideMimeType`, and `encodeInto`.
 
 **Canvas.** `engine/canvas.js` keeps a 2D context's state (styles, the transform, `save` and
 `restore`, the path) and turns paths into polygons in device pixels: arcs, ellipses and curves

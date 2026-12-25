@@ -82,7 +82,7 @@ def main():
         for _ in range(20):
             decode.append((n, bytes(rng.randrange(256) for _ in range(rng.randrange(1, 40))).hex()))
     # UTF-16 edge cases: surrogate pairs, lone surrogates, odd lengths.
-    for hexs in ["3dd800de", "00d8", "00dc41", "41", "0041", "00d800d8", "ffdbffdf41"]:
+    for hexs in ["3dd800de", "00d8", "00dc41", "41", "0041", "00d800d8", "ffdbffdf41", "00d800", "d80000", "d800d8", "2a0000"]:
         decode.append(("UTF-16LE", hexs))
         decode.append(("UTF-16BE", hexs))
     docs = []

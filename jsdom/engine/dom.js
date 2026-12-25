@@ -11,7 +11,9 @@
 (function (global) {
   'use strict';
   const dom = global.__dom, doms = global.__doms, doml = global.__doml, print = global.__print;
+  const drainJobs = global.__drain;
   delete global.__dom; delete global.__doms; delete global.__doml; delete global.__print;
+  delete global.__drain;
   // The engine's own eval and Function, kept from a page whose policy takes them away.
   const realEval = global.eval, RealFunction = Function;
   // The document's URL: where it was loaded from, then where pushState or a fragment moved it.
@@ -25,7 +27,7 @@
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
     CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
-    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48;
+    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48, DECODE_BYTES = 50;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -731,7 +733,7 @@
       init = init == null ? {} : init;
       super(type, init);
       Object.assign(state(this), { data: init.data === undefined ? null : init.data, origin: String(init.origin || ''),
-        lastEventId: String(init.lastEventId || ''), source: init.source || null, ports: Array.from(init.ports || []) });
+        lastEventId: String(init.lastEventId || ''), source: init.source || null, ports: Object.freeze(Array.from(init.ports || [])) });
     }
     get data() { return state(this).data === undefined ? null : state(this).data; }
     get origin() { return state(this).origin || ''; }
@@ -739,8 +741,9 @@
     get source() { return state(this).source || null; }
     get ports() { return state(this).ports || []; }
     initMessageEvent(type, bubbles, cancelable, data, origin, lastEventId, source, ports) {
+      needArgs(arguments, 1);
       this.initEvent(type, bubbles, cancelable);
-      Object.assign(state(this), { data, origin: String(origin || ''), lastEventId: String(lastEventId || ''), source: source || null, ports: Array.from(ports || []) });
+      Object.assign(state(this), { data, origin: String(origin || ''), lastEventId: String(lastEventId || ''), source: source || null, ports: Object.freeze(Array.from(ports || [])) });
     }
   }
   class StorageEvent extends Event {
@@ -972,10 +975,17 @@
       es.passive = l.passive;
       const before = currentEvent;
       currentEvent = event;
+      // A listener the browser called (no script below it) is followed by a microtask
+      // checkpoint, as HTML's "clean up after running script" says; one a script's
+      // dispatchEvent called is not.
+      const top = browserTask;
+      browserTask = false;
       try {
         if (typeof l.callback === 'function') l.callback.call(t, event);
         else if (l.callback && typeof l.callback.handleEvent === 'function') l.callback.handleEvent(event);
       } catch (e) { reportError(e); }
+      if (top) drainJobs();
+      browserTask = top;
       currentEvent = before;
       es.passive = false;
       if (es.stopNow) break;
@@ -987,7 +997,7 @@
     'mouseout', 'mouseover', 'mouseup', 'reset', 'resize', 'scroll', 'select', 'submit', 'toggle', 'wheel',
     'pointerdown', 'pointerup', 'pointermove', 'touchstart', 'touchend', 'touchmove', 'animationend',
     'transitionend', 'focusin', 'focusout', 'beforeunload', 'unload', 'hashchange', 'popstate', 'message',
-    'readystatechange', 'DOMContentLoaded', 'visibilitychange'];
+    'messageerror', 'readystatechange', 'DOMContentLoaded', 'visibilitychange'];
   const HANDLER_SET = new Set(HANDLERS);
   function handlerFor(t, type) {
     const s = state(t);
@@ -3004,10 +3014,13 @@
   // due; when none is, the engine tells the browser when the next one is and waits.
   const timers = new Map();
   let timerSeq = 0, clock = 0;
-  function setTimer(f, ms, args, repeat) {
+  // Whether the browser itself is running (a task of its own, no page script on the stack).
+  let browserTask = false;
+  // `page`: the timer runs the page's own code (setTimeout and the rest), not the browser's.
+  function setTimer(f, ms, args, repeat, page = false) {
     const i = ++timerSeq;
     ms = Math.max(0, +ms || 0);
-    timers.set(i, { f, at: clock + ms, ms, args, repeat, seq: i });
+    timers.set(i, { f, at: clock + ms, ms, args, repeat, seq: i, page });
     return i;
   }
   function nextTimer() {
@@ -3019,9 +3032,11 @@
     const [next, key] = nextTimer();
     if (!next || next.at > clock) return false;
     if (next.repeat) { next.at = clock + Math.max(next.ms, 1); next.seq = ++timerSeq; } else timers.delete(key);
+    browserTask = !next.page;
     try {
       if (typeof next.f === 'function') next.f(...next.args); else if (evalAllowed) (0, realEval)(String(next.f));
     } catch (e) { reportError(e); }
+    browserTask = false;
     return true;
   }
   const dueTime = () => { const [next] = nextTimer(); return next ? Math.min(Math.ceil(next.at), 0x7fffffff) : -1; };
@@ -3081,6 +3096,7 @@
     setTimer(() => dispatch(global, new HashChangeEvent('hashchange', { oldURL, newURL })), 0, [], false);
   }
   // @include history.js
+  // @include messaging.js
 
   function format(x, depth = 0) {
     if (typeof x === 'string') return depth ? JSON.stringify(x) : x;
@@ -3180,15 +3196,85 @@
       return a;
     }
   }
+  // TextDecoder (Encoding Standard §7.1): the bytes are decoded by the browser's decoders
+  // (`DECODE_BYTES`, web::encoding), which know every single-byte encoding, UTF-8, UTF-16 and
+  // x-user-defined; the multi-byte East Asian ones it decodes as UTF-8.
+  const latin1Of = (a) => { let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return s; };
+  // [name, text] for bytes `a` in the encoding labelled `label`, without its byte order mark;
+  // null for a label of no encoding.
+  function decodeBytes(label, a) {
+    if (String(label).includes('\0')) return null;
+    const r = doms(DECODE_BYTES, 0, 0, 0, String(label) + '\0' + latin1Of(a));
+    if (r === null || r === undefined) return null;
+    const i = r.indexOf('\0');
+    return [r.slice(0, i).toLowerCase(), r.slice(i + 1)];
+  }
+  const BOMS = { 'utf-8': [0xef, 0xbb, 0xbf], 'utf-16be': [0xfe, 0xff], 'utf-16le': [0xff, 0xfe] };
+  const startsWith = (a, b) => b.every((x, i) => a[i] === x);
+  // How many bytes at the end of `a` start a sequence the next chunk may finish.
+  function unfinished(enc, a) {
+    const n = a.length;
+    if (enc === 'utf-8') {
+      for (let k = 1; k <= 3 && k <= n; k++) {
+        const c = a[n - k];
+        if (c < 0x80) return 0;
+        if (c >= 0xc0) { const need = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2; return need > k ? k : 0; }
+      }
+      return 0;
+    }
+    if (enc === 'utf-16be' || enc === 'utf-16le') {
+      let k = n % 2;
+      const hi = enc === 'utf-16be' ? a[n - k - 2] : a[n - k - 1];
+      if (n - k >= 2 && hi >= 0xd8 && hi <= 0xdb) k += 2;
+      return k;
+    }
+    return 0;
+  }
+  // How many U+FFFD the bytes themselves encode (to tell them from errors, when fatal).
+  function literalReplacements(enc, a) {
+    let k = 0;
+    if (enc === 'utf-8') { for (let i = 0; i + 2 < a.length; i++) if (a[i] === 0xef && a[i + 1] === 0xbf && a[i + 2] === 0xbd) k++; }
+    else if (enc === 'utf-16be' || enc === 'utf-16le') { for (let i = 0; i + 1 < a.length; i += 2) if ((enc === 'utf-16be' ? a[i] : a[i + 1]) === 0xff && (enc === 'utf-16be' ? a[i + 1] : a[i]) === 0xfd) k++; }
+    return k;
+  }
+  const bufferBytes = (b) => {
+    if (b === undefined) return new Uint8Array(0);
+    if (b instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && b instanceof SharedArrayBuffer)) return new Uint8Array(b);
+    if (ArrayBuffer.isView(b)) return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    throw new TypeError('The input is not a BufferSource');
+  };
   class TextDecoder {
-    constructor(label = 'utf-8') { this.encoding = String(label).toLowerCase().replace('utf8', 'utf-8'); }
-    decode(b) {
-      if (!b) return '';
-      const a = b instanceof ArrayBuffer ? new Uint8Array(b) : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-      let s = '';
-      for (let i = 0; i < a.length; i++) s += String.fromCharCode(a[i]);
-      if (this.encoding !== 'utf-8') return s;
-      try { return decodeURIComponent(escape(s)); } catch (e) { return s; }
+    constructor(label = 'utf-8', options = undefined) {
+      const o = options == null ? {} : options;
+      const d = decodeBytes(String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ''), new Uint8Array(0));
+      if (d === null || d[0] === 'replacement') throw new RangeError("The encoding label '" + label + "' is not supported");
+      Object.assign(state(this), { enc: d[0], fatal: !!o.fatal, ignoreBOM: !!o.ignoreBOM, pending: new Uint8Array(0), started: false });
+    }
+    get encoding() { return state(this).enc; }
+    get fatal() { return state(this).fatal; }
+    get ignoreBOM() { return state(this).ignoreBOM; }
+    decode(input = undefined, options = undefined) {
+      const s = state(this), stream = !!(options != null && options.stream);
+      const fresh = bufferBytes(input);
+      let a = new Uint8Array(s.pending.length + fresh.length);
+      a.set(s.pending); a.set(fresh, s.pending.length);
+      const bom = BOMS[s.enc];
+      // A byte order mark may yet come whole.
+      if (stream && !s.started && bom && a.length < bom.length && startsWith(bom, Array.from(a))) { s.pending = a; return ''; }
+      const keep = stream ? unfinished(s.enc, a) : 0;
+      s.pending = a.slice(a.length - keep);
+      a = a.subarray(0, a.length - keep);
+      // The byte order mark is dropped only at the start of the stream, unless asked to keep it.
+      const kept = bom && startsWith(a, bom) && (s.ignoreBOM || s.started);
+      if (a.length) s.started = true;
+      if (!stream) s.started = false;
+      let text = decodeBytes(s.enc, a)[1];
+      if (kept) text = '\ufeff' + text;
+      if (s.fatal && (text.split('\ufffd').length - 1) > literalReplacements(s.enc, a)) {
+        s.pending = new Uint8Array(0); s.started = false;
+        throw new TypeError('The data is not valid ' + s.enc);
+      }
+      return text;
     }
   }
   class AbortSignal extends EventTarget {
@@ -3229,6 +3315,7 @@
     done(+text.slice(0, a), text.slice(a + 1, b), text.slice(b + 1, c), text.slice(c + 1));
   }
   // @include fetch.js
+  // @include filereader.js
   class XMLHttpRequest extends EventTarget {
     constructor() {
       super();
@@ -3307,20 +3394,20 @@
     Document, HTMLDocument, XMLDocument, DocumentType, DocumentFragment, Attr, NamedNodeMap, NodeList,
     HTMLCollection, DOMTokenList, CSSStyleDeclaration, DOMException, DOMRect, DOMParser, XMLSerializer,
     Event, CustomEvent, UIEvent, FocusEvent, MouseEvent, WheelEvent, PointerEvent, SubmitEvent, KeyboardEvent, InputEvent, ErrorEvent, PopStateEvent,
-    HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent,
+    HashChangeEvent, ProgressEvent, BeforeUnloadEvent, CompositionEvent, TextEvent, DragEvent, MessageEvent, MessageChannel, MessagePort, FileReader,
     StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, AbstractRange, StaticRange, Selection, TreeWalker,
     NodeIterator, NodeFilter, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     XMLHttpRequest, IntersectionObserver, ResizeObserver, Window: function Window() { throw new TypeError('Illegal constructor'); },
-    setTimeout: (f, ms, ...args) => setTimer(f, ms, args, false),
-    setInterval: (f, ms, ...args) => setTimer(f, ms, args, true),
+    setTimeout: (f, ms, ...args) => setTimer(f, ms, args, false, true),
+    setInterval: (f, ms, ...args) => setTimer(f, ms, args, true, true),
     clearTimeout: (i) => { timers.delete(i); },
     clearInterval: (i) => { timers.delete(i); },
-    requestAnimationFrame: (f) => setTimer(() => f(now()), 16, [], false),
+    requestAnimationFrame: (f) => setTimer(() => f(now()), 16, [], false, true),
     cancelAnimationFrame: (i) => { timers.delete(i); },
-    requestIdleCallback: (f) => setTimer(() => f({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false),
+    requestIdleCallback: (f) => setTimer(() => f({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false, true),
     cancelIdleCallback: (i) => { timers.delete(i); },
     queueMicrotask: (f) => { Promise.resolve().then(f); },
-    structuredClone: (x) => cloneValue(x),
+    structuredClone: function structuredClone(x, options) { needArgs(arguments, 1); return cloneWithTransfer(x, options == null ? undefined : options.transfer, null).data; },
     reportError,
     atob, btoa,
     fetch, Headers, Request, Response, FormData, Blob, File, ReadableStream, ReadableStreamDefaultReader,
@@ -3331,7 +3418,7 @@
     print: () => {},
     open: () => null, close: () => {}, focus: () => {}, blur: () => {}, stop: () => {},
     scroll: () => {}, scrollTo: () => {}, scrollBy: () => {}, moveTo: () => {}, resizeTo: () => {},
-    postMessage: () => {},
+    postMessage: function postMessage(...a) { windowPostMessage(this === undefined || this === null ? global : this, a); },
     getComputedStyle: (e) => e.style,
     matchMedia: (q) => ({ matches: /print/.test(q) ? false : /prefers-reduced-motion|max-width/.test(q), media: String(q), onchange: null,
       addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } }),
@@ -3536,6 +3623,7 @@
     if (!(r > 0)) return false;
     const kind = r % 16, x = Math.floor(r / 16);
     const text = kind === 1 ? '' : doms(LAST);
+    browserTask = true;
     try {
       if (kind === 1) activate(wrap(x));
       else if (kind === 2) typeInto(wrap(x), text);
@@ -3543,6 +3631,7 @@
       else if (kind === 4) edit(wrap(x), text);
       else if (kind === 5) enter(wrap(x));
     } catch (e) { reportError(e); }
+    browserTask = false;
     return true;
   };
 

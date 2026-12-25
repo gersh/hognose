@@ -5,6 +5,26 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Messaging.** `window.postMessage` delivers a `message` event (it used to do nothing), and
+  `MessageChannel` and `MessagePort` are new, with ports transferred along with a message.
+  `structuredClone` takes a transfer list. WPT `webmessaging`: 10 of 36 subtests before, 32 of
+  37 now.
+
+- **FileReader** is new: text, data URLs, `ArrayBuffer`s and binary strings, with its events in
+  order, and the encoding found from a byte order mark, the argument or the blob's type. WPT
+  `FileAPI`: 271 of 415 before, 359 now.
+
+- **TextDecoder** uses the browser's decoders (`web::encoding`): every label of the Encoding
+  Standard, the single-byte encodings, UTF-16 and x-user-defined, with `fatal`, `ignoreBOM` and
+  streaming. It used to know only UTF-8 and kept byte order marks. WPT `encoding`: 304 of 4,898
+  before, 4,086 of 4,562 now.
+
+- **Microtasks after each listener.** A listener the browser calls is followed by the promise
+  jobs it queued, before the next listener, as in other browsers.
+
+- **Fixed:** a UTF-16 document or text ending in a lead surrogate and an odd byte decoded as two
+  U+FFFD rather than one.
+
 - **Frames run their scripts.** A same-origin frame's scripts, inline and fetched, run before its
   `load`, with the frame's window as their global scope. Their top-level declarations are live on
   `contentWindow`, and their errors go to the frame's own `onerror`. The frame still shares the

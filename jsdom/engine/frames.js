@@ -100,7 +100,12 @@
     const src = `(function(__w,__def){with(__w){(function(){${prefix}${defs}${code.slice(prefix.length)}\n}).call(__w)}})`;
     let f;
     try { f = (0, realEval)(src); } catch (e) { reportError(e, win); return; }
+    // A script is page code: while it runs the browser isn't, and after it come the microtasks.
+    const top = browserTask;
+    browserTask = false;
     try { f(win, def); } catch (e) { reportError(e, win); }
+    if (top) drainJobs();
+    browserTask = top;
   }
   // Runs the scripts of frame window `win`'s document in order, fetching those with a `src`,
   // then calls `done`.

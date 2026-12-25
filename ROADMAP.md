@@ -222,7 +222,7 @@ fast.
 runner and a baseline.
 
 *Status:* the measures are met: `dom/nodes` 98.4%; `dom/events` 50.8% at its baseline, now
-84.2%; `fetch/api` 21.2% at its baseline, now 67.8%. Clicks follow activation behavior, and the
+85.1%; `fetch/api` 21.2% at its baseline, now 67.8%. Clicks follow activation behavior, and the
 Fetch API's objects follow the standard, the History API works within a page, keys typed in the
 window fire key and input events with focus following clicks, and `localStorage` lasts (the
 `storage` crate, with the quota proved; WPT `webstorage` 48.1% before, 97.1% now). Requests to
@@ -234,7 +234,7 @@ browser's fonts, and gradients (linear, radial, conic) are painted. Each of twen
 at least 99% of Chromium's pixels (`jsdom/README.md`). Images load for scripts (`new Image()`,
 `<img>` events), and are drawn with `drawImage` and patterns. Another origin's image taints a
 canvas, and a tainted canvas's pixels are proved never to be read back. Clipping, dashes and
-miter joins, shadows and every compositing operator work. Each of 73 drawings is at least 99% of Chromium's pixels.
+miter joins, shadows and every compositing operator work. Each of 73 drawings is at least 99% of Chromium's pixels. Pages post messages to their window and over `MessageChannel` ports, read blobs with `FileReader`, and decode text with `TextDecoder` in every single-byte encoding and UTF-16 (WPT `webmessaging` 32/37, `FileAPI` 359/415, `encoding` 4,086/4,562).
 
 ### R5. A real window and the everyday features
 

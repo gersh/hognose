@@ -153,6 +153,15 @@ static JSValue js_doml(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
 }
 
 /* __print(fd, string) */
+static void drain(JSRuntime *rt);
+/* __drain(): runs the queued promise jobs now (a microtask checkpoint, HTML "clean up after
+ * running script"), for the prelude to call after a listener the browser itself called. */
+static JSValue js_drain(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    drain(JS_GetRuntime(ctx));
+    return JS_UNDEFINED;
+}
+
 static JSValue js_print(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     size_t n;
@@ -319,6 +328,7 @@ int main(int argc, char **argv)
     JS_SetPropertyStr(ctx, g, "__doms", JS_NewCFunction(ctx, js_doms, "__doms", 6));
     JS_SetPropertyStr(ctx, g, "__doml", JS_NewCFunction(ctx, js_doml, "__doml", 6));
     JS_SetPropertyStr(ctx, g, "__print", JS_NewCFunction(ctx, js_print, "__print", 2));
+    JS_SetPropertyStr(ctx, g, "__drain", JS_NewCFunction(ctx, js_drain, "__drain", 0));
     JS_FreeValue(ctx, g);
 
     fn = JS_ReadObject(ctx, qjsc_dom, qjsc_dom_size, JS_READ_OBJ_BYTECODE);
