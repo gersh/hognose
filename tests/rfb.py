@@ -12,6 +12,7 @@ import warnings
 import zlib
 
 RAW, COPY_RECT, ZRLE, DESKTOP_SIZE = 0, 1, 16, -223
+EXTENDED_DESKTOP_SIZE = -308
 
 NATIVE = dict(bpp=32, depth=24, big=False, rmax=255, gmax=255, bmax=255, rs=16, gs=8, bs=0)
 
@@ -67,7 +68,7 @@ class Client:
         self.name = b""
         self.fb = []
         self.z = zlib.decompressobj()
-        self.cuts, self.bells, self.updates = [], 0, 0
+        self.cuts, self.bells, self.updates, self.sizes = [], 0, 0, []
 
     # The handshake.
     def handshake(self, password=None, version=b"RFB 003.008\n", shared=1):
@@ -105,6 +106,10 @@ class Client:
     def set_format(self, fmt):
         self.write(b"\x00\x00\x00\x00" + pack_format(fmt))
         self.fmt = dict(fmt)
+
+    def set_desktop_size(self, w, h):
+        """SetDesktopSize: asks for a framebuffer w × h, one screen."""
+        self.write(struct.pack(">BxHHBx", 251, w, h, 1) + struct.pack(">IHHHHI", 0, 0, 0, w, h, 0))
 
     def set_encodings(self, encs):
         self.write(struct.pack(">BxH", 2, len(encs)) + b"".join(struct.pack(">i", e) for e in encs))
@@ -187,6 +192,15 @@ class Client:
         if enc == DESKTOP_SIZE:
             self.width, self.height = w, h
             self.fb = [0] * (w * h)
+            return (x, y, w, h, enc)
+        if enc == EXTENDED_DESKTOP_SIZE:
+            # x is the reason, y the status; then the screens.
+            n = self.read(4)[0]
+            screens = [struct.unpack(">IHHHHI", self.read(16)) for _ in range(n)]
+            if y == 0:
+                self.width, self.height = w, h
+                self.fb = [0] * (w * h)
+            self.sizes.append((x, y, w, h, screens))
             return (x, y, w, h, enc)
         if x + w > self.width or y + h > self.height:
             raise ValueError(f"rectangle outside the framebuffer: {(x, y, w, h)}")

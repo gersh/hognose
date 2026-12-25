@@ -24,13 +24,15 @@ the client set (any true-colour format of 8, 16 or 32 bits a pixel, either byte 
   3.8, as the RFC says), security type None, or VNC Authentication when there is a password
   (`des.rt`: DES on the 16-byte challenge, with the key's bits mirrored as VNC does), and the
   reasons for a refusal in 3.8.
-- The client's messages: SetPixelFormat, SetEncodings (which of ZRLE, CopyRect and DesktopSize
-  it takes), FramebufferUpdateRequest, KeyEvent, PointerEvent and ClientCutText. Messages are
+- The client's messages: SetPixelFormat, SetEncodings (which of ZRLE, CopyRect, DesktopSize and
+  ExtendedDesktopSize it takes), FramebufferUpdateRequest, KeyEvent, PointerEvent, ClientCutText
+  and SetDesktopSize (the client's window size, with its screens skipped). Messages are
   buffered until whole, whatever pieces they arrive in.
 - Updates in Raw, CopyRect and ZRLE. ZRLE tiles of 64×64 pick the smallest of raw, solid,
   packed palette (2 to 16 colours), plain RLE and palette RLE; compact pixels (CPIXEL) when the
   format allows; and the zlib stream is stored blocks (no compression), one stream for the
-  connection as ZRLE requires. Also DesktopSize, Bell and ServerCutText.
+  connection as ZRLE requires. Also DesktopSize, ExtendedDesktopSize (one screen; reason and
+  status as the extension defines), Bell and ServerCutText.
 - A malformed or unsupported message (a colour-map pixel format, an unknown message type) closes
   the session rather than misreading the bytes after it. The buffer is bounded: the longest
   message kept is `MAX_MESSAGE` bytes (a SetEncodings of 65,535 encodings), and a cut text longer

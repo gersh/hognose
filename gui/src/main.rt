@@ -361,6 +361,24 @@ fn load_fonts(dir: Option<Vec<u8>>) -> Option<Vec<Font>> {
     None
 }
 
+/// The window is now `w × h` (kept between 200 × 100 and 4096 × 4096), as a client asked: the
+/// page, and the other tabs when they are next shown, are laid out for it.
+#[partial]
+#[unconfined]
+fn resize(b: &mut Browser, w: usize, h: usize) {
+    let w = w.max(200).min(4096);
+    let h = h.max(100).min(4096);
+    if w == b.width && h == b.height {
+        return;
+    }
+    b.width = w;
+    b.height = h;
+    page::arrange(b);
+    page::clamp(b);
+    find::refresh(b);
+    b.selection = None;
+}
+
 /// What the address bar's text means: a URL, a path (a `file:` URL), or a host and path.
 #[partial]
 #[unconfined]
@@ -389,6 +407,8 @@ struct Screen {
     /// Whether the client asked for an update not yet sent, and whether for all of it.
     wanted: bool,
     full: bool,
+    /// Whether the window changed size at the client's request, which it is to be told of.
+    resized: bool,
     /// The scroll the client's frame shows.
     scroll: i64,
     /// The address the client's frame shows (a new page is no scroll of the old).
@@ -407,7 +427,7 @@ fn serve_client(b: &mut Browser, mut stream: TcpStream, password: &[u8]) {
     if stream.write_all(vnc::proto::greeting().as_slice()).is_err() {
         return;
     }
-    let mut screen = Screen { sent: Vec::new(), wanted: false, full: false, scroll: 0, page: Vec::new() };
+    let mut screen = Screen { sent: Vec::new(), wanted: false, full: false, resized: false, scroll: 0, page: Vec::new() };
     let mut buffer: Vec<u8> = vec![0u8; 65536];
     loop {
         let wait = timer_wait(b);
@@ -449,6 +469,12 @@ fn serve_client(b: &mut Browser, mut stream: TcpStream, password: &[u8]) {
                 Event::Key { down, sym } => key(b, down, sym),
                 Event::Pointer { buttons, x, y } => pointer(b, buttons, x.min(65535) as i64, y.min(65535) as i64),
                 Event::Cut(text) => paste(b, text.as_slice()),
+                Event::Resize { w, h } => {
+                    resize(b, w, h);
+                    server.resize(b.width, b.height);
+                    screen.resized = true;
+                    screen.full = true;
+                }
             }
         }
         if let Some(t) = b.copied.take() {
@@ -585,10 +611,18 @@ fn frame(b: &mut Browser, screen: &mut Screen, server: &mut Server, out: &mut Ve
             rects.push((vnc::Rect { x: r.x.max(0) as usize, y: r.y.max(0) as usize, w: r.w.max(0) as usize, h: r.h.max(0) as usize }, true));
         }
     }
-    if rects.len() == 0 && copies.len() == 0 {
+    // The size, for a client that takes ExtendedDesktopSize: that the server takes requests,
+    // or the size a request got.
+    let sized = server.state.extended_size && (server.state.size_unannounced || screen.resized);
+    if rects.len() == 0 && copies.len() == 0 && !sized {
         return false;
     }
-    vnc::update(out, rects.len() + copies.len());
+    vnc::update(out, rects.len() + copies.len() + if sized { 1 } else { 0 });
+    if sized {
+        vnc::extended_desktop_size(out, if screen.resized { 1 } else { 0 }, 0, w, h);
+        server.state.size_unannounced = false;
+        screen.resized = false;
+    }
     for (r, sx, sy) in copies.as_slice() {
         vnc::copy_rect(out, *r, *sx, *sy, w, h);
     }

@@ -82,6 +82,11 @@ class Script:
         self.out += struct.pack(">BBHH", 5, b, x, y)
         self.expect.append(("cut", b"pointer %d %d %d" % (b, x, y)))
 
+    def resize(self, w, h, screens=1):
+        """SetDesktopSize, with `screens` screens of 16 bytes each."""
+        self.out += struct.pack(">BxHHBx", 251, w, h, screens) + b"".join(struct.pack(">IHHHHI", k, 0, 0, w, h, 0) for k in range(screens))
+        self.expect.append(("cut", b"resize %d %d" % (w, h)))
+
     def cut(self, text, echo=True):
         self.out += struct.pack(">BxxxI", 6, len(text)) + text
         if echo:
@@ -170,6 +175,8 @@ def scripted(w, h, fmt, encs, seed):
             s.key(rng.random() < 0.5, rng.choice([0x61, 0xFF0D, 0xFF08, 0x10000E9, 0xFFFFFFFF]))
         elif r < 0.8:
             s.pointer(rng.randrange(256), rng.randrange(65536), rng.randrange(65536))
+        elif r < 0.9:
+            s.resize(rng.randrange(65536), rng.randrange(65536), rng.randrange(4))
         else:
             s.cut(bytes(rng.randrange(256) for _ in range(rng.randrange(40))))
     return s

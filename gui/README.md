@@ -34,6 +34,9 @@ the page the last one left.
   into the field.
 - **Scrolling:** the wheel, Up and Down, Page Up and Page Down, Space and Shift+Space, Home and
   End. A `#fragment` link scrolls to its element without fetching the page again.
+- **Resizing:** a viewer that takes ExtendedDesktopSize (TigerVNC, noVNC with "remote
+  resizing") is told the window takes SetDesktopSize; asking for a size (kept within 200 × 100 and
+  4096 × 4096) lays the page out again for it, and the viewer is told the size it got.
 - **Downloads:** a link to a file the window can't show (not HTML, XML, text or an image it
   decodes), or one sent with `Content-Disposition: attachment`, is saved in the `--downloads`
   folder (`/root/Downloads` inside the installers' Linux system), and a page says where. The name
@@ -167,9 +170,10 @@ the copies. 27 cases, all passing (the vncdotool one is skipped without `--vncdo
 
 ## Limits
 
-- One viewer at a time, and the window's size is fixed (no DesktopSize changes).
-- The text caret is at the end of a field (no moving it, no selection), and there is no copying
-  out to the viewer's clipboard.
+- One viewer at a time. The window follows the viewer's size only for a viewer that sends
+  SetDesktopSize (ExtendedDesktopSize); the installers' own viewers don't yet.
+- The text caret is at the end of a field (no moving it, no selection in a field). Copying to
+  the viewer's clipboard is Latin-1 only.
 - Layout's limits are `boxes`': no partial opacity, italics or background images, and `fixed` boxes scroll with the page;
   [ROADMAP.md](../ROADMAP.md) has the full list.
 - With scripts running, a `<noscript>` in `<body>` is hidden, but one in `<head>` isn't handled:

@@ -858,6 +858,29 @@ def case_downloads(base):
     finally:
         g.close()
 
+def case_resize(base):
+    """A client that takes ExtendedDesktopSize is told the server takes SetDesktopSize; asking
+    for a size gets it (kept within 200 × 100 and 4096 × 4096), told with reason 1, and the page
+    is laid out again across the new width."""
+    g = Gui(base + '/long.html', ['--engine', ENGINE])
+    try:
+        c = g.connect(encodings=(16, 1, 0, -308))
+        assert c.sizes and c.sizes[0][:4] == (0, 0, W, H), f'no announcement: {c.sizes}'
+        expect(c, 100, BAR + 10, RED, 'before')
+        c.set_desktop_size(800, 520)
+        update(c, 'resized')
+        assert (c.width, c.height) == (800, 520), f'the framebuffer is {c.width}x{c.height}'
+        assert c.sizes[-1][:4] == (1, 0, 800, 520), f'told {c.sizes[-1][:4]}'
+        expect(c, 790, BAR + 10, RED, 'the block across the wider window')
+        c.tap(0xff57)  # End: the bottom of the page at the new height
+        update(c, 'end')
+        expect(c, 100, 515, GREEN, 'the last block at the bottom of the taller window')
+        c.set_desktop_size(50, 50)
+        update(c, 'too small')
+        assert (c.width, c.height) == (200, 100), f'not kept to the least size: {c.width}x{c.height}'
+    finally:
+        g.close()
+
 def case_noscript(base):
     """With scripts, <noscript> shows nothing; without them, its content."""
     g = Gui(base + '/noscript.html', ['--engine', ENGINE])

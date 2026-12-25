@@ -1,6 +1,6 @@
 //! The session: the handshake, then the client's messages, read from bytes as they come.
 
-use crate::{Format, at, be16, be32, des, native, parse_format, put32, server_init, COPY_RECT, DESKTOP_SIZE, ZRLE};
+use crate::{Format, at, be16, be32, des, native, parse_format, put32, server_init, COPY_RECT, DESKTOP_SIZE, EXTENDED_DESKTOP_SIZE, ZRLE};
 
 /// The longest message kept whole: a SetEncodings with every encoding the protocol can list.
 pub const MAX_MESSAGE: usize = 4 + 4 * 65535;
@@ -29,6 +29,8 @@ pub enum Event {
     Pointer { buttons: u8, x: usize, y: usize },
     /// ClientCutText: the client's clipboard, in Latin-1.
     Cut(Vec<u8>),
+    /// SetDesktopSize: the client asks for a framebuffer `w × h` (its window's size).
+    Resize { w: usize, h: usize },
 }
 
 /// The session's state, apart from the bytes waiting to be read.
@@ -50,6 +52,10 @@ pub struct State {
     pub zrle: bool,
     pub copy_rect: bool,
     pub desktop_size: bool,
+    pub extended_size: bool,
+    /// Whether the client has yet to be told, by an ExtendedDesktopSize rectangle, that the
+    /// server takes SetDesktopSize.
+    pub size_unannounced: bool,
     /// Whether the ZRLE zlib stream has begun.
     pub zlib_started: bool,
     /// Why the session closed, if it did.
@@ -80,6 +86,8 @@ pub fn new(width: usize, height: usize, name: &[u8], password: &[u8], challenge:
             zrle: false,
             copy_rect: false,
             desktop_size: false,
+            extended_size: false,
+            size_unannounced: false,
             zlib_started: false,
             reason: Vec::new(),
         },
@@ -271,6 +279,8 @@ fn step(s: &mut State, m: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>) -> 
         s.zrle = false;
         s.copy_rect = false;
         s.desktop_size = false;
+        let had = s.extended_size;
+        s.extended_size = false;
         let mut i: usize = 4;
         while i < need && need - i >= 4 {
             let e = be32(m, i);
@@ -280,8 +290,13 @@ fn step(s: &mut State, m: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>) -> 
                 s.copy_rect = true;
             } else if e == (4294967296 + (DESKTOP_SIZE as i64)) as u32 {
                 s.desktop_size = true;
+            } else if e == (4294967296 + (EXTENDED_DESKTOP_SIZE as i64)) as u32 {
+                s.extended_size = true;
             }
             i += 4;
+        }
+        if s.extended_size && !had {
+            s.size_unannounced = true;
         }
         need
     } else if kind == 3 {
@@ -326,6 +341,17 @@ fn step(s: &mut State, m: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>) -> 
         }
         events.push(Event::Cut(m[8..8 + n].to_vec()));
         8 + n
+    } else if kind == 251 {
+        // SetDesktopSize: the size, then each screen's 16 bytes.
+        if len < 8 {
+            return 0;
+        }
+        let need = 8 + 16 * (m[6] as usize);
+        if len < need {
+            return 0;
+        }
+        events.push(Event::Resize { w: be16(m, 2), h: be16(m, 4) });
+        need
     } else {
         close(s, b"unknown message");
         len
