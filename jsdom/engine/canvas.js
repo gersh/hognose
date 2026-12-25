@@ -206,7 +206,14 @@
     screen: 12, overlay: 13, darken: 14, lighten: 15, 'color-dodge': 16, 'color-burn': 17, 'hard-light': 18,
     difference: 19, exclusion: 20,
     hue: 21, saturation: 22, color: 23, luminosity: 24 };
-  const sentOps = new WeakMap(), sentShadows = new WeakMap();
+  const sentOps = new WeakMap(), sentShadows = new WeakMap(), sentRules = new WeakMap();
+  // A CanvasFillRule argument: 'nonzero' when left out, and a TypeError for any other string.
+  const fillRule = (v) => {
+    if (v === undefined) return 'nonzero';
+    v = String(v);
+    if (v !== 'nonzero' && v !== 'evenodd') throw new TypeError(`'${v}' is not a valid CanvasFillRule`);
+    return v;
+  };
   // The radii of three box blurs that together come near a Gaussian of deviation `sigma`.
   const boxes = (sigma) => {
     if (sigma < 0.5) return [0, 0, 0];
@@ -281,10 +288,10 @@
         // The host keeps one clip: made again from the paths that make the restored one.
         this._clips = s.clips;
         dom(CANVAS, surface(this._canvas), 9, 0, '0');
-        for (const polys of this._clips) this._sendClip(polys);
+        for (const [polys, rule] of this._clips) this._sendClip(polys, rule);
       }
     }
-    _sendClip(polys) {
+    _sendClip(polys, rule) {
       const out = [];
       let count = 0;
       for (const poly of polys) {
@@ -293,7 +300,7 @@
           out.push(Math.round(poly[i][0] * 64), Math.round(poly[i][1] * 64), i === poly.length - 1 ? 1 : 0);
         }
       }
-      dom(CANVAS, surface(this._canvas), 9, 0, out.length ? '1 ' + out.join(' ') : '2');
+      dom(CANVAS, surface(this._canvas), 9, 0, out.length ? (rule === 'evenodd' ? '3 ' : '1 ') + out.join(' ') : '2');
     }
     reset() {
       Object.assign(this, new CanvasRenderingContext2D(this._canvas));
@@ -445,8 +452,10 @@
       c = c || [0, 0, 0, 1];
       return [c[0], c[1], c[2], Math.round(c[3] * this._alpha * 255)];
     }
-    _send(b, head, polygons) {
+    _send(b, head, polygons, rule = 'nonzero') {
       if (head.paint) b = head.paint;
+      const odd = rule === 'evenodd' ? '1' : '0';
+      if (sentRules.get(this._canvas) !== odd) { dom(CANVAS, surface(this._canvas), 12, 0, odd); sentRules.set(this._canvas, odd); }
       // The host keeps the operator its surface draws with.
       const op = OPERATORS[this._op];
       if (sentOps.get(this._canvas) !== op) { dom(CANVAS, surface(this._canvas), 10, 0, String(op)); sentOps.set(this._canvas, op); }
@@ -473,25 +482,29 @@
     _fillPolygons() { return this._paths.filter((s) => s.points.length >= 3).map((s) => s.points); }
     fill(a, b) {
       const path = a instanceof Path2D ? a : null;
+      const rule = fillRule(path ? b : a);
       const polys = path ? path._polygons(this) : this._fillPolygons();
-      this._send(1, this._color(this._fill), polys);
+      this._send(1, this._color(this._fill), polys, rule);
     }
     stroke(a) {
       const subs = a instanceof Path2D ? a._subpaths(this) : this._paths;
       this._send(1, this._color(this._stroke), this._strokeOf(subs));
     }
     // The clip is where it was and where the path (or Path2D) covers, until `restore`.
-    clip(a) {
-      const polys = a instanceof Path2D ? a._polygons(this) : this._fillPolygons();
-      this._clips = [...this._clips, polys];
-      this._sendClip(polys);
+    clip(a, b) {
+      const path = a instanceof Path2D ? a : null;
+      const rule = fillRule(path ? b : a);
+      const polys = path ? path._polygons(this) : this._fillPolygons();
+      this._clips = [...this._clips, [polys, rule]];
+      this._sendClip(polys, rule);
     }
-    isPointInPath(a, b, c) {
-      const [x, y] = typeof a === 'object' ? [b, c] : [a, b];
-      const polys = typeof a === 'object' ? a._polygons(this) : this._fillPolygons();
+    isPointInPath(a, b, c, d) {
+      const path = a instanceof Path2D ? a : null;
+      const [x, y, rule] = path ? [b, c, fillRule(d)] : [a, b, fillRule(c)];
+      const polys = path ? path._polygons(this) : this._fillPolygons();
       let wind = 0;
-      for (const p of polys) wind += winding(p, x, y);
-      return wind !== 0;
+      for (const p of polys) wind += rule === 'evenodd' ? Math.abs(winding(p, x, y)) : winding(p, x, y);
+      return rule === 'evenodd' ? wind % 2 === 1 : wind !== 0;
     }
     isPointInStroke() { return false; }
     _box(x, y, w, h) { return [this._point(x, y), this._point(x + w, y), this._point(x + w, y + h), this._point(x, y + h)]; }
@@ -828,7 +841,7 @@
     const n = id(c);
     if (fresh || !surfaces.has(c)) {
       dom(CANVAS, n, 0, 0, `${c.width} ${c.height}`);
-      sentOps.delete(c); sentShadows.delete(c);
+      sentOps.delete(c); sentShadows.delete(c); sentRules.delete(c);
       surfaces.add(c);
     }
     return n;

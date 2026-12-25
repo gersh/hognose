@@ -164,6 +164,11 @@ CASES = [
     ('shadow of an image, transformed', "x.shadowColor = 'rgba(0, 0, 0, 0.5)'; x.shadowBlur = 12; x.shadowOffsetY = 8; x.rotate(0.1);"
      " x.drawImage(IMG, 60, 5, 96, 64);"),
     ('shadow, big blur, half alpha', "x.globalAlpha = 0.5; x.shadowColor = 'green'; x.shadowBlur = 30; x.fillStyle = 'black'; x.fillRect(90, 25, 60, 30);"),
+    ('even-odd fill', "x.fillStyle = 'teal'; x.beginPath(); x.arc(60, 40, 35, 0, 7); x.arc(60, 40, 18, 0, 7); x.fill('evenodd');"
+     " x.beginPath(); x.moveTo(130, 70); x.lineTo(165, 5); x.lineTo(200, 70); x.lineTo(125, 28); x.lineTo(205, 28); x.closePath(); x.fill('evenodd');"),
+    ('nonzero star, even-odd clip', "x.fillStyle = 'brown'; x.beginPath(); x.moveTo(10, 70); x.lineTo(45, 5); x.lineTo(80, 70); x.lineTo(5, 28);"
+     " x.lineTo(85, 28); x.closePath(); x.fill(); x.beginPath(); x.rect(120, 10, 100, 60); x.rect(145, 25, 50, 30); x.clip('evenodd');"
+     " x.fillStyle = 'orange'; x.fillRect(0, 0, 240, 80);"),
     ('an operator, clipped and restored', "x.fillStyle = 'purple'; x.fillRect(0, 0, 240, 80); x.save(); x.beginPath(); x.rect(40, 0, 160, 80);"
      " x.clip(); x.globalCompositeOperation = 'copy'; x.fillStyle = 'rgba(0, 200, 0, 0.5)'; x.fillRect(80, 20, 80, 40); x.restore();"
      " x.fillStyle = 'white'; x.fillRect(0, 0, 20, 20);"),

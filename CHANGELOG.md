@@ -5,6 +5,8 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Canvas fill rules.** `fill('evenodd')`, `clip('evenodd')` and `isPointInPath(..., 'evenodd')`.
+
 - **Canvas shadows.** `shadowColor`, `shadowBlur` and `shadowOffsetX`/`Y` work for every
   drawing. The blur is three box blurs near a Gaussian. Five shadow drawings each match
   Chromium. The canvas comparison now compares premultiplied channels.

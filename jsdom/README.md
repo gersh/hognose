@@ -306,7 +306,11 @@ near a Gaussian of deviation `shadowBlur / 2`. It is then composited in `shadowC
 by the offsets (in device pixels), and only then is the drawing drawn. The operators that
 change what a shape doesn't cover draw no shadow.
 
-`tests/run_canvas_tests.py` draws 71 cases in Chromium (given the same DejaVu files and the same
+**Fill rules.** `fill`, `clip` and `isPointInPath` take `'nonzero'` or `'evenodd'`; any other
+string is a TypeError. Even-odd is FreeType's fold of the swept coverage
+(`font::scan::render_even_odd`).
+
+`tests/run_canvas_tests.py` draws 73 cases in Chromium (given the same DejaVu files and the same
 picture) and compares every channel premultiplied: each colour times its opacity, as it shows.
 A colour at opacity 1 to 4 out of 255 is mostly rounding, which browsers do in different orders.
 Each case is at least 99% the same within 32 of 255. The
@@ -319,7 +323,7 @@ rectangle over an image and text, and `clearRect` in a clip. Six strokes cover m
 bevel and round joins and a miter past its limit, square caps, dashes with offsets, dots from
 zero-length dashes, and dashes under a scale. Each of the 24 other operators draws over a
 fill and an image, and one more is clipped and restored. Five shadows are offset, blurred (as
-far as 30), of text and strokes, of a rotated image, and at half `globalAlpha`. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
+far as 30), of text and strokes, of a rotated image, and at half `globalAlpha`. Two more fill and clip by even-odd. Eight `measureText` cases agree: the width within 0.1 px, and the bounding boxes
 exactly.
 
 **Content Security Policy.** The page's policy (`Page::csp`, set by the loader from its headers
@@ -368,7 +372,7 @@ URL pushed is not shown as the page's address.
   `jspage` without `--fonts` none is drawn (`measureText` guesses from the size). `drawImage`
   takes canvases and images, not videos or `ImageBitmap`s. A pattern from a canvas reads that
   canvas when it is drawn with, not when it was made. Scaling down samples bilinearly with no
-  mipmaps. `clip()` takes no fill rule (it is nonzero). The operators that change what a shape
+  mipmaps. The operators that change what a shape
   doesn't cover draw no shadow, a stroke under a skewing transform has one width,
   and `toDataURL` gives `data:,`. The text browser doesn't show canvases.
 - **Input is partly coarse.** In the window, a key typed into a field fires `keydown`,
