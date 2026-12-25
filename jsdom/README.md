@@ -182,18 +182,22 @@ Where the remaining failures are:
 
 **WPT `dom/ranges`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/ranges` runs its 53
 files. Before `Range` was the standard's live range, nearly every file that reported got 0. With
-live ranges and `Selection`, **3,504 of 8,239 subtests pass (42.5%)**, and 26 files pass completely.
-That includes every `Range-mutations` file that finishes, `selectNode`, `collapse`, `cloneRange`,
-`commonAncestorContainer`, `attribute-nodes` and `StaticRange-constructor`. Where the rest are:
+live ranges, `Selection` and frames that run their own scripts, **3,997 of the 4,060 subtests that
+report pass (98.4%)**, and 28 files pass completely. That includes every `Range-mutations` file that
+finishes, `cloneContents`, `extractContents`, `deleteContents`, `selectNode`, `collapse`,
+`cloneRange`, `commonAncestorContainer`, `attribute-nodes` and `StaticRange-constructor`.
 
-- **Frames' own scripts** (4,672 subtests): `insertNode`, `surroundContents`, `cloneContents`,
-  `extractContents` and `deleteContents` set up their cases in a frame by calling functions its
-  scripts define, and frames here load their document but do not run its scripts.
+The denominator is smaller than the 8,239 reported before frames ran scripts: `insertNode` and
+`surroundContents` then failed their 1,840 cases each at setup, and `cloneContents`,
+`extractContents` and `deleteContents` were counted twice. Now those two files get past setup but
+do not finish, so they report nothing. Where the rest are:
+
 - **Shadow DOM** (63 subtests in 12 files).
-- **Too slow** (6 files that never finish, so they count for nothing): `compareBoundaryPoints`,
-  `comparePoint`, `intersectsNode`, `isPointInRange` and `mutations-dataChange` compare every pair
-  of a long list of points, and `Range-set` runs out of fuel. `mutations-replaceData` needs
-  nearly the whole ten minutes.
+- **Too slow** (8 files that never finish in ten minutes, so they count for nothing):
+  `compareBoundaryPoints`, `comparePoint`, `intersectsNode`, `isPointInRange` and
+  `mutations-dataChange` compare every pair of a long list of points; `insertNode` and
+  `surroundContents` run about 900 cases each; and `Range-set` runs out of fuel.
+  `mutations-replaceData` (1,146 of 1,146, counted above) finishes only when it runs alone.
 
 **WPT `dom/events`.** `python3 tests/run_wpt_dom.py WPT_CHECKOUT dom/events` runs the 101 files
 the same way. The baseline, before any work on events, was 345 of 679 subtests (50.8%), with 44
