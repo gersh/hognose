@@ -200,12 +200,16 @@ in the wrong index fails it.
 
 `faces.rt` reads a sheet's `@font-face` rules (at most 64): the family, `font-weight` (bold at
 600 and up), `font-style` (italic or oblique), and the `src` list's `url()`s with their `format()`s (`local()` is
-skipped). `named` packs the first two names of a `font-family` list as hashes (31 bits each,
-FNV-1a of the lowercased name), which `visual` keeps as `Visual::web` and `boxes` matches
-against the faces the page loaded: the first name that has a face wins, else the generic
-family. Of a family's faces, one of the text's style (italic or upright) is taken before one
-of its weight, as CSS Fonts orders them; italic text in an italic face isn't slanted again. Names past the second are not tried (Chromium tries them all), and a hash collision
-between two of the page's family names would pick the wrong face.
+skipped). `visual` keeps a `font-family` list whole, and once the page's sheets are known
+`named_in` packs the first two of its names that an `@font-face` rule declares, before any
+generic family, as hashes (31 bits each, FNV-1a of the lowercased name) in `Visual::web`.
+`boxes` matches them against the faces the page loaded: the first that has a face wins, else
+the generic family. Of a family's faces, one of the text's style (italic or upright) is taken
+before one of its weight, as CSS Fonts orders them; italic text in an italic face isn't
+slanted again. A declared face that failed to load still takes one of the two places,
+and an installed font named before a web font is passed over (Chromium would use it). A hash
+collision between two of the page's family names would pick the wrong face. `<font face>`
+keeps its first two names, declared or not.
 
 ## Limits and deviations
 

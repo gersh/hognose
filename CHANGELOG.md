@@ -11,7 +11,8 @@ new; the README has what is verified and how it is tested.
   in Inter, has every box within 1 px of Chromium's.
 
 - **Web fonts**: `@font-face` fonts in TrueType, OpenType and WOFF 1.0 draw a page's text in
-  `gui`, picked by the first two names of `font-family`, by style (an italic face draws italic
+  `gui`, picked by the first two names of `font-family` that the page has `@font-face` rules for
+  (before any generic family), by style (an italic face draws italic
   text, unslanted) and by weight. A font from another
   origin is used only if CORS allows it, and `font-src` is obeyed. `font::woff` unwraps WOFF
   with the verified zlib decoder and is proved total; a linked sheet's `url()`s now resolve
