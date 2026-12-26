@@ -70,8 +70,9 @@ Roughly from cheapest to hardest:
    `cors::admit` is proved, and every response reaches a script through it, by a sealed
    `cors::Readable` and a proved `jsdom::push_event`; see `cors/README.md`. `document.cookie`
    is proved to use the document's own host and never HTTP, so its reads follow the proved
-   cookie policy (`cookie/README.md`). Not yet: that `net` gives each request the context of its
-   own URL.)
+   cookie policy (`cookie/README.md`). A request's `Cookie` header is proved to hold only cookies chosen
+   for its own host, by a sealed `cookie::Sending`. Left to the code: that `net` passes the
+   right same-site flags.)
 2. **Layout invariants.** Turn what `tests/run_box_props.py` checks on random pages into
    theorems: boxes are finite, children stay inside a clipping parent, hit testing returns a
    box under the point.

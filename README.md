@@ -531,7 +531,8 @@ themselves. [packaging/README.md](packaging/README.md#what-is-and-isnt-proved) l
 One claim leans on Rattle's front end beyond MIR: that a script reads only responses `cors::admit`
 allowed rests on proofs (`cors::readable`, `jsdom::push_event`) and on two private fields
 (`cors::Readable`'s and `jsdom::Page`'s `events`; `document.cookie`'s likewise rests on
-`jsdom::Page`'s `cookie_context`), which the type checker, not a proof, keeps
+`jsdom::Page`'s `cookie_context`, and requests' `Cookie` headers on `cookie::Sending`'s),
+which the type checker, not a proof, keeps
 other crates from touching. The build was checked to refuse both. It also takes the loader's
 word that it passes `readable` the response's own URL and headers (`cors/README.md`).
 

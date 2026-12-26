@@ -43,14 +43,22 @@ The policy is stated in `specs/Lib.antt` and is the contract of the code that en
   in time only by `jsdom::cookie_time`, proved to keep its host and `http`. So a script reads
   and sets only cookies that domain-match its document's host, never an HttpOnly one. That the
   field is private is Rattle's type checking (see the README's Assumptions), and that the loader
-  passes the document's own URL is held by its code. The `Cookie` headers of requests take their
-  context from `net::send`, for each hop's URL; that is held by the code, not proved.
+  passes the document's own URL is held by its code. 
+- **A request's cookies are its own URL's.** `net` gets a request's cookies only as a
+  `Sending` (private fields), made by `sending`, proved to record the host it chose them for,
+  and writes them only through `request`, which puts them in the request for `url` only if
+  they were chosen for `url`'s host and path (`value_for`, proved for the host). So the
+  `Cookie` header of a request, redirects included, holds only cookies the proved policy chose
+  for that request's own host. Held by the code, not proved: that nothing else builds a request
+  with `web::http` (only `cookie::request` does, by `grep`), and that `net` gives `sending` the
+  right same-site and top-level flags.
 
 Five planted bugs check these proofs: sending without the domain check, sending a Secure
 cookie over http, sending a Strict cookie cross-site, letting a script set an HttpOnly cookie,
 and reading the suffix list's rule table one rule past its end. The build refuses all five, and two more for `document.cookie`: `cookie_url` making an HTTP
-context, and `context` ignoring `http`; a crate that sets jsdom's context directly is refused
-too.
+context, and `context` ignoring `http`; and two for requests: `value_for` not comparing the host,
+and `sending` recording another host. A crate that sets jsdom's context or builds a `Sending`
+directly is refused too.
 One more attempt showed something about the code rather than the proofs: removing `store`'s
 early HttpOnly check is accepted. That check is only a shortcut, because `admissible` refuses the
 cookie anyway, so the planted bug is placed in `admissible`.
