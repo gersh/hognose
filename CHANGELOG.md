@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Small images in the window**: an image whose `width` or `height` is under 24 px is no longer
+  left to its alt text in the window, only in the text browser; the window leaves out only
+  images under 2 px (`loader::SEEN_PIXELS`). Wikipedia's tagline, 140 × 11, now shows
+  (`case_thin`).
+
 - **Faster pages**: selectors that need a class, id or type no element has are skipped, and a
   compound is tried only on the elements with the names it needs. The big-number code allocates
   each number once instead of growing it. Wikipedia's HTML5 article, served on loopback, is

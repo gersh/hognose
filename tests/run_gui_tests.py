@@ -91,6 +91,7 @@ document.getElementById('box').style.background = c; };</script>""",
     '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
     '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
     '/titled.html': "<title>A  titled\tpage</title>" + STYLE + block('#00aa00'),
+    '/thin.html': STYLE + "<img src=/thin.png width=140 height=11 style='display:block'><p>after",
     '/ahead.html': STYLE + block('#ff0000') + "<img src=/later/a.png width=60 height=40 style='display:block'><p>after",
     '/six.html': STYLE + ''.join(f"<img src=/late/{k}.png width=40 height=30 style='display:block;margin-left:{20 + 50 * k}px'>" for k in range(6)),
     '/downloads.html': STYLE + "<p><a href=/files/data.bin style='font-size:30px'>data</a><p><a href=/report style='font-size:30px'>report</a>",
@@ -118,6 +119,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/slow.html':
             time.sleep(SLOW)
             self.reply(f"{STYLE}{block('#00aa00')}<p>slow".encode())
+        elif path == '/thin.png':
+            self.reply(png(8, 4, (0, 0xaa, 0)), 'image/png')
         elif path.startswith('/later/'):
             time.sleep(2.5)
             self.reply(png(8, 4, (0, 0xaa, 0)), 'image/png')
@@ -910,6 +913,16 @@ def case_parallel(base):
         assert len(times) == 6, f'{len(times)} pictures were fetched'
         spread = max(times) - min(times)
         assert spread < 1.2, f'the pictures came over {spread:.1f} s: one at a time'
+    finally:
+        g.close()
+
+def case_thin(base):
+    """An image only 11 px tall (as Wikipedia's tagline is) is fetched and drawn: the window
+    leaves out only images too small to see, not the ones the text browser leaves to alt text."""
+    g = Gui(base + '/thin.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        assert near(at(c, 70, BAR + 5), GREEN), f'no image where the thin one goes: {at(c, 70, BAR + 5):06x}'
     finally:
         g.close()
 
