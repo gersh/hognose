@@ -396,8 +396,12 @@ with `dir` overrides (HTML's `unicode-bidi: isolate-override`): all its text is 
 level and drawn in its direction, Latin words reversed under `rtl`, and Arabic under `ltr`
 joined as HarfBuzz joins it then (in reverse, so لا makes no ligature); `bdo.html` has every
 box within 1 px of Chromium's and 100.0% of its pixels match. A `<bdo>` inside another
-isolate is drawn reversed but resolved with the outer one's text. Explicit embedding and
-isolate characters (U+202A–U+2069) and CSS `unicode-bidi` aren't followed;
+isolate is drawn reversed but resolved with the outer one's text. All of this goes by the
+computed `unicode-bidi` and `direction`, so CSS can set it without `dir` or `<bdo>`:
+`isolate`, `isolate-override`, `plaintext` (its direction from its first strong letter) and
+`normal` are followed; `embed` and `bidi-override` are taken as `isolate` and
+`isolate-override` (`unicode-bidi.html`: every box within 1 px of Chromium's, 100.0% of
+pixels). Explicit embedding and isolate characters (U+202A–U+2069) aren't followed;
 brackets inside a word aren't paired; an isolate inside
 another is resolved with the outer one's text; and an inline element whose contents are split
 by a reversal gets one box over them where Chromium gives it one for each part.
