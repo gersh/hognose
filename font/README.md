@@ -42,6 +42,11 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
 - **Tables.** `head`, `hhea`, `maxp`, `cmap`, `hmtx`, `loca`, `glyf`, `CFF ` and `kern`. A
   font with only bitmaps is refused as unsupported. A collection (`ttcf`) is read as its first
   font.
+- **WOFF 1.0** (`woff.rt`, total): a file that starts `wOFF` is unwrapped into the TrueType or
+  CFF font it holds, each table inflated by the verified zlib decoder (`third_party/zlib/zip`)
+  where it is compressed and its length checked, then read as any other font. The font made is
+  at most 32 MiB. WOFF 2.0 is refused: it needs a Brotli decoder. Kerning is from `kern` only:
+  a font that kerns only in `GPOS` (as many web fonts do) is laid out unkerned.
 - **CFF outlines** (`cff.rt`, fonts that start `OTTO`). The `CFF ` table's INDEXes and DICTs
   are read to find the glyph's charstring, its local and global subroutines, and for a
   CID-keyed font its Font DICT (FDSelect formats 0 and 3). The Type 2 charstring is run as
@@ -87,7 +92,8 @@ and `kern CP CP...` print what the tables say.
 
 - `tests/run_font_tests.py FONT...` checks metrics and kerning against fontTools and bitmaps
   against FreeType (freetype-py's build, `FT_LOAD_NO_HINTING`, gray), and that a font without
-  TrueType outlines is refused. Bitmaps are drawn at 10 sizes from 8 to 96 pixels and 2 pen
+  TrueType outlines is refused. Each font is checked again as WOFF (fontTools writes it), and
+  a WOFF cut in half must be refused. Bitmaps are drawn at 10 sizes from 8 to 96 pixels and 2 pen
   shifts, and must match byte for byte. Each is drawn twice; the second comes from the cache.
   On 111 TrueType fonts (the system's DejaVu, Liberation, FreeFont, Carlito, Caladea, JetBrains
   Mono and OpenSymbol, and 54 Google Fonts families' files such as IBM Plex, Crimson Pro and

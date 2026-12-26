@@ -53,7 +53,7 @@ def main():
     for name in sorted(os.listdir(folder)):
         if args.only and name != args.only:
             continue
-        if name.endswith('.html') and name not in ('images.html', 'image-limits.html', 'svg-files.html', 'masks.html'):
+        if name.endswith('.html') and name not in ('images.html', 'image-limits.html', 'svg-files.html', 'masks.html', 'webfonts.html'):
             pages.append((name, open(os.path.join(folder, name)).read()))
     rng = random.Random(11)
     for k in range(args.random):

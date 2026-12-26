@@ -93,7 +93,8 @@ shows (the README's site table lists what the suite's sites miss):
 - `:hover` and `:focus` (generated content is done);
 - opacity on inline elements, scaling and rotation, and masks over more than a background
   color;
-- web fonts (`@font-face`), shaping for Indic conjuncts (Arabic letters join now),
+- WOFF2 web fonts (`@font-face` with TrueType, OpenType and WOFF is done), shaping for
+  Indic conjuncts (Arabic letters join now),
   the order of words on right-to-left lines (bidi), and a fallback font for emoji (FreeSans, FreeSerif and WenQuanYi Zen Hei are the
   fallbacks now);
 - table cells spanning rows, and SVG text (inline SVG shapes, arcs and SVG files are drawn);
@@ -154,7 +155,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   drawn at a `scale`, 100.0%.)
   (`scale` sizes boxes; done: `mask-image` over a background color, as icons use it, and
   partial opacity on boxes, drawn as groups.)
-- Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder), GSUB/GPOS
+- Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder; TrueType, OpenType and
+  WOFF 1.0 are done, every box within 1 px of Chromium's on `webfonts.html`), GSUB/GPOS
   shaping (Indic), bidi, an emoji fallback, `text-decoration-skip-ink`. (Fallback to
   FreeSans and FreeSerif, and Arabic joining, are done; `text-decoration` lines in the color
   of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of

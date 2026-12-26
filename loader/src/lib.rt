@@ -8,6 +8,7 @@
 #![never_panics]
 
 pub mod policy;
+pub mod webfonts;
 
 use css::{Sheet, sheet_sources};
 use html::{Dom, Tag, parse};
@@ -454,7 +455,120 @@ pub fn fetch_sheet(href: &[u8], base: &Url, f: &mut Fetcher) -> Option<Vec<u8>> 
         Some(c) => Some(c.as_slice()),
         None => None,
     };
-    Some(decode(got.body.as_slice(), ct))
+    Some(rebase(decode(got.body.as_slice(), ct).as_slice(), &got.url))
+}
+
+/// A linked sheet's text with its relative `url(...)`s made absolute against `sheet`, the
+/// sheet's own URL (CSS Values 4 §4.5.1.1), since its rules are cascaded with the page's.
+/// Comments are copied as they are.
+#[partial]
+#[unconfined]
+pub fn rebase(text: &[u8], sheet: &Url) -> Vec<u8> {
+    let at = |k: usize| -> u8 { text.get(k).copied().unwrap_or(0) };
+    let n = text.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        let c = at(i);
+        // A comment.
+        if c == b'/' && at(i.saturating_add(1)) == b'*' {
+            out.push(b'/');
+            out.push(b'*');
+            i = i.saturating_add(2);
+            while i < n && !(at(i) == b'*' && at(i.saturating_add(1)) == b'/') {
+                out.push(at(i));
+                i = i.saturating_add(1);
+            }
+            if i < n {
+                out.push(b'*');
+                out.push(b'/');
+                i = i.saturating_add(2);
+            }
+            continue;
+        }
+        // A string, which may hold `url(` that isn't one.
+        if c == b'"' || c == b'\'' {
+            out.push(c);
+            i = i.saturating_add(1);
+            while i < n && at(i) != c && at(i) != b'\n' {
+                if at(i) == b'\\' {
+                    out.push(at(i));
+                    i = i.saturating_add(1);
+                }
+                if i < n {
+                    out.push(at(i));
+                    i = i.saturating_add(1);
+                }
+            }
+            if i < n {
+                out.push(at(i));
+                i = i.saturating_add(1);
+            }
+            continue;
+        }
+        let before = if i == 0 { b' ' } else { at(i - 1) };
+        let word = before.is_ascii_alphanumeric() || before == b'-' || before == b'_';
+        let starts = !word && (c | 0x20) == b'u' && (at(i.saturating_add(1)) | 0x20) == b'r' && (at(i.saturating_add(2)) | 0x20) == b'l' && at(i.saturating_add(3)) == b'(';
+        if !starts {
+            out.push(c);
+            i = i.saturating_add(1);
+            continue;
+        }
+        // `url(`, its value, and its `)`, kept as they are unless the value is made absolute.
+        let mut raw: Vec<u8> = Vec::new();
+        let mut j = i;
+        while j < n && j < i.saturating_add(4) {
+            raw.push(at(j));
+            j = j.saturating_add(1);
+        }
+        while j < n && (at(j) == b' ' || at(j) == b'\t' || at(j) == b'\n') {
+            raw.push(at(j));
+            j = j.saturating_add(1);
+        }
+        let mut value: Vec<u8> = Vec::new();
+        let q = at(j);
+        if j < n && (q == b'"' || q == b'\'') {
+            raw.push(q);
+            j = j.saturating_add(1);
+            while j < n && at(j) != q && at(j) != b'\n' {
+                raw.push(at(j));
+                value.push(at(j));
+                j = j.saturating_add(1);
+            }
+        }
+        while j < n && at(j) != b')' {
+            raw.push(at(j));
+            if q != b'"' && q != b'\'' {
+                value.push(at(j));
+            }
+            j = j.saturating_add(1);
+        }
+        if j < n {
+            raw.push(b')');
+            j = j.saturating_add(1);
+        }
+        let v = value.trim_ascii();
+        let absolute = if v.len() == 0 || v.starts_with(b"#") || boxes::data_url::is_data(v) {
+            None
+        } else {
+            web::url::parse(v, Some(sheet))
+        };
+        match absolute {
+            Some(u) => {
+                out.extend_from_slice(b"url(\"");
+                for b in web::url::serialize(&u, false) {
+                    if b == b'"' || b == b'\\' || b == b'\n' {
+                        out.push(b'\\');
+                    }
+                    out.push(b);
+                }
+                out.extend_from_slice(b"\")");
+            }
+            None => out.extend_from_slice(raw.as_slice()),
+        }
+        i = j;
+    }
+    out
 }
 
 /// What fetching needs: the cookie jar, the file the jar is kept in, if any, and the open
@@ -479,11 +593,13 @@ pub struct Fetcher {
     pub cache_file: Option<Vec<u8>>,
     /// The browser's fonts, which pages' canvases draw text in (none: they draw no text).
     pub fonts: Option<std::sync::Arc<Vec<font::Font>>>,
+    /// How many sets of web fonts were made, to number them (`gui`'s `font_set`).
+    pub font_sets: u64,
 }
 
 /// A fetcher with no cookies or storage kept from before, and no files.
 pub fn new_fetcher(jar: cookie::Jar, cookie_file: Option<Vec<u8>>) -> Fetcher {
-    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none(), snapshot: Vec::new(), cache_file: None, fonts: None }
+    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none(), snapshot: Vec::new(), cache_file: None, fonts: None, font_sets: 0 }
 }
 
 /// Reads the storage file into the fetcher's store, if there is one (a missing file is an

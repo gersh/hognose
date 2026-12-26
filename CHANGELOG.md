@@ -5,6 +5,14 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Web fonts**: `@font-face` fonts in TrueType, OpenType and WOFF 1.0 draw a page's text in
+  `gui`, picked by the first two names of `font-family` and by weight. A font from another
+  origin is used only if CORS allows it, and `font-src` is obeyed. `font::woff` unwraps WOFF
+  with the verified zlib decoder and is proved total; a linked sheet's `url()`s now resolve
+  against the sheet. `webfonts.html` has every box within 1 px of Chromium's, the font tests
+  check every font again as WOFF, and a GUI case covers loading, CORS refusal and a sheet's
+  relative URL. WOFF2 isn't read yet.
+
 - **A window of its own on Linux**: `gui --x11` (or `--display :N`) shows the browser in an X
   window instead of serving VNC: drawn with only what changed sent, typing, clicks, the wheel,
   resizing, the window manager's close, the clipboard (Ctrl+C, Ctrl+V) and a hand over links (or

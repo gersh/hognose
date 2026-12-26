@@ -1,0 +1,101 @@
+//! WOFF 1.0 (W3C, 2012): a TrueType or OpenType font whose tables may each be compressed in the
+//! zlib format. `sfnt` turns one back into the font file it came from, with the vendored zlib's
+//! decoder (`zip::decompress`, proved against RFC 1950).
+
+/// At most this many bytes of font once decoded.
+pub const MAX_SIZE: usize = 1 << 25;
+
+fn be16(d: &[u8], at: usize) -> usize {
+    match (d.get(at), d.get(at.wrapping_add(1))) {
+        (Some(a), Some(b)) => ((*a as usize) << 8) | (*b as usize),
+        _ => 0,
+    }
+}
+
+fn be32(d: &[u8], at: usize) -> usize {
+    (be16(d, at) << 16) | be16(d, at.wrapping_add(2))
+}
+
+fn put16(out: &mut Vec<u8>, v: usize) {
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn put32(out: &mut Vec<u8>, v: usize) {
+    put16(out, (v >> 16) & 0xffff);
+    put16(out, v & 0xffff);
+}
+
+/// Whether `d` starts as a WOFF 1.0 file does.
+pub fn is_woff(d: &[u8]) -> bool {
+    d.len() >= 44 && d.get(0..4) == Some(b"wOFF".as_slice())
+}
+
+/// The font file a WOFF 1.0 file holds, or none if it is malformed, a table doesn't
+/// decompress to its stated length, or the font would be larger than `MAX_SIZE`.
+pub fn sfnt(d: &[u8]) -> Option<Vec<u8>> {
+    if !is_woff(d) {
+        return None;
+    }
+    let flavor = be32(d, 4);
+    let n = be16(d, 12);
+    if n == 0 || n > 4096 || 44 + n * 20 > d.len() {
+        return None;
+    }
+    // The directory, then the tables, each four-byte aligned.
+    let mut entry_selector: usize = 0;
+    while entry_selector < 12 && (2usize << entry_selector) <= n {
+        entry_selector += 1;
+    }
+    let search_range = 16usize << entry_selector;
+    let mut out: Vec<u8> = Vec::new();
+    put32(&mut out, flavor);
+    put16(&mut out, n);
+    put16(&mut out, search_range);
+    put16(&mut out, entry_selector);
+    put16(&mut out, (n * 16).saturating_sub(search_range));
+    let mut at = 12 + n * 16;
+    let mut tables: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        let e = 44 + k * 20;
+        k += 1;
+        let tag = be32(d, e);
+        let offset = be32(d, e + 4);
+        let comp = be32(d, e + 8);
+        let orig = be32(d, e + 12);
+        let check = be32(d, e + 16);
+        if orig > MAX_SIZE || comp > orig || offset > d.len() || comp > d.len() - offset {
+            return None;
+        }
+        if at > MAX_SIZE || orig > MAX_SIZE - at {
+            return None;
+        }
+        let Some(data) = d.get(offset..offset + comp) else {
+            return None
+        };
+        put32(&mut out, tag);
+        put32(&mut out, check);
+        put32(&mut out, at);
+        put32(&mut out, orig);
+        if comp < orig {
+            let mut raw: Vec<u8> = Vec::zeroed(orig);
+            match zip::decompress(data, raw.as_mut_slice()) {
+                Ok(got) => {
+                    if got != orig {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+            tables.extend_from_slice(raw.as_slice());
+        } else {
+            tables.extend_from_slice(data);
+        }
+        let gap = (4 - orig % 4) % 4;
+        tables.extend_from_slice([0u8; 3].get(..gap).unwrap_or(&[]));
+        at = at + orig + gap;
+    }
+    out.extend_from_slice(tables.as_slice());
+    Some(out)
+}

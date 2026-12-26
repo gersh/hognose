@@ -317,7 +317,7 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 
 [ROADMAP.md](ROADMAP.md) has the plan, in phases ordered by what users notice most:
 
-1. **Pages look right:** `:hover`, rotation, web fonts, Indic shaping and bidi, SVG text, playing video
+1. **Pages look right:** `:hover`, rotation, WOFF2 fonts, Indic shaping and bidi, SVG text, playing video
    and audio, and frames.
 2. **Pages load quickly:** drawing as content arrives, and resources in parallel. (Pages already
    load in the background, connections are kept open, responses come compressed, and a cache

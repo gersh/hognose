@@ -29,6 +29,8 @@ const fs = require('fs');
     current = c;
     await page.setViewportSize({ width: c.width, height: c.height });
     await page.goto('http://boxes.test/page.html', { waitUntil: 'load' });
+    // Web fonts load as the page is laid out: measured once they are in.
+    await page.evaluate(() => document.fonts.ready);
     // Animations that end are measured at their end, as a reader sees the page a moment after
     // it loads (hognose doesn't animate: it draws a box's own values). Endless ones are left.
     await page.evaluate(() => {

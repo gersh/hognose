@@ -1,0 +1,8 @@
+Fonts for `webfonts.html`, cut down to printable ASCII with fontTools' `pyftsubset`
+(`--unicodes=U+20-7E --no-hinting`; `serif` also `--layout-features=''`, since the
+`font` crate kerns from `kern` only, not `GPOS`):
+
+- `serif.ttf`: FreeSerif (GNU FreeFont, GPL with the font exception, as in
+  `third_party/freefont`); `serif.woff` is the same font as WOFF 1.0, written by
+  `woff()` in `tests/run_gui_tests.py`.
+- `bold.woff`: DejaVu Serif Bold (the DejaVu fonts' free license), as WOFF 1.0 the same way.

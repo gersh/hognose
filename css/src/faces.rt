@@ -1,0 +1,214 @@
+//! `@font-face` rules (CSS Fonts 4 §4): the families a style sheet names and where their fonts
+//! are, for the loader to fetch.
+
+use crate::syntax::{Tok, tokenize};
+use crate::parse::{declarations, skip_value};
+
+/// A face a style sheet declares: its family's name (lower case, words joined by one space),
+/// whether it is bold (`font-weight` 600 or more, or `bold`) and italic, and its sources in
+/// order: each URL and its `format()` (lower case, empty if none). `local()` sources are left
+/// out: the browser has no system fonts.
+#[derive(Clone, Drop)]
+pub struct Face {
+    pub family: Vec<u8>,
+    pub bold: bool,
+    pub italic: bool,
+    pub sources: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// At most this many faces from one sheet.
+pub const MAX_FACES: usize = 64;
+
+/// The `@font-face` rules in `css`, at any depth (inside `@media` too, whatever its query), that
+/// name a family and have a URL source.
+pub fn faces(css: &[u8]) -> Vec<Face> {
+    let toks = tokenize(css);
+    let mut out: Vec<Face> = Vec::new();
+    let mut i: usize = 0;
+    while i < toks.len() {
+        let at = match &toks[i] {
+            Tok::AtKeyword(name) => name.eq_ignore_ascii_case(b"font-face"),
+            _ => false,
+        };
+        if !at {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < toks.len() {
+            match &toks[j] {
+                Tok::Whitespace => j += 1,
+                _ => break,
+            }
+        }
+        if j >= toks.len() {
+            break;
+        }
+        let open = match &toks[j] {
+            Tok::OpenCurly => true,
+            _ => false,
+        };
+        if !open {
+            i = j;
+            continue;
+        }
+        let end = skip_value(toks.as_slice(), j);
+        let decls = declarations(toks.as_slice(), j + 1, end.saturating_sub(1));
+        let mut face = Face { family: Vec::new(), bold: false, italic: false, sources: Vec::new() };
+        let mut k: usize = 0;
+        while k < decls.len() {
+            let Some(d) = decls.get(k) else {
+                break
+            };
+            k += 1;
+            let name = d.name.to_ascii_lowercase();
+            if name.as_slice() == b"font-family" {
+                face.family = family_name(d.value.as_slice());
+            } else if name.as_slice() == b"src" {
+                face.sources = sources(d.value.as_slice());
+            } else if name.as_slice() == b"font-weight" {
+                face.bold = bold(d.value.as_slice());
+            } else if name.as_slice() == b"font-style" {
+                face.italic = italic(d.value.as_slice());
+            }
+        }
+        if face.family.len() > 0 && face.sources.len() > 0 && out.len() < MAX_FACES {
+            out.push(face);
+        }
+        i = end;
+    }
+    out
+}
+
+/// A family name as `font-family` gives it: a string, or identifiers joined by single spaces;
+/// lower case.
+pub fn family_name(v: &[Tok]) -> Vec<u8> {
+    let mut name: Vec<u8> = Vec::new();
+    for t in v {
+        match t {
+            Tok::Str(s) => {
+                if name.len() == 0 {
+                    name = s.to_ascii_lowercase();
+                }
+            }
+            Tok::Ident(w) => {
+                if name.len() > 0 {
+                    name.push(b' ');
+                }
+                name.extend_from_slice(w.to_ascii_lowercase().as_slice());
+            }
+            Tok::Comma => break,
+            _ => {}
+        }
+    }
+    name
+}
+
+/// `src`'s URL sources, each with its `format()`.
+fn sources(v: &[Tok]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut url: Option<Vec<u8>> = None;
+    let mut format: Vec<u8> = Vec::new();
+    let mut in_url = false;
+    let mut in_format = false;
+    for t in v {
+        match t {
+            Tok::Url(u) => url = Some(u.clone()),
+            Tok::Function(f) => {
+                let f = f.to_ascii_lowercase();
+                in_url = f.as_slice() == b"url";
+                in_format = f.as_slice() == b"format";
+            }
+            Tok::Str(s) => {
+                if in_url {
+                    url = Some(s.clone());
+                } else if in_format {
+                    format = s.to_ascii_lowercase();
+                }
+            }
+            Tok::Ident(w) => {
+                if in_format {
+                    format = w.to_ascii_lowercase();
+                }
+            }
+            Tok::CloseParen => {
+                in_url = false;
+                in_format = false;
+            }
+            Tok::Comma => {
+                if let Some(u) = url.take() {
+                    out.push((u, core::mem::take(&mut format)));
+                }
+                format = Vec::new();
+            }
+            _ => {}
+        }
+    }
+    if let Some(u) = url.take() {
+        out.push((u, format));
+    }
+    out
+}
+
+fn bold(v: &[Tok]) -> bool {
+    for t in v {
+        match t {
+            Tok::Ident(w) => return w.eq_ignore_ascii_case(b"bold") || w.eq_ignore_ascii_case(b"bolder"),
+            Tok::Number(n) => return n.len() >= 3 && n[0] >= b'6' && n[0] <= b'9',
+            _ => {}
+        }
+    }
+    false
+}
+
+fn italic(v: &[Tok]) -> bool {
+    for t in v {
+        if let Tok::Ident(w) = t {
+            return w.eq_ignore_ascii_case(b"italic") || w.eq_ignore_ascii_case(b"oblique");
+        }
+    }
+    false
+}
+
+/// A family name's hash (FNV-1a, in 31 bits, never 0), as `named` packs it and the loader keys
+/// its faces.
+pub fn hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261;
+    for c in name {
+        h = (h ^ (*c as u32)).wrapping_mul(16777619);
+    }
+    let h = h & 0x7fff_ffff;
+    if h == 0 { 1 } else { h }
+}
+
+/// The first two names of a `font-family` list, hashed (`hash`) and packed into one number:
+/// the first in the low 31 bits, the second above it; 0 for none.
+pub fn named(v: &[Tok]) -> i64 {
+    let mut hashes: Vec<i64> = Vec::new();
+    let mut part: Vec<Tok> = Vec::new();
+    for t in v {
+        match t {
+            Tok::Comma => {
+                let name = family_name(part.as_slice());
+                if name.len() > 0 {
+                    hashes.push(hash(name.as_slice()) as i64);
+                }
+                part = Vec::new();
+            }
+            _ => part.push(t.clone()),
+        }
+    }
+    let name = family_name(part.as_slice());
+    if name.len() > 0 {
+        hashes.push(hash(name.as_slice()) as i64);
+    }
+    let first = match hashes.get(0) {
+        Some(h) => *h & 0x7fff_ffff,
+        None => 0,
+    };
+    let second = match hashes.get(1) {
+        Some(h) => *h & 0x7fff_ffff,
+        None => 0,
+    };
+    first | (second << 31)
+}

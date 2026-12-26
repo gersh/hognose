@@ -107,6 +107,36 @@ FILES = {'/square.png': (png(8, 4, (0, 0xaa, 0)), 'image/png'), '/color': (b'#00
          '/files/data.bin': (bytes(range(256)) * 4, 'application/octet-stream'),
          '/report': (b'col\n1\n', 'text/csv', "attachment; filename*=UTF-8''r%C3%A9port%20..%2F2026.csv; filename=\"fallback.csv\"")}
 
+def woff(ttf):
+    """A WOFF 1.0 file of the TrueType font `ttf`, each table compressed (W3C WOFF 1.0 §5)."""
+    import struct, zlib
+    flavor, n = struct.unpack('>IH', ttf[:6])
+    entries = [struct.unpack('>4sIII', ttf[12 + 16 * k:28 + 16 * k]) for k in range(n)]
+    head = 44 + 20 * n
+    data, dirs = b'', b''
+    for tag, check, off, length in entries:
+        raw = ttf[off:off + length]
+        z = zlib.compress(raw)
+        body = z if len(z) < len(raw) else raw
+        dirs += struct.pack('>4sIIII', tag, head + len(data), len(body), length, check)
+        data += body + b'\0' * (-len(body) % 4)
+    total = 12 + 16 * n + sum(l + (-l % 4) for _, _, _, l in entries)
+    return struct.pack('>4sIIHHIHHIIIII', b'wOFF', flavor, head + len(data), n, 0, total, 1, 0, 0, 0, 0, 0, 0) + dirs + data
+
+SERIF = open(os.path.join(ROOT, 'third_party/freefont/FreeSerif.ttf'), 'rb').read()
+FONTS = {'/fonts/free.woff': woff(SERIF), '/fonts/free.ttf': SERIF}
+FACE = "<style>@font-face {font-family: 'Web Face'; src: url(%s) format('%s')} p {font: 40px 'Web Face', sans-serif; margin: 0}</style>"
+TEXT = "<p>Wag Wag Wag</p>"
+SITE['/webfont.html'] = STYLE + FACE % ('/fonts/free.woff', 'woff') + TEXT
+SITE['/webttf.html'] = STYLE + FACE % ('/fonts/free.ttf', 'truetype') + TEXT
+SITE['/nofont.html'] = STYLE + "<style>p {font: 40px 'Web Face', sans-serif; margin: 0}</style>" + TEXT
+# The linked sheet's URL is relative to the sheet: from the page, ../fonts/ would miss.
+SITE['/deep/er/sheet.html'] = STYLE + "<link rel=stylesheet href=/css/site.css>" + TEXT
+SITE['/css/site.css'] = "@font-face {font-family: 'Web Face'; src: url(../fonts/free.woff)} p {font: 40px 'Web Face', sans-serif; margin: 0}"
+# From another origin (localhost, not 127.0.0.1): used only if CORS allows it.
+SITE['/crossfont.html'] = STYLE + FACE % ('http://localhost:PORT/fonts/free.woff', 'woff') + TEXT
+SITE['/corsfont.html'] = STYLE + FACE % ('http://localhost:PORT/cors/free.woff', 'woff') + TEXT
+
 class Handler(http.server.BaseHTTPRequestHandler):
     log = []
     def reply(self, body, ctype='text/html', disposition=None):
@@ -137,12 +167,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(0.8)
             Handler.log.append(('LATE', path, time.time()))
             self.reply(png(8, 4, (0, 0xaa, 0)), 'image/png')
+        elif path in FONTS or path == '/cors/free.woff':
+            body = FONTS.get(path, FONTS['/fonts/free.woff'])
+            self.send_response(200)
+            self.send_header('Content-Type', 'font/woff')
+            if path.startswith('/cors/'):
+                self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == '/css/site.css':
+            self.reply(SITE[path].encode(), 'text/css')
         elif path == '/echo':
             self.reply(f"{STYLE}{block('#0000ff')}<p>{query}".encode())
         elif path in FILES:
             self.reply(*FILES[path])
         else:
             page = SITE.get(path)
+            if page:
+                page = page.replace('PORT', str(self.server.server_address[1]))
             self.reply(page.encode() if page else None)
     def do_POST(self):
         n = int(self.headers.get('Content-Length', '0'))
@@ -527,6 +570,27 @@ def case_address_bar(base):
         expect(c, 100, BAR + 20, BLUE, 'a host and path')
     finally:
         g.close()
+
+def text_pixels(page, base):
+    """The pixels of the text of `page` (a line at the top), as the gui draws them."""
+    g = Gui(base + page, ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        time.sleep(0.5)
+        return tuple(at(c, x, y) for y in range(BAR, BAR + 50, 2) for x in range(0, 400, 2))
+    finally:
+        g.close()
+
+def case_web_fonts(base):
+    """`@font-face` fonts draw the text: WOFF as the TrueType file it holds; a linked sheet's
+    font URL relative to the sheet; another origin's font only with CORS."""
+    fallback = text_pixels('/nofont.html', base)
+    w = text_pixels('/webfont.html', base)
+    assert w != fallback, 'the WOFF web font draws the text'
+    assert text_pixels('/webttf.html', base) == w, 'the TrueType file draws it the same'
+    assert text_pixels('/deep/er/sheet.html', base) == w, "a linked sheet's font, relative to the sheet"
+    assert text_pixels('/crossfont.html', base) == fallback, "another origin's font without CORS isn't used"
+    assert text_pixels('/corsfont.html', base) == w, "another origin's font with Access-Control-Allow-Origin is"
 
 def case_image(base):
     g = Gui(base + '/image.html', ['--engine', ENGINE])

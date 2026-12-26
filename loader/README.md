@@ -22,3 +22,21 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
 Tested through the browsers: `browse`'s suites (`run_ui_tests`, `run_render_tests`,
 `run_live_tests`, `run_image_page_tests`, `run_cookie_live_tests`, `run_net_tests`) all passed
 after the move, and `run_gui_tests` drives `gui` with it.
+
+## Web fonts
+
+`webfonts.rt` fetches the fonts of the page's `@font-face` rules (`css::faces`): for each
+face, the first source in a format it reads (WOFF, TrueType, OpenType, or no `format()` on a
+URL that isn't `.woff2`, `.eot` or `.svg`), at most 16 fonts a page, `data:` URLs too. A
+font is a CORS request: the page's Content-Security-Policy `font-src` is checked first, a
+font from another origin is sent with `Origin` and without credentials, and it is used only
+if `cors::admit` lets the page read it. A linked sheet's `url()`s are made absolute against
+the sheet's own URL when it is fetched (`rebase`), as the CSS spec resolves them, so that the
+page can resolve them later.
+
+In `gui`, a page with web fonts gets its own font list: the browser's 11 fonts, copied, and
+then its own (so about 20 MB more for such a page), with glyph caches for the web fonts'
+places emptied when the page's fonts change. A page without scripts is shown once its fonts
+are in (Chromium also holds text back while a font loads, for up to 3 seconds; there is no
+such limit here). A page with scripts is shown first as parsed, in the fallback fonts, and
+then with its web fonts once its scripts have run.

@@ -67,6 +67,11 @@ pub struct Page {
     pub arranged: Option<Arranged>,
     /// Whether it is a page's source, shown as a page (`view-source:`).
     pub view: bool,
+    /// With web fonts (`@font-face`): the browser's fonts and then its own, the faces that
+    /// name them, and a number for this set of fonts (0 for none), which the glyph caches go by.
+    pub fonts: Option<Arc<Vec<Font>>>,
+    pub faces: Vec<boxes::WebFace>,
+    pub font_set: u64,
 }
 
 /// A select's options, open over the page: the select, the options, which is lit, and where
@@ -92,6 +97,8 @@ pub struct Browser {
     pub fonts: Arc<Vec<Font>>,
     pub caches: Vec<Cache>,
     pub adv: Advances,
+    /// The `font_set` of the page the caches were last filled for.
+    pub font_set: u64,
     pub width: usize,
     pub height: usize,
     pub history: Vec<Entry>,
@@ -185,7 +192,7 @@ pub fn still(html: &[u8], url: Option<Url>) -> Page {
     let root = root_of(&dom);
     // Its own `<style>` elements (a still page made here has no linked sheets).
     let sheets = css::cascade::style_elements(&dom, root);
-    Page { source: Source::Still(dom), root, sheets, images: loader::no_pictures(), url, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false }
+    Page { source: Source::Still(dom), root, sheets, images: loader::no_pictures(), url, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0 }
 }
 
 #[partial]
@@ -603,7 +610,7 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
             sheets.extend_from_slice(first.as_slice());
             // Parsed again: the scripts get the other copy.
             let copy = loader::parse_fetched(&fetched);
-            let before = Page { source: Source::Still(copy.dom), root: copy.root, sheets, images: loader::no_pictures(), url: address.clone(), typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false };
+            let before = Page { source: Source::Still(copy.dom), root: copy.root, sheets, images: loader::no_pictures(), url: address.clone(), typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0 };
             {
                 let mut g = early.lock();
                 *g = Some(before);
@@ -618,15 +625,62 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
             let mut sheets: Vec<Vec<u8>> = Vec::new();
             sheets.push(NOSCRIPT.to_vec());
             sheets.extend_from_slice(doc.sheets.as_slice());
-            let page = Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false };
+            let mut page = Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0 };
+            attach_fonts(&mut page, &base, f);
             return Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)));
         }
     }
     let base = loader::base_url(&parsed.dom, &fetched.url);
     let sheets = loader::sheets_of(&parsed.dom, root, &base, f);
     let sources = loader::image_sources(&parsed.dom, root, &base, loader::SEEN_PIXELS);
-    let page = Page { source: Source::Still(parsed.dom), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false };
+    let mut page = Page { source: Source::Still(parsed.dom), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0 };
+    attach_fonts(&mut page, &base, f);
     Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)))
+}
+
+/// Fetches the web fonts of `page`'s style sheets (`loader::webfonts`), and if any came, gives
+/// the page the browser's fonts followed by them.
+#[partial]
+#[unconfined]
+fn attach_fonts(page: &mut Page, base: &Url, f: &mut Fetcher) {
+    let web = loader::webfonts::fetch_fonts(page.sheets.as_slice(), base, f);
+    if web.len() == 0 {
+        return;
+    }
+    let Some(builtin) = &f.fonts else {
+        return
+    };
+    let mut all: Vec<Font> = Vec::new();
+    for g in builtin.iter() {
+        all.push(g.clone());
+    }
+    let mut faces: Vec<boxes::WebFace> = Vec::new();
+    for w in web {
+        faces.push(boxes::WebFace { family: w.family, bold: w.bold, font: all.len() });
+        all.push(w.font);
+    }
+    f.font_sets = f.font_sets.saturating_add(1);
+    page.font_set = f.font_sets;
+    page.fonts = Some(Arc::new(all));
+    page.faces = faces;
+}
+
+/// The fonts `b`'s page is drawn with.
+pub fn fonts_of(b: &Browser) -> &[Font] {
+    match &b.page.fonts {
+        Some(a) => a.as_slice(),
+        None => b.fonts.as_slice(),
+    }
+}
+
+/// Empties the glyph caches of the web fonts' places when the page's fonts aren't the ones they
+/// were filled from.
+pub fn sync_fonts(b: &mut Browser) {
+    if b.page.font_set != b.font_set {
+        b.caches.truncate(boxes::text::FONTS);
+        b.adv = boxes::text::Advances::new();
+        b.font_set = b.page.font_set;
+    }
 }
 
 /// Where the element a URL's fragment names starts, in page pixels.
@@ -781,7 +835,8 @@ pub fn repaint(b: &mut Browser) {
     let focus = b.page.focus;
     let width = b.width.min(4096) as i64;
     let vh = view_height(b);
-    let fonts = &b.fonts;
+    let fonts: &[Font] = match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() };
+    let faces = b.page.faces.as_slice();
     let Some(a) = &mut b.page.arranged else {
         arrange(b);
         return
@@ -792,7 +847,8 @@ pub fn repaint(b: &mut Browser) {
         styles: a.styles.as_slice(),
         visuals: a.visuals.as_slice(),
         grids: &a.grids,
-        fonts: fonts.as_slice(),
+        fonts,
+        faces,
         pictures: a.pictures.as_slice(),
         controls: a.controls.as_slice(),
         focus,
@@ -860,7 +916,8 @@ fn arrange_once(b: &mut Browser) {
             styles: styles.as_slice(),
             visuals: visuals.as_slice(),
             grids: &grids,
-            fonts: b.fonts.as_slice(),
+            fonts: match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() },
+            faces: b.page.faces.as_slice(),
             pictures: pictures.as_slice(),
             controls: &[],
             focus: usize::MAX,
@@ -899,7 +956,8 @@ fn arrange_once(b: &mut Browser) {
         styles: styles.as_slice(),
         visuals: visuals.as_slice(),
         grids: &grids,
-        fonts: b.fonts.as_slice(),
+        fonts: match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() },
+        faces: b.page.faces.as_slice(),
         pictures: pictures.as_slice(),
         controls: controls.as_slice(),
         focus: p.focus,
@@ -926,10 +984,19 @@ pub fn clamp(b: &mut Browser) {
     b.page.scroll = shell::clamp_scroll(b.page.scroll, tall, view_height(b));
 }
 
+/// Where the loading strip is `ms` milliseconds in, in a window `w` wide: its left and length.
+fn strip_at(ms: u64, w: usize) -> (i64, i64) {
+    let span = w.min(65536).max(1) as i64;
+    let len = (span / 4).max(8);
+    let x = ((ms % 1200) as i64) * (span + len) / 1200 - len;
+    (x, len)
+}
+
 /// Paints the window: the page, the option list if one is open, and the bar over the top.
 #[partial]
 #[unconfined]
 pub fn draw(b: &mut Browser) -> Vec<u32> {
+    sync_fonts(b);
     let w = b.width;
     let h = b.height;
     let background = match &b.page.arranged {
@@ -941,21 +1008,21 @@ pub fn draw(b: &mut Browser) -> Vec<u32> {
     };
     let scroll = b.page.scroll.saturating_sub(crate::tabs::top(b));
     if let Some(a) = &b.page.arranged {
-        paint(a.items.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, a.bitmaps.as_slice(), scroll);
+        paint(a.items.as_slice(), &mut c, match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() }, &mut b.caches, a.bitmaps.as_slice(), scroll);
     }
     crate::find::keep_up(b);
     crate::select::keep_up(b);
     let mut lit = crate::find::highlights(b);
     lit.extend(crate::select::highlights(b));
-    paint(lit.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], scroll);
+    paint(lit.as_slice(), &mut c, match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() }, &mut b.caches, &[], scroll);
     let marks = crate::tools::highlight(b);
-    paint(marks.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], scroll);
+    paint(marks.as_slice(), &mut c, match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() }, &mut b.caches, &[], scroll);
     if let Some(p) = &b.popup {
         let items = list_items(p);
-        paint(items.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], scroll);
+        paint(items.as_slice(), &mut c, match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() }, &mut b.caches, &[], scroll);
     }
     let panel = crate::tools::panel(b);
-    paint(panel.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], 0);
+    paint(panel.as_slice(), &mut c, match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() }, &mut b.caches, &[], 0);
     b.bar.can_back = b.at > 0;
     b.bar.can_forward = b.at.saturating_add(1) < b.history.len();
     if b.caches.len() == 0 {
@@ -965,11 +1032,11 @@ pub fn draw(b: &mut Browser) -> Vec<u32> {
         shell::draw(&mut c, b.fonts.as_slice(), cache, &mut b.adv, &b.bar);
     }
     let strip = crate::tabs::strip(b);
-    paint(strip.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], 0);
+    paint(strip.as_slice(), &mut c, match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() }, &mut b.caches, &[], 0);
     let mut field = crate::find::field(b);
     field.extend(crate::marks::star(b));
     field.extend(crate::find::zoom_label(b));
-    paint(field.as_slice(), &mut c, b.fonts.as_slice(), &mut b.caches, &[], 0);
+    paint(field.as_slice(), &mut c, match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() }, &mut b.caches, &[], 0);
     if let Some(l) = &b.loading {
         // While a page loads, a blue strip runs along the bar's lower edge.
         let ms: u64 = match (l.started, std::time::Instant::try_now()) {
@@ -979,9 +1046,7 @@ pub fn draw(b: &mut Browser) -> Vec<u32> {
             }
             _ => 0,
         };
-        let span = w.min(65536).max(1) as i64;
-        let len = (span / 4).max(8);
-        let x = ((ms % 1200) as i64) * (span + len) / 1200 - len;
+        let (x, len) = strip_at(ms, w);
         c.fill(raster::Rect { x, y: BAR as i64 - 3, w: len, h: 3 }, 0xff1a73e8);
     }
     c.pixels().to_vec()

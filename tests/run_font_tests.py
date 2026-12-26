@@ -18,6 +18,7 @@ FreeType is freetype-py's bundled build (2.13.2 when this was written).
 
 Usage: run_font_tests.py FONT.ttf... [--binary PATH] [--glyphs N] [-v]
 """
+import io
 import os, random, subprocess, sys
 
 import freetype
@@ -205,6 +206,23 @@ def main():
         ok &= check_metrics(binary, path, data, tt)
         ok &= check_kerning(binary, path, data, tt, rng)
         ok &= check_rendering(binary, path, data, tt, count, rng, verbose)
+        if path.endswith(".ttc"):
+            continue
+        # The same font as WOFF 1.0 (each table zlib-compressed, as fontTools writes it): read
+        # as the font it holds, checked against the same references.
+        w = TTFont(path)
+        w.flavor = "woff"
+        buf = io.BytesIO()
+        w.save(buf)
+        woff = buf.getvalue()
+        print(f"      {os.path.basename(path)} as WOFF ({len(woff)} bytes):")
+        ok &= check_metrics(binary, path, woff, tt)
+        ok &= check_kerning(binary, path, woff, tt, rng)
+        ok &= check_rendering(binary, path, woff, tt, max(count // 4, 1), rng, verbose)
+        cut = dump(binary, ["metrics"], woff[: len(woff) // 2]).decode().strip()
+        fine = cut.startswith("error")
+        print(f"{'ok   ' if fine else 'FAIL '} {os.path.basename(path)}: a WOFF cut in half is refused ({cut[:40]})")
+        ok &= fine
     sys.exit(0 if ok else 1)
 
 

@@ -1,0 +1,103 @@
+//! A page's web fonts: the `@font-face` rules of its style sheets (`css::faces`), each fetched
+//! as the page's `font-src` allows and as CORS allows (a font from another origin needs its
+//! `Access-Control-Allow-Origin`, as in Chromium), then read by `font::parse` (TrueType,
+//! OpenType and WOFF 1.0; not WOFF2 yet).
+
+use web::url::Url;
+use crate::{Fetcher, policy, send_with};
+
+/// At most this many web fonts for a page.
+pub const MAX_FONTS: usize = 16;
+
+/// A web font a page loaded: its family's hash (`css::faces::hash`), whether it is bold, and
+/// the font.
+#[derive(Drop)]
+pub struct WebFont {
+    pub family: u32,
+    pub bold: bool,
+    pub font: font::Font,
+}
+
+/// Whether a source of `format` (empty if it gave none) at `url` is one this browser reads.
+fn readable(format: &[u8], url: &[u8]) -> bool {
+    match format {
+        b"woff" | b"truetype" | b"opentype" => true,
+        b"" => {
+            let path = match url.iter().position(|c| *c == b'?' || *c == b'#') {
+                Some(k) => &url[..k],
+                None => url,
+            };
+            !path.ends_with(b".woff2") && !path.ends_with(b".eot") && !path.ends_with(b".svg")
+        }
+        _ => false,
+    }
+}
+
+/// The web fonts of `sheets` (their URLs absolute, or relative to `base`, the page's URL).
+#[partial]
+#[unconfined]
+pub fn fetch_fonts(sheets: &[Vec<u8>], base: &Url, f: &mut Fetcher) -> Vec<WebFont> {
+    let mut out: Vec<WebFont> = Vec::new();
+    let mut tried: Vec<Vec<u8>> = Vec::new();
+    for sheet in sheets {
+        for face in css::faces::faces(sheet.as_slice()) {
+            if out.len() >= MAX_FONTS || tried.len() >= 4 * MAX_FONTS {
+                return out;
+            }
+            let family = css::faces::hash(face.family.as_slice());
+            if out.iter().any(|w| w.family == family && w.bold == face.bold) {
+                continue;
+            }
+            for (href, format) in face.sources.as_slice() {
+                if !readable(format.as_slice(), href.as_slice()) {
+                    continue;
+                }
+                let bytes = if let Some(data) = boxes::data_url::bytes(href.as_slice()) {
+                    Some(data)
+                } else {
+                    let Some(u) = web::url::parse(href.as_slice(), Some(base)) else {
+                        continue
+                    };
+                    let key = web::url::serialize(&u, false);
+                    if tried.contains(&key) {
+                        continue;
+                    }
+                    tried.push(key);
+                    fetch_font(&u, base, f)
+                };
+                let Some(bytes) = bytes else {
+                    continue
+                };
+                if let Ok(font) = font::parse(bytes) {
+                    out.push(WebFont { family, bold: face.bold, font });
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A font's bytes from `u`, for the page at `page`, if its `font-src` and CORS allow them.
+#[partial]
+#[unconfined]
+fn fetch_font(u: &Url, page: &Url, f: &mut Fetcher) -> Option<Vec<u8>> {
+    if !policy::permitted(f, csp::FONT, u, page) {
+        return None;
+    }
+    let mut origin = net::by_page(page, false);
+    let same = cors::same_origin(u, page);
+    origin.credentials = same;
+    if !same {
+        origin.extra.push(web::http::Header { name: b"Origin".to_vec(), value: cors::origin_of(page) });
+    }
+    let got = send_with(f, u, b"GET", b"", b"", &origin).ok()?;
+    if got.status >= 400 {
+        return None;
+    }
+    if cors::admit(page, &got.url, got.allow.origin.as_slice(), got.allow.credentials.as_slice(), false, got.tainted) {
+        Some(got.body)
+    } else {
+        None
+    }
+}
