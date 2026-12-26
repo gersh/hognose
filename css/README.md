@@ -199,11 +199,12 @@ in the wrong index fails it.
 ## Web fonts
 
 `faces.rt` reads a sheet's `@font-face` rules (at most 64): the family, `font-weight` (bold at
-600 and up), `font-style` (read, not yet matched: an italic face isn't preferred for italic text), and the `src` list's `url()`s with their `format()`s (`local()` is
+600 and up), `font-style` (italic or oblique), and the `src` list's `url()`s with their `format()`s (`local()` is
 skipped). `named` packs the first two names of a `font-family` list as hashes (31 bits each,
 FNV-1a of the lowercased name), which `visual` keeps as `Visual::web` and `boxes` matches
 against the faces the page loaded: the first name that has a face wins, else the generic
-family. Names past the second are not tried (Chromium tries them all), and a hash collision
+family. Of a family's faces, one of the text's style (italic or upright) is taken before one
+of its weight, as CSS Fonts orders them; italic text in an italic face isn't slanted again. Names past the second are not tried (Chromium tries them all), and a hash collision
 between two of the page's family names would pick the wrong face.
 
 ## Limits and deviations

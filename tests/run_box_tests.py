@@ -32,15 +32,16 @@ SIZES = [(800, 600), (360, 640)]
 
 def web_fonts(html, files):
     """The page's `@font-face` rules whose fonts are among `files`, as boxdump's `webfont`
-    records: (family, bold, bytes)."""
+    records: (family, style, bytes), style 1 for bold and 2 for italic."""
     out = []
     for rule in re.findall(r'@font-face\s*\{([^}]*)\}', html):
         family = re.search(r'font-family:\s*(?:"([^"]*)"|\'([^\']*)\'|([^;]*))', rule)
         name = next(g for g in family.groups() if g is not None).strip().lower()
         bold = re.search(r'font-weight:\s*(bold|[6-9]00)', rule) is not None
+        italic = re.search(r'font-style:\s*(italic|oblique)', rule) is not None
         for src in re.findall(r'url\(\s*["\']?([^"\')\s]+)', rule):
             if src in files:
-                out.append((name, bold, files[src]))
+                out.append((name, bold + 2 * italic, files[src]))
                 break
     return out
 
@@ -50,8 +51,8 @@ def boxdump_input(html, command, images=()):
     for f in FONTS:
         out += b'font %d\n' % len(f) + f
     fonts = {src: data for src, data in images if re.search(r'\.(woff|ttf|otf)$', src)}
-    for name, bold, data in web_fonts(html, fonts):
-        out += b'webfont %d %d %s\n' % (len(data), bold, name.replace(' ', '_').encode()) + data
+    for name, style, data in web_fonts(html, fonts):
+        out += b'webfont %d %d %s\n' % (len(data), style, name.replace(' ', '_').encode()) + data
     for src, data in images:
         if src in fonts:
             continue

@@ -8,3 +8,5 @@ kerned):
 - `bold.woff`: DejaVu Serif Bold (the DejaVu fonts' free license), as WOFF 1.0 the same way.
 - `kern.woff`: Inter Regular (SIL Open Font License), with only its `kern` feature
   (`--layout-features='kern' --flavor=woff`): CFF outlines, kerned only in `GPOS`.
+- `italic.woff`: FreeSans Oblique (GNU FreeFont, as `serif`), with no layout features, the
+  italic face of the page's "Web Serif".
