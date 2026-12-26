@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Scaled text**: the text in a scaled box (`transform: scale()`, the `scale` property, and
+  scalings inside scalings) is drawn at the scale, and inline elements' boxes on its lines are
+  scaled with it. The hand page `scale-text.html` is 100.0% of Chromium's pixels, every box
+  within 1 px.
+
 - **Rotation**: `transform: rotate()` (and `rotateZ()`, among other functions) and the `rotate`
   property turn a box and what is in it about its `transform-origin`, drawn as a group after
   layout (`visual::turn`, `raster::turn`, both proved total). The hand page `rotate.html` is

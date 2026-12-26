@@ -144,9 +144,9 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   hand page and 99.9% of its pixels; Wikipedia's main page went from 4.2% to 6.2% of boxes in
   place, and sfpw from 86.5% to 86.7%. Since: counters, nested quotes with `quotes` and
   `<q>`'s own. Not yet: images in `content`, quotes by language, and the text browser.)
-- Text drawn at a `scale`, then masks over more than a background color, and turned edges
-  anti-aliased. (Done: `rotate`, by `transform` and the property, about `transform-origin`,
-  99.7% of the hand page's pixels.)
+- Masks over more than a background color, and turned edges anti-aliased. (Done: `rotate`, by
+  `transform` and the property, about `transform-origin`, 99.7% of the hand page's pixels; text
+  drawn at a `scale`, 100.0%.)
   (`scale` sizes boxes; done: `mask-image` over a background color, as icons use it, and
   partial opacity on boxes, drawn as groups.)
 - Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder), GSUB/GPOS
