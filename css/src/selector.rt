@@ -769,6 +769,117 @@ pub struct Tree {
     pub next: Vec<Option<usize>>,
     /// The element a query is run on, for `:scope`.
     pub scope: Option<usize>,
+    /// The elements in `order` by class name, id and lowercase type name: a selector that needs
+    /// one no element has matches nothing (`absent`), and a compound that needs one is tried
+    /// only on the elements that have it (`candidates`).
+    pub classes: Index,
+    pub ids: Index,
+    pub types: Index,
+}
+
+/// Names, sorted, and for each the elements that have it.
+#[derive(Clone, Drop)]
+pub struct Index {
+    pub keys: Vec<Vec<u8>>,
+    pub posts: Vec<Vec<usize>>,
+}
+
+/// The index of the pairs (name, element).
+fn index(mut pairs: Vec<(Vec<u8>, usize)>) -> Index {
+    pairs.sort_unstable();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut posts: Vec<Vec<usize>> = Vec::new();
+    for (k, e) in pairs {
+        let same = match keys.last() {
+            Some(last) => *last == k,
+            None => false,
+        };
+        if same {
+            if let Some(p) = posts.last_mut() {
+                if p.last() != Some(&e) {
+                    p.push(e);
+                }
+            }
+        } else {
+            keys.push(k);
+            let mut p: Vec<usize> = Vec::new();
+            p.push(e);
+            posts.push(p);
+        }
+    }
+    Index { keys, posts }
+}
+
+/// The elements `index` has under `key`, or None when none has it.
+fn posts<'a>(index: &'a Index, key: &[u8]) -> Option<&'a [usize]> {
+    let Ok(k) = index.keys.binary_search_by(|x| x.as_slice().cmp(key)) else {
+        return None
+    };
+    index.posts.get(k).map(|p| p.as_slice())
+}
+
+/// The class names, ids and lowercase type names of the elements in `order`.
+fn names(dom: &Dom, order: &[usize]) -> (Index, Index, Index) {
+    let mut classes: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut ids: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut types: Vec<(Vec<u8>, usize)> = Vec::new();
+    for &e in order {
+        let Some(el) = dom.element(e) else {
+            continue
+        };
+        types.push((lower(type_name(el)), e));
+        if let Some(v) = attribute_value(dom, e, b"id") {
+            ids.push((v.to_vec(), e));
+        }
+        if let Some(v) = attribute_value(dom, e, b"class") {
+            // The words, as `has_word` splits them.
+            for w in v.split(|c| space(*c)) {
+                if w.len() > 0 {
+                    classes.push((w.to_vec(), e));
+                }
+            }
+        }
+    }
+    (index(classes), index(ids), index(types))
+}
+
+/// Whether some part of `sel` needs a class, id or type that no element in `tree` has, so that
+/// `sel` matches nothing.
+fn absent(tree: &Tree, sel: &Selector) -> bool {
+    for part in &sel.parts {
+        for s in &part.simples {
+            let missing = match s {
+                Simple::Type(name) => posts(&tree.types, name.as_slice()).is_none(),
+                Simple::Id(id) => posts(&tree.ids, id.as_slice()).is_none(),
+                Simple::Class(c) => posts(&tree.classes, c.as_slice()).is_none(),
+                _ => false,
+            };
+            if missing {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The elements `part` can match: those with the class, id or type it needs that the fewest
+/// have, or every element in `tree` when it needs none.
+fn candidates<'a>(tree: &'a Tree, part: &Compound) -> &'a [usize] {
+    let mut best: &'a [usize] = tree.order.as_slice();
+    for s in &part.simples {
+        let p = match s {
+            Simple::Type(name) => posts(&tree.types, name.as_slice()),
+            Simple::Id(id) => posts(&tree.ids, id.as_slice()),
+            Simple::Class(c) => posts(&tree.classes, c.as_slice()),
+            _ => None,
+        };
+        if let Some(p) = p {
+            if p.len() < best.len() {
+                best = p;
+            }
+        }
+    }
+    best
 }
 
 fn nones(n: usize) -> Vec<Option<usize>> {
@@ -843,7 +954,8 @@ pub fn tree(dom: &Dom, root: usize) -> Tree {
             }
         }
     }
-    Tree { order, prev, next, scope: None }
+    let (classes, ids, types) = names(dom, order.as_slice());
+    Tree { order, prev, next, scope: None, classes, ids, types }
 }
 
 fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
@@ -1375,10 +1487,10 @@ pub fn select(dom: &Dom, tree: &Tree, sel: &Selector) -> Vec<bool> {
     let n = dom.len();
     let order = tree.order.as_slice();
     let mut cur = falses(n);
-    if sel.parts.len() == 0 {
+    if sel.parts.len() == 0 || absent(tree, sel) {
         return cur;
     }
-    for &e in order {
+    for &e in candidates(tree, &sel.parts[0]) {
         if matches_compound(dom, tree, &sel.parts[0], e) && e < cur.len() {
             cur[e] = true;
         }
@@ -1407,7 +1519,7 @@ pub fn select(dom: &Dom, tree: &Tree, sel: &Selector) -> Vec<bool> {
             }
         }
         let mut nxt = falses(n);
-        for &e in order {
+        for &e in candidates(tree, part) {
             if flag(reach.as_slice(), e) && matches_compound(dom, tree, part, e) && e < nxt.len() {
                 nxt[e] = true;
             }

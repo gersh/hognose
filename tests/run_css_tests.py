@@ -15,7 +15,8 @@ from cssselect import GenericTranslator, HTMLTranslator, SelectorError
 from lxml import etree
 
 TAGS = ["div", "span", "section", "article", "em", "b", "i", "aside"]
-IDS = ["x", "y", "z"]
+# "a" is a class too, so a selector by id meets elements with that class.
+IDS = ["x", "y", "a"]
 CLASSES = ["a", "b", "c", "d"]
 VALUES = ["foo", "foo-bar", "bar foo", "Foo", "", "xfoox"]
 LANGS = ["en", "en-US", "EN-gb", "fr", "", "english"]

@@ -189,6 +189,13 @@ the transitive combinators (descendant and `~`) carry the "reaches a mark" flag 
 pass. The cost is the number of compounds times the number of nodes. That is linear for a fixed
 selector, and termination is plain loop counting.
 
+`tree` also indexes the elements by class, id and lowercase type name (`Tree::classes`, `ids`,
+`types`). A selector one of whose compounds needs a name no element has matches nothing, and is
+not run (`absent`); most of a big site's rules are like that on any one page. A compound that
+needs a name is tried only on the elements that have it (`candidates`), the fewest of its names'.
+Neither changes what matches. `run_css_tests.py` lets an id be the same as a class, so a lookup
+in the wrong index fails it.
+
 ## Limits and deviations
 
 - **Selectors:**

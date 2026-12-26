@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Faster pages**: selectors that need a class, id or type no element has are skipped, and a
+  compound is tried only on the elements with the names it needs. The big-number code allocates
+  each number once instead of growing it. Wikipedia's HTML5 article, served on loopback, is
+  ready in 12–14 s, not 16 s; a TLS connection to Wikipedia (three P-384 signatures and a P-256
+  one) takes about 2 s of computing, not 3.8 s.
+
 - **Proxies**: `https_proxy`, `http_proxy` and `no_proxy` are followed, with a `CONNECT`
   tunnel through which TLS still runs end to end (7 new cases in `run_net_tests.py`). Through
   this setup's own proxy, Wikipedia's HTML5 article loads in full.

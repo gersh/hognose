@@ -389,6 +389,11 @@ Speed. The big numbers were slow for two reasons, each fixed without touching a 
 Each with the process, on a loaded 4-core machine. Two more planted bugs are refused:
 `pow_digits` multiplying by x instead of x in Montgomery's form, and a 31-bit mask in a pass.
 
+Later, each number in `bignum.rt` and `ecdsa.rt` was made at its full size
+(`Vec::with_capacity`, whose contract is `result ≡ []` like `Vec::new`'s, so the proofs only
+renamed a hypothesis): a connection to Wikipedia, whose chain has three P-384 signatures and
+whose CertificateVerify is P-256, went from 3.8 s to about 2 s.
+
 Left for later, in [ROADMAP.md](ROADMAP.md): projective coordinates (they need Fermat's little
 theorem for p, which the proofs don't have yet: the field inverse would no longer be one
 exponentiation, so the spec's affine formulas would have to be shown equal by field algebra),
