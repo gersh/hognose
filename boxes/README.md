@@ -347,7 +347,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 1,001,784 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 1,007,747 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -385,7 +385,9 @@ its first strong letter). Bracket pairs that are pieces of their own resolve tog
 and are drawn mirrored at odd levels (L4); the kerning between two words at different levels
 is taken back, as they are shaped apart. In a right-to-left block `text-align: start` is the
 right and `end` the left, a block whose margins over-constrain it sits on the right, `<br>`'s
-box is at a line's left end, and list markers are after the content's right edge (a disc
+box is at a line's left end, a flex row (and a column's cross axis), a table's columns and
+a grid's columns start on the right (`rtl-flex-table.html`), and list markers are after the
+content's right edge (a disc
 4 px nearer the text than Chromium draws it). `:dir()` follows `dir` attributes. Explicit
 embedding and isolate characters (U+202A–U+2069) and CSS `unicode-bidi` aren't followed;
 brackets inside a word aren't paired; an isolate inside

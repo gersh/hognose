@@ -95,8 +95,8 @@ shows (the README's site table lists what the suite's sites miss):
   color;
 - WOFF2 web fonts (`@font-face` with TrueType, OpenType and WOFF is done), shaping for
   Indic conjuncts (Arabic letters join now),
-  right-to-left tables, flex rows and logical properties (bidi and right-to-left paragraphs
-  are done), and
+  logical properties in right-to-left blocks (bidi, right-to-left paragraphs, flex, grid and
+  tables are done), and
   a fallback font for emoji (FreeSans, FreeSerif and WenQuanYi Zen Hei are the
   fallbacks now);
 - table cells spanning rows, and SVG text (inline SVG shapes, arcs and SVG files are drawn);
@@ -160,8 +160,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
 - Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder; TrueType, OpenType and
   WOFF 1.0 are done, every box within 1 px of Chromium's on `webfonts.html`, and GPOS pair
   kerning), GSUB/GPOS
-  shaping (Indic), right-to-left tables, flex and logical properties (bidi and right-to-left paragraphs are
-  done), GPOS mark attachment, an emoji fallback, `text-decoration-skip-ink`. (Fallback to
+  shaping (Indic), logical properties in right-to-left blocks (bidi, right-to-left paragraphs, flex, grid and
+  tables are done), GPOS mark attachment, an emoji fallback, `text-decoration-skip-ink`. (Fallback to
   FreeSans and FreeSerif, and Arabic joining, are done; `text-decoration` lines in the color
   of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of
   the hand page's pixels, which took JSR from 98.3% to 100% of tiles.)
