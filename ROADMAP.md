@@ -23,7 +23,7 @@ the repository, and no foreign code in the verified crates.
 
 | Proof | Meaning | Crates |
 |---|---|---|
-| **total** | On every input: no panic, no out-of-bounds access, no overflow, no undefined behaviour, and every loop ends | `tokenizer`, `html`, `css`, `layout`, `web` (URLs, HTTP messages, encodings), `cookie`, `image` (PNG, GIF, JPEG), `font`, `raster`, `visual`, `boxes`, `vnc`, `wasm` (decoder, validator, interpreter), `wasi`, `jsdom`, `shell`, `ui`, `devtools` |
+| **total** | On every input: no panic, no out-of-bounds access, no overflow, no undefined behaviour, and every loop ends | `tokenizer`, `html`, `css`, `layout`, `web` (URLs, HTTP messages, encodings), `cookie`, `image` (PNG, GIF, JPEG), `font`, `raster`, `visual`, `boxes`, `vnc`, `wasm` (decoder, validator, interpreter), `wasi`, `brotli`, `jsdom`, `shell`, `ui`, `devtools` |
 | **never panics** | The same, except termination: the code waits on the network, the keyboard or the viewer | `net`, `loader`, `gui`, `browse`, and the command-line tools |
 
 A few crates prove more than safety:
@@ -155,7 +155,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   drawn at a `scale`, 100.0%.)
   (`scale` sizes boxes; done: `mask-image` over a background color, as icons use it, and
   partial opacity on boxes, drawn as groups.)
-- Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder; TrueType, OpenType and
+- Text: `@font-face` with WOFF2 (the Brotli decoder is done: the `brotli` crate, total and tested
+  against the reference, not yet proved against a spec; TrueType, OpenType and
   WOFF 1.0 are done, every box within 1 px of Chromium's on `webfonts.html`, and GPOS pair
   kerning), GSUB/GPOS
   shaping (Indic) (bidi, right-to-left paragraphs, flex, grid, tables and logical properties

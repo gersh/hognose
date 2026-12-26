@@ -1,0 +1,306 @@
+//! Bits and prefix codes (RFC 7932 sections 2, 3.1 to 3.5).
+//!
+//! Bits are read from the least significant bit of each byte. A prefix code is kept as the
+//! number of codes of each length and its symbols in canonical order, and is decoded a bit at a
+//! time, as zlib's `puff` decodes Deflate's codes. Reading past the end of the input gives zero
+//! bits and marks the reader as bad: the stream is then refused.
+
+/// The longest code length.
+pub const MAX_LENGTH: usize = 15;
+
+/// Where the next bit is, and whether the input ran out or a code was invalid.
+#[derive(Clone, Copy, Drop)]
+pub struct Bits {
+    pub pos: usize,
+    pub bad: bool,
+}
+
+/// The next bit of `d`.
+pub fn bit(d: &[u8], b: &mut Bits) -> u32
+    ensures { result < 2 }
+{
+    let at = b.pos / 8;
+    let v = match d.get(at) {
+        Some(&x) => if ((x as u32) >> (b.pos % 8) as u32) & 1 == 1 { 1 } else { 0 },
+        None => {
+            b.bad = true;
+            0
+        }
+    };
+    b.pos = b.pos.saturating_add(1);
+    v
+}
+
+/// The next `n` bits, the first one least significant.
+pub fn read(d: &[u8], b: &mut Bits, n: u32) -> u32
+    requires { n ≤ 24 }
+    ensures { result < 2 ^ n }
+{
+    let mut v: u32 = 0;
+    for k in 0..n {
+        v |= bit(d, b) << k;
+    }
+    let m: u32 = 1u32 << n;
+    if m == 0 {
+        return 0;
+    }
+    v % m
+}
+
+/// Skips to the next byte: false if the bits skipped aren't all zero.
+pub fn align(d: &[u8], b: &mut Bits) -> bool {
+    let mut zero = true;
+    for _ in 0..8 {
+        if b.pos % 8 == 0 {
+            break;
+        }
+        if bit(d, b) != 0 {
+            zero = false;
+        }
+    }
+    zero
+}
+
+/// A prefix code: how many codes there are of each length 0 to 15, and the symbols in
+/// canonical order (by length, then by value). A code with one symbol takes no bits.
+#[derive(Clone, Drop)]
+pub struct Code {
+    pub count: Vec<u32>,
+    pub symbol: Vec<u32>,
+    pub single: Option<u32>,
+}
+
+/// The code with no symbols, which decodes nothing.
+pub fn empty() -> Code {
+    let mut count: Vec<u32> = Vec::new();
+    count.resize(MAX_LENGTH + 1, 0);
+    Code { count, symbol: Vec::new(), single: None }
+}
+
+/// The canonical code with these code lengths (0 for a symbol not used).
+pub fn build(lengths: &[u32]) -> Code {
+    let mut c = empty();
+    for len in 1..(MAX_LENGTH + 1) {
+        for s in 0..lengths.len() {
+            if s < 65536 && lengths.get(s).copied() == Some(len as u32) {
+                c.symbol.push(s as u32);
+                if let Some(n) = c.count.get_mut(len) {
+                    *n = n.saturating_add(1);
+                }
+            }
+        }
+    }
+    c
+}
+
+/// The code of one symbol, which takes no bits.
+pub fn single(s: u32) -> Code {
+    let mut c = empty();
+    c.single = Some(s);
+    c
+}
+
+/// The next symbol in code `c`; 0, with the reader marked bad, if no code matches.
+pub fn decode(d: &[u8], b: &mut Bits, c: &Code) -> u32 {
+    if let Some(s) = c.single {
+        return s;
+    }
+    let mut code: u64 = 0;
+    let mut first: u64 = 0;
+    let mut index: u64 = 0;
+    for len in 1..(MAX_LENGTH + 1) {
+        code |= bit(d, b) as u64;
+        let count = c.count.get(len).copied().unwrap_or(0) as u64;
+        if code < first.saturating_add(count) {
+            let at = index.saturating_add(code.saturating_sub(first));
+            return match c.symbol.get(at.min(1 << 20) as usize) {
+                Some(&s) => s,
+                None => {
+                    b.bad = true;
+                    0
+                }
+            };
+        }
+        index = index.saturating_add(count);
+        first = first.saturating_add(count) << 1;
+        code <<= 1;
+    }
+    b.bad = true;
+    0
+}
+
+/// How many bits a symbol of an alphabet of `size` takes in a simple prefix code.
+fn alphabet_bits(size: usize) -> u32
+    ensures { result ≤ 16 }
+{
+    for k in 0..17 {
+        if (1usize << k) >= size {
+            return k as u32;
+        }
+    }
+    16
+}
+
+/// The order in which code length code lengths are given (section 3.5).
+const ORDER: [usize; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// A code length code length, in the fixed variable-length code of section 3.5.
+fn code_length_length(d: &[u8], b: &mut Bits) -> u32
+    ensures { result ≤ 5 }
+{
+    let two = bit(d, b) | (bit(d, b) << 1);
+    match two {
+        0 => 0,
+        1 => 4,
+        2 => 3,
+        _ => {
+            if bit(d, b) == 0 {
+                2
+            } else if bit(d, b) == 0 {
+                1
+            } else {
+                5
+            }
+        }
+    }
+}
+
+/// Reads a prefix code over an alphabet of `size` symbols (section 3.2 to 3.5): None if it is
+/// invalid.
+pub fn read_code(d: &[u8], b: &mut Bits, size: usize) -> Option<Code> {
+    if size == 0 || size > 1024 {
+        return None;
+    }
+    let hskip = read(d, b, 2);
+    if hskip == 1 {
+        return simple(d, b, size);
+    }
+    // The code length code.
+    let mut cl: [u32; 18] = [0; 18];
+    let mut space: i64 = 32;
+    let mut codes: u32 = 0;
+    for i in (hskip as usize)..18 {
+        let v = code_length_length(d, b);
+        if let Some(&o) = ORDER.get(i) {
+            if o < 18 {
+                cl[o] = v;
+            }
+        }
+        if v != 0 {
+            space = space.saturating_sub(32 >> v);
+            codes = codes.saturating_add(1);
+            if space <= 0 {
+                break;
+            }
+        }
+    }
+    if !(codes == 1 || space == 0) {
+        return None;
+    }
+    let cl_code = if codes == 1 {
+        let mut s: u32 = 0;
+        for k in 0..18 {
+            if cl[k] != 0 {
+                s = k as u32;
+            }
+        }
+        single(s)
+    } else {
+        build(&cl)
+    };
+    // The symbols' code lengths.
+    let mut lengths: Vec<u32> = Vec::new();
+    lengths.resize(size, 0);
+    let mut symbol: usize = 0;
+    let mut previous: u32 = 8;
+    let mut repeat: u64 = 0;
+    let mut repeat_length: u32 = 0;
+    let mut space: i64 = 32768;
+    for _ in 0..(size + 1) {
+        if symbol >= size || space <= 0 || b.bad {
+            break;
+        }
+        let c = decode(d, b, &cl_code);
+        if c < 16 {
+            repeat = 0;
+            if let Some(l) = lengths.get_mut(symbol) {
+                *l = c;
+            }
+            symbol = symbol.saturating_add(1);
+            if c != 0 {
+                previous = c;
+                space = space.saturating_sub(32768 >> c);
+            }
+        } else {
+            let extra = if c == 16 { 2 } else { 3 };
+            let length = if c == 16 { previous } else { 0 };
+            if repeat_length != length {
+                repeat = 0;
+                repeat_length = length;
+            }
+            let old = repeat;
+            if repeat > 0 {
+                repeat = repeat.saturating_sub(2) << extra;
+            }
+            repeat = repeat.saturating_add(read(d, b, extra) as u64 + 3);
+            let delta = repeat.saturating_sub(old);
+            if (symbol as u64).saturating_add(delta) > size as u64 {
+                return None;
+            }
+            for _ in 0..delta {
+                if let Some(l) = lengths.get_mut(symbol) {
+                    *l = length;
+                }
+                symbol = symbol.saturating_add(1);
+            }
+            if length != 0 {
+                space = space.saturating_sub((delta.min(1 << 20) as i64).saturating_mul(32768 >> (length & 15)));
+            }
+        }
+    }
+    if space != 0 || b.bad {
+        return None;
+    }
+    Some(build(lengths.as_slice()))
+}
+
+/// A simple prefix code (section 3.4): one to four symbols with fixed code lengths.
+fn simple(d: &[u8], b: &mut Bits, size: usize) -> Option<Code> {
+    let n = read(d, b, 2) as usize + 1;
+    let bits = alphabet_bits(size);
+    let mut syms: [u32; 4] = [0; 4];
+    for k in 0..n.min(4) {
+        let s = read(d, b, bits);
+        if s as usize >= size {
+            return None;
+        }
+        for j in 0..k {
+            if syms[j] == s {
+                return None;
+            }
+        }
+        syms[k] = s;
+    }
+    if n == 1 {
+        return Some(single(syms[0]));
+    }
+    let shape: [u32; 4] = match n {
+        2 => [1, 1, 0, 0],
+        3 => [1, 2, 2, 0],
+        _ => {
+            if bit(d, b) == 0 {
+                [2, 2, 2, 2]
+            } else {
+                [1, 2, 3, 3]
+            }
+        }
+    };
+    let mut lengths: Vec<u32> = Vec::new();
+    lengths.resize(size, 0);
+    for k in 0..n.min(4) {
+        if let Some(l) = lengths.get_mut(syms[k] as usize) {
+            *l = shape[k];
+        }
+    }
+    Some(build(lengths.as_slice()))
+}

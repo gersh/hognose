@@ -1,0 +1,418 @@
+//! Compressed meta-blocks (RFC 7932 sections 4 to 9): block types and counts, context maps, the
+//! prefix codes, and the commands that insert literals and copy earlier bytes or dictionary words.
+
+use crate::prefix::{Bits, Code, bit, decode, read, read_code};
+use crate::tables::{LOOKUP, TRANSFORMS, transform};
+
+/// What carries over from one meta-block to the next: the last four distances, most recent
+/// first.
+#[derive(Clone, Copy, Drop)]
+pub struct Carry {
+    pub last: [u32; 4],
+}
+
+/// The distances at the start of a stream.
+pub fn carry() -> Carry {
+    Carry { last: [4, 11, 15, 16] }
+}
+
+/// A block category (literals, commands or distances): its block types, the codes that switch
+/// between them, the current and previous type and how much is left of the current block.
+#[derive(Clone, Drop)]
+struct Category {
+    types: usize,
+    type_code: Code,
+    count_code: Code,
+    now: usize,
+    previous: usize,
+    left: u32,
+}
+
+/// The first block count of each block count code, and its number of extra bits (section 6).
+const COUNT_BASE: [u32; 26] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241,
+    305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625];
+const COUNT_BITS: [u32; 26] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11,
+    12, 13, 24];
+
+/// Insert and copy length codes (section 5).
+const INSERT_BASE: [u32; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194,
+    322, 578, 1090, 2114, 6210, 22594];
+const INSERT_BITS: [u32; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12,
+    14, 24];
+const COPY_BASE: [u32; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134,
+    198, 326, 582, 1094, 2118];
+const COPY_BITS: [u32; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10,
+    24];
+
+/// Where each cell of insert-and-copy codes starts its insert and copy codes (section 5).
+const INSERT_CELL: [u32; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
+const COPY_CELL: [u32; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
+
+/// How many bits pick a dictionary word of each length 0 to 24 (section 8).
+const WORD_BITS: [u32; 25] = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7,
+    6, 6, 5, 5];
+
+/// A number in the variable-length code of NBLTYPES and NTREES (section 9.2): 0 to 255.
+pub fn small(d: &[u8], b: &mut Bits) -> usize
+    ensures { result < 256 }
+{
+    if bit(d, b) == 0 {
+        return 0;
+    }
+    let n = read(d, b, 3);
+    if n == 0 {
+        return 1;
+    }
+    (1usize << n) + read(d, b, n) as usize
+}
+
+/// A block count, in code `c`.
+fn count(d: &[u8], b: &mut Bits, c: &Code) -> u32 {
+    let s = decode(d, b, c) as usize;
+    match (COUNT_BASE.get(s), COUNT_BITS.get(s)) {
+        (Some(&base), Some(&n)) => base.saturating_add(read(d, b, n.min(24))),
+        _ => {
+            b.bad = true;
+            0
+        }
+    }
+}
+
+/// A category's block types and its first block count.
+fn category(d: &[u8], b: &mut Bits) -> Option<Category> {
+    let types = small(d, b) + 1;
+    if types < 2 {
+        return Some(Category {
+            types,
+            type_code: crate::prefix::empty(),
+            count_code: crate::prefix::empty(),
+            now: 0,
+            previous: 1,
+            left: 1 << 24,
+        });
+    }
+    let type_code = read_code(d, b, types + 2)?;
+    let count_code = read_code(d, b, 26)?;
+    let left = count(d, b, &count_code);
+    Some(Category { types, type_code, count_code, now: 0, previous: 1, left })
+}
+
+/// Switches a category to its next block type (section 6).
+fn switch(d: &[u8], b: &mut Bits, c: &mut Category) {
+    if c.types < 2 {
+        b.bad = true;
+        return;
+    }
+    let s = decode(d, b, &c.type_code) as usize;
+    let t = if s == 0 {
+        c.previous
+    } else if s == 1 {
+        c.now.saturating_add(1)
+    } else {
+        s - 2
+    };
+    let t = if t >= c.types { t - c.types } else { t };
+    c.previous = c.now;
+    c.now = t;
+    c.left = count(d, b, &c.count_code);
+}
+
+/// Takes one from a category's block count, switching blocks first if it is used up.
+fn take(d: &[u8], b: &mut Bits, c: &mut Category) {
+    if c.left == 0 {
+        switch(d, b, c);
+    }
+    c.left = c.left.saturating_sub(1);
+}
+
+/// Undoes the move-to-front transform of a context map (section 7.3).
+fn unmove(map: &mut [u8]) {
+    let mut order: [u8; 256] = [0; 256];
+    for k in 0..256 {
+        order[k] = k as u8;
+    }
+    for i in 0..map.len() {
+        let at = map.get(i).copied().unwrap_or(0) as usize;
+        let v = order[at];
+        if let Some(m) = map.get_mut(i) {
+            *m = v;
+        }
+        for j in 0..at {
+            let k = at - j;
+            order[k] = order[k - 1];
+        }
+        order[0] = v;
+    }
+}
+
+/// A context map of `size` entries over `trees` prefix codes (section 7.3).
+fn context_map(d: &[u8], b: &mut Bits, size: usize, trees: usize) -> Option<Vec<u8>> {
+    let mut map: Vec<u8> = Vec::new();
+    map.resize(size, 0);
+    if trees < 2 {
+        return Some(map);
+    }
+    let rle = if bit(d, b) == 1 { read(d, b, 4) as usize + 1 } else { 0 };
+    let code = read_code(d, b, trees.saturating_add(rle))?;
+    let mut i: usize = 0;
+    for _ in 0..size {
+        if i >= size || b.bad {
+            break;
+        }
+        let s = decode(d, b, &code) as usize;
+        if s == 0 {
+            i += 1;
+        } else if s <= rle {
+            let r = s.min(16);
+            let run = (1usize << r).saturating_add(read(d, b, r as u32) as usize);
+            if i.saturating_add(run) > size {
+                return None;
+            }
+            i += run;
+        } else {
+            if let Some(m) = map.get_mut(i) {
+                *m = ((s - rle) % 256) as u8;
+            }
+            i += 1;
+        }
+    }
+    if bit(d, b) == 1 {
+        unmove(map.as_mut_slice());
+    }
+    if b.bad { None } else { Some(map) }
+}
+
+/// `n` prefix codes over an alphabet of `size` symbols.
+fn codes(d: &[u8], b: &mut Bits, n: usize, size: usize) -> Option<Vec<Code>> {
+    let mut v: Vec<Code> = Vec::new();
+    for _ in 0..n {
+        v.push(read_code(d, b, size)?);
+    }
+    Some(v)
+}
+
+/// The literal context of the last two bytes in context mode `mode` (section 7.1).
+fn context(mode: u8, p1: u8, p2: u8) -> usize {
+    let base = (mode as usize & 3) * 512;
+    let a = LOOKUP.get(base + p1 as usize).copied().unwrap_or(0);
+    let b = LOOKUP.get(base + 256 + p2 as usize).copied().unwrap_or(0);
+    (a | b) as usize
+}
+
+/// Distance code `code` as a distance, given the parameters of the meta-block (section 4).
+fn distance(d: &[u8], b: &mut Bits, code: u32, carry: &Carry, direct: u32, postfix: u32) -> u64 {
+    if code < 4 {
+        return carry.last[(code & 3) as usize] as u64;
+    }
+    if code < 16 {
+        let from = (if code < 10 { carry.last[0] } else { carry.last[1] }) as i64;
+        let k = if code < 10 { code - 4 } else { code - 10 };
+        let delta: i64 = match k {
+            0 => -1,
+            1 => 1,
+            2 => -2,
+            3 => 2,
+            4 => -3,
+            _ => 3,
+        };
+        let v = from + delta;
+        return if v <= 0 { u64::MAX } else { v as u64 };
+    }
+    if code < direct.saturating_add(16) {
+        return (code - 15) as u64;
+    }
+    let x = code.saturating_sub(direct).saturating_sub(16);
+    let p = postfix.min(3);
+    let h = x >> p;
+    let low = (x % (1u32 << p)) as u64;
+    let n = (1 + (h >> 1)).min(24);
+    let offset = (2u64 + (h % 2) as u64) << n;
+    let v = offset.saturating_sub(4).saturating_add(read(d, b, n) as u64);
+    v.saturating_mul(1u64 << p).saturating_add(low).saturating_add(direct as u64).saturating_add(1)
+}
+
+/// Applies transform `t` to a dictionary word (Appendix B).
+fn transformed(word: &[u8], t: usize, out: &mut Vec<u8>) {
+    let (prefix, kind, suffix) = transform(t);
+    for &c in prefix {
+        out.push(c);
+    }
+    let len = word.len();
+    let (from, to) = if kind <= 9 {
+        (0, len.saturating_sub(kind as usize))
+    } else if kind >= 12 {
+        let skip = (kind as usize) - 11;
+        (skip.min(len), len)
+    } else {
+        (0, len)
+    };
+    let start = out.len();
+    for i in from..to {
+        out.push(word.get(i).copied().unwrap_or(0));
+    }
+    if kind == 10 || kind == 11 {
+        let mut at = start;
+        for _ in 0..len {
+            if at >= out.len() {
+                break;
+            }
+            at = at.saturating_add(upper(out.as_mut_slice(), at));
+            if kind == 10 {
+                break;
+            }
+        }
+    }
+    for &c in suffix {
+        out.push(c);
+    }
+}
+
+/// Brotli's uppercasing of the character at `at` (RFC 7932 Appendix B): how many bytes it took.
+/// Bytes past the end of `w` are not changed.
+fn upper(w: &mut [u8], at: usize) -> usize {
+    let c = w.get(at).copied().unwrap_or(0);
+    if c < 0xc0 {
+        if c >= b'a' && c <= b'z' {
+            if let Some(x) = w.get_mut(at) {
+                *x = c ^ 32;
+            }
+        }
+        return 1;
+    }
+    if c < 0xe0 {
+        if let Some(x) = w.get_mut(at.saturating_add(1)) {
+            *x = *x ^ 32;
+        }
+        return 2;
+    }
+    if let Some(x) = w.get_mut(at.saturating_add(2)) {
+        *x = *x ^ 5;
+    }
+    3
+}
+
+/// Where words of length `len` start in the dictionary (lengths below 4 have no words).
+fn word_offset(len: usize) -> usize {
+    let mut at: usize = 0;
+    for l in 0..len.min(25) {
+        if WORD_BITS[l] > 0 {
+            at = at.saturating_add(l << WORD_BITS[l].min(11));
+        }
+    }
+    at
+}
+
+/// Decodes a compressed meta-block of `mlen` bytes onto `out`, after its MLEN and
+/// ISUNCOMPRESSED: false if it is malformed. `window` is the largest backward distance.
+pub fn compressed(d: &[u8], b: &mut Bits, out: &mut Vec<u8>, mlen: usize, window: usize,
+                  carry: &mut Carry) -> bool {
+    let Some(mut lit) = category(d, b) else { return false };
+    let Some(mut cmd) = category(d, b) else { return false };
+    let Some(mut dist) = category(d, b) else { return false };
+    let postfix = read(d, b, 2);
+    let direct = read(d, b, 4) << postfix;
+    let mut modes: Vec<u8> = Vec::new();
+    for _ in 0..lit.types {
+        modes.push(read(d, b, 2) as u8);
+    }
+    let lit_trees = small(d, b) + 1;
+    let Some(lit_map) = context_map(d, b, lit.types.saturating_mul(64), lit_trees) else { return false };
+    let dist_trees = small(d, b) + 1;
+    let Some(dist_map) = context_map(d, b, dist.types.saturating_mul(4), dist_trees) else { return false };
+    let Some(lit_codes) = codes(d, b, lit_trees, 256) else { return false };
+    let Some(cmd_codes) = codes(d, b, cmd.types, 704) else { return false };
+    let dist_size = 16 + direct as usize + (48usize << postfix);
+    let Some(dist_codes) = codes(d, b, dist_trees, dist_size) else { return false };
+    if b.bad {
+        return false;
+    }
+    let end = out.len().saturating_add(mlen);
+    // Every command makes a byte or reads a bit, except one that copies an empty word without
+    // reading anything, which the reference decoder repeats forever.
+    let rounds = mlen.saturating_add(d.len().saturating_mul(8)).saturating_add(2);
+    for _ in 0..rounds {
+        if out.len() >= end {
+            return !b.bad;
+        }
+        if b.bad {
+            return false;
+        }
+        take(d, b, &mut cmd);
+        let Some(cc) = cmd_codes.get(cmd.now) else { return false };
+        let c = decode(d, b, cc) as usize;
+        let cell = (c >> 6).min(10);
+        let ins = (INSERT_CELL[cell] as usize + ((c >> 3) & 7)).min(23);
+        let cop = (COPY_CELL[cell] as usize + (c & 7)).min(23);
+        let insert = INSERT_BASE[ins] as usize + read(d, b, INSERT_BITS[ins].min(24)) as usize;
+        let copy = COPY_BASE[cop] as usize + read(d, b, COPY_BITS[cop].min(24)) as usize;
+        if insert > end - out.len() {
+            return false;
+        }
+        for _ in 0..insert {
+            take(d, b, &mut lit);
+            let n = out.len();
+            let p1 = if n >= 1 { out.get(n - 1).copied().unwrap_or(0) } else { 0 };
+            let p2 = if n >= 2 { out.get(n - 2).copied().unwrap_or(0) } else { 0 };
+            let mode = modes.get(lit.now).copied().unwrap_or(0);
+            let tree = lit_map.get(lit.now.saturating_mul(64).saturating_add(context(mode, p1, p2)))
+                .copied().unwrap_or(0);
+            let Some(lc) = lit_codes.get(tree as usize) else { return false };
+            out.push((decode(d, b, lc) % 256) as u8);
+        }
+        if out.len() >= end {
+            return !b.bad;
+        }
+        // The distance: implicitly the last one in the first two cells.
+        let code: u32 = if c < 128 {
+            0
+        } else {
+            take(d, b, &mut dist);
+            let ctx = if copy > 4 { 3 } else { copy - 2 };
+            let tree = dist_map.get(dist.now.saturating_mul(4).saturating_add(ctx)).copied().unwrap_or(0);
+            let Some(dc) = dist_codes.get(tree as usize) else { return false };
+            decode(d, b, dc)
+        };
+        let dv = distance(d, b, code, carry, direct, postfix);
+        let max = out.len().min(window) as u64;
+        if dv > max {
+            // A static dictionary word (section 8).
+            if dv > 0x7fff_fffc || copy < 4 || copy > 24 {
+                return false;
+            }
+            let address = (dv - max - 1) as usize;
+            let nbits = WORD_BITS[copy.min(24)].min(11);
+            let word = address % (1usize << nbits);
+            let t = address >> nbits;
+            if t >= TRANSFORMS {
+                return false;
+            }
+            let at = word_offset(copy).saturating_add(word.saturating_mul(copy));
+            let mut w: Vec<u8> = Vec::new();
+            for k in 0..copy {
+                w.push(crate::dict::byte(at.saturating_add(k)));
+            }
+            let before = out.len();
+            transformed(w.as_slice(), t, out);
+            let made = out.len().saturating_sub(before);
+            if made == 0 && dv <= 120 {
+                return false;
+            }
+            if out.len() > end {
+                return false;
+            }
+        } else {
+            if copy > end - out.len() {
+                return false;
+            }
+            let back = dv as usize;
+            for _ in 0..copy {
+                let v = out.get(out.len().saturating_sub(back)).copied().unwrap_or(0);
+                out.push(v);
+            }
+            if code != 0 {
+                carry.last = [dv.min(0xffff_ffff) as u32, carry.last[0], carry.last[1], carry.last[2]];
+            }
+        }
+    }
+    false
+}

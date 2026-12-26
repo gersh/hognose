@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Brotli**: a new crate, `brotli`, decodes RFC 7932 streams, the first step to WOFF2 fonts.
+  It is total (no crash, overflow or endless loop on any input) and tested against the
+  reference decoder on 1,067 streams and 2,000 fuzzed ones; what it decodes isn't proved.
 - **Mark attachment**: Arabic harakat, Hebrew points and other combining marks sit on
   their letter's `GPOS` anchors (`mark`), and a mark stacked on another on its anchors
   (`mkmk`), as HarfBuzz places them. The pointed words on `arabic.html`, `bidi.html` and

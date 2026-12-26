@@ -1,0 +1,116 @@
+//! Brotli (RFC 7932), the compression of WOFF2 fonts and of `Content-Encoding: br`.
+//!
+//! `decompress` decodes a whole stream: its window size, then meta-blocks that are compressed
+//! (`meta`), stored or metadata. Prefix codes are in `prefix`; the static dictionary and the
+//! word transforms are data generated from the reference implementation (`dict`, `tables`).
+//!
+//! Every function is total: a malformed or truncated stream gives None, never a crash, and the
+//! output is never longer than the limit the caller gives. The decoder is tested against the
+//! reference decoder but not proved against a specification of the format.
+
+#![total]
+
+pub mod dict;
+pub mod meta;
+pub mod prefix;
+pub mod tables;
+
+use prefix::{Bits, align, bit, read};
+
+/// The window size of a stream (section 9.1): its log, or None if it is invalid (or the
+/// large-window extension, which RFC 7932 does not have).
+fn window_bits(d: &[u8], b: &mut Bits) -> Option<u32>
+    ensures { (w : ℕ) → result ≡ Some w → w ≤ 24 }
+{
+    if bit(d, b) == 0 {
+        return Some(16);
+    }
+    let n = read(d, b, 3);
+    if n != 0 {
+        return Some(17 + n);
+    }
+    let m = read(d, b, 3);
+    if m == 1 {
+        return None;
+    }
+    if m != 0 { Some(8 + m) } else { Some(17) }
+}
+
+/// The decoded bytes of Brotli stream `d`, or None if it is malformed, truncated, followed by
+/// more bytes, or would decode to more than `limit` bytes.
+pub fn decompress(d: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut b = Bits { pos: 0, bad: false };
+    let wbits = window_bits(d, &mut b)?;
+    let window = (1usize << wbits).saturating_sub(16);
+    let mut out: Vec<u8> = Vec::new();
+    let mut carry = meta::carry();
+    // Every meta-block but an empty last one reads at least 8 bits.
+    for _ in 0..(d.len() + 1) {
+        if b.bad {
+            return None;
+        }
+        let last = bit(d, &mut b) == 1;
+        if last && bit(d, &mut b) == 1 {
+            break;
+        }
+        let nibbles = read(d, &mut b, 2);
+        if nibbles == 3 {
+            // Metadata, skipped.
+            if bit(d, &mut b) != 0 {
+                return None;
+            }
+            let bytes = read(d, &mut b, 2);
+            let mut skip: usize = 0;
+            for i in 0..bytes {
+                let v = read(d, &mut b, 8) as usize;
+                if i + 1 == bytes && bytes > 1 && v == 0 {
+                    return None;
+                }
+                skip = skip.saturating_add(v << (8 * i));
+            }
+            if bytes > 0 {
+                skip = skip.saturating_add(1);
+            }
+            if !align(d, &mut b) {
+                return None;
+            }
+            b.pos = b.pos.saturating_add(skip.saturating_mul(8));
+            if b.pos > d.len().saturating_mul(8) {
+                return None;
+            }
+        } else {
+            let n = nibbles + 4;
+            let mut mlen: usize = 0;
+            for i in 0..n {
+                let v = read(d, &mut b, 4) as usize;
+                if i + 1 == n && n > 4 && v == 0 {
+                    return None;
+                }
+                mlen = mlen.saturating_add(v << (4 * i));
+            }
+            mlen = mlen.saturating_add(1);
+            let stored = !last && bit(d, &mut b) == 1;
+            if b.bad || mlen > limit.saturating_sub(out.len()) {
+                return None;
+            }
+            if stored {
+                if !align(d, &mut b) {
+                    return None;
+                }
+                let at = b.pos / 8;
+                let bytes = d.get(at..at.saturating_add(mlen))?;
+                out.extend_from_slice(bytes);
+                b.pos = b.pos.saturating_add(mlen.saturating_mul(8));
+            } else if !meta::compressed(d, &mut b, &mut out, mlen, window, &mut carry) {
+                return None;
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    if b.bad || !align(d, &mut b) || b.pos / 8 != d.len() {
+        return None;
+    }
+    Some(out)
+}
