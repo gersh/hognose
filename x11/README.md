@@ -25,7 +25,8 @@ pixel, least significant byte first, in strips that fit the server's longest req
   ChangeProperty (the title, and WM_PROTOCOLS so the window manager's close button asks rather
   than cuts the connection), InternAtom, GetKeyboardMapping, CreateGC, MapWindow, PutImage, and
   for the clipboard SetSelectionOwner, ConvertSelection, GetProperty and SendEvent (a
-  SelectionNotify).
+  SelectionNotify); for the pointer's shape OpenFont, CreateGlyphCursor (the cursor font's arrow,
+  hand and text bar) and ChangeWindowAttributes.
 - The server's messages, buffered until whole: key presses and releases turned into keysyms by
   the keyboard map (the second keysym with Shift, or a letter's capital), button presses and
   releases (the wheel is buttons 4 and 5), motion, the last of a run of exposures, a new size
@@ -49,13 +50,14 @@ reading pixels back from the server: the page is drawn under the bar, typing sho
 click follows a link, the wheel scrolls both ways, a new window size lays the page out again, the
 window manager's close ends the browser, and a server that wants a cookie is answered with the
 Xauthority file's and refuses a client without one, Ctrl+V pastes another client's clipboard
-into a field, and another client pastes what Ctrl+C copied. Six planted bugs are caught: buttons
+into a field, another client pastes what Ctrl+C copied, and the pointer is a hand over a link
+and a text bar over a field and the address (its image read back with XFixes). Seven planted bugs are caught: buttons
 numbered one off (typing, the link and the wheel fail), ConfigureNotify ignored (the resize
 fails), the cookie not sent (the server refuses), the close ignored, Ctrl+V not asking for the
-clipboard, and requests for it answered with nothing.
+clipboard, requests for it answered with nothing, and the shape never changed.
 
 ## Not yet
 
-The PRIMARY selection (middle-button paste), clipboard text longer than about 64 KB (INCR), the
-cursor's shape, keyboards with more than Shift's level (AltGr),
+The PRIMARY selection (middle-button paste), clipboard text longer than about 64 KB (INCR), CSS
+`cursor`, keyboards with more than Shift's level (AltGr),
 input methods, and servers whose screens have no 24-bit TrueColor visual stored in 32 bits.

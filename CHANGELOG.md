@@ -7,9 +7,9 @@ new; the README has what is verified and how it is tested.
 
 - **A window of its own on Linux**: `gui --x11` (or `--display :N`) shows the browser in an X
   window instead of serving VNC: drawn with only what changed sent, typing, clicks, the wheel,
-  resizing, the window manager's close and the clipboard (Ctrl+C, Ctrl+V), with the Xauthority
-  cookie. The `x11` crate speaks the
-  protocol and is proved total. `tests/run_x11_tests.py` runs it on Xvfb (10 cases).
+  resizing, the window manager's close, the clipboard (Ctrl+C, Ctrl+V) and a hand over links,
+  with the Xauthority cookie. The `x11` crate speaks the
+  protocol and is proved total. `tests/run_x11_tests.py` runs it on Xvfb (11 cases).
 
 - **Scaled text**: the text in a scaled box (`transform: scale()`, the `scale` property, and
   scalings inside scalings) is drawn at the scale, and inline elements' boxes on its lines are

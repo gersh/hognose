@@ -48,8 +48,9 @@ written in Rattle and proved. Phases end with a check-in, as before.
 
 - G4: `gui --x11` and the `x11` crate (`#![total]`): setup with MIT-MAGIC-COOKIE-1, a window
   with WM_DELETE_WINDOW, PutImage in strips of only what changed, keys through the keyboard map,
-  buttons, motion, exposure and new sizes, and the CLIPBOARD selection both ways.
-  `tests/run_x11_tests.py` on Xvfb, 10 cases, six planted bugs caught. Screenshots are read back
+  buttons, motion, exposure and new sizes, the CLIPBOARD selection both ways, and the
+  pointer's shape over links and fields. `tests/run_x11_tests.py` on Xvfb, 11 cases, seven planted
+  bugs caught. Screenshots are read back
   with GetImage, not `xwd`.
 
 **I1, the `image` crate (done).**

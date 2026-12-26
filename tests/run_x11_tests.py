@@ -2,7 +2,8 @@
 """Drives `gui --x11`, the browser in its own window on an X server, on Xvfb: it draws the page
 there, takes typing and clicks (sent with XTEST), scrolls with the wheel, lays the page out again
 when the window changes size, ends when the window manager asks it to close, and connects with
-an Xauthority cookie, and pastes from and copies to the X clipboard.
+an Xauthority cookie, pastes from and copies to the X clipboard, and shows a hand over links and a text bar over
+fields.
 
     python3 tests/run_x11_tests.py [-k NAME] [--show DIR]
 
@@ -227,6 +228,29 @@ def case_close(s):
     check(status == 0, f'closing the window ends the browser with status 0 (got {status})')
 
 
+def cursor_at(s, x, y):
+    """The cursor's image when the pointer is at (x, y), by XFixes, as (width, height, pixels)."""
+    from Xlib.ext import xfixes
+    xtest.fake_input(s.c, X.MotionNotify, x=x, y=y)
+    s.c.sync()
+    time.sleep(0.6)
+    s.c.xfixes_query_version()
+    img = s.c.xfixes_get_cursor_image(s.c.screen().root)
+    return (img.width, img.height, tuple(img.cursor_image))
+
+
+def case_cursor(s):
+    blank = cursor_at(s, 400, BAR + 300)
+    link = cursor_at(s, 10, BAR + 30)
+    field = cursor_at(s, 150, BAR + 75)
+    bar = cursor_at(s, 300, 18)
+    back = cursor_at(s, 400, BAR + 300)
+    check(link != blank, 'over a link the pointer is a different shape (a hand)')
+    check(field != blank and field != link, 'over a field it is a third shape (a text bar)')
+    check(bar == field, 'over the address it is the text bar too')
+    check(back == blank, 'back over the page it is the arrow again')
+
+
 def case_paste(s):
     # Another client owns the clipboard and answers for its text.
     import threading
@@ -312,6 +336,7 @@ CASES = [
     ('resize', 'right.html', case_resize),
     ('close', 'first.html', case_close),
     ('paste', 'first.html', case_paste),
+    ('cursor', 'first.html', case_cursor),
     ('copy', 'text.html', case_copy),
 ]
 
