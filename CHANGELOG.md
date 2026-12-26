@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Typing without laying the page out again**: text typed into a field (and, on a page with
+  scripts, a box they report checked) is drawn on the layout the page has, since those
+  controls' sizes don't depend on their values
+  (`jsdom` tells such changes, `CONTROL`, apart from the rest with a new `moved` flag). Text
+  out of sight isn't drawn at all. On a page of 5,000 paragraphs a key takes 0.37 s, not 0.82 s
+  (`case_typing`, which counts layouts with the new `HOGNOSE_TRACE_LAYOUT`).
+
 - **Pages shown before their scripts run**: the window shows a page as parsed, with its style
   sheets, while its scripts come and run, then the page as they leave it, at the same scroll
   (`case_before_scripts`). Wikipedia's HTML5 article, served on loopback, first shows after

@@ -34,6 +34,10 @@ the page the last one left.
   into the field.
 - **Scrolling:** the wheel, Up and Down, Page Up and Page Down, Space and Shift+Space, Home and
   End. A `#fragment` link scrolls to its element without fetching the page again.
+- **Typing:** a key in a text field, password or text area draws the page again on the layout it
+  has (`page::repaint`), unless the page's scripts changed anything else as they heard of it (a
+  checkbox or radio button they report checked is drawn the same way). With `HOGNOSE_TRACE_LAYOUT` set, the gui says
+  `gui: laid out` on standard error each time it lays a page out.
 - **Pages before their scripts and pictures:** a page shows as parsed as soon as its HTML and
   style sheets are in, while its scripts come and run (a `<noscript>` still shows nothing); then
   as the scripts leave it, at the same scroll; then its pictures (fetched six at a time) are

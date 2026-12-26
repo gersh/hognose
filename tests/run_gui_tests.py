@@ -92,6 +92,9 @@ document.getElementById('box').style.background = c; };</script>""",
     '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
     '/titled.html': "<title>A  titled\tpage</title>" + STYLE + block('#00aa00'),
     '/scripted.html': STYLE + block('#ff0000') + "<script src=/slow.js></script>",
+    # A field at the top of a long page: typing into it draws its text, without laying out the
+    # page again.
+    '/longfield.html': STYLE + "<input style='width:300px; height:30px; font-size:20px; border:1px solid #000; padding:0'>" + ''.join(f'<p>Paragraph {i} of a long page, with some words in it.' for i in range(5000)),
     '/thin.html': STYLE + "<img src=/thin.png width=140 height=11 style='display:block'><p>after",
     '/ahead.html': STYLE + block('#ff0000') + "<img src=/later/a.png width=60 height=40 style='display:block'><p>after",
     '/six.html': STYLE + ''.join(f"<img src=/late/{k}.png width=40 height=30 style='display:block;margin-left:{20 + 50 * k}px'>" for k in range(6)),
@@ -943,6 +946,38 @@ def case_before_scripts(base):
             time.sleep(0.1)
         assert first is not None and first < 1.5, f'the page showed only after {first} s'
         assert green, "the script's block never showed"
+    finally:
+        g.close()
+
+def case_typing(base):
+    """Text typed into a field is drawn in it, on a long page, without laying the page out again
+    (the gui says when it does, with HOGNOSE_TRACE_LAYOUT)."""
+    env = dict(os.environ, HOGNOSE_TRACE_LAYOUT='1')
+    g = Gui(base + '/longfield.html', [], env=env)
+    try:
+        c = g.connect()
+        c.click(150, BAR + 8 + 15)
+        update(c, 'focused')
+        os.set_blocking(g.p.stderr.fileno(), False)
+        g.p.stderr.read()   # what it said until now
+        def ink():
+            return sum(1 for x in range(5, 290) for y in range(BAR + 12, BAR + 36) if (at(c, x, y) & 0xffffff) < 0x404040)
+        before = ink()
+        took = 0.0
+        for ch in b'WWWW':
+            start = time.time()
+            c.tap(ch)
+            c.request(True)
+            c.message()   # the first update after the key
+            took = max(took, time.time() - start)
+        c.request(False)
+        c.message()
+        after = ink()
+        print(f'  {took:.2f} s a key', file=sys.stderr)
+        assert after > before + 100, f'the typed text was not drawn ({before} then {after} dark pixels)'
+        said = g.p.stderr.read() or b''
+        laid = said.count(b'gui: laid out')
+        assert laid == 0, f'the page was laid out {laid} times as it was typed into'
     finally:
         g.close()
 
