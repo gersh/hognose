@@ -372,8 +372,9 @@ italic faces
 drawn slanted, as Chromium draws DejaVu Sans and Serif italics where no italic face is
 installed, a quarter of each point's height above the baseline, and monospace the same,
 where Chromium has DejaVu Sans Mono Oblique), and text shaping
-beyond `kern` (GPOS kerning, ligatures and Indic conjuncts are G5's), and GPOS mark attachment (Hebrew points and Arabic marks are drawn where their
-outlines put them). Right-to-left text on a line is ordered as UAX #9 orders it (`bidi.rt`), in a paragraph
+beyond `kern` (GPOS kerning, ligatures and Indic conjuncts are G5's), and marks on a
+lam-alef ligature (mark-to-ligature; other marks sit on their letter's `GPOS` anchors, or
+on the mark below them). Right-to-left text on a line is ordered as UAX #9 orders it (`bidi.rt`), in a paragraph
 whose direction is the block's `direction` (`dir="rtl"` sets it, by the HTML style sheet): words are cut where right-to-left letters, digits and the
 rest meet; each piece's level is resolved over the inline formatting context (W7, N1, N2, I1,
 a `<br>` ending the paragraph, using the `web` crate's Bidi_Class table); and each line's runs

@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Mark attachment**: Arabic harakat, Hebrew points and other combining marks sit on
+  their letter's `GPOS` anchors (`mark`), and a mark stacked on another on its anchors
+  (`mkmk`), as HarfBuzz places them. The pointed words on `arabic.html`, `bidi.html` and
+  `fallback.html` are closer to Chromium's: 420, 190 and 1,792 pixels differ, from 460, 236
+  and 1,810.
 - **Floats over the flow**: a float is drawn after the blocks in flow around it, so a
   later block's background no longer covers it, and a float's own floats are drawn with it
   (`float-paint.html`, 100% of pixels as Chromium paints them).
@@ -24,7 +29,7 @@ new; the README has what is verified and how it is tested.
   taking the direction around it, inline elements moved with their words, and `dir` and
   `<bdi>` isolating their text. Hebrew words are
   drawn right to left too. `bidi.html` has every box within 1 px of Chromium's. Not yet:
-  explicit embeddings and mark attachment.
+  explicit embeddings.
 
 - **GPOS kerning**: a font without a `kern` table is kerned by its `GPOS` pair adjustments
   (PairPos formats 1 and 2), as many web fonts and Inter, Carlito, Caladea and Loma need. On

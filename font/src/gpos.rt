@@ -4,6 +4,13 @@
 //! its subtables that applies giving its adjustment, and the lookups' adjustments added up. Only
 //! the first glyph's advance is adjusted (`XAdvance` of the first value record): that is what
 //! kerning moves. Lookup flags (marks skipped) and device tables are not read.
+//!
+//! Mark attachment: the MarkBasePos and MarkMarkPos subtables (lookup types 4 and 6, format 1,
+//! also through extension lookups) of the lookups the `mark` and `mkmk` features of any script
+//! name. A mark is put so that its anchor lies on the base's (or the mark before it's) anchor
+//! for the mark's class: the first subtable, in lookup order, that covers both glyphs says
+//! where. Mark-to-ligature (type 5) and the anchors' contour points and device tables are not
+//! read.
 
 use crate::{i16_at, u16_at};
 
@@ -221,4 +228,132 @@ fn range(d: &[u8], at: usize, n: usize, g: u32) -> Option<usize> {
         }
     }
     None
+}
+
+/// The most MarkBasePos and MarkMarkPos subtables read from a font.
+pub const MAX_ATTACH: usize = 256;
+
+/// One MarkBasePos (`to_mark` false) or MarkMarkPos (`to_mark` true) subtable, format 1: where
+/// it starts.
+#[derive(Clone, Copy, Drop)]
+pub struct Attach {
+    pub at: u32,
+    pub to_mark: bool,
+}
+
+/// Which lookups (by index, up to 65535) the features of the feature list at `features` with
+/// tag `tag` (as two halves) name.
+fn lookups_of(d: &[u8], features: usize, tag: (u32, u32)) -> Vec<bool> {
+    let mut wanted: Vec<bool> = Vec::new();
+    let n = u16_at(d, features) as usize;
+    for i in 0..n {
+        let rec = add(features, add(2, i.saturating_mul(6)));
+        if (u16_at(d, rec), u16_at(d, add(rec, 2))) != tag {
+            continue;
+        }
+        let f = add(features, u16_at(d, add(rec, 4)) as usize);
+        let m = u16_at(d, add(f, 2)) as usize;
+        for j in 0..m {
+            let l = u16_at(d, add(f, add(4, j.saturating_mul(2)))) as usize;
+            if l >= 65536 {
+                continue;
+            }
+            if wanted.len() <= l {
+                wanted.resize(l.saturating_add(1), false);
+            }
+            if let Some(w) = wanted.get_mut(l) {
+                *w = true;
+            }
+        }
+    }
+    wanted
+}
+
+/// The `mark` and `mkmk` features' mark attachment subtables, in lookup order, of the `GPOS`
+/// table at `gpos`.
+pub fn attach_subtables(d: &[u8], gpos: usize, len: usize) -> Vec<Attach> {
+    let mut out: Vec<Attach> = Vec::new();
+    if len < 10 || u16_at(d, gpos) != 1 {
+        return out;
+    }
+    let features = add(gpos, u16_at(d, add(gpos, 6)) as usize);
+    let lookups = add(gpos, u16_at(d, add(gpos, 8)) as usize);
+    // "mark" and "mkmk"
+    let marks = lookups_of(d, features, (0x6d61, 0x726b));
+    let mkmks = lookups_of(d, features, (0x6d6b, 0x6d6b));
+    let count = u16_at(d, lookups) as usize;
+    for k in 0..count {
+        let wanted = marks.get(k).copied().unwrap_or(false) || mkmks.get(k).copied().unwrap_or(false);
+        if !wanted {
+            continue;
+        }
+        let l = add(lookups, u16_at(d, add(lookups, add(2, k.saturating_mul(2)))) as usize);
+        let kind = u16_at(d, l);
+        let n = u16_at(d, add(l, 4)) as usize;
+        for s in 0..n {
+            if out.len() >= MAX_ATTACH {
+                break;
+            }
+            let mut at = add(l, u16_at(d, add(l, add(6, s.saturating_mul(2)))) as usize);
+            let mut t = kind;
+            if kind == 9 && u16_at(d, at) == 1 {
+                t = u16_at(d, add(at, 2));
+                let far = (u16_at(d, add(at, 4)) as usize).saturating_mul(65536).saturating_add(u16_at(d, add(at, 6)) as usize);
+                at = add(at, far);
+            }
+            if (t == 4 || t == 6) && u16_at(d, at) == 1 && at < d.len() && at <= 0xffff_ffff {
+                out.push(Attach { at: at as u32, to_mark: t == 6 });
+            }
+        }
+    }
+    out
+}
+
+/// Where glyph `mark` goes when it follows `prev` (a base, or with `to_mark` a mark it sits
+/// on): its offset from `prev`'s origin, in font units, x right and y up.
+pub fn attach(d: &[u8], subtables: &[Attach], prev: u32, mark: u32, to_mark: bool) -> Option<(i32, i32)> {
+    for a in subtables {
+        if a.to_mark != to_mark {
+            continue;
+        }
+        if let Some(v) = attach_one(d, a.at as usize, prev, mark) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// What the MarkBasePos or MarkMarkPos subtable at `at` says for the pair, if it covers both.
+fn attach_one(d: &[u8], at: usize, prev: u32, mark: u32) -> Option<(i32, i32)> {
+    let mi = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), mark)?;
+    let bi = coverage(d, add(at, u16_at(d, add(at, 4)) as usize), prev)?;
+    let classes = u16_at(d, add(at, 6)) as usize;
+    let mark_array = add(at, u16_at(d, add(at, 8)) as usize);
+    let base_array = add(at, u16_at(d, add(at, 10)) as usize);
+    if mi >= u16_at(d, mark_array) as usize || bi >= u16_at(d, base_array) as usize {
+        return None;
+    }
+    let rec = add(mark_array, add(2, mi.saturating_mul(4)));
+    let class = u16_at(d, rec) as usize;
+    if class >= classes {
+        return None;
+    }
+    let mark_anchor = add(mark_array, u16_at(d, add(rec, 2)) as usize);
+    let slot = add(base_array, add(2, add(bi.saturating_mul(classes), class).saturating_mul(2)));
+    let off = u16_at(d, slot) as usize;
+    if off == 0 {
+        return None;
+    }
+    let (bx, by) = anchor(d, add(base_array, off))?;
+    let (mx, my) = anchor(d, mark_anchor)?;
+    Some((bx.saturating_sub(mx), by.saturating_sub(my)))
+}
+
+/// The point of the anchor table at `at` (formats 1 to 3: its x and y).
+fn anchor(d: &[u8], at: usize) -> Option<(i32, i32)> {
+    let f = u16_at(d, at);
+    if f < 1 || f > 3 {
+        return None;
+    }
+    Some((i16_at(d, add(at, 2)), i16_at(d, add(at, 4))))
 }

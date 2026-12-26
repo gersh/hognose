@@ -159,7 +159,7 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   WOFF 1.0 are done, every box within 1 px of Chromium's on `webfonts.html`, and GPOS pair
   kerning), GSUB/GPOS
   shaping (Indic) (bidi, right-to-left paragraphs, flex, grid, tables and logical properties
-  are done), GPOS mark attachment, an emoji fallback, `text-decoration-skip-ink`. (Fallback to
+  are done), marks on ligatures (mark-to-base and mark-to-mark attachment are done), an emoji fallback, `text-decoration-skip-ink`. (Fallback to
   FreeSans and FreeSerif, and Arabic joining, are done; `text-decoration` lines in the color
   of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of
   the hand page's pixels, which took JSR from 98.3% to 100% of tiles.)

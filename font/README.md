@@ -9,6 +9,7 @@ parse(bytes) -> Result<Font, Error>        // Error: Invalid | Unsupported
 font.glyph(code point) -> glyph id          // cmap formats 0, 4, 6 and 12
 font.metrics(glyph) -> (advance, lsb)       // hmtx, in font units
 font.kerning(left, right) -> i32            // kern format 0, else GPOS, in font units
+font.attachment(prev, mark, to_mark)        // GPOS mark-to-base/mark-to-mark offset, font units
 outline(font, glyph, scale) -> Outline      // glyf: simple and composite glyphs
 render(font, glyph, size, shift) -> Bitmap  // coverage bytes, as FreeType draws it unhinted
 Cache::new().glyph(font, glyph, size, shift) -> &Bitmap
@@ -47,6 +48,12 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
   where it is compressed and its length checked, then read as any other font. The font made is
   at most 32 MiB. WOFF 2.0 is refused: it needs a Brotli decoder. Without a `kern` table,
   kerning comes from `GPOS` (see below).
+- **Mark attachment** (`gpos.rt`): the MarkBasePos and MarkMarkPos subtables (lookup types 4
+  and 6, also behind extension lookups) of every script's `mark` and `mkmk` features. For a
+  mark after a base glyph, or after a mark it stacks on, the first subtable covering both
+  gives the offset that puts the mark's anchor on the other's anchor for its class.
+  Mark-to-ligature (type 5), anchor contour points and device tables are not read.
+  `raster::text` draws an attached mark there instead of at the pen.
 - **CFF outlines** (`cff.rt`, fonts that start `OTTO`). The `CFF ` table's INDEXes and DICTs
   are read to find the glyph's charstring, its local and global subroutines, and for a
   CID-keyed font its Font DICT (FDSelect formats 0 and 3). The Type 2 charstring is run as
