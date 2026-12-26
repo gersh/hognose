@@ -114,6 +114,8 @@ python3 tests/run_css_tests.py --runs 2000 --seed 1
   1.6.0 with `lxml`.
 - The selectors cover every combinator, attribute operator and structural pseudo-class, plus `:not`,
   `:is`, `:where` and `:lang()` (checked with cssselect's `HTMLTranslator`, which reads `lang`).
+  `:dir(ltr|rtl)` follows the nearest `dir` attribute (`auto` counting as left to right) and is
+  checked against Chromium by the box tests' `rtl.html`, through the HTML style sheet's lists.
 - Results over three seeds of 2,000 cases each:
   - **5597/5597 agree**, and 2,055 of those match at least one element.
   - 403 cases were skipped because cssselect rejects `:not(a, b)` with a list argument, which this

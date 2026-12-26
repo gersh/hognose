@@ -188,6 +188,118 @@ fn isolate(d: &Doc, n: usize) -> Option<u8> {
     }
 }
 
+/// The bracket a piece is, if it is one alone: 1 to 3 opening `(`, `[`, `{`, and 4 to 6 the
+/// closing ones; 0 if it isn't.
+fn bracket(f: &Frag) -> u8 {
+    if f.kind != FragKind::Word {
+        return 0;
+    }
+    match f.text.as_slice() {
+        b"(" => 1,
+        b"[" => 2,
+        b"{" => 3,
+        b")" => 4,
+        b"]" => 5,
+        b"}" => 6,
+        _ => 0,
+    }
+}
+
+/// N0: each pair of bracket pieces in `cls` (the classes of `frags`, isolates' contents being
+/// transparent) takes the paragraph's direction `e` if a strong piece between them has it,
+/// else the other direction if one between them has it and so does the text before the
+/// opening bracket; otherwise they stay neutral.
+fn brackets(frags: &[Frag], cls: &mut Vec<u8>, e: u8) {
+    let n = cls.len();
+    let mut stack: Vec<(usize, u8)> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for k in 0..n {
+        let Some(f) = frags.get(k) else {
+            break
+        };
+        if cls.get(k) != Some(&N) {
+            continue;
+        }
+        let b = bracket(f);
+        if b >= 1 && b <= 3 {
+            if stack.len() < 63 {
+                stack.push((k, b));
+            }
+        } else if b >= 4 {
+            // The nearest opening one of its kind, those above it left unpaired.
+            let mut found: Option<usize> = None;
+            for t in 0..stack.len() {
+                let at = stack.len() - 1 - t;
+                if found.is_none() {
+                    if let Some(&(_, o)) = stack.get(at) {
+                        if o.saturating_add(3) == b {
+                            found = Some(at);
+                        }
+                    }
+                }
+            }
+            if let Some(at) = found {
+                if let Some(&(o, _)) = stack.get(at) {
+                    pairs.push((o, k));
+                }
+                stack.truncate(at);
+            }
+        }
+    }
+    let other = if e == L { R } else { L };
+    for &(o, c) in pairs.as_slice() {
+        let mut same = false;
+        let mut opposite = false;
+        for k in o.saturating_add(1)..c {
+            let x = match cls.get(k) {
+                Some(&x) => x,
+                None => N,
+            };
+            let dir = if x == L { L } else if x == R || x == EN || x == AN { R } else { N };
+            if dir == e {
+                same = true;
+            } else if dir == other {
+                opposite = true;
+            }
+        }
+        let set = if same {
+            e
+        } else if opposite {
+            let mut before = e;
+            let mut seen = false;
+            for t in 0..o {
+                let k = o - 1 - t;
+                if !seen {
+                    let x = match cls.get(k) {
+                        Some(&x) => x,
+                        None => N,
+                    };
+                    if x == L {
+                        before = L;
+                        seen = true;
+                    } else if x == R || x == EN || x == AN {
+                        before = R;
+                        seen = true;
+                    } else if x == B {
+                        seen = true;
+                    }
+                }
+            }
+            if before == other { other } else { e }
+        } else {
+            N
+        };
+        if set != N {
+            if let Some(x) = cls.get_mut(o) {
+                *x = set;
+            }
+            if let Some(x) = cls.get_mut(c) {
+                *x = set;
+            }
+        }
+    }
+}
+
 /// The levels of a sequence of classes at embedding level `base` (0, 1 or 2): rules W7, N1, N2,
 /// I1 and I2, the sequence's ends (and a paragraph's) being of the base's direction. A
 /// transparent piece gets `base`, for `levels` to settle.
@@ -282,7 +394,8 @@ fn resolve(cls: &[u8], base: u8) -> Vec<u8> {
 /// The embedding level of each piece of `frags` (an inline formatting context's, in logical
 /// order), or none if no piece is right to left. An element that isolates its text is one
 /// neutral among the text around it, and its text is resolved apart, at its own base level.
-pub fn levels(d: &Doc, frags: &[Frag]) -> Vec<u8> {
+pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
+    let para: u8 = if rtl { 1 } else { 0 };
     let mut cls: Vec<u8> = Vec::new();
     let mut any = false;
     for f in frags {
@@ -292,7 +405,7 @@ pub fn levels(d: &Doc, frags: &[Frag]) -> Vec<u8> {
         }
         cls.push(c);
     }
-    if !any {
+    if !any && !rtl {
         return Vec::new();
     }
     let n = cls.len();
@@ -339,7 +452,8 @@ pub fn levels(d: &Doc, frags: &[Frag]) -> Vec<u8> {
         };
         outer.push(if w == k { N } else if w < n { T } else { c });
     }
-    let mut out = resolve(outer.as_slice(), 0);
+    brackets(frags, &mut outer, if rtl { R } else { L });
+    let mut out = resolve(outer.as_slice(), para);
     // Whether a piece's level is settled (an isolating element's start and end take the level
     // of the neutral it is).
     let mut settled: Vec<bool> = Vec::new();
@@ -406,7 +520,7 @@ pub fn levels(d: &Doc, frags: &[Frag]) -> Vec<u8> {
     }
     // An element's start takes the level of what comes after it, its end (and a float) that
     // of what comes before it.
-    let mut last: u8 = 0;
+    let mut last: u8 = para;
     for k in 0..n {
         let c = match cls.get(k) {
             Some(&c) => c,
@@ -427,7 +541,7 @@ pub fn levels(d: &Doc, frags: &[Frag]) -> Vec<u8> {
             last = lv;
         }
     }
-    let mut next: u8 = 0;
+    let mut next: u8 = para;
     for t in 0..n {
         let k = n - 1 - t;
         let open = match frags.get(k) {
@@ -452,6 +566,104 @@ pub fn levels(d: &Doc, frags: &[Frag]) -> Vec<u8> {
     out
 }
 
+/// Takes back the kerning of each word with the next where their levels differ: they are
+/// shaped apart, in runs of their own. A bracket at an odd level is drawn mirrored (rule L4).
+pub fn unkern(frags: &mut [Frag], levels: &[u8]) {
+    if levels.len() < frags.len() {
+        return;
+    }
+    let n = frags.len();
+    for k in 0..n {
+        let odd = match levels.get(k) {
+            Some(&v) => v % 2 == 1,
+            None => false,
+        };
+        if let Some(f) = frags.get_mut(k) {
+            let b = bracket(f);
+            if odd && b != 0 {
+                let m: &[u8] = match b {
+                    1 => b")",
+                    2 => b"]",
+                    3 => b"}",
+                    4 => b"(",
+                    5 => b"[",
+                    _ => b"{",
+                };
+                f.text = m.to_vec();
+            }
+        }
+    }
+    for k in 0..n {
+        let kern = match frags.get(k) {
+            Some(f) => if f.kind == FragKind::Word { f.kern } else { 0 },
+            None => 0,
+        };
+        if kern == 0 {
+            continue;
+        }
+        let mut next: Option<u8> = None;
+        for m in k.saturating_add(1)..n {
+            if next.is_none() {
+                if let Some(g) = frags.get(m) {
+                    if g.kind == FragKind::Word {
+                        next = levels.get(m).copied();
+                    } else if g.kind != FragKind::Open && g.kind != FragKind::Close {
+                        next = Some(255);
+                    }
+                }
+            }
+        }
+        let own = levels.get(k).copied();
+        if next.is_some() && next != Some(255) && next != own {
+            if let Some(f) = frags.get_mut(k) {
+                f.width = crate::block::clamp(f.width.saturating_sub(kern));
+                f.kern = 0;
+            }
+        }
+    }
+}
+
+/// A list marker (`1. `, `• `) as a right-to-left item draws it: its runs of letters and
+/// digits, and each other character, in reverse order.
+pub fn marker(m: &[u8]) -> Vec<u8> {
+    // The pieces' starts and ends.
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut i: usize = 0;
+    let mut run: Option<usize> = None;
+    for _ in 0..m.len() {
+        if i >= m.len() {
+            break;
+        }
+        let (c, next) = next_char(m, i);
+        let next = next.max(i + 1).min(m.len());
+        let word = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c >= 0x100;
+        if word {
+            if run.is_none() {
+                run = Some(i);
+            }
+        } else {
+            if let Some(s) = run {
+                parts.push((s, i));
+                run = None;
+            }
+            parts.push((i, next));
+        }
+        i = next;
+    }
+    if let Some(s) = run {
+        parts.push((s, m.len()));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for t in 0..parts.len() {
+        if let Some(&(s, e)) = parts.get(parts.len() - 1 - t) {
+            if s <= e && e <= m.len() {
+                out.extend_from_slice(&m[s..e]);
+            }
+        }
+    }
+    out
+}
+
 /// The room piece `f` takes on its line.
 fn room(f: &Frag) -> i64 {
     if f.shown { f.width.max(0) } else { 0 }
@@ -462,7 +674,8 @@ fn room(f: &Frag) -> i64 {
 /// (rule L1). Each reversed run's pieces are mirrored within the room the run takes; an
 /// element whose edges take no room then spans its contents, and another keeps its start on
 /// its left.
-pub fn reorder(frags: &mut [Frag], ls: usize, le: usize, levels: &[u8]) {
+pub fn reorder(frags: &mut [Frag], ls: usize, le: usize, levels: &[u8], rtl: bool) {
+    let para: u8 = if rtl { 1 } else { 0 };
     if levels.len() < frags.len() || le > frags.len() || ls >= le {
         return;
     }
@@ -491,7 +704,7 @@ pub fn reorder(frags: &mut [Frag], ls: usize, le: usize, levels: &[u8]) {
         }
         if f.kind == FragKind::Space || !f.shown {
             if let Some(x) = lv.get_mut(k) {
-                *x = 0;
+                *x = para;
             }
         } else {
             trailing = false;
