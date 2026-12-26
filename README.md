@@ -223,7 +223,8 @@ Then connect a viewer to `localhost:5900` (on a Mac, Finder's Go, Connect to Ser
 `vnc://localhost:5900`; Screen Sharing asks for a password, so start `gui` with
 `HOGNOSE_VNC_PASSWORD` set). Click links and buttons, type into fields, scroll with the wheel or
 the keys; the bar has back, forward, reload and the address. Scripts run unless you say
-`--no-js`. [gui/README.md](gui/README.md) has the keys and options.
+`--no-js`. On Linux, `gui --x11` opens a window of its own on the X server instead.
+[gui/README.md](gui/README.md) has the keys and options.
 
 ![The graphical browser showing a page of form controls](docs/gui.png)
 

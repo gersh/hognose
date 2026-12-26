@@ -255,7 +255,9 @@ miter joins, shadows and every compositing operator work. Each of 73 drawings is
 **Done when** someone can use it for a day of ordinary reading without reaching for another
 browser.
 
-*Status:* the window resizes with a viewer that sends SetDesktopSize, the Windows app's included (not yet the macOS app's); downloads work in the window (saved in `--downloads DIR`), bookmarks (Ctrl+D, `about:bookmarks`, a file), tabs (a strip under the bar, Ctrl+T, Ctrl+W, Ctrl+Tab, links opened
+*Status:* on Linux, `gui --x11` shows the browser in a window of its own on the X server (the
+`x11` crate, proved total, tested on Xvfb: drawing, typing, links, the wheel, resizing, closing,
+Xauthority cookies; not yet the clipboard); the window resizes with a viewer that sends SetDesktopSize, the Windows app's included (not yet the macOS app's); downloads work in the window (saved in `--downloads DIR`), bookmarks (Ctrl+D, `about:bookmarks`, a file), tabs (a strip under the bar, Ctrl+T, Ctrl+W, Ctrl+Tab, links opened
 behind), text selection and copying (drag, Ctrl+A, Ctrl+C), zoom (Ctrl+plus and Ctrl+minus, laid out at the window's size
 divided by the zoom and drawn scaled), and find in page (Ctrl+F; `boxes::find`, its matches and boxes the
 same as Chromium's on the test pages).

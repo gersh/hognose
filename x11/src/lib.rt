@@ -1,0 +1,600 @@
+//! The client side of the X Window System core protocol (X11), as much as a browser window
+//! needs: the connection setup (with MIT-MAGIC-COOKIE-1 from an Xauthority file), a window with
+//! a title and a close button, pictures put in it in strips, and the server's events (keys,
+//! buttons, motion, exposure, a new size, and the window manager's close), with the keyboard map
+//! that turns key codes into keysyms.
+//!
+//! The crate does no I/O: the request builders append bytes to send, and [`Client::feed`] takes
+//! the bytes the server sent and gives back the events in them. Every function is total,
+//! whatever the server sends: a malformed reply or event is skipped by its length, and the
+//! buffer of bytes waiting to be read is bounded (`MAX_REPLY`); a longer reply ends the session.
+//! Requests are little-endian, and pictures are sent as 32-bit pixels of depth 24, which the
+//! server must offer (Xvfb's and X.Org's usual screens do).
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// The longest reply kept whole: a keyboard map of 248 key codes by 8 keysyms, and some.
+pub const MAX_REPLY: usize = 1 << 16;
+/// The largest window side kept.
+pub const MAX_SIDE: usize = 8192;
+
+/// Atoms the core protocol predefines.
+pub const ATOM: u32 = 4;
+pub const STRING: u32 = 31;
+pub const WM_NAME: u32 = 39;
+
+/// Event masks: key presses and releases, button presses and releases, pointer motion,
+/// exposure, and structure (a new size).
+pub const EVENTS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000;
+
+/// The byte at `i`, or 0 past the end.
+pub fn at(b: &[u8], i: usize) -> u8 {
+    match b.get(i) {
+        Some(v) => *v,
+        None => 0,
+    }
+}
+
+/// The byte at `i` as a count.
+pub fn byte(b: &[u8], i: usize) -> usize
+    ensures { result < 256 }
+{
+    match b.get(i) {
+        Some(v) => *v as usize,
+        None => 0,
+    }
+}
+
+/// The little-endian 32-bit number at `i`, as a count.
+pub fn count(b: &[u8], i: usize) -> usize
+    ensures { result < 4294967296 }
+{
+    le16(b, i) + le16(b, i.saturating_add(2)) * 65536
+}
+
+/// The little-endian 16-bit number at `i`.
+pub fn le16(b: &[u8], i: usize) -> usize
+    ensures { result < 65536 }
+{
+    byte(b, i) + byte(b, i.saturating_add(1)) * 256
+}
+
+/// The little-endian 32-bit number at `i`.
+pub fn le32(b: &[u8], i: usize) -> u32 {
+    (at(b, i) as u32) | ((at(b, i.saturating_add(1)) as u32) << 8) | ((at(b, i.saturating_add(2)) as u32) << 16) | ((at(b, i.saturating_add(3)) as u32) << 24)
+}
+
+/// The big-endian 16-bit number at `i` (Xauthority files are big-endian).
+fn be16(b: &[u8], i: usize) -> usize
+    ensures { result < 65536 }
+{
+    byte(b, i) * 256 + byte(b, i.saturating_add(1))
+}
+
+fn put16(out: &mut Vec<u8>, v: usize) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+}
+
+fn put32(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+/// Zero bytes to bring `n` to a multiple of four.
+fn pad(out: &mut Vec<u8>, n: usize) {
+    let mut k = (4 - n % 4) % 4;
+    while k > 0 {
+        out.push(0);
+        k -= 1;
+    }
+}
+
+/// The bytes of `b` from `i`, `n` of them (fewer past the end).
+fn slice(b: &[u8], i: usize, n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        match b.get(i.saturating_add(k)) {
+            Some(v) => out.push(*v),
+            None => break,
+        }
+        k += 1;
+    }
+    out
+}
+
+/// The display number in a `DISPLAY` value such as `:1`, `:1.0` or `unix:1`: the digits after
+/// the last colon, up to a dot.
+pub fn display_number(display: &[u8]) -> Option<Vec<u8>> {
+    let mut colon: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < display.len() {
+        if at(display, i) == b':' {
+            colon = Some(i);
+        }
+        i += 1;
+    }
+    let start = colon?.saturating_add(1);
+    let mut out: Vec<u8> = Vec::new();
+    let mut j = start;
+    while j < display.len() && at(display, j) != b'.' {
+        let c = at(display, j);
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        out.push(c);
+        j += 1;
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The MIT-MAGIC-COOKIE-1 for display `number` in an Xauthority file's bytes: the first entry
+/// with that name whose display number is `number` or empty (any display).
+pub fn cookie(file: &[u8], number: &[u8]) -> Option<Vec<u8>> {
+    let mut i: usize = 0;
+    let mut budget = file.len();
+    while budget > 0 && i.saturating_add(2) <= file.len() {
+        budget -= 1;
+        // family, then address, number, name and data, each a 16-bit length and its bytes.
+        let mut p = i.saturating_add(2);
+        let mut fields: Vec<Vec<u8>> = Vec::new();
+        let mut k: usize = 0;
+        while k < 4 {
+            let n = be16(file, p);
+            p = p.saturating_add(2);
+            if p.saturating_add(n) > file.len() {
+                return None;
+            }
+            fields.push(slice(file, p, n));
+            p = p.saturating_add(n);
+            k += 1;
+        }
+        if let (Some(num), Some(name), Some(data)) = (fields.get(1), fields.get(2), fields.get(3)) {
+            if name.as_slice() == b"MIT-MAGIC-COOKIE-1" && (num.is_empty() || num.as_slice() == number) {
+                return Some(data.clone());
+            }
+        }
+        if p <= i {
+            return None;
+        }
+        i = p;
+    }
+    None
+}
+
+/// The connection setup: little-endian, protocol 11.0, with an authorization if there is one.
+pub fn setup_request(out: &mut Vec<u8>, cookie: Option<&[u8]>) {
+    out.push(b'l');
+    out.push(0);
+    put16(out, 11);
+    put16(out, 0);
+    let name: &[u8] = b"MIT-MAGIC-COOKIE-1";
+    match cookie {
+        Some(c) => {
+            put16(out, name.len());
+            put16(out, c.len().min(65535));
+            put16(out, 0);
+            out.extend_from_slice(name);
+            pad(out, name.len());
+            out.extend_from_slice(c.get(..c.len().min(65535)).unwrap_or(&[]));
+            pad(out, c.len().min(65535));
+        }
+        None => {
+            put16(out, 0);
+            put16(out, 0);
+            put16(out, 0);
+        }
+    }
+}
+
+/// What the server said of itself at setup: how to name new resources, the first screen's root
+/// window, its visual if that has depth 24, and the longest request it takes.
+#[derive(Clone, Copy, Drop)]
+pub struct Setup {
+    pub id_base: u32,
+    pub id_mask: u32,
+    pub root: u32,
+    pub visual: u32,
+    pub width: usize,
+    pub height: usize,
+    /// The longest request, in bytes.
+    pub max_request: usize,
+    pub min_keycode: u8,
+    pub max_keycode: u8,
+    /// Whether depth 24 is stored as 32 bits a pixel, least significant byte first, which is
+    /// what pictures are sent as.
+    pub usable: bool,
+}
+
+/// What the start of the server's bytes holds of the setup reply.
+#[derive(Drop)]
+pub enum Reply {
+    /// Not all of it yet.
+    More,
+    /// The server refused, saying why.
+    Refused(Vec<u8>),
+    /// The setup, and how many bytes it took.
+    Done(Setup, usize),
+}
+
+/// Reads the setup reply from the server's first bytes.
+pub fn setup_reply(b: &[u8]) -> Reply {
+    if b.len() < 8 {
+        return Reply::More;
+    }
+    let extra = le16(b, 6).saturating_mul(4);
+    let total = extra.saturating_add(8);
+    if b.len() < total {
+        return Reply::More;
+    }
+    if at(b, 0) != 1 {
+        return Reply::Refused(slice(b, 8, byte(b, 1)));
+    }
+    let vendor = le16(b, 24);
+    let formats = byte(b, 29);
+    let mut s = Setup {
+        id_base: le32(b, 12),
+        id_mask: le32(b, 16),
+        root: 0,
+        visual: 0,
+        width: 0,
+        height: 0,
+        max_request: le16(b, 26).saturating_mul(4),
+        min_keycode: at(b, 34),
+        max_keycode: at(b, 35),
+        usable: false,
+    };
+    let lsb = at(b, 30) == 0;
+    let mut p = 40usize.saturating_add(vendor).saturating_add((4 - vendor % 4) % 4);
+    let mut f: usize = 0;
+    let mut bpp24: u8 = 0;
+    while f < formats {
+        if at(b, p) == 24 {
+            bpp24 = at(b, p.saturating_add(1));
+        }
+        p = p.saturating_add(8);
+        f += 1;
+    }
+    // The first screen.
+    s.root = le32(b, p);
+    s.width = le16(b, p.saturating_add(20));
+    s.height = le16(b, p.saturating_add(22));
+    let root_visual = le32(b, p.saturating_add(32));
+    let root_depth = at(b, p.saturating_add(38));
+    let depths = byte(b, p.saturating_add(39));
+    let mut q = p.saturating_add(40);
+    let mut d: usize = 0;
+    while d < depths && q < total {
+        let depth = at(b, q);
+        let visuals = le16(b, q.saturating_add(2));
+        let mut v: usize = 0;
+        let mut r = q.saturating_add(8);
+        while v < visuals && r < total {
+            // A TrueColor visual of depth 24 with red, green and blue where pixels have them.
+            if depth == 24 && at(b, r.saturating_add(4)) == 4 && le32(b, r.saturating_add(8)) == 0xff0000 && le32(b, r.saturating_add(12)) == 0xff00 && le32(b, r.saturating_add(16)) == 0xff && s.visual == 0 {
+                s.visual = le32(b, r);
+            }
+            r = r.saturating_add(24);
+            v += 1;
+        }
+        q = r;
+        d += 1;
+    }
+    // The root's own visual, when it has depth 24, so the window needs no colormap of its own.
+    if root_depth == 24 {
+        s.visual = root_visual;
+    } else {
+        s.visual = 0;
+    }
+    s.usable = bpp24 == 32 && lsb && s.visual != 0 && s.max_request >= 4096;
+    Reply::Done(s, total)
+}
+
+/// CreateWindow: `id`, a child of `parent` with its depth and `visual`, `w × h`, white, with
+/// `EVENTS` selected.
+pub fn create_window(out: &mut Vec<u8>, id: u32, parent: u32, visual: u32, w: usize, h: usize) {
+    out.push(1);
+    out.push(0);
+    // Eight words, then the background pixel and the event mask.
+    put16(out, 10);
+    put32(out, id);
+    put32(out, parent);
+    put16(out, 0);
+    put16(out, 0);
+    put16(out, w.max(1).min(MAX_SIDE));
+    put16(out, h.max(1).min(MAX_SIDE));
+    put16(out, 0);
+    put16(out, 1);
+    put32(out, visual);
+    // The background pixel and the event mask.
+    put32(out, 0x2 | 0x800);
+    put32(out, 0xffffff);
+    put32(out, EVENTS);
+}
+
+/// ChangeProperty (replace): `window`'s `property`, of `kind`, `format` 8 or 32 bits an item.
+pub fn change_property(out: &mut Vec<u8>, window: u32, property: u32, kind: u32, format: u8, data: &[u8]) {
+    let data = data.get(..data.len().min(1 << 16)).unwrap_or(&[]);
+    let items = if format == 32 { data.len() / 4 } else { data.len() };
+    out.push(18);
+    out.push(0);
+    put16(out, 6 + (data.len() + 3) / 4);
+    put32(out, window);
+    put32(out, property);
+    put32(out, kind);
+    out.push(format);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    put32(out, items as u32);
+    out.extend_from_slice(data);
+    pad(out, data.len());
+}
+
+/// MapWindow.
+pub fn map_window(out: &mut Vec<u8>, window: u32) {
+    out.push(8);
+    out.push(0);
+    put16(out, 2);
+    put32(out, window);
+}
+
+/// CreateGC with nothing set, for `drawable`.
+pub fn create_gc(out: &mut Vec<u8>, id: u32, drawable: u32) {
+    out.push(55);
+    out.push(0);
+    put16(out, 4);
+    put32(out, id);
+    put32(out, drawable);
+    put32(out, 0);
+}
+
+/// InternAtom: the atom named `name`, made if it isn't (a reply).
+pub fn intern_atom(out: &mut Vec<u8>, name: &[u8]) {
+    let name = name.get(..name.len().min(255)).unwrap_or(&[]);
+    out.push(16);
+    out.push(0);
+    put16(out, 2 + (name.len() + 3) / 4);
+    put16(out, name.len());
+    put16(out, 0);
+    out.extend_from_slice(name);
+    pad(out, name.len());
+}
+
+/// GetKeyboardMapping: the keysyms of key codes `first` to `last` (a reply).
+pub fn keyboard_mapping(out: &mut Vec<u8>, first: u8, last: u8) {
+    out.push(101);
+    out.push(0);
+    put16(out, 2);
+    out.push(first);
+    out.push(if last >= first { (last - first).saturating_add(1) } else { 0 });
+    out.push(0);
+    out.push(0);
+}
+
+/// PutImage, as many as it takes: the rectangle `(x, y, w, h)` of `pixels` (`width` a row,
+/// 0xRRGGBB) put at the same place in `drawable`, in strips of rows that fit `max_request`.
+pub fn put_image(out: &mut Vec<u8>, drawable: u32, gc: u32, pixels: &[u32], width: usize, rect: (usize, usize, usize, usize), max_request: usize) {
+    let (x, y, w, h) = rect;
+    let w = w.min(width.saturating_sub(x)).min(MAX_SIDE);
+    if w == 0 || width == 0 {
+        return;
+    }
+    let rows_fit = (max_request.min(1 << 24).saturating_sub(24) / w.saturating_mul(4)).max(1).min(MAX_SIDE);
+    let mut row = y;
+    let end = y.saturating_add(h).min(pixels.len() / width).min(MAX_SIDE * 2);
+    while row < end {
+        let n = rows_fit.min(end - row);
+        out.push(72);
+        out.push(2);
+        put16(out, (6 + w.saturating_mul(n)).min(65535));
+        put32(out, drawable);
+        put32(out, gc);
+        put16(out, w);
+        put16(out, n);
+        put16(out, x.min(32767));
+        put16(out, row.min(32767));
+        out.push(0);
+        out.push(24);
+        out.push(0);
+        out.push(0);
+        let mut r: usize = 0;
+        while r < n {
+            let start = (row + r).saturating_mul(width).saturating_add(x);
+            let mut c: usize = 0;
+            while c < w {
+                put32(out, match pixels.get(start.saturating_add(c)) {
+                    Some(v) => *v & 0xffffff,
+                    None => 0,
+                });
+                c += 1;
+            }
+            r += 1;
+        }
+        row += n;
+    }
+}
+
+/// What the server told the window.
+#[derive(Drop)]
+pub enum Event {
+    /// A key pressed or released, as a keysym (by the keyboard map and the Shift state).
+    Key { down: bool, sym: u32 },
+    /// A button pressed or released (1 the left, 2 the middle, 3 the right, 4 and 5 the wheel's
+    /// up and down), and where.
+    Button { down: bool, button: u8, x: i64, y: i64 },
+    /// The pointer moved there.
+    Motion { x: i64, y: i64 },
+    /// Part of the window is to be drawn again.
+    Expose,
+    /// The window is now `w × h`.
+    Size { w: usize, h: usize },
+    /// The window manager asks the window to close.
+    Close,
+    /// The server refused a request: its error code.
+    Error(u8),
+}
+
+/// What a reply answers, in the order the requests that want one were sent.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Pending {
+    Keyboard,
+    /// The atom WM_PROTOCOLS, then WM_DELETE_WINDOW.
+    Protocols,
+    Delete,
+}
+
+/// The session after setup: the bytes waiting, the replies awaited, and what they told.
+#[derive(Drop)]
+pub struct Client {
+    buffer: Vec<u8>,
+    pending: Vec<Pending>,
+    pub min_keycode: u8,
+    /// Keysyms by key code from `min_keycode`, `per` each.
+    pub keysyms: Vec<u32>,
+    pub per: usize,
+    pub protocols: u32,
+    pub delete: u32,
+    /// Whether the session is over (a reply too long to keep).
+    pub closed: bool,
+    width: usize,
+    height: usize,
+}
+
+pub fn client(s: &Setup, w: usize, h: usize) -> Client {
+    Client { buffer: Vec::new(), pending: Vec::new(), min_keycode: s.min_keycode, keysyms: Vec::new(), per: 0, protocols: 0, delete: 0, closed: false, width: w, height: h }
+}
+
+impl Client {
+    /// Notes that a request just sent wants a reply of this kind.
+    pub fn expect(&mut self, p: Pending) {
+        if self.pending.len() < 64 {
+            self.pending.push(p);
+        }
+    }
+
+    /// The keysym of key code `code`, with Shift down or not: the second keysym when Shift is
+    /// down and the key has one, else the first; a lowercase letter's capital with Shift when
+    /// the key lists only the letter.
+    pub fn keysym(&self, code: u8, shift: bool) -> u32 {
+        if self.per == 0 || code < self.min_keycode {
+            return 0;
+        }
+        let i = ((code - self.min_keycode) as usize).saturating_mul(self.per);
+        let first = if i < self.keysyms.len() { self.keysyms[i] } else { 0 };
+        let second = if self.per > 1 && i.saturating_add(1) < self.keysyms.len() { self.keysyms[i + 1] } else { 0 };
+        if shift {
+            if second != 0 {
+                return second;
+            }
+            if first >= 0x61 && first <= 0x7a {
+                return first - 0x20;
+            }
+        }
+        first
+    }
+
+    /// Takes the server's bytes and gives back the events in them, keeping a partial message
+    /// for the next bytes.
+    pub fn feed(&mut self, bytes: &[u8], events: &mut Vec<Event>) {
+        if self.closed {
+            return;
+        }
+        self.buffer.extend_from_slice(bytes);
+        let mut used: usize = 0;
+        let mut budget = self.buffer.len();
+        while budget > 0 {
+            budget -= 1;
+            let rest = self.buffer.len().saturating_sub(used);
+            if rest < 32 {
+                break;
+            }
+            let kind = at(self.buffer.as_slice(), used) & 0x7f;
+            let mut size: usize = 32;
+            if kind == 1 {
+                size = 32usize.saturating_add(count(self.buffer.as_slice(), used.saturating_add(4)).min(MAX_REPLY).saturating_mul(4));
+                if size > MAX_REPLY {
+                    self.closed = true;
+                    return;
+                }
+                if rest < size {
+                    break;
+                }
+            }
+            let message = slice(self.buffer.as_slice(), used, size);
+            self.message(message.as_slice(), events);
+            used = used.saturating_add(size);
+        }
+        let left = slice(self.buffer.as_slice(), used, self.buffer.len().saturating_sub(used));
+        self.buffer = left;
+        if self.buffer.len() > MAX_REPLY {
+            self.closed = true;
+        }
+    }
+
+    fn message(&mut self, m: &[u8], events: &mut Vec<Event>) {
+        let kind = at(m, 0) & 0x7f;
+        if kind == 0 {
+            events.push(Event::Error(at(m, 1)));
+            return;
+        }
+        if kind == 1 {
+            if self.pending.is_empty() {
+                return;
+            }
+            let p = self.pending.remove(0);
+            match p {
+                Pending::Keyboard => {
+                    let per = byte(m, 1);
+                    let n = count(m, 4).min(MAX_REPLY);
+                    let mut keysyms: Vec<u32> = Vec::new();
+                    let mut k: usize = 0;
+                    while k < n {
+                        keysyms.push(le32(m, 32usize.saturating_add(k.saturating_mul(4))));
+                        k += 1;
+                    }
+                    self.per = per;
+                    self.keysyms = keysyms;
+                }
+                Pending::Protocols => self.protocols = le32(m, 8),
+                Pending::Delete => self.delete = le32(m, 8),
+            }
+            return;
+        }
+        let (ux, uy) = (le16(m, 24).min(65535), le16(m, 26).min(65535));
+        let x = (ux as i64) - if ux >= 32768 { 65536 } else { 0 };
+        let y = (uy as i64) - if uy >= 32768 { 65536 } else { 0 };
+        let state = le16(m, 28);
+        if kind == 2 || kind == 3 {
+            let sym = self.keysym(at(m, 1), state & 1 != 0);
+            if sym != 0 {
+                events.push(Event::Key { down: kind == 2, sym });
+            }
+        } else if kind == 4 || kind == 5 {
+            events.push(Event::Button { down: kind == 4, button: at(m, 1), x, y });
+        } else if kind == 6 {
+            events.push(Event::Motion { x, y });
+        } else if kind == 12 {
+            // Only the last of a run of exposures (its count is 0) asks for a redraw.
+            if le16(m, 16) == 0 {
+                events.push(Event::Expose);
+            }
+        } else if kind == 22 {
+            let w = le16(m, 20).min(MAX_SIDE);
+            let h = le16(m, 22).min(MAX_SIDE);
+            if w != self.width || h != self.height {
+                self.width = w;
+                self.height = h;
+                events.push(Event::Size { w, h });
+            }
+        } else if kind == 33 {
+            if le32(m, 8) == self.protocols && self.protocols != 0 && le32(m, 12) == self.delete && self.delete != 0 {
+                events.push(Event::Close);
+            }
+        }
+    }
+}

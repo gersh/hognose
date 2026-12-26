@@ -1,16 +1,19 @@
-# `gui`: the graphical browser, over VNC
+# `gui`: the graphical browser, over VNC or in an X window
 
 ```bash
 bazel build -c opt //gui
 bazel-bin/gui/gui https://example.com/
 ```
 
-Then connect a VNC viewer to `127.0.0.1:5900`: on a Mac, Finder's Go, Connect to Server, and
+On Linux with an X server, `bazel-bin/gui/gui --x11 https://example.com/` opens a window of its
+own on `$DISPLAY` instead (`--display :N` for another), and ends when the window is closed (the
+`x11` crate; not yet the clipboard). Otherwise connect a VNC viewer to `127.0.0.1:5900`: on a Mac, Finder's Go, Connect to Server, and
 `vnc://localhost:5900`; on Linux, for example, `vncviewer localhost:5900`. Options:
 
 | | |
 |---|---|
 | `--listen ADDRESS:PORT` | where to listen (127.0.0.1:5900); `0.0.0.0:5900` lets other machines in |
+| `--x11` / `--display :N` | a window on the X server (`$DISPLAY`, or `:N`), not VNC; the cookie from `XAUTHORITY` or `~/.Xauthority` |
 | `--size WxH` | the window, 1024×768 unless told (at least 200×100, at most 4096×4096) |
 | `--fonts DIR` | the DejaVu fonts: `third_party/dejavu` or `/usr/share/fonts/truetype/dejavu` unless told |
 | `--engine FILE` / `--no-js` | the page engine for scripts (`HOGNOSE_ENGINE`, else `jsdom/engine/engine.wasm`), or none |

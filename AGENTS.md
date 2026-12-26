@@ -81,7 +81,7 @@ ones:
 | images | `run_image_tests.py`, `run_image_fuzz.py`, `run_image_page_tests.py` |
 | fonts and painting | `run_font_tests.py`, `run_font_fuzz.py`, `run_raster_tests.py` |
 | pixel layout (needs Playwright's Chromium) | `run_box_tests.py`, `run_box_props.py`, `run_box_goldens.py`, `run_hit_tests.py` |
-| VNC and the graphical browser | `run_vnc_tests.py`, `run_gui_tests.py` |
+| VNC and the graphical browser | `run_vnc_tests.py`, `run_gui_tests.py`, `run_x11_tests.py` (Xvfb, python-xlib) |
 | the proofs have teeth | `planted_bugs.py` |
 
 Each script's header says what arguments it takes. Some need a checkout of an outside test
