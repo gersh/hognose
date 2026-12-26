@@ -10,6 +10,9 @@ new; the README has what is verified and how it is tested.
   `hmtx`. `webfonts-woff2.html` has every box within 1 px of Chromium's and 100% of its pixels
   as Chromium paints them; WOFF2 copies of 40 installed fonts give the same metrics and glyph
   bitmaps as the originals.
+- **Direction-control characters**: LRI, RLI, FSI and PDI isolate, LRO, RLO and PDF
+  override, LRE and RLE embed (taken as isolates), and none is drawn or measured.
+  `bidi-controls.html`: every box within 1 px, 100.0% of pixels.
 - **`unicode-bidi`**: the CSS property is computed (not inherited), and the HTML style
   sheet's rules for `[dir]`, `<bdi>`, `<output>` and `<bdo>` set it; text is set apart and
   overridden by it, so CSS alone can isolate or override (`embed` and `bidi-override` are

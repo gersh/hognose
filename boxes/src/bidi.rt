@@ -31,7 +31,58 @@ fn group(c: u32) -> u8 {
     }
 }
 
-/// Whether `s` has a right-to-left character.
+/// The direction-control character `s` is wholly (LRE, RLE, PDF, LRO, RLO, LRI, RLI, FSI or
+/// PDI), or 0.
+pub fn control(s: &[u8]) -> u32 {
+    let (c, next) = next_char(s, 0);
+    if next != s.len() || s.len() == 0 {
+        return 0;
+    }
+    if is_control(c) { c } else { 0 }
+}
+
+/// Whether `c` is a direction-control character (none is drawn or takes room).
+pub fn is_control(c: u32) -> bool {
+    raster::text::unseen(c)
+}
+
+/// What the opening control character `c` starts: its base level (1 right to left, 2 left to
+/// right, 0 from its first strong letter for FSI) and whether it overrides; None if `c` doesn't
+/// open anything. Embeddings are taken as isolates, as `unicode-bidi: embed` is.
+fn opens(c: u32) -> Option<(u8, bool)> {
+    match c {
+        0x202a | 0x2066 => Some((2, false)),
+        0x202b | 0x2067 => Some((1, false)),
+        0x202d => Some((2, true)),
+        0x202e => Some((1, true)),
+        0x2068 => Some((0, false)),
+        _ => None,
+    }
+}
+
+/// Follows a piece of a text node's word through the overrides its control characters open:
+/// an opener pushes the direction it forces (0 for none), PDF and PDI pop.
+pub fn track(stack: &mut Vec<u8>, part: &[u8]) {
+    let c = control(part);
+    if c == 0x202c || c == 0x2069 {
+        stack.pop();
+    } else if let Some((b, over)) = opens(c) {
+        if stack.len() < 125 {
+            stack.push(if over { b } else { 0 });
+        }
+    }
+}
+
+/// The direction forced on text of node `n` after the control characters `stack` tracks: the
+/// innermost one's, else the elements' (`forced`).
+pub fn force_of(d: &Doc, n: usize, stack: &[u8]) -> u8 {
+    match stack.last() {
+        Some(&f) => f,
+        None => forced(d, n),
+    }
+}
+
+/// Whether `s` has a right-to-left character or a direction-control character.
 pub fn has_rtl(s: &[u8]) -> bool {
     let mut i: usize = 0;
     let mut any = false;
@@ -40,7 +91,7 @@ pub fn has_rtl(s: &[u8]) -> bool {
             break;
         }
         let (c, next) = next_char(s, i);
-        if c >= 0x590 && group(c) == 1 {
+        if (c >= 0x590 && group(c) == 1) || is_control(c) {
             any = true;
         }
         i = next.max(i + 1);
@@ -49,7 +100,8 @@ pub fn has_rtl(s: &[u8]) -> bool {
 }
 
 /// Where word `s` is cut, `breaks` (where a line may break inside it) and, in a word with a
-/// right-to-left character, where its characters change group (a mark keeps its letter's,
+/// right-to-left character, around each direction-control character and where its characters
+/// change group (a mark keeps its letter's,
 /// and a `.`, `,`, `:` or `/` between two digits is a digit's); and for each cut, whether a
 /// line may break there.
 pub fn cuts(s: &[u8], breaks: Vec<usize>) -> (Vec<usize>, Vec<bool>) {
@@ -60,6 +112,8 @@ pub fn cuts(s: &[u8], breaks: Vec<usize>) -> (Vec<usize>, Vec<bool>) {
     // The characters' starts and groups.
     let mut starts: Vec<usize> = Vec::new();
     let mut groups: Vec<u8> = Vec::new();
+    // Whether each character is a direction-control one, which is a piece of its own.
+    let mut controls: Vec<bool> = Vec::new();
     let mut i: usize = 0;
     for _ in 0..s.len() {
         if i >= s.len() {
@@ -67,6 +121,7 @@ pub fn cuts(s: &[u8], breaks: Vec<usize>) -> (Vec<usize>, Vec<bool>) {
         }
         let (c, next) = next_char(s, i);
         starts.push(i);
+        controls.push(is_control(c));
         let g = group(c);
         let prev = match groups.last() {
             Some(&p) => p,
@@ -97,7 +152,7 @@ pub fn cuts(s: &[u8], breaks: Vec<usize>) -> (Vec<usize>, Vec<bool>) {
         let Some(&at) = starts.get(k) else {
             break
         };
-        let change = groups.get(k) != groups.get(k - 1);
+        let change = groups.get(k) != groups.get(k - 1) || controls.get(k) == Some(&true) || controls.get(k - 1) == Some(&true);
         let wraps = breaks.contains(&at);
         if change || wraps {
             out.push(at);
@@ -190,6 +245,48 @@ fn isolate(d: &Doc, n: usize) -> Option<u8> {
         return Some(0);
     }
     Some(if st.rtl { 1 } else { 2 })
+}
+
+/// Whether piece `f` starts something: an inline element, or an opening direction-control
+/// character.
+fn opening(f: &Frag) -> bool {
+    f.kind == FragKind::Open || (f.kind == FragKind::Word && opens(control(f.text.as_slice())).is_some())
+}
+
+/// Whether piece `f` ends something: an inline element's end, or a PDF or PDI.
+fn closing(f: &Frag) -> bool {
+    if f.kind == FragKind::Close {
+        return true;
+    }
+    let c = if f.kind == FragKind::Word { control(f.text.as_slice()) } else { 0 };
+    c == 0x202c || c == 0x2069
+}
+
+/// The base level of what piece `f` sets apart (an element, or the text after an opening
+/// control character): as `isolate`.
+fn opener(d: &Doc, f: &Frag) -> Option<u8> {
+    if f.kind == FragKind::Open {
+        return isolate(d, f.node);
+    }
+    if f.kind != FragKind::Word {
+        return None;
+    }
+    opens(control(f.text.as_slice())).map(|(b, _)| b)
+}
+
+/// The direction piece `f` overrides what it starts with (an element's `unicode-bidi`, or LRO
+/// and RLO): 1 right to left, 2 left to right, 0 none.
+fn override_of(d: &Doc, f: &Frag) -> u8 {
+    if f.kind == FragKind::Open {
+        return overrides(d, f.node);
+    }
+    if f.kind != FragKind::Word {
+        return 0;
+    }
+    match opens(control(f.text.as_slice())) {
+        Some((b, true)) => b,
+        _ => 0,
+    }
 }
 
 /// The direction element `n` overrides its text with (`unicode-bidi: isolate-override` or
@@ -438,7 +535,7 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
     let mut any = false;
     for f in frags {
         let c = class(f);
-        if c == R || (f.kind == FragKind::Open && overrides(d, f.node) == 1) {
+        if c == R || override_of(d, f) == 1 {
             any = true;
         }
         cls.push(c);
@@ -458,18 +555,18 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
             break
         };
         let mut base: u8 = 0;
-        if cur == n && f.kind == FragKind::Open {
-            if let Some(b) = isolate(d, f.node) {
+        if cur == n && opening(f) {
+            if let Some(b) = opener(d, f) {
                 cur = k;
                 depth = 0;
                 base = b;
             }
-        } else if cur < n && f.kind == FragKind::Open {
+        } else if cur < n && opening(f) {
             depth = depth.saturating_add(1);
         }
         within.push(cur);
         bases.push(base);
-        if cur < n && cur != k && f.kind == FragKind::Close {
+        if cur < n && cur != k && closing(f) {
             if depth == 0 {
                 cur = n;
             } else {
@@ -501,7 +598,7 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
             None => n,
         };
         let edge = match frags.get(k) {
-            Some(f) => w == k || (w < n && f.kind == FragKind::Close && within.get(k.saturating_add(1)) != Some(&w)),
+            Some(f) => w == k || (w < n && closing(f) && within.get(k.saturating_add(1)) != Some(&w)),
             None => false,
         };
         settled.push(edge);
@@ -541,7 +638,7 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
             }
         }
         // A `<bdo>` overrides: everything in it is at its own level, letters or not.
-        let levels = if overrides(d, frags.get(s).map(|f| f.node).unwrap_or(0)) != 0 {
+        let levels = if frags.get(s).map(|f| override_of(d, f)).unwrap_or(0) != 0 {
             let mut v: Vec<u8> = Vec::new();
             for _ in 0..inner.len() {
                 v.push(base);

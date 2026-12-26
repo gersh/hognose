@@ -401,7 +401,11 @@ computed `unicode-bidi` and `direction`, so CSS can set it without `dir` or `<bd
 `isolate`, `isolate-override`, `plaintext` (its direction from its first strong letter) and
 `normal` are followed; `embed` and `bidi-override` are taken as `isolate` and
 `isolate-override` (`unicode-bidi.html`: every box within 1 px of Chromium's, 100.0% of
-pixels). Explicit embedding and isolate characters (U+202A–U+2069) aren't followed;
+pixels). The direction-control characters in text are followed too: LRI, RLI and FSI open an
+isolate that PDI ends, LRO and RLO an override that PDF ends (an override's text reversed
+across elements too), and LRE and RLE are taken as isolates; none is drawn or takes room
+(`bidi-controls.html`: every box within 1 px, 100.0% of pixels). A PDI doesn't also end the
+embeddings opened inside its isolate;
 brackets inside a word aren't paired; an isolate inside
 another is resolved with the outer one's text; and an inline element whose contents are split
 by a reversal gets one box over them where Chromium gives it one for each part.
