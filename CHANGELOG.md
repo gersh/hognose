@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Input kept across a page's scripts**: what is typed and checked on a page shown before its
+  scripts ran is kept when they have: it shows as typed, the scripts hear of it as edits and
+  clicks once the load is done, and the field keeps the keyboard (`case_typed_before_scripts`).
+
 - **Typing without laying the page out again**: text typed into a field (and, on a page with
   scripts, a box they report checked) is drawn on the layout the page has, since those
   controls' sizes don't depend on their values

@@ -41,7 +41,8 @@ the page the last one left.
 - **Pages before their scripts and pictures:** a page shows as parsed as soon as its HTML and
   style sheets are in, while its scripts come and run (a `<noscript>` still shows nothing); then
   as the scripts leave it, at the same scroll; then its pictures (fetched six at a time) are
-  added as they come. Until then nothing typed or clicked reaches its scripts.
+  added as they come. What is typed and checked meanwhile
+  is kept: the scripted page shows it, and its scripts hear of it once the load is done.
 - **Resizing:** a viewer that takes ExtendedDesktopSize (TigerVNC, noVNC with "remote
   resizing") is told the window takes SetDesktopSize; asking for a size (kept within 200 × 100 and
   4096 × 4096) lays the page out again for it, and the viewer is told the size it got.

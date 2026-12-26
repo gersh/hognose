@@ -91,6 +91,7 @@ document.getElementById('box').style.background = c; };</script>""",
     '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
     '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
     '/titled.html': "<title>A  titled\tpage</title>" + STYLE + block('#00aa00'),
+    '/scriptedform.html': STYLE + "<form action=/echo><input name=q style='width:300px; height:30px; font-size:20px; padding:0'></form><script src=/slow.js></script>",
     '/scripted.html': STYLE + block('#ff0000') + "<script src=/slow.js></script>",
     # A field at the top of a long page: typing into it draws its text, without laying out the
     # page again.
@@ -978,6 +979,41 @@ def case_typing(base):
         said = g.p.stderr.read() or b''
         laid = said.count(b'gui: laid out')
         assert laid == 0, f'the page was laid out {laid} times as it was typed into'
+    finally:
+        g.close()
+
+def case_typed_before_scripts(base):
+    """What is typed into a page shown before its scripts ran is kept when they have: it shows,
+    and the form sends it."""
+    g = Gui(base + '/blue.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        go_to(c, base + '/scriptedform.html')
+        start = time.time()
+        while time.time() - start < 2 and near(at(c, 100, BAR + 15), BLUE):
+            c.request(False); c.message()
+            time.sleep(0.05)
+        assert time.time() - start < 2, 'the page as parsed did not show'
+        c.click(150, BAR + 15)
+        for ch in b'early':
+            c.tap(ch)
+        c.request(False); c.message()
+        assert not near(at(c, 50, BAR + 60), GREEN), 'the script had already run'
+        while time.time() - start < 15 and not near(at(c, 50, BAR + 60), GREEN):
+            c.request(False); c.message()
+            time.sleep(0.1)
+        assert near(at(c, 50, BAR + 60), GREEN), "the script's block never showed"
+        ink = sum(1 for x in range(5, 290) for y in range(BAR + 5, BAR + 30) if (at(c, x, y) & 0xffffff) < 0x404040)
+        assert ink > 100, f'the typed text is gone ({ink} dark pixels)'
+        c.tap(0xff0d)   # Enter: the form is sent
+        deadline = time.time() + 10
+        while time.time() < deadline and not requested('/echo?'):
+            c.request(False); c.message()
+            time.sleep(0.1)
+        got = requested('/echo?')
+        assert got, 'the form was not sent'
+        q = urllib.parse.parse_qs(got[-1][1].partition('?')[2])
+        assert q == {'q': ['early']}, q
     finally:
         g.close()
 
