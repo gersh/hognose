@@ -66,8 +66,10 @@ A few crates prove more than safety:
 Roughly from cheapest to hardest:
 
 1. **The same-origin policy.** Prove in `jsdom` and `net` that a script's requests and cookie
-   reads follow it, as `cookie` already proves its own policy. (Started: `cors::admit`, the check
-   before a script gets a response, is proved; that every response passes through it is not.)
+   reads follow it, as `cookie` already proves its own policy. (Done for script responses:
+   `cors::admit` is proved, and every response reaches a script through it, by a sealed
+   `cors::Readable` and a proved `jsdom::push_event`; see `cors/README.md`. Not yet: that
+   a script's cookie reads and its requests' cookies follow it.)
 2. **Layout invariants.** Turn what `tests/run_box_props.py` checks on random pages into
    theorems: boxes are finite, children stay inside a clipping parent, hit testing returns a
    box under the point.

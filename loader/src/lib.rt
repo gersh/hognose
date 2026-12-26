@@ -653,7 +653,7 @@ fn header_of(name: &[u8], value: &[u8]) -> web::http::Header {
 /// (`cors::simple`) is sent only after a preflight (`OPTIONS`) allows its method and content type.
 #[partial]
 #[unconfined]
-pub fn script_fetch(page: &Url, u: &Url, r: &jsdom::Request, f: &mut Fetcher) -> Option<Fetched> {
+pub fn script_fetch(page: &Url, u: &Url, r: &jsdom::Request, f: &mut Fetcher) -> Option<cors::Readable> {
     if !policy::permitted(f, csp::CONNECT, u, page) {
         return None;
     }
@@ -704,11 +704,30 @@ pub fn script_fetch(page: &Url, u: &Url, r: &jsdom::Request, f: &mut Fetcher) ->
     // With the same-origin credentials mode, a response that a redirect brought from another origin
     // is checked as one without credentials.
     let checked = if r.credentials == jsdom::CREDENTIALS_SAME_ORIGIN { credentials && cors::same_origin(&got.url, page) } else { credentials };
-    if cors::admit(page, &got.url, got.allow.origin.as_slice(), got.allow.credentials.as_slice(), checked, got.tainted) {
-        Some(got)
-    } else {
-        None
-    }
+    // The response's own URL and CORS headers are what `readable` checks.
+    let text = response_text(&got);
+    cors::readable(page, &got.url, got.allow.origin.as_slice(), got.allow.credentials.as_slice(), checked, got.tainted, text)
+}
+
+/// A response as a script's request is given it: `STATUS NUL TYPE NUL URL NUL BODY`, the body
+/// decoded to UTF-8.
+#[partial]
+#[unconfined]
+fn response_text(got: &Fetched) -> Vec<u8> {
+    let mut text: Vec<u8> = Vec::new();
+    push_number(&mut text, got.status as usize);
+    text.push(0);
+    let ct = match &got.content_type {
+        Some(c) => c.clone(),
+        None => Vec::new(),
+    };
+    text.extend_from_slice(ct.as_slice());
+    text.push(0);
+    text.extend_from_slice(serialize(&got.url, false).as_slice());
+    text.push(0);
+    let body = decode(got.body.as_slice(), if ct.len() > 0 { Some(ct.as_slice()) } else { None });
+    text.extend_from_slice(body.as_slice());
+    text
 }
 
 /// Fetches an image a script asked for (`Image`, an `<img>`'s `src`), as the page's `img-src`
@@ -761,8 +780,8 @@ pub fn serve(doc: &mut Doc, f: &mut Fetcher) {
         for r in requests {
             if r.image {
                 let page = doc.url.clone();
-                let text = if let Some(data) = boxes::data_url::bytes(r.url.as_slice()) {
-                    jsdom::images::response(&mut doc.session.page, 200, b"", r.url.as_slice(), data.as_slice(), false)
+                if let Some(data) = boxes::data_url::bytes(r.url.as_slice()) {
+                    jsdom::respond_image(&mut doc.session.page, r.id, 200, b"", r.url.as_slice(), data.as_slice(), false);
                 } else {
                     let got = match web::url::parse(r.url.as_slice(), None) {
                         Some(u) => image_fetch(&page, &u, &r, f),
@@ -775,15 +794,15 @@ pub fn serve(doc: &mut Doc, f: &mut Fetcher) {
                                 Some(c) => c.clone(),
                                 None => Vec::new(),
                             };
-                            jsdom::images::response(&mut doc.session.page, g.status as usize, ct.as_slice(), url.as_slice(), g.body.as_slice(), tainted)
+                            jsdom::respond_image(&mut doc.session.page, r.id, g.status as usize, ct.as_slice(), url.as_slice(), g.body.as_slice(), tainted);
                         }
-                        None => b"0\0\0\0".to_vec(),
+                        None => {
+                            jsdom::refuse_image(&mut doc.session.page, r.id);
+                        }
                     }
-                };
-                jsdom::push_event(&mut doc.session.page, jsdom::RESPONSE, r.id, text);
+                }
                 continue;
             }
-            let mut text: Vec<u8> = Vec::new();
             let target = web::url::parse(r.url.as_slice(), None);
             let fetched = match &target {
                 Some(u) => {
@@ -792,24 +811,11 @@ pub fn serve(doc: &mut Doc, f: &mut Fetcher) {
                 }
                 None => None,
             };
-            match fetched {
-                Some(got) => {
-                    push_number(&mut text, got.status as usize);
-                    text.push(0);
-                    let ct = match &got.content_type {
-                        Some(c) => c.clone(),
-                        None => Vec::new(),
-                    };
-                    text.extend_from_slice(ct.as_slice());
-                    text.push(0);
-                    text.extend_from_slice(serialize(&got.url, false).as_slice());
-                    text.push(0);
-                    let body = decode(got.body.as_slice(), if ct.len() > 0 { Some(ct.as_slice()) } else { None });
-                    text.extend_from_slice(body.as_slice());
-                }
-                None => text.extend_from_slice(b"0\0\0\0"),
-            }
-            jsdom::push_event(&mut doc.session.page, jsdom::RESPONSE, r.id, text);
+            let answer = match fetched {
+                Some(a) => a,
+                None => cors::refused(),
+            };
+            jsdom::respond(&mut doc.session.page, r.id, answer);
         }
         let t = elapsed(doc);
         settle(doc, f, t, SLICE_FUEL);

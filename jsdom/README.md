@@ -464,7 +464,9 @@ scripts, styles, images and requests (see `csp/README.md`).
 (`loader::script_fetch`): `Origin` is sent, cookies go only with the `include` credentials mode,
 and a request that isn't simple (a method other than `GET`, `HEAD` and `POST`, or a content type
 a form can't send) waits for an `OPTIONS` preflight that allows its method and content type. Its
-response reaches the script only if `cors::admit` says so, and that is proved to be only for the
+response reaches the script only as a `cors::Readable` (by `respond`, the only way a response
+is queued: `push_event` is proved to drop one), which only `cors::readable` makes, if
+`cors::admit` says so, and that is proved to be only for the
 page's own origin, or for a response whose `Access-Control-Allow-Origin` is not empty, is not `*`
 with credentials, and comes with `Access-Control-Allow-Credentials: true` when credentials went.
 This also closes a hole: a request to the page's own origin that redirected to another one used

@@ -528,6 +528,12 @@ The macOS and Windows installers add parts that aren't proved: a Linux kernel, A
 userland, the VM's startup code, Rosetta or QEMU on Apple silicon, and the apps
 themselves. [packaging/README.md](packaging/README.md#what-is-and-isnt-proved) lists them.
 
+One claim leans on Rattle's front end beyond MIR: that a script reads only responses `cors::admit`
+allowed rests on proofs (`cors::readable`, `jsdom::push_event`) and on two private fields
+(`cors::Readable`'s and `jsdom::Page`'s `events`), which the type checker, not a proof, keeps
+other crates from touching. The build was checked to refuse both. It also takes the loader's
+word that it passes `readable` the response's own URL and headers (`cors/README.md`).
+
 Within those assumptions, one input is tested rather than proved: the correctness of the generated entity
 table.
 
