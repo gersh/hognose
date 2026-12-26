@@ -31,6 +31,9 @@ text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
 - So every write is to a pixel of the canvas.
 - A rounded pixel's coverage is at most 16 of its 16 sample points.
 
+`turn` (turning what a group drew, for `rotate`) is total too; its sine and cosine are a Taylor
+series checked by the goldens, not proved against a definition.
+
 Not proved: that drawing stays inside the clip, and that the arithmetic is the one below. The
 tests check both.
 

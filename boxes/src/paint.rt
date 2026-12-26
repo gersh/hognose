@@ -54,6 +54,10 @@ pub enum Item {
     /// of 255).
     Fade { alpha: u32 },
     Unfade,
+    /// What follows, up to the matching `Unturn`, is drawn turned `turn` millidegrees clockwise
+    /// about `(x, y)`.
+    Turn { turn: i64, x: i64, y: i64 },
+    Unturn,
 }
 
 fn body_of(d: &Doc, root: usize) -> Option<usize> {
@@ -518,6 +522,16 @@ fn positioned(d: &Doc, b: &Box) -> bool {
     b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.position != visual::Position::Static
 }
 
+/// How far a box is turned (`rotate`), in millidegrees.
+fn turn_of(d: &Doc, b: &Box) -> i64 {
+    if b.kind != Kind::Root && b.kind != Kind::Anonymous { visual_of(d, b.node).turn } else { 0 }
+}
+
+/// Whether a box is drawn as a group of its own: partly transparent, or turned.
+fn grouped(d: &Doc, b: &Box) -> bool {
+    alpha_of(d, b) < 255 || turn_of(d, b) != 0
+}
+
 /// A box's `opacity`, out of 255.
 fn alpha_of(d: &Doc, b: &Box) -> u8 {
     if b.kind != Kind::Root && b.kind != Kind::Anonymous { visual_of(d, b.node).flow.alpha } else { 255 }
@@ -682,7 +696,7 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
         }
         // A box with partial opacity is drawn as a positioned one is, with `z-index: 0`
         // (CSS 2.1 §E.2 and Color 4 §14.1): after the boxes in flow, as a group.
-        if deferring && i != start && (positioned(d, b) || alpha_of(d, b) < 255) {
+        if deferring && i != start && (positioned(d, b) || grouped(d, b)) {
             defer.push(i);
             continue;
         }
@@ -710,7 +724,7 @@ fn flat(d: &Doc, l: &Layout, i: usize) -> bool {
         return false;
     }
     let f = visual_of(d, b.node).flow;
-    f.position != visual::Position::Static && f.position != visual::Position::Fixed && f.z_auto && f.alpha == 255
+    f.position != visual::Position::Static && f.position != visual::Position::Fixed && f.z_auto && f.alpha == 255 && visual_of(d, b.node).turn == 0
 }
 
 /// The positioned (or partly transparent) boxes in box `start`, outside one another, in tree
@@ -731,7 +745,7 @@ fn deferred(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
         if b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.faded {
             continue;
         }
-        if i != start && (positioned(d, b) || alpha_of(d, b) < 255) {
+        if i != start && (positioned(d, b) || grouped(d, b)) {
             found.push(i);
             continue;
         }
@@ -814,6 +828,7 @@ enum Layer {
     Box(usize),
     Unclip,
     Unfade,
+    Unturn,
 }
 
 /// The display list: each box's background and borders, then its content, in tree order. A
@@ -859,6 +874,10 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
                 out.push(Item::Unfade);
                 continue;
             }
+            Layer::Unturn => {
+                out.push(Item::Unturn);
+                continue;
+            }
             Layer::Box(i) => i,
         };
         if i != 0 {
@@ -873,6 +892,14 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
             if alpha < 255 && !visual_of(d, b.node).flow.faded {
                 out.push(Item::Fade { alpha: alpha as u32 });
                 work.push(Layer::Unfade);
+            }
+            // Turned: the box and what is in it, as a group turned about its origin.
+            let turn = turn_of(d, b);
+            if turn != 0 {
+                let v = visual_of(d, b.node);
+                let at = |l: visual::Len, size: i64| -> i64 { crate::block::resolve(l, size).unwrap_or(size / 2) };
+                out.push(Item::Turn { turn, x: add(b.x, at(v.origin[0], b.w)), y: add(b.y, at(v.origin[1], b.h)) });
+                work.push(Layer::Unturn);
             }
         }
         let mut defer: Vec<usize> = Vec::new();
@@ -973,6 +1000,8 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
     let mut clips: Vec<Rect> = Vec::new();
     // The open opacity groups: each one's opacity and the canvas before it.
     let mut fades: Vec<(u32, Vec<u32>)> = Vec::new();
+    // The open turned groups: each one's turn, origin and the canvas before it.
+    let mut turns: Vec<(i64, i64, i64, Vec<u32>)> = Vec::new();
     for item in items {
         match item {
             Item::Clip { x, y, w, h } => {
@@ -996,6 +1025,20 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                 } else {
                     // Too deep: drawn opaque, and its end is matched to nothing.
                     fades.push((255, Vec::new()));
+                }
+            }
+            Item::Turn { turn, x, y } => {
+                if turns.len() < MAX_FADES {
+                    turns.push((*turn, *x, sub(*y, dy), c.snapshot()));
+                } else {
+                    turns.push((0, 0, 0, Vec::new()));
+                }
+            }
+            Item::Unturn => {
+                if let Some((turn, x, y, before)) = turns.pop() {
+                    if turn != 0 {
+                        c.turn(before.as_slice(), turn, x, y);
+                    }
                 }
             }
             Item::Unfade => {

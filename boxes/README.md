@@ -178,6 +178,13 @@ control with the keyboard.
   and the boxes in it, about its `transform-origin` (keywords in either order, lengths,
   percentages; the center when it has none), after layout. Text in them is drawn at its own
   size, and the boxes of inline elements in them are not scaled.
+- Rotation: `transform`'s `rotate()` and `rotateZ()` (added up, in `deg`, `rad`, `grad` and
+  `turn`) and the `rotate` property. The box and what is in it are drawn as a group (a stacking
+  context, as with partial opacity), then turned clockwise about its `transform-origin`
+  (`raster::turn`): each pixel takes the one its center turns back onto, not blended. Layout and
+  hit testing are as if it were not turned; the rectangles `boxdump` reports and the inspector
+  shows are the turned ones' bounds, as `getBoundingClientRect` gives them (`turned::rect`). The hand page `rotate.html` is 99.7% of Chromium's
+  pixels; the rest is anti-aliasing at the turned edges, which Chromium blends.
 - Painting order: positioned boxes after the flow, sorted by `z-index` (stable, tree order for
   ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
   partial opacity keeps its positioned descendants to itself, drawn after it; one with
@@ -341,7 +348,7 @@ markers' (a disc, circle or square where Chromium sizes its symbol's box, the re
 text) and table cells'.
 
 Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brackets,
-`align-content` on a grid, column subgrids and baselines shared across a row; opacity on inline elements, rotation and skewing, text at a scale, a negative
+`align-content` on a grid, column subgrids and baselines shared across a row; opacity on inline elements, anti-aliased turned edges, a `matrix`'s rotation, skewing, text at a scale, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), floats painted in their own layer (tree order), a float's

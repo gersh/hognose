@@ -1,0 +1,157 @@
+//! Turning what was drawn (CSS Transforms 1 §7.1, `rotate()`): the pixels a group changed since
+//! a snapshot are moved to their places turned clockwise about an origin, each place taking the
+//! pixel its center turns back onto (nearest, not blended), inside the clip.
+
+use crate::{Canvas, MAX_SIDE, within};
+
+/// One, for `sin_cos`'s results.
+pub const ONE: i64 = 1 << 16;
+/// Fixed point with 30 fraction bits, for the series.
+const S: i64 = 1 << 30;
+/// Offsets from the origin are clamped to ±2^30 (1/64 px: 16 million pixels).
+const NEAR: i64 = 1 << 30;
+
+/// sin and cos of `t` millidegrees from 0 to 45,000, × 2^30: their Taylor series to the x^9
+/// (x^8) term, within 4 × 10^-7 there.
+fn series(t: i64) -> (i64, i64) {
+    // π / 180,000 × 2^30 = 18,740.13.
+    let x = t.max(0).min(45_000).saturating_mul(1_874_013) / 100;
+    let x2 = x.saturating_mul(x) / S;
+    // Each term from the one before: × −x² / ((2k)(2k + 1)) for sin, / ((2k − 1)(2k)) for cos.
+    let t3 = 0 - x.saturating_mul(x2) / S / 6;
+    let t5 = 0 - t3.saturating_mul(x2) / S / 20;
+    let t7 = 0 - t5.saturating_mul(x2) / S / 42;
+    let t9 = 0 - t7.saturating_mul(x2) / S / 72;
+    let sin = x.saturating_add(t3).saturating_add(t5).saturating_add(t7).saturating_add(t9);
+    let c2 = 0 - x2 / 2;
+    let c4 = 0 - c2.saturating_mul(x2) / S / 12;
+    let c6 = 0 - c4.saturating_mul(x2) / S / 30;
+    let c8 = 0 - c6.saturating_mul(x2) / S / 56;
+    let cos = S.saturating_add(c2).saturating_add(c4).saturating_add(c6).saturating_add(c8);
+    (sin, cos)
+}
+
+/// sin and cos of `milli` millidegrees, × 2^16 (`ONE`).
+pub fn sin_cos(milli: i64) -> (i64, i64) {
+    let a = milli.rem_euclid(360_000);
+    let q = a / 90_000;
+    let r = a % 90_000;
+    let (s, c) = if r <= 45_000 {
+        series(r)
+    } else {
+        let (s2, c2) = series(90_000 - r);
+        (c2, s2)
+    };
+    let (s, c) = (s / (1 << 14), c / (1 << 14));
+    match q {
+        0 => (s, c),
+        1 => (c, 0 - s),
+        2 => (0 - s, 0 - c),
+        _ => (0 - c, s),
+    }
+}
+
+/// `(ex, ey)` (1/64 px, `ey` down) turned clockwise by the angle whose sin and cos are `s` and
+/// `c` (× 2^16).
+fn turned(ex: i64, ey: i64, s: i64, c: i64) -> (i64, i64) {
+    let ex = ex.max(-NEAR).min(NEAR);
+    let ey = ey.max(-NEAR).min(NEAR);
+    let s = s.max(-ONE).min(ONE);
+    let c = c.max(-ONE).min(ONE);
+    let x = ex.saturating_mul(c).saturating_sub(ey.saturating_mul(s)) / ONE;
+    let y = ex.saturating_mul(s).saturating_add(ey.saturating_mul(c)) / ONE;
+    (x.max(-2 * NEAR).min(2 * NEAR), y.max(-2 * NEAR).min(2 * NEAR))
+}
+
+/// Corner `(x, y)` (1/64 px) turned about `(ox, oy)` (within ±2^30): within ±2^32.
+fn corner(x: i64, y: i64, ox: i64, oy: i64, s: i64, c: i64) -> (i64, i64) {
+    let (ox, oy) = (ox.max(-NEAR).min(NEAR), oy.max(-NEAR).min(NEAR));
+    let (tx, ty) = turned(x.max(-NEAR).min(NEAR) - ox, y.max(-NEAR).min(NEAR) - oy, s, c);
+    (ox.saturating_add(tx), oy.saturating_add(ty))
+}
+
+impl Canvas {
+    /// What was drawn since `before` (a `snapshot`) turned `milli` millidegrees clockwise about
+    /// `(ox, oy)` (1/64 px): those pixels are put back as they were, then each pixel inside the
+    /// clip takes the changed pixel its center turns back onto, if there is one.
+    pub fn turn(&mut self, before: &[u32], milli: i64, ox: i64, oy: i64) {
+        let w = self.width;
+        let n = self.pixels.len().min(before.len());
+        if w == 0 || n == 0 {
+            return;
+        }
+        // Where the changes are.
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        let mut i: usize = 0;
+        while i < n {
+            if self.pixels.get(i) != before.get(i) {
+                let (x, y) = (i % w, i / w);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x.saturating_add(1));
+                y1 = y1.max(y.saturating_add(1));
+            }
+            i += 1;
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let after = self.pixels.clone();
+        let mut i: usize = 0;
+        while i < n {
+            if let (Some(px), Some(&was)) = (self.pixels.get_mut(i), before.get(i)) {
+                *px = was;
+            }
+            i += 1;
+        }
+        let (s, c) = sin_cos(milli);
+        let ox = ox.max(-NEAR).min(NEAR);
+        let oy = oy.max(-NEAR).min(NEAR);
+        // The changes' box, turned: where they go.
+        let (x0, y0, x1, y1) = (x0.min(MAX_SIDE), y0.min(MAX_SIDE), x1.min(MAX_SIDE), y1.min(MAX_SIDE));
+        let bx0 = (x0.min(MAX_SIDE) as i64) * 64;
+        let by0 = (y0.min(MAX_SIDE) as i64) * 64;
+        let bx1 = (x1.min(MAX_SIDE) as i64) * 64;
+        let by1 = (y1.min(MAX_SIDE) as i64) * 64;
+        // The changes' box, turned: where they go.
+        let a = corner(bx0, by0, ox, oy, s, c);
+        let b = corner(bx1, by0, ox, oy, s, c);
+        let d = corner(bx0, by1, ox, oy, s, c);
+        let e = corner(bx1, by1, ox, oy, s, c);
+        let far = |v: i64| -> i64 { v.max(-4 * NEAR).min(4 * NEAR) };
+        let lx = far(a.0.min(b.0).min(d.0).min(e.0));
+        let ly = far(a.1.min(b.1).min(d.1).min(e.1));
+        let hx = far(a.0.max(b.0).max(d.0).max(e.0));
+        let hy = far(a.1.max(b.1).max(d.1).max(e.1));
+        let left = within(lx.div_euclid(64) - 1, self.cx0, self.cx1);
+        let right = within(hx.div_euclid(64) + 2, left, self.cx1);
+        let top = within(ly.div_euclid(64) - 1, self.cy0, self.cy1);
+        let bottom = within(hy.div_euclid(64) + 2, top, self.cy1);
+        let mut y = top;
+        while y < bottom {
+            let mut x = left;
+            while x < right {
+                // This pixel's center, turned back.
+                let ex = (x.min(MAX_SIDE) as i64) * 64 + 32 - ox;
+                let ey = (y.min(MAX_SIDE) as i64) * 64 + 32 - oy;
+                let (tx, ty) = turned(ex, ey, 0i64.saturating_sub(s), c);
+                let sx = ox.saturating_add(tx).max(-4 * NEAR).min(4 * NEAR).div_euclid(64);
+                let sy = oy.saturating_add(ty).max(-4 * NEAR).min(4 * NEAR).div_euclid(64);
+                if sx >= bx0 / 64 && sx < bx1 / 64 && sy >= by0 / 64 && sy < by1 / 64 {
+                    let (sx, sy) = (within(sx, x0, x1), within(sy, y0, y1));
+                    let j = sy.saturating_mul(w).saturating_add(sx);
+                    let k = y.saturating_mul(w).saturating_add(x);
+                    if let (Some(&now), Some(&was)) = (after.get(j), before.get(j)) {
+                        if now != was && k < n {
+                            if let Some(px) = self.pixels.get_mut(k) {
+                                *px = now;
+                            }
+                        }
+                    }
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+}
