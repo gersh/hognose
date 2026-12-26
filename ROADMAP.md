@@ -156,7 +156,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   (`scale` sizes boxes; done: `mask-image` over a background color, as icons use it, and
   partial opacity on boxes, drawn as groups.)
 - Text: `@font-face` with WOFF2 (which needs a verified Brotli decoder; TrueType, OpenType and
-  WOFF 1.0 are done, every box within 1 px of Chromium's on `webfonts.html`), GSUB/GPOS
+  WOFF 1.0 are done, every box within 1 px of Chromium's on `webfonts.html`, and GPOS pair
+  kerning), GSUB/GPOS
   shaping (Indic), bidi, an emoji fallback, `text-decoration-skip-ink`. (Fallback to
   FreeSans and FreeSerif, and Arabic joining, are done; `text-decoration` lines in the color
   of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of

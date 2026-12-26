@@ -79,9 +79,52 @@ def check_metrics(binary, path, data, tt):
     return bad == 0
 
 
+# Features HarfBuzz applies by default that move or change glyphs other than by kerning: off, so
+# that what it does to a pair is the `kern` feature's pair adjustment alone.
+NOT_KERN = ["liga", "clig", "calt", "rlig", "ccmp", "locl", "dist", "mark", "mkmk", "curs", "abvm", "blwm"]
+
+
+def check_gpos_kerning(binary, path, data, tt, rng):
+    """Without a `kern` table, kerning is from `GPOS`: each pair's adjustment of the first
+    glyph's advance as HarfBuzz shapes the pair with only `kern` on."""
+    if "GPOS" not in tt:
+        return True
+    import uharfbuzz as hb
+    font = hb.Font(hb.Face(hb.Blob(open(path, "rb").read())))
+    cmap = tt.getBestCmap() or {}
+    hmtx = tt["hmtx"].metrics
+    latin = [cp for cp in sorted(cmap) if 0x20 < cp < 0x250]
+    if not latin:
+        return True
+    pairs = [(a, b) for a in latin if a < 0x7f for b in latin if b < 0x7f]
+    for _ in range(3000):
+        pairs.append((rng.choice(latin), rng.choice(latin)))
+    features = {"kern": True, **{f: False for f in NOT_KERN}}
+    want = []
+    for a, b in pairs:
+        buf = hb.Buffer()
+        buf.add_codepoints([a, b])
+        buf.direction, buf.script = "ltr", "Latn"
+        hb.shape(font, buf, features)
+        g = [i.codepoint for i in buf.glyph_infos]
+        if g != [tt.getGlyphID(cmap[a]), tt.getGlyphID(cmap[b])]:
+            want.append(None)
+            continue
+        want.append(buf.glyph_positions[0].x_advance - hmtx[cmap[a]][0])
+    out = dump(binary, ["kern"] + [x for a, b in pairs for x in (a, b)], data).decode().split()
+    checked = [(w, int(o)) for w, o in zip(want, out) if w is not None]
+    bad = sum(1 for w, o in checked if w != o) + (len(out) != len(pairs))
+    kerned = sum(1 for w, _ in checked if w != 0)
+    print(f"{'ok   ' if bad == 0 else 'FAIL '} {os.path.basename(path)}: GPOS kerning of {len(checked)} pairs, {kerned} kerned ({bad} wrong)")
+    if bad and "-v" in sys.argv:
+        for (a, b), w, o in [(p, w, o) for p, w, o in zip(pairs, want, out) if w is not None and w != int(o)][:10]:
+            print(f"      {chr(a)}{chr(b)}: HarfBuzz {w}, ours {o}")
+    return bad == 0
+
+
 def check_kerning(binary, path, data, tt, rng):
     if "kern" not in tt:
-        return True
+        return check_gpos_kerning(binary, path, data, tt, rng)
     cmap = tt.getBestCmap() or {}
     by_name = {}
     for cp, name in sorted(cmap.items()):

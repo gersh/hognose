@@ -2,7 +2,7 @@
 //!
 //! `parse` finds the tables. `glyph` maps a code point to a glyph through `cmap` (formats 0, 4,
 //! 6 and 12), `metrics` gives a glyph's advance and left side bearing (`hmtx`), `kerning` a
-//! pair's adjustment (`kern`, format 0), `glyf::outline` a glyph's outline (simple and composite
+//! pair's adjustment (`kern`, format 0, or `gpos` without one), `glyf::outline` a glyph's outline (simple and composite
 //! glyphs), and `scan::render` its anti-aliased coverage, as FreeType's smooth rasterizer draws
 //! it without hinting; `Cache` keeps drawn glyphs. A font with CFF outlines (`OTTO`) has its
 //! Type 2 charstrings run into cubic outlines by `cff::outline`.
@@ -16,6 +16,7 @@
 pub mod cache;
 pub mod cff;
 pub mod glyf;
+pub mod gpos;
 pub mod scan;
 pub mod woff;
 
@@ -68,6 +69,8 @@ pub struct Font {
     /// The pairs of the first horizontal format 0 `kern` subtable: where they start, how many.
     kern_pairs: u32,
     kern_count: u32,
+    /// Without a `kern` table, the `GPOS` pair adjustments of its `kern` features.
+    pairs: Vec<gpos::Pairs>,
 }
 
 pub fn byte(d: &[u8], i: usize) -> u32
@@ -178,6 +181,11 @@ fn parse_sfnt(data: Vec<u8>) -> Result<Font, Error> {
     let metrics_count = u16_at(d, hhea + 34);
     let (cmap, cmap_format) = choose_cmap(d, dir);
     let (kern_pairs, kern_count) = kern_table(d, dir);
+    // A font with a `kern` table is kerned by it, as it always was; one without, by `GPOS`.
+    let pairs = match (kern_count, table(d, dir, b"GPOS")) {
+        (0, Some((g, len))) => gpos::pair_subtables(d, g as usize, len as usize),
+        _ => Vec::new(),
+    };
     let average_width = match table(d, dir, b"OS/2") {
         Some((os2, len)) if len >= 4 => i16_at(d, (os2 as usize).saturating_add(2)),
         _ => 0,
@@ -212,6 +220,7 @@ fn parse_sfnt(data: Vec<u8>) -> Result<Font, Error> {
         cmap_format,
         kern_pairs,
         kern_count,
+        pairs,
         data,
     })
 }
@@ -345,8 +354,11 @@ impl Font {
     /// The kerning between glyphs `left` and `right`, in font units.
     pub fn kerning(&self, left: usize, right: usize) -> i32 {
         let d = self.data.as_slice();
-        if self.kern_count == 0 || left > 65535 || right > 65535 {
+        if left > 65535 || right > 65535 {
             return 0;
+        }
+        if self.kern_count == 0 {
+            return gpos::adjust(d, self.pairs.as_slice(), left as u32, right as u32);
         }
         let key = ((left as u64) << 16) | right as u64;
         let mut lo: usize = 0;

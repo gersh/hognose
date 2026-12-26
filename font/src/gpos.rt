@@ -1,0 +1,224 @@
+//! Kerning from `GPOS`: the pair adjustments (PairPos, lookup type 2, formats 1 and 2, and
+//! through extension lookups, type 9) of the lookups the `kern` features name, as HarfBuzz
+//! applies them for a pair of glyphs: each lookup in the order of the lookup list, the first of
+//! its subtables that applies giving its adjustment, and the lookups' adjustments added up. Only
+//! the first glyph's advance is adjusted (`XAdvance` of the first value record): that is what
+//! kerning moves. Lookup flags (marks skipped) and device tables are not read.
+
+use crate::{i16_at, u16_at};
+
+/// The most PairPos subtables read from a font.
+pub const MAX_SUBTABLES: usize = 256;
+
+/// One PairPos subtable of a `kern` lookup: the lookup's index and where the subtable starts.
+#[derive(Clone, Copy, Drop)]
+pub struct Pairs {
+    pub lookup: u32,
+    pub at: u32,
+}
+
+fn add(a: usize, b: usize) -> usize {
+    a.saturating_add(b)
+}
+
+/// The `kern` features' PairPos subtables, in lookup order, of the `GPOS` table at `gpos`.
+pub fn pair_subtables(d: &[u8], gpos: usize, len: usize) -> Vec<Pairs> {
+    let mut out: Vec<Pairs> = Vec::new();
+    if len < 10 || u16_at(d, gpos) != 1 {
+        return out;
+    }
+    let features = add(gpos, u16_at(d, add(gpos, 6)) as usize);
+    let lookups = add(gpos, u16_at(d, add(gpos, 8)) as usize);
+    let wanted = kern_lookups(d, features);
+    let count = u16_at(d, lookups) as usize;
+    let mut k: usize = 0;
+    while k < count {
+        if wanted.get(k).copied().unwrap_or(false) {
+            let l = add(lookups, u16_at(d, add(lookups, add(2, k.saturating_mul(2)))) as usize);
+            let kind = u16_at(d, l);
+            let n = u16_at(d, add(l, 4)) as usize;
+            let mut s: usize = 0;
+            while s < n && out.len() < MAX_SUBTABLES {
+                let mut at = add(l, u16_at(d, add(l, add(6, s.saturating_mul(2)))) as usize);
+                let mut t = kind;
+                if kind == 9 && u16_at(d, at) == 1 {
+                    t = u16_at(d, add(at, 2));
+                    let far = (u16_at(d, add(at, 4)) as usize).saturating_mul(65536).saturating_add(u16_at(d, add(at, 6)) as usize);
+                    at = add(at, far);
+                }
+                let format = u16_at(d, at);
+                if t == 2 && (format == 1 || format == 2) && at < d.len() && at <= 0xffff_ffff {
+                    out.push(Pairs { lookup: k as u32, at: at as u32 });
+                }
+                s += 1;
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Which lookups (by index, up to 65535) a `kern` feature of the feature list at `features`
+/// names.
+fn kern_lookups(d: &[u8], features: usize) -> Vec<bool> {
+    let mut wanted: Vec<bool> = Vec::new();
+    let n = u16_at(d, features) as usize;
+    let mut i: usize = 0;
+    while i < n {
+        let rec = add(features, add(2, i.saturating_mul(6)));
+        let tag = (u16_at(d, rec), u16_at(d, add(rec, 2)));
+        // "kern"
+        if tag == (0x6b65, 0x726e) {
+            let f = add(features, u16_at(d, add(rec, 4)) as usize);
+            let m = u16_at(d, add(f, 2)) as usize;
+            let mut j: usize = 0;
+            while j < m {
+                let l = u16_at(d, add(f, add(4, j.saturating_mul(2)))) as usize;
+                while wanted.len() <= l && wanted.len() < 65536 {
+                    wanted.push(false);
+                }
+                if let Some(w) = wanted.get_mut(l) {
+                    *w = true;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    wanted
+}
+
+/// The adjustment, in font units, of glyph `left`'s advance when `right` follows it.
+pub fn adjust(d: &[u8], pairs: &[Pairs], left: u32, right: u32) -> i32 {
+    let mut total: i32 = 0;
+    // The lookup that has applied already: its other subtables are skipped.
+    let mut done: u64 = 1 << 40;
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        let p = pairs[i];
+        if p.lookup as u64 != done {
+            if let Some(v) = subtable(d, p.at as usize, left, right) {
+                total = total.saturating_add(v);
+                done = p.lookup as u64;
+            }
+        }
+        i += 1;
+    }
+    total
+}
+
+/// The bytes a value record of format `f` takes.
+fn value_size(f: u32) -> usize {
+    ((f & 0xff).count_ones() as usize) * 2
+}
+
+/// The `XAdvance` of the value record of format `f` at `v`, or 0 if it has none.
+fn x_advance(d: &[u8], f: u32, v: usize) -> i32 {
+    if f & 4 == 0 {
+        return 0;
+    }
+    i16_at(d, add(v, value_size(f & 3)))
+}
+
+/// What the PairPos subtable at `at` says for the pair, if it applies to it.
+fn subtable(d: &[u8], at: usize, left: u32, right: u32) -> Option<i32> {
+    let format = u16_at(d, at);
+    let first = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), left)?;
+    let f1 = u16_at(d, add(at, 4));
+    let f2 = u16_at(d, add(at, 6));
+    let (s1, s2) = (value_size(f1), value_size(f2));
+    if format == 1 {
+        if first >= u16_at(d, add(at, 8)) as usize {
+            return None;
+        }
+        let set = add(at, u16_at(d, add(at, add(10, first.saturating_mul(2)))) as usize);
+        let n = u16_at(d, set) as usize;
+        let k = search(d, add(set, 2), n, add(2, add(s1, s2)), right)?;
+        let rec = add(set, add(2, k.saturating_mul(add(2, add(s1, s2)))));
+        return Some(x_advance(d, f1, add(rec, 2)));
+    }
+    if format == 2 {
+        let c1 = class(d, add(at, u16_at(d, add(at, 8)) as usize), left);
+        let c2 = class(d, add(at, u16_at(d, add(at, 10)) as usize), right);
+        let (n1, n2) = (u16_at(d, add(at, 12)) as usize, u16_at(d, add(at, 14)) as usize);
+        if c1 >= n1 || c2 >= n2 {
+            return None;
+        }
+        let k = c1.saturating_mul(n2).saturating_add(c2);
+        return Some(x_advance(d, f1, add(at, add(16, k.saturating_mul(add(s1, s2))))));
+    }
+    None
+}
+
+/// Glyph `g`'s index in the coverage table at `at`, if it is covered.
+fn coverage(d: &[u8], at: usize, g: u32) -> Option<usize> {
+    let n = u16_at(d, add(at, 2)) as usize;
+    match u16_at(d, at) {
+        1 => search(d, add(at, 4), n, 2, g),
+        2 => {
+            let k = range(d, add(at, 4), n, g)?;
+            let r = add(add(at, 4), k.saturating_mul(6));
+            let start = u16_at(d, r);
+            Some((u16_at(d, add(r, 4)) as usize).saturating_add((g.saturating_sub(start)) as usize))
+        }
+        _ => None,
+    }
+}
+
+/// Glyph `g`'s class in the class definition table at `at` (0 if it has none).
+fn class(d: &[u8], at: usize, g: u32) -> usize {
+    match u16_at(d, at) {
+        1 => {
+            let start = u16_at(d, add(at, 2));
+            let n = u16_at(d, add(at, 4));
+            if g >= start && g - start < n {
+                u16_at(d, add(at, add(6, ((g - start) as usize).saturating_mul(2)))) as usize
+            } else {
+                0
+            }
+        }
+        2 => match range(d, add(at, 4), u16_at(d, add(at, 2)) as usize, g) {
+            Some(k) => u16_at(d, add(add(at, 4), add(k.saturating_mul(6), 4))) as usize,
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Of the `n` records of `size` bytes at `at`, sorted by the glyph they start with, the one
+/// that starts with `g`.
+fn search(d: &[u8], at: usize, n: usize, size: usize, g: u32) -> Option<usize> {
+    let mut lo: usize = 0;
+    let mut hi: usize = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let v = u16_at(d, add(at, mid.saturating_mul(size)));
+        if v == g {
+            return Some(mid);
+        }
+        if v < g {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// Of the `n` ranges (first glyph, last glyph, a value) at `at`, sorted, the one `g` is in.
+fn range(d: &[u8], at: usize, n: usize, g: u32) -> Option<usize> {
+    let mut lo: usize = 0;
+    let mut hi: usize = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let r = add(at, mid.saturating_mul(6));
+        if g < u16_at(d, r) {
+            hi = mid;
+        } else if g > u16_at(d, add(r, 2)) {
+            lo = mid + 1;
+        } else {
+            return Some(mid);
+        }
+    }
+    None
+}

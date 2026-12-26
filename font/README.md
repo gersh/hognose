@@ -8,7 +8,7 @@ out-of-bounds index, and every function returns, on any input.
 parse(bytes) -> Result<Font, Error>        // Error: Invalid | Unsupported
 font.glyph(code point) -> glyph id          // cmap formats 0, 4, 6 and 12
 font.metrics(glyph) -> (advance, lsb)       // hmtx, in font units
-font.kerning(left, right) -> i32            // kern format 0, in font units
+font.kerning(left, right) -> i32            // kern format 0, else GPOS, in font units
 outline(font, glyph, scale) -> Outline      // glyf: simple and composite glyphs
 render(font, glyph, size, shift) -> Bitmap  // coverage bytes, as FreeType draws it unhinted
 Cache::new().glyph(font, glyph, size, shift) -> &Bitmap
@@ -45,8 +45,8 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
 - **WOFF 1.0** (`woff.rt`, total): a file that starts `wOFF` is unwrapped into the TrueType or
   CFF font it holds, each table inflated by the verified zlib decoder (`third_party/zlib/zip`)
   where it is compressed and its length checked, then read as any other font. The font made is
-  at most 32 MiB. WOFF 2.0 is refused: it needs a Brotli decoder. Kerning is from `kern` only:
-  a font that kerns only in `GPOS` (as many web fonts do) is laid out unkerned.
+  at most 32 MiB. WOFF 2.0 is refused: it needs a Brotli decoder. Without a `kern` table,
+  kerning comes from `GPOS` (see below).
 - **CFF outlines** (`cff.rt`, fonts that start `OTTO`). The `CFF ` table's INDEXes and DICTs
   are read to find the glyph's charstring, its local and global subroutines, and for a
   CID-keyed font its Font DICT (FDSelect formats 0 and 3). The Type 2 charstring is run as
@@ -59,8 +59,13 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
   at the wrong size), and CFF2 (variable OpenType) isn't read.
 - **cmap.** The best subtable: Unicode format 12, then format 4, then formats 6 and 0, then the
   Mac Roman one.
-- **kern.** The first horizontal format 0 subtable, searched by binary search. GPOS kerning is
-  not read yet.
+- **kern.** The first horizontal format 0 subtable, searched by binary search.
+- **GPOS kerning** (`gpos.rt`), for a font without a `kern` table (a font with one is kerned by
+  it, as before): the pair adjustments (PairPos formats 1 and 2, also inside extension lookups)
+  of the lookups its `kern` features name, as HarfBuzz applies them to a pair: lookups in
+  lookup-list order, the first subtable of each that applies, their adjustments added. Only the
+  first glyph's `XAdvance` is read; lookup flags, device tables, and the script and language a
+  feature is listed under are not (every `kern` feature counts). At most 256 subtables.
 - **Outlines.** Simple glyphs (flags with repeats, coordinate deltas) and composites (offsets,
   point matching, scale, x and y scale, and 2×2 matrices, `SCALED_COMPONENT_OFFSET` and
   `USE_MY_METRICS`).
@@ -100,6 +105,10 @@ and `kern CP CP...` print what the tables say.
   Geist Mono), all pass:
   - metrics of 182,999 code points;
   - kerning of 198,610 pairs in the 20 fonts with a `kern` table;
+  - for a font without one, `GPOS` kerning of every printable ASCII pair and 3,000 random
+    Latin pairs, against HarfBuzz (uharfbuzz) shaping the pair with only `kern` on: the 80
+    system fonts that kern only in `GPOS` (Inter and Inter Display, Carlito, Caladea, Loma and
+    others), each also as WOFF, 1,892,454 pairs, all equal;
   - 637,460 bitmaps, every one identical to FreeType's;
   - the color emoji font (bitmaps only) refused.
 - The same test over the 47 CFF fonts on the test machine (Inter and Inter Display in 36

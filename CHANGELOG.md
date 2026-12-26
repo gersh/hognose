@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **GPOS kerning**: a font without a `kern` table is kerned by its `GPOS` pair adjustments
+  (PairPos formats 1 and 2), as many web fonts and Inter, Carlito, Caladea and Loma need. On
+  about 11,800 pairs a font, every adjustment equals HarfBuzz's; `webfonts.html`, with a line
+  in Inter, has every box within 1 px of Chromium's.
+
 - **Web fonts**: `@font-face` fonts in TrueType, OpenType and WOFF 1.0 draw a page's text in
   `gui`, picked by the first two names of `font-family` and by weight. A font from another
   origin is used only if CORS allows it, and `font-src` is obeyed. `font::woff` unwraps WOFF
