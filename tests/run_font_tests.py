@@ -122,6 +122,90 @@ def check_gpos_kerning(binary, path, data, tt, rng):
     return bad == 0
 
 
+def attachments(tt):
+    """The `mark` and `mkmk` features' attachment subtables (types 4, 5 and 6, format 1, also
+    through extension lookups) in lookup order, as fontTools reads them."""
+    if "GPOS" not in tt:
+        return []
+    g = tt["GPOS"].table
+    wanted = set()
+    for fr in g.FeatureList.FeatureRecord if g.FeatureList else []:
+        if fr.FeatureTag in ("mark", "mkmk"):
+            wanted.update(fr.Feature.LookupListIndex)
+    out = []
+    for i in sorted(wanted):
+        lk = g.LookupList.Lookup[i]
+        for st in lk.SubTable:
+            kind = lk.LookupType
+            if kind == 9:
+                kind, st = st.ExtensionLookupType, st.ExtSubTable
+            if kind in (4, 5, 6) and st.Format == 1:
+                out.append((kind, st))
+    return out
+
+
+def attach_want(subtables, gid, prev, mark, to_mark, component):
+    """Where the first subtable that covers both glyphs puts `mark` after `prev`."""
+    for kind, st in subtables:
+        if (kind == 6) != to_mark:
+            continue
+        marks = st.MarkCoverage.glyphs if kind != 6 else st.Mark1Coverage.glyphs
+        bases = {4: lambda: st.BaseCoverage.glyphs, 5: lambda: st.LigatureCoverage.glyphs, 6: lambda: st.Mark2Coverage.glyphs}[kind]()
+        names = [n for n in marks]
+        mname, pname = gid[mark], gid[prev]
+        if mname not in names or pname not in bases:
+            continue
+        rec = (st.MarkArray if kind != 6 else st.Mark1Array).MarkRecord[names.index(mname)]
+        bi = bases.index(pname)
+        if kind == 4:
+            a = st.BaseArray.BaseRecord[bi].BaseAnchor[rec.Class]
+        elif kind == 6:
+            a = st.Mark2Array.Mark2Record[bi].Mark2Anchor[rec.Class]
+        else:
+            comps = st.LigatureArray.LigatureAttach[bi].ComponentRecord
+            if not comps:
+                continue
+            c = len(comps) - 1 if component == 0 else min(component, len(comps)) - 1
+            a = comps[c].LigatureAnchor[rec.Class]
+        if a is None:
+            continue
+        return (a.XCoordinate - rec.MarkAnchor.XCoordinate, a.YCoordinate - rec.MarkAnchor.YCoordinate)
+    return None
+
+
+def check_attachment(binary, path, data, tt, rng):
+    """`GPOS` mark attachment: for marks on bases, on each component of ligatures, and on
+    marks, the offset we read is the one fontTools' reading of the same subtables gives."""
+    subtables = attachments(tt)
+    if not subtables:
+        return True
+    order = tt.getGlyphOrder()
+    gid = {i: n for i, n in enumerate(order)}
+    ids = {n: i for i, n in enumerate(order)}
+    quads = []
+    for kind, st in subtables:
+        marks = st.MarkCoverage.glyphs if kind != 6 else st.Mark1Coverage.glyphs
+        bases = {4: lambda: st.BaseCoverage.glyphs, 5: lambda: st.LigatureCoverage.glyphs, 6: lambda: st.Mark2Coverage.glyphs}[kind]()
+        for _ in range(150):
+            m, b = ids[rng.choice(marks)], ids[rng.choice(bases)]
+            for c in ((0, 1, 2, 3, 9) if kind == 5 else (0,)):
+                quads.append((b, m, 1 if kind == 6 else 0, c))
+    # Pairs no subtable covers: none.
+    for _ in range(100):
+        quads.append((rng.randrange(len(order)), rng.randrange(len(order)), rng.randrange(2), 0))
+    want = [attach_want(subtables, gid, b, m, t == 1, c) for b, m, t, c in quads]
+    out = dump(binary, ["attach"] + [x for q in quads for x in q], data).decode().splitlines()
+    got = [None if o == "none" else tuple(int(v) for v in o.split()) for o in out]
+    bad = sum(1 for w, o in zip(want, got) if w != o) + (len(got) != len(quads))
+    kinds = sorted(set(k for k, _ in subtables))
+    placed = sum(1 for w in want if w is not None)
+    print(f"{'ok   ' if bad == 0 else 'FAIL '} {os.path.basename(path)}: mark attachment (types {kinds}) of {len(quads)} pairs, {placed} placed ({bad} wrong)")
+    if bad and "-v" in sys.argv:
+        for q, w, o in [(q, w, o) for q, w, o in zip(quads, want, got) if w != o][:10]:
+            print(f"      {gid[q[0]]} {gid[q[1]]} {q[2:]}: fontTools {w}, ours {o}")
+    return bad == 0
+
+
 def check_kerning(binary, path, data, tt, rng):
     if "kern" not in tt:
         return check_gpos_kerning(binary, path, data, tt, rng)
@@ -248,6 +332,7 @@ def main():
             continue
         ok &= check_metrics(binary, path, data, tt)
         ok &= check_kerning(binary, path, data, tt, rng)
+        ok &= check_attachment(binary, path, data, tt, rng)
         ok &= check_rendering(binary, path, data, tt, count, rng, verbose)
         if path.endswith(".ttc"):
             continue

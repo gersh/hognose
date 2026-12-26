@@ -5,12 +5,13 @@
 //! the first glyph's advance is adjusted (`XAdvance` of the first value record): that is what
 //! kerning moves. Lookup flags (marks skipped) and device tables are not read.
 //!
-//! Mark attachment: the MarkBasePos and MarkMarkPos subtables (lookup types 4 and 6, format 1,
-//! also through extension lookups) of the lookups the `mark` and `mkmk` features of any script
-//! name. A mark is put so that its anchor lies on the base's (or the mark before it's) anchor
-//! for the mark's class: the first subtable, in lookup order, that covers both glyphs says
-//! where. Mark-to-ligature (type 5) and the anchors' contour points and device tables are not
-//! read.
+//! Mark attachment: the MarkBasePos, MarkLigPos and MarkMarkPos subtables (lookup types 4, 5
+//! and 6, format 1, also through extension lookups) of the lookups the `mark` and `mkmk`
+//! features of any script name. A mark is put so that its anchor lies on the base's (or the
+//! mark before it's) anchor for the mark's class: the first subtable, in lookup order, that
+//! covers both glyphs says where. On a ligature the anchor is that of the mark's component, or
+//! of the last component when the mark names none (as HarfBuzz does for a mark that follows the
+//! whole ligature). The anchors' contour points and device tables are not read.
 
 use crate::{i16_at, u16_at};
 
@@ -230,15 +231,16 @@ fn range(d: &[u8], at: usize, n: usize, g: u32) -> Option<usize> {
     None
 }
 
-/// The most MarkBasePos and MarkMarkPos subtables read from a font.
+/// The most MarkBasePos, MarkLigPos and MarkMarkPos subtables read from a font.
 pub const MAX_ATTACH: usize = 256;
 
-/// One MarkBasePos (`to_mark` false) or MarkMarkPos (`to_mark` true) subtable, format 1: where
-/// it starts.
+/// One MarkBasePos (`to_mark` and `ligature` false), MarkLigPos (`ligature`) or MarkMarkPos
+/// (`to_mark`) subtable, format 1: where it starts.
 #[derive(Clone, Copy, Drop)]
 pub struct Attach {
     pub at: u32,
     pub to_mark: bool,
+    pub ligature: bool,
 }
 
 /// Which lookups (by index, up to 65535) the features of the feature list at `features` with
@@ -301,26 +303,62 @@ pub fn attach_subtables(d: &[u8], gpos: usize, len: usize) -> Vec<Attach> {
                 let far = (u16_at(d, add(at, 4)) as usize).saturating_mul(65536).saturating_add(u16_at(d, add(at, 6)) as usize);
                 at = add(at, far);
             }
-            if (t == 4 || t == 6) && u16_at(d, at) == 1 && at < d.len() && at <= 0xffff_ffff {
-                out.push(Attach { at: at as u32, to_mark: t == 6 });
+            if (t == 4 || t == 5 || t == 6) && u16_at(d, at) == 1 && at < d.len() && at <= 0xffff_ffff {
+                out.push(Attach { at: at as u32, to_mark: t == 6, ligature: t == 5 });
             }
         }
     }
     out
 }
 
-/// Where glyph `mark` goes when it follows `prev` (a base, or with `to_mark` a mark it sits
-/// on): its offset from `prev`'s origin, in font units, x right and y up.
-pub fn attach(d: &[u8], subtables: &[Attach], prev: u32, mark: u32, to_mark: bool) -> Option<(i32, i32)> {
+/// Where glyph `mark` goes when it follows `prev` (a base or a ligature, or with `to_mark` a
+/// mark it sits on): its offset from `prev`'s origin, in font units, x right and y up.
+/// `component` is the ligature component the mark belongs to, counted from 1; 0 for none.
+pub fn attach(d: &[u8], subtables: &[Attach], prev: u32, mark: u32, to_mark: bool, component: usize) -> Option<(i32, i32)> {
     for a in subtables {
         if a.to_mark != to_mark {
             continue;
         }
-        if let Some(v) = attach_one(d, a.at as usize, prev, mark) {
-            return Some(v);
+        let v = if a.ligature { attach_ligature(d, a.at as usize, prev, mark, component) } else { attach_one(d, a.at as usize, prev, mark) };
+        if v.is_some() {
+            return v;
         }
     }
     None
+}
+
+/// What the MarkLigPos subtable at `at` says for mark `mark` on component `component` (from 1;
+/// 0 for the last) of ligature `lig`, if it covers both and the component has an anchor for the
+/// mark's class.
+fn attach_ligature(d: &[u8], at: usize, lig: u32, mark: u32, component: usize) -> Option<(i32, i32)> {
+    let mi = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), mark)?;
+    let li = coverage(d, add(at, u16_at(d, add(at, 4)) as usize), lig)?;
+    let classes = u16_at(d, add(at, 6)) as usize;
+    let mark_array = add(at, u16_at(d, add(at, 8)) as usize);
+    let lig_array = add(at, u16_at(d, add(at, 10)) as usize);
+    if mi >= u16_at(d, mark_array) as usize || li >= u16_at(d, lig_array) as usize {
+        return None;
+    }
+    let rec = add(mark_array, add(2, mi.saturating_mul(4)));
+    let class = u16_at(d, rec) as usize;
+    if class >= classes {
+        return None;
+    }
+    let mark_anchor = add(mark_array, u16_at(d, add(rec, 2)) as usize);
+    let attach = add(lig_array, u16_at(d, add(lig_array, add(2, li.saturating_mul(2)))) as usize);
+    let count = u16_at(d, attach) as usize;
+    if count == 0 {
+        return None;
+    }
+    let c = if component == 0 { count - 1 } else { component.min(count) - 1 };
+    let slot = add(attach, add(2, add(c.saturating_mul(classes), class).saturating_mul(2)));
+    let off = u16_at(d, slot) as usize;
+    if off == 0 {
+        return None;
+    }
+    let (lx, ly) = anchor(d, add(attach, off))?;
+    let (mx, my) = anchor(d, mark_anchor)?;
+    Some((lx.saturating_sub(mx), ly.saturating_sub(my)))
 }
 
 /// What the MarkBasePos or MarkMarkPos subtable at `at` says for the pair, if it covers both.

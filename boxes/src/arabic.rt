@@ -30,6 +30,53 @@ fn mark(c: u32) -> bool {
         || (c >= 0x6ea && c <= 0x6ed)
 }
 
+/// The combining class of Arabic mark `c` (0 for anything else), as HarfBuzz modifies them so
+/// that shadda (33) comes before the other harakat (27 to 32, each moved up by one).
+fn class_of(c: u32) -> u32 {
+    if c == 0x651 {
+        return 27;
+    }
+    if c >= 0x64b && c <= 0x650 {
+        return c - 0x64b + 28;
+    }
+    if c >= 0x618 && c <= 0x61a {
+        return c - 0x618 + 31;
+    }
+    if c == 0x652 {
+        return 34;
+    }
+    if c == 0x670 {
+        return 35;
+    }
+    if c == 0x655 || c == 0x656 || c == 0x65c || c == 0x65f || c == 0x6e3 || c == 0x6ea || c == 0x6ed {
+        return 220;
+    }
+    if mark(c) { 230 } else { 0 }
+}
+
+/// `cs` with each run of Arabic marks in canonical order: sorted by combining class, keeping
+/// the order of marks of one class (Unicode's canonical ordering, which HarfBuzz applies).
+fn reorder(cs: &mut Vec<u32>) {
+    for j in 1..cs.len() {
+        let mut k = j;
+        for _ in 0..j {
+            if k == 0 || k >= cs.len() {
+                break;
+            }
+            let x = cs[k - 1];
+            let y = cs[k];
+            let a = class_of(x);
+            let b = class_of(y);
+            if a == 0 || b == 0 || a <= b {
+                break;
+            }
+            cs[k - 1] = y;
+            cs[k] = x;
+            k -= 1;
+        }
+    }
+}
+
 /// Whether `c` is drawn right to left: Arabic, its supplement, or its presentation forms.
 fn arabic(c: u32) -> bool {
     (c >= 0x600 && c < 0x700) || (c >= 0x750 && c < 0x780) || (c >= 0xfb50 && c < 0xfe00)
@@ -47,6 +94,59 @@ fn lam_alef(c: u32) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// After a lam-alef ligature made of `cs[lam]` and `cs[alef]`: the lam's marks, between a
+/// zero width joiner before them and one before the alef's (none if the lam has no marks).
+fn lam_marks(out: &mut Vec<u32>, cs: &[u32], lam: usize, alef: usize) {
+    if alef <= lam.saturating_add(1) {
+        return;
+    }
+    out.push(raster::text::ZWJ);
+    for j in lam.saturating_add(1)..alef {
+        if let Some(&m) = cs.get(j) {
+            out.push(m);
+        }
+    }
+    out.push(raster::text::ZWJ);
+}
+
+/// The first index after `at` that isn't a mark.
+fn after_marks(cs: &[u32], at: usize) -> usize {
+    let mut j = at.saturating_add(1);
+    for _ in 0..cs.len() {
+        match cs.get(j) {
+            Some(&c) if mark(c) => j = j.saturating_add(1),
+            _ => return j,
+        }
+    }
+    j
+}
+
+/// The index of the letter before `cs[at]`, past marks (`cs.len()` if there is none).
+fn before_marks(cs: &[u32], at: usize) -> usize {
+    let mut j = at.min(cs.len());
+    for _ in 0..cs.len() {
+        if j == 0 {
+            return cs.len();
+        }
+        j -= 1;
+        match cs.get(j) {
+            Some(&c) if mark(c) => {}
+            _ => return j,
+        }
+    }
+    cs.len()
+}
+
+/// Whether the mark `cs[at]` is one of a lam's that makes a ligature with the alef after its
+/// marks (and so was already put after the ligature).
+fn in_lam_alef(cs: &[u32], at: usize) -> bool {
+    let l = before_marks(cs, at);
+    if cs.get(l).copied() != Some(0x644) {
+        return false;
+    }
+    lam_alef(cs.get(after_marks(cs, l)).copied().unwrap_or(0)).is_some()
 }
 
 /// Whether the letter before `cs[at]`, past marks, joins to the letter after it (has an
@@ -107,6 +207,7 @@ pub fn shape(s: &[u8]) -> Vec<u8> {
         cs.push(c);
         i = next.max(i + 1);
     }
+    reorder(&mut cs);
     let mut out: Vec<u32> = Vec::new();
     let mut all = true;
     for k in 0..cs.len() {
@@ -118,20 +219,23 @@ pub fn shape(s: &[u8]) -> Vec<u8> {
         if class != 2 && class != 3 && class != 9 {
             all = false;
         }
-        // Lam then an alef is one ligature, put in place of the lam; the alef is dropped.
+        // Lam then an alef, past the lam's marks, is one ligature, put in place of the lam; the
+        // alef is dropped. When the lam has marks, a zero width joiner goes before them and
+        // another before the alef's, so that each is drawn on its own part of the ligature.
         if c == 0x644 {
-            if let Some(&a) = cs.get(k.saturating_add(1)) {
-                if let Some((iso, fin)) = lam_alef(a) {
-                    out.push(if joins_before(cs.as_slice(), k) { fin } else { iso });
-                    continue;
-                }
+            let a = after_marks(cs.as_slice(), k);
+            if let Some((iso, fin)) = lam_alef(cs.get(a).copied().unwrap_or(0)) {
+                out.push(if joins_before(cs.as_slice(), k) { fin } else { iso });
+                lam_marks(&mut out, cs.as_slice(), k, a);
+                continue;
             }
         }
-        if k > 0 && c >= 0x622 && c <= 0x627 {
-            if let Some(&0x644) = cs.get(k - 1) {
-                if lam_alef(c).is_some() {
-                    continue;
-                }
+        if mark(c) && in_lam_alef(cs.as_slice(), k) {
+            continue;
+        }
+        if k > 0 && c >= 0x622 && c <= 0x627 && lam_alef(c).is_some() {
+            if let Some(&0x644) = cs.get(before_marks(cs.as_slice(), k)) {
+                continue;
             }
         }
         let Some((iso, fin, ini, med)) = forms(c) else {
@@ -161,7 +265,7 @@ pub fn shape(s: &[u8]) -> Vec<u8> {
                 let Some(&c) = out.get(start) else {
                     break
                 };
-                if web::idna::bidi_class(c as usize) != 9 {
+                if web::idna::bidi_class(c as usize) != 9 && c != raster::text::ZWJ {
                     break;
                 }
                 start -= 1;

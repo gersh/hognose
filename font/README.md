@@ -55,12 +55,18 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
   rebuilt `glyf` has the original outlines but not always its bytes (flags are written
   without repeats). Collections (`ttcf` flavour) are refused, as is a font over 32 MiB.
   `brotli` is total but its decoding is tested, not proved.
-- **Mark attachment** (`gpos.rt`): the MarkBasePos and MarkMarkPos subtables (lookup types 4
-  and 6, also behind extension lookups) of every script's `mark` and `mkmk` features. For a
-  mark after a base glyph, or after a mark it stacks on, the first subtable covering both
-  gives the offset that puts the mark's anchor on the other's anchor for its class.
-  Mark-to-ligature (type 5), anchor contour points and device tables are not read.
-  `raster::text` draws an attached mark there instead of at the pen.
+- **Mark attachment** (`gpos.rt`): the MarkBasePos, MarkLigPos and MarkMarkPos subtables
+  (lookup types 4, 5 and 6, also behind extension lookups) of every script's `mark` and
+  `mkmk` features. For a mark after a base glyph or a ligature, or after a mark it stacks on,
+  the first subtable covering both gives the offset that puts the mark's anchor on the
+  other's anchor for its class; on a ligature, the anchor of the component the mark belongs
+  to, or of the last component when it names none (as HarfBuzz does). Anchor contour points
+  and device tables are not read. `raster::text` draws an attached mark there instead of at
+  the pen; a zero width joiner after a ligature moves its marks on to the next component.
+  `run_font_tests.py` checks the offsets of marks on bases, on every component of ligatures,
+  and on marks against fontTools' reading of the same subtables (DejaVu Sans: 4,900 pairs;
+  FreeSerif: 16,300; none wrong). Three planted bugs (type 5 not read, the component
+  ignored, a ligature anchor read from the wrong table) are each caught.
 - **CFF outlines** (`cff.rt`, fonts that start `OTTO`). The `CFF ` table's INDEXes and DICTs
   are read to find the glyph's charstring, its local and global subroutines, and for a
   CID-keyed font its Font DICT (FDSelect formats 0 and 3). The Type 2 charstring is run as

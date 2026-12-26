@@ -160,8 +160,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   Chromium's on `webfonts-woff2.html`; TrueType, OpenType and WOFF 1.0, every box within 1 px
   on `webfonts.html`; and GPOS pair kerning), GSUB/GPOS
   shaping (Indic) (bidi, right-to-left paragraphs, flex, grid, tables and logical properties
-  are done), marks on ligatures (mark-to-base and mark-to-mark attachment are done), an emoji fallback, `text-decoration-skip-ink`. (Fallback to
-  FreeSans and FreeSerif, and Arabic joining, are done; `text-decoration` lines in the color
+  are done), an emoji fallback, `text-decoration-skip-ink`. (Fallback to
+  FreeSans and FreeSerif, Arabic joining, and marks on ligatures (`GPOS` mark-to-ligature), are done; `text-decoration` lines in the color
   of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of
   the hand page's pixels, which took JSR from 98.3% to 100% of tiles.)
 - Multi-column layout: content split into balanced columns. (Done: a multicol container is a

@@ -10,6 +10,11 @@ new; the README has what is verified and how it is tested.
   `hmtx`. `webfonts-woff2.html` has every box within 1 px of Chromium's and 100% of its pixels
   as Chromium paints them; WOFF2 copies of 40 installed fonts give the same metrics and glyph
   bitmaps as the originals.
+- **Marks on ligatures**: `GPOS` mark-to-ligature (type 5) is read, each mark on its own
+  component's anchor. Lam with alef now makes its ligature past the lam's marks (لَا), and
+  Arabic marks are put in canonical order (shadda first, as HarfBuzz orders them).
+  `arabic-marks.html` matches Chromium on 100.0% of pixels; a new font test checks every
+  attachment offset against fontTools.
 - **`Content-Encoding: br`**: requests say `Accept-Encoding: gzip, deflate, br`, and Brotli
   bodies are decoded (also under gzip, and chunked).
 - **Brotli**: a new crate, `brotli`, decodes RFC 7932 streams, for WOFF2 and `br`. It is total (no
