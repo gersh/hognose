@@ -190,7 +190,10 @@ control with the keyboard.
   agree with Chromium, from 90.7% unturned); the rectangles `boxdump` reports and the inspector
   shows are the turned ones' bounds, as `getBoundingClientRect` gives them (`turned::rect`). The hand page `rotate.html` is 99.7% of Chromium's
   pixels; the rest is anti-aliasing at the turned edges, which Chromium blends.
-- Painting order: positioned boxes after the flow, sorted by `z-index` (stable, tree order for
+- Painting order: floats after the boxes in flow around them, each with what is in it and
+  then the floats in it (`float-paint.html`; the boxes in flow are drawn whole, so a line's
+  text that a float covers is under it, where Chromium draws text over floats); positioned
+  boxes after the flow, sorted by `z-index` (stable, tree order for
   ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
   partial opacity keeps its positioned descendants to itself, drawn after it; one with
   `z-index: auto` makes none, so the positioned boxes in it are sorted among those of the
@@ -356,9 +359,9 @@ Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brack
 `align-content` on a grid, column subgrids and baselines shared across a row; opacity on inline elements, anti-aliased turned edges, a `matrix`'s rotation, skewing, glyphs stretched by a scaling that differs across and down, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `align-content` in a column flex container and
-`wrap-reverse` (as `wrap`), floats painted in their own layer (tree order), a float's
+`wrap-reverse` (as `wrap`), inline content drawn over floats, a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
-block do go beside them), `direction` and writing modes, `text-indent`,
+block do go beside them), writing modes, `text-indent`,
 justification, hyphenation, row spans, fixed table layout, a closed
 `<details>`'s hidden content, multi-column layout (a container with `column-count` or
 `column-width` is a new formatting context, as it should be, but its content stays in one

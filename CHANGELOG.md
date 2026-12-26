@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Floats over the flow**: a float is drawn after the blocks in flow around it, so a
+  later block's background no longer covers it, and a float's own floats are drawn with it
+  (`float-paint.html`, 100% of pixels as Chromium paints them).
 - **Right-to-left paragraphs**: `direction: rtl` and `dir="rtl"` make a block's lines
   right to left: Latin runs and digits in their place among Hebrew and Arabic, `text-align:
   start` on the right, bracket pairs resolved and mirrored, over-constrained blocks on the
