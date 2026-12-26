@@ -37,9 +37,20 @@ The policy is stated in `specs/Lib.antt` and is the contract of the code that en
   domain-matches the host that set it, that a Secure cookie came from a secure origin, and that
   an HttpOnly cookie didn't come from a script.
 
+- **`document.cookie` is the document's own.** `context` is proved to keep the URL's host and
+  the `http` it is given. jsdom's context for `document.cookie` is a private field, set only by
+  `jsdom::cookie_url`, proved to make it from the document's URL with `http` false, and moved
+  in time only by `jsdom::cookie_time`, proved to keep its host and `http`. So a script reads
+  and sets only cookies that domain-match its document's host, never an HttpOnly one. That the
+  field is private is Rattle's type checking (see the README's Assumptions), and that the loader
+  passes the document's own URL is held by its code. The `Cookie` headers of requests take their
+  context from `net::send`, for each hop's URL; that is held by the code, not proved.
+
 Five planted bugs check these proofs: sending without the domain check, sending a Secure
 cookie over http, sending a Strict cookie cross-site, letting a script set an HttpOnly cookie,
-and reading the suffix list's rule table one rule past its end. The build refuses all five.
+and reading the suffix list's rule table one rule past its end. The build refuses all five, and two more for `document.cookie`: `cookie_url` making an HTTP
+context, and `context` ignoring `http`; a crate that sets jsdom's context directly is refused
+too.
 One more attempt showed something about the code rather than the proofs: removing `store`'s
 early HttpOnly check is accepted. That check is only a shortcut, because `admissible` refuses the
 cookie anyway, so the planted bug is placed in `admissible`.
