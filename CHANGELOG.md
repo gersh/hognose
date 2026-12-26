@@ -5,6 +5,14 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Bidi**: Hebrew and Arabic text on a left-to-right line is in visual order, as UAX #9 puts
+  it: runs of right-to-left words reversed, digits kept left to right among them, punctuation
+  taking the direction around it, inline elements moved with their words, and `dir` and
+  `<bdi>` isolating their text. Hebrew words are
+  drawn right to left too. `bidi.html` has every box within 1 px of Chromium's. Not yet:
+  right-to-left paragraphs (a block's `direction` or `dir`), explicit embeddings, mirrored
+  brackets and mark attachment.
+
 - **GPOS kerning**: a font without a `kern` table is kerned by its `GPOS` pair adjustments
   (PairPos formats 1 and 2), as many web fonts and Inter, Carlito, Caladea and Loma need. On
   about 11,800 pairs a font, every adjustment equals HarfBuzz's; `webfonts.html`, with a line

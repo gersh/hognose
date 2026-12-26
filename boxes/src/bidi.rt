@@ -1,0 +1,687 @@
+//! Right-to-left text on a left-to-right line (UAX #9, the paragraph's direction always left to
+//! right). A word is cut where its characters change between strong right-to-left ones,
+//! digits and the rest (`cuts`), so that each piece has one embedding level; `levels` resolves
+//! each piece's level over the inline formatting context (rules W7, N1, N2 and I1, a `<br>`
+//! ending a paragraph), and `reorder` puts each line's pieces in visual order (rules L1 and
+//! L2), mirroring each reversed run within the room it takes. A piece wholly right to left is
+//! drawn reversed (`arabic::shape`).
+
+use crate::{Doc, Frag, FragKind};
+use raster::text::next_char;
+
+/// A piece's class for the rules: strong left to right, strong right to left, European
+/// digits, Arabic digits, neutral, transparent (an inline element's edge, a float), or a
+/// paragraph's end.
+const L: u8 = 0;
+const R: u8 = 1;
+const EN: u8 = 2;
+const AN: u8 = 3;
+const N: u8 = 4;
+const T: u8 = 5;
+const B: u8 = 6;
+
+/// Character `c`'s group: 1 right to left (R, AL), 2 a digit (EN, AN), 3 a mark (NSM), 0
+/// anything else.
+fn group(c: u32) -> u8 {
+    match web::idna::bidi_class(c as usize) {
+        2 | 3 => 1,
+        4 | 7 => 2,
+        9 => 3,
+        _ => 0,
+    }
+}
+
+/// Whether `s` has a right-to-left character.
+pub fn has_rtl(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    let mut any = false;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (c, next) = next_char(s, i);
+        if c >= 0x590 && group(c) == 1 {
+            any = true;
+        }
+        i = next.max(i + 1);
+    }
+    any
+}
+
+/// Where word `s` is cut, `breaks` (where a line may break inside it) and, in a word with a
+/// right-to-left character, where its characters change group (a mark keeps its letter's,
+/// and a `.`, `,`, `:` or `/` between two digits is a digit's); and for each cut, whether a
+/// line may break there.
+pub fn cuts(s: &[u8], breaks: Vec<usize>) -> (Vec<usize>, Vec<bool>) {
+    if !has_rtl(s) {
+        let soft: Vec<bool> = breaks.iter().map(|_| true).collect();
+        return (breaks, soft);
+    }
+    // The characters' starts and groups.
+    let mut starts: Vec<usize> = Vec::new();
+    let mut groups: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (c, next) = next_char(s, i);
+        starts.push(i);
+        let g = group(c);
+        let prev = match groups.last() {
+            Some(&p) => p,
+            None => 0,
+        };
+        groups.push(if g == 3 { prev } else { g });
+        i = next.max(i + 1);
+    }
+    // A separator between digits joins them (rules W4).
+    for k in 1..groups.len() {
+        let sep = match starts.get(k) {
+            Some(&at) => match s.get(at) {
+                Some(&b) => b == b'.' || b == b',' || b == b':' || b == b'/',
+                None => false,
+            },
+            None => false,
+        };
+        let around = groups.get(k - 1) == Some(&2) && groups.get(k + 1) == Some(&2);
+        if sep && around {
+            if let Some(g) = groups.get_mut(k) {
+                *g = 2;
+            }
+        }
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut soft: Vec<bool> = Vec::new();
+    for k in 1..starts.len() {
+        let Some(&at) = starts.get(k) else {
+            break
+        };
+        let change = groups.get(k) != groups.get(k - 1);
+        let wraps = breaks.contains(&at);
+        if change || wraps {
+            out.push(at);
+            soft.push(wraps);
+        }
+    }
+    (out, soft)
+}
+
+/// A piece's class.
+fn class(f: &Frag) -> u8 {
+    match f.kind {
+        FragKind::Word => {
+            let s = f.text.as_slice();
+            let mut has = [false; 4];
+            let mut i: usize = 0;
+            for _ in 0..s.len() {
+                if i >= s.len() {
+                    break;
+                }
+                let (c, next) = next_char(s, i);
+                match web::idna::bidi_class(c as usize) {
+                    1 => has[0] = true,
+                    2 | 3 => has[1] = true,
+                    4 => has[2] = true,
+                    7 => has[3] = true,
+                    _ => {}
+                }
+                i = next.max(i + 1);
+            }
+            if has[1] {
+                R
+            } else if has[0] {
+                L
+            } else if has[2] {
+                EN
+            } else if has[3] {
+                AN
+            } else {
+                N
+            }
+        }
+        FragKind::Space | FragKind::Atom => N,
+        FragKind::Break => B,
+        _ => T,
+    }
+}
+
+/// Whether `v` is `word` (lower case) in any case.
+fn named(v: &[u8], word: &[u8]) -> bool {
+    if v.len() != word.len() {
+        return false;
+    }
+    let mut same = true;
+    for k in 0..v.len() {
+        let a = match v.get(k) {
+            Some(&b) => b.to_ascii_lowercase(),
+            None => 0,
+        };
+        if word.get(k) != Some(&a) {
+            same = false;
+        }
+    }
+    same
+}
+
+/// The base level of the text element `n` isolates (`dir`, as HTML's style sheet makes it
+/// `unicode-bidi: isolate`, or a `<bdi>`): 1 right to left, 2 left to right, 0 from its first
+/// strong letter (`auto`); or None if it isolates nothing.
+fn isolate(d: &Doc, n: usize) -> Option<u8> {
+    let bdi = match d.dom.element(n) {
+        Some(e) => e.tag == html::Tag::Bdi,
+        None => return None,
+    };
+    match d.dom.attribute(n, b"dir") {
+        Some(v) => {
+            if named(v, b"rtl") {
+                Some(1)
+            } else if named(v, b"ltr") {
+                Some(2)
+            } else if named(v, b"auto") || bdi {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        None => if bdi { Some(0) } else { None },
+    }
+}
+
+/// The levels of a sequence of classes at embedding level `base` (0, 1 or 2): rules W7, N1, N2,
+/// I1 and I2, the sequence's ends (and a paragraph's) being of the base's direction. A
+/// transparent piece gets `base`, for `levels` to settle.
+fn resolve(cls: &[u8], base: u8) -> Vec<u8> {
+    let n = cls.len();
+    let edge = if base % 2 == 1 { R } else { L };
+    let mut cls = cls.to_vec();
+    // W7: digits after a left-to-right letter (or the start, left to right) are left to right.
+    let mut strong = edge;
+    for k in 0..n {
+        let Some(&c) = cls.get(k) else {
+            break
+        };
+        if c == L || c == R {
+            strong = c;
+        } else if c == B {
+            strong = edge;
+        } else if c == EN && strong == L {
+            if let Some(x) = cls.get_mut(k) {
+                *x = L;
+            }
+        }
+    }
+    // N1 and N2: neutrals between two pieces of the same direction (digits counting as right
+    // to left) take it, other neutrals the base's. The direction before each piece, then
+    // after it.
+    let mut before: Vec<u8> = Vec::new();
+    let mut dir = edge;
+    for k in 0..n {
+        let c = match cls.get(k) {
+            Some(&c) => c,
+            None => N,
+        };
+        before.push(dir);
+        if c == L {
+            dir = L;
+        } else if c == R || c == EN || c == AN {
+            dir = R;
+        } else if c == B {
+            dir = edge;
+        }
+    }
+    let mut after: Vec<u8> = Vec::new();
+    let mut dir = edge;
+    for t in 0..n {
+        let k = n - 1 - t;
+        let c = match cls.get(k) {
+            Some(&c) => c,
+            None => N,
+        };
+        after.push(dir);
+        if c == L {
+            dir = L;
+        } else if c == R || c == EN || c == AN {
+            dir = R;
+        } else if c == B {
+            dir = edge;
+        }
+    }
+    let base = base.min(2);
+    let odd = base % 2 == 1;
+    let mut out: Vec<u8> = Vec::new();
+    for k in 0..n {
+        let c = match cls.get(k) {
+            Some(&c) => c,
+            None => N,
+        };
+        let b = match before.get(k) {
+            Some(&d) => d,
+            None => edge,
+        };
+        let a = match after.get(n - 1 - k) {
+            Some(&d) => d,
+            None => edge,
+        };
+        let c = if c == N { if b == a { b } else { edge } } else { c };
+        // I1 and I2.
+        let level = if c == R {
+            if odd { base } else { base + 1 }
+        } else if c == L {
+            if odd { base + 1 } else { base }
+        } else if c == EN || c == AN {
+            if odd { base + 1 } else { base + 2 }
+        } else {
+            base
+        };
+        out.push(level);
+    }
+    out
+}
+
+/// The embedding level of each piece of `frags` (an inline formatting context's, in logical
+/// order), or none if no piece is right to left. An element that isolates its text is one
+/// neutral among the text around it, and its text is resolved apart, at its own base level.
+pub fn levels(d: &Doc, frags: &[Frag]) -> Vec<u8> {
+    let mut cls: Vec<u8> = Vec::new();
+    let mut any = false;
+    for f in frags {
+        let c = class(f);
+        if c == R {
+            any = true;
+        }
+        cls.push(c);
+    }
+    if !any {
+        return Vec::new();
+    }
+    let n = cls.len();
+    // The isolating element each piece is in (the outermost), by its start's number; `n` for
+    // none. Its start and end are in it.
+    let mut within: Vec<usize> = Vec::new();
+    let mut bases: Vec<u8> = Vec::new();
+    let mut cur = n;
+    let mut depth: usize = 0;
+    for k in 0..n {
+        let Some(f) = frags.get(k) else {
+            break
+        };
+        let mut base: u8 = 0;
+        if cur == n && f.kind == FragKind::Open {
+            if let Some(b) = isolate(d, f.node) {
+                cur = k;
+                depth = 0;
+                base = b;
+            }
+        } else if cur < n && f.kind == FragKind::Open {
+            depth = depth.saturating_add(1);
+        }
+        within.push(cur);
+        bases.push(base);
+        if cur < n && cur != k && f.kind == FragKind::Close {
+            if depth == 0 {
+                cur = n;
+            } else {
+                depth -= 1;
+            }
+        }
+    }
+    // The text outside the isolating elements, each of which is a neutral there.
+    let mut outer: Vec<u8> = Vec::new();
+    for k in 0..n {
+        let w = match within.get(k) {
+            Some(&w) => w,
+            None => n,
+        };
+        let c = match cls.get(k) {
+            Some(&c) => c,
+            None => N,
+        };
+        outer.push(if w == k { N } else if w < n { T } else { c });
+    }
+    let mut out = resolve(outer.as_slice(), 0);
+    // Whether a piece's level is settled (an isolating element's start and end take the level
+    // of the neutral it is).
+    let mut settled: Vec<bool> = Vec::new();
+    for k in 0..n {
+        let w = match within.get(k) {
+            Some(&w) => w,
+            None => n,
+        };
+        let edge = match frags.get(k) {
+            Some(f) => w == k || (w < n && f.kind == FragKind::Close && within.get(k.saturating_add(1)) != Some(&w)),
+            None => false,
+        };
+        settled.push(edge);
+    }
+    // Each isolating element's text, at its own base level.
+    for s in 0..n {
+        if within.get(s) != Some(&s) {
+            continue;
+        }
+        let mut e = s.saturating_add(1);
+        for k in s.saturating_add(1)..n {
+            if within.get(k) == Some(&s) {
+                e = k.saturating_add(1);
+            }
+        }
+        let inner_end = if e > s.saturating_add(1) && settled.get(e - 1) == Some(&true) { e - 1 } else { e };
+        let mut inner: Vec<u8> = Vec::new();
+        for k in s.saturating_add(1)..inner_end {
+            inner.push(match cls.get(k) {
+                Some(&c) => c,
+                None => N,
+            });
+        }
+        let mut base = match bases.get(s) {
+            Some(&b) => b,
+            None => 0,
+        };
+        if base == 0 {
+            // `auto`: right to left if its first strong letter is.
+            base = 2;
+            let mut found = false;
+            for &c in inner.as_slice() {
+                if !found && (c == L || c == R) {
+                    found = true;
+                    base = if c == R { 1 } else { 2 };
+                }
+            }
+        }
+        let levels = resolve(inner.as_slice(), base);
+        for t in 0..levels.len() {
+            if let (Some(&v), Some(x)) = (levels.get(t), out.get_mut(s.saturating_add(1).saturating_add(t))) {
+                *x = v;
+            }
+        }
+        let own = match out.get(s) {
+            Some(&v) => v,
+            None => 0,
+        };
+        if inner_end < e {
+            if let Some(x) = out.get_mut(inner_end) {
+                *x = own;
+            }
+        }
+    }
+    // An element's start takes the level of what comes after it, its end (and a float) that
+    // of what comes before it.
+    let mut last: u8 = 0;
+    for k in 0..n {
+        let c = match cls.get(k) {
+            Some(&c) => c,
+            None => N,
+        };
+        let fixed = settled.get(k) == Some(&true);
+        let open = match frags.get(k) {
+            Some(f) => f.kind == FragKind::Open,
+            None => false,
+        };
+        if c == T && !fixed {
+            if !open {
+                if let Some(x) = out.get_mut(k) {
+                    *x = last;
+                }
+            }
+        } else if let Some(&lv) = out.get(k) {
+            last = lv;
+        }
+    }
+    let mut next: u8 = 0;
+    for t in 0..n {
+        let k = n - 1 - t;
+        let open = match frags.get(k) {
+            Some(f) => f.kind == FragKind::Open,
+            None => false,
+        };
+        let c = match cls.get(k) {
+            Some(&c) => c,
+            None => N,
+        };
+        let fixed = settled.get(k) == Some(&true);
+        if open && !fixed {
+            if let Some(x) = out.get_mut(k) {
+                *x = next;
+            }
+        } else if c != T || fixed {
+            if let Some(&lv) = out.get(k) {
+                next = lv;
+            }
+        }
+    }
+    out
+}
+
+/// The room piece `f` takes on its line.
+fn room(f: &Frag) -> i64 {
+    if f.shown { f.width.max(0) } else { 0 }
+}
+
+/// Puts the pieces `ls..le` of a line in visual order: the runs at each level from the
+/// highest down to 1 are reversed (rule L2), the spaces at the line's end being left to right
+/// (rule L1). Each reversed run's pieces are mirrored within the room the run takes; an
+/// element whose edges take no room then spans its contents, and another keeps its start on
+/// its left.
+pub fn reorder(frags: &mut [Frag], ls: usize, le: usize, levels: &[u8]) {
+    if levels.len() < frags.len() || le > frags.len() || ls >= le {
+        return;
+    }
+    let n = le - ls;
+    let mut lv: Vec<u8> = Vec::new();
+    for k in 0..n {
+        lv.push(match levels.get(ls + k) {
+            Some(&v) => v,
+            None => 0,
+        });
+    }
+    // L1: the spaces (and what isn't drawn) at the line's end.
+    let mut trailing = true;
+    for t in 0..n {
+        let k = n - 1 - t;
+        if !trailing {
+            break;
+        }
+        let Some(f) = frags.get(ls + k) else {
+            break
+        };
+        let edge = f.kind == FragKind::Open || f.kind == FragKind::Close || f.kind == FragKind::Break
+            || f.kind == FragKind::Float;
+        if edge {
+            continue;
+        }
+        if f.kind == FragKind::Space || !f.shown {
+            if let Some(x) = lv.get_mut(k) {
+                *x = 0;
+            }
+        } else {
+            trailing = false;
+        }
+    }
+    let mut top: u8 = 0;
+    for k in 0..n {
+        if let Some(&v) = lv.get(k) {
+            top = top.max(v);
+        }
+    }
+    if top == 0 {
+        return;
+    }
+    // The visual order, as numbers of pieces from `ls`.
+    let mut ord: Vec<usize> = Vec::new();
+    for k in 0..n {
+        ord.push(k);
+    }
+    for t in 0..(top as usize) {
+        let level = (top as usize - t) as u8;
+        let mut start: Option<usize> = None;
+        for p in 0..n.saturating_add(1) {
+            let inside = match ord.get(p) {
+                Some(&k) => match lv.get(k) {
+                    Some(&v) => v >= level,
+                    None => false,
+                },
+                None => false,
+            };
+            match start {
+                None => {
+                    if inside {
+                        start = Some(p);
+                    }
+                }
+                Some(s) => {
+                    if !inside {
+                        mirror(frags, ls, &mut ord, s, p);
+                        start = None;
+                    }
+                }
+            }
+        }
+    }
+    // An element turned around keeps its start on its left and its end on its right.
+    let mut open: Vec<usize> = Vec::new();
+    for k in ls..le {
+        let Some(f) = frags.get(k) else {
+            break
+        };
+        if f.kind == FragKind::Open {
+            open.push(k);
+        } else if f.kind == FragKind::Close {
+            if let Some(o) = open.pop() {
+                let (ox, ow) = match frags.get(o) {
+                    Some(g) => (g.x, room(g)),
+                    None => (0, 0),
+                };
+                let (cx, cw) = match frags.get(k) {
+                    Some(g) => (g.x, room(g)),
+                    None => (0, 0),
+                };
+                // The room its contents take, drawn ones only.
+                let mut lo = i64::MAX;
+                let mut hi = i64::MIN;
+                for m in o.saturating_add(1)..k {
+                    if let Some(g) = frags.get(m) {
+                        if g.shown {
+                            lo = lo.min(g.x);
+                            hi = hi.max(g.x.saturating_add(room(g)));
+                        }
+                    }
+                }
+                if ow == 0 && cw == 0 && lo <= hi {
+                    // Edges that take no room: the element spans its contents.
+                    if let Some(g) = frags.get_mut(o) {
+                        g.x = lo;
+                    }
+                    if let Some(g) = frags.get_mut(k) {
+                        g.x = hi;
+                    }
+                } else if ox > cx {
+                    if let Some(g) = frags.get_mut(o) {
+                        g.x = cx;
+                    }
+                    if let Some(g) = frags.get_mut(k) {
+                        g.x = crate::block::clamp(ox.saturating_add(ow).saturating_sub(cw));
+                    }
+                }
+            }
+        }
+    }
+    // An element that goes on past the line spans what follows its start; one that began on
+    // an earlier line spans what comes before its end.
+    for &o in open.as_slice() {
+        let zero = match frags.get(o) {
+            Some(g) => room(g) == 0,
+            None => false,
+        };
+        let mut lo = i64::MAX;
+        for m in o.saturating_add(1)..le {
+            if let Some(g) = frags.get(m) {
+                if g.shown && g.kind != FragKind::Close {
+                    lo = lo.min(g.x);
+                }
+            }
+        }
+        if zero && lo < i64::MAX {
+            if let Some(g) = frags.get_mut(o) {
+                g.x = lo;
+            }
+        }
+    }
+    let mut depth: usize = 0;
+    for k in ls..le {
+        let (kind, zero) = match frags.get(k) {
+            Some(g) => (g.kind, room(g) == 0),
+            None => break,
+        };
+        if kind == FragKind::Open {
+            depth = depth.saturating_add(1);
+        } else if kind == FragKind::Close {
+            if depth > 0 {
+                depth -= 1;
+            } else if zero {
+                let mut hi = i64::MIN;
+                for m in ls..k {
+                    if let Some(g) = frags.get(m) {
+                        if g.shown && g.kind != FragKind::Open {
+                            hi = hi.max(g.x.saturating_add(room(g)));
+                        }
+                    }
+                }
+                if hi > i64::MIN {
+                    if let Some(g) = frags.get_mut(k) {
+                        g.x = hi;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reverses the run `ord[s..e]` of a line's pieces (numbered from `ls`): each is mirrored
+/// within the room the run takes.
+fn mirror(frags: &mut [Frag], ls: usize, ord: &mut Vec<usize>, s: usize, e: usize) {
+    if s >= e || e > ord.len() {
+        return;
+    }
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    for p in s..e {
+        let Some(&k) = ord.get(p) else {
+            break
+        };
+        if let Some(f) = frags.get(ls.saturating_add(k)) {
+            lo = lo.min(f.x);
+            hi = hi.max(f.x.saturating_add(room(f)));
+        }
+    }
+    if lo > hi {
+        return;
+    }
+    for p in s..e {
+        let Some(&k) = ord.get(p) else {
+            break
+        };
+        if let Some(f) = frags.get_mut(ls.saturating_add(k)) {
+            let w = room(f);
+            f.x = crate::block::clamp(lo.saturating_add(hi).saturating_sub(f.x).saturating_sub(w));
+        }
+    }
+    let half = (e - s) / 2;
+    for t in 0..half {
+        let a = s + t;
+        let b = e - 1 - t;
+        let x = match ord.get(a) {
+            Some(&v) => v,
+            None => 0,
+        };
+        let y = match ord.get(b) {
+            Some(&v) => v,
+            None => 0,
+        };
+        if let Some(v) = ord.get_mut(a) {
+            *v = y;
+        }
+        if let Some(v) = ord.get_mut(b) {
+            *v = x;
+        }
+    }
+}
