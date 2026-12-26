@@ -123,12 +123,22 @@ def woff(ttf):
     total = 12 + 16 * n + sum(l + (-l % 4) for _, _, _, l in entries)
     return struct.pack('>4sIIHHIHHIIIII', b'wOFF', flavor, head + len(data), n, 0, total, 1, 0, 0, 0, 0, 0, 0) + dirs + data
 
+def woff2_of(ttf):
+    """A WOFF2 file of the TrueType font `ttf`, written by fontTools."""
+    import io
+    from fontTools.ttLib import woff2
+    out = io.BytesIO()
+    woff2.compress(io.BytesIO(ttf), out)
+    return out.getvalue()
+
 SERIF = open(os.path.join(ROOT, 'third_party/freefont/FreeSerif.ttf'), 'rb').read()
-FONTS = {'/fonts/free.woff': woff(SERIF), '/fonts/free.ttf': SERIF}
+FONTS = {'/fonts/free.woff': woff(SERIF), '/fonts/free.ttf': SERIF, '/fonts/free.woff2': woff2_of(SERIF)}
 FACE = "<style>@font-face {font-family: 'Web Face'; src: url(%s) format('%s')} p {font: 40px 'Web Face', sans-serif; margin: 0}</style>"
 TEXT = "<p>Wag Wag Wag</p>"
 SITE['/webfont.html'] = STYLE + FACE % ('/fonts/free.woff', 'woff') + TEXT
 SITE['/webttf.html'] = STYLE + FACE % ('/fonts/free.ttf', 'truetype') + TEXT
+SITE['/webwoff2.html'] = STYLE + FACE % ('/fonts/free.woff2', 'woff2') + TEXT
+SITE['/webwoff2-bare.html'] = STYLE + FACE.replace(" format('%s')", "") % '/fonts/free.woff2' + TEXT
 SITE['/nofont.html'] = STYLE + "<style>p {font: 40px 'Web Face', sans-serif; margin: 0}</style>" + TEXT
 # The linked sheet's URL is relative to the sheet: from the page, ../fonts/ would miss.
 SITE['/deep/er/sheet.html'] = STYLE + "<link rel=stylesheet href=/css/site.css>" + TEXT
@@ -582,12 +592,14 @@ def text_pixels(page, base):
         g.close()
 
 def case_web_fonts(base):
-    """`@font-face` fonts draw the text: WOFF as the TrueType file it holds; a linked sheet's
+    """`@font-face` fonts draw the text: WOFF and WOFF2 as the TrueType file they hold; a linked sheet's
     font URL relative to the sheet; another origin's font only with CORS."""
     fallback = text_pixels('/nofont.html', base)
     w = text_pixels('/webfont.html', base)
     assert w != fallback, 'the WOFF web font draws the text'
     assert text_pixels('/webttf.html', base) == w, 'the TrueType file draws it the same'
+    assert text_pixels('/webwoff2.html', base) == w, 'the WOFF2 file draws it the same'
+    assert text_pixels('/webwoff2-bare.html', base) == w, 'a .woff2 URL without format() is read too'
     assert text_pixels('/deep/er/sheet.html', base) == w, "a linked sheet's font, relative to the sheet"
     assert text_pixels('/crossfont.html', base) == fallback, "another origin's font without CORS isn't used"
     assert text_pixels('/corsfont.html', base) == w, "another origin's font with Access-Control-Allow-Origin is"

@@ -10,3 +10,7 @@ kerned):
   (`--layout-features='kern' --flavor=woff`): CFF outlines, kerned only in `GPOS`.
 - `italic.woff`: FreeSans Oblique (GNU FreeFont, as `serif`), with no layout features, the
   italic face of the page's "Web Serif".
+
+For `webfonts-woff2.html`, the same fonts as WOFF2, written by fontTools (`woff2.compress`):
+`serif.woff2` and `kern.woff2` with the default transforms (`glyf` and `loca`; `kern` has CFF
+outlines, so none), `bold.woff2` with `hmtx` transformed too, and `italic.woff2` with none.

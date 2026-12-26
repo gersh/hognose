@@ -1,0 +1,575 @@
+//! WOFF2 (W3C, 2024): a TrueType or OpenType font whose tables are compressed together in one
+//! Brotli stream (the `brotli` crate), with `glyf` and `loca` (and sometimes `hmtx`) stored in a
+//! transformed form. `sfnt` turns one back into a font file: it rebuilds `glyf` from its
+//! streams of contour counts, point counts, flags, coordinate triplets, components, bounding
+//! boxes and instructions, `loca` from the glyphs' offsets, and `hmtx` from its advances and
+//! the glyphs' left edges. The `glyf` it rebuilds has the same outlines as the original, not
+//! always the same bytes (flags are written without repeats, as the format allows).
+
+use crate::woff::MAX_SIZE;
+
+fn be16(d: &[u8], at: usize) -> usize
+    ensures { result < 65536 }
+{
+    match (d.get(at), d.get(at.saturating_add(1))) {
+        (Some(a), Some(b)) => (*a as usize) * 256 + (*b as usize),
+        _ => 0,
+    }
+}
+
+fn be32(d: &[u8], at: usize) -> usize {
+    (be16(d, at) << 16) | be16(d, at.saturating_add(2))
+}
+
+fn put16(out: &mut Vec<u8>, v: usize) {
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn put32(out: &mut Vec<u8>, v: usize) {
+    put16(out, (v >> 16) & 0xffff);
+    put16(out, v & 0xffff);
+}
+
+/// A 16-bit signed number as its two bytes.
+fn put_i16(out: &mut Vec<u8>, v: i64) {
+    put16(out, (v.rem_euclid(65536)) as usize);
+}
+
+/// Whether `d` starts as a WOFF2 file does.
+pub fn is_woff2(d: &[u8]) -> bool {
+    d.len() >= 48 && d.get(0..4) == Some(b"wOF2".as_slice())
+}
+
+/// The tags of the known tables, by their index in a directory entry's flags.
+const TAGS: &[u8] = b"cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasp\
+hdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdat\
+blocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill";
+
+/// A tag as a number, from its four bytes.
+fn tag_of(t: &[u8]) -> usize {
+    be32(t, 0)
+}
+
+const GLYF: usize = 0x676c_7966;
+const LOCA: usize = 0x6c6f_6361;
+const HMTX: usize = 0x686d_7478;
+const HHEA: usize = 0x6868_6561;
+
+/// A table in the directory: its tag, its length once rebuilt, its length in the stream, and
+/// its transform (0 to 3).
+#[derive(Clone, Copy, Drop)]
+struct Entry {
+    tag: usize,
+    length: usize,
+    stored: usize,
+    transform: u8,
+}
+
+/// Where the table `tag` is in the directory.
+fn find(entries: &[Entry], tag: usize) -> Option<usize> {
+    for k in 0..entries.len() {
+        if entries.get(k).map(|e| e.tag) == Some(tag) {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// A UIntBase128 number at `*at`: None if it has a leading zero, more than five bytes, or
+/// doesn't fit 32 bits.
+fn base128(d: &[u8], at: &mut usize) -> Option<usize> {
+    let mut v: u64 = 0;
+    for i in 0..5 {
+        let b = *d.get(*at)? as u64;
+        *at = at.saturating_add(1);
+        if i == 0 && b == 0x80 {
+            return None;
+        }
+        if v >> 25 != 0 {
+            return None;
+        }
+        v = (v << 7) | (b & 0x7f);
+        if b & 0x80 == 0 {
+            return Some(v as usize);
+        }
+    }
+    None
+}
+
+/// Part of the decompressed data: where it starts and ends, and where it has been read to.
+#[derive(Clone, Copy, Drop)]
+struct Stream {
+    at: usize,
+    end: usize,
+    bad: bool,
+}
+
+fn stream(at: usize, len: usize) -> Stream {
+    Stream { at, end: at.saturating_add(len), bad: false }
+}
+
+fn u8_of(d: &[u8], s: &mut Stream) -> usize
+    ensures { result < 256 }
+{
+    if s.at >= s.end {
+        s.bad = true;
+        return 0;
+    }
+    let v = d.get(s.at).copied().unwrap_or(0) as usize;
+    s.at += 1;
+    v
+}
+
+fn u16_of(d: &[u8], s: &mut Stream) -> usize
+    ensures { result < 65536 }
+{
+    let hi = u8_of(d, s);
+    hi * 256 + u8_of(d, s)
+}
+
+fn i16_of(d: &[u8], s: &mut Stream) -> i64 {
+    let v = u16_of(d, s) as i64;
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+/// A 255UInt16 number.
+fn u255(d: &[u8], s: &mut Stream) -> usize
+    ensures { result < 65536 }
+{
+    let c = u8_of(d, s);
+    if c == 253 {
+        u16_of(d, s)
+    } else if c == 255 {
+        253 + u8_of(d, s)
+    } else if c == 254 {
+        506 + u8_of(d, s)
+    } else {
+        c
+    }
+}
+
+/// Copies `n` bytes of a stream onto `out`.
+fn copy(d: &[u8], s: &mut Stream, n: usize, out: &mut Vec<u8>) {
+    if n > s.end.saturating_sub(s.at) {
+        s.bad = true;
+        return;
+    }
+    match d.get(s.at..s.at.saturating_add(n)) {
+        Some(bytes) => out.extend_from_slice(bytes),
+        None => s.bad = true,
+    }
+    s.at = s.at.saturating_add(n);
+}
+
+fn with_sign(flag: usize, v: i64) -> i64 {
+    if flag & 1 == 1 { v } else { 0i64.saturating_sub(v) }
+}
+
+/// A point's coordinate deltas from its flag byte and the glyph stream (the triplet encoding).
+fn triplet(d: &[u8], g: &mut Stream, flag: usize) -> (i64, i64) {
+    let f = flag & 0x7f;
+    if f < 10 {
+        let b = u8_of(d, g) as i64;
+        (0, with_sign(f, (((f & 14) << 7) as i64) + b))
+    } else if f < 20 {
+        let b = u8_of(d, g) as i64;
+        (with_sign(f, ((((f - 10) & 14) << 7) as i64) + b), 0)
+    } else if f < 84 {
+        let b0 = (f - 20) as i64;
+        let b1 = u8_of(d, g) as i64;
+        (with_sign(f, 1 + (b0 & 0x30) + (b1 >> 4)), with_sign(f >> 1, 1 + ((b0 & 0x0c) << 2) + (b1 & 0x0f)))
+    } else if f < 120 {
+        let b0 = (f - 84) as i64;
+        let x = u8_of(d, g) as i64;
+        let y = u8_of(d, g) as i64;
+        (with_sign(f, 1 + ((b0 / 12) << 8) + x), with_sign(f >> 1, 1 + (((b0 % 12) >> 2) << 8) + y))
+    } else if f < 124 {
+        let a = u8_of(d, g) as i64;
+        let b = u8_of(d, g) as i64;
+        let c = u8_of(d, g) as i64;
+        (with_sign(f, (a << 4) + (b >> 4)), with_sign(f >> 1, ((b & 0x0f) << 8) + c))
+    } else {
+        let a = u16_of(d, g) as i64;
+        let b = u16_of(d, g) as i64;
+        (with_sign(f, a), with_sign(f >> 1, b))
+    }
+}
+
+/// The streams of a transformed `glyf` table.
+#[derive(Clone, Copy, Drop)]
+struct Glyf {
+    contours: Stream,
+    points: Stream,
+    flags: Stream,
+    glyphs: Stream,
+    composites: Stream,
+    bitmap: usize,
+    boxes: Stream,
+    code: Stream,
+}
+
+/// A simple glyph with `n` contours, written onto `out`; false if its streams run out.
+fn simple(d: &[u8], s: &mut Glyf, n: usize, explicit: bool, out: &mut Vec<u8>) -> bool {
+    let mut ends: Vec<usize> = Vec::new();
+    let mut total: usize = 0;
+    for _ in 0..n {
+        total = total.saturating_add(u255(d, &mut s.points));
+        ends.push(total.saturating_sub(1));
+    }
+    if s.points.bad || total > s.flags.end.saturating_sub(s.flags.at) || total > 0xffff {
+        return false;
+    }
+    let mut xs: Vec<i64> = Vec::new();
+    let mut ys: Vec<i64> = Vec::new();
+    let mut on: Vec<bool> = Vec::new();
+    let (mut x, mut y): (i64, i64) = (0, 0);
+    for _ in 0..total {
+        let flag = u8_of(d, &mut s.flags);
+        let (dx, dy) = triplet(d, &mut s.glyphs, flag);
+        x = x.saturating_add(dx);
+        y = y.saturating_add(dy);
+        xs.push(x);
+        ys.push(y);
+        on.push(flag & 0x80 == 0);
+    }
+    let code_len = u255(d, &mut s.glyphs);
+    if s.flags.bad || s.glyphs.bad {
+        return false;
+    }
+    put16(out, n & 0xffff);
+    if explicit {
+        for _ in 0..4 {
+            put_i16(out, i16_of(d, &mut s.boxes));
+        }
+    } else {
+        let (mut x0, mut y0, mut x1, mut y1): (i64, i64, i64, i64) = (0, 0, 0, 0);
+        for i in 0..xs.len() {
+            let (px, py) = (xs.get(i).copied().unwrap_or(0), ys.get(i).copied().unwrap_or(0));
+            if i == 0 || px < x0 { x0 = px; }
+            if i == 0 || py < y0 { y0 = py; }
+            if i == 0 || px > x1 { x1 = px; }
+            if i == 0 || py > y1 { y1 = py; }
+        }
+        put_i16(out, x0);
+        put_i16(out, y0);
+        put_i16(out, x1);
+        put_i16(out, y1);
+    }
+    for &e in ends.as_slice() {
+        put16(out, e & 0xffff);
+    }
+    put16(out, code_len & 0xffff);
+    copy(d, &mut s.code, code_len, out);
+    // Flags, then x deltas, then y deltas, each delta as short as it can be.
+    let mut px: i64 = 0;
+    for i in 0..xs.len() {
+        let cx = xs.get(i).copied().unwrap_or(0);
+        let cy = ys.get(i).copied().unwrap_or(0);
+        let py = if i == 0 { 0 } else { ys.get(i - 1).copied().unwrap_or(0) };
+        let (dx, dy) = (cx.saturating_sub(px), cy.saturating_sub(py));
+        px = cx;
+        let mut f: u8 = if on.get(i).copied().unwrap_or(true) { 1 } else { 0 };
+        if dx == 0 {
+            f |= 0x10;
+        } else if dx > -256 && dx < 256 {
+            f |= if dx > 0 { 0x12 } else { 0x02 };
+        }
+        if dy == 0 {
+            f |= 0x20;
+        } else if dy > -256 && dy < 256 {
+            f |= if dy > 0 { 0x24 } else { 0x04 };
+        }
+        out.push(f);
+    }
+    for pass in 0..2 {
+        let v: &[i64] = if pass == 0 { xs.as_slice() } else { ys.as_slice() };
+        for i in 0..v.len() {
+            let c = v.get(i).copied().unwrap_or(0);
+            let p = if i == 0 { 0 } else { v.get(i - 1).copied().unwrap_or(0) };
+            let delta = c.saturating_sub(p);
+            if delta == 0 {
+            } else if delta > -256 && delta < 256 {
+                out.push(delta.unsigned_abs().min(255) as u8);
+            } else {
+                put_i16(out, delta);
+            }
+        }
+    }
+    !s.code.bad && !s.boxes.bad
+}
+
+/// A composite glyph, written onto `out`; false if its streams run out.
+fn composite(d: &[u8], s: &mut Glyf, out: &mut Vec<u8>) -> bool {
+    put_i16(out, -1);
+    for _ in 0..4 {
+        put_i16(out, i16_of(d, &mut s.boxes));
+    }
+    let mut code = false;
+    // Each component takes at least four bytes of the composite stream.
+    let most = s.composites.end.saturating_sub(s.composites.at) / 4 + 1;
+    for _ in 0..most {
+        let flags = u16_of(d, &mut s.composites);
+        put16(out, flags);
+        let mut size: usize = 2;
+        size += if flags & 1 != 0 { 4 } else { 2 };
+        if flags & 8 != 0 {
+            size += 2;
+        } else if flags & 0x40 != 0 {
+            size += 4;
+        } else if flags & 0x80 != 0 {
+            size += 8;
+        }
+        copy(d, &mut s.composites, size, out);
+        if flags & 0x100 != 0 {
+            code = true;
+        }
+        if flags & 0x20 == 0 || s.composites.bad {
+            break;
+        }
+    }
+    if code {
+        let n = u255(d, &mut s.glyphs);
+        put16(out, n & 0xffff);
+        copy(d, &mut s.code, n, out);
+    }
+    !s.composites.bad && !s.glyphs.bad && !s.code.bad && !s.boxes.bad
+}
+
+/// The `glyf` and `loca` tables rebuilt from a transformed `glyf` at `t` (of `len` bytes), and
+/// each glyph's left edge (its xMin, or 0 for an empty glyph).
+fn glyf_loca(d: &[u8], t: usize, len: usize) -> Option<(Vec<u8>, Vec<u8>, Vec<i64>)> {
+    if len < 36 {
+        return None;
+    }
+    let glyphs = be16(d, t.saturating_add(4));
+    let long = be16(d, t.saturating_add(6)) == 1;
+    let mut at = t.saturating_add(36);
+    let end = t.saturating_add(len);
+    let mut sizes: [usize; 7] = [0; 7];
+    for k in 0..7 {
+        sizes[k] = be32(d, t.saturating_add(8 + 4 * k));
+    }
+    let mut starts: [usize; 7] = [0; 7];
+    for k in 0..7 {
+        starts[k] = at;
+        at = at.saturating_add(sizes[k]);
+    }
+    if at > end {
+        return None;
+    }
+    let bitmap_len = 4 * ((glyphs + 31) / 32);
+    if sizes[5] < bitmap_len {
+        return None;
+    }
+    let mut s = Glyf {
+        contours: stream(starts[0], sizes[0]),
+        points: stream(starts[1], sizes[1]),
+        flags: stream(starts[2], sizes[2]),
+        glyphs: stream(starts[3], sizes[3]),
+        composites: stream(starts[4], sizes[4]),
+        bitmap: starts[5],
+        boxes: stream(starts[5].saturating_add(bitmap_len), sizes[5] - bitmap_len),
+        code: stream(starts[6], sizes[6]),
+    };
+    let mut glyf: Vec<u8> = Vec::new();
+    let mut loca: Vec<u8> = Vec::new();
+    let mut lefts: Vec<i64> = Vec::new();
+    for i in 0..glyphs {
+        if long { put32(&mut loca, glyf.len()) } else { put16(&mut loca, (glyf.len() / 2) & 0xffff) }
+        let n = i16_of(d, &mut s.contours);
+        let mask = 0x80usize >> (i & 7);
+        let explicit = d.get(s.bitmap.saturating_add(i >> 3)).copied().unwrap_or(0) as usize & mask != 0;
+        let start = glyf.len();
+        let ok = if n == 0 {
+            !explicit
+        } else if n < 0 {
+            n == -1 && explicit && composite(d, &mut s, &mut glyf)
+        } else {
+            simple(d, &mut s, n as usize, explicit, &mut glyf)
+        };
+        if !ok || s.contours.bad || glyf.len() > MAX_SIZE {
+            return None;
+        }
+        // The glyph's xMin, after its contour count; 0 for an empty glyph.
+        let left = if glyf.len() >= start.saturating_add(4) {
+            let v = be16(glyf.as_slice(), start + 2) as i64;
+            if v >= 32768 { v - 65536 } else { v }
+        } else {
+            0
+        };
+        lefts.push(left);
+        let gap = (4 - glyf.len() % 4) % 4;
+        for _ in 0..gap {
+            glyf.push(0);
+        }
+    }
+    if long { put32(&mut loca, glyf.len()) } else { put16(&mut loca, (glyf.len() / 2) & 0xffff) }
+    if !long && glyf.len() > 0x1fffe {
+        return None;
+    }
+    Some((glyf, loca, lefts))
+}
+
+/// The `hmtx` table rebuilt from its transformed form at `t` (of `len` bytes), given the
+/// number of long metrics (from `hhea`) and each glyph's left edge.
+fn hmtx(d: &[u8], t: usize, len: usize, metrics: usize, lefts: &[i64]) -> Option<Vec<u8>> {
+    let glyphs = lefts.len();
+    if metrics == 0 || metrics > glyphs {
+        return None;
+    }
+    let mut s = stream(t, len);
+    let flags = u8_of(d, &mut s);
+    let mut advances: Vec<usize> = Vec::new();
+    for _ in 0..metrics {
+        advances.push(u16_of(d, &mut s));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut sides: Vec<i64> = Vec::new();
+    for i in 0..glyphs {
+        let stored = if i < metrics { flags & 1 == 0 } else { flags & 2 == 0 };
+        sides.push(if stored { i16_of(d, &mut s) } else { lefts.get(i).copied().unwrap_or(0) });
+    }
+    if s.bad || flags & 0xfc != 0 {
+        return None;
+    }
+    for i in 0..glyphs {
+        if i < metrics {
+            put16(&mut out, advances.get(i).copied().unwrap_or(0));
+        }
+        put_i16(&mut out, sides.get(i).copied().unwrap_or(0));
+    }
+    Some(out)
+}
+
+/// The font file a WOFF2 file holds, or none if it is malformed, a collection, or would be
+/// larger than `MAX_SIZE`.
+pub fn sfnt(d: &[u8]) -> Option<Vec<u8>> {
+    if !is_woff2(d) {
+        return None;
+    }
+    let flavor = be32(d, 4);
+    let n = be16(d, 12);
+    let compressed = be32(d, 20);
+    if n == 0 || n > 4096 || flavor == 0x7474_6366 {
+        return None;
+    }
+    let mut at: usize = 48;
+    let mut entries: Vec<Entry> = Vec::new();
+    for _ in 0..n {
+        let flags = *d.get(at)? as usize;
+        at += 1;
+        let index = flags & 63;
+        let tag = if index == 63 {
+            let t = be32(d, at);
+            at = at.saturating_add(4);
+            t
+        } else {
+            tag_of(TAGS.get(4 * index..4 * index + 4)?)
+        };
+        let transform = (flags >> 6) as u8;
+        let length = base128(d, &mut at)?;
+        let transformed = if tag == GLYF || tag == LOCA { transform == 0 } else { transform != 0 };
+        let stored = if transformed { base128(d, &mut at)? } else { length };
+        if length > MAX_SIZE || stored > MAX_SIZE {
+            return None;
+        }
+        entries.push(Entry { tag, length, stored, transform: if transformed { 1 } else { 0 } });
+    }
+    let mut total: usize = 0;
+    for e in entries.as_slice() {
+        total = total.saturating_add(e.stored);
+    }
+    if total > MAX_SIZE || at > d.len() || compressed > d.len() - at {
+        return None;
+    }
+    let data = brotli::decompress(d.get(at..at + compressed)?, total)?;
+    if data.len() != total {
+        return None;
+    }
+    let raw = data.as_slice();
+    // Where each table is in the decompressed data.
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut o: usize = 0;
+    for e in entries.as_slice() {
+        offsets.push(o);
+        o = o.saturating_add(e.stored);
+    }
+    let mut rebuilt: Vec<Option<Vec<u8>>> = Vec::new();
+    for _ in 0..entries.len() {
+        rebuilt.push(None);
+    }
+    let mut lefts: Vec<i64> = Vec::new();
+    if let Some(g) = find(entries.as_slice(), GLYF) {
+        let e = entries.get(g)?;
+        if e.transform == 1 {
+            let l = find(entries.as_slice(), LOCA)?;
+            let off = offsets.get(g).copied()?;
+            let (glyf, loca, left) = glyf_loca(raw, off, e.stored)?;
+            if let Some(slot) = rebuilt.get_mut(g) {
+                *slot = Some(glyf);
+            }
+            if let Some(slot) = rebuilt.get_mut(l) {
+                *slot = Some(loca);
+            }
+            lefts = left;
+        }
+    }
+    if let Some(h) = find(entries.as_slice(), HMTX) {
+        let e = entries.get(h)?;
+        if e.transform == 1 {
+            let hh = find(entries.as_slice(), HHEA)?;
+            let hoff = offsets.get(hh).copied()?;
+            let metrics = be16(raw, hoff.saturating_add(34));
+            let off = offsets.get(h).copied()?;
+            let table = hmtx(raw, off, e.stored, metrics, lefts.as_slice())?;
+            if let Some(slot) = rebuilt.get_mut(h) {
+                *slot = Some(table);
+            }
+        }
+    }
+    // The directory, then each table four-byte aligned.
+    let mut entry_selector: usize = 0;
+    for k in 0..12 {
+        if (2usize << k) <= n {
+            entry_selector = k + 1;
+        }
+    }
+    let search_range = 16usize << entry_selector.min(12);
+    let mut out: Vec<u8> = Vec::new();
+    put32(&mut out, flavor);
+    put16(&mut out, n);
+    put16(&mut out, search_range);
+    put16(&mut out, entry_selector);
+    put16(&mut out, (n * 16).saturating_sub(search_range));
+    let mut tables: Vec<u8> = Vec::new();
+    let place = 12 + n * 16;
+    for k in 0..entries.len() {
+        let e = entries.get(k)?;
+        let start = tables.len();
+        match rebuilt.get(k) {
+            Some(Some(t)) => tables.extend_from_slice(t.as_slice()),
+            _ => {
+                if e.transform == 1 {
+                    return None;
+                }
+                let off = offsets.get(k).copied()?;
+                tables.extend_from_slice(raw.get(off..off.saturating_add(e.stored))?);
+            }
+        }
+        let len = tables.len() - start;
+        put32(&mut out, e.tag);
+        put32(&mut out, 0);
+        put32(&mut out, place + start);
+        put32(&mut out, len);
+        let gap = (4 - len % 4) % 4;
+        for _ in 0..gap {
+            tables.push(0);
+        }
+        if tables.len() > MAX_SIZE {
+            return None;
+        }
+    }
+    out.extend_from_slice(tables.as_slice());
+    Some(out)
+}

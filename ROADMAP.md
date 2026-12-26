@@ -93,8 +93,8 @@ shows (the README's site table lists what the suite's sites miss):
 - `:hover` and `:focus` (generated content is done);
 - opacity on inline elements, scaling and rotation, and masks over more than a background
   color;
-- WOFF2 web fonts (`@font-face` with TrueType, OpenType and WOFF is done), shaping for
-  Indic conjuncts (Arabic letters join now),
+- shaping for Indic conjuncts (`@font-face` with WOFF2, WOFF, TrueType and OpenType is
+  done) (Arabic letters join now),
   a fallback font for emoji (FreeSans, FreeSerif and WenQuanYi Zen Hei are the
   fallbacks now);
 - table cells spanning rows, and SVG text (inline SVG shapes, arcs and SVG files are drawn);
@@ -155,10 +155,10 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   drawn at a `scale`, 100.0%.)
   (`scale` sizes boxes; done: `mask-image` over a background color, as icons use it, and
   partial opacity on boxes, drawn as groups.)
-- Text: `@font-face` with WOFF2 (the Brotli decoder is done: the `brotli` crate, total and tested
-  against the reference, not yet proved against a spec; TrueType, OpenType and
-  WOFF 1.0 are done, every box within 1 px of Chromium's on `webfonts.html`, and GPOS pair
-  kerning), GSUB/GPOS
+- Text: (done: `@font-face` with WOFF2, through the `brotli` crate, which is total and tested
+  against the reference decoder but not proved against a spec, every box within 1 px of
+  Chromium's on `webfonts-woff2.html`; TrueType, OpenType and WOFF 1.0, every box within 1 px
+  on `webfonts.html`; and GPOS pair kerning), GSUB/GPOS
   shaping (Indic) (bidi, right-to-left paragraphs, flex, grid, tables and logical properties
   are done), marks on ligatures (mark-to-base and mark-to-mark attachment are done), an emoji fallback, `text-decoration-skip-ink`. (Fallback to
   FreeSans and FreeSerif, and Arabic joining, are done; `text-decoration` lines in the color

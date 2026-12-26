@@ -5,9 +5,14 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
-- **Brotli**: a new crate, `brotli`, decodes RFC 7932 streams, the first step to WOFF2 fonts.
-  It is total (no crash, overflow or endless loop on any input) and tested against the
-  reference decoder on 1,067 streams and 2,000 fuzzed ones; what it decodes isn't proved.
+- **WOFF2 web fonts**: `@font-face` fonts in WOFF2, the format nearly every site serves, are
+  read: `font::woff2` decompresses the tables and rebuilds the transformed `glyf`, `loca` and
+  `hmtx`. `webfonts-woff2.html` has every box within 1 px of Chromium's and 100% of its pixels
+  as Chromium paints them; WOFF2 copies of 40 installed fonts give the same metrics and glyph
+  bitmaps as the originals.
+- **Brotli**: a new crate, `brotli`, decodes RFC 7932 streams, for WOFF2. It is total (no
+  crash, overflow or endless loop on any input) and tested against the reference decoder on
+  1,067 streams and 2,000 fuzzed ones; what it decodes isn't proved.
 - **Mark attachment**: Arabic harakat, Hebrew points and other combining marks sit on
   their letter's `GPOS` anchors (`mark`), and a mark stacked on another on its anchors
   (`mkmk`), as HarfBuzz places them. The pointed words on `arabic.html`, `bidi.html` and

@@ -50,7 +50,7 @@ def boxdump_input(html, command, images=()):
     out = bytearray(command.encode() + b'\n')
     for f in FONTS:
         out += b'font %d\n' % len(f) + f
-    fonts = {src: data for src, data in images if re.search(r'\.(woff|ttf|otf)$', src)}
+    fonts = {src: data for src, data in images if re.search(r'\.(woff2?|ttf|otf)$', src)}
     for name, style, data in web_fonts(html, fonts):
         out += b'webfont %d %d %s\n' % (len(data), style, name.replace(' ', '_').encode()) + data
     for src, data in images:

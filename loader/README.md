@@ -26,8 +26,8 @@ after the move, and `run_gui_tests` drives `gui` with it.
 ## Web fonts
 
 `webfonts.rt` fetches the fonts of the page's `@font-face` rules (`css::faces`): for each
-face, the first source in a format it reads (WOFF, TrueType, OpenType, or no `format()` on a
-URL that isn't `.woff2`, `.eot` or `.svg`), at most 16 fonts a page, `data:` URLs too. A
+face, the first source in a format it reads (WOFF2, WOFF, TrueType, OpenType, or no
+`format()` on a URL that isn't `.eot` or `.svg`), at most 16 fonts a page, `data:` URLs too. A
 font is a CORS request: the page's Content-Security-Policy `font-src` is checked first, a
 font from another origin is sent with `Origin` and without credentials, and it is used only
 if `cors::admit` lets the page read it. A linked sheet's `url()`s are made absolute against

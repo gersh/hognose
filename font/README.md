@@ -46,8 +46,15 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
 - **WOFF 1.0** (`woff.rt`, total): a file that starts `wOFF` is unwrapped into the TrueType or
   CFF font it holds, each table inflated by the verified zlib decoder (`third_party/zlib/zip`)
   where it is compressed and its length checked, then read as any other font. The font made is
-  at most 32 MiB. WOFF 2.0 is refused: it needs a Brotli decoder. Without a `kern` table,
-  kerning comes from `GPOS` (see below).
+  at most 32 MiB. Without a `kern` table, kerning comes from `GPOS` (see below).
+- **WOFF2** (`woff2.rt`, total): a file that starts `wOF2` has its tables decompressed from
+  one Brotli stream (the `brotli` crate) and its transformed tables rebuilt: `glyf` from its
+  seven streams (contour counts, point counts, flags, coordinate triplets, components,
+  bounding boxes with their bitmap, instructions), `loca` from the glyphs' offsets, and `hmtx`
+  from its advances and the glyphs' xMin where its left side bearings are left out. The
+  rebuilt `glyf` has the original outlines but not always its bytes (flags are written
+  without repeats). Collections (`ttcf` flavour) are refused, as is a font over 32 MiB.
+  `brotli` is total but its decoding is tested, not proved.
 - **Mark attachment** (`gpos.rt`): the MarkBasePos and MarkMarkPos subtables (lookup types 4
   and 6, also behind extension lookups) of every script's `mark` and `mkmk` features. For a
   mark after a base glyph, or after a mark it stacks on, the first subtable covering both
@@ -121,6 +128,16 @@ and `kern CP CP...` print what the tables say.
 - The same test over the 47 CFF fonts on the test machine (Inter and Inter Display in 36
   weights and styles, the four Loma faces, and seven Unifont fonts, which are CID-keyed): metrics
   of 458,898 code points, and 353,580 bitmaps, every one identical to FreeType's.
+- `tests/run_woff2_tests.py` makes WOFF2 files of 40 installed fonts (TrueType and CFF) with
+  fontTools, with its default transforms, with `hmtx` transformed too, and with none: 111
+  files. For each, the metrics of up to 400 code points and the bitmaps of up to 400 glyphs at
+  two sizes are the same as the original font's, and the font `glyphdump sfnt` rebuilds holds
+  what fontTools' own decoder reads (every glyph's points, on-curve flags, contours, bounding
+  box, components and instructions, and every other table byte for byte), with the metrics of
+  the original. 300 fuzzed WOFF2 files: no crash. Planted bugs each caught: a triplet's sign,
+  255UInt16's code 254, short `loca` offsets not halved, `hmtx` side bearings, a composite's
+  scale size, the on-curve bit, a computed bounding box, glyphs not aligned, and the `glyf`
+  transform version. `webfonts-woff2.html` has every box within 1 px of Chromium's.
 - `tests/run_font_fuzz.py FONT...` mutates fonts (cut to printable ASCII, with most mutations in
   the tables the crate reads) and draws every glyph of each. 30,000 cases: no crash, no hang
   and no malformed output. Where FreeType also loaded every glyph (11,180 cases), every bitmap
