@@ -38,11 +38,12 @@ gets it with no request; a stale one goes out with `If-None-Match` and `If-Modif
 304 answer reuses the stored body. What is stored, and for how long, is `cache`'s
 ([cache/README.md](../cache/README.md)). Stored responses don't set cookies.
 
-**Compression.** Requests say `Accept-Encoding: gzip, deflate`. The body of a response with a
-`Content-Encoding` has its codings undone, the last applied first: `gzip` and `x-gzip`, and
-`deflate` (zlib or raw), by the proved `gzip` crate, to at most 32 MiB; `identity` as it is. A
-coding it doesn't know, such as `br`, or a body that doesn't decode, fails the fetch with
-`Failure::Coding`.
+**Compression.** Requests say `Accept-Encoding: gzip, deflate, br`. The body of a response
+with a `Content-Encoding` has its codings undone, the last applied first: `gzip` and `x-gzip`,
+and `deflate` (zlib or raw), by the proved `gzip` crate; `br` by the `brotli` crate (total, but
+its decoding is tested against the reference decoder, not proved); each to at most 32 MiB;
+`identity` as it is. A coding it doesn't know, such as `zstd`, or a body that doesn't decode,
+fails the fetch with `Failure::Coding`.
 
 **Cookies.** `send(url, method, content_type, body, jar, origin, pool)` takes the cookie jar
 and where the request comes from (`Origin`: the page that started it, if any, and whether it is a

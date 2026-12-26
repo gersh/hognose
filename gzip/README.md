@@ -1,7 +1,7 @@
 # `gzip`: HTTP content codings, proved
 
-Decodes the two compressed content codings that `net` asks for with
-`Accept-Encoding: gzip, deflate`, proved against specs written from the RFCs:
+Decodes two of the compressed content codings that `net` asks for with
+`Accept-Encoding: gzip, deflate, br` (`br` is the `brotli` crate's), proved against specs written from the RFCs:
 
 - **`gzip`** (RFC 1952): one member. The header (ID, method 8, no reserved flags, and the optional
   `FEXTRA`, `FNAME`, `FCOMMENT` and `FHCRC` fields), the DEFLATE body, and the trailer: its CRC-32
@@ -32,4 +32,4 @@ flag), then fuzzes 2,000 mutated members and streams against a model of the spec
 whose DEFLATE is C zlib's. `zdump` is its CLI: the first byte of its input is `g` or `d`.
 
 **Limits:** one gzip member per body (a second is refused; RFC 1952 allows several, but HTTP
-servers send one). No Brotli (`br`), and no `zstd`; they aren't asked for.
+servers send one). No `zstd`; it isn't asked for.

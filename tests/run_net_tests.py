@@ -5,7 +5,7 @@ A second server keeps connections open, and counts them, for the tests of connec
 
 Usage: run_net_tests.py [BINARY] [-v]
 """
-import gzip, os, socket, subprocess, sys, threading, zlib
+import brotli, gzip, os, socket, subprocess, sys, threading, zlib
 
 def chunked(*parts, trailer=b""):
     out = b""
@@ -62,7 +62,11 @@ ROUTES = {
     "/gzip-twice": resp(gzip.compress(zlib.compress(b"<p>Two codings.")), b"Content-Encoding: deflate, gzip\r\n"),
     "/identity": resp(b"<p>Plain.", b"Content-Encoding: identity\r\n"),
     "/gzip-bad": resp(gzip.compress(b"<p>x")[:-3] + b"zzz", b"Content-Encoding: gzip\r\n"),
-    "/brotli": resp(b"\x1b\x03\x00", b"Content-Encoding: br\r\n"),
+    "/brotli": resp(brotli.compress(b"<p>Brotli " + b"<!-- squeezed -->" * 50 + b"body."), b"Content-Type: text/html\r\nContent-Encoding: br\r\n"),
+    "/brotli-bad": resp(b"\x1b\x03\x00", b"Content-Encoding: br\r\n"),
+    "/brotli-gzip": resp(gzip.compress(brotli.compress(b"<p>Brotli, then gzip.")), b"Content-Encoding: br, gzip\r\n"),
+    "/brotli-chunked": resp(chunked(*[brotli.compress(b"<p>Chunks of brotli.")[i:i + 5] for i in range(0, 40, 5)]),
+                            b"Content-Encoding: BR\r\nTransfer-Encoding: chunked\r\n"),
     "/gzip-empty": resp(b"", b"Content-Encoding: gzip\r\n", b"204 No Content"),
 }
 
@@ -109,7 +113,10 @@ CASES = [
     ("/gzip-twice", 0, "Two codings."),
     ("/identity", 0, "Plain."),
     ("/gzip-bad", 1, None),
-    ("/brotli", 1, None),
+    ("/brotli", 0, "Brotli body."),
+    ("/brotli-bad", 1, None),
+    ("/brotli-gzip", 0, "Brotli, then gzip."),
+    ("/brotli-chunked", 0, "Chunks of brotli."),
     ("/gzip-empty", 0, ""),
 ]
 

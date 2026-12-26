@@ -35,7 +35,8 @@ overflow, or loop forever, on any input. There are no assumptions.
   wrong table can give a wrong host but never a crash.
 - **`http`: HTTP/1.1 messages** (RFC 9110/9112).
   - `request(url)` builds a `GET` with `Host`, `Connection: keep-alive` and
-    `Accept-Encoding: gzip, deflate` (`net` undoes the codings, with the `gzip` crate).
+    `Accept-Encoding: gzip, deflate, br` (`net` undoes the codings, with the `gzip` and
+    `brotli` crates).
     `request_conditional` adds `If-None-Match` and `If-Modified-Since`, for the cache.
   - `message_end(raw, head)` says where the response at the start of `raw` ends, once it has all
     come, and whether the connection can carry another request: after the headers for `HEAD`,

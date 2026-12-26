@@ -200,7 +200,8 @@ in the suite with their baselines.
   served with 100 ms per response, loads its 18 resources in 0.78 s, not 9.5 s. (The window
   had also been fetching a scripted page's images twice.)
 - Done: `gzip` and `deflate` (the `gzip` crate, proved against RFC 1952 and 1950 over the verified
-  inflate). Requests say `Accept-Encoding: gzip, deflate`; Wikipedia's article page loads in 0.39 s,
+  inflate), and `br` (the `brotli` crate, total and tested, not proved). Requests say
+  `Accept-Encoding: gzip, deflate, br`; Wikipedia's article page loads in 0.39 s,
   not 0.55 s.
 - Done: keep-alive. `net` keeps up to 8 connections open (TCP, or TLS with its session) and sends
   the next request to the same origin over one of them; `web::http::message_end` says where a
