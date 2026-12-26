@@ -368,14 +368,19 @@ pub fn stop(b: &mut Browser) {
 #[unconfined]
 pub fn poll(b: &mut Browser) -> bool {
     // The page sent ahead of its pictures: shown now, unless the load was stopped.
+    // A page sent ahead again (the scripted page after the page as parsed) takes its place.
     let ahead = match &b.loading {
-        Some(l) if !l.stopped && !l.shown_early && b.queued.is_none() => {
+        Some(l) if !l.stopped && b.queued.is_none() => {
             let mut g = l.early.lock();
-            g.take()
+            g.take().map(|p| (p, l.shown_early))
         }
         _ => None,
     };
-    if let Some(page) = ahead {
+    if let Some((page, again)) = ahead {
+        if again {
+            replace(b, page);
+            return true;
+        }
         let going = match &mut b.loading {
             Some(l) => {
                 l.shown_early = true;
@@ -452,6 +457,20 @@ pub fn wait(b: &mut Browser) {
         poll(b);
         n += 1;
     }
+}
+
+/// The page shown, for the same load, replaced by `page`, at the same scroll.
+#[partial]
+#[unconfined]
+fn replace(b: &mut Browser, mut page: Page) {
+    page.scroll = b.page.scroll;
+    page.view = b.page.view;
+    b.page = page;
+    b.popup = None;
+    b.selection = None;
+    arrange(b);
+    crate::tools::reset(b);
+    clamp(b);
 }
 
 /// Shows a page that was loaded (or the error page for why it couldn't be).
@@ -555,8 +574,22 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
     let address = Some(fetched.url.clone());
     if let Some(e) = engine {
         if parsed.html {
-            // Its pictures come after it is shown.
-            let doc = loader::open(&fetched, parsed, f, e.as_slice(), false);
+            // First the page as parsed, with its style sheets, shown while its scripts run.
+            let base = loader::base_url(&parsed.dom, &fetched.url);
+            let mut fetched_sheets: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            let first = loader::sheets_with(&parsed.dom, root, &base, f, &mut fetched_sheets);
+            let mut sheets: Vec<Vec<u8>> = Vec::new();
+            sheets.push(NOSCRIPT.to_vec());
+            sheets.extend_from_slice(first.as_slice());
+            // Parsed again: the scripts get the other copy.
+            let copy = loader::parse_fetched(&fetched);
+            let before = Page { source: Source::Still(copy.dom), root: copy.root, sheets, images: loader::no_pictures(), url: address.clone(), typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false };
+            {
+                let mut g = early.lock();
+                *g = Some(before);
+            }
+            // Then the page as its scripts leave it; its pictures come after it is shown.
+            let doc = loader::open(&fetched, parsed, f, e.as_slice(), false, fetched_sheets);
             let base = loader::base_url(jsdom::view(&doc.session.page), &doc.url);
             let sources = loader::image_sources(jsdom::view(&doc.session.page), root, &base, loader::SEEN_PIXELS);
             // Scripts run, so `<noscript>` shows nothing (the parser, scripting off, made

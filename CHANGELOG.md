@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Pages shown before their scripts run**: the window shows a page as parsed, with its style
+  sheets, while its scripts come and run, then the page as they leave it, at the same scroll
+  (`case_before_scripts`). Wikipedia's HTML5 article, served on loopback, first shows after
+  1.4–2.2 s, not 11–14 s.
+
 - **Small images in the window**: an image whose `width` or `height` is under 24 px is no longer
   left to its alt text in the window, only in the text browser; the window leaves out only
   images under 2 px (`loader::SEEN_PIXELS`). Wikipedia's tagline, 140 × 11, now shows

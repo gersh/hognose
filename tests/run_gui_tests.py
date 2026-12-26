@@ -91,6 +91,7 @@ document.getElementById('box').style.background = c; };</script>""",
     '/zoom.html': STYLE + "<a href=/blue.html style='display:block; margin-left:200px; width:100px; height:100px; background:#ff0000'></a>",
     '/select.html': STYLE + "<p style='font-size:40px; margin:0'>hello wide world</p><p style='font-size:40px; margin:0'>second line</p>",
     '/titled.html': "<title>A  titled\tpage</title>" + STYLE + block('#00aa00'),
+    '/scripted.html': STYLE + block('#ff0000') + "<script src=/slow.js></script>",
     '/thin.html': STYLE + "<img src=/thin.png width=140 height=11 style='display:block'><p>after",
     '/ahead.html': STYLE + block('#ff0000') + "<img src=/later/a.png width=60 height=40 style='display:block'><p>after",
     '/six.html': STYLE + ''.join(f"<img src=/late/{k}.png width=40 height=30 style='display:block;margin-left:{20 + 50 * k}px'>" for k in range(6)),
@@ -119,6 +120,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/slow.html':
             time.sleep(SLOW)
             self.reply(f"{STYLE}{block('#00aa00')}<p>slow".encode())
+        elif path == '/slow.js':
+            time.sleep(2.5)
+            self.reply(b"var d = document.createElement('div'); d.style.cssText = 'height:50px; background:#00aa00'; document.body.appendChild(d);", 'text/javascript')
         elif path == '/thin.png':
             self.reply(png(8, 4, (0, 0xaa, 0)), 'image/png')
         elif path.startswith('/later/'):
@@ -913,6 +917,32 @@ def case_parallel(base):
         assert len(times) == 6, f'{len(times)} pictures were fetched'
         spread = max(times) - min(times)
         assert spread < 1.2, f'the pictures came over {spread:.1f} s: one at a time'
+    finally:
+        g.close()
+
+def case_before_scripts(base):
+    """A page shows as parsed while its scripts are on their way and run, then as they leave it:
+    the red block shows while the script that adds a green block takes 2.5 s to come."""
+    g = Gui(base + '/blue.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        go_to(c, base + '/scripted.html')
+        start = time.time()
+        first = None
+        green = False
+        while time.time() - start < 15:
+            c.request(False)
+            c.message()
+            red = near(at(c, 50, BAR + 10), RED)
+            green = near(at(c, 50, BAR + 60), GREEN)
+            if red and first is None:
+                first = time.time() - start
+                assert not green, 'the script had run when the page first showed'
+            if green:
+                break
+            time.sleep(0.1)
+        assert first is not None and first < 1.5, f'the page showed only after {first} s'
+        assert green, "the script's block never showed"
     finally:
         g.close()
 
