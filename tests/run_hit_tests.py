@@ -42,11 +42,17 @@ def main():
     ap.add_argument('--random', type=int, default=40)
     ap.add_argument('--step', type=int, default=9)
     ap.add_argument('--show', action='store_true')
+    ap.add_argument('--limit', type=int, default=8, help='how many differing points --show lists')
+    ap.add_argument('--only', metavar='NAME', help='only this page of tests/boxes (no random ones)')
     args = ap.parse_args()
+    if args.only:
+        args.random = 0
     points = [(x, y) for y in range(1, H, args.step) for x in range(1, W, args.step)]
     pages = []
     folder = os.path.join(HERE, 'boxes')
     for name in sorted(os.listdir(folder)):
+        if args.only and name != args.only:
+            continue
         if name.endswith('.html') and name not in ('images.html', 'image-limits.html', 'svg-files.html', 'masks.html'):
             pages.append((name, open(os.path.join(folder, name)).read()))
     rng = random.Random(11)
@@ -65,7 +71,7 @@ def main():
         if args.show or name.endswith('.html'):
             print('%-14s %5.1f%% of points agree' % (name, 100 * same / len(points)))
             if args.show:
-                bad = [(p, a, b) for p, a, b in zip(points, got, w) if a != b][:8]
+                bad = [(p, a, b) for p, a, b in zip(points, got, w) if a != b][:args.limit]
                 for p, a, b in bad:
                     print('   at %s ours %d chromium %d' % (p, a, b))
     print('hit: %.1f%% of %d points agree with Chromium (%d pages)' % (100 * agree / max(total, 1), total, len(pages)))

@@ -181,8 +181,10 @@ control with the keyboard.
 - Rotation: `transform`'s `rotate()` and `rotateZ()` (added up, in `deg`, `rad`, `grad` and
   `turn`) and the `rotate` property. The box and what is in it are drawn as a group (a stacking
   context, as with partial opacity), then turned clockwise about its `transform-origin`
-  (`raster::turn`): each pixel takes the one its center turns back onto, not blended. Layout and
-  hit testing are as if it were not turned; the rectangles `boxdump` reports and the inspector
+  (`raster::turn`): each pixel takes the one its center turns back onto, not blended. Layout is as
+  if it were not turned. Hit testing turns the point back into each box's frame
+  (`turned::frames`), so a click lands on what is drawn there (97.8% of `rotate.html`'s points
+  agree with Chromium, from 90.7% unturned); the rectangles `boxdump` reports and the inspector
   shows are the turned ones' bounds, as `getBoundingClientRect` gives them (`turned::rect`). The hand page `rotate.html` is 99.7% of Chromium's
   pixels; the rest is anti-aliasing at the turned edges, which Chromium blends.
 - Painting order: positioned boxes after the flow, sorted by `z-index` (stable, tree order for

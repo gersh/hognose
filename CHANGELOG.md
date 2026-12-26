@@ -9,8 +9,9 @@ new; the README has what is verified and how it is tested.
   property turn a box and what is in it about its `transform-origin`, drawn as a group after
   layout (`visual::turn`, `raster::turn`, both proved total). The hand page `rotate.html` is
   99.7% of Chromium's pixels, and every box's reported rectangle (the turned bounds) is within
-  1 px of Chromium's. Turned edges aren't anti-aliased yet, and clicks land as if unturned (the
-  hit tests agree on 90.7% of `rotate.html`'s points, 98.6% over all 165 pages).
+  1 px of Chromium's. Clicks land on what is drawn: the point is turned back into each box's frame
+  (97.8% of `rotate.html`'s points agree with Chromium's hit test, from 90.7%). Turned edges
+  aren't anti-aliased yet.
 
 - **Input kept across a page's scripts**: what is typed and checked on a page shown before its
   scripts ran is kept when they have: it shows as typed, the scripts hear of it as edits and
