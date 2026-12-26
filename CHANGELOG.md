@@ -10,8 +10,11 @@ new; the README has what is verified and how it is tested.
   start` on the right, bracket pairs resolved and mirrored, over-constrained blocks on the
   right, lists padded and marked on the right, and `:dir()` in selectors. `rtl.html` has every
   box within 1 px of Chromium's. Flex rows and columns' cross axes, table columns and grid
-  columns run right to left too (`rtl-flex-table.html`, every box within 1 px). Not yet:
-  logical properties in author style sheets.
+  columns run right to left too (`rtl-flex-table.html`, every box within 1 px). Logical
+  properties follow an element's direction: `margin-inline-start`, `padding-inline`,
+  `inset-inline-end`, `border-inline-start`, `float: inline-start` and the rest go on the
+  right in a right-to-left element, in cascade order with the physical ones
+  (`rtl-logical.html`, every box within 1 px).
 
 - **Bidi**: Hebrew and Arabic text on a left-to-right line is in visual order, as UAX #9 puts
   it: runs of right-to-left words reversed, digits kept left to right among them, punctuation

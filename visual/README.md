@@ -70,10 +70,13 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   tree, an element gets its custom properties (an element that declares none shares its
   parent's), and then its pending values are substituted, parsed and put in their place (as
   `unset` if they're invalid).
-- Logical properties (`logical.rt`), for horizontal text left to right only (writing modes
-  and `direction: rtl` aren't followed): `margin-`, `padding-`, `inset-` and `border-` `block`
-  and `inline` and their `-start`/`-end` sides, `block-size`, `inline-size` and their limits,
-  each set as the physical property it stands for.
+- Logical properties (`logical.rt`), for horizontal text (writing modes aren't followed):
+  `margin-`, `padding-`, `inset-` and `border-` `block` and `inline` and their `-start`/`-end`
+  sides, `block-size`, `inline-size` and their limits, and `float` and `clear`'s
+  `inline-start` and `inline-end`, each set as the physical property it stands for. An
+  inline side is offered to each element as its left or its right by the element's
+  `direction`, which `compute_grids` and `compute_sized` take from the css crate's styles, so
+  it competes with the physical property in cascade order (`var()` values too).
 - `aspect-ratio` (`16 / 9`, `1.5`, with or without `auto`), a ratio of width to height; and
   `filter`, of which only `blur()` in `px` is kept (other filters are taken as none).
 - `container-type` (`inline-size`, `size`), `container-name` (its first name) and the `container`

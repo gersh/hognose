@@ -1085,9 +1085,49 @@ struct Cascade {
     customs: Vec<(Vec<u8>, Vec<Tok>)>,
     /// Per element, the custom declarations that apply to it: rank and number in `customs`.
     matched: Vec<Vec<(usize, usize)>>,
+    /// Per element, whether its `direction` is `rtl`: its inline sides are swapped.
+    rtl: Vec<bool>,
+}
+
+/// A longhand on the left or right and its value, as the other side's (`float` and `clear`
+/// keep theirs but swap `inline-start` and `inline-end`, which come as the left and the right):
+/// what an inline side sets in a right-to-left element.
+fn mirror(p: usize, s: Spec) -> (usize, Spec) {
+    let swapped = if p == FLOW + flow::FLOAT || p == FLOW + flow::CLEAR {
+        match s {
+            Spec::Key(5) => Spec::Key(6),
+            Spec::Key(6) => Spec::Key(5),
+            other => other,
+        }
+    } else {
+        s
+    };
+    let q = if p == MARGIN + 1 || p == PADDING + 1 || p == BORDER_WIDTH + 1 || p == BORDER_STYLE + 1 || p == BORDER_COLOR + 1 {
+        p + 2
+    } else if p == MARGIN + 3 || p == PADDING + 3 || p == BORDER_WIDTH + 3 || p == BORDER_STYLE + 3 || p == BORDER_COLOR + 3 {
+        p - 2
+    } else if p == FLOW + flow::RIGHT {
+        FLOW + flow::LEFT
+    } else if p == FLOW + flow::LEFT {
+        FLOW + flow::RIGHT
+    } else {
+        p
+    };
+    (q, swapped)
 }
 
 impl Cascade {
+    /// `offer`, mirrored if the declaration sets an inline side and `e` is right to left.
+    fn offer_sided(&mut self, e: usize, p: usize, w: Win, sided: bool) {
+        let flip = sided && self.rtl.get(e).copied().unwrap_or(false);
+        if flip {
+            let (q, s) = mirror(p, w.spec);
+            self.offer(e, q, Win { rank: w.rank, spec: s });
+        } else {
+            self.offer(e, p, w);
+        }
+    }
+
     fn offer(&mut self, e: usize, p: usize, w: Win) {
         if p >= PROPS || e > 1 << 30 {
             return;
@@ -1125,7 +1165,7 @@ impl Cascade {
 /// declare (their numbers in `c.customs`, with `!important`). A value with a `var()`, or with
 /// a math function that mixes relative units with others (`max(1em, 10px)`), sets its
 /// longhands to `Spec::Pending`: each element settles it.
-fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec, bool)>, Vec<(usize, bool)>) {
+fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec, bool, bool)>, Vec<(usize, bool)>) {
     let mut out = Vec::new();
     let mut customs = Vec::new();
     for d in decls {
@@ -1134,11 +1174,13 @@ fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec,
             c.customs.push((d.name.clone(), d.value.clone()));
             continue;
         }
+        let word = values::ident(d.value.as_slice());
+        let sided = logical::sided(d.name.as_slice(), word.as_ref().map(|w| w.as_slice()));
         if has_var(d.value.as_slice()) {
             let k = c.pending.len().min(u32::MAX as usize) as u32;
             c.pending.push(d.clone());
             for &p in longhands(d.name.as_slice()).as_slice() {
-                out.push((p, Spec::Pending(k), d.important));
+                out.push((p, Spec::Pending(k), d.important, sided));
             }
             continue;
         }
@@ -1152,13 +1194,13 @@ fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec,
                 let k = c.pending.len().min(u32::MAX as usize) as u32;
                 c.pending.push(d.clone());
                 for &p in longhands(d.name.as_slice()).as_slice() {
-                    out.push((p, Spec::Pending(k), d.important));
+                    out.push((p, Spec::Pending(k), d.important, sided));
                 }
             }
             continue;
         }
         for &(p, s) in sets.as_slice() {
-            out.push((p, s, d.important));
+            out.push((p, s, d.important, sided));
         }
     }
     (out, customs)
@@ -1223,7 +1265,12 @@ impl Cascade {
                 };
                 let mut sets = Vec::new();
                 expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
+                // A right-to-left element's inline sides were offered mirrored.
+                let word = values::ident(v.as_slice());
+                let flip = self.rtl.get(e).copied().unwrap_or(false)
+                    && logical::sided(d.name.as_slice(), word.as_ref().map(|w| w.as_slice()));
                 for &(q, s) in sets.as_slice() {
+                    let (q, s) = if flip { mirror(q, s) } else { (q, s) };
                     if q == p {
                         spec = s;
                     }
@@ -1256,8 +1303,8 @@ fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: 
                 let held = rule.queries.len() == 0 || container::holds(dom, sizes, rule.queries.as_slice(), e);
                 let reaches = ua || outside || !css::cascade::in_shadow(dom, e);
                 if e < marked.len() && marked[e] && held && reaches {
-                    for &(p, s, important) in sets.as_slice() {
-                        c.offer(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s });
+                    for &(p, s, important, sided) in sets.as_slice() {
+                        c.offer_sided(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s }, sided);
                     }
                     c.offer_customs(e, customs.as_slice(), ua, sel.specificity);
                 }
@@ -1752,12 +1799,12 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
 /// order) and the `style` attributes, for a viewport `vw` × `vh` pixels. A node that is not an
 /// element gets its parent's inherited values.
 pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> Vec<Visual> {
-    compute_grids(dom, root, sheets, vw, vh).0
+    compute_grids(dom, root, sheets, vw, vh, &[]).0
 }
 
 /// `compute`'s values, and the track lists and areas of the grid containers among them.
-pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> (Vec<Visual>, Grids) {
-    compute_sized(dom, root, sheets, vw, vh, &[])
+pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, styles: &[css::cascade::Style]) -> (Vec<Visual>, Grids) {
+    compute_sized(dom, root, sheets, vw, vh, &[], styles)
 }
 
 /// Whether any element is a container (`container-type`), whose size the `cq` units in it are
@@ -1772,12 +1819,21 @@ pub fn has_containers(visuals: &[Visual]) -> bool {
 }
 
 /// `compute_grids`, with the content sizes of the containers (`container-type`) known from a
+/// Whether each element's `direction` is `rtl`, from its style.
+fn directions(styles: &[css::cascade::Style]) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::new();
+    for st in styles {
+        out.push(st.rtl);
+    }
+    out
+}
+
 /// layout, by node (1/64 pixels; -1 for not known), for the `cq` units in them.
-pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, sizes: &[container::Container]) -> (Vec<Visual>, Grids) {
+pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, sizes: &[container::Container], styles: &[css::cascade::Style]) -> (Vec<Visual>, Grids) {
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), customs: Vec::new(), matched: Vec::new() };
+    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), customs: Vec::new(), matched: Vec::new(), rtl: directions(styles) };
     let mut grids = grid::no_grids();
     let mut styles: Vec<Visual> = Vec::new();
     let mut map_of: Vec<usize> = Vec::new();
@@ -1806,8 +1862,8 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
     for &e in t.order.as_slice() {
         if let Some(css) = dom.attribute(e, b"style") {
             let (sets, customs) = settings(style_attribute(css).as_slice(), quirks, &mut c);
-            for &(p, s, important) in sets.as_slice() {
-                c.offer(e, p, Win { rank: rank(false, important, STYLE_ATTRIBUTE), spec: s });
+            for &(p, s, important, sided) in sets.as_slice() {
+                c.offer_sided(e, p, Win { rank: rank(false, important, STYLE_ATTRIBUTE), spec: s }, sided);
             }
             c.offer_customs(e, customs.as_slice(), false, STYLE_ATTRIBUTE);
         }

@@ -347,7 +347,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 1,007,747 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 1,019,673 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -369,9 +369,7 @@ italic faces
 drawn slanted, as Chromium draws DejaVu Sans and Serif italics where no italic face is
 installed, a quarter of each point's height above the baseline, and monospace the same,
 where Chromium has DejaVu Sans Mono Oblique), and text shaping
-beyond `kern` (GPOS kerning, ligatures and Indic conjuncts are G5's), logical properties in a
-right-to-left block (`margin-inline-start` and the like stay on the left, but for the HTML
-style sheet's lists and `<dd>`), and GPOS mark attachment (Hebrew points and Arabic marks are drawn where their
+beyond `kern` (GPOS kerning, ligatures and Indic conjuncts are G5's), and GPOS mark attachment (Hebrew points and Arabic marks are drawn where their
 outlines put them). Right-to-left text on a line is ordered as UAX #9 orders it (`bidi.rt`), in a paragraph
 whose direction is the block's `direction` (`dir="rtl"` sets it, by the HTML style sheet): words are cut where right-to-left letters, digits and the
 rest meet; each piece's level is resolved over the inline formatting context (W7, N1, N2, I1,
