@@ -10,6 +10,9 @@ new; the README has what is verified and how it is tested.
   `hmtx`. `webfonts-woff2.html` has every box within 1 px of Chromium's and 100% of its pixels
   as Chromium paints them; WOFF2 copies of 40 installed fonts give the same metrics and glyph
   bitmaps as the originals.
+- **`<bdo>`**: `<bdo dir>` overrides the bidi algorithm, as Chromium draws it: Latin text
+  reversed under `rtl`, Hebrew and Arabic kept in logical order under `ltr` (Arabic joined as
+  HarfBuzz joins it in that direction). `bdo.html`: every box within 1 px, 100.0% of pixels.
 - **Marks on ligatures**: `GPOS` mark-to-ligature (type 5) is read, each mark on its own
   component's anchor. Lam with alef now makes its ligature past the lam's marks (لَا), and
   Arabic marks are put in canonical order (shadda first, as HarfBuzz orders them).

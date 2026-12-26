@@ -391,8 +391,13 @@ right and `end` the left, a block whose margins over-constrain it sits on the ri
 box is at a line's left end, a flex row (and a column's cross axis), a table's columns and
 a grid's columns start on the right (`rtl-flex-table.html`), and list markers are after the
 content's right edge (a disc
-4 px nearer the text than Chromium draws it). `:dir()` follows `dir` attributes. Explicit
-embedding and isolate characters (U+202A–U+2069) and CSS `unicode-bidi` aren't followed;
+4 px nearer the text than Chromium draws it). `:dir()` follows `dir` attributes. A `<bdo>`
+with `dir` overrides (HTML's `unicode-bidi: isolate-override`): all its text is at its own
+level and drawn in its direction, Latin words reversed under `rtl`, and Arabic under `ltr`
+joined as HarfBuzz joins it then (in reverse, so لا makes no ligature); `bdo.html` has every
+box within 1 px of Chromium's and 100.0% of its pixels match. A `<bdo>` inside another
+isolate is drawn reversed but resolved with the outer one's text. Explicit embedding and
+isolate characters (U+202A–U+2069) and CSS `unicode-bidi` aren't followed;
 brackets inside a word aren't paired; an isolate inside
 another is resolved with the outer one's text; and an inline element whose contents are split
 by a reversal gets one box over them where Chromium gives it one for each part.
