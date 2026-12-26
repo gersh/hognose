@@ -35,6 +35,9 @@ PAGES = {
                   + "<input id=q style='display:block; width:300px; height:30px; font-size:20px; border:1px solid #000'>",
     'second.html': STYLE + block('#00aa00', 200),
     'long.html': STYLE + block('#ff0000', 100) + block('#0000ff', 2000),
+    'styled.html': STYLE + "<div style='height:60px; background:#ff0000; cursor:pointer'>button</div>"
+                   + "<a href='x.html' style='display:block; height:60px; background:#00aa00; cursor:default'>link</a>"
+                   + "<div style='height:60px; background:#0000ff; cursor:text'>words</div>",
     'text.html': STYLE + "<p style='font-size:30px; margin:0'>Copy me now</p>",
     'right.html': STYLE + "<div style='position:absolute; right:0; top:0; width:50px; height:50px; background:#0000ff'></div>",
 }
@@ -251,6 +254,16 @@ def case_cursor(s):
     check(back == blank, 'back over the page it is the arrow again')
 
 
+def case_css_cursor(s):
+    arrow = cursor_at(s, 400, BAR + 300)
+    pointer = cursor_at(s, 10, BAR + 30)
+    default_link = cursor_at(s, 10, BAR + 90)
+    text = cursor_at(s, 10, BAR + 150)
+    check(pointer != arrow, 'cursor: pointer on a div shows the hand')
+    check(default_link == arrow, 'cursor: default on a link keeps the arrow')
+    check(text != arrow and text != pointer, 'cursor: text shows the text bar')
+
+
 def case_paste(s):
     # Another client owns the clipboard and answers for its text.
     import threading
@@ -337,6 +350,7 @@ CASES = [
     ('close', 'first.html', case_close),
     ('paste', 'first.html', case_paste),
     ('cursor', 'first.html', case_cursor),
+    ('css cursor', 'styled.html', case_css_cursor),
     ('copy', 'text.html', case_copy),
 ]
 

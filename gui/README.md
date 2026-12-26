@@ -8,7 +8,7 @@ bazel-bin/gui/gui https://example.com/
 On Linux with an X server, `bazel-bin/gui/gui --x11 https://example.com/` opens a window of its
 own on `$DISPLAY` instead (`--display :N` for another), and ends when the window is closed (the
 `x11` crate). Ctrl+C and Ctrl+V use the X clipboard, and the pointer is a hand over links and a text bar
-over fields. Otherwise connect a VNC viewer to `127.0.0.1:5900`: on a Mac, Finder's Go, Connect to Server, and
+over fields, or what the page's `cursor` says (`pointer`, `text`, `default`). Otherwise connect a VNC viewer to `127.0.0.1:5900`: on a Mac, Finder's Go, Connect to Server, and
 `vnc://localhost:5900`; on Linux, for example, `vncviewer localhost:5900`. Options:
 
 | | |

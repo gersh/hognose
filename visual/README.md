@@ -86,6 +86,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   query's `width`, `height`, `aspect-ratio` and `orientation` read on the container's content
   box; nested in `@media` too. An `inline-size` container's height is taken as zero, where
   Chromium takes a condition on it as unknown. `style()` queries are false.
+- `transform`'s `rotate()` and the `rotate` property, as a turn in millidegrees (`turn.rt`); and
+  `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
 - Cascade layers and registered custom properties (in `css`): rules in `@layer` blocks count
   in source order, without ranking the layers; `@property`'s `initial-value` is declared on every
   element (or on the root, if the property inherits) below every author rule.

@@ -58,6 +58,6 @@ clipboard, requests for it answered with nothing, and the shape never changed.
 
 ## Not yet
 
-The PRIMARY selection (middle-button paste), clipboard text longer than about 64 KB (INCR), CSS
-`cursor`, keyboards with more than Shift's level (AltGr),
+The PRIMARY selection (middle-button paste), clipboard text longer than about 64 KB (INCR), `cursor`'s images
+and its rarer shapes (shown as the arrow), keyboards with more than Shift's level (AltGr),
 input methods, and servers whose screens have no 24-bit TrueColor visual stored in 32 bits.
