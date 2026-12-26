@@ -365,6 +365,64 @@ pub fn intern_atom(out: &mut Vec<u8>, name: &[u8]) {
     pad(out, name.len());
 }
 
+/// SetSelectionOwner: `window` owns `selection` from now.
+pub fn set_selection_owner(out: &mut Vec<u8>, window: u32, selection: u32) {
+    out.push(22);
+    out.push(0);
+    put16(out, 4);
+    put32(out, window);
+    put32(out, selection);
+    put32(out, 0);
+}
+
+/// ConvertSelection: `selection` as `target`, put in `window`'s `property`.
+pub fn convert_selection(out: &mut Vec<u8>, window: u32, selection: u32, target: u32, property: u32) {
+    out.push(24);
+    out.push(0);
+    put16(out, 6);
+    put32(out, window);
+    put32(out, selection);
+    put32(out, target);
+    put32(out, property);
+    put32(out, 0);
+}
+
+/// GetProperty: `window`'s `property`, of any type, deleted once read (a reply), up to
+/// `MAX_REPLY` bytes of it.
+pub fn get_property(out: &mut Vec<u8>, window: u32, property: u32) {
+    out.push(20);
+    out.push(1);
+    put16(out, 6);
+    put32(out, window);
+    put32(out, property);
+    put32(out, 0);
+    put32(out, 0);
+    put32(out, ((MAX_REPLY - 64) / 4) as u32);
+}
+
+/// SendEvent: a SelectionNotify to `requestor`, saying `selection` was put in `property` as
+/// `target` (or wasn't, with property 0).
+pub fn selection_notify(out: &mut Vec<u8>, time: u32, requestor: u32, selection: u32, target: u32, property: u32) {
+    out.push(25);
+    out.push(0);
+    put16(out, 11);
+    put32(out, requestor);
+    put32(out, 0);
+    out.push(31);
+    out.push(0);
+    put16(out, 0);
+    put32(out, time);
+    put32(out, requestor);
+    put32(out, selection);
+    put32(out, target);
+    put32(out, property);
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push(0);
+        k += 1;
+    }
+}
+
 /// GetKeyboardMapping: the keysyms of key codes `first` to `last` (a reply).
 pub fn keyboard_mapping(out: &mut Vec<u8>, first: u8, last: u8) {
     out.push(101);
@@ -437,16 +495,35 @@ pub enum Event {
     Close,
     /// The server refused a request: its error code.
     Error(u8),
+    /// Another client asks for a selection the window owns (SelectionRequest): to be put in
+    /// `property` of `requestor` as `target`, and told.
+    Request { time: u32, requestor: u32, selection: u32, target: u32, property: u32 },
+    /// A selection asked for was put in the window's `property` (SelectionNotify; 0 if not).
+    Converted { property: u32 },
+    /// The clipboard's text read from that property.
+    Pasted(Vec<u8>),
+    /// Another client now owns a selection the window had (SelectionClear).
+    Lost,
 }
 
 /// What a reply answers, in the order the requests that want one were sent.
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub enum Pending {
     Keyboard,
-    /// The atom WM_PROTOCOLS, then WM_DELETE_WINDOW.
-    Protocols,
-    Delete,
+    /// An InternAtom, whose atom is kept as `atoms[k]` (the `NAMES` order).
+    Atom(usize),
+    /// A GetProperty: the clipboard's text, asked for to paste.
+    Property,
 }
+
+/// The atoms the window interns, by their place in `Client::atoms`.
+pub const NAMES: [&[u8]; 6] = [b"WM_PROTOCOLS", b"WM_DELETE_WINDOW", b"CLIPBOARD", b"UTF8_STRING", b"TARGETS", b"HOGNOSE_PASTE"];
+pub const WM_PROTOCOLS: usize = 0;
+pub const WM_DELETE_WINDOW: usize = 1;
+pub const CLIPBOARD: usize = 2;
+pub const UTF8_STRING: usize = 3;
+pub const TARGETS: usize = 4;
+pub const PASTE: usize = 5;
 
 /// The session after setup: the bytes waiting, the replies awaited, and what they told.
 #[derive(Drop)]
@@ -457,8 +534,8 @@ pub struct Client {
     /// Keysyms by key code from `min_keycode`, `per` each.
     pub keysyms: Vec<u32>,
     pub per: usize,
-    pub protocols: u32,
-    pub delete: u32,
+    /// The atoms of `NAMES`, 0 until their replies come.
+    pub atoms: [u32; 6],
     /// Whether the session is over (a reply too long to keep).
     pub closed: bool,
     width: usize,
@@ -466,7 +543,7 @@ pub struct Client {
 }
 
 pub fn client(s: &Setup, w: usize, h: usize) -> Client {
-    Client { buffer: Vec::new(), pending: Vec::new(), min_keycode: s.min_keycode, keysyms: Vec::new(), per: 0, protocols: 0, delete: 0, closed: false, width: w, height: h }
+    Client { buffer: Vec::new(), pending: Vec::new(), min_keycode: s.min_keycode, keysyms: Vec::new(), per: 0, atoms: [0; 6], closed: false, width: w, height: h }
 }
 
 impl Client {
@@ -560,8 +637,18 @@ impl Client {
                     self.per = per;
                     self.keysyms = keysyms;
                 }
-                Pending::Protocols => self.protocols = le32(m, 8),
-                Pending::Delete => self.delete = le32(m, 8),
+                Pending::Atom(k) => {
+                    if k < 6 {
+                        self.atoms[k] = le32(m, 8);
+                    }
+                }
+                Pending::Property => {
+                    // Its items, `format` bits each, from byte 32.
+                    let format = byte(m, 1);
+                    let n = count(m, 16).min(MAX_REPLY);
+                    let bytes = if format == 32 { n.saturating_mul(4) } else if format == 16 { n.saturating_mul(2) } else { n };
+                    events.push(Event::Pasted(slice(m, 32, bytes)));
+                }
             }
             return;
         }
@@ -592,9 +679,16 @@ impl Client {
                 events.push(Event::Size { w, h });
             }
         } else if kind == 33 {
-            if le32(m, 8) == self.protocols && self.protocols != 0 && le32(m, 12) == self.delete && self.delete != 0 {
+            let (protocols, delete) = (self.atoms[WM_PROTOCOLS], self.atoms[WM_DELETE_WINDOW]);
+            if le32(m, 8) == protocols && protocols != 0 && le32(m, 12) == delete && delete != 0 {
                 events.push(Event::Close);
             }
+        } else if kind == 30 {
+            events.push(Event::Request { time: le32(m, 4), requestor: le32(m, 12), selection: le32(m, 16), target: le32(m, 20), property: le32(m, 24) });
+        } else if kind == 31 {
+            events.push(Event::Converted { property: le32(m, 20) });
+        } else if kind == 29 {
+            events.push(Event::Lost);
         }
     }
 }

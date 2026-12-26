@@ -23,12 +23,15 @@ pixel, least significant byte first, in strips that fit the server's longest req
   root window and visual, longest request and key codes, and the server's reason when it refuses.
 - Requests: CreateWindow (white, with key, button, motion, exposure and structure events),
   ChangeProperty (the title, and WM_PROTOCOLS so the window manager's close button asks rather
-  than cuts the connection), InternAtom, GetKeyboardMapping, CreateGC, MapWindow, PutImage.
+  than cuts the connection), InternAtom, GetKeyboardMapping, CreateGC, MapWindow, PutImage, and
+  for the clipboard SetSelectionOwner, ConvertSelection, GetProperty and SendEvent (a
+  SelectionNotify).
 - The server's messages, buffered until whole: key presses and releases turned into keysyms by
   the keyboard map (the second keysym with Shift, or a letter's capital), button presses and
   releases (the wheel is buttons 4 and 5), motion, the last of a run of exposures, a new size
-  (ConfigureNotify), the window manager's WM_DELETE_WINDOW, errors, and the replies awaited, in
-  the order their requests were sent.
+  (ConfigureNotify), the window manager's WM_DELETE_WINDOW, errors, the selection's events
+  (SelectionRequest, SelectionNotify, SelectionClear), and the replies awaited, in the order their
+  requests were sent (atoms, the keyboard map, the pasted property).
 
 ## What is proved
 
@@ -45,11 +48,14 @@ a real server.
 reading pixels back from the server: the page is drawn under the bar, typing shows in a field, a
 click follows a link, the wheel scrolls both ways, a new window size lays the page out again, the
 window manager's close ends the browser, and a server that wants a cookie is answered with the
-Xauthority file's and refuses a client without one. Four planted bugs are caught: buttons
+Xauthority file's and refuses a client without one, Ctrl+V pastes another client's clipboard
+into a field, and another client pastes what Ctrl+C copied. Six planted bugs are caught: buttons
 numbered one off (typing, the link and the wheel fail), ConfigureNotify ignored (the resize
-fails), the cookie not sent (the server refuses), and the close ignored.
+fails), the cookie not sent (the server refuses), the close ignored, Ctrl+V not asking for the
+clipboard, and requests for it answered with nothing.
 
 ## Not yet
 
-The X clipboard (selections), the cursor's shape, keyboards with more than Shift's level (AltGr),
+The PRIMARY selection (middle-button paste), clipboard text longer than about 64 KB (INCR), the
+cursor's shape, keyboards with more than Shift's level (AltGr),
 input methods, and servers whose screens have no 24-bit TrueColor visual stored in 32 bits.

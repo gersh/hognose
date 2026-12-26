@@ -65,10 +65,10 @@ pub fn run(b: &mut Browser, display: &[u8]) -> u8 {
     let mut out: Vec<u8> = Vec::new();
     x11::create_window(&mut out, window, setup.root, setup.visual, b.width, b.height);
     x11::change_property(&mut out, window, x11::WM_NAME, x11::STRING, 8, b"Hognose");
-    x11::intern_atom(&mut out, b"WM_PROTOCOLS");
-    client.expect(Pending::Protocols);
-    x11::intern_atom(&mut out, b"WM_DELETE_WINDOW");
-    client.expect(Pending::Delete);
+    for (k, name) in x11::NAMES.iter().enumerate() {
+        x11::intern_atom(&mut out, name);
+        client.expect(Pending::Atom(k));
+    }
     x11::keyboard_mapping(&mut out, setup.min_keycode, setup.max_keycode);
     client.expect(Pending::Keyboard);
     x11::create_gc(&mut out, gc, window);
@@ -82,11 +82,56 @@ pub fn run(b: &mut Browser, display: &[u8]) -> u8 {
     let mut full = true;
     let mut buttons: u8 = 0;
     let mut protocols_set = false;
+    // What the window has put on the clipboard, while it owns it; and whether Control is down.
+    let mut owned: Option<Vec<u8>> = None;
+    let mut control = false;
     loop {
         let mut out: Vec<u8> = Vec::new();
         for e in events {
             match e {
-                XEvent::Key { down, sym } => key(b, down, sym),
+                XEvent::Key { down, sym } => {
+                    if sym == 0xffe3 || sym == 0xffe4 {
+                        control = down;
+                    }
+                    if down && control && (sym == 0x76 || sym == 0x56) && client.atoms[x11::CLIPBOARD] != 0 {
+                        // Ctrl+V: ask whoever owns the clipboard for its text.
+                        let utf8 = client.atoms[x11::UTF8_STRING];
+                        x11::convert_selection(&mut out, window, client.atoms[x11::CLIPBOARD], utf8, client.atoms[x11::PASTE]);
+                    } else {
+                        key(b, down, sym);
+                    }
+                }
+                XEvent::Request { time, requestor, selection, target, property } => {
+                    // Another program pastes what was copied here.
+                    let a = client.atoms;
+                    let mut given = 0;
+                    if let Some(text) = &owned {
+                        let property = if property == 0 { target } else { property };
+                        if target == a[x11::TARGETS] {
+                            let mut list: Vec<u8> = Vec::new();
+                            for t in [a[x11::TARGETS], a[x11::UTF8_STRING], x11::STRING] {
+                                list.extend_from_slice(&t.to_le_bytes());
+                            }
+                            x11::change_property(&mut out, requestor, property, x11::ATOM, 32, list.as_slice());
+                            given = property;
+                        } else if target == a[x11::UTF8_STRING] {
+                            x11::change_property(&mut out, requestor, property, target, 8, text.as_slice());
+                            given = property;
+                        } else if target == x11::STRING {
+                            x11::change_property(&mut out, requestor, property, target, 8, crate::select::latin1(text.as_slice()).as_slice());
+                            given = property;
+                        }
+                    }
+                    x11::selection_notify(&mut out, time, requestor, selection, target, given);
+                }
+                XEvent::Converted { property } => {
+                    if property != 0 {
+                        x11::get_property(&mut out, window, property);
+                        client.expect(Pending::Property);
+                    }
+                }
+                XEvent::Pasted(text) => paste_utf8(b, text.as_slice()),
+                XEvent::Lost => owned = None,
                 XEvent::Button { down, button, x, y } => {
                     // As VNC has them: bit 0 the left button, 1 the middle, 2 the right, 3 and 4
                     // the wheel.
@@ -106,15 +151,19 @@ pub fn run(b: &mut Browser, display: &[u8]) -> u8 {
                 XEvent::Error(_) => {}
             }
         }
-        if !protocols_set && client.protocols != 0 && client.delete != 0 {
+        let (protocols, delete) = (client.atoms[x11::WM_PROTOCOLS], client.atoms[x11::WM_DELETE_WINDOW]);
+        if !protocols_set && protocols != 0 && delete != 0 {
             // Closing the window asks the browser, rather than cutting the connection.
-            let d = client.delete;
-            let atom = [(d & 0xff) as u8, ((d >> 8) & 0xff) as u8, ((d >> 16) & 0xff) as u8, ((d >> 24) & 0xff) as u8];
-            x11::change_property(&mut out, window, client.protocols, x11::ATOM, 32, &atom);
+            x11::change_property(&mut out, window, protocols, x11::ATOM, 32, &delete.to_le_bytes());
             protocols_set = true;
         }
-        // The X clipboard isn't taken or offered yet.
-        let _ = b.copied.take();
+        if let Some(t) = b.copied.take() {
+            // Ctrl+C: the window owns the clipboard, and gives the text to whoever asks.
+            if client.atoms[x11::CLIPBOARD] != 0 {
+                x11::set_selection_owner(&mut out, window, client.atoms[x11::CLIPBOARD]);
+                owned = Some(t);
+            }
+        }
         if page::poll(b) {
             full = true;
         }

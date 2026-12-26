@@ -2,7 +2,7 @@
 """Drives `gui --x11`, the browser in its own window on an X server, on Xvfb: it draws the page
 there, takes typing and clicks (sent with XTEST), scrolls with the wheel, lays the page out again
 when the window changes size, ends when the window manager asks it to close, and connects with
-an Xauthority cookie.
+an Xauthority cookie, and pastes from and copies to the X clipboard.
 
     python3 tests/run_x11_tests.py [-k NAME] [--show DIR]
 
@@ -34,6 +34,7 @@ PAGES = {
                   + "<input id=q style='display:block; width:300px; height:30px; font-size:20px; border:1px solid #000'>",
     'second.html': STYLE + block('#00aa00', 200),
     'long.html': STYLE + block('#ff0000', 100) + block('#0000ff', 2000),
+    'text.html': STYLE + "<p style='font-size:30px; margin:0'>Copy me now</p>",
     'right.html': STYLE + "<div style='position:absolute; right:0; top:0; width:50px; height:50px; background:#0000ff'></div>",
 }
 
@@ -111,6 +112,16 @@ class Session:
         time.sleep(0.1)
         xtest.fake_input(self.c, X.ButtonPress, button)
         xtest.fake_input(self.c, X.ButtonRelease, button)
+        self.c.sync()
+        time.sleep(0.5)
+
+    def keys(self, *names):
+        """Presses the keys named (keysym names), then releases them in reverse."""
+        codes = [self.c.keysym_to_keycode(XK.string_to_keysym(n)) for n in names]
+        for k in codes:
+            xtest.fake_input(self.c, X.KeyPress, k)
+        for k in reversed(codes):
+            xtest.fake_input(self.c, X.KeyRelease, k)
         self.c.sync()
         time.sleep(0.5)
 
@@ -216,6 +227,75 @@ def case_close(s):
     check(status == 0, f'closing the window ends the browser with status 0 (got {status})')
 
 
+def case_paste(s):
+    # Another client owns the clipboard and answers for its text.
+    import threading
+    other = xdisplay.Display(s.d)
+    w = other.screen().root.create_window(0, 0, 1, 1, 0, other.screen().root_depth)
+    clipboard, utf8 = other.intern_atom('CLIPBOARD'), other.intern_atom('UTF8_STRING')
+    w.set_selection_owner(clipboard, X.CurrentTime)
+    other.sync()
+    done = threading.Event()
+    def serve():
+        while not done.is_set():
+            if other.pending_events() == 0:
+                time.sleep(0.02)
+                continue
+            e = other.next_event()
+            if e.type == X.SelectionRequest:
+                prop = e.property or e.target
+                ok = e.target == utf8
+                if ok:
+                    e.requestor.change_property(prop, utf8, 8, 'Pasted words'.encode())
+                ev = protocol.event.SelectionNotify(time=e.time, requestor=e.requestor, selection=e.selection,
+                                                    target=e.target, property=prop if ok else X.NONE)
+                e.requestor.send_event(ev)
+                other.sync()
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        before = s.dark(10, BAR + 64, 290, 26)
+        s.click(150, BAR + 75)
+        s.keys('Control_L', 'v')
+        time.sleep(0.5)
+        after = s.dark(10, BAR + 64, 290, 26)
+        check(after > before + 80, f'Ctrl+V pastes the clipboard into the field ({before} dark pixels before, {after} after)')
+    finally:
+        done.set()
+        t.join()
+        other.close()
+
+
+def case_copy(s):
+    s.keys('Control_L', 'a')
+    s.keys('Control_L', 'c')
+    other = xdisplay.Display(s.d)
+    try:
+        w = other.screen().root.create_window(0, 0, 1, 1, 0, other.screen().root_depth)
+        clipboard, utf8, prop = other.intern_atom('CLIPBOARD'), other.intern_atom('UTF8_STRING'), other.intern_atom('TEST_PASTE')
+        owner = other.get_selection_owner(clipboard)
+        check(owner != X.NONE, 'after Ctrl+C the browser owns the clipboard')
+        w.convert_selection(clipboard, utf8, prop, X.CurrentTime)
+        other.sync()
+        text = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if other.pending_events():
+                e = other.next_event()
+                if e.type == X.SelectionNotify:
+                    if e.property != X.NONE:
+                        p = w.get_full_property(prop, X.AnyPropertyType)
+                        text = p.value if p else None
+                    break
+            else:
+                time.sleep(0.02)
+        if isinstance(text, bytes):
+            text = text.decode('utf-8', 'replace')
+        check(text is not None and 'Copy me now' in text, f'another program pastes what was copied ({text!r})')
+    finally:
+        other.close()
+
+
 def xauthority(path, number, cookie):
     def field(b):
         return struct.pack('>H', len(b)) + b
@@ -231,6 +311,8 @@ CASES = [
     ('wheel', 'long.html', case_wheel),
     ('resize', 'right.html', case_resize),
     ('close', 'first.html', case_close),
+    ('paste', 'first.html', case_paste),
+    ('copy', 'text.html', case_copy),
 ]
 
 
