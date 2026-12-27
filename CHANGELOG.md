@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Rounded overflow clips**: a box with `border-radius` and `overflow: hidden` (or any
+  clipping `overflow`) now cuts its content at its rounded corners, as cards with images do on
+  many sites; before, the content showed in the corners. Boxes with rounded corners are hit
+  only inside them. `overflow-rounded.html`: every box within 1 px, 100.0% of pixels.
 - **SVG patterns**: a fill naming a `<pattern>` draws its content tiled over the shape and
   clipped to it, with `patternUnits`, `patternContentUnits`, `viewBox`, `patternTransform` and
   `href`; it used to draw nothing. `svg-patterns.html`: every box within 1 px, 100.0% of

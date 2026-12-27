@@ -27,6 +27,9 @@ pub enum Item {
     /// What follows, until the matching `Unclip`, is drawn only inside this rectangle (and the
     /// clips around it).
     Clip { x: i64, y: i64, w: i64, h: i64 },
+    /// The innermost open clip also has rounded corners, this shape's, until its `Unclip`: a
+    /// box whose `overflow` clips and that has a `border-radius` (its padding box's corners).
+    Corners { shape: Shape },
     Unclip,
     /// A rectangle with rounded corners, less `inner` if there is one (a rounded border).
     Round { shape: Shape, inner: Option<Shape>, argb: u32 },
@@ -531,6 +534,80 @@ fn fitted(d: &Doc, node: usize, fit: u8, area: (i64, i64, i64, i64)) -> (i64, i6
     (add(x, sub(w, dw) / 2), add(y, sub(h, dh) / 2), dw, dh)
 }
 
+/// The clip of box `b`, whose `overflow` clips: its padding box, with that box's rounded
+/// corners if it has any.
+fn open_clip(d: &Doc, out: &mut Vec<Item>, b: &Box) {
+    let (x, y, w, h) = padding_area(b);
+    out.push(Item::Clip { x, y, w, h });
+    if let Some(shape) = corners_of(d, b) {
+        out.push(Item::Corners { shape });
+    }
+}
+
+/// Whether box `b` has rounded corners that leave out the pixel whose top left is `(x, y)`:
+/// Chromium hits such a box only inside them.
+pub fn outside_own_corners(d: &Doc, b: &Box, x: i64, y: i64) -> bool {
+    if b.kind == Kind::Anonymous || b.kind == Kind::Root {
+        return false;
+    }
+    match crate::round::radii(&visual_of(d, b.node), b.w, b.h) {
+        Some(radii) => !crate::round::contains(Shape { x: b.x, y: b.y, w: b.w, h: b.h, radii }, add(x, 32), add(y, 32)),
+        None => false,
+    }
+}
+
+/// Box `b`'s padding box with its rounded corners, if it has any.
+fn corners_of(d: &Doc, b: &Box) -> Option<Shape> {
+    if b.kind == Kind::Anonymous || b.kind == Kind::Root {
+        return None;
+    }
+    let radii = crate::round::radii(&visual_of(d, b.node), b.w, b.h)?;
+    Some(crate::round::inset(Shape { x: b.x, y: b.y, w: b.w, h: b.h, radii }, b.border))
+}
+
+/// The rounded padding boxes of what clips box `i` from around it (`clip_around`'s boxes
+/// that have rounded corners), as `Corners` items.
+fn corners_around(d: &Doc, boxes: &[Box], i: usize, out: &mut Vec<Item>) {
+    let Some(b) = get(boxes, i) else {
+        return
+    };
+    let cb = if b.out { crate::position::containing(d, boxes, i) } else { usize::MAX };
+    let mut active = !b.out;
+    let mut p = b.parent;
+    for _ in 0..boxes.len() {
+        if p == 0 || p >= boxes.len() {
+            break;
+        }
+        if p == cb {
+            active = true;
+        }
+        let Some(a) = boxes.get(p) else {
+            break
+        };
+        if active && a.kind != Kind::Anonymous && visual_of(d, a.node).flow.clips {
+            if let Some(shape) = corners_of(d, a) {
+                out.push(Item::Corners { shape });
+            }
+        }
+        p = a.parent;
+    }
+}
+
+/// Whether the rounded corners of what clips box `i` from around it cut the pixel whose top left
+/// is `(x, y)` away (its center outside one of them).
+pub fn cut_by_corners(d: &Doc, boxes: &[Box], i: usize, x: i64, y: i64) -> bool {
+    let mut items: Vec<Item> = Vec::new();
+    corners_around(d, boxes, i, &mut items);
+    for item in items.as_slice() {
+        if let Item::Corners { shape } = item {
+            if !crate::round::contains(*shape, add(x, 32), add(y, 32)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Box `b`'s padding box, which its `overflow` clips to.
 fn padding_area(b: &Box) -> (i64, i64, i64, i64) {
     (add(b.x, b.border[3]), add(b.y, b.border[0]), sub(b.w, add(b.border[1], b.border[3])).max(0), sub(b.h, add(b.border[0], b.border[2])).max(0))
@@ -620,8 +697,7 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
             crate::dash::outline(out, &visual_of(d, b.node), (b.x, b.y, b.w, b.h));
         }
         if visual_of(d, b.node).flow.clips {
-            let (x, y, w, h) = padding_area(b);
-            out.push(Item::Clip { x, y, w, h });
+            open_clip(d, out, b);
             clipped = true;
         }
     }
@@ -687,8 +763,7 @@ fn draw_later(d: &Doc, l: &Layout, out: &mut Vec<Item>, later: &[Later], adv: &m
         let mut opened: usize = 0;
         for &c in t.clips.as_slice() {
             if let Some(b) = get(l.boxes.as_slice(), c) {
-                let (x, y, w, h) = padding_area(b);
-                out.push(Item::Clip { x, y, w, h });
+                open_clip(d, out, b);
                 opened = opened.saturating_add(1);
             }
         }
@@ -831,8 +906,7 @@ fn floated(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
         let mut opened: usize = 0;
         for &c in f.clips.as_slice() {
             if let Some(b) = get(l.boxes.as_slice(), c) {
-                let (x, y, w, h) = padding_area(b);
-                out.push(Item::Clip { x, y, w, h });
+                open_clip(d, out, b);
                 opened = opened.saturating_add(1);
             }
         }
@@ -1029,6 +1103,7 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
         if i != 0 {
             if let Some((x, y, w, h)) = clip_around(d, l.boxes.as_slice(), i) {
                 out.push(Item::Clip { x, y, w, h });
+                corners_around(d, l.boxes.as_slice(), i, &mut out);
                 work.push(Layer::Unclip);
             }
         }
@@ -1133,6 +1208,22 @@ fn off(c: &Canvas, y: i64, size: i64, sigma: i64) -> bool {
     bottom < r.y.saturating_mul(64) || top > add(r.y, r.h).saturating_mul(64)
 }
 
+/// Ends the rounded clips opened inside the innermost clip, the `depth`th: what was drawn in
+/// each outside its corners is taken away.
+fn unround(c: &mut Canvas, rounds: &mut Vec<(usize, Shape, Vec<u32>)>, depth: usize) {
+    for _ in 0..MAX_FADES {
+        let Some(last) = rounds.last() else {
+            break
+        };
+        if last.0 != depth {
+            break;
+        }
+        if let Some((_, shape, before)) = rounds.pop() {
+            c.unround(before.as_slice(), shape);
+        }
+    }
+}
+
 /// The most opacity groups open at once that are drawn as groups (each keeps a copy of the
 /// canvas); deeper ones are drawn opaque.
 const MAX_FADES: usize = 8;
@@ -1146,6 +1237,9 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
     }
     let base = c.clip_rect();
     let mut clips: Vec<Rect> = Vec::new();
+    // The open rounded clips: how many clips were open at each, its shape and the canvas
+    // before it.
+    let mut rounds: Vec<(usize, Shape, Vec<u32>)> = Vec::new();
     // The open opacity groups: each one's opacity and the canvas before it.
     let mut fades: Vec<(u32, Vec<u32>)> = Vec::new();
     // The open turned groups: each one's turn, origin and the canvas before it.
@@ -1196,7 +1290,13 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                     }
                 }
             }
+            Item::Corners { shape } => {
+                if rounds.len() < MAX_FADES {
+                    rounds.push((clips.len(), Shape { y: sub(shape.y, dy), ..*shape }, c.snapshot()));
+                }
+            }
             Item::Unclip => {
+                unround(c, &mut rounds, clips.len());
                 clips.pop();
                 c.clip(if clips.len() > 0 { clips[clips.len() - 1] } else { base });
             }

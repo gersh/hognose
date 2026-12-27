@@ -380,8 +380,14 @@ control with the keyboard.
   inline element's where it starts and ends, and clips an image to its rounded padding box,
   percentages against the border box. Each border side is the ring between the border box and
   the box less that side's width, so where two colors meet at a corner the later side covers
-  the earlier (browsers split the corner along a diagonal). Not yet: `overflow` clipping to the
-  rounded corners (it clips to the rectangle), and form controls keep their square look.
+  the earlier (browsers split the corner along a diagonal). A box whose `overflow` clips cuts
+  its content at its rounded padding box too: a `Corners` item after its clip keeps a copy of
+  the canvas and, at the clip's end, puts back what was drawn outside the corners, mixed on
+  their edge by coverage (`raster::Canvas::unround`); positioned boxes inside get the rounded
+  clips around them as well (`overflow-rounded.html`: every box within 1 px, 100.0% of
+  pixels). Hit testing follows: a box with rounded corners is hit only inside them, and
+  nothing is hit in the corners a rounded clip cuts away. Not yet: form controls keep their
+  square look.
 - A fieldset's rendered legend (`fieldset.rt`): its first `legend` child in flow shrinks to
   fit and sits in the top border at the content's left, centred in a border taller than it;
   the content starts below it, its top margin ignored and its bottom margin kept, as Chromium
@@ -434,7 +440,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 1,198,563 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,204,526 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -572,11 +578,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 167 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 168 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 334/334 page layouts, 11,044/11,044 elements;
+    800 and 360 px wide: 336/336 page layouts, 11,094/11,094 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly
