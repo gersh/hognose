@@ -1,0 +1,226 @@
+//! SVG gradient paints (`fill` or `stroke` `url(#id)` naming a `<linearGradient>` or
+//! `<radialGradient>`, SVG 1.1 §13.2): its attributes and stops, taken through `href` links
+//! where it has none of its own; `gradientUnits` (`objectBoundingBox`, the initial value, or
+//! `userSpaceOnUse`), `gradientTransform` and `spreadMethod`. The gradient's own space is mapped
+//! to the page and the map inverted for `raster::shade`, which finds each pixel's place in it.
+//! Not done: a radial gradient's focal point (`fx`, `fy`) apart from its center.
+
+use crate::Doc;
+use crate::svg::{IDENTITY, Matrix, ONE, color_value, dif, lim, mul, number, then, transform};
+use crate::svg_css::Declared;
+use crate::svg_mask::{by_id, target};
+use raster::gradient::{MAX_STOPS, Stop};
+use raster::shade::{PAD, REFLECT, REPEAT, Shading, UNIT};
+
+/// The most `href` links followed from a gradient.
+const MAX_LINKS: usize = 8;
+
+/// How a shape is painted where its paint is a gradient.
+#[derive(Clone, Drop)]
+pub enum Ink {
+    Shade(Shading),
+    /// One color: a gradient with one stop, or of no length.
+    Solid(u32),
+    /// Nothing: a gradient with no stops, or on a box of no width or height.
+    Nothing,
+}
+
+fn is_gradient(d: &Doc, n: usize) -> bool {
+    match d.dom.element(n) {
+        Some(e) => e.ns == html::Ns::Svg && (e.name.as_slice() == b"linearGradient" || e.name.as_slice() == b"radialGradient"),
+        None => false,
+    }
+}
+
+/// The gradient a paint value `url(#id)` names, inside `<svg>` `root` or else anywhere on the
+/// page.
+pub fn gradient_of(d: &Doc, root: usize, v: &[u8]) -> Option<usize> {
+    let id = target(v)?;
+    let g = match by_id(d, root, id.as_slice()) {
+        Some(g) => g,
+        None => by_id(d, 0, id.as_slice())?,
+    };
+    if is_gradient(d, g) { Some(g) } else { None }
+}
+
+/// Gradient `g` and those it links to, in order.
+fn chain(d: &Doc, root: usize, g: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = [g].to_vec();
+    let mut at = g;
+    for _ in 0..MAX_LINKS {
+        let h = match d.dom.attribute(at, b"href") {
+            Some(h) => h,
+            None => match d.dom.attribute(at, b"xlink:href") {
+                Some(h) => h,
+                None => break,
+            },
+        };
+        if h.len() < 2 || h[0] != b'#' {
+            break;
+        }
+        let next = match by_id(d, root, &h[1..]) {
+            Some(n) => n,
+            None => match by_id(d, 0, &h[1..]) {
+                Some(n) => n,
+                None => break,
+            },
+        };
+        if !is_gradient(d, next) || out.contains(&next) {
+            break;
+        }
+        out.push(next);
+        at = next;
+    }
+    out
+}
+
+/// Attribute `name` of the first gradient in `links` that has it.
+fn attr<'a>(d: &'a Doc, links: &[usize], name: &[u8]) -> Option<&'a [u8]> {
+    for &n in links {
+        if let Some(v) = d.dom.attribute(n, name) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// A coordinate attribute: a number, or a percentage of one box (`of` is `ONE`) or of the
+/// viewport's extent `of`; `initial` when missing or invalid.
+fn coord(v: Option<&[u8]>, of: i64, initial: i64) -> i64 {
+    let Some(v) = v else {
+        return initial
+    };
+    let Some((x, j)) = number(v, 0) else {
+        return initial
+    };
+    if v.get(j) == Some(&b'%') { mul(x / 100, of) } else { lim(x) }
+}
+
+/// A fraction: a number or a percentage, within 0 and 1.
+fn fraction(v: Option<&[u8]>, initial: i64) -> i64 {
+    let Some(v) = v else {
+        return initial
+    };
+    let Some((x, j)) = number(v, 0) else {
+        return initial
+    };
+    let x = if v.get(j) == Some(&b'%') { x / 100 } else { x };
+    x.max(0).min(ONE)
+}
+
+/// The stops of the first gradient in `links` that has any, their alphas scaled by `alpha` (of
+/// 255). (`raster::gradient::pick` moves a stop before an earlier one up to it.)
+fn stops(d: &Doc, c: &Declared, links: &[usize], alpha: u32) -> Vec<Stop> {
+    let mut out: Vec<Stop> = Vec::new();
+    for &g in links {
+        for &s in d.dom.children(g) {
+            let Some(e) = d.dom.element(s) else {
+                continue
+            };
+            if e.ns != html::Ns::Svg || e.name.as_slice() != b"stop" || out.len() >= MAX_STOPS {
+                continue;
+            }
+            let at = fraction(d.dom.attribute(s, b"offset"), 0);
+            let page = crate::visual_of(d, s).paint[3];
+            let color = match c.get(d, s, b"stop-color") {
+                Some(v) if c.has(s, b"stop-color") || page < 0 || page > 0xffff_ffff => color_value(d, s, v).unwrap_or(0xff000000),
+                _ if page >= 0 && page <= 0xffff_ffff => page as u32,
+                _ => 0xff000000,
+            };
+            let o = fraction(c.get(d, s, b"stop-opacity"), ONE);
+            let a = (((color >> 24) & 255) as i64).saturating_mul(o) / ONE;
+            let a = (a.max(0).min(255) as u32).saturating_mul(alpha.min(255)) / 255;
+            out.push(Stop { argb: (color & 0xffffff) | (a.min(255) << 24), at: at.saturating_mul(UNIT) / ONE });
+        }
+        if out.len() > 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// `v × 2^34 / det`, saturated: one of the inverse map's coefficients, per 1/64 pixel.
+fn inverse(v: i64, det: i64) -> i64 {
+    if det == 0 {
+        return 0;
+    }
+    let top = lim(v).saturating_mul(1 << 26).max(-(1 << 62)).min(1 << 62);
+    (top / det).saturating_mul(1 << 8)
+}
+
+/// How gradient `g` paints a shape whose own box is `own` (left, top, right, bottom, in its
+/// user space), drawn on the page by `m`, its alpha scaled by `alpha` (of 255); `view` is the
+/// viewport's width and height in user units, for percentages in user space.
+pub fn ink(d: &Doc, c: &Declared, root: usize, g: usize, own: (i64, i64, i64, i64), m: Matrix, alpha: u32, view: (i64, i64)) -> Ink {
+    let links = chain(d, root, g);
+    let list = stops(d, c, links.as_slice(), alpha);
+    let Some(&last) = list.last() else {
+        return Ink::Nothing
+    };
+    if list.len() == 1 {
+        return Ink::Solid(last.argb);
+    }
+    let user = attr(d, links.as_slice(), b"gradientUnits") == Some(b"userSpaceOnUse".as_slice());
+    let (l, t, r, b) = own;
+    let boxed = if user {
+        IDENTITY
+    } else {
+        let (w, h) = (dif(r, l), dif(b, t));
+        if w <= 0 || h <= 0 {
+            return Ink::Nothing;
+        }
+        Matrix { a: w, b: 0, c: 0, d: h, e: l, f: t }
+    };
+    let turned = match attr(d, links.as_slice(), b"gradientTransform") {
+        Some(v) => transform(v),
+        None => IDENTITY,
+    };
+    let (vw, vh) = if user { view } else { (ONE, ONE) };
+    let radial = match d.dom.element(g) {
+        Some(e) => e.name.as_slice() == b"radialGradient",
+        None => false,
+    };
+    let own_space = if radial {
+        // Percentages of a radius are of the viewport's normalized diagonal.
+        let diag = if user { crate::svg::isqrt(mul(vw, vw).saturating_add(mul(vh, vh)).max(0).min(1 << 40) / 2).saturating_mul(256) } else { ONE };
+        let cx = coord(attr(d, links.as_slice(), b"cx"), vw, vw / 2);
+        let cy = coord(attr(d, links.as_slice(), b"cy"), vh, vh / 2);
+        let rr = coord(attr(d, links.as_slice(), b"r"), diag, diag / 2);
+        if rr <= 0 {
+            return Ink::Solid(last.argb);
+        }
+        Matrix { a: rr, b: 0, c: 0, d: rr, e: cx, f: cy }
+    } else {
+        let x1 = coord(attr(d, links.as_slice(), b"x1"), vw, 0);
+        let y1 = coord(attr(d, links.as_slice(), b"y1"), vh, 0);
+        let x2 = coord(attr(d, links.as_slice(), b"x2"), vw, vw);
+        let y2 = coord(attr(d, links.as_slice(), b"y2"), vh, 0);
+        let (dx, dy) = (dif(x2, x1), dif(y2, y1));
+        if dx == 0 && dy == 0 {
+            return Ink::Solid(last.argb);
+        }
+        // Along x the gradient's line, from 0 to 1; along y across it.
+        Matrix { a: dx, b: dy, c: 0i64.saturating_sub(dy), d: dx, e: x1, f: y1 }
+    };
+    let f = then(then(then(m, boxed), turned), own_space);
+    let det = dif(mul(f.a, f.d), mul(f.b, f.c));
+    if det == 0 {
+        return Ink::Nothing;
+    }
+    let spread = match attr(d, links.as_slice(), b"spreadMethod") {
+        Some(b"reflect") => REFLECT,
+        Some(b"repeat") => REPEAT,
+        _ => PAD,
+    };
+    Ink::Shade(Shading {
+        radial,
+        a: inverse(f.d, det),
+        b: inverse(0i64.saturating_sub(f.b), det),
+        c: inverse(0i64.saturating_sub(f.c), det),
+        d: inverse(f.a, det),
+        e: f.e / 1024,
+        f: f.f / 1024,
+        stops: list,
+        spread,
+    })
+}

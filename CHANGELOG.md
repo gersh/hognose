@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG gradients**: a fill or stroke of `url(#id)` naming a `<linearGradient>` or
+  `<radialGradient>` is drawn with it, where it used to draw nothing: box or user-space units,
+  `gradientTransform`, `spreadMethod`, `href` links, stop opacities and the fallback color
+  after a `url()` that names nothing. The page's CSS `stop-color` is read too.
+  `svg-gradients.html`: every box within 1 px, 100.0% of Chromium's pixels.
 - **SVG dashes**: `stroke-dasharray` and `stroke-dashoffset` cut strokes into dashes, each
   with the stroke's caps and joins, scaled with the shape (progress rings drawn with a dash
   now show as arcs). `svg-dashes.html`: every box within 1 px, 100.0% of Chromium's pixels.

@@ -1,0 +1,118 @@
+//! SVG gradients through a coverage mask: each pixel's center mapped back into the gradient's
+//! own space, where a linear gradient runs along x from 0 to 1 and a radial one out from the
+//! origin to radius 1 (SVG 1.1 §13.2), its stops spread past them by `spreadMethod`.
+
+use crate::gradient::{Stop, pick};
+use crate::{Canvas, MAX_IMAGE, MAX_SIDE};
+
+/// One in the gradient's space.
+pub const UNIT: i64 = 65536;
+/// `spreadMethod`: the end colors go on (`pad`), or the stops repeat, or repeat mirrored.
+pub const PAD: u8 = 0;
+pub const REFLECT: u8 = 1;
+pub const REPEAT: u8 = 2;
+
+/// Offsets from the map's origin are clamped to ±2^28 (in 1/64 pixels).
+const NEAR: i64 = 1 << 28;
+/// Places in the gradient's space are clamped to ±2^30 (16,384 units).
+const FAR: i64 = 1 << 30;
+
+/// A gradient and the map from the page (1/64 pixels) to its space: `(u, v)` =
+/// `((a·(x − e) + c·(y − f)) / 2^24, (b·(x − e) + d·(y − f)) / 2^24)` in `UNIT`s; its stops'
+/// places are in `UNIT`s.
+#[derive(Clone, Drop, PartialEq)]
+pub struct Shading {
+    pub radial: bool,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+    pub e: i64,
+    pub f: i64,
+    pub stops: Vec<Stop>,
+    pub spread: u8,
+}
+
+/// The whole square root of `n` (0 to 2^62), by bisection in 32 steps.
+fn root(n: i64) -> i64 {
+    let n = n.max(0).min(1 << 62);
+    let mut lo: i64 = 0;
+    let mut hi: i64 = 1 << 31;
+    let mut k: usize = 0;
+    while k < 32 {
+        let a = lo.max(0).min(1 << 31);
+        let b = hi.max(a).min(1 << 31);
+        let mid = (a + (b - a) / 2).max(0).min(1 << 31);
+        if mid == 0 || mid <= n / mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        k += 1;
+    }
+    lo
+}
+
+/// `t` brought into 0 to 1 by `spread`.
+pub fn spread(t: i64, how: u8) -> i64 {
+    let t = t.max(-FAR).min(FAR);
+    if how == REPEAT {
+        return t.rem_euclid(UNIT);
+    }
+    if how == REFLECT {
+        let m = t.rem_euclid(2 * UNIT);
+        return if m > UNIT { 2 * UNIT - m } else { m };
+    }
+    t.max(0).min(UNIT)
+}
+
+/// The place along shading `s` of the page point `(x, y)` (1/64 pixels).
+pub fn place(s: &Shading, x: i64, y: i64) -> i64 {
+    let dx = x.saturating_sub(s.e).max(-NEAR).min(NEAR);
+    let dy = y.saturating_sub(s.f).max(-NEAR).min(NEAR);
+    let u = (s.a.saturating_mul(dx).saturating_add(s.c.saturating_mul(dy)) >> 24).max(-FAR).min(FAR);
+    if !s.radial {
+        return u;
+    }
+    let v = (s.b.saturating_mul(dx).saturating_add(s.d.saturating_mul(dy)) >> 24).max(-FAR).min(FAR);
+    root(u.saturating_mul(u).saturating_add(v.saturating_mul(v)))
+}
+
+/// The premultiplied color `p` times `k` of 255.
+fn scaled(p: u32, k: u32) -> u32 {
+    let k = k.min(255);
+    let ch = |s: u32| -> u32 { ((((p >> s) & 255) * k + 127) / 255).min(255) };
+    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+impl Canvas {
+    /// Shading `s` through a coverage mask (`bw × bh` bytes, rows top to bottom) whose top left
+    /// pixel is at `(x, y)` (whole pixels).
+    pub fn shaded(&mut self, cov: &[u8], bw: usize, bh: usize, x: i64, y: i64, s: &Shading) {
+        if bw > MAX_IMAGE || bh > MAX_IMAGE {
+            return;
+        }
+        let (x0, x1) = self.columns(x, bw as i64);
+        let (y0, y1) = self.rows(y, bh as i64);
+        let ox = crate::near(x);
+        let oy = crate::near(y);
+        let mut py = y0;
+        while py < y1 {
+            let gy = (py.min(MAX_SIDE) as i64).saturating_sub(oy).max(0) as usize;
+            let cy = (py.min(MAX_SIDE) as i64) * 64 + 32;
+            let mut px = x0;
+            while px < x1 {
+                let gx = (px.min(MAX_SIDE) as i64).saturating_sub(ox).max(0) as usize;
+                let i = gy.saturating_mul(bw).saturating_add(gx);
+                let k = if gx < bw && i < cov.len() { cov[i] as u32 } else { 0 };
+                if k > 0 {
+                    let cx = (px.min(MAX_SIDE) as i64) * 64 + 32;
+                    let t = spread(place(s, cx, cy), s.spread);
+                    self.over(px, py, scaled(pick(s.stops.as_slice(), t), k), 16);
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+}

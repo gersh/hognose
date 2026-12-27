@@ -7,7 +7,7 @@
 //!
 //! Numbers are fixed point with 16 fractional bits, page coordinates in 1/65536 pixels. Curves
 //! are cut into 16 lines each; arcs are made cubics first (`svg_arc`). Not done:
-//! `clip-rule`, and a `fill-rule` from the page's CSS outside the SVG; gradients and patterns (a `url(...)` paint draws nothing);
+//! `clip-rule`, and a `fill-rule` from the page's CSS outside the SVG; patterns (a `url(...)` naming one draws nothing; gradients are `svg_grad`'s);
 //! percentages in dash lengths, and caps on dashes of no length;
 //! `text`, `image` and a `use` of another file; masks are one strength each (`svg_mask`). The paint properties are read from the attributes and from CSS
 //! inside the `<svg>` (`svg_css`).
@@ -857,6 +857,9 @@ struct Paint {
     opacity: i64,
     /// `fill-rule: evenodd` (inherited); `nonzero` otherwise.
     even_odd: bool,
+    /// The gradients the fill and stroke are, if they are.
+    fill_ref: Option<usize>,
+    stroke_ref: Option<usize>,
 }
 
 fn color_attr(d: &Doc, n: usize, v: &[u8], was: Option<u32>) -> Option<u32> {
@@ -891,6 +894,27 @@ fn color_attr(d: &Doc, n: usize, v: &[u8], was: Option<u32>) -> Option<u32> {
     }
 }
 
+/// The color a value gives (none for `none`, a paint server or an invalid value).
+pub fn color_value(d: &Doc, n: usize, v: &[u8]) -> Option<u32> {
+    color_attr(d, n, v, None)
+}
+
+/// A paint value: a gradient it names (with a stand-in black, whose alpha the opacities
+/// scale), else the color after a `url(...)` that names none, else a color.
+fn paint_value(d: &Doc, root: usize, n: usize, v: &[u8], was: Option<u32>) -> (Option<u32>, Option<usize>) {
+    if let Some(Tok::Url(_)) = css::syntax::tokenize(v).get(0) {
+        if let Some(g) = crate::svg_grad::gradient_of(d, root, v) {
+            return (Some(0xff000000), Some(g));
+        }
+        let rest = match v.iter().position(|&b| b == b')') {
+            Some(k) => &v[(k + 1).min(v.len())..],
+            None => &v[v.len()..],
+        };
+        return (color_attr(d, n, rest, None), None);
+    }
+    (color_attr(d, n, v, was), None)
+}
+
 fn unit_attr(d: &Doc, c: &Declared, n: usize, name: &[u8]) -> Option<i64> {
     let s = c.get(d, n, name)?;
     let (v, j) = number(s, 0)?;
@@ -919,18 +943,20 @@ fn page_paint(v: i64) -> Option<u32> {
 }
 
 /// `p` with element `n`'s own paint properties.
-fn paint_of(d: &Doc, c: &Declared, n: usize, p: Paint) -> Paint {
+fn paint_of(d: &Doc, c: &Declared, root: usize, n: usize, p: Paint) -> Paint {
     let mut q = p;
     let page = visual_of(d, n).paint;
     if !c.has(n, b"fill") && page[0] != visual::NOT_SET {
         q.fill = page_paint(page[0]);
+        q.fill_ref = None;
     } else if let Some(v) = c.get(d, n, b"fill") {
-        q.fill = color_attr(d, n, v, p.fill);
+        (q.fill, q.fill_ref) = paint_value(d, root, n, v, p.fill);
     }
     if !c.has(n, b"stroke") && page[1] != visual::NOT_SET {
         q.stroke = page_paint(page[1]);
+        q.stroke_ref = None;
     } else if let Some(v) = c.get(d, n, b"stroke") {
-        q.stroke = color_attr(d, n, v, p.stroke);
+        (q.stroke, q.stroke_ref) = paint_value(d, root, n, v, p.stroke);
     }
     if !c.has(n, b"stroke-width") && page[2] != visual::NOT_SET {
         q.width = page[2].max(0).min(LIMIT);
@@ -1010,6 +1036,35 @@ pub struct Drawn {
     pub even_odd: bool,
     /// The element's box on the page (left, top, right, bottom).
     pub rect: (i64, i64, i64, i64),
+    /// The gradients its fill and stroke are drawn with, if they are.
+    pub fill_shade: Option<raster::shade::Shading>,
+    pub stroke_shade: Option<raster::shade::Shading>,
+}
+
+/// How paint `color` and gradient `g` (if it is one) paint a shape with box `own`, drawn by
+/// `m`: a color, or the gradient, for which `color`'s alpha is the opacity.
+fn inked(d: &Doc, c: &Declared, root: usize, color: Option<u32>, g: Option<usize>, own: (i64, i64, i64, i64), m: Matrix, view: (i64, i64)) -> (Option<u32>, Option<raster::shade::Shading>) {
+    let (Some(k), Some(g)) = (color, g) else {
+        return (color, None)
+    };
+    match crate::svg_grad::ink(d, c, root, g, own, m, k >> 24, view) {
+        crate::svg_grad::Ink::Shade(s) => (Some(k), Some(s)),
+        crate::svg_grad::Ink::Solid(v) => (Some(v), None),
+        crate::svg_grad::Ink::Nothing => (None, None),
+    }
+}
+
+/// The viewport of `<svg>` `root` in its user units: its `viewBox`'s size, else `area`'s
+/// (1/64 pixels).
+fn view_of(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> (i64, i64) {
+    if let Some(vb) = d.dom.attribute(root, b"viewBox") {
+        if let Some((v, _)) = numbers(vb, 0, 4) {
+            if v[2] > 0 && v[3] > 0 {
+                return (v[2], v[3]);
+            }
+        }
+    }
+    (lim(area.2.saturating_mul(1024)), lim(area.3.saturating_mul(1024)))
 }
 
 fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
@@ -1023,13 +1078,14 @@ fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
 /// The shapes of `<svg>` `root` laid out in content box `area`, in the order they are drawn.
 pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let mut out: Vec<Drawn> = Vec::new();
-    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE, dashes: [0; DASHES], dash_count: 0, dash_offset: 0 }, opacity: ONE, even_odd: false };
+    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE, dashes: [0; DASHES], dash_count: 0, dash_offset: 0 }, opacity: ONE, even_odd: false, fill_ref: None, stroke_ref: None };
     let top = viewport(d, root, area);
+    let view = view_of(d, root, area);
     let c = declared(d, root);
     // Each element to draw, with its map to the page, what it paints with, and the `<use>` it
     // is drawn for, if it is.
     let mut stack: Vec<(usize, Matrix, Paint, Option<usize>)> = Vec::new();
-    let first = paint_of(d, &c, root, base);
+    let first = paint_of(d, &c, root, root, base);
     let kids = d.dom.children(root);
     for k in 0..kids.len() {
         if let Some(&c) = kids.get(kids.len() - 1 - k) {
@@ -1052,7 +1108,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             Some(t) => then(m, transform(t)),
             None => m,
         };
-        let mut p = paint_of(d, &c, n, p);
+        let mut p = paint_of(d, &c, root, n, p);
         if let Some(v) = d.dom.attribute(n, b"mask") {
             p.opacity = mul(p.opacity, crate::svg_mask::strength(d, root, v));
         }
@@ -1074,7 +1130,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                     // What it draws isn't here (another file's, which isn't loaded): an empty
                     // box where it is, as in Chromium.
                     let at = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
-                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)) });
+                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)), fill_shade: None, stroke_shade: None });
                 }
                 if let Some((t, m)) = drawn {
                     let symbol = is_symbol(d, t);
@@ -1101,11 +1157,15 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         let det = dif(mul(m.a, m.d), mul(m.b, m.c));
         let size = if det < 0 { 0i64.saturating_sub(det) } else { det };
         let scale = isqrt(size.min(LIMIT).saturating_mul(ONE));
+        let (fill, fill_shade) = inked(d, &c, root, fade(p.fill, p.opacity), p.fill_ref, own, m, view);
+        let (stroke, stroke_shade) = inked(d, &c, root, fade(p.stroke, p.opacity), p.stroke_ref, own, m, view);
         out.push(Drawn {
             node: owner.unwrap_or(n),
             parts: flatten(segs.as_slice(), m),
-            fill: fade(p.fill, p.opacity),
-            stroke: fade(p.stroke, p.opacity),
+            fill,
+            stroke,
+            fill_shade,
+            stroke_shade,
             half: mul(p.width, scale) / 2,
             look: on_page(p.look, scale),
             even_odd: p.even_odd,
