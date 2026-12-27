@@ -1,9 +1,9 @@
-//! Drawing inline SVG shapes: each fill, and each stroke as quadrilaterals along its lines and
-//! discs at its joins (and round caps), filled with the non-zero rule by the glyph rasterizer
+//! Drawing inline SVG shapes: each fill, and each stroke as quadrilaterals along its lines with
+//! its joins (miter, bevel or round) and caps (butt, round or square), filled with the non-zero rule by the glyph rasterizer
 //! (a fill by the even-odd rule where `fill-rule` says so).
 
 use crate::paint::Item;
-use crate::svg::{MAX_SEGMENTS, ONE, dif, isqrt, lim, mul, shapes, sum};
+use crate::svg::{CAP_ROUND, CAP_SQUARE, JOIN_MITER, JOIN_ROUND, Look, MAX_SEGMENTS, ONE, dif, isqrt, lim, mul, shapes, sum};
 use crate::Doc;
 use font::Outline;
 use font::scan::{render_even_odd, render_outline};
@@ -67,9 +67,99 @@ fn disc(x: i64, y: i64, r: i64) -> Vec<(i64, i64)> {
     v
 }
 
-/// A stroke `half` wide each side along the points, as quadrilaterals and discs that all
+/// Polygon `v` turned to wind the way the others drawn do (its signed area not negative), so
+/// that the non-zero rule fills their union.
+fn oriented(v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let n = v.len();
+    let mut area: i64 = 0;
+    for k in 0..n {
+        let (Some(&(ax, ay)), Some(&(bx, by))) = (v.get(k), v.get(if k + 1 < n { k + 1 } else { 0 })) else {
+            continue
+        };
+        let (ax, ay, bx, by) = (ax / 1024, ay / 1024, bx / 1024, by / 1024);
+        area = area.saturating_add(ax.saturating_mul(by).saturating_sub(bx.saturating_mul(ay)) / 2);
+    }
+    if area >= 0 {
+        return v;
+    }
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for k in 0..n {
+        if let Some(&p) = v.get(n - 1 - k) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The direction from point `k` to the nearest other point along the points, forward or back (round to the start if `closed`), as a unit vector (fixed point).
+fn heading(pts: &[(i64, i64)], k: usize, forward: bool, closed: bool) -> Option<(i64, i64)> {
+    let n = pts.len();
+    let &(x, y) = pts.get(k)?;
+    let mut j = k;
+    for _ in 1..n {
+        if forward {
+            j = if j.saturating_add(1) < n { j.saturating_add(1) } else if closed { 0 } else { return None };
+        } else {
+            j = if j > 0 { j - 1 } else if closed { n - 1 } else { return None };
+        }
+        let &(px, py) = pts.get(j)?;
+        let dx = (dif(px, x) / 1024).max(-(1 << 28)).min(1 << 28);
+        let dy = (dif(py, y) / 1024).max(-(1 << 28)).min(1 << 28);
+        let len = isqrt(dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)));
+        if len > 0 {
+            return Some((dx.saturating_mul(ONE) / len, dy.saturating_mul(ONE) / len));
+        }
+    }
+    None
+}
+
+/// The join at corner `(x, y)` between the line coming in along unit `a` and the one going out
+/// along unit `b`, `half` each side: a miter (a bevel past the miter limit), or a bevel. None
+/// where the lines go straight on.
+fn join(x: i64, y: i64, a: (i64, i64), b: (i64, i64), half: i64, look: Look) -> Option<Vec<(i64, i64)>> {
+    let cross = mul(a.0, b.1).saturating_sub(mul(a.1, b.0));
+    if cross == 0 {
+        return None;
+    }
+    // The outside of the turn: away from the side it turns to.
+    let s: i64 = if cross > 0 { -1 } else { 1 };
+    let n1 = (mul(0i64.saturating_sub(a.1), half).saturating_mul(s), mul(a.0, half).saturating_mul(s));
+    let n2 = (mul(0i64.saturating_sub(b.1), half).saturating_mul(s), mul(b.0, half).saturating_mul(s));
+    let p1 = (sum(x, n1.0), sum(y, n1.1));
+    let p2 = (sum(x, n2.0), sum(y, n2.1));
+    let cos = mul(a.0, b.0).saturating_add(mul(a.1, b.1)).max(-ONE).min(ONE);
+    let one_plus = ONE.saturating_add(cos);
+    // The miter's length over the stroke's width is 1 / cos(φ/2) = √(2 / (1 + cos φ)).
+    let within = look.join == JOIN_MITER && one_plus > 0
+        && mul(one_plus, mul(look.miter, look.miter)) >= 2 * ONE;
+    let mut v: Vec<(i64, i64)> = Vec::new();
+    v.push((x, y));
+    v.push(p1);
+    if within {
+        let mx = lim(sum(n1.0, n2.0).saturating_mul(ONE) / one_plus);
+        let my = lim(sum(n1.1, n2.1).saturating_mul(ONE) / one_plus);
+        v.push((sum(x, mx), sum(y, my)));
+    }
+    v.push(p2);
+    Some(oriented(v))
+}
+
+/// A square cap at end `(x, y)` of a line going out from it along unit `out`: the half square
+/// past the end.
+fn square(x: i64, y: i64, out: (i64, i64), half: i64) -> Vec<(i64, i64)> {
+    let (ex, ey) = (mul(out.0, half), mul(out.1, half));
+    let (nx, ny) = (mul(0i64.saturating_sub(out.1), half), mul(out.0, half));
+    let mut v: Vec<(i64, i64)> = Vec::new();
+    v.push((sum(x, nx), sum(y, ny)));
+    v.push((sum(sum(x, nx), ex), sum(sum(y, ny), ey)));
+    v.push((dif(sum(x, ex), nx), dif(sum(y, ey), ny)));
+    v.push((dif(x, nx), dif(y, ny)));
+    oriented(v)
+}
+
+/// A stroke `half` wide each side along the points, as quadrilaterals, joins and caps that all
 /// wind the same way (so the non-zero rule fills their union).
-fn stroke(pts: &[(i64, i64)], closed: bool, half: i64, round: bool) -> Vec<Vec<(i64, i64)>> {
+fn stroke(pts: &[(i64, i64)], closed: bool, half: i64, look: Look) -> Vec<Vec<(i64, i64)>> {
     let mut out: Vec<Vec<(i64, i64)>> = Vec::new();
     let n = pts.len();
     let count = if closed { n } else { n.saturating_sub(1) };
@@ -94,15 +184,33 @@ fn stroke(pts: &[(i64, i64)], closed: bool, half: i64, round: bool) -> Vec<Vec<(
         q.push((sum(x0, nx), dif(y0, ny)));
         q.push((sum(x1, nx), dif(y1, ny)));
         q.push((dif(x1, nx), sum(y1, ny)));
-        out.push(q);
+        out.push(oriented(q));
     }
     for k in 0..n {
         let Some(&(x, y)) = pts.get(k) else {
             continue
         };
         let end = !closed && (k == 0 || k + 1 == n);
-        if !end || round {
-            out.push(disc(x, y, half));
+        let back = heading(pts, k, false, closed);
+        let ahead = heading(pts, k, true, closed);
+        if (end && look.cap == CAP_ROUND) || (!end && look.join == JOIN_ROUND) {
+            out.push(oriented(disc(x, y, half)));
+        } else if end && look.cap == CAP_SQUARE {
+            // Out of the line: away from the one point it has next to it.
+            let along = match (back, ahead) {
+                (Some(v), _) | (None, Some(v)) => Some((0i64.saturating_sub(v.0), 0i64.saturating_sub(v.1))),
+                _ => None,
+            };
+            if let Some(o) = along {
+                out.push(square(x, y, o, half));
+            }
+        } else if !end {
+            if let (Some(bk), Some(ah)) = (back, ahead) {
+                let come = (0i64.saturating_sub(bk.0), 0i64.saturating_sub(bk.1));
+                if let Some(j) = join(x, y, come, ah, half, look) {
+                    out.push(j);
+                }
+            }
         }
     }
     out
@@ -140,7 +248,7 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
                     let Some(part) = s.parts.get(k) else {
                         continue
                     };
-                    lines.extend_from_slice(stroke(part.0.as_slice(), part.1, s.half, s.round).as_slice());
+                    lines.extend_from_slice(stroke(part.0.as_slice(), part.1, s.half, s.look).as_slice());
                 }
                 mask(lines.as_slice(), c, true, false, ox, oy, out);
             }
@@ -217,7 +325,7 @@ pub fn hit(d: &Doc, root: usize, area: (i64, i64, i64, i64), x: i64, y: i64) -> 
                     let Some(part) = s.parts.get(k) else {
                         continue
                     };
-                    lines.extend_from_slice(stroke(part.0.as_slice(), part.1, s.half, s.round).as_slice());
+                    lines.extend_from_slice(stroke(part.0.as_slice(), part.1, s.half, s.look).as_slice());
                 }
                 on = winds(lines.as_slice(), x, y, false);
             }

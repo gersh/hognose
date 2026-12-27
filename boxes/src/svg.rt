@@ -8,7 +8,6 @@
 //! Numbers are fixed point with 16 fractional bits, page coordinates in 1/65536 pixels. Curves
 //! are cut into 16 lines each; arcs are made cubics first (`svg_arc`). Not done:
 //! `clip-rule`, and a `fill-rule` from the page's CSS outside the SVG; gradients and patterns (a `url(...)` paint draws nothing); dashes;
-//! miter and square joins and caps (strokes have round ones, or butt caps when asked);
 //! `text`, `image` and a `use` of another file; masks are one strength each (`svg_mask`). The paint properties are read from the attributes and from CSS
 //! inside the `<svg>` (`svg_css`).
 
@@ -762,14 +761,32 @@ pub fn viewport(d: &Doc, n: usize, area: (i64, i64, i64, i64)) -> Matrix {
     Matrix { a: s, b: 0, c: 0, d: s, e: dif(sum(x, ex), mul(mx, s)), f: dif(sum(y, ey), mul(my, s)) }
 }
 
+/// `stroke-linecap`: `butt` (initial), `round`, `square`.
+pub const CAP_BUTT: u8 = 0;
+pub const CAP_ROUND: u8 = 1;
+pub const CAP_SQUARE: u8 = 2;
+/// `stroke-linejoin`: `miter` (initial; `miter-clip` and `arcs` as it), `round`, `bevel`.
+pub const JOIN_MITER: u8 = 0;
+pub const JOIN_ROUND: u8 = 1;
+pub const JOIN_BEVEL: u8 = 2;
+
+/// How a stroke's ends and corners are drawn: its cap, its join and its miter limit (fixed
+/// point, at least 1).
+#[derive(Clone, Copy, Drop)]
+pub struct Look {
+    pub cap: u8,
+    pub join: u8,
+    pub miter: i64,
+}
+
 /// What an element paints with, inherited down the tree: the fill and stroke colors (none, or
-/// ARGB), the stroke's width, and whether its ends are round.
+/// ARGB), the stroke's width, caps, joins and miter limit.
 #[derive(Clone, Copy, Drop)]
 struct Paint {
     fill: Option<u32>,
     stroke: Option<u32>,
     width: i64,
-    round: bool,
+    look: Look,
     opacity: i64,
     /// `fill-rule: evenodd` (inherited); `nonzero` otherwise.
     even_odd: bool,
@@ -858,7 +875,28 @@ fn paint_of(d: &Doc, c: &Declared, n: usize, p: Paint) -> Paint {
         }
     }
     if let Some(v) = c.get(d, n, b"stroke-linecap") {
-        q.round = v == b"round";
+        match v {
+            b"butt" => q.look.cap = CAP_BUTT,
+            b"round" => q.look.cap = CAP_ROUND,
+            b"square" => q.look.cap = CAP_SQUARE,
+            _ => {}
+        }
+    }
+    if let Some(v) = c.get(d, n, b"stroke-linejoin") {
+        match v {
+            b"miter" | b"miter-clip" | b"arcs" => q.look.join = JOIN_MITER,
+            b"round" => q.look.join = JOIN_ROUND,
+            b"bevel" => q.look.join = JOIN_BEVEL,
+            _ => {}
+        }
+    }
+    if let Some(v) = c.get(d, n, b"stroke-miterlimit") {
+        if let Some((m, _)) = number(v, 0) {
+            // Below 1 is an error, and the value is ignored.
+            if m >= ONE {
+                q.look.miter = m.min(LIMIT);
+            }
+        }
     }
     if let Some(v) = c.get(d, n, b"fill-rule") {
         if v == b"evenodd" {
@@ -888,7 +926,7 @@ pub struct Drawn {
     pub stroke: Option<u32>,
     /// The stroke's half width on the page, in 1/65536 pixels.
     pub half: i64,
-    pub round: bool,
+    pub look: Look,
     /// Whether its fill goes by the even-odd rule (`fill-rule: evenodd`).
     pub even_odd: bool,
     /// The element's box on the page (left, top, right, bottom).
@@ -906,7 +944,7 @@ fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
 /// The shapes of `<svg>` `root` laid out in content box `area`, in the order they are drawn.
 pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let mut out: Vec<Drawn> = Vec::new();
-    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, round: false, opacity: ONE, even_odd: false };
+    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE }, opacity: ONE, even_odd: false };
     let top = viewport(d, root, area);
     let c = declared(d, root);
     // Each element to draw, with its map to the page, what it paints with, and the `<use>` it
@@ -957,7 +995,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                     // What it draws isn't here (another file's, which isn't loaded): an empty
                     // box where it is, as in Chromium.
                     let at = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
-                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, round: false, even_odd: false, rect: mapped(at, (0, 0, 0, 0)) });
+                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)) });
                 }
                 if let Some((t, m)) = drawn {
                     let symbol = is_symbol(d, t);
@@ -990,7 +1028,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             fill: fade(p.fill, p.opacity),
             stroke: fade(p.stroke, p.opacity),
             half: mul(p.width, scale) / 2,
-            round: p.round,
+            look: p.look,
             even_odd: p.even_odd,
             rect: mapped(m, own),
         });

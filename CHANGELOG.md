@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG stroke joins and caps**: strokes now have miter joins (the initial value, beveled
+  past `stroke-miterlimit`), `bevel` and `round` joins, and `butt`, `round` and `square`
+  caps, where every join used to be round and caps could only be butt or round.
+  `svg-joins.html`: every box within 1 px, 100.0% of Chromium's pixels.
 - **SVG `fill-rule: evenodd`**: shapes whose `fill-rule` is `evenodd` (as an attribute or in
   an SVG `<style>`, inherited) are filled by the even-odd rule, so the holes in icons drawn
   that way show, and hit testing goes by the same rule. `svg-fill-rule.html`: every box within
