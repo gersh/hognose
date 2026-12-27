@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Anonymous cells in rows and row groups**: what a table row holds that isn't a cell, and
+  what a row group holds that isn't a row, was dropped; it now goes in anonymous cells and
+  rows, as CSS 2.1 §17.2.1 says. `anonymous-cells.html`: every box within 1 px, 100.0% of
+  Chromium's pixels.
 - **`display: inline-table`**: an inline table now sits on its line as an inline-block
   does, on its first row's baseline, and the inspector shows it as `inline-table`. A table's
   baseline with no cell on its row's baseline is the bottom of the lowest cell's content box,

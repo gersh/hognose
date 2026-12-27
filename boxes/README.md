@@ -316,7 +316,9 @@ control with the keyboard.
   quirks mode too; the root element and body fill the viewport (quirks mode only).
 - Anonymous table parts: a table's children that aren't rows, row groups, columns or captions
   go in anonymous rows, each cell among them its own and each run of other content an
-  anonymous cell; children of rows that aren't cells are still dropped. White space right in a
+  anonymous cell, and so in a row group (each run of what isn't a row an anonymous row, taking
+  the group's `height`) and in a row (each run of what isn't a cell an anonymous cell, CSS 2.1
+  §17.2.1; `anonymous-cells.html`: every box within 1 px, 100.0% of pixels). White space right in a
   table, a row group or a row shows nothing, as in Chromium, even between inline children that
   share an anonymous cell. Captions go above or
   below (`caption-side`), and the table is at least as wide as their narrowest. An
@@ -388,7 +390,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 1,115,081 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 1,121,044 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -526,11 +528,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 153 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 154 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 306/306 page layouts, 9,934/9,934 elements;
+    800 and 360 px wide: 308/308 page layouts, 10,030/10,030 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly
