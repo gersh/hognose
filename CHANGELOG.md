@@ -10,7 +10,8 @@ new; the README has what is verified and how it is tested.
   many sites; before, the content showed in the corners. Boxes with rounded corners are hit
   only inside them. `overflow-rounded.html`: every box within 1 px, 100.0% of pixels. Form
   controls with `border-radius` drop the native square line and show their rounded border
-  (`controls-rounded.html`).
+  (`controls-rounded.html`). Text areas are as wide as Chromium's in proportional fonts too:
+  sized from the font's average character width, not its "0" (`textarea-cols.html`).
 - **SVG patterns**: a fill naming a `<pattern>` draws its content tiled over the shape and
   clipped to it, with `patternUnits`, `patternContentUnits`, `viewBox`, `patternTransform` and
   `href`; it used to draw nothing. `svg-patterns.html`: every box within 1 px, 100.0% of
