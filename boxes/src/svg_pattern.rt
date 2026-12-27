@@ -1,0 +1,211 @@
+//! SVG `<pattern>` fills (SVG 1.1 §13.3): the pattern's content drawn again in each tile
+//! that covers the shape, each copy clipped to the shape and to its tile. The walk in
+//! `svg::shapes` takes the copies as more elements to draw.
+
+use crate::Doc;
+use crate::svg::{IDENTITY, Matrix, ONE, Paint, lim, map, mul, number, then, transform, viewport};
+use crate::svg_clip::{Clip, Piece};
+
+/// The most links followed from a pattern to those it takes its attributes from.
+const MAX_LINKS: usize = 8;
+/// The most tiles a shape is filled with; more and it is left unfilled.
+pub const MAX_TILES: i64 = 1024;
+const LIMIT: i64 = 1 << 40;
+
+/// What to draw for one element in the walk: the element, its map to the page, what it paints
+/// with, the `<use>` it is drawn for, the clips it is drawn inside, and its kind (`WALKED`,
+/// `STROKE_ONLY` or `CONTENT`).
+pub type Entry = (usize, Matrix, Paint, Option<usize>, Vec<Clip>, u8);
+
+/// An element of the SVG tree.
+pub const WALKED: u8 = 0;
+/// A shape whose fill is a pattern, again after its tiles: its stroke only, though it is hit
+/// where it is filled.
+pub const STROKE_ONLY: u8 = 1;
+/// A pattern's content, drawn but not hit and without boxes of its own.
+pub const CONTENT: u8 = 2;
+
+pub fn is_pattern(d: &Doc, n: usize) -> bool {
+    match d.dom.element(n) {
+        Some(e) => e.ns == html::Ns::Svg && e.name.as_slice() == b"pattern",
+        None => false,
+    }
+}
+
+/// Pattern `g` and the patterns it takes attributes and content from, in order.
+fn chain(d: &Doc, root: usize, g: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = [g].to_vec();
+    let mut at = g;
+    for _ in 0..MAX_LINKS {
+        let Some(h) = crate::svg_image::link(&d.dom, at) else {
+            break
+        };
+        if h.len() < 2 || h[0] != b'#' {
+            break;
+        }
+        let next = match crate::svg_mask::by_id(d, root, &h[1..]) {
+            Some(n) => n,
+            None => match crate::svg_mask::by_id(d, 0, &h[1..]) {
+                Some(n) => n,
+                None => break,
+            },
+        };
+        if !is_pattern(d, next) || out.contains(&next) {
+            break;
+        }
+        out.push(next);
+        at = next;
+    }
+    out
+}
+
+/// The pattern whose children are the content of pattern `g`: the first in its chain with
+/// element children.
+pub fn holder(d: &Doc, root: usize, g: usize) -> usize {
+    let links = chain(d, root, g);
+    for &n in links.as_slice() {
+        let kids = d.dom.children(n);
+        for &k in kids {
+            if d.dom.element(k).is_some() {
+                return n;
+            }
+        }
+    }
+    g
+}
+
+/// A fraction of the shape's box: a number, or a percentage.
+fn fraction(v: Option<&[u8]>, initial: i64) -> i64 {
+    let Some(v) = v else {
+        return initial
+    };
+    let Some((x, j)) = number(v, 0) else {
+        return initial
+    };
+    let x = x.max(-LIMIT).min(LIMIT);
+    if v.get(j) == Some(&b'%') { x / 100 } else { x }
+}
+
+/// A clip that lets through the inside of the shape whose outline is `parts`, by its rule.
+pub fn shape_clip(parts: &[(Vec<(i64, i64)>, bool)], even_odd: bool) -> Clip {
+    let mut pieces: Vec<Vec<(i64, i64)>> = Vec::new();
+    for k in 0..parts.len() {
+        if let Some(p) = parts.get(k) {
+            pieces.push(p.0.clone());
+        }
+    }
+    Clip { pieces: [Piece { parts: pieces, even_odd }].to_vec() }
+}
+
+/// The inverse of `m`'s turning and scaling part (its moving part left out), if it has one.
+fn undo(m: Matrix) -> Option<Matrix> {
+    let det = mul(m.a, m.d).saturating_sub(mul(m.b, m.c));
+    if det == 0 {
+        return None;
+    }
+    let div = |x: i64| lim(x.max(-LIMIT).min(LIMIT).saturating_mul(ONE) / det);
+    Some(Matrix { a: div(m.d), b: div(0i64.saturating_sub(m.b)), c: div(0i64.saturating_sub(m.c)), d: div(m.a), e: 0, f: 0 })
+}
+
+/// The entries that draw pattern `g`'s content tiled over a shape with box `own` (user units)
+/// drawn by `m`, inside `clips`, the shape's own outline clip `outline` and each tile; `p` is
+/// what the content paints with, `view` the viewport's size (user units). In the order to push
+/// them on the walk's stack: the last drawn first.
+pub fn entries(d: &Doc, root: usize, g: usize, own: (i64, i64, i64, i64), m: Matrix, view: (i64, i64), p: Paint, owner: Option<usize>, clips: &[Clip], outline: &Clip) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    let links = chain(d, root, g);
+    let a = |name: &[u8]| crate::svg_grad::attr(d, links.as_slice(), name);
+    let (bx, by) = (own.0, own.1);
+    let (bw, bh) = (own.2.saturating_sub(own.0).max(0), own.3.saturating_sub(own.1).max(0));
+    let boxed = a(b"patternUnits") != Some(b"userSpaceOnUse".as_slice());
+    let (x, y, w, h) = if boxed {
+        (
+            bx.saturating_add(mul(fraction(a(b"x"), 0), bw)),
+            by.saturating_add(mul(fraction(a(b"y"), 0), bh)),
+            mul(fraction(a(b"width"), 0), bw),
+            mul(fraction(a(b"height"), 0), bh),
+        )
+    } else {
+        let c = crate::svg_grad::coord;
+        (c(a(b"x"), view.0, 0), c(a(b"y"), view.1, 0), c(a(b"width"), view.0, 0), c(a(b"height"), view.1, 0))
+    };
+    if w <= 0 || h <= 0 {
+        return out;
+    }
+    let turned = match a(b"patternTransform") {
+        Some(t) => transform(t),
+        None => IDENTITY,
+    };
+    let space = then(m, turned);
+    // The shape's box in the pattern's space, and the tiles over it.
+    let Some(back) = undo(turned) else {
+        return out
+    };
+    let moved = (dif0(own.0, turned.e), dif0(own.1, turned.f), dif0(own.2, turned.e), dif0(own.3, turned.f));
+    let corners = [map(back, moved.0, moved.1), map(back, moved.2, moved.1), map(back, moved.2, moved.3), map(back, moved.0, moved.3)];
+    let (mut x0, mut y0, mut x1, mut y1) = (LIMIT, LIMIT, -LIMIT, -LIMIT);
+    for (cx, cy) in corners {
+        x0 = x0.min(cx);
+        y0 = y0.min(cy);
+        x1 = x1.max(cx);
+        y1 = y1.max(cy);
+    }
+    let i0 = x0.saturating_sub(x).div_euclid(w);
+    let i1 = x1.saturating_sub(x).div_euclid(w);
+    let j0 = y0.saturating_sub(y).div_euclid(h);
+    let j1 = y1.saturating_sub(y).div_euclid(h);
+    let (across, down) = (i1.saturating_sub(i0).saturating_add(1), j1.saturating_sub(j0).saturating_add(1));
+    if across <= 0 || down <= 0 || across > MAX_TILES || down > MAX_TILES || across.saturating_mul(down) > MAX_TILES {
+        return out;
+    }
+    // The content's map within a tile.
+    let vb = links.iter().find(|&&n| d.dom.attribute(n, b"viewBox").is_some()).copied();
+    let content = match vb {
+        Some(n) => viewport(d, n, (0, 0, w / 1024, h / 1024)),
+        None => {
+            if a(b"patternContentUnits") == Some(b"objectBoundingBox".as_slice()) {
+                Matrix { a: bw, b: 0, c: 0, d: bh, e: 0, f: 0 }
+            } else {
+                IDENTITY
+            }
+        }
+    };
+    let kids = d.dom.children(holder(d, root, g));
+    // Half a pixel (32,768 page points) in the pattern's space.
+    let det = mul(space.a, space.d).saturating_sub(mul(space.b, space.c));
+    let size = if det < 0 { 0i64.saturating_sub(det) } else { det };
+    let scale = crate::svg::isqrt(size.min(LIMIT).saturating_mul(ONE)).max(1);
+    let seam = (32768i64 * ONE / scale).min(LIMIT);
+    // Last tile first, and each tile's last child first.
+    let total = across.saturating_mul(down);
+    let mut t: i64 = total;
+    for _ in 0..MAX_TILES {
+        if t <= 0 {
+            break;
+        }
+        t -= 1;
+        let (i, j) = (i0.saturating_add(t % across), j0.saturating_add(t / across));
+        let (tx, ty) = (x.saturating_add(i.saturating_mul(w)), y.saturating_add(j.saturating_mul(h)));
+        let tile = then(space, Matrix { e: tx, f: ty, ..IDENTITY });
+        let corner = |u: i64, v: i64| map(space, u, v);
+        // Half a pixel past the tile on each side, so that neighbouring tiles' edges, each
+        // only partly covered, leave no seam between them.
+        let (l, t, r, b) = (tx.saturating_sub(seam), ty.saturating_sub(seam), tx.saturating_add(w).saturating_add(seam), ty.saturating_add(h).saturating_add(seam));
+        let edge: Vec<(i64, i64)> = [corner(l, t), corner(r, t), corner(r, b), corner(l, b)].to_vec();
+        let cut = Clip { pieces: [Piece { parts: [edge].to_vec(), even_odd: false }].to_vec() };
+        let mut inside: Vec<Clip> = clips.to_vec();
+        inside.push(outline.clone());
+        inside.push(cut);
+        let cm = then(tile, content);
+        for k in 0..kids.len() {
+            if let Some(&ch) = kids.get(kids.len() - 1 - k) {
+                out.push((ch, cm, p, owner, inside.clone(), CONTENT));
+            }
+        }
+    }
+    out
+}
+
+fn dif0(a: i64, b: i64) -> i64 {
+    a.saturating_sub(b).max(-LIMIT).min(LIMIT)
+}

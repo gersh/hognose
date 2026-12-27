@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG patterns**: a fill naming a `<pattern>` draws its content tiled over the shape and
+  clipped to it, with `patternUnits`, `patternContentUnits`, `viewBox`, `patternTransform` and
+  `href`; it used to draw nothing. `svg-patterns.html`: every box within 1 px, 100.0% of
+  Chromium's pixels.
 - **SVG `<image>`**: pictures in SVG are fetched like `<img>` pictures and drawn in their box
   by `preserveAspectRatio` (alignments, `meet`, `slice`, `none`), and hit anywhere in it.
   `svg-image.html`: every box within 1 px, 100.0% of Chromium's pixels; a new GUI case loads

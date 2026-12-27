@@ -16,6 +16,7 @@ use crate::{Doc, Span, style_of, visual_of};
 use css::cascade::Display;
 use css::syntax::Tok;
 use crate::svg_css::{Declared, declared};
+use crate::svg_pattern::{CONTENT, STROKE_ONLY, WALKED};
 
 /// One in fixed point.
 pub const ONE: i64 = 65536;
@@ -805,7 +806,7 @@ fn on_page(l: Look, scale: i64) -> Look {
 /// What an element paints with, inherited down the tree: the fill and stroke colors (none, or
 /// ARGB), the stroke's width, caps, joins and miter limit.
 #[derive(Clone, Copy, Drop)]
-struct Paint {
+pub struct Paint {
     fill: Option<u32>,
     stroke: Option<u32>,
     width: i64,
@@ -1003,6 +1004,10 @@ pub struct Drawn {
     pub clips: Vec<crate::svg_clip::Clip>,
     /// For an `<image>`, where its picture goes.
     pub image: Option<crate::svg_image::Placed>,
+    /// Whether it is hit where it is filled though no fill is drawn (a pattern draws it).
+    pub fill_hit: bool,
+    /// Whether it is a pattern's content: drawn, but not hit and without a box.
+    pub inner: bool,
 }
 
 /// How paint `color` and gradient `g` (if it is one) paint a shape with box `own`, drawn by
@@ -1049,18 +1054,18 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let c = declared(d, root);
     // Each element to draw, with its map to the page, what it paints with, and the `<use>` it
     // is drawn for, if it is.
-    let mut stack: Vec<(usize, Matrix, Paint, Option<usize>, Vec<crate::svg_clip::Clip>)> = Vec::new();
+    let mut stack: Vec<crate::svg_pattern::Entry> = Vec::new();
     let first = paint_of(d, &c, root, root, base, diag);
     let kids = d.dom.children(root);
     for k in 0..kids.len() {
         if let Some(&c) = kids.get(kids.len() - 1 - k) {
-            stack.push((c, top, first, None, Vec::new()));
+            stack.push((c, top, first, None, Vec::new(), WALKED));
         }
     }
     let mut visited: usize = 0;
     while visited < MAX_ELEMENTS {
         visited += 1;
-        let Some((n, m, p, owner, clips)) = stack.pop() else {
+        let Some((n, m, p, owner, clips, kind)) = stack.pop() else {
             break
         };
         let Some(name) = name_of(d, n) else {
@@ -1069,12 +1074,14 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         if style_of(d, n).display == Display::None {
             continue;
         }
-        let m = match d.dom.attribute(n, b"transform") {
-            Some(t) => then(m, transform(t)),
-            None => m,
+        // A shape again for its stroke has its map and paint already.
+        let again = kind == STROKE_ONLY;
+        let m = match (again, d.dom.attribute(n, b"transform")) {
+            (false, Some(t)) => then(m, transform(t)),
+            _ => m,
         };
-        let mut p = paint_of(d, &c, root, n, p, diag);
-        if let Some(v) = d.dom.attribute(n, b"mask") {
+        let mut p = if again { p } else { paint_of(d, &c, root, n, p, diag) };
+        if let (false, Some(v)) = (again, d.dom.attribute(n, b"mask")) {
             p.opacity = mul(p.opacity, crate::svg_mask::strength(d, root, v));
         }
         let name = name.as_slice();
@@ -1089,7 +1096,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             let kids = d.dom.children(n);
             for k in 0..kids.len() {
                 if let Some(&ch) = kids.get(kids.len() - 1 - k) {
-                    stack.push((ch, m, p, owner, clips.clone()));
+                    stack.push((ch, m, p, owner, clips.clone(), kind));
                 }
             }
             continue;
@@ -1102,7 +1109,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                     // What it draws isn't here (another file's, which isn't loaded): an empty
                     // box where it is, as in Chromium.
                     let at = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
-                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)), fill_shade: None, stroke_shade: None, clips: clips.clone(), image: None });
+                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)), fill_shade: None, stroke_shade: None, clips: clips.clone(), image: None, fill_hit: false, inner: kind == CONTENT });
                 }
                 if let Some((t, m)) = drawn {
                     let symbol = is_symbol(d, t);
@@ -1110,11 +1117,11 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                         let kids = d.dom.children(t);
                         for k in 0..kids.len() {
                             if let Some(&ch) = kids.get(kids.len() - 1 - k) {
-                                stack.push((ch, m, p, Some(n), clips.clone()));
+                                stack.push((ch, m, p, Some(n), clips.clone(), kind));
                             }
                         }
                     } else {
-                        stack.push((t, m, p, Some(n), clips.clone()));
+                        stack.push((t, m, p, Some(n), clips.clone(), kind));
                     }
                 }
             }
@@ -1125,7 +1132,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                 // Its box in page points, as shapes keep theirs.
                 let (ax, ay, aw, ah) = at.area;
                 let rect = (ax.saturating_mul(1024), ay.saturating_mul(1024), ax.saturating_add(aw).saturating_mul(1024), ay.saturating_add(ah).saturating_mul(1024));
-                out.push(Drawn { node: owner.unwrap_or(n), parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect, fill_shade: None, stroke_shade: None, clips, image: Some(at) });
+                out.push(Drawn { node: owner.unwrap_or(n), parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect, fill_shade: None, stroke_shade: None, clips, image: Some(at), fill_hit: false, inner: kind == CONTENT });
             }
             continue;
         }
@@ -1138,12 +1145,31 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         let det = dif(mul(m.a, m.d), mul(m.b, m.c));
         let size = if det < 0 { 0i64.saturating_sub(det) } else { det };
         let scale = isqrt(size.min(LIMIT).saturating_mul(ONE));
+        let before = clips.clone();
         let mut clips = clips;
         if let Some(k) = crate::svg_clip::clip_of(d, &c, root, n, m, Some(own)) {
             clips.push(k);
         }
-        let (fill, fill_shade) = inked(d, &c, root, fade(p.fill, p.opacity), p.fill_ref, own, m, view);
-        let (stroke, stroke_shade) = inked(d, &c, root, fade(p.stroke, p.opacity), p.stroke_ref, own, m, view);
+        let tiled = match (p.fill, p.fill_ref) {
+            (Some(_), Some(g)) if crate::svg_pattern::is_pattern(d, g) => Some(g),
+            _ => None,
+        };
+        if let (false, Some(g)) = (again, tiled) {
+            // A pattern fill: this shape again for its stroke, on top of the pattern's tiles.
+            stack.push((n, m, p, owner, before, STROKE_ONLY));
+            let outline = crate::svg_pattern::shape_clip(flatten(segs.as_slice(), m).as_slice(), p.even_odd);
+            let holder = crate::svg_pattern::holder(d, root, g);
+            let content = paint_of(d, &c, root, holder, base, diag);
+            let mut tiles = crate::svg_pattern::entries(d, root, g, own, m, view, content, owner, clips.as_slice(), &outline);
+            stack.append(&mut tiles);
+            continue;
+        }
+        let (fill, fill_shade) = if tiled.is_some() { (None, None) } else { inked(d, &c, root, fade(p.fill, p.opacity), p.fill_ref, own, m, view) };
+        let stroke_tiled = match p.stroke_ref {
+            Some(g) => crate::svg_pattern::is_pattern(d, g),
+            None => false,
+        };
+        let (stroke, stroke_shade) = if stroke_tiled { (None, None) } else { inked(d, &c, root, fade(p.stroke, p.opacity), p.stroke_ref, own, m, view) };
         out.push(Drawn {
             node: owner.unwrap_or(n),
             parts: flatten(segs.as_slice(), m),
@@ -1157,6 +1183,8 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             even_odd: p.even_odd,
             rect: mapped(m, own),
             image: None,
+            fill_hit: tiled.is_some(),
+            inner: kind == CONTENT,
         });
     }
     out
@@ -1214,6 +1242,9 @@ pub fn boxes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Span> {
         let Some(s) = drawn.get(i) else {
             continue
         };
+        if s.inner {
+            continue;
+        }
         // The shape's, then each group's around it up to the `<svg>`.
         let mut n = s.node;
         let mut steps: usize = 0;
