@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`text-align-last`**: the last line of a block, and lines ended by a `<br>`, aligned
+  with `start`, `end`, `left`, `right`, `center` or `justify`, in right-to-left blocks too;
+  inherited, and shown by the inspector. `text-align-last.html`: every box within 1 px, 100.0%
+  of Chromium's pixels.
 - **Margins around empty blocks**: an empty block with `clear` after floats that end above
   it now ends the collapsing of the margins before it, as Chromium does (the text after it was
   up to 6 px too high); a block with `height: 0` lets margins collapse through it, and an empty
