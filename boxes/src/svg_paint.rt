@@ -18,10 +18,94 @@ fn local(x: i64, y: i64, ox: i64, oy: i64) -> (i32, i32) {
     (fx as i32, fy as i32)
 }
 
-/// The coverage of contours `parts` (page points), as a mask item in `argb`: by the non-zero
-/// rule, or the even-odd one if `even_odd`.
-/// With a `shade`, the gradient is drawn through the mask in place of `argb`.
-pub fn mask(parts: &[Vec<(i64, i64)>], argb: u32, shade: Option<&raster::shade::Shading>, overlap: bool, even_odd: bool, ox: i64, oy: i64, out: &mut Vec<Item>) {
+/// A coverage mask: its top left pixel on the page (whole pixels), its width and height, and a
+/// byte a pixel, rows top to bottom.
+#[derive(Clone, Drop)]
+pub struct Cover {
+    pub x: i64,
+    pub y: i64,
+    pub w: usize,
+    pub h: usize,
+    pub cov: Vec<u8>,
+}
+
+/// Mask `m`'s coverage at page pixel `(x, y)`: none outside it.
+fn cover_at(m: &Cover, x: i64, y: i64) -> u32 {
+    let (dx, dy) = (x.saturating_sub(m.x), y.saturating_sub(m.y));
+    let (w, h) = (m.w.min(1 << 30) as i64, m.h.min(1 << 30) as i64);
+    if dx < 0 || dy < 0 || dx >= w || dy >= h {
+        return 0;
+    }
+    let i = (dy as usize).saturating_mul(m.w).saturating_add(dx as usize);
+    match m.cov.get(i) {
+        Some(&v) => v as u32,
+        None => 0,
+    }
+}
+
+/// How much of page pixel `(x, y)` clipping path `pieces` lets through, of 255: the most any of
+/// its pieces covers.
+fn through(pieces: &[Cover], x: i64, y: i64) -> u32 {
+    let mut most: u32 = 0;
+    for k in 0..pieces.len() {
+        if let Some(p) = pieces.get(k) {
+            most = most.max(cover_at(p, x, y));
+        }
+    }
+    most
+}
+
+/// The clipping paths `clips` as masks, each its pieces'.
+fn clip_covers(clips: &[crate::svg_clip::Clip], ox: i64, oy: i64) -> Vec<Vec<Cover>> {
+    let mut out: Vec<Vec<Cover>> = Vec::new();
+    for k in 0..clips.len() {
+        let Some(c) = clips.get(k) else {
+            continue
+        };
+        let mut pieces: Vec<Cover> = Vec::new();
+        for j in 0..c.pieces.len() {
+            if let Some(p) = c.pieces.get(j) {
+                if let Some(m) = cover(p.parts.as_slice(), false, p.even_odd, ox, oy) {
+                    pieces.push(m);
+                }
+            }
+        }
+        out.push(pieces);
+    }
+    out
+}
+
+/// Mask `m` where clipping masks `clips` all let it through, each pixel's coverage times theirs.
+fn clip_mask(m: Cover, clips: &[Vec<Cover>]) -> Cover {
+    if clips.len() == 0 {
+        return m;
+    }
+    let mut cov = m.cov.clone();
+    for i in 0..cov.len() {
+        let Some(&v) = m.cov.get(i) else {
+            continue
+        };
+        if v == 0 || m.w == 0 {
+            continue;
+        }
+        let x = m.x.saturating_add((i % m.w) as i64);
+        let y = m.y.saturating_add((i / m.w) as i64);
+        let mut k = v as u32;
+        for j in 0..clips.len() {
+            if let Some(c) = clips.get(j) {
+                k = k.saturating_mul(through(c.as_slice(), x, y)) / 255;
+            }
+        }
+        if let Some(slot) = cov.get_mut(i) {
+            *slot = k.min(255) as u8;
+        }
+    }
+    Cover { cov, ..m }
+}
+
+/// The coverage of contours `parts` (page points), by the non-zero rule, or the even-odd one if
+/// `even_odd`, its mask's top left pixel found from the origin `(ox, oy)` (whole pixels).
+fn cover(parts: &[Vec<(i64, i64)>], overlap: bool, even_odd: bool, ox: i64, oy: i64) -> Option<Cover> {
     let mut o = Outline { xs: Vec::new(), ys: Vec::new(), on: Vec::new(), ends: Vec::new(), pp1: 0, pp2: 0, overlap, cubic: false };
     for k in 0..parts.len() {
         let Some(pts) = parts.get(k) else {
@@ -42,17 +126,27 @@ pub fn mask(parts: &[Vec<(i64, i64)>], argb: u32, shade: Option<&raster::shade::
         o.ends.push(o.xs.len());
     }
     if o.ends.len() == 0 {
-        return;
+        return None;
     }
     let b = if even_odd { render_even_odd(&o) } else { render_outline(&o, 0) };
     if b.width == 0 || b.height == 0 {
-        return;
+        return None;
     }
-    let x = ox.saturating_add(b.left as i64);
-    let y = oy.saturating_sub(b.top as i64);
+    Some(Cover { x: ox.saturating_add(b.left as i64), y: oy.saturating_sub(b.top as i64), w: b.width, h: b.height, cov: b.coverage })
+}
+
+/// The coverage of contours `parts` (page points), as a mask item in `argb`: by the non-zero
+/// rule, or the even-odd one if `even_odd`; only where `clips` let it through.
+/// With a `shade`, the gradient is drawn through the mask in place of `argb`.
+pub fn mask(parts: &[Vec<(i64, i64)>], argb: u32, shade: Option<&raster::shade::Shading>, overlap: bool, even_odd: bool, ox: i64, oy: i64, clips: &[Vec<Cover>], out: &mut Vec<Item>) {
+    let Some(m) = cover(parts, overlap, even_odd, ox, oy) else {
+        return
+    };
+    let m = clip_mask(m, clips);
+    let (x, y) = (m.x.saturating_mul(64), m.y.saturating_mul(64));
     match shade {
-        Some(s) => out.push(Item::Shaded { x: x.saturating_mul(64), y: y.saturating_mul(64), w: b.width, h: b.height, cov: b.coverage, shade: s.clone() }),
-        None => out.push(Item::Mask { x: x.saturating_mul(64), y: y.saturating_mul(64), w: b.width, h: b.height, cov: b.coverage, argb }),
+        Some(s) => out.push(Item::Shaded { x, y, w: m.w, h: m.h, cov: m.cov, shade: s.clone() }),
+        None => out.push(Item::Mask { x, y, w: m.w, h: m.h, cov: m.cov, argb }),
     }
 }
 
@@ -329,6 +423,7 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
         if r.saturating_sub(l) / ONE > (1 << 14) || b.saturating_sub(t) / ONE > (1 << 14) {
             continue;
         }
+        let clips = clip_covers(s.clips.as_slice(), ox, oy);
         if let Some(c) = s.fill {
             if c >> 24 != 0 {
                 let mut fill: Vec<Vec<(i64, i64)>> = Vec::new();
@@ -337,7 +432,7 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
                         fill.push(part.0.clone());
                     }
                 }
-                mask(fill.as_slice(), c, s.fill_shade.as_ref(), false, s.even_odd, ox, oy, out);
+                mask(fill.as_slice(), c, s.fill_shade.as_ref(), false, s.even_odd, ox, oy, clips.as_slice(), out);
             }
         }
         if let Some(c) = s.stroke {
@@ -352,7 +447,7 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
                         lines.extend_from_slice(stroke(piece.0.as_slice(), piece.1, s.half, s.look).as_slice());
                     }
                 }
-                mask(lines.as_slice(), c, s.stroke_shade.as_ref(), true, false, ox, oy, out);
+                mask(lines.as_slice(), c, s.stroke_shade.as_ref(), true, false, ox, oy, clips.as_slice(), out);
             }
         }
     }
@@ -390,6 +485,25 @@ fn winds(parts: &[Vec<(i64, i64)>], x: i64, y: i64, even_odd: bool) -> bool {
         }
     }
     if even_odd { crossings % 2 != 0 } else { winding != 0 }
+}
+
+/// Whether page point `(x, y)` is inside each of `clips` (inside one of its pieces).
+fn inside(clips: &[crate::svg_clip::Clip], x: i64, y: i64) -> bool {
+    for k in 0..clips.len() {
+        let Some(c) = clips.get(k) else {
+            continue
+        };
+        let mut any = false;
+        for j in 0..c.pieces.len() {
+            if let Some(p) = c.pieces.get(j) {
+                any = any || winds(p.parts.as_slice(), x, y, p.even_odd);
+            }
+        }
+        if !any {
+            return false;
+        }
+    }
+    true
 }
 
 /// The shape of `<svg>` `root` (laid out in content box `area`) drawn on top at page point
@@ -435,7 +549,7 @@ pub fn hit(d: &Doc, root: usize, area: (i64, i64, i64, i64), x: i64, y: i64) -> 
                 on = winds(lines.as_slice(), x, y, false);
             }
         }
-        if on {
+        if on && inside(s.clips.as_slice(), x, y) {
             found = Some(s.node);
         }
     }

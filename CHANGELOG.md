@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG clipping paths**: `clip-path="url(#id)"` on SVG shapes, groups and `use` elements
+  draws them only inside the `<clipPath>`, with `clip-rule`, `clipPathUnits`, the clip's
+  `transform` and nested clips; hit testing follows the clip. `svg-clip.html`: every box
+  within 1 px, 100.0% of Chromium's pixels.
 - **SVG focal points**: a `<radialGradient>`'s `fx` and `fy` now move where the gradient
   starts. `svg-focal.html`: every box within 1 px, 100.0% of Chromium's pixels.
 - **SVG gradients**: a fill or stroke of `url(#id)` naming a `<linearGradient>` or

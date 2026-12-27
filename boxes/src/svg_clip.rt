@@ -1,0 +1,104 @@
+//! SVG clipping paths (`clip-path="url(#id)"` naming a `<clipPath>`, an attribute or in the
+//! SVG's CSS, on a shape or a group): the union of the `<clipPath>`'s shapes, each filled by its
+//! `clip-rule` (its own or the `<clipPath>`'s, inherited), in the user space of the element it
+//! clips (`clipPathUnits="userSpaceOnUse"`, the initial value) or of a shape's own box
+//! (`objectBoundingBox`), through the `<clipPath>`'s `transform`. A shape drawn inside several
+//! (its own and its groups') is drawn where they all are. `svg_paint` multiplies a shape's
+//! coverage by its clips'; hit testing asks that the point be inside each.
+//! Not done: a `use` inside a `<clipPath>`, a `clip-path` on a `<clipPath>` itself, a group's
+//! box for `objectBoundingBox` (a group's clip is in user space), and the page's CSS
+//! `clip-path` on SVG elements.
+
+use crate::Doc;
+use crate::svg::{Matrix, dif, flatten, shape, then, transform};
+use crate::svg_css::Declared;
+use crate::svg_mask::{by_id, target};
+
+/// The most shapes one `<clipPath>` keeps.
+const MAX_PIECES: usize = 256;
+
+/// A shape of a clipping path: its outline on the page, and whether it is filled by the
+/// even-odd rule.
+#[derive(Clone, Drop)]
+pub struct Piece {
+    pub parts: Vec<Vec<(i64, i64)>>,
+    pub even_odd: bool,
+}
+
+/// What a clipping path lets through: the union of its pieces (none: nothing).
+#[derive(Clone, Drop)]
+pub struct Clip {
+    pub pieces: Vec<Piece>,
+}
+
+fn rule(d: &Doc, c: &Declared, n: usize, was: bool) -> bool {
+    match c.get(d, n, b"clip-rule") {
+        Some(b"evenodd") => true,
+        Some(b"nonzero") => false,
+        _ => was,
+    }
+}
+
+/// The clipping path element `n`'s `clip-path` names, if it names one, inside `<svg>` `root` or
+/// else anywhere on the page; `Err` for a `url()` that names none.
+fn clip_path_of(d: &Doc, c: &Declared, root: usize, n: usize) -> Option<Result<usize, ()>> {
+    let v = c.get(d, n, b"clip-path")?;
+    let id = target(v)?;
+    let found = match by_id(d, root, id.as_slice()) {
+        Some(g) => Some(g),
+        None => by_id(d, 0, id.as_slice()),
+    };
+    match found {
+        Some(g) => match d.dom.element(g) {
+            Some(e) if e.ns == html::Ns::Svg && e.name.as_slice() == b"clipPath" => Some(Ok(g)),
+            _ => Some(Err(())),
+        },
+        None => Some(Err(())),
+    }
+}
+
+/// The clip element `n`'s `clip-path` gives it, drawn by `m`, its own box `own` (left, top,
+/// right, bottom in user space) if it is a shape; `None` if it has none (or names nothing, which
+/// Chromium ignores).
+pub fn clip_of(d: &Doc, c: &Declared, root: usize, n: usize, m: Matrix, own: Option<(i64, i64, i64, i64)>) -> Option<Clip> {
+    let g = match clip_path_of(d, c, root, n)? {
+        Ok(g) => g,
+        Err(_) => return None,
+    };
+    let mut at = m;
+    if let Some(t) = d.dom.attribute(g, b"transform") {
+        at = then(at, transform(t));
+    }
+    if d.dom.attribute(g, b"clipPathUnits") == Some(b"objectBoundingBox".as_slice()) {
+        let Some((l, t, r, b)) = own else {
+            return Some(Clip { pieces: Vec::new() })
+        };
+        at = then(at, Matrix { a: dif(r, l), b: 0, c: 0, d: dif(b, t), e: l, f: t });
+    }
+    let base = rule(d, c, g, false);
+    let mut pieces: Vec<Piece> = Vec::new();
+    for &k in d.dom.children(g) {
+        if pieces.len() >= MAX_PIECES {
+            break;
+        }
+        let Some(e) = d.dom.element(k) else {
+            continue
+        };
+        if e.ns != html::Ns::Svg || crate::style_of(d, k).display == css::cascade::Display::None {
+            continue;
+        }
+        let Some(segs) = shape(d, k, e.name.as_slice()) else {
+            continue
+        };
+        let mk = match d.dom.attribute(k, b"transform") {
+            Some(t) => then(at, transform(t)),
+            None => at,
+        };
+        let mut parts: Vec<Vec<(i64, i64)>> = Vec::new();
+        for p in flatten(segs.as_slice(), mk).as_slice() {
+            parts.push(p.0.clone());
+        }
+        pieces.push(Piece { parts, even_odd: rule(d, c, k, base) });
+    }
+    Some(Clip { pieces })
+}

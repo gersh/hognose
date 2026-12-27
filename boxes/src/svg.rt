@@ -7,9 +7,9 @@
 //!
 //! Numbers are fixed point with 16 fractional bits, page coordinates in 1/65536 pixels. Curves
 //! are cut into 16 lines each; arcs are made cubics first (`svg_arc`). Not done:
-//! `clip-rule`, and a `fill-rule` from the page's CSS outside the SVG; patterns (a `url(...)` naming one draws nothing; gradients are `svg_grad`'s);
+//! a `fill-rule` from the page's CSS outside the SVG; patterns (a `url(...)` naming one draws nothing; gradients are `svg_grad`'s);
 //! percentages in dash lengths, and caps on dashes of no length;
-//! `text`, `image` and a `use` of another file; masks are one strength each (`svg_mask`). The paint properties are read from the attributes and from CSS
+//! `text`, `image` and a `use` of another file; masks are one strength each (`svg_mask`); clipping paths are `svg_clip`'s. The paint properties are read from the attributes and from CSS
 //! inside the `<svg>` (`svg_css`).
 
 use crate::{Doc, Span, style_of, visual_of};
@@ -429,7 +429,7 @@ fn points(s: &[u8], closed: bool) -> Vec<Seg> {
 
 /// The outline of shape element `n` named `name`, in its own coordinates; None if it isn't a
 /// shape or has nothing to draw.
-fn shape(d: &Doc, n: usize, name: &[u8]) -> Option<Vec<Seg>> {
+pub fn shape(d: &Doc, n: usize, name: &[u8]) -> Option<Vec<Seg>> {
     let segs = if name == b"path" {
         path(d.dom.attribute(n, b"d")?)
     } else if name == b"rect" {
@@ -1039,6 +1039,8 @@ pub struct Drawn {
     /// The gradients its fill and stroke are drawn with, if they are.
     pub fill_shade: Option<raster::shade::Shading>,
     pub stroke_shade: Option<raster::shade::Shading>,
+    /// The clipping paths it is drawn inside (`svg_clip`): its own and its groups'.
+    pub clips: Vec<crate::svg_clip::Clip>,
 }
 
 /// How paint `color` and gradient `g` (if it is one) paint a shape with box `own`, drawn by
@@ -1084,18 +1086,18 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let c = declared(d, root);
     // Each element to draw, with its map to the page, what it paints with, and the `<use>` it
     // is drawn for, if it is.
-    let mut stack: Vec<(usize, Matrix, Paint, Option<usize>)> = Vec::new();
+    let mut stack: Vec<(usize, Matrix, Paint, Option<usize>, Vec<crate::svg_clip::Clip>)> = Vec::new();
     let first = paint_of(d, &c, root, root, base);
     let kids = d.dom.children(root);
     for k in 0..kids.len() {
         if let Some(&c) = kids.get(kids.len() - 1 - k) {
-            stack.push((c, top, first, None));
+            stack.push((c, top, first, None, Vec::new()));
         }
     }
     let mut visited: usize = 0;
     while visited < MAX_ELEMENTS {
         visited += 1;
-        let Some((n, m, p, owner)) = stack.pop() else {
+        let Some((n, m, p, owner, clips)) = stack.pop() else {
             break
         };
         let Some(name) = name_of(d, n) else {
@@ -1113,11 +1115,18 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             p.opacity = mul(p.opacity, crate::svg_mask::strength(d, root, v));
         }
         let name = name.as_slice();
+        // A group's clip (and a `use`'s) is in its user space; a shape's, below, may be in its box.
+        let mut clips = clips;
+        if name == b"g" || name == b"a" || name == b"svg" || name == b"switch" || name == b"use" {
+            if let Some(k) = crate::svg_clip::clip_of(d, &c, root, n, m, None) {
+                clips.push(k);
+            }
+        }
         if name == b"g" || name == b"a" || name == b"svg" || name == b"switch" {
             let kids = d.dom.children(n);
             for k in 0..kids.len() {
-                if let Some(&c) = kids.get(kids.len() - 1 - k) {
-                    stack.push((c, m, p, owner));
+                if let Some(&ch) = kids.get(kids.len() - 1 - k) {
+                    stack.push((ch, m, p, owner, clips.clone()));
                 }
             }
             continue;
@@ -1130,19 +1139,19 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                     // What it draws isn't here (another file's, which isn't loaded): an empty
                     // box where it is, as in Chromium.
                     let at = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
-                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)), fill_shade: None, stroke_shade: None });
+                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)), fill_shade: None, stroke_shade: None, clips: clips.clone() });
                 }
                 if let Some((t, m)) = drawn {
                     let symbol = is_symbol(d, t);
                     if symbol {
                         let kids = d.dom.children(t);
                         for k in 0..kids.len() {
-                            if let Some(&c) = kids.get(kids.len() - 1 - k) {
-                                stack.push((c, m, p, Some(n)));
+                            if let Some(&ch) = kids.get(kids.len() - 1 - k) {
+                                stack.push((ch, m, p, Some(n), clips.clone()));
                             }
                         }
                     } else {
-                        stack.push((t, m, p, Some(n)));
+                        stack.push((t, m, p, Some(n), clips.clone()));
                     }
                 }
             }
@@ -1157,6 +1166,10 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         let det = dif(mul(m.a, m.d), mul(m.b, m.c));
         let size = if det < 0 { 0i64.saturating_sub(det) } else { det };
         let scale = isqrt(size.min(LIMIT).saturating_mul(ONE));
+        let mut clips = clips;
+        if let Some(k) = crate::svg_clip::clip_of(d, &c, root, n, m, Some(own)) {
+            clips.push(k);
+        }
         let (fill, fill_shade) = inked(d, &c, root, fade(p.fill, p.opacity), p.fill_ref, own, m, view);
         let (stroke, stroke_shade) = inked(d, &c, root, fade(p.stroke, p.opacity), p.stroke_ref, own, m, view);
         out.push(Drawn {
@@ -1166,6 +1179,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             stroke,
             fill_shade,
             stroke_shade,
+            clips,
             half: mul(p.width, scale) / 2,
             look: on_page(p.look, scale),
             even_odd: p.even_odd,
