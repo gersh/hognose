@@ -23,7 +23,9 @@ control with the keyboard.
 - The box model: margins (with `auto` centering), borders, padding, `width`/`height` and
   `min-`/`max-`, `box-sizing`, percentages.
 - Block formatting with margin collapsing: siblings, parent and first or last child, empty
-  blocks that margins collapse through, negative margins; the root's margins don't collapse.
+  blocks that margins collapse through (with no height or a zero one, nested too, each placed
+  where it would be with a bottom border, below its children's margins), negative margins;
+  the root's margins don't collapse.
 - Inline formatting: white space collapsing and `white-space` (`pre`, `nowrap`, `pre-wrap`,
   `pre-line`), greedy line breaking at spaces, `<wbr>` (even between `nowrap` runs; it has no
   box, `wbr.rt`) and `<br>` (with `text-wrap: balance`, as
@@ -117,6 +119,12 @@ control with the keyboard.
   Floats inside blocks that don't hold them (however deep, in the same formatting context) are
   cleared and avoided by the boxes after those blocks, so a clearfix (`::after { clear: both;
   content: ""; display: table }`) encloses floats nested in its element's children.
+  An empty block with `clear` that applies to a float in its formatting context, even one that
+  ends above it, ends the collapsing of the margins before it, as Chromium settles them: the
+  margins after it start again from its own (`clear-empty.html` has the cases, fitted to
+  Chromium's results: a second such block right after one collapses through when the floats
+  came out of a first child joined with the parent's top margin, and a last such child keeps its
+  bottom margin inside its parent).
 - Flexbox: `display: flex` (and `-webkit-box`), `flex-direction` (row, column, reversed rows),
   `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
   automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
@@ -368,7 +376,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 1,019,673 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 1,085,266 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -502,11 +510,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 127 hand-written pages (block margins (collapsing through empty boxes too) and formatting contexts, inline formatting, lists,
+  - 148 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 254/254 page layouts, 8,166/8,166 elements;
+    800 and 360 px wide: 296/296 page layouts, 9,650/9,650 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

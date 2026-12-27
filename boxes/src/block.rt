@@ -989,6 +989,23 @@ fn combine(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
     (a.0.max(b.0), a.1.min(b.1))
 }
 
+/// The margins that would join box `c`'s top one if it had a bottom border, when its margins
+/// collapse through it: its own and those of its children, which also collapse through.
+fn upper(boxes: &[Box], c: usize) -> (i64, i64) {
+    let Some(b) = get(boxes, c) else {
+        return (0, 0)
+    };
+    let mut m = pair(b.margin[0]);
+    for &k in b.children.as_slice() {
+        if let Some(x) = get(boxes, k) {
+            if x.through {
+                m = combine(m, x.top);
+            }
+        }
+    }
+    m
+}
+
 fn pair(m: i64) -> (i64, i64) {
     (m.max(0), m.min(0))
 }
@@ -1085,6 +1102,11 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
     }
     let mut pending: (i64, i64) = (0, 0);
     let mut seen = false;
+    // Whether the last box placed was an empty one that settled the margins (below), and
+    // how many floats there were once some came out of a first box with content whose top
+    // margin joined this one's.
+    let mut settled = false;
+    let mut joined: Option<usize> = None;
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;
     // The floats outside it in its formatting context, then its own.
@@ -1215,6 +1237,7 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         if (clear != visual::Clear::None || avoid > i64::MIN) && ex.len() > 0 && below > pos {
             y = below;
             boxes[c].y = y;
+            settled = false;
             if first.is_none() {
                 first = fb.map(|v| clamp(v.saturating_add(y)));
             }
@@ -1236,37 +1259,55 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
             } else {
                 // Its border edge is where it would be with a bottom border (CSS 2.1 § 8.3.1):
                 // after the margins before it and its own top margin, not its bottom one.
-                let own = pair(boxes[c].margin[0]);
+                let own = upper(boxes.as_slice(), c);
                 boxes[c].y = clamp(y.saturating_add(sum(combine(pending, own))));
-                pending = combine(pending, top);
+                if clear != visual::Clear::None && below > i64::MIN && (!settled || joined != Some(ex.len())) {
+                    // One that clears floats here (above it or not) ends the margins before it
+                    // there, as Chromium settles them: those after it collapse with its own,
+                    // from its border edge less its top margin. An empty one right after it
+                    // does the same, unless the floats are those that came out of a first child
+                    // whose top margin joined this box's: then it collapses through as usual.
+                    y = sub(boxes[c].y, sum(own));
+                    pending = top;
+                    settled = true;
+                } else {
+                    pending = combine(pending, top);
+                }
             }
             let (cx, cy) = (boxes[c].x, boxes[c].y);
             escaping(d, boxes.as_slice(), c, cx, cy, &mut ex);
             continue;
         }
-        if !seen && open_top {
+        let joins = !seen && open_top;
+        if joins {
             own_top = combine(own_top, combine(pending, top));
         } else {
             y = clamp(y.saturating_add(sum(combine(pending, top))));
         }
         boxes[c].y = y;
+        settled = false;
         if first.is_none() {
             first = fb.map(|v| clamp(v.saturating_add(y)));
         }
         if let Some(v) = lb {
             last = Some(clamp(v.saturating_add(y)));
         }
+        let before = ex.len();
         if !holds(d, boxes.as_slice(), c) {
             let cx = boxes[c].x;
             escaping(d, boxes.as_slice(), c, cx, y, &mut ex);
+        }
+        if joins && ex.len() > before {
+            joined = Some(ex.len());
         }
         y = clamp(y.saturating_add(h));
         pending = bottom;
         seen = true;
     }
     let mut height = sub(y, content_top);
-    if !(open_bottom && seen) {
-        if !(open_top && !seen) {
+    // The bottom margin of a last child that settled the margins stays inside this box.
+    if settled || !(open_bottom && seen) {
+        if settled || !(open_top && !seen) {
             height = clamp(height.saturating_add(sum(pending)));
             pending = (0, 0);
         }
@@ -1280,10 +1321,14 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
     if i >= boxes.len() {
         return height;
     }
+    let zero = collapses(d, boxes.as_slice(), i) && boxes[i].border[2] == 0 && boxes[i].padding[2] == 0
+        && boxes[i].fixed_height == Some(0);
     let b = &mut boxes[i];
     b.top = own_top;
     b.bottom = combine(own_bottom, pending);
-    b.through = open_top && open_bottom && !seen && height == 0;
+    // Its margins collapse through it if it is empty and has no height or a zero one (CSS 2.1
+    // § 8.3.1), though only one with no height joins its bottom margin with a last child's.
+    b.through = open_top && (open_bottom || zero) && !seen && height == 0;
     if b.through {
         b.top = combine(b.top, b.bottom);
         b.bottom = b.top;
@@ -1308,8 +1353,9 @@ fn ifc_height(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, oute
     let b = &mut boxes[i];
     b.top = pair(b.margin[0]);
     b.bottom = pair(b.margin[2]);
+    // One with no height or a zero one (CSS 2.1 § 8.3.1).
     b.through = (k == Kind::Block || k == Kind::Anonymous) && h == 0 && b.vertical_extra() == 0
-        && b.fixed_height.is_none();
+        && b.fixed_height.unwrap_or(0) == 0;
     if b.through {
         b.top = combine(b.top, b.bottom);
         b.bottom = b.top;

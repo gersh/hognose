@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Margins around empty blocks**: an empty block with `clear` after floats that end above
+  it now ends the collapsing of the margins before it, as Chromium does (the text after it was
+  up to 6 px too high); a block with `height: 0` lets margins collapse through it, and an empty
+  block holding empty ones sits below their margins too (CSS 2.1 §8.3.1). `clear-empty.html`
+  and `empty-through.html`: every box within 1 px, 100.0% of Chromium's pixels.
 - **WOFF2 web fonts**: `@font-face` fonts in WOFF2, the format nearly every site serves, are
   read: `font::woff2` decompresses the tables and rebuilds the transformed `glyf`, `loca` and
   `hmtx`. `webfonts-woff2.html` has every box within 1 px of Chromium's and 100% of its pixels
