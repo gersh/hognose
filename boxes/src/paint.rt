@@ -591,7 +591,9 @@ fn intersect(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> (i64, i64, i64
 /// What box `b` draws itself, before its children: its background and borders, then (inside
 /// its clip, if its `overflow` clips, which is left open for its children) an image, a form
 /// control, its lines. Returns whether it opened a clip.
-fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, adv: &mut Advances) -> bool {
+/// Box `i`'s own items: its background, borders and replaced content, and with `text` its
+/// lines' inline content. Whether it opened a clip.
+fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, adv: &mut Advances, text: bool) -> bool {
     let Some(b) = get(l.boxes.as_slice(), i) else {
         return false
     };
@@ -659,8 +661,36 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
             out.push(Item::Unclip);
         }
     }
-    inline_content(d, l, out, i, adv);
+    if text {
+        inline_content(d, l, out, i, adv);
+    }
     clipped
+}
+
+/// A box whose inline content is drawn later, after the floats (CSS 2.1 §E.2: step 7 after
+/// step 5), and the boxes whose clips were open around it.
+#[derive(Clone, Drop)]
+struct Later {
+    i: usize,
+    clips: Vec<usize>,
+}
+
+/// The inline content of `later`, each inside the clips that were open around it.
+fn draw_later(d: &Doc, l: &Layout, out: &mut Vec<Item>, later: &[Later], adv: &mut Advances) {
+    for t in later {
+        let mut opened: usize = 0;
+        for &c in t.clips.as_slice() {
+            if let Some(b) = get(l.boxes.as_slice(), c) {
+                let (x, y, w, h) = padding_area(b);
+                out.push(Item::Clip { x, y, w, h });
+                opened = opened.saturating_add(1);
+            }
+        }
+        inline_content(d, l, out, t.i, adv);
+        for _ in 0..opened {
+            out.push(Item::Unclip);
+        }
+    }
 }
 
 /// Whether `node` is a video or audio player with controls: it is drawn as Chromium's player
@@ -688,9 +718,11 @@ fn media_controls(d: &Doc, b: &crate::Box, out: &mut Vec<Item>) {
 
 /// The items of box `start` and the boxes in it, in tree order; with `deferring`, the
 /// positioned boxes in it are left out and added to `defer`, to be drawn after.
-fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, adv: &mut Advances, defer: &mut Vec<usize>, deferring: bool, floats: &mut Vec<usize>) {
+fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, adv: &mut Advances, defer: &mut Vec<usize>, deferring: bool, floats: &mut Vec<Later>, later: &mut Vec<Later>, base: &[usize]) {
     // Boxes to visit, and (as `true`) where a box's clip ends.
     let mut stack: Vec<(usize, bool)> = Vec::new();
+    // The boxes whose clips are open (`base` around `start`).
+    let mut clips: Vec<usize> = base.to_vec();
     stack.push((start, false));
     let mut budget = l.boxes.len().saturating_mul(2).saturating_add(2);
     while budget > 0 {
@@ -700,6 +732,7 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
         };
         if close {
             out.push(Item::Unclip);
+            clips.pop();
             continue;
         }
         let Some(b) = get(l.boxes.as_slice(), i) else {
@@ -717,12 +750,15 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
         }
         // A float is drawn after the boxes in flow around it (CSS 2.1 §E.2, step 5).
         if deferring && i != start && b.float != visual::Float::None {
-            floats.push(i);
+            floats.push(Later { i, clips: clips.clone() });
             continue;
         }
-        if own_items(d, l, out, i, root, adv) {
+        // Its inline content is drawn after the floats, inside the same clips.
+        if own_items(d, l, out, i, root, adv, false) {
             stack.push((i, true));
+            clips.push(i);
         }
+        later.push(Later { i, clips: clips.clone() });
         let mut k = b.children.len();
         while k > 0 {
             k -= 1;
@@ -734,33 +770,64 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
 }
 
 /// `subtree`, then the floats in it in tree order, each with what is in it and then the floats
-/// in it.
+/// in it, then the inline content of the boxes in flow (CSS 2.1 §E.2: floats in step 5, inline
+/// content in step 7, so text is drawn over a float that covers it). A float is drawn whole:
+/// its boxes, its floats, then its own inline content.
 fn floated(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, adv: &mut Advances, defer: &mut Vec<usize>) {
-    let mut floats: Vec<usize> = Vec::new();
-    subtree(d, l, out, start, root, adv, defer, true, &mut floats);
+    let mut first: Vec<Later> = Vec::new();
+    let mut texts: Vec<Later> = Vec::new();
+    subtree(d, l, out, start, root, adv, defer, true, &mut first, &mut texts, &[]);
+    // The inline content set aside, a group for each box drawn; and what is left to draw: a
+    // float (with the clips open around it) or a group of inline content (by its number).
+    let mut groups: Vec<Vec<Later>> = Vec::new();
+    groups.push(texts);
+    let mut queue: Vec<(bool, Later)> = Vec::new();
+    for f in first.as_slice() {
+        queue.push((false, f.clone()));
+    }
+    queue.push((true, Later { i: 0, clips: Vec::new() }));
     let mut k: usize = 0;
-    for _ in 0..l.boxes.len() {
-        if k >= floats.len() {
-            break;
-        }
-        let f = floats[k];
+    for _ in 0..l.boxes.len().saturating_mul(2).saturating_add(2) {
+        let Some((text, f)) = queue.get(k).cloned() else {
+            break
+        };
         k += 1;
-        let mut inner: Vec<usize> = Vec::new();
-        subtree(d, l, out, f, root, adv, defer, true, &mut inner);
-        if inner.len() > 0 {
-            // A float is drawn whole, with its own floats, before the next one.
-            let mut next: Vec<usize> = Vec::new();
-            for m in 0..floats.len() {
-                if m == k {
-                    next.extend_from_slice(inner.as_slice());
-                }
-                next.push(floats[m]);
+        if text {
+            if let Some(g) = groups.get(f.i) {
+                let g = g.clone();
+                draw_later(d, l, out, g.as_slice(), adv);
             }
-            if k >= floats.len() {
-                next.extend_from_slice(inner.as_slice());
-            }
-            floats = next;
+            continue;
         }
+        // The float inside the clips that were open around it.
+        let mut opened: usize = 0;
+        for &c in f.clips.as_slice() {
+            if let Some(b) = get(l.boxes.as_slice(), c) {
+                let (x, y, w, h) = padding_area(b);
+                out.push(Item::Clip { x, y, w, h });
+                opened = opened.saturating_add(1);
+            }
+        }
+        let mut inner: Vec<Later> = Vec::new();
+        let mut own: Vec<Later> = Vec::new();
+        subtree(d, l, out, f.i, root, adv, defer, true, &mut inner, &mut own, f.clips.as_slice());
+        for _ in 0..opened {
+            out.push(Item::Unclip);
+        }
+        // Next: its floats, then its inline content, then the rest.
+        let mut next: Vec<(bool, Later)> = Vec::new();
+        for m in 0..k.min(queue.len()) {
+            next.push(queue[m].clone());
+        }
+        for g in inner.as_slice() {
+            next.push((false, g.clone()));
+        }
+        next.push((true, Later { i: groups.len(), clips: Vec::new() }));
+        groups.push(own);
+        for m in k..queue.len() {
+            next.push(queue[m].clone());
+        }
+        queue = next;
     }
 }
 

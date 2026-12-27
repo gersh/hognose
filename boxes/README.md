@@ -190,9 +190,12 @@ control with the keyboard.
   agree with Chromium, from 90.7% unturned); the rectangles `boxdump` reports and the inspector
   shows are the turned ones' bounds, as `getBoundingClientRect` gives them (`turned::rect`). The hand page `rotate.html` is 99.7% of Chromium's
   pixels; the rest is anti-aliasing at the turned edges, which Chromium blends.
-- Painting order: floats after the boxes in flow around them, each with what is in it and
-  then the floats in it (`float-paint.html`; the boxes in flow are drawn whole, so a line's
-  text that a float covers is under it, where Chromium draws text over floats); positioned
+- Painting order: the boxes in flow (backgrounds, borders, replaced content), then the floats
+  around them, each drawn whole (its boxes, its floats, then its text), then the inline
+  content of the boxes in flow, so text a float covers is drawn over it, as Chromium draws it
+  (CSS 2.1 §E.2, steps 4, 5 and 7); floats and the text set aside are drawn inside the clips
+  that were open around them (`float-paint.html`, `float-over-text.html`: 99.9% of pixels, the rest where a clip cuts through a line of text;
+  an inline-block in a line is still drawn with the boxes in flow, before the floats); positioned
   boxes after the flow, sorted by `z-index` (stable, tree order for
   ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
   partial opacity keeps its positioned descendants to itself, drawn after it; one with
@@ -359,7 +362,7 @@ Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brack
 `align-content` on a grid, column subgrids and baselines shared across a row; opacity on inline elements, anti-aliased turned edges, a `matrix`'s rotation, skewing, glyphs stretched by a scaling that differs across and down, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `align-content` in a column flex container and
-`wrap-reverse` (as `wrap`), inline content drawn over floats, a float's
+`wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
 block do go beside them), writing modes, `text-indent`,
 justification, hyphenation, row spans, fixed table layout, a closed
