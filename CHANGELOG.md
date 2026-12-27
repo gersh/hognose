@@ -10,6 +10,9 @@ new; the README has what is verified and how it is tested.
   `hmtx`. `webfonts-woff2.html` has every box within 1 px of Chromium's and 100% of its pixels
   as Chromium paints them; WOFF2 copies of 40 installed fonts give the same metrics and glyph
   bitmaps as the originals.
+- **`text-align: justify`**: lines spread to both edges, all but the last and those ended by a
+  `<br>`; the inspector shows `justify`. `justify.html`: every box within 1 px, 100.0% of
+  Chromium's pixels.
 - **`text-indent`**: lengths, percentages and `calc()`, negative for hanging indents,
   inherited, at the right in right-to-left blocks. `text-indent.html`: every box within 1 px,
   100.0% of Chromium's pixels.

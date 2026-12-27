@@ -49,6 +49,10 @@ control with the keyboard.
   its items inline (the old flexbox).
 - A `<button>`'s content is centred vertically when the button is taller than it (`button.rt`),
   as Chromium's button layout does; an absolutely positioned child isn't moved with it.
+- `text-align: justify`: the shown spaces of each line but the block's last, and but one a
+  `<br>` ends, share the room left, evenly to 1/64 pixel, so the line reaches both edges; the
+  other lines are at the start (the right in a right-to-left block) (`justify.html`: 100.0% of
+  Chromium's pixels)
 - `text-indent`: a block's first line starts in by it (a length, a percentage of the block's
   content width, or a `calc()` of both; negative for a hanging indent), at the right in a
   right-to-left block; inherited, so a child block's first line is indented too, and an
@@ -372,7 +376,7 @@ scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
 block do go beside them), writing modes, `text-indent`'s `hanging` and `each-line`,
-justification, hyphenation, row spans, fixed table layout, a closed
+`text-align-last` and justification by letters (for scripts without spaces), hyphenation, row spans, fixed table layout, a closed
 `<details>`'s hidden content, multi-column layout (a container with `column-count` or
 `column-width` is a new formatting context, as it should be, but its content stays in one
 column), (Chromium still lays it out, invisibly, so its elements have
