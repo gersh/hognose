@@ -85,7 +85,7 @@ fn space(c: u8) -> bool {
 }
 
 /// Where the next token after `i` starts: past spaces and at most one comma.
-fn skip(s: &[u8], i: usize) -> usize {
+pub fn skip(s: &[u8], i: usize) -> usize {
     let mut j = i;
     let mut comma = false;
     while j < s.len() {
@@ -789,50 +789,6 @@ pub struct Look {
 /// The most lengths a dash pattern keeps.
 pub const DASHES: usize = 8;
 
-/// The lengths of `stroke-dasharray` value `v`, with their count: an odd list twice over, and
-/// none (a solid stroke) for `none`, an invalid list or one adding up to zero.
-fn dash_list(v: &[u8]) -> ([i64; DASHES], usize) {
-    let mut out = [0i64; DASHES];
-    let mut n: usize = 0;
-    let mut total: i64 = 0;
-    let mut i: usize = 0;
-    for _ in 0..DASHES {
-        let Some((x, j)) = number(v, i) else {
-            break
-        };
-        if x < 0 || v.get(j) == Some(&b'%') {
-            return ([0; DASHES], 0);
-        }
-        if let Some(slot) = out.get_mut(n) {
-            *slot = x.min(LIMIT);
-            n += 1;
-        }
-        total = total.saturating_add(x);
-        i = j;
-    }
-    // Anything left but separators makes the list invalid.
-    if n == 0 || total <= 0 || skip(v, i) < v.len() {
-        return ([0; DASHES], 0);
-    }
-    if n % 2 == 1 {
-        let m = n;
-        for k in 0..m {
-            let v = match out.get(k) {
-                Some(&v) => v,
-                None => 0,
-            };
-            if let Some(slot) = out.get_mut(n) {
-                *slot = v;
-                n += 1;
-            }
-        }
-        if n % 2 == 1 {
-            // Too long to give twice within the pattern kept: solid.
-            return ([0; DASHES], 0);
-        }
-    }
-    (out, n)
-}
 
 /// Look `l` with its dash lengths and offset scaled by `scale` onto the page.
 fn on_page(l: Look, scale: i64) -> Look {
@@ -943,9 +899,11 @@ fn page_paint(v: i64) -> Option<u32> {
 }
 
 /// `p` with element `n`'s own paint properties.
-fn paint_of(d: &Doc, c: &Declared, root: usize, n: usize, p: Paint) -> Paint {
+fn paint_of(d: &Doc, c: &Declared, root: usize, n: usize, p: Paint, diag: i64) -> Paint {
     let mut q = p;
     let page = visual_of(d, n).paint;
+    // The font size, from 1/64 px to user units' fixed point.
+    let of = crate::svg_len::Basis { diag, em: visual_of(d, n).font_size.max(0).min(1 << 30).saturating_mul(1024) };
     if !c.has(n, b"fill") && page[0] != visual::NOT_SET {
         q.fill_ref = crate::svg_grad::page_gradient(d, root, page[0]);
         q.fill = if q.fill_ref.is_some() { Some(0xff000000) } else { page_paint(page[0]) };
@@ -961,7 +919,7 @@ fn paint_of(d: &Doc, c: &Declared, root: usize, n: usize, p: Paint) -> Paint {
     if !c.has(n, b"stroke-width") && page[2] != visual::NOT_SET {
         q.width = page[2].max(0).min(LIMIT);
     } else if let Some(v) = c.get(d, n, b"stroke-width") {
-        if let Some((w, _)) = number(v, 0) {
+        if let Some(w) = crate::svg_len::only(v, of) {
             if w >= 0 {
                 q.width = w;
             }
@@ -984,15 +942,13 @@ fn paint_of(d: &Doc, c: &Declared, root: usize, n: usize, p: Paint) -> Paint {
         }
     }
     if let Some(v) = c.get(d, n, b"stroke-dasharray") {
-        let (list, count) = dash_list(v);
+        let (list, count) = crate::svg_len::dash_list(v, of);
         q.look.dashes = list;
         q.look.dash_count = count;
     }
     if let Some(v) = c.get(d, n, b"stroke-dashoffset") {
-        if let Some((o, j)) = number(v, 0) {
-            if v.get(j) != Some(&b'%') {
-                q.look.dash_offset = o;
-            }
+        if let Some(o) = crate::svg_len::only(v, of) {
+            q.look.dash_offset = o;
         }
     }
     if let Some(v) = c.get(d, n, b"stroke-miterlimit") {
@@ -1087,11 +1043,12 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE, dashes: [0; DASHES], dash_count: 0, dash_offset: 0 }, opacity: ONE, even_odd: false, fill_ref: None, stroke_ref: None };
     let top = viewport(d, root, area);
     let view = view_of(d, root, area);
+    let diag = crate::svg_len::diagonal(view);
     let c = declared(d, root);
     // Each element to draw, with its map to the page, what it paints with, and the `<use>` it
     // is drawn for, if it is.
     let mut stack: Vec<(usize, Matrix, Paint, Option<usize>, Vec<crate::svg_clip::Clip>)> = Vec::new();
-    let first = paint_of(d, &c, root, root, base);
+    let first = paint_of(d, &c, root, root, base, diag);
     let kids = d.dom.children(root);
     for k in 0..kids.len() {
         if let Some(&c) = kids.get(kids.len() - 1 - k) {
@@ -1114,7 +1071,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             Some(t) => then(m, transform(t)),
             None => m,
         };
-        let mut p = paint_of(d, &c, root, n, p);
+        let mut p = paint_of(d, &c, root, n, p, diag);
         if let Some(v) = d.dom.attribute(n, b"mask") {
             p.opacity = mul(p.opacity, crate::svg_mask::strength(d, root, v));
         }

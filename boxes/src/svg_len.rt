@@ -1,0 +1,106 @@
+//! SVG stroke lengths: `stroke-width`, `stroke-dasharray` and `stroke-dashoffset` values, with
+//! units and percentages (of the viewport's normalized diagonal).
+
+use crate::svg::{DASHES, ONE, isqrt, mul, number, skip};
+
+const LIMIT: i64 = 1 << 40;
+
+/// The normalized diagonal of a viewport `view` wide and high (user units, fixed point):
+/// √((w² + h²) / 2), what a percentage of a stroke length is of.
+pub fn diagonal(view: (i64, i64)) -> i64 {
+    let (w, h) = (view.0.max(0).min(LIMIT), view.1.max(0).min(LIMIT));
+    isqrt(mul(w, w).saturating_add(mul(h, h)).max(0).min(1 << 40) / 2).saturating_mul(256)
+}
+
+/// What a stroke length's percentages and font-relative units are of: the viewport's normalized
+/// diagonal and the element's font size, both in user units (fixed point).
+#[derive(Clone, Copy)]
+pub struct Basis {
+    pub diag: i64,
+    pub em: i64,
+}
+
+/// The length at `v[i..]` in user units (fixed point) and where it ends: a number, with a
+/// percentage, `em`, or an absolute unit; `None` for anything else.
+pub fn length(v: &[u8], i: usize, of: Basis) -> Option<(i64, usize)> {
+    let diag = of.diag;
+    let (x, j) = number(v, i)?;
+    let x = x.max(-LIMIT).min(LIMIT);
+    if v.get(j) == Some(&b'%') {
+        return Some((mul(x, diag.max(0).min(LIMIT)) / 100, j.saturating_add(1)));
+    }
+    let rest = match v.get(j..) {
+        Some(r) => r,
+        None => &[],
+    };
+    // Each absolute unit in pixels, fixed point.
+    let units: [(&[u8], i64); 6] = [(b"px", ONE), (b"in", 96 * ONE), (b"cm", 2477166), (b"mm", 247716), (b"pt", 87381), (b"pc", 16 * ONE)];
+    if rest.len() >= 2 && rest[0].to_ascii_lowercase() == b'e' && rest[1].to_ascii_lowercase() == b'm' {
+        return Some((mul(x, of.em.max(0).min(LIMIT)).max(-LIMIT).min(LIMIT), j.saturating_add(2)));
+    }
+    for (name, size) in units {
+        if rest.len() >= 2 && name.len() == 2 && rest[0].to_ascii_lowercase() == name[0] && rest[1].to_ascii_lowercase() == name[1] {
+            return Some((mul(x, size).max(-LIMIT).min(LIMIT), j.saturating_add(2)));
+        }
+    }
+    if let Some(&c) = rest.first() {
+        if c.is_ascii_alphabetic() {
+            return None;
+        }
+    }
+    Some((x, j))
+}
+
+/// The one length that is all of `v` (after spaces), if it is one.
+pub fn only(v: &[u8], of: Basis) -> Option<i64> {
+    let (x, j) = length(v, 0, of)?;
+    if skip(v, j) < v.len() {
+        return None;
+    }
+    Some(x)
+}
+
+/// The lengths of `stroke-dasharray` value `v`, with their count: an odd list twice over, and
+/// none (a solid stroke) for `none`, an invalid list or one adding up to zero.
+pub fn dash_list(v: &[u8], of: Basis) -> ([i64; DASHES], usize) {
+    let mut out = [0i64; DASHES];
+    let mut n: usize = 0;
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    for _ in 0..DASHES {
+        let Some((x, j)) = length(v, i, of) else {
+            break
+        };
+        if x < 0 {
+            return ([0; DASHES], 0);
+        }
+        if let Some(slot) = out.get_mut(n) {
+            *slot = x.min(LIMIT);
+            n += 1;
+        }
+        total = total.saturating_add(x);
+        i = j;
+    }
+    // Anything left but separators makes the list invalid.
+    if n == 0 || total <= 0 || skip(v, i) < v.len() {
+        return ([0; DASHES], 0);
+    }
+    if n % 2 == 1 {
+        let m = n;
+        for k in 0..m {
+            let x = match out.get(k) {
+                Some(&x) => x,
+                None => 0,
+            };
+            if let Some(slot) = out.get_mut(n) {
+                *slot = x;
+                n += 1;
+            }
+        }
+        if n % 2 == 1 {
+            // Too long to give twice within the pattern kept: solid.
+            return ([0; DASHES], 0);
+        }
+    }
+    (out, n)
+}

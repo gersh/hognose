@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG stroke lengths**: `stroke-width`, `stroke-dasharray` and `stroke-dashoffset` take
+  percentages (of the viewport's normalized diagonal), `em` and absolute units; a percentage
+  width used to be read as user units, and a list with units was solid. Dashes of no length
+  are drawn as dots with round or square caps, one at the start of a line included (one
+  landing exactly on the end is left out, as Chromium does).
+  `svg-dash-lengths.html`: every box within 1 px, 100.0% of Chromium's pixels.
 - **SVG rules from the page's CSS**: `fill-rule` and `clip-rule` in the page's style sheets
   now reach SVG elements. `svg-page-rules.html`: 100.0% of Chromium's pixels.
 - **SVG `url()` paints from the page's CSS**: `fill: url(#id)`, `stroke: url(#id)` and
