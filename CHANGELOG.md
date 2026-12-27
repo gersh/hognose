@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG text**: `<text>` and `<tspan>` are drawn, as glyph outlines filled and stroked like
+  any shape, with `text-anchor`, `x`/`y`/`dx`/`dy`, per-`<tspan>` fonts and paint, white space
+  collapsed, under any transform or `viewBox`; they used to draw nothing. Their boxes and hit
+  areas are Chromium's: glyph cells and ink. `svg-text.html`: every box within 1 px, 100.0%
+  of pixels. The page's CSS reaches it too (`text-anchor`, `letter-spacing`, `word-spacing`,
+  `font-size`), as in the WHATWG standard's figure, whose box score rose from 99.6% to 99.9%
+  (`svg-text-css.html`).
 - **Rounded overflow clips**: a box with `border-radius` and `overflow: hidden` (or any
   clipping `overflow`) now cuts its content at its rounded corners, as cards with images do on
   many sites; before, the content showed in the corners. Boxes with rounded corners are hit

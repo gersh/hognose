@@ -231,9 +231,20 @@ control with the keyboard.
   (`svg-patterns.html`: every box within 1 px, 100.0% of pixels). A stroke `url(#id)` naming
   a pattern tiles it over the stroke's outline (its dashes, joins and caps), and a pattern
   fill or stroke takes the fill or stroke opacity and the element's `opacity`
-  (`svg-pattern-strokes.html`: every box within 1 px, 100.0% of pixels). Hit testing finds the shape
+  (`svg-pattern-strokes.html`: every box within 1 px, 100.0% of pixels). `<text>`
+  (`svg_text.rt`) is drawn as its glyphs' outlines, so it is filled, stroked, clipped and
+  mapped as any shape is: its characters from its `x` and `y` (and `dx`, `dy`), white space
+  collapsed, kerned, each `<tspan>` with its own `x`, `y`, `dx`, `dy`, `font-family`,
+  `font-weight`, `font-size` and paint, `letter-spacing` and `word-spacing` in each glyph's
+  advance, and each run from an `x` of its own moved by `text-anchor`, all from the cascade,
+  which takes the presentation attributes below the page's rules (`svg-text-css.html`: every
+  box within 1 px, 100.0% of pixels); `<text>` computes to `display: block`, as in Chromium. Its box is its glyphs' cells and their ink rounded out to whole units, with
+  the ascent and descent the font's at its size on the screen, as Chromium has them; it is hit
+  where the pixel at the point overlaps a glyph's cell (`svg-text.html`: every box within
+  1 px, 100.0% of pixels). Not yet for text: `textLength`, `rotate`, lists of `x` and `y`
+  per character, `textPath`, vertical writing, bidi. Hit testing finds the shape
   on top whose fill or stroke is under the point, by the same rule. Not done: a `use` inside a `<clipPath>`, a group's box for `clipPathUnits`,
-  `text`, an `<image>` under a map that turns or skews, or its clipping paths and
+  an `<image>` under a map that turns or skews, or its clipping paths and
   opacity, a `use` of
   another file, and
   the CSS `fill` and `stroke` properties.
@@ -451,7 +462,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,228,378 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,240,304 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -589,11 +600,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 172 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 174 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 344/344 page layouts, 11,308/11,308 elements;
+    800 and 360 px wide: 348/348 page layouts, 11,388/11,388 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

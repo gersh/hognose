@@ -1020,6 +1020,9 @@ pub struct Drawn {
     pub fill_hit: bool,
     /// Whether it is a pattern's content: drawn, but not hit and without a box.
     pub inner: bool,
+    /// For text, its glyphs' cells on the page, where it is hit (as Chromium hits a text
+    /// fragment: where the pixel at the point overlaps its box).
+    pub cells: Vec<(i64, i64, i64, i64)>,
 }
 
 /// How paint `color` and gradient `g` (if it is one) paint a shape with box `own`, drawn by
@@ -1121,7 +1124,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                     // What it draws isn't here (another file's, which isn't loaded): an empty
                     // box where it is, as in Chromium.
                     let at = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
-                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)), fill_shade: None, stroke_shade: None, clips: clips.clone(), image: None, fill_hit: false, inner: kind == CONTENT });
+                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)), fill_shade: None, stroke_shade: None, clips: clips.clone(), image: None, fill_hit: false, inner: kind == CONTENT, cells: Vec::new() });
                 }
                 if let Some((t, m)) = drawn {
                     let symbol = is_symbol(d, t);
@@ -1144,15 +1147,32 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                 // Its box in page points, as shapes keep theirs.
                 let (ax, ay, aw, ah) = at.area;
                 let rect = (ax.saturating_mul(1024), ay.saturating_mul(1024), ax.saturating_add(aw).saturating_mul(1024), ay.saturating_add(ah).saturating_mul(1024));
-                out.push(Drawn { node: owner.unwrap_or(n), parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect, fill_shade: None, stroke_shade: None, clips, image: Some(at), fill_hit: false, inner: kind == CONTENT });
+                out.push(Drawn { node: owner.unwrap_or(n), parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect, fill_shade: None, stroke_shade: None, clips, image: Some(at), fill_hit: false, inner: kind == CONTENT, cells: Vec::new() });
             }
             continue;
         }
-        let Some(segs) = shape(d, n, name) else {
-            continue
-        };
-        let Some(own) = bounds(flatten(segs.as_slice(), IDENTITY).as_slice()) else {
-            continue
+        let is_text = name == b"text" || name == b"tspan";
+        if is_text && !again {
+            // Its `<tspan>`s, after its own text, each with its own paint.
+            spans(d, n, &mut stack, (n, m, p, owner, clips.clone(), kind));
+        }
+        // A text element's glyphs, in a box of their cells.
+        let mut cells: Vec<(i64, i64, i64, i64)> = Vec::new();
+        let (segs, own) = if is_text {
+            let screen = screen_scale(m);
+            let Some(own) = crate::svg_text::cell(d, n, screen) else {
+                continue
+            };
+            cells = mapped_all(m, crate::svg_text::cells(d, n, screen));
+            (crate::svg_text::segs(d, n, screen), own)
+        } else {
+            let Some(segs) = shape(d, n, name) else {
+                continue
+            };
+            let Some(own) = bounds(flatten(segs.as_slice(), IDENTITY).as_slice()) else {
+                continue
+            };
+            (segs, own)
         };
         let det = dif(mul(m.a, m.d), mul(m.b, m.c));
         let size = if det < 0 { 0i64.saturating_sub(det) } else { det };
@@ -1213,9 +1233,40 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             image: None,
             fill_hit: tiled.is_some(),
             inner: kind == CONTENT,
+            cells,
         });
     }
     out
+}
+
+/// Boxes `rs` mapped by `m`, each the box around its corners.
+fn mapped_all(m: Matrix, rs: Vec<(i64, i64, i64, i64)>) -> Vec<(i64, i64, i64, i64)> {
+    let mut out: Vec<(i64, i64, i64, i64)> = Vec::new();
+    for r in rs.as_slice() {
+        out.push(mapped(m, *r));
+    }
+    out
+}
+
+/// How much bigger `m` draws text on the screen (fixed point): the root mean square of its
+/// scales along x and y, as Chromium's `CalculateScreenFontSizeScalingFactor` has it.
+fn screen_scale(m: Matrix) -> i64 {
+    let sq = sum(sum(mul(m.a, m.a), mul(m.b, m.b)), sum(mul(m.c, m.c), mul(m.d, m.d))) / 2;
+    isqrt(sq.max(0).min(LIMIT).saturating_mul(ONE)).max(1)
+}
+
+/// Pushes the `<tspan>`s (and links) in text element `n`, in order, each as `entry` is.
+fn spans(d: &Doc, n: usize, stack: &mut Vec<crate::svg_pattern::Entry>, entry: crate::svg_pattern::Entry) {
+    let kids = d.dom.children(n);
+    for k in 0..kids.len() {
+        if let Some(&ch) = kids.get(kids.len() - 1 - k) {
+            if matches!(name_of(d, ch), Some(t) if t.as_slice() == b"tspan" || t.as_slice() == b"a") {
+                let mut e = entry.clone();
+                e.0 = ch;
+                stack.push(e);
+            }
+        }
+    }
 }
 
 fn is_symbol(d: &Doc, n: usize) -> bool {

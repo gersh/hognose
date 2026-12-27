@@ -97,7 +97,7 @@ shows (the README's site table lists what the suite's sites miss):
   done) (Arabic letters join now),
   a fallback font for emoji (FreeSans, FreeSerif and WenQuanYi Zen Hei are the
   fallbacks now);
-- table cells spanning rows, and SVG text (inline SVG shapes, arcs and SVG files are drawn);
+- table cells spanning rows (inline SVG shapes, text, arcs and SVG files are drawn);
 - playing video and audio, and loading frames (`<iframe>`): they take their room, and a
   video shows its poster, but nothing plays and a frame stays empty.
 

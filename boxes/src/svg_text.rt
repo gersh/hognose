@@ -1,0 +1,476 @@
+//! SVG `<text>` (SVG 2 §11): its characters' glyph outlines, placed along a line from its `x`
+//! and `y` (and each `<tspan>`'s), as path segments, so that a text element is filled, stroked,
+//! clipped and hit as any shape is. Whitespace is collapsed as `xml:space="default"` does; each
+//! run that starts at an `x` of its own is moved by `text-anchor`.
+
+use crate::Doc;
+use crate::svg::{CLOSE, CUBIC, LINE, MOVE, Seg};
+use font::Font;
+use html::Data;
+
+/// The most characters drawn of one text element.
+const MAX_CHARS: usize = 4096;
+const LIMIT: i64 = 1 << 40;
+
+fn cap(v: i64) -> i64 {
+    v.max(-LIMIT).min(LIMIT)
+}
+
+/// A glyph placed: its font, glyph, pen position, size, the element it is in (the `<text>` or a
+/// `<tspan>`), its advance, and its box: its cell (ascent and descent around the line, the
+/// advance along it) and its ink, rounded out to whole units (user units, fixed point).
+#[derive(Clone, Copy, Drop)]
+struct Placed {
+    font: usize,
+    glyph: usize,
+    x: i64,
+    y: i64,
+    size: i64,
+    owner: usize,
+    advance: i64,
+    ascent: i64,
+    descent: i64,
+    ink: (i64, i64, i64, i64),
+}
+
+/// What text element `n` sets: its glyphs, its runs (each glyph index a run starts at, and its
+/// pen at the start), where the last run's pen ended, its size (user units, fixed point) and
+/// face.
+#[derive(Drop)]
+struct Laid {
+    glyphs: Vec<Placed>,
+}
+
+/// The face for text in element `n`: its font, from the cascade (which takes the presentation
+/// attributes `font-family` and `font-weight`).
+fn face_for(d: &Doc, n: usize) -> usize {
+    crate::face_of(d, n)
+}
+
+/// The font size for text in element `n` in user units (fixed point), from the cascade (which
+/// takes the presentation attribute `font-size`).
+fn size_for(d: &Doc, n: usize) -> i64 {
+    crate::visual_of(d, n).font_size.max(0).min(1 << 20).saturating_mul(1024)
+}
+
+/// The first number of attribute `name` of `e`, if it has one.
+fn first(d: &Doc, e: usize, name: &[u8]) -> Option<i64> {
+    let v = d.dom.attribute(e, name)?;
+    let (x, _) = crate::svg::number(v, 0)?;
+    Some(cap(x))
+}
+
+/// The value of `text-anchor` for `n`, inherited: 0 start, 1 middle, 2 end; the cascade's at the
+/// nearest element up to the `<svg>` that has one (it takes the presentation attribute).
+fn anchor(d: &Doc, n: usize) -> i64 {
+    let mut at = n;
+    for _ in 0..64 {
+        let page = crate::visual_of(d, at).paint[7];
+        if page != visual::NOT_SET {
+            return page.max(0).min(2);
+        }
+        match d.dom.element(at) {
+            Some(e) if e.name.as_slice() == b"svg" => return 0,
+            _ => {}
+        }
+        match d.dom.parent(at) {
+            Some(p) => at = p,
+            None => return 0,
+        }
+    }
+    0
+}
+
+/// Lays out text element `n`: its characters in order, through its `<tspan>`s.
+fn lay(d: &Doc, n: usize, screen: i64) -> Option<Laid> {
+    let fonts: &[Font] = d.fonts;
+    let (mut x, mut y) = (first(d, n, b"x").unwrap_or(0), first(d, n, b"y").unwrap_or(0));
+    x = cap(x.saturating_add(first(d, n, b"dx").unwrap_or(0)));
+    y = cap(y.saturating_add(first(d, n, b"dy").unwrap_or(0)));
+    let how = anchor(d, n);
+    let _ = MAX_CHARS;
+    let mut glyphs: Vec<Placed> = Vec::new();
+    // The runs: where each starts (a glyph index) and its pen there.
+    let mut runs: Vec<(usize, i64)> = [(0, x)].to_vec();
+    let mut space = true;
+    let mut previous: Option<(usize, usize, i64)> = None;
+    let mut stack: Vec<usize> = Vec::new();
+    let kids = d.dom.children(n);
+    for k in 0..kids.len() {
+        if let Some(&c) = kids.get(kids.len() - 1 - k) {
+            stack.push(c);
+        }
+    }
+    for _ in 0..MAX_CHARS {
+        let Some(m) = stack.pop() else {
+            break
+        };
+        let Some(node) = d.dom.node(m) else {
+            continue
+        };
+        if let Data::Text(t) = &node.data {
+            let owner = d.dom.parent(m).unwrap_or(n);
+            let face = face_for(d, owner);
+            let size = size_for(d, owner);
+            if size <= 0 || crate::text::face(fonts, face).is_none() {
+                continue;
+            }
+            // Its ascent and descent are the font's at its size on the screen (Chromium's
+            // `CalculateScreenFontSizeScalingFactor`), in whole pixels there, scaled back.
+            let on_screen = crate::svg::mul(size, screen) / 1024;
+            let (a, ds, _) = crate::text::metrics(fonts, face, on_screen.max(1).min(1 << 24));
+            let (ascent, descent) = (back(a, screen), back(ds, screen));
+            // `letter-spacing` after each character, `word-spacing` after each space too.
+            let look = crate::visual_of(d, owner);
+            let (letter, word) = (look.letter.max(-(1 << 20)).min(1 << 20).saturating_mul(1024), look.word.max(-(1 << 20)).min(1 << 20).saturating_mul(1024));
+            for (cp, _) in chars(t.as_slice()) {
+                let cp = if cp == 0x0a || cp == 0x0d { continue_mark() } else if cp == 0x09 { 0x20 } else { cp };
+                if cp == SKIP {
+                    continue;
+                }
+                if cp == 0x20 {
+                    if space {
+                        continue;
+                    }
+                    space = true;
+                } else {
+                    space = false;
+                }
+                let j = crate::text::pick(fonts, face, cp);
+                let Some(font) = crate::text::face(fonts, j) else {
+                    continue
+                };
+                let upem = (font.units_per_em as i64).max(16);
+                let g = font.glyph(cp);
+                if let Some((pf, pg, ps)) = previous {
+                    if pf == j && ps == size {
+                        x = cap(x.saturating_add(units(font.kerning(pg, g) as i64, size, upem)));
+                    }
+                }
+                // Its advance takes its spacing, as Chromium counts it in the glyph's cell.
+                let spacing = if cp == 0x20 { letter.saturating_add(word) } else { letter };
+                let advance = cap(units(font.metrics(g).0 as i64, size, upem).saturating_add(spacing));
+                let ink = ink_of(font, g, size);
+                glyphs.push(Placed { font: j, glyph: g, x, y, size, owner, advance, ascent, descent, ink });
+                x = cap(x.saturating_add(advance));
+                previous = Some((j, g, size));
+                if glyphs.len() >= MAX_CHARS {
+                    break;
+                }
+            }
+            continue;
+        }
+        let Some(e) = d.dom.element(m) else {
+            continue
+        };
+        if e.name.as_slice() != b"tspan" && e.name.as_slice() != b"a" {
+            continue;
+        }
+        // A `<tspan>` moves the pen: to its `x` and `y`, by its `dx` and `dy`.
+        if let Some(nx) = first(d, m, b"x") {
+            runs.push((glyphs.len(), nx));
+            x = nx;
+            previous = None;
+        }
+        if let Some(ny) = first(d, m, b"y") {
+            y = ny;
+            previous = None;
+        }
+        x = cap(x.saturating_add(first(d, m, b"dx").unwrap_or(0)));
+        y = cap(y.saturating_add(first(d, m, b"dy").unwrap_or(0)));
+        let inner = d.dom.children(m);
+        for k in 0..inner.len() {
+            if let Some(&c) = inner.get(inner.len() - 1 - k) {
+                stack.push(c);
+            }
+        }
+    }
+    // A space at the end is dropped.
+    if space {
+        if let Some(last) = glyphs.last() {
+            let is_space = match crate::text::face(fonts, last.font) {
+                Some(f) => f.glyph(0x20) == last.glyph,
+                None => false,
+            };
+            if is_space {
+                glyphs.pop();
+            }
+        }
+    }
+    // Each run moved by its anchor: half or all of its advance back.
+    for r in 0..runs.len() {
+        let Some(&(start, pen)) = runs.get(r) else {
+            continue
+        };
+        let end = match runs.get(r + 1) {
+            Some(&(s, _)) => s,
+            None => glyphs.len(),
+        };
+        let last_pen = if end > start {
+            match glyphs.get(end - 1) {
+                Some(p) => p.x.saturating_add(p.advance),
+                None => pen,
+            }
+        } else if r + 1 == runs.len() {
+            x
+        } else {
+            pen
+        };
+        let width = last_pen.saturating_sub(pen);
+        let shift = width.saturating_mul(how) / 2;
+        for i in start..end.min(glyphs.len()) {
+            if let Some(p) = glyphs.get_mut(i) {
+                p.x = cap(p.x.saturating_sub(shift));
+            }
+        }
+    }
+    Some(Laid { glyphs })
+}
+
+/// Glyph `g`'s ink at `size` from its origin (left, top, right, bottom, y down; user units,
+/// fixed point): its outline's points' box, rounded out to whole units.
+fn ink_of(font: &Font, g: usize, size: i64) -> (i64, i64, i64, i64) {
+    let o = font::glyf::outline(font, g, 65536);
+    if o.xs.len() == 0 {
+        return (0, 0, 0, 0);
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (LIMIT, LIMIT, -LIMIT, -LIMIT);
+    for i in 0..o.xs.len() {
+        let x = o.xs.get(i).copied().unwrap_or(0) as i64;
+        let y = o.ys.get(i).copied().unwrap_or(0) as i64;
+        x0 = x0.min(x);
+        x1 = x1.max(x);
+        y0 = y0.min(y);
+        y1 = y1.max(y);
+    }
+    let upem = font.units_per_em as i64;
+    (down(units(x0, size, upem)), down(units(0i64.saturating_sub(y1), size, upem)), up(units(x1, size, upem)), up(units(0i64.saturating_sub(y0), size, upem)))
+}
+
+const UNIT: i64 = 65536;
+
+/// `v` 1/64 pixels on the screen, at `screen` (fixed point) times the user units, in user units
+/// (fixed point).
+fn back(v: i64, screen: i64) -> i64 {
+    let s = screen.max(64).min(1 << 30);
+    v.max(0).min(1 << 24).saturating_mul(1024).saturating_mul(UNIT) / s
+}
+
+fn down(v: i64) -> i64 {
+    let r = v % UNIT;
+    let r = if r < 0 { r + UNIT } else { r };
+    cap(v.saturating_sub(r))
+}
+
+fn up(v: i64) -> i64 {
+    0i64.saturating_sub(down(0i64.saturating_sub(v)))
+}
+
+const SKIP: u32 = 0xffff_ffff;
+
+/// A newline is removed (`xml:space="default"`).
+fn continue_mark() -> u32 {
+    SKIP
+}
+
+fn chars(s: &[u8]) -> Vec<(u32, usize)> {
+    let mut out: Vec<(u32, usize)> = Vec::new();
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (cp, next) = raster::text::next_char(s, i);
+        out.push((cp, i));
+        i = next.max(i + 1);
+    }
+    out
+}
+
+/// `v` font units at `size` (user units, fixed point) for `upem` units to the em.
+fn units(v: i64, size: i64, upem: i64) -> i64 {
+    let u = upem.max(16).min(1 << 20);
+    cap(v.max(-LIMIT).min(LIMIT).saturating_mul(size.max(0).min(1 << 40)) / u)
+}
+
+/// The `<text>` element that `n` (a `<text>` or a `<tspan>`) is in.
+fn text_of(d: &Doc, n: usize) -> Option<usize> {
+    let mut at = n;
+    for _ in 0..64 {
+        let e = d.dom.element(at)?;
+        if e.name.as_slice() == b"text" {
+            return Some(at);
+        }
+        at = d.dom.parent(at)?;
+    }
+    None
+}
+
+/// Whether `m` is `n` or inside it, up to the `<text>`.
+fn within(d: &Doc, m: usize, n: usize) -> bool {
+    let mut at = m;
+    for _ in 0..64 {
+        if at == n {
+            return true;
+        }
+        match d.dom.parent(at) {
+            Some(p) => at = p,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The glyph outlines of the text directly in `n` (a `<text>` or a `<tspan>`, not its
+/// `<tspan>`s') as path segments, in its user units.
+pub fn segs(d: &Doc, n: usize, screen: i64) -> Vec<Seg> {
+    let mut out: Vec<Seg> = Vec::new();
+    let Some(t) = text_of(d, n) else {
+        return out
+    };
+    let Some(laid) = lay(d, t, screen) else {
+        return out
+    };
+    for p in laid.glyphs.as_slice() {
+        if p.owner != n {
+            continue;
+        }
+        let Some(font) = crate::text::face(d.fonts, p.font) else {
+            continue
+        };
+        let upem = font.units_per_em as i64;
+        let o = font::glyf::outline(font, p.glyph, 65536);
+        let mut pts: Vec<(i64, i64)> = Vec::new();
+        for i in 0..o.xs.len() {
+            let fx = o.xs.get(i).copied().unwrap_or(0) as i64;
+            let fy = o.ys.get(i).copied().unwrap_or(0) as i64;
+            pts.push((cap(p.x.saturating_add(units(fx, p.size, upem))), cap(p.y.saturating_sub(units(fy, p.size, upem)))));
+        }
+        let mut start: usize = 0;
+        for c in 0..o.ends.len() {
+            let Some(&end) = o.ends.get(c) else {
+                break
+            };
+            // Contour `c` is points `start..end`.
+            if end <= start || end > pts.len() {
+                break;
+            }
+            contour(&mut out, &pts[start..end], o.on.get(start..end).unwrap_or(&[]), o.cubic);
+            start = end;
+        }
+    }
+    out
+}
+
+/// Point `i` of a contour, around from its end to its start.
+fn point(pts: &[(i64, i64)], i: usize) -> (i64, i64) {
+    if pts.len() == 0 {
+        return (0, 0);
+    }
+    pts.get(i % pts.len()).copied().unwrap_or((0, 0))
+}
+
+/// Whether point `i` of a contour is on the curve.
+fn is_on(on: &[bool], i: usize) -> bool {
+    if on.len() == 0 {
+        return true;
+    }
+    on.get(i % on.len()).copied().unwrap_or(true)
+}
+
+fn mid(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
+    ((a.0 / 2).saturating_add(b.0 / 2), (a.1 / 2).saturating_add(b.1 / 2))
+}
+
+/// Two thirds of the way from `a` to `b`.
+fn two(a: i64, b: i64) -> i64 {
+    a.saturating_add(b.saturating_sub(a).max(-LIMIT).min(LIMIT).saturating_mul(2) / 3)
+}
+
+/// One contour as segments: quadratic pieces (two off-curve points in a row have an on-curve
+/// one between them) raised to cubics, or cubic ones (CFF).
+fn contour(out: &mut Vec<Seg>, pts: &[(i64, i64)], on: &[bool], cubic: bool) {
+    let count = pts.len();
+    if count == 0 {
+        return;
+    }
+    // Where it starts: an on-curve point, or between the last and first off-curve ones.
+    let mut first_on: Option<usize> = None;
+    for i in 0..count {
+        if is_on(on, i) {
+            first_on = Some(i);
+            break;
+        }
+    }
+    let (begin, from) = match first_on {
+        Some(i) => (i, point(pts, i)),
+        None => (0, mid(point(pts, count.saturating_sub(1)), point(pts, 0))),
+    };
+    out.push(Seg { kind: MOVE, p: [from.0, from.1, 0, 0, 0, 0] });
+    let mut cur = from;
+    let mut k: usize = 1;
+    let steps = if first_on.is_some() { count } else { count.saturating_add(1) };
+    for _ in 0..count.saturating_mul(2).saturating_add(2) {
+        if k > steps {
+            break;
+        }
+        let i = begin.saturating_add(k);
+        if is_on(on, i) {
+            let p = point(pts, i);
+            out.push(Seg { kind: LINE, p: [p.0, p.1, 0, 0, 0, 0] });
+            cur = p;
+            k = k.saturating_add(1);
+        } else if cubic {
+            let (c1, c2, p) = (point(pts, i), point(pts, i.saturating_add(1)), point(pts, i.saturating_add(2)));
+            out.push(Seg { kind: CUBIC, p: [c1.0, c1.1, c2.0, c2.1, p.0, p.1] });
+            cur = p;
+            k = k.saturating_add(3);
+        } else {
+            let c = point(pts, i);
+            let next_on = is_on(on, i.saturating_add(1));
+            let p = if next_on { point(pts, i.saturating_add(1)) } else { mid(c, point(pts, i.saturating_add(1))) };
+            out.push(Seg { kind: CUBIC, p: [two(cur.0, c.0), two(cur.1, c.1), two(p.0, c.0), two(p.1, c.1), p.0, p.1] });
+            cur = p;
+            k = k.saturating_add(if next_on { 2 } else { 1 });
+        }
+    }
+    out.push(Seg { kind: CLOSE, p: [0; 6] });
+}
+
+/// The cells of the glyphs directly in `n` (a `<text>` or a `<tspan>`), in its user units: each
+/// from its pen along its advance, from the ascent above its line to the descent below.
+pub fn cells(d: &Doc, n: usize, screen: i64) -> Vec<(i64, i64, i64, i64)> {
+    let mut out: Vec<(i64, i64, i64, i64)> = Vec::new();
+    let Some(t) = text_of(d, n) else {
+        return out
+    };
+    let Some(laid) = lay(d, t, screen) else {
+        return out
+    };
+    for p in laid.glyphs.as_slice() {
+        if p.owner == n {
+            out.push((p.x, p.y.saturating_sub(p.ascent), p.x.saturating_add(p.advance), p.y.saturating_add(p.descent)));
+        }
+    }
+    out
+}
+
+/// The box of `n` (a `<text>` or a `<tspan>`) in its user units (left, top, right, bottom): its
+/// glyphs' cells and their ink, as Chromium gives a text element's box.
+pub fn cell(d: &Doc, n: usize, screen: i64) -> Option<(i64, i64, i64, i64)> {
+    let t = text_of(d, n)?;
+    let laid = lay(d, t, screen)?;
+    let (mut x0, mut y0, mut x1, mut y1) = (LIMIT, LIMIT, -LIMIT, -LIMIT);
+    let mut any = false;
+    for p in laid.glyphs.as_slice() {
+        if !within(d, p.owner, n) {
+            continue;
+        }
+        any = true;
+        x0 = x0.min(p.x).min(p.x.saturating_add(p.ink.0));
+        x1 = x1.max(p.x.saturating_add(p.advance)).max(p.x.saturating_add(p.ink.2));
+        y0 = y0.min(p.y.saturating_sub(p.ascent)).min(p.y.saturating_add(p.ink.1));
+        y1 = y1.max(p.y.saturating_add(p.descent)).max(p.y.saturating_add(p.ink.3));
+    }
+    if any { Some((x0, y0, x1, y1)) } else { None }
+}

@@ -36,7 +36,10 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   lengths and a color. And SVG's `fill`, `stroke` (a color, `currentColor` or `none`) and
   `stroke-width`, as declared on the element itself (`Visual::paint`, not inherited: `boxes`
   inherits them down the SVG tree; a `url()` fill or stroke is a number in `Grids::urls`), a
-  gradient stop's `stop-color`, `clip-path: url()`, `fill-rule` and `clip-rule`.
+  gradient stop's `stop-color`, `clip-path: url()`, `fill-rule`, `clip-rule` and `text-anchor`.
+  SVG elements' presentation attributes `font-size`, `font-family`, `letter-spacing`,
+  `word-spacing` and `text-anchor` (and in `css`, `font-weight` and `font-style`) are author
+  declarations below every rule, as SVG 2 §6.6 has them; a bare number is in pixels.
   `text-overflow` (`clip` or `ellipsis`) among the flow properties.
   And `outline` (`outline.rt`): its width, style and color in any order, and `outline-offset`.
   And `text-decoration` (`textline.rt`): `text-decoration-line`, `-style`, `-color` and
