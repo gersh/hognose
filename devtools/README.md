@@ -36,10 +36,10 @@ Not proved: that what it says is what Chromium says. The tests check that.
 - **The inspector**: for every element of the box test pages at 800×600, what
   `boxdump inspect` says is compared with Chromium's `getBoundingClientRect` and
   `getComputedStyle`: the border box, the used margins, border widths and padding, `display`,
-  `float`, the font size, `color` and `background-color`. **39987/39990** values agree. The three
+  `float`, the font size, `color` and `background-color`. **40161/40165** values agree. The four
   that differ are listed as known: a `<select>`'s background, `#efefef` to
   `getComputedStyle`, which Chromium paints white with its native look, as hognose does, and
-  two `<style>` elements inside SVG, which hognose doesn't display. In a table with
+  three `<style>` elements inside SVG, which hognose doesn't display. In a table with
   collapsed borders the used border is half the computed one Chromium reports, so half is
   what is expected there.
 
