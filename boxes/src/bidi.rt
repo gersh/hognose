@@ -60,15 +60,35 @@ fn opens(c: u32) -> Option<(u8, bool)> {
     }
 }
 
+/// A `track` stack entry's mark of an isolate (LRI, RLI or FSI), beside the direction.
+const ISOLATE: u8 = 16;
+
 /// Follows a piece of a text node's word through the overrides its control characters open:
-/// an opener pushes the direction it forces (0 for none), PDF and PDI pop.
+/// an opener pushes the direction it forces (0 for none), marked if it isolates. A PDI pops its
+/// isolate and all opened after it, and does nothing with no isolate open; a PDF pops an
+/// embedding or override, not an isolate (UAX #9 X6a, X7).
 pub fn track(stack: &mut Vec<u8>, part: &[u8]) {
     let c = control(part);
-    if c == 0x202c || c == 0x2069 {
-        stack.pop();
+    if c == 0x2069 {
+        let mut at: Option<usize> = None;
+        for k in 0..stack.len() {
+            if stack[k] & ISOLATE != 0 {
+                at = Some(k);
+            }
+        }
+        if let Some(k) = at {
+            stack.truncate(k);
+        }
+    } else if c == 0x202c {
+        if let Some(&t) = stack.last() {
+            if t & ISOLATE == 0 {
+                stack.pop();
+            }
+        }
     } else if let Some((b, over)) = opens(c) {
         if stack.len() < 125 {
-            stack.push(if over { b } else { 0 });
+            let mark = if c >= 0x2066 && c <= 0x2068 { ISOLATE } else { 0 };
+            stack.push((if over { b } else { 0 }) | mark);
         }
     }
 }
@@ -77,7 +97,7 @@ pub fn track(stack: &mut Vec<u8>, part: &[u8]) {
 /// innermost one's, else the elements' (`forced`).
 pub fn force_of(d: &Doc, n: usize, stack: &[u8]) -> u8 {
     match stack.last() {
-        Some(&f) => f,
+        Some(&f) => f & 3,
         None => forced(d, n),
     }
 }
@@ -260,6 +280,107 @@ fn closing(f: &Frag) -> bool {
     }
     let c = if f.kind == FragKind::Word { control(f.text.as_slice()) } else { 0 };
     c == 0x202c || c == 0x2069
+}
+
+/// What piece `f` opens, for matching it with what closes it: 0 an element, 1 an isolate
+/// (LRI, RLI, FSI), 2 an embedding or override (LRE, RLE, LRO, RLO).
+fn open_kind(f: &Frag) -> u8 {
+    if f.kind == FragKind::Open {
+        return 0;
+    }
+    let c = control(f.text.as_slice());
+    if c >= 0x2066 && c <= 0x2068 { 1 } else { 2 }
+}
+
+/// What closing piece `f` matches, as `open_kind`: an element's end 0, PDI 1, PDF 2.
+fn close_kind(f: &Frag) -> u8 {
+    if f.kind == FragKind::Close {
+        return 0;
+    }
+    if control(f.text.as_slice()) == 0x2069 { 1 } else { 2 }
+}
+
+/// Whether the closing piece `f` ends what `inner` (the kinds opened inside an isolating
+/// piece of kind `outer`, as `open_kind`) has open, popping what it closes: a PDI its isolate
+/// and all opened after it, a PDF an embedding or override, an element's end the element (UAX
+/// #9 X6a, X7). None of them goes past an element still open, nor does an element's end end
+/// what a control character opened; a closer with nothing to close is ignored.
+fn closes(inner: &mut Vec<u8>, outer: u8, f: &Frag) -> bool {
+    let want = close_kind(f);
+    // The innermost entry of the kind wanted with no element open after it.
+    let mut at: Option<usize> = None;
+    for k in 0..inner.len() {
+        let e = inner[k];
+        if e == want && (want != 2 || k + 1 == inner.len()) {
+            at = Some(k);
+        } else if e == 0 {
+            at = None;
+        }
+    }
+    if want == 0 {
+        // An element's end closes the innermost element.
+        at = None;
+        for k in 0..inner.len() {
+            if inner[k] == 0 {
+                at = Some(k);
+            }
+        }
+    }
+    match at {
+        Some(k) => {
+            inner.truncate(k);
+            false
+        }
+        None => {
+            let open_element = inner.iter().any(|&e| e == 0);
+            !open_element && want == outer && (want != 2 || inner.len() == 0)
+        }
+    }
+}
+
+/// The classes of pieces `from` to `to` (inside an isolating piece that overrides with
+/// `around`, 0 if it doesn't) with the overrides applied: under an LRO a piece is a left-to-right letter, under an RLO a
+/// right-to-left one, until what opened it is closed; an isolate inside them goes by its letters
+/// again, and an element that doesn't set its text apart keeps the override around it.
+fn forced_classes(d: &Doc, frags: &[Frag], cls: &[u8], from: usize, to: usize, around: u8) -> Vec<u8> {
+    let mut kinds: Vec<u8> = Vec::new();
+    let mut dirs: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
+    for k in from..to {
+        let Some(f) = frags.get(k) else {
+            break
+        };
+        let c = match cls.get(k) {
+            Some(&c) => c,
+            None => N,
+        };
+        let now = match dirs.last() {
+            Some(&v) => v,
+            None => around,
+        };
+        if opening(f) {
+            let dir = if f.kind == FragKind::Open {
+                if isolate(d, f.node).is_some() { overrides(d, f.node) } else { now }
+            } else {
+                override_of(d, f)
+            };
+            if kinds.len() < 125 {
+                kinds.push(open_kind(f));
+                dirs.push(dir);
+            }
+            out.push(c);
+        } else if closing(f) {
+            // Nothing outside these pieces is closed here (3 is no kind).
+            let _ = closes(&mut kinds, 3, f);
+            dirs.truncate(kinds.len());
+            out.push(c);
+        } else if c == T || c == B || now == 0 {
+            out.push(c);
+        } else {
+            out.push(if now == 1 { R } else { L });
+        }
+    }
+    out
 }
 
 /// The base level of what piece `f` sets apart (an element, or the text after an opening
@@ -549,7 +670,9 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
     let mut within: Vec<usize> = Vec::new();
     let mut bases: Vec<u8> = Vec::new();
     let mut cur = n;
-    let mut depth: usize = 0;
+    // What is open inside it, as `open_kind`, and its own kind.
+    let mut inner: Vec<u8> = Vec::new();
+    let mut outer_kind: u8 = 0;
     for k in 0..n {
         let Some(f) = frags.get(k) else {
             break
@@ -558,20 +681,19 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
         if cur == n && opening(f) {
             if let Some(b) = opener(d, f) {
                 cur = k;
-                depth = 0;
+                inner.clear();
+                outer_kind = open_kind(f);
                 base = b;
             }
         } else if cur < n && opening(f) {
-            depth = depth.saturating_add(1);
+            if inner.len() < 125 {
+                inner.push(open_kind(f));
+            }
         }
         within.push(cur);
         bases.push(base);
-        if cur < n && cur != k && closing(f) {
-            if depth == 0 {
-                cur = n;
-            } else {
-                depth -= 1;
-            }
+        if cur < n && cur != k && closing(f) && closes(&mut inner, outer_kind, f) {
+            cur = n;
         }
     }
     // The text outside the isolating elements, each of which is a neutral there.
@@ -615,13 +737,8 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
             }
         }
         let inner_end = if e > s.saturating_add(1) && settled.get(e - 1) == Some(&true) { e - 1 } else { e };
-        let mut inner: Vec<u8> = Vec::new();
-        for k in s.saturating_add(1)..inner_end {
-            inner.push(match cls.get(k) {
-                Some(&c) => c,
-                None => N,
-            });
-        }
+        let outer_over = frags.get(s).map(|f| override_of(d, f)).unwrap_or(0);
+        let inner = forced_classes(d, frags, cls.as_slice(), s.saturating_add(1), inner_end, outer_over);
         let mut base = match bases.get(s) {
             Some(&b) => b,
             None => 0,
@@ -637,16 +754,9 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
                 }
             }
         }
-        // A `<bdo>` overrides: everything in it is at its own level, letters or not.
-        let levels = if frags.get(s).map(|f| override_of(d, f)).unwrap_or(0) != 0 {
-            let mut v: Vec<u8> = Vec::new();
-            for _ in 0..inner.len() {
-                v.push(base);
-            }
-            v
-        } else {
-            resolve(inner.as_slice(), base)
-        };
+        // A `<bdo>` overrides: everything in it is a letter of its direction (`forced_classes`),
+        // but for the isolates inside it.
+        let levels = resolve(inner.as_slice(), base);
         for t in 0..levels.len() {
             if let (Some(&v), Some(x)) = (levels.get(t), out.get_mut(s.saturating_add(1).saturating_add(t))) {
                 *x = v;

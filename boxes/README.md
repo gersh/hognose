@@ -383,7 +383,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 1,103,155 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 1,109,118 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -437,8 +437,12 @@ computed `unicode-bidi` and `direction`, so CSS can set it without `dir` or `<bd
 pixels). The direction-control characters in text are followed too: LRI, RLI and FSI open an
 isolate that PDI ends, LRO and RLO an override that PDF ends (an override's text reversed
 across elements too), and LRE and RLE are taken as isolates; none is drawn or takes room
-(`bidi-controls.html`: every box within 1 px, 100.0% of pixels). A PDI doesn't also end the
-embeddings opened inside its isolate;
+(`bidi-controls.html`: every box within 1 px, 100.0% of pixels). They are matched as UAX #9
+matches them: a PDI ends the isolate and every embedding and override opened inside it, and is
+ignored with no isolate open; a PDF ends only an embedding or override opened inside the
+innermost isolate; an override opened inside an isolate (or inside an overriding element)
+applies to its text up to that, but not to an isolate opened inside it, and Arabic under an
+override is shaped by it (`bidi-pdi.html`: every box within 1 px, 100.0% of pixels). Still:
 brackets inside a word aren't paired; an isolate inside
 another is resolved with the outer one's text; and an inline element whose contents are split
 by a reversal gets one box over them where Chromium gives it one for each part.
@@ -517,11 +521,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 151 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 152 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 302/302 page layouts, 9,780/9,780 elements;
+    800 and 360 px wide: 304/304 page layouts, 9,822/9,822 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

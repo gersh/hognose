@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Matching bidi control characters**: a PDI now also ends the embeddings and overrides
+  opened inside its isolate, a stray PDI is ignored, a PDF no longer ends an isolate, and
+  overrides opened inside an isolate (or a `<bdo>`) apply to its text but not to the isolates
+  inside them, as UAX #9 matches them. `bidi-pdi.html`: every box within 1 px, 100.0% of
+  Chromium's pixels.
 - **`text-indent: hanging` and `each-line`**: `hanging` indents every line but the first,
   `each-line` the lines after a `<br>` too, in either order and inherited. `text-indent-
   keywords.html`: every box within 1 px, 100.0% of Chromium's pixels.
