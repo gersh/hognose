@@ -175,8 +175,9 @@ pub struct Visual {
     /// shapes (`boxes::svg` inherits them down its tree): an ARGB color, `NOT_SET`, or
     /// `NO_PAINT` for `none` (and the `url()` paints, which aren't drawn); then `stroke-width`
     /// in user units with 16 fractional bits, or `NOT_SET`; then `stop-color` (a color or
-    /// `NOT_SET`).
-    pub paint: [i64; 4],
+    /// `NOT_SET`); then `clip-path` (`URL_PAINT` less a URL's number, or `NOT_SET`). A
+    /// `url()` fill or stroke is `URL_PAINT` less its number in `Grids::urls`.
+    pub paint: [i64; 5],
     /// `order`: where a flex or grid item goes among its siblings (§5.4 of CSS Flexbox).
     pub order: i64,
     /// Where a word may break (inherited): `BREAK_NORMAL`; `BREAK_OVERFLOW`
@@ -213,6 +214,16 @@ pub const BREAK_ALL: u8 = 3;
 pub const NOT_SET: i64 = -1;
 /// `Visual::paint` for `none`.
 pub const NO_PAINT: i64 = -2;
+/// `Visual::paint` for a `url()`: this less the URL's number in `Grids::urls`.
+pub const URL_PAINT: i64 = -16;
+
+/// The number in `Grids::urls` of the `url()` a `Visual::paint` entry holds, if it holds one.
+pub fn paint_url(v: i64) -> Option<usize> {
+    if v > URL_PAINT || v < URL_PAINT - (backdrop::MAX_URLS as i64) {
+        return None;
+    }
+    Some((URL_PAINT - v).max(0) as usize)
+}
 
 /// The properties, by index.
 const COLOR: usize = 0;
@@ -280,7 +291,9 @@ const TEXT_INDENT: usize = 129;
 const TEXT_INDENT_KEYS: usize = 130;
 /// `stop-color`, for SVG gradients' stops.
 const STOP_COLOR: usize = 131;
-pub const PROPS: usize = 132;
+/// `clip-path`, for SVG elements: a `url()`.
+const CLIP_PATH: usize = 132;
+pub const PROPS: usize = 133;
 
 pub const INDENT_HANGING: u8 = 1;
 pub const INDENT_EACH_LINE: u8 = 2;
@@ -316,7 +329,8 @@ pub fn families_apart() -> bool
         && FONT_WEB < TEXT_INDENT
         && TEXT_INDENT < TEXT_INDENT_KEYS
         && TEXT_INDENT_KEYS < STOP_COLOR
-        && STOP_COLOR < PROPS
+        && STOP_COLOR < CLIP_PATH
+        && CLIP_PATH < PROPS
 }
 
 
@@ -361,7 +375,7 @@ pub fn initial() -> Visual {
         indent_keys: 0,
         word: 0,
         small_caps: false,
-        paint: [NOT_SET, NOT_SET, NOT_SET, NOT_SET],
+        paint: [NOT_SET, NOT_SET, NOT_SET, NOT_SET, NOT_SET],
         order: 0,
         breaks: BREAK_NORMAL,
         line_clamp: 0,
@@ -1034,6 +1048,17 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
         }
         return;
     }
+    if name == b"fill" || name == b"stroke" || name == b"clip-path" {
+        // A `url()` is kept as tokens, numbered when the element's values are found.
+        if backdrop::url_in(v).is_some() {
+            let p = if name == b"fill" { FILL } else if name == b"stroke" { STROKE } else { CLIP_PATH };
+            out.push((p, backdrop::keep(v.to_vec(), table)));
+            return;
+        }
+        if name == b"clip-path" {
+            return;
+        }
+    }
     if name == b"text-indent" {
         if let Some((len, keys)) = indent_of(v, quirks) {
             out.push((TEXT_INDENT, len));
@@ -1702,7 +1727,18 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         (From::Own, Spec::Length(x, Unit::Px)) => (x.max(0).min(1 << 40) / 1000).saturating_mul(65536) / 1000,
         _ => NOT_SET,
     };
-    v.paint = [paint_of(FILL), paint_of(STROKE), width, paint_of(STOP_COLOR)];
+    let mut paint = [paint_of(FILL), paint_of(STROKE), width, paint_of(STOP_COLOR), NOT_SET];
+    for (slot, p) in [(0usize, FILL), (1, STROKE), (4, CLIP_PATH)] {
+        let s = spec(p);
+        if let (From::Own, Spec::Grid(_)) = (source(s, p), s) {
+            if let Some(n) = backdrop::url_number(s, c.table.as_slice(), &mut out.urls) {
+                if let Some(e) = paint.get_mut(slot) {
+                    *e = URL_PAINT - (n as i64);
+                }
+            }
+        }
+    }
+    v.paint = paint;
     let os = spec(ORDER);
     v.order = match (source(os, ORDER), os) {
         (From::Own, Spec::Number(x)) => x.max(-(1 << 30)).min(1 << 30),

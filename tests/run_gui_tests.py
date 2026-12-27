@@ -1245,6 +1245,25 @@ def strip_shown(c):
     """Whether the loading strip is along the bar's lower edge."""
     return any(near(at(c, x, BAR - 2), 0x1a73e8, 24) for x in range(0, c.width, 4))
 
+SITE['/svgurl.html'] = ("<!DOCTYPE html><style>body{margin:0} .g{fill:url(#g)}</style>"
+    "<svg width=400 height=200><defs><linearGradient id=g><stop offset=0 stop-color='#00aa00'/>"
+    "<stop offset=1 stop-color='#00aa00'/></linearGradient></defs>"
+    "<rect class=g width=400 height=200 fill='#ff0000'/></svg>")
+
+def case_svg_paint_url(base):
+    """The page's CSS fill: url(#g) draws the gradient, and #g isn't fetched as an image (it
+    would ask for the page again)."""
+    before = len(requested('/svgurl.html'))
+    g = Gui(base + '/svgurl.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 100, BAR + 20, GREEN, 'the gradient fill')
+        # Background images are fetched after the first frame.
+        time.sleep(1.5)
+        assert len(requested('/svgurl.html')) - before == 1, 'the page was fetched again for #g'
+    finally:
+        g.close()
+
 def case_background_load(base):
     """A slow page loads while the window goes on: frames come, the page shown stays, the strip
     runs, and the page comes in when it is ready."""

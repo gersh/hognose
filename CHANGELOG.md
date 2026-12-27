@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG `url()` paints from the page's CSS**: `fill: url(#id)`, `stroke: url(#id)` and
+  `clip-path: url(#id)` in the page's style sheets now reach SVG elements, where they used to
+  draw nothing; the window no longer fetches such a `#id` as a background image.
+  `svg-page-urls.html`: every box within 1 px, 100.0% of Chromium's pixels.
 - **SVG clipping paths**: `clip-path="url(#id)"` on SVG shapes, groups and `use` elements
   draws them only inside the `<clipPath>`, with `clip-rule`, `clipPathUnits`, the clip's
   `transform` and nested clips; hit testing follows the clip. `svg-clip.html`: every box

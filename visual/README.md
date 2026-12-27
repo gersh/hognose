@@ -35,7 +35,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `-webkit-box-shadow`): up to 4 shadows that aren't transparent, each `inset`, two to four
   lengths and a color. And SVG's `fill`, `stroke` (a color, `currentColor` or `none`) and
   `stroke-width`, as declared on the element itself (`Visual::paint`, not inherited: `boxes`
-  inherits them down the SVG tree), and a gradient stop's `stop-color`.
+  inherits them down the SVG tree; a `url()` fill or stroke is a number in `Grids::urls`), a
+  gradient stop's `stop-color`, and `clip-path: url()`.
   `text-overflow` (`clip` or `ellipsis`) among the flow properties.
   And `outline` (`outline.rt`): its width, style and color in any order, and `outline-offset`.
   And `text-decoration` (`textline.rt`): `text-decoration-line`, `-style`, `-color` and
