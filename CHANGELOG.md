@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`text-indent: hanging` and `each-line`**: `hanging` indents every line but the first,
+  `each-line` the lines after a `<br>` too, in either order and inherited. `text-indent-
+  keywords.html`: every box within 1 px, 100.0% of Chromium's pixels.
 - **`hyphens: none`**: no line breaks at soft hyphens, inherited, also where the soft
   hyphen ends one element's text. `hyphens: auto` is still taken as `manual` (Chromium
   hyphenates English words by its dictionary). `hyphens.html`: every box within 1 px, 100.0%

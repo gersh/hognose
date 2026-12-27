@@ -68,7 +68,9 @@ control with the keyboard.
   content width, or a `calc()` of both; negative for a hanging indent), at the right in a
   right-to-left block; inherited, so a child block's first line is indented too, and an
   anonymous block's only when it is its element's first child (CSS 2.1 §16.1); lines after a
-  `<br>` are not (`text-indent.html`: 100.0% of Chromium's pixels)
+  `<br>` are not (`text-indent.html`: 100.0% of Chromium's pixels). With `each-line` they are
+  too, and `hanging` indents the other lines instead (`text-indent-keywords.html`: every box
+  within 1 px, 100.0% of Chromium's pixels)
 - `letter-spacing` after every character and `word-spacing` on every space and no-break space
   (lengths, negative ones too), and `font-variant: small-caps` synthesized as Chromium
   synthesizes it for fonts without small capitals: runs of lowercase letters drawn as capitals
@@ -381,7 +383,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 1,097,192 points agree. The points that
+hand-written pages without images and 40 random documents: 98.6% of 1,103,155 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -392,7 +394,7 @@ Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brack
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
-block do go beside them), writing modes, `text-indent`'s `hanging` and `each-line`,
+block do go beside them), writing modes,
 justification by letters (for scripts without spaces), automatic hyphenation (`hyphens: auto` is taken as `manual`, where Chromium hyphenates English words by its dictionary), row spans, fixed table layout, a closed
 `<details>`'s hidden content, multi-column layout (a container with `column-count` or
 `column-width` is a new formatting context, as it should be, but its content stays in one
@@ -515,11 +517,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 150 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 151 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 300/300 page layouts, 9,734/9,734 elements;
+    800 and 360 px wide: 302/302 page layouts, 9,780/9,780 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

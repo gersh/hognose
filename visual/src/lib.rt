@@ -165,6 +165,9 @@ pub struct Visual {
     /// `text-indent`: how far a block's first line starts in (a percentage is of the block's
     /// content width).
     pub indent: Len,
+    /// `text-indent`'s keywords: `INDENT_HANGING` (every line indented but the first) and
+    /// `INDENT_EACH_LINE` (lines after a forced break too), or-ed.
+    pub indent_keys: u8,
     /// `font-variant: small-caps` (or `font-variant-caps`): lowercase letters drawn as capitals
     /// at 0.7 of the size, as Chromium synthesizes them for fonts without small capitals.
     pub small_caps: bool,
@@ -272,7 +275,12 @@ const CURSOR: usize = 127;
 pub(crate) const FONT_WEB: usize = 128;
 /// `text-indent`, inherited.
 const TEXT_INDENT: usize = 129;
-pub const PROPS: usize = 130;
+/// `text-indent`'s keywords, inherited with it.
+const TEXT_INDENT_KEYS: usize = 130;
+pub const PROPS: usize = 131;
+
+pub const INDENT_HANGING: u8 = 1;
+pub const INDENT_EACH_LINE: u8 = 2;
 
 /// The property numbers' families don't overlap: each ends where the next begins. They are
 /// numbered by hand, so the prover checks it.
@@ -303,7 +311,8 @@ pub fn families_apart() -> bool
         && TURN < CURSOR
         && CURSOR < FONT_WEB
         && FONT_WEB < TEXT_INDENT
-        && TEXT_INDENT < PROPS
+        && TEXT_INDENT < TEXT_INDENT_KEYS
+        && TEXT_INDENT_KEYS < PROPS
 }
 
 
@@ -345,6 +354,7 @@ pub fn initial() -> Visual {
         decor: decor::initial(),
         letter: 0,
         indent: Len::Px(0),
+        indent_keys: 0,
         word: 0,
         small_caps: false,
         paint: [NOT_SET, NOT_SET, NOT_SET],
@@ -363,6 +373,7 @@ fn inherited(p: usize) -> bool {
     p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == CAPTION_SIDE || p == BORDER_COLLAPSE
         || p == LETTER_SPACING || p == WORD_SPACING || p == SMALL_CAPS || p == DECOR + decor::TEXT_SHADOW
         || p == OVERFLOW_WRAP || p == WORD_BREAK || p == TEXT_LINE + textline::OFFSET || p == TEXT_INDENT
+        || p == TEXT_INDENT_KEYS
 }
 
 /// The value of a non-negative length or percentage.
@@ -854,6 +865,31 @@ fn index(name: &[u8]) -> Option<usize> {
     Some(p)
 }
 
+/// `text-indent`: a length or percentage, with `hanging` and `each-line` in any order, each at
+/// most once; the length and the keywords as `INDENT_*` bits.
+fn indent_of(v: &[Tok], quirks: bool) -> Option<(Spec, u8)> {
+    let mut keys: u8 = 0;
+    let mut len: Option<Spec> = None;
+    for c in components(v).as_slice() {
+        let bit = match ident(c.as_slice()) {
+            Some(w) if w.as_slice() == b"hanging" => INDENT_HANGING,
+            Some(w) if w.as_slice() == b"each-line" => INDENT_EACH_LINE,
+            _ => 0,
+        };
+        if bit != 0 {
+            if keys & bit != 0 {
+                return None;
+            }
+            keys = keys | bit;
+        } else if len.is_none() {
+            len = Some(length_in(c.as_slice(), quirks)?);
+        } else {
+            return None;
+        }
+    }
+    Some((len?, keys))
+}
+
 /// The longhands a shorthand sets, for the CSS-wide keywords: a logical property's are its
 /// physical ones' (`logical`).
 fn longhands(name: &[u8]) -> Vec<usize> {
@@ -880,6 +916,7 @@ fn longhands_one(name: &[u8]) -> Vec<usize> {
         b"background" => [BACKGROUND, DECOR + decor::IMAGE, DECOR + decor::REPEAT, DECOR + decor::POSITION, DECOR + decor::SIZE, DECOR + decor::CLIP, DECOR + decor::ORIGIN].to_vec(),
         b"font" => [FONT_SIZE, LINE_HEIGHT, FONT_FAMILY].to_vec(),
         b"transform-origin" | b"-webkit-transform-origin" => [ORIGIN_X, ORIGIN_Y].to_vec(),
+        b"text-indent" => [TEXT_INDENT, TEXT_INDENT_KEYS].to_vec(),
         b"place-content" => [ALIGN_CONTENT, FLOW + flow::JUSTIFY].to_vec(),
         b"place-items" => [FLOW + flow::ALIGN_ITEMS].to_vec(),
         b"place-self" => [FLOW + flow::ALIGN_SELF].to_vec(),
@@ -986,6 +1023,13 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
         if let Some((x, y)) = origin::parse(v, quirks) {
             out.push((ORIGIN_X, x));
             out.push((ORIGIN_Y, y));
+        }
+        return;
+    }
+    if name == b"text-indent" {
+        if let Some((len, keys)) = indent_of(v, quirks) {
+            out.push((TEXT_INDENT, len));
+            out.push((TEXT_INDENT_KEYS, Spec::Key(keys)));
         }
         return;
     }
@@ -1601,6 +1645,15 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         From::Parent => parent.indent,
         From::Init => Len::Px(0),
         From::Own => len_of(ti, &b, parent.indent),
+    };
+    let tk = spec(TEXT_INDENT_KEYS);
+    v.indent_keys = match source(tk, TEXT_INDENT_KEYS) {
+        From::Parent => parent.indent_keys,
+        From::Init => 0,
+        From::Own => match tk {
+            Spec::Key(k) => k & 3,
+            _ => parent.indent_keys,
+        },
     };
     let key_of = |p: usize, inherited: u8| -> u8 {
         let s = spec(p);
