@@ -5,6 +5,8 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG rules from the page's CSS**: `fill-rule` and `clip-rule` in the page's style sheets
+  now reach SVG elements. `svg-page-rules.html`: 100.0% of Chromium's pixels.
 - **SVG `url()` paints from the page's CSS**: `fill: url(#id)`, `stroke: url(#id)` and
   `clip-path: url(#id)` in the page's style sheets now reach SVG elements, where they used to
   draw nothing; the window no longer fetches such a `#id` as a background image.
