@@ -49,6 +49,10 @@ control with the keyboard.
   its items inline (the old flexbox).
 - A `<button>`'s content is centred vertically when the button is taller than it (`button.rt`),
   as Chromium's button layout does; an absolutely positioned child isn't moved with it.
+- Soft hyphens (`&shy;`, U+00AD): not drawn nor measured, but a line may break after one, and
+  then a hyphen is drawn at its end; a break there counts only where the hyphen fits too, and a
+  word's narrowest (min-content) part includes it (`soft-hyphens.html`: 100.0% of Chromium's
+  pixels)
 - `text-align: justify`: the shown spaces of each line but the block's last, and but one a
   `<br>` ends, share the room left, evenly to 1/64 pixel, so the line reaches both edges; the
   other lines are at the start (the right in a right-to-left block) (`justify.html`: 100.0% of
@@ -376,7 +380,7 @@ scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
 block do go beside them), writing modes, `text-indent`'s `hanging` and `each-line`,
-`text-align-last` and justification by letters (for scripts without spaces), hyphenation, row spans, fixed table layout, a closed
+`text-align-last` and justification by letters (for scripts without spaces), automatic hyphenation (`hyphens: auto`; `hyphens: none` still breaks at soft hyphens), row spans, fixed table layout, a closed
 `<details>`'s hidden content, multi-column layout (a container with `column-count` or
 `column-width` is a new formatting context, as it should be, but its content stays in one
 column), (Chromium still lays it out, invisibly, so its elements have

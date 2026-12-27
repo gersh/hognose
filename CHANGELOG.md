@@ -10,6 +10,10 @@ new; the README has what is verified and how it is tested.
   `hmtx`. `webfonts-woff2.html` has every box within 1 px of Chromium's and 100% of its pixels
   as Chromium paints them; WOFF2 copies of 40 installed fonts give the same metrics and glyph
   bitmaps as the originals.
+- **Soft hyphens**: `&shy;` is hidden, and lines break there with a hyphen shown, only where
+  the hyphen fits; min-content widths include it. Before, every soft hyphen was drawn as a
+  hyphen and no line broke there. `soft-hyphens.html`: every box within 1 px, 100.0% of
+  Chromium's pixels.
 - **`text-align: justify`**: lines spread to both edges, all but the last and those ended by a
   `<br>`; the inspector shows `justify`. `justify.html`: every box within 1 px, 100.0% of
   Chromium's pixels.
