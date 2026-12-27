@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG `<image>`**: pictures in SVG are fetched like `<img>` pictures and drawn in their box
+  by `preserveAspectRatio` (alignments, `meet`, `slice`, `none`), and hit anywhere in it.
+  `svg-image.html`: every box within 1 px, 100.0% of Chromium's pixels; a new GUI case loads
+  one over HTTP.
+- **Fix**: `xlink:href` on `<use>` and on gradients did nothing in HTML pages, whose parser
+  names the attribute `xlink href`; only SVG files worked.
 - **SVG focal radius**: a radial gradient's `fr` starts it on a circle about the focal point,
   drawn as a cone between two circles (`raster::shade` solves the general two-circle case,
   leaving unpainted what no circle reaches); with `reflect` and `repeat` the inside of the

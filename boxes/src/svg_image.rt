@@ -1,0 +1,134 @@
+//! SVG `<image>` (SVG 2 §5.7): a picture placed in its `x`, `y`, `width` and `height` box by
+//! `preserveAspectRatio`, drawn like an `<img>` (by `Item::Picture`), its bitmap found by the
+//! element. Only maps that scale and move (no turning or skewing) are drawn.
+
+use crate::Doc;
+use crate::svg::{Matrix, ONE, attr_num, mapped, mul};
+
+const LIMIT: i64 = 1 << 40;
+
+/// Where an `<image>` is drawn on the page, in 1/64 pixels, and the box it is clipped to with
+/// `slice`.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Placed {
+    /// The `<image>`, whose picture it is.
+    pub node: usize,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub clip: Option<(i64, i64, i64, i64)>,
+    /// Its `x`, `y`, `width` and `height` box, the element's box.
+    pub area: (i64, i64, i64, i64),
+}
+
+/// SVG element `n`'s link: `href`, else `xlink:href` (which the HTML parser names
+/// `xlink href`, and an SVG file's parser keeps as written).
+pub fn link(dom: &html::Dom, n: usize) -> Option<&[u8]> {
+    match dom.attribute(n, b"href") {
+        Some(h) => Some(h),
+        None => match dom.attribute(n, b"xlink href") {
+            Some(h) => Some(h),
+            None => dom.attribute(n, b"xlink:href"),
+        },
+    }
+}
+
+/// The URL `<image>` `n` shows, if `n` is one.
+pub fn href(dom: &html::Dom, n: usize) -> Option<&[u8]> {
+    let e = dom.element(n)?;
+    if e.ns != html::Ns::Svg || e.name.as_slice() != b"image" {
+        return None;
+    }
+    link(dom, n)
+}
+
+/// How `preserveAspectRatio` value `v` aligns: x and y (0 min, 1 mid, 2 max) and whether it
+/// slices, or None for `none`.
+fn aspect(v: Option<&[u8]>) -> Option<(u8, u8, bool)> {
+    let v = match v {
+        Some(v) => v,
+        None => return Some((1, 1, false)),
+    };
+    let (first, j) = word(v, 0);
+    if first.len() == 0 {
+        return Some((1, 1, false));
+    }
+    if first == b"none" {
+        return None;
+    }
+    let pick = |s: &[u8]| -> u8 {
+        if s == b"Min" { 0 } else if s == b"Max" { 2 } else { 1 }
+    };
+    let (ax, ay) = if first.len() == 8 && first[0] == b'x' && first[4] == b'Y' {
+        (pick(&first[1..4]), pick(&first[5..8]))
+    } else {
+        (1, 1)
+    };
+    let slice = word(v, j).0 == b"slice";
+    Some((ax, ay, slice))
+}
+
+/// The word of `v` at or after `i` (past spaces), and where it ends.
+fn word(v: &[u8], i: usize) -> (&[u8], usize) {
+    let a = crate::svg::skip(v, i).min(v.len());
+    let mut b = v.len();
+    for k in a..v.len() {
+        if let Some(c) = v.get(k) {
+            if c.is_ascii_whitespace() {
+                b = k;
+                break;
+            }
+        }
+    }
+    let b = b.min(v.len());
+    (&v[a.min(b)..b], b)
+}
+
+/// Where `<image>` `n`, drawn by `m`, puts its picture: none without a loaded picture, with no
+/// room, or for a map that turns or skews.
+pub fn placed(d: &Doc, n: usize, m: Matrix) -> Option<Placed> {
+    let p = d.pictures.iter().find(|p| p.node == n)?;
+    if p.width <= 0 || p.height <= 0 || m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 {
+        return None;
+    }
+    // The picture's own size in user units.
+    let (iw, ih) = (p.width.min(1 << 20) * ONE, p.height.min(1 << 20) * ONE);
+    let given = |name: &[u8]| -> Option<i64> {
+        let v = d.dom.attribute(n, name)?;
+        if v == b"auto" { None } else { Some(attr_num(d, n, name).max(0).min(LIMIT)) }
+    };
+    // A missing size keeps the picture's proportions.
+    let (w, h) = match (given(b"width"), given(b"height")) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, (w.saturating_mul(ih) / iw).min(LIMIT)),
+        (None, Some(h)) => ((h.saturating_mul(iw) / ih).min(LIMIT), h),
+        (None, None) => (iw, ih),
+    };
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (x, y) = (attr_num(d, n, b"x").max(-LIMIT).min(LIMIT), attr_num(d, n, b"y").max(-LIMIT).min(LIMIT));
+    let (dx, dy, dw, dh, clip) = match aspect(d.dom.attribute(n, b"preserveAspectRatio")) {
+        None => (x, y, w, h, false),
+        Some((ax, ay, slice)) => {
+            // The scale (fixed point) that meets or slices the box.
+            let sx = w.saturating_mul(ONE) / iw;
+            let sy = h.saturating_mul(ONE) / ih;
+            let s = if slice { sx.max(sy) } else { sx.min(sy) };
+            let (dw, dh) = (mul(iw, s).min(LIMIT), mul(ih, s).min(LIMIT));
+            let off = |a: u8, room: i64| -> i64 {
+                if a == 0 { 0 } else if a == 2 { room } else { room / 2 }
+            };
+            (x.saturating_add(off(ax, w.saturating_sub(dw))), y.saturating_add(off(ay, h.saturating_sub(dh))), dw, dh, slice)
+        }
+    };
+    // On the page, in 1/64 pixels.
+    let page = |r: (i64, i64, i64, i64)| -> (i64, i64, i64, i64) {
+        let (l, t, rr, b) = mapped(m, (r.0, r.1, r.0.saturating_add(r.2), r.1.saturating_add(r.3)));
+        (l / 1024, t / 1024, rr.saturating_sub(l) / 1024, b.saturating_sub(t) / 1024)
+    };
+    let (px, py, pw, ph) = page((dx, dy, dw, dh));
+    let area = page((x, y, w, h));
+    Some(Placed { node: n, x: px, y: py, w: pw, h: ph, clip: if clip { Some(area) } else { None }, area })
+}

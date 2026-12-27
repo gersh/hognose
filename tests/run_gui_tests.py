@@ -1250,6 +1250,27 @@ SITE['/svgurl.html'] = ("<!DOCTYPE html><style>body{margin:0} .g{fill:url(#g)}</
     "<stop offset=1 stop-color='#00aa00'/></linearGradient></defs>"
     "<rect class=g width=400 height=200 fill='#ff0000'/></svg>")
 
+SITE['/svgimage.html'] = ("<!DOCTYPE html><style>body{margin:0}</style>"
+    "<svg width=400 height=200><rect width=400 height=200 fill='#ff0000'/>"
+    "<image href='/square.png' width=400 height=200 preserveAspectRatio='none'/></svg>")
+
+def case_svg_image(base):
+    """An SVG <image> is fetched and drawn, stretched over the red behind it."""
+    g = Gui(base + '/svgimage.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        # The picture may come after the first frame.
+        for _ in range(20):
+            if near(at(c, 100, BAR + 20), GREEN):
+                break
+            c.request(True)
+            c.message()
+            time.sleep(0.1)
+        expect(c, 100, BAR + 20, GREEN, 'the image')
+        assert len(requested('/square.png')) > 0, 'the image was never fetched'
+    finally:
+        g.close()
+
 def case_svg_paint_url(base):
     """The page's CSS fill: url(#g) draws the gradient, and #g isn't fetched as an image (it
     would ask for the page again)."""
