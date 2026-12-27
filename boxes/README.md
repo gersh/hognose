@@ -49,6 +49,11 @@ control with the keyboard.
   its items inline (the old flexbox).
 - A `<button>`'s content is centred vertically when the button is taller than it (`button.rt`),
   as Chromium's button layout does; an absolutely positioned child isn't moved with it.
+- `text-indent`: a block's first line starts in by it (a length, a percentage of the block's
+  content width, or a `calc()` of both; negative for a hanging indent), at the right in a
+  right-to-left block; inherited, so a child block's first line is indented too, and an
+  anonymous block's only when it is its element's first child (CSS 2.1 §16.1); lines after a
+  `<br>` are not (`text-indent.html`: 100.0% of Chromium's pixels)
 - `letter-spacing` after every character and `word-spacing` on every space and no-break space
   (lengths, negative ones too), and `font-variant: small-caps` synthesized as Chromium
   synthesizes it for fonts without small capitals: runs of lowercase letters drawn as capitals
@@ -366,7 +371,7 @@ Not done: in grid, `grid-auto-flow` (always `row`, sparse), named lines in brack
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
-block do go beside them), writing modes, `text-indent`,
+block do go beside them), writing modes, `text-indent`'s `hanging` and `each-line`,
 justification, hyphenation, row spans, fixed table layout, a closed
 `<details>`'s hidden content, multi-column layout (a container with `column-count` or
 `column-width` is a new formatting context, as it should be, but its content stays in one

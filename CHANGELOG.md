@@ -10,6 +10,9 @@ new; the README has what is verified and how it is tested.
   `hmtx`. `webfonts-woff2.html` has every box within 1 px of Chromium's and 100% of its pixels
   as Chromium paints them; WOFF2 copies of 40 installed fonts give the same metrics and glyph
   bitmaps as the originals.
+- **`text-indent`**: lengths, percentages and `calc()`, negative for hanging indents,
+  inherited, at the right in right-to-left blocks. `text-indent.html`: every box within 1 px,
+  100.0% of Chromium's pixels.
 - **Text over floats**: the inline content of the boxes in flow is drawn after the floats
   (CSS 2.1 §E.2), so text a float covers is on top, and floats are clipped by the
   `overflow` boxes around them. Inline-blocks and inline images are drawn whole with the
