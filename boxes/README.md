@@ -194,8 +194,10 @@ control with the keyboard.
   around them, each drawn whole (its boxes, its floats, then its text), then the inline
   content of the boxes in flow, so text a float covers is drawn over it, as Chromium draws it
   (CSS 2.1 §E.2, steps 4, 5 and 7); floats and the text set aside are drawn inside the clips
-  that were open around them (`float-paint.html`, `float-over-text.html`: 99.9% of pixels, the rest where a clip cuts through a line of text;
-  an inline-block in a line is still drawn with the boxes in flow, before the floats); positioned
+  that were open around them; an atom on a line (an inline-block or inline image) is drawn
+  whole in its place among the line content, after the floats, as a float is drawn whole
+  (`float-paint.html`, `float-over-text.html`: 99.9% of pixels, the rest where a clip cuts
+  through a line of text); positioned
   boxes after the flow, sorted by `z-index` (stable, tree order for
   ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
   partial opacity keeps its positioned descendants to itself, drawn after it; one with

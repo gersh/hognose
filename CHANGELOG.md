@@ -12,7 +12,8 @@ new; the README has what is verified and how it is tested.
   bitmaps as the originals.
 - **Text over floats**: the inline content of the boxes in flow is drawn after the floats
   (CSS 2.1 §E.2), so text a float covers is on top, and floats are clipped by the
-  `overflow` boxes around them. `float-over-text.html`: 99.9% of pixels; four goldens
+  `overflow` boxes around them. Inline-blocks and inline images are drawn whole with the
+  line content, over floats too. `float-over-text.html`: 99.9% of pixels; four goldens
   updated (`tailwind` 99.9% → 100.0% of Chromium's pixels).
 - **Direction-control characters**: LRI, RLI, FSI and PDI isolate, LRO, RLO and PDF
   override, LRE and RLE embed (taken as isolates), and none is drawn or measured.
