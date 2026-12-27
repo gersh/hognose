@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG focal radius**: a radial gradient's `fr` starts it on a circle about the focal point,
+  drawn as a cone between two circles (`raster::shade` solves the general two-circle case,
+  leaving unpainted what no circle reaches); with `reflect` and `repeat` the inside of the
+  focal circle is spread too. `svg-focal-radius.html`: every box within 1 px, 100.0% of
+  Chromium's pixels.
 - **SVG stroke lengths**: `stroke-width`, `stroke-dasharray` and `stroke-dashoffset` take
   percentages (of the viewport's normalized diagonal), `em` and absolute units; a percentage
   width used to be read as user units, and a list with units was solid. Dashes of no length
