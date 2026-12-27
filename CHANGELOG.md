@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`display: inline-table`**: an inline table now sits on its line as an inline-block
+  does, on its first row's baseline, and the inspector shows it as `inline-table`. A table's
+  baseline with no cell on its row's baseline is the bottom of the lowest cell's content box,
+  and a `width` on a `display: table` that isn't `<table>` is its content box's, as in
+  Chromium (only `<table>` has `box-sizing: border-box`). `inline-table.html`: every box
+  within 1 px, 100.0% of Chromium's pixels.
 - **Matching bidi control characters**: a PDI now also ends the embeddings and overrides
   opened inside its isolate, a stray PDI is ignored, a PDF no longer ends an isolate, and
   overrides opened inside an isolate (or a `<bdo>`) apply to its text but not to the isolates
