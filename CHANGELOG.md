@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG dashes**: `stroke-dasharray` and `stroke-dashoffset` cut strokes into dashes, each
+  with the stroke's caps and joins, scaled with the shape (progress rings drawn with a dash
+  now show as arcs). `svg-dashes.html`: every box within 1 px, 100.0% of Chromium's pixels.
 - **SVG stroke joins and caps**: strokes now have miter joins (the initial value, beveled
   past `stroke-miterlimit`), `bevel` and `round` joins, and `butt`, `round` and `square`
   caps, where every join used to be round and caps could only be butt or round.

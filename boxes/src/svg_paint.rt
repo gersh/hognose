@@ -3,7 +3,7 @@
 //! (a fill by the even-odd rule where `fill-rule` says so).
 
 use crate::paint::Item;
-use crate::svg::{CAP_ROUND, CAP_SQUARE, JOIN_MITER, JOIN_ROUND, Look, MAX_SEGMENTS, ONE, dif, isqrt, lim, mul, shapes, sum};
+use crate::svg::{CAP_ROUND, CAP_SQUARE, DASHES, JOIN_MITER, JOIN_ROUND, Look, MAX_SEGMENTS, ONE, dif, isqrt, lim, mul, shapes, sum};
 use crate::Doc;
 use font::Outline;
 use font::scan::{render_even_odd, render_outline};
@@ -157,6 +157,101 @@ fn square(x: i64, y: i64, out: (i64, i64), half: i64) -> Vec<(i64, i64)> {
     oriented(v)
 }
 
+/// The point `t` of the way from `a` to `b`, `t` a fraction of `len` (page units).
+fn between(a: (i64, i64), b: (i64, i64), t: i64, len: i64) -> (i64, i64) {
+    if len <= 0 {
+        return a;
+    }
+    let f = lim(t.max(0).min(len).saturating_mul(ONE) / len);
+    (sum(a.0, mul(dif(b.0, a.0), f)), sum(a.1, mul(dif(b.1, a.1), f)))
+}
+
+/// Length `k` of `look`'s dash pattern (none below zero).
+fn dash(look: Look, k: usize) -> i64 {
+    match look.dashes.get(k) {
+        Some(&v) => v.max(0),
+        None => 0,
+    }
+}
+
+/// The most pieces a dashed line is cut into.
+const MAX_DASHES: usize = 4096;
+
+/// The dashes of the line along the points (round to the start if `closed`) by `look`'s
+/// pattern, each an open line; the line itself if it has no pattern.
+fn dashed(pts: &[(i64, i64)], closed: bool, look: Look) -> Vec<(Vec<(i64, i64)>, bool)> {
+    let mut out: Vec<(Vec<(i64, i64)>, bool)> = Vec::new();
+    let count = look.dash_count.min(DASHES);
+    let mut total: i64 = 0;
+    for k in 0..count {
+        total = total.saturating_add(dash(look, k));
+    }
+    if count == 0 || total <= 0 {
+        out.push((pts.to_vec(), closed));
+        return out;
+    }
+    // Where in the pattern the line starts.
+    let mut at = look.dash_offset % total;
+    if at < 0 {
+        at = at.saturating_add(total);
+    }
+    let mut i: usize = 0;
+    for _ in 0..count {
+        let len = dash(look, i % count);
+        if at < len {
+            break;
+        }
+        at = at.saturating_sub(len);
+        i = i.saturating_add(1) % count;
+    }
+    let mut left = dash(look, i % count).saturating_sub(at);
+    let mut on = i % 2 == 0;
+    let mut cur: Vec<(i64, i64)> = Vec::new();
+    let n = pts.len();
+    let segments = if closed { n } else { n.saturating_sub(1) };
+    let mut pieces: usize = 0;
+    for k in 0..segments {
+        let (Some(&a), Some(&b)) = (pts.get(k), pts.get(if k + 1 < n { k + 1 } else { 0 })) else {
+            continue
+        };
+        let dx = (dif(b.0, a.0) / 1024).max(-(1 << 28)).min(1 << 28);
+        let dy = (dif(b.1, a.1) / 1024).max(-(1 << 28)).min(1 << 28);
+        let len = isqrt(dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))).saturating_mul(1024);
+        if len <= 0 {
+            continue;
+        }
+        let mut t: i64 = 0;
+        for _ in 0..MAX_DASHES {
+            if t >= len || pieces >= MAX_DASHES {
+                break;
+            }
+            let step = left.min(len.saturating_sub(t));
+            if on && cur.len() == 0 {
+                cur.push(between(a, b, t, len));
+            }
+            t = t.saturating_add(step);
+            left = left.saturating_sub(step);
+            if on {
+                cur.push(between(a, b, t, len));
+            }
+            if left <= 0 {
+                if on && cur.len() >= 2 {
+                    out.push((cur.clone(), false));
+                }
+                cur = Vec::new();
+                i = (i % count).saturating_add(1) % count;
+                left = dash(look, i % count);
+                on = i % 2 == 0;
+                pieces += 1;
+            }
+        }
+    }
+    if on && cur.len() >= 2 {
+        out.push((cur, false));
+    }
+    out
+}
+
 /// A stroke `half` wide each side along the points, as quadrilaterals, joins and caps that all
 /// wind the same way (so the non-zero rule fills their union).
 fn stroke(pts: &[(i64, i64)], closed: bool, half: i64, look: Look) -> Vec<Vec<(i64, i64)>> {
@@ -248,7 +343,10 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
                     let Some(part) = s.parts.get(k) else {
                         continue
                     };
-                    lines.extend_from_slice(stroke(part.0.as_slice(), part.1, s.half, s.look).as_slice());
+                    let pieces = dashed(part.0.as_slice(), part.1, s.look);
+                    for piece in pieces.as_slice() {
+                        lines.extend_from_slice(stroke(piece.0.as_slice(), piece.1, s.half, s.look).as_slice());
+                    }
                 }
                 mask(lines.as_slice(), c, true, false, ox, oy, out);
             }
@@ -325,7 +423,10 @@ pub fn hit(d: &Doc, root: usize, area: (i64, i64, i64, i64), x: i64, y: i64) -> 
                     let Some(part) = s.parts.get(k) else {
                         continue
                     };
-                    lines.extend_from_slice(stroke(part.0.as_slice(), part.1, s.half, s.look).as_slice());
+                    let pieces = dashed(part.0.as_slice(), part.1, s.look);
+                    for piece in pieces.as_slice() {
+                        lines.extend_from_slice(stroke(piece.0.as_slice(), piece.1, s.half, s.look).as_slice());
+                    }
                 }
                 on = winds(lines.as_slice(), x, y, false);
             }

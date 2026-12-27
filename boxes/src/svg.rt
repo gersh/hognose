@@ -7,7 +7,8 @@
 //!
 //! Numbers are fixed point with 16 fractional bits, page coordinates in 1/65536 pixels. Curves
 //! are cut into 16 lines each; arcs are made cubics first (`svg_arc`). Not done:
-//! `clip-rule`, and a `fill-rule` from the page's CSS outside the SVG; gradients and patterns (a `url(...)` paint draws nothing); dashes;
+//! `clip-rule`, and a `fill-rule` from the page's CSS outside the SVG; gradients and patterns (a `url(...)` paint draws nothing);
+//! percentages in dash lengths, and caps on dashes of no length;
 //! `text`, `image` and a `use` of another file; masks are one strength each (`svg_mask`). The paint properties are read from the attributes and from CSS
 //! inside the `<svg>` (`svg_css`).
 
@@ -777,6 +778,72 @@ pub struct Look {
     pub cap: u8,
     pub join: u8,
     pub miter: i64,
+    /// `stroke-dasharray`: the first `dash_count` lengths (an odd list given twice), dash and
+    /// gap in turn; none for a solid stroke. In user units until `shapes` puts them on the page.
+    pub dashes: [i64; DASHES],
+    pub dash_count: usize,
+    /// `stroke-dashoffset`: how far into the pattern the stroke starts.
+    pub dash_offset: i64,
+}
+
+/// The most lengths a dash pattern keeps.
+pub const DASHES: usize = 8;
+
+/// The lengths of `stroke-dasharray` value `v`, with their count: an odd list twice over, and
+/// none (a solid stroke) for `none`, an invalid list or one adding up to zero.
+fn dash_list(v: &[u8]) -> ([i64; DASHES], usize) {
+    let mut out = [0i64; DASHES];
+    let mut n: usize = 0;
+    let mut total: i64 = 0;
+    let mut i: usize = 0;
+    for _ in 0..DASHES {
+        let Some((x, j)) = number(v, i) else {
+            break
+        };
+        if x < 0 || v.get(j) == Some(&b'%') {
+            return ([0; DASHES], 0);
+        }
+        if let Some(slot) = out.get_mut(n) {
+            *slot = x.min(LIMIT);
+            n += 1;
+        }
+        total = total.saturating_add(x);
+        i = j;
+    }
+    // Anything left but separators makes the list invalid.
+    if n == 0 || total <= 0 || skip(v, i) < v.len() {
+        return ([0; DASHES], 0);
+    }
+    if n % 2 == 1 {
+        let m = n;
+        for k in 0..m {
+            let v = match out.get(k) {
+                Some(&v) => v,
+                None => 0,
+            };
+            if let Some(slot) = out.get_mut(n) {
+                *slot = v;
+                n += 1;
+            }
+        }
+        if n % 2 == 1 {
+            // Too long to give twice within the pattern kept: solid.
+            return ([0; DASHES], 0);
+        }
+    }
+    (out, n)
+}
+
+/// Look `l` with its dash lengths and offset scaled by `scale` onto the page.
+fn on_page(l: Look, scale: i64) -> Look {
+    let mut q = l;
+    for k in 0..DASHES {
+        if let (Some(slot), Some(&v)) = (q.dashes.get_mut(k), l.dashes.get(k)) {
+            *slot = mul(v, scale);
+        }
+    }
+    q.dash_offset = mul(l.dash_offset, scale);
+    q
 }
 
 /// What an element paints with, inherited down the tree: the fill and stroke colors (none, or
@@ -890,6 +957,18 @@ fn paint_of(d: &Doc, c: &Declared, n: usize, p: Paint) -> Paint {
             _ => {}
         }
     }
+    if let Some(v) = c.get(d, n, b"stroke-dasharray") {
+        let (list, count) = dash_list(v);
+        q.look.dashes = list;
+        q.look.dash_count = count;
+    }
+    if let Some(v) = c.get(d, n, b"stroke-dashoffset") {
+        if let Some((o, j)) = number(v, 0) {
+            if v.get(j) != Some(&b'%') {
+                q.look.dash_offset = o;
+            }
+        }
+    }
     if let Some(v) = c.get(d, n, b"stroke-miterlimit") {
         if let Some((m, _)) = number(v, 0) {
             // Below 1 is an error, and the value is ignored.
@@ -944,7 +1023,7 @@ fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
 /// The shapes of `<svg>` `root` laid out in content box `area`, in the order they are drawn.
 pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let mut out: Vec<Drawn> = Vec::new();
-    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE }, opacity: ONE, even_odd: false };
+    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE, dashes: [0; DASHES], dash_count: 0, dash_offset: 0 }, opacity: ONE, even_odd: false };
     let top = viewport(d, root, area);
     let c = declared(d, root);
     // Each element to draw, with its map to the page, what it paints with, and the `<use>` it
@@ -1028,7 +1107,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             fill: fade(p.fill, p.opacity),
             stroke: fade(p.stroke, p.opacity),
             half: mul(p.width, scale) / 2,
-            look: p.look,
+            look: on_page(p.look, scale),
             even_odd: p.even_odd,
             rect: mapped(m, own),
         });
