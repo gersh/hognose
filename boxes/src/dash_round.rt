@@ -9,8 +9,8 @@
 //!
 //! The dashes are drawn into a coverage mask, 4 × 4 samples a pixel: each sample in the ring is
 //! placed along the centerline at its nearest point on it (a polyline with 16 pieces a corner).
-//! Only borders whose four sides have one style, width and color are drawn so; the others stay
-//! solid. Dashed and dotted outlines around rounded corners are drawn the same way.
+//! Each dashed or dotted side is drawn so, clipped to its part of the ring; sides of one style,
+//! width and color share a pattern. Dashed and dotted outlines around rounded corners are drawn the same way.
 
 use crate::block::{add, clamp, sub};
 use crate::paint::Item;
@@ -30,40 +30,56 @@ const SUB: i64 = 4;
 /// a clockwise rounded rectangle at its bottom edge's left end.
 const START: usize = 1;
 
-/// Whether the dashes are the corner-following kind, and if so draws them: box `v`'s border box
-/// `outer` (rounded), its side widths `widths` (top, right, bottom, left).
-pub fn ring(out: &mut Vec<Item>, v: &visual::Visual, outer: Shape, widths: [i64; 4]) -> bool {
+/// Draws box `v`'s dashed and dotted border sides around its rounded border box `outer`, side
+/// widths `widths` (top, right, bottom, left), and says which sides it drew: each side's dashes
+/// clipped to its part of the ring, up to the lines from the outer corners to the inner ones,
+/// sides of one style, width and color drawn together. A side with no room for two dashes is
+/// left to be drawn solid.
+pub fn sides(out: &mut Vec<Item>, v: &visual::Visual, outer: Shape, widths: [i64; 4]) -> [bool; 4] {
     let sides = [&v.border_top, &v.border_right, &v.border_bottom, &v.border_left];
-    let style = v.border_top.style;
-    if style != BorderStyle::Dashed && style != BorderStyle::Dotted {
-        return false;
-    }
-    let w = widths[0];
-    let argb = v.border_top.color;
+    let mut drawn = [false; 4];
     for k in 0..4 {
-        if sides[k].style != style || widths[k] != w || sides[k].color != argb {
-            return false;
+        let style = sides[k].style;
+        let w = widths[k];
+        if drawn[k] || (style != BorderStyle::Dashed && style != BorderStyle::Dotted) || w <= 0 {
+            continue;
+        }
+        let argb = sides[k].color;
+        let mut which = [false; 4];
+        for m in 0..4 {
+            if sides[m].style == style && widths[m] == w && sides[m].color == argb {
+                which[m] = true;
+            }
+        }
+        if argb >> 24 == 0 || stroke_sides(out, outer, widths, w, which, style == BorderStyle::Dotted, argb) {
+            for m in 0..4 {
+                if which[m] {
+                    drawn[m] = true;
+                }
+            }
         }
     }
-    if w <= 0 || outer.w <= 0 || outer.h <= 0 || outer.w > LARGEST || outer.h > LARGEST || w > LARGEST {
-        return false;
-    }
-    if argb >> 24 == 0 {
-        return true;
-    }
-    stroke(out, outer, w, style == BorderStyle::Dotted, argb)
+    drawn
 }
 
 /// Draws the dashes (dots if `dotted`) of a ring `w` wide inside rounded rectangle `outer`, in
 /// `argb`; false, drawing nothing, if it has no room for two of them (to be drawn solid). Used
-/// for borders and for outlines.
+/// for outlines.
 pub fn stroke(out: &mut Vec<Item>, outer: Shape, w: i64, dotted: bool, argb: u32) -> bool {
+    stroke_sides(out, outer, [w, w, w, w], w, [true; 4], dotted, argb)
+}
+
+/// The dashes of a ring of side widths `widths` inside `outer`, `w` long across, on the sides in
+/// `which` only.
+fn stroke_sides(out: &mut Vec<Item>, outer: Shape, widths: [i64; 4], w: i64, which: [bool; 4], dotted: bool, argb: u32) -> bool {
     if w <= 0 || outer.w <= 0 || outer.h <= 0 || outer.w > LARGEST || outer.h > LARGEST || w > LARGEST {
         return false;
     }
-    let widths = [w, w, w, w];
-    let half = w / 2;
-    let center = crate::round::inset(outer, [half, half, half, half]);
+    let mut widths = widths;
+    for k in 0..4 {
+        widths[k] = widths[k].max(0).min(LARGEST);
+    }
+    let center = crate::round::inset(outer, [widths[0] / 2, widths[1] / 2, widths[2] / 2, widths[3] / 2]);
     let inner = crate::round::inset(outer, widths);
     let (pts, marks) = centerline(center);
     let lengths = cumulative(pts.as_slice());
@@ -110,7 +126,7 @@ pub fn stroke(out: &mut Vec<Item>, outer: Shape, w: i64, dotted: bool, argb: u32
                 for si in 0..SUB {
                     let sx = add(px, si * step + step / 2);
                     let sy = add(py, sj * step + step / 2);
-                    if !inside(outer, sx, sy) || inside(inner, sx, sy) {
+                    if !inside(outer, sx, sy) || inside(inner, sx, sy) || !which[side_of(outer, widths, sx, sy) % 4] {
                         continue;
                     }
                     let (s, _) = nearest(pts.as_slice(), lengths.as_slice(), sx, sy);
@@ -139,6 +155,36 @@ pub fn stroke(out: &mut Vec<Item>, outer: Shape, w: i64, dotted: bool, argb: u32
     }
     out.push(Item::Mask { x: x0.saturating_mul(PX), y: y0.saturating_mul(PX), w: pw as usize, h: ph as usize, cov, argb });
     true
+}
+
+/// Which side of the ring of widths `widths` inside `outer` point `(x, y)` is on: the side whose
+/// edge is nearest in proportion to its width, so that two sides meet on the line from their
+/// outer corner to their inner one. A side of no width has no part.
+fn side_of(outer: Shape, widths: [i64; 4], x: i64, y: i64) -> usize {
+    let far: i64 = 1 << 24;
+    let d = [
+        sub(y, outer.y).max(0).min(far),
+        sub(add(outer.x, outer.w), x).max(0).min(far),
+        sub(add(outer.y, outer.h), y).max(0).min(far),
+        sub(x, outer.x).max(0).min(far),
+    ];
+    let mut best: usize = 4;
+    for k in 0..4 {
+        let p = widths[k].max(0).min(far);
+        if p == 0 {
+            continue;
+        }
+        if best == 4 {
+            best = k;
+            continue;
+        }
+        let q = widths[best % 4].max(1).min(far);
+        // d[k] / p < d[best] / q
+        if d[k].saturating_mul(q) < d[best % 4].saturating_mul(p) {
+            best = k;
+        }
+    }
+    best % 4
 }
 
 /// The dash length and the period (dash and gap) for a closed path `total` long, with nominal

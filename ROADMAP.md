@@ -141,13 +141,14 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
 - Text overflow: a right-to-left word cut inside itself. (Done: `text-overflow: ellipsis`,
   100% of the hand page's pixels; a string, and right-to-left lines, which now overflow past
   the left as Chromium's do, 100%.)
-- Borders and outlines: dashed and dotted rounded borders whose sides differ in style, width
-  or color (drawn solid). (Done: `double` sides, Chromium's stripes, 100% of the
+- Borders and outlines: Blink's own corner joins where a rounded border's sides differ in
+  color (one side covers the other). (Done: `double` sides, Chromium's stripes, 100% of the
   hand page's pixels; `dashed` and `dotted` sides with Chromium's
   dash lengths and fitted gaps, round dots from 3 px, 99.7% of the hand page's pixels;
   `outline` and `outline-offset`, 99.9%; dashed and dotted borders on rounded boxes, the
   dashes running round the corners as Chromium strokes them, 99.7%; dashed and dotted
-  outlines around rounded corners, 99.9%.)
+  outlines around rounded corners, 99.9%; rounded borders whose dashed sides differ in
+  style, width or color, 99.9%.)
 - `:hover`/`:focus` once the window tracks the pointer. (Done: generated content, `::before`
   and `::after` with strings, `attr()` and quotes, every box within 1 px of Chromium's on the
   hand page and 99.9% of its pixels; Wikipedia's main page went from 4.2% to 6.2% of boxes in
