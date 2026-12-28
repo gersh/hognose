@@ -1,0 +1,135 @@
+//! Frames (`<iframe>`): a frame's document laid out at the frame's content size and drawn into
+//! a picture, which the frame then shows as an image shows its own. A frame is transparent where
+//! its document draws nothing, as Chromium's are: unless its root or body has a background, it
+//! is drawn twice, over black and over white, and each pixel's opacity is read from the
+//! difference. Its own frames, pictures and web fonts aren't drawn, and it has no scripts.
+
+use html::{Dom, Tag};
+
+use crate::paint::{Bitmap, display_list, paint};
+use crate::{Doc, Kind, Layout, layout, visual_of};
+use font::{Cache, Font};
+use raster::Canvas;
+
+/// The most frames drawn for a page, and the largest side of one, in pixels.
+pub const MAX_FRAMES: usize = 16;
+pub const MAX_SIDE: i64 = 4096;
+
+fn root_of(dom: &Dom) -> Option<usize> {
+    for &c in dom.children(0) {
+        if dom.is_html(c, Tag::Html) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Whether the document's root or body has a background: the canvas is then painted with it.
+fn own_background(d: &Doc, root: usize) -> bool {
+    if visual_of(d, root).background >> 24 != 0 {
+        return true;
+    }
+    for &c in d.dom.children(root) {
+        if d.dom.is_html(c, Tag::Body) && visual_of(d, c).background >> 24 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A pixel's red, green and blue.
+fn channels(p: u32) -> [u32; 3] {
+    [(p >> 16) & 255, (p >> 8) & 255, p & 255]
+}
+
+/// The document `page` (a frame's `srcdoc`, or what its `src` gave) drawn at `w` × `h` CSS
+/// pixels in the browser's `fonts`, as the picture of node `node`; none if it has no root.
+pub fn draw(page: &[u8], fonts: &[Font], node: usize, w: i64, h: i64) -> Option<Bitmap> {
+    let w = w.max(1).min(MAX_SIDE);
+    let h = h.max(1).min(MAX_SIDE);
+    let mut dom = html::parse(page).dom;
+    let root = root_of(&dom)?;
+    let screen = Some(css::media::Screen { width: w, height: h });
+    let sheets = css::cascade::style_elements(&dom, root);
+    css::generated::generate(&mut dom, root, sheets.as_slice(), screen);
+    let styles = css::cascade::compute_on(&dom, root, sheets.as_slice(), screen);
+    let (visuals, grids) = visual::compute_grids(&dom, root, sheets.as_slice(), w, h, styles.as_slice());
+    let d = Doc {
+        dom: &dom,
+        styles: styles.as_slice(),
+        visuals: visuals.as_slice(),
+        grids: &grids,
+        fonts,
+        faces: &[],
+        pictures: &[],
+        controls: &[],
+        focus: usize::MAX,
+        width: w,
+        height: h,
+    };
+    let l = layout(&d, root);
+    let items = display_list(&d, &l, root);
+    let (cw, ch) = (w as usize, h as usize);
+    let mut caches: Vec<Cache> = Vec::new();
+    let own = own_background(&d, root);
+    let mut dark = Canvas::new(cw, ch, if own { l.canvas & 0xffffff } else { 0 })?;
+    paint(items.as_slice(), &mut dark, fonts, &mut caches, &[], 0);
+    let mut rgba: Vec<u8> = Vec::new();
+    if own {
+        for &p in dark.pixels() {
+            let c = channels(p);
+            rgba.extend_from_slice(&[c[0].min(255) as u8, c[1].min(255) as u8, c[2].min(255) as u8, 255]);
+        }
+        return Some(Bitmap { node, width: cw, height: ch, rgba });
+    }
+    let mut light = Canvas::new(cw, ch, 0xffffff)?;
+    paint(items.as_slice(), &mut light, fonts, &mut caches, &[], 0);
+    for (&p, &q) in dark.pixels().iter().zip(light.pixels().iter()) {
+        let b = channels(p);
+        let wh = channels(q);
+        // Over black a pixel is a·c; over white a·c + (1 − a)·255: they differ by (1 − a)·255.
+        let mut gap: u32 = 0;
+        for i in 0..3 {
+            gap = gap.max(wh[i].saturating_sub(b[i]));
+        }
+        let a = 255u32.saturating_sub(gap.min(255));
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let un = |v: u32| (v.saturating_mul(255) / a).min(255) as u8;
+            rgba.extend_from_slice(&[un(b[0]), un(b[1]), un(b[2]), a.min(255) as u8]);
+        }
+    }
+    Some(Bitmap { node, width: cw, height: ch, rgba })
+}
+
+/// The pictures of the frames laid out in `l` with a document: their `srcdoc`, else the one
+/// `pages` holds for them (what their `src` gave, by node), each drawn at its content size; at
+/// most `MAX_FRAMES`.
+pub fn frames(d: &Doc, l: &Layout, pages: &[(usize, Vec<u8>)]) -> Vec<Bitmap> {
+    let mut out: Vec<Bitmap> = Vec::new();
+    for b in l.boxes.as_slice() {
+        if out.len() >= MAX_FRAMES {
+            break;
+        }
+        if b.kind != Kind::Image || !d.dom.is_html(b.node, Tag::Iframe) || out.iter().any(|m| m.node == b.node) {
+            continue;
+        }
+        let page: Option<&[u8]> = match d.dom.attribute(b.node, b"srcdoc") {
+            Some(s) => Some(s),
+            None => pages.iter().find(|p| p.0 == b.node).map(|p| p.1.as_slice()),
+        };
+        let Some(page) = page else {
+            continue
+        };
+        let w = b.content_width().saturating_add(32) / 64;
+        let h = b.h.saturating_sub(b.vertical_extra()).saturating_add(32) / 64;
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        if let Some(m) = draw(page, d.fonts, b.node, w, h) {
+            out.push(m);
+        }
+    }
+    out
+}

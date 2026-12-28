@@ -1,0 +1,89 @@
+//! Frames' documents from their `src`: fetched as the page's other resources are, kept only if
+//! the page's policy lets it load them (`frame-src`) and they agree to be framed by it (their
+//! `frame-ancestors`, else their `X-Frame-Options`). Each is drawn as a picture
+//! (`boxes::frame`): its own scripts, frames, style sheets and images aren't loaded.
+
+use html::{Dom, Tag};
+use net::Fetched;
+use web::url::Url;
+
+use crate::{Fetcher, decode, is_html, is_text, plain_html, policy, same_origin, send_with};
+
+/// Whether `got`, fetched for a frame of the page at `page`, may be shown there: by its own
+/// policies' `frame-ancestors` if they have one, else by its `X-Frame-Options` (HTML §7.1.7:
+/// `deny` anywhere in it refuses; otherwise `sameorigin` in every value asks for the page to
+/// have the document's origin; any other value is ignored).
+pub fn may_frame(got: &Fetched, page: &Url) -> bool {
+    let mut p = csp::none();
+    csp::add(&mut p, got.csp.as_slice());
+    if let Some(allowed) = csp::ancestors(&p, page, &got.url) {
+        return allowed;
+    }
+    let mut values = 0usize;
+    let mut same = 0usize;
+    for v in got.frame_options.split(|&c| c == b',') {
+        let v = v.trim_ascii();
+        if v.eq_ignore_ascii_case(b"deny") {
+            return false;
+        }
+        if v.len() > 0 {
+            values = values.saturating_add(1);
+        }
+        if v.eq_ignore_ascii_case(b"sameorigin") {
+            same = same.saturating_add(1);
+        }
+    }
+    if same > 0 && same == values {
+        return same_origin(page, &got.url);
+    }
+    true
+}
+
+/// The documents of the frames under `root` that have a `src` and no `srcdoc`, by node, at
+/// most `boxes::frame::MAX_FRAMES`: `http:` and `https:` ones fetched from the page at `page`
+/// (with `base` its base URL), as HTML or plain text.
+#[partial]
+#[unconfined]
+pub fn frame_pages(dom: &Dom, root: usize, base: &Url, page: &Url, f: &mut Fetcher) -> Vec<(usize, Vec<u8>)> {
+    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut tried: usize = 0;
+    for &n in css::selector::tree(dom, root).order.as_slice() {
+        if tried >= boxes::frame::MAX_FRAMES {
+            break;
+        }
+        if !dom.is_html(n, Tag::Iframe) || dom.attribute(n, b"srcdoc").is_some() {
+            continue;
+        }
+        let Some(src) = dom.attribute(n, b"src") else {
+            continue
+        };
+        let Some(url) = web::url::parse(src.trim_ascii(), Some(base)) else {
+            continue
+        };
+        if url.scheme.as_slice() != b"http" && url.scheme.as_slice() != b"https" {
+            continue;
+        }
+        if !policy::permitted(f, csp::FRAME, &url, page) {
+            continue;
+        }
+        tried += 1;
+        let origin = net::by_page(page, false);
+        let Ok(got) = send_with(f, &url, b"GET", b"", b"", &origin) else {
+            continue
+        };
+        if got.status >= 400 || !may_frame(&got, page) {
+            continue;
+        }
+        let ct = match &got.content_type {
+            Some(c) => Some(c.as_slice()),
+            None => None,
+        };
+        let text = decode(got.body.as_slice(), ct);
+        if is_html(&got.content_type) {
+            out.push((n, text));
+        } else if is_text(&got.content_type) {
+            out.push((n, plain_html(text.as_slice())));
+        }
+    }
+    out
+}

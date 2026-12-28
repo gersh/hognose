@@ -7,6 +7,10 @@ elements; `loader/src/policy.rt`) and asks this crate before:
 - each external script (`script-src-elem`, `script-src`, `default-src`), style sheet
   (`style-src-elem`, `style-src`, `default-src`), image, `data:` included (`img-src`), and
   script request (`connect-src`);
+- each frame's `src` (`frame-src`, `child-src`, `default-src`), and whether the document a
+  frame fetched agrees to be shown in this page: its own policies' `frame-ancestors`
+  (`ancestors`; no fallback, and `'none'` refuses every page), and without one its
+  `X-Frame-Options` (`loader/src/frames.rt`);
 - each of the page's inline scripts and `<style>` elements, by its nonce or `'unsafe-inline'`;
 - the page's `style` attributes (`style-src-attr`, `style-src`, `default-src`), by
   `'unsafe-inline'` alone: where they're blocked the loader marks the document
@@ -37,7 +41,7 @@ The crate is `#![total]`. Proved:
 Four planted bugs check that the prover bites.
 
 Not done: `'unsafe-hashes'` (a hash for an attribute's code), `WebAssembly` compiling isn't refused (the engine
-has none), frames, fonts and media aren't loaded so their directives don't come up, there are no
+has none), media isn't loaded so its directives don't come up, there are no
 reports (`report-uri`, `report-to`), `Content-Security-Policy-Report-Only` is ignored, and
 `'strict-dynamic'` is a source that matches nothing. Scripts that scripts insert with a `src`
 aren't loaded at all.

@@ -186,6 +186,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path.startswith('/framed/'):
+            # A frame's document, red unless it may be shown, with the headers that say so.
+            name = path[len('/framed/'):]
+            color = {'ok.html': '#0000ff', 'same.html': '#00aa00'}.get(name, '#ff0000')
+            body = f"<body style='margin:0;background:{color}'>".encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            if name == 'deny.html':
+                self.send_header('X-Frame-Options', 'DENY')
+            if name == 'same.html':
+                self.send_header('X-Frame-Options', 'SAMEORIGIN')
+            if name == 'none.html':
+                self.send_header('Content-Security-Policy', "frame-ancestors 'none'")
+            if name == 'ancestors.html':
+                # frame-ancestors wins over X-Frame-Options, either way.
+                self.send_header('X-Frame-Options', 'SAMEORIGIN')
+                self.send_header('Content-Security-Policy', "frame-ancestors 'self'")
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif path == '/css/site.css':
             self.reply(SITE[path].encode(), 'text/css')
         elif path == '/echo':
@@ -1343,6 +1363,34 @@ def case_go_while_loading(base):
         assert requested('/blue.html'), 'the second address was not fetched'
     finally:
         g.close()
+
+def frame(attr):
+    return f"<iframe {attr} style='display:block; border:0; width:200px; height:50px'></iframe>"
+
+SITE['/frames.html'] = (STYLE + frame("srcdoc=\"<body style='margin:0;background:#00aa00'>\"")
+    + frame("src=/framed/ok.html") + frame("src=/framed/deny.html") + frame("src=/framed/none.html")
+    + frame("src=/framed/same.html") + frame("src=http://localhost:PORT/framed/same.html")
+    + frame("src=http://localhost:PORT/framed/ancestors.html"))
+
+def case_frames(base):
+    """Frames show their documents: a srcdoc, a src, and not one that refuses this page (by
+    X-Frame-Options DENY, frame-ancestors 'none', SAMEORIGIN from another origin, or
+    frame-ancestors 'self' from another origin despite its X-Frame-Options), with scripts on
+    and off."""
+    for flags in (['--engine', ENGINE], []):
+        g = Gui(base + '/frames.html', flags)
+        try:
+            c = g.connect()
+            expect(c, 100, BAR + 25, GREEN, 'the srcdoc frame')
+            expect(c, 100, BAR + 75, BLUE, 'the frame from its src')
+            expect(c, 100, BAR + 125, WHITE, 'a frame of a document with X-Frame-Options: DENY')
+            expect(c, 100, BAR + 175, WHITE, "a frame of a document with frame-ancestors 'none'")
+            expect(c, 100, BAR + 225, GREEN, 'a frame of a same-origin SAMEORIGIN document')
+            expect(c, 100, BAR + 275, WHITE, 'a frame of another origin\'s SAMEORIGIN document')
+            expect(c, 100, BAR + 325, WHITE, "another origin's frame-ancestors 'self'")
+            assert requested('/framed/ok.html')
+        finally:
+            g.close()
 
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith('case_')]
 

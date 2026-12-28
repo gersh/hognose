@@ -5,6 +5,15 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Frames show their documents.** An `<iframe>` draws its `srcdoc`, or the document its `src`
+  gives over http or https, laid out at the frame's size, transparent where it draws nothing
+  (99.8% of pixels as Chromium on `tests/boxes/frames.html`). A frame's `src` follows the
+  page's `frame-src`, and the document is shown only if its `frame-ancestors`, else its
+  `X-Frame-Options`, allows the page. Frames are pictures for now: their own scripts, images
+  and frames aren't loaded, and clicks don't reach into them.
+- **Inset, outset, groove and ridge borders shade as Chromium's.** Without a color they're
+  drawn from #eeeeee (but a table's and a cell's), very dark colors are lightened first and
+  near-white ones aren't lightened.
 - **A page's pictures are bounded.** At most 32 images (proved) and 256 MiB of pixels
   together; past that an image shows as one that didn't load. The window had been adding
   pictures without the loader's check.

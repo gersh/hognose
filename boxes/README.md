@@ -509,7 +509,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,311,860 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,323,786 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -612,6 +612,18 @@ line may break (so a `nowrap` footnote mark may still go to the next line). A wr
 element inside a `nowrap` one isn't matched: Chromium lets the line break after it. Other UAX #14 classes (slashes and quotes outside ASCII, emoji) and `word-break`,
 `line-break` and `overflow-wrap` aren't read.
 
+A frame (`frame.rt`) shows its document, from `srcdoc` or what the loader fetched for its
+`src`, laid out at the frame's content size and drawn as its picture. Where the document draws
+nothing the frame is transparent, as Chromium's are: unless its root or body has a background
+it is drawn over black and over white, and each pixel's opacity is the difference. Its own
+frames, pictures, web fonts and scripts aren't loaded. At most 16 frames a page are drawn, at
+most 4096 pixels a side. `tests/boxes/frames.html` matches Chromium at 99.8% of pixels.
+
+Inset, outset, groove and ridge borders are shaded as Chromium shades them: the dark side
+`Color::Dark`, the light side `Color::Light`, but a color as dark as #202020 is first made
+lighter and one as light as #ececec isn't made lighter, and a `currentcolor` one is drawn from
+#eeeeee unless it is a table's or a cell's (`tests/boxes/border-shades.html`, 99.9%).
+
 `<video>`, `<canvas>` and `<iframe>` are replaced elements of 300 by 150 unless their `width`
 and `height` (attributes or CSS) say otherwise, a video's or canvas's attributes giving its
 proportions; `<audio controls>` is 300 by 54 and `<audio>` without controls isn't shown. A
@@ -655,11 +667,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 186 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 188 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 372/372 page layouts, 11,786/11,786 elements;
+    800 and 360 px wide: 376/376 page layouts, 11,874/11,874 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

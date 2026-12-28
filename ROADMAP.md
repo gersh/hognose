@@ -103,8 +103,12 @@ shows (the README's site table lists what the suite's sites miss):
 - shaping for Indic conjuncts (`@font-face` with WOFF2, WOFF, TrueType and OpenType is
   done) (Arabic letters join now; color emoji and their sequences are drawn);
 - table cells spanning rows (inline SVG shapes, text, arcs and SVG files are drawn);
-- playing video and audio, and loading frames (`<iframe>`): they take their room, and a
-  video shows its poster, but nothing plays and a frame stays empty.
+- playing video and audio: they take their room and a video shows its poster, but nothing
+  plays. Frames (`<iframe>`) show their documents (`srcdoc`, or `src` over http and https
+  when the page's `frame-src` and the document's `frame-ancestors` or `X-Frame-Options`
+  allow it) in the window, drawn as pictures: their own scripts, style sheets, images and
+  frames aren't loaded, clicks and scrolling don't reach into them, and the text browser
+  doesn't show them.
 
 **JavaScript is slow.** The interpreter takes about 1.8 ns per WebAssembly instruction. That
 makes QuickJS 50–90× slower than native, and a JIT browser is faster again. Menus and content
