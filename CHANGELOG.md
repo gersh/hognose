@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Underlines skip descenders.** `text-decoration-skip-ink` (`auto` by default, as in
+  browsers): underlines and overlines leave a gap where a glyph crosses them, worked out from
+  the glyph outlines as Chromium's Skia does (`skip-ink.html`, 99.9% of pixels; every gap but
+  an antialiased line-end pixel). The ten other pages with underlines all came closer to
+  Chromium. A double underline's second line moved a pixel down, to where Blink puts it.
 - **Color emoji.** Emoji the text faces lack are drawn in color from Noto Color Emoji, where
   it is installed (the Docker image and installers include it): the `font` crate reads its
   PNG glyphs (`CBLC`/`CBDT`), `raster` draws them scaled to the text, and an emoji by default
@@ -14,8 +19,9 @@ new; the README has what is verified and how it is tested.
   (families, professions, the rainbow flag) are one emoji, joined by the emoji font's `ccmp`
   ligatures (`font::gsub`, all 3,993 of its sequences as HarfBuzz joins them); a character
   followed by U+FE0F is drawn in the emoji font, as Chromium does (`emoji-sequences.html`,
-  every box within 1 px, 99.7% of pixels). JSR's page, whose emoji end in U+FE0F, went
-  from 98.3% to 100% of tiles.
+  every box within 1 px, 99.7% of pixels). (JSR's tiles, said
+  then to have reached 100% from its emoji, only moved with its logo's animation: Chromium's
+  screenshot had caught the squares settled. Its baseline is back at 98.3%.)
 - **Up to eight gradient layers** in one background, where only the two topmost were drawn
   (`gradient-layers.html`, 99.8% of pixels; patterns built of stacked gradients now look right).
 - **`background-clip: text`** shows the background through the glyphs, as browsers do:

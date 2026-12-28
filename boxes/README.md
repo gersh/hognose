@@ -443,8 +443,17 @@ control with the keyboard.
   underline's top half of it below the baseline, rounded up; Blink's dash and dot lengths and
   its wavy curves). The hand page `text-decoration.html` matches 99.9% of Chromium's pixels.
   Dashes, dots and waves are laid from where the line's content starts, so they run on from
-  word to word. Not yet: gaps where descenders cross an underline
-  (`text-decoration-skip-ink`).
+  word to word. Underlines and overlines skip ink (`text-decoration-skip-ink: auto`, the
+  initial value; `skip_ink.rt`): each glyph's outline is cut by a band from half a pixel inside
+  the line's top to half a pixel inside its bottom, its thickness unrounded, and the line leaves
+  a gap from the outline's leftmost to its rightmost point there, widened by the thickness (at
+  most 13 px) each side, its ends rounded to whole pixels, as Blink clips the line by Skia's
+  glyph intercepts; the word's neighbours of the same element are skipped too, since Blink
+  clips a whole text fragment's line (`decoration_ink.rt`). A double line's second line is the
+  thickness, unrounded, and a pixel past the first. `skip-ink.html` matches 99.9% of
+  Chromium's pixels, and every gap on its lines but the first antialiased pixel at a few line
+  ends; the ten other pages with underlines all came closer to Chromium. Not yet: emoji leave
+  no gap (Skia cuts their bitmaps' bounds), nor does text in a scaled box.
 - `text-overflow` (`ellipsis.rt`): in a box that clips, each line whose words run past the
   content box is cut at the last whole character that leaves room for the mark, "…" for
   `ellipsis` or the string given, which is drawn after it; the rest of the line isn't drawn.
@@ -500,7 +509,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,305,897 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,311,860 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -646,11 +655,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 185 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 186 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 370/370 page layouts, 11,728/11,728 elements;
+    800 and 360 px wide: 372/372 page layouts, 11,786/11,786 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

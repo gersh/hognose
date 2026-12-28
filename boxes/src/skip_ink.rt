@@ -1,0 +1,222 @@
+//! `text-decoration-skip-ink: auto`, as Chromium draws it: an underline or overline leaves a gap
+//! where a glyph's outline crosses it. Each glyph's outline is cut by a band from half a pixel
+//! inside the line's top to half a pixel inside its bottom (its thickness unrounded, as Blink
+//! insets the line's bounds by 0.5 before Skia's `getIntercepts`); the gap is from the leftmost
+//! to the rightmost point of the outline in the band, widened by the thickness (at most 13
+//! pixels) each side, and its ends rounded to whole pixels, as Skia cuts a clip that isn't
+//! antialiased. Color glyphs (emoji) have no outline, and leave no gap.
+
+use font::Font;
+use font::glyf::outline;
+use font::scan::scale;
+use crate::text::{face, pick_at};
+use raster::text::next_char;
+
+/// The most Blink widens a gap by: 13 pixels, in 1/64 pixels.
+pub const MAX_DILATION: i64 = 13 * 64;
+
+/// Steps a curve is cut into.
+const STEPS: i64 = 16;
+
+fn add(a: i64, b: i64) -> i64 {
+    a.saturating_add(b)
+}
+
+fn sub(a: i64, b: i64) -> i64 {
+    a.saturating_sub(b)
+}
+
+/// `v` (1/64 pixels) rounded to whole pixels, halves up.
+fn round_px(v: i64) -> i64 {
+    add(v, 32).div_euclid(64).saturating_mul(64)
+}
+
+/// The leftmost and rightmost points, so far `span`, of the part of segment `a`–`b` with y
+/// in `[lo, hi]` (y up).
+fn cut(span: &mut Option<(i64, i64)>, a: (i64, i64), b: (i64, i64), lo: i64, hi: i64) {
+    let (ax, ay) = a;
+    let (bx, by) = b;
+    let mut xs: Vec<i64> = Vec::new();
+    if ay == by {
+        if ay >= lo && ay <= hi {
+            xs.push(ax);
+            xs.push(bx);
+        }
+    } else {
+        let (y0, y1) = if ay < by { (ay, by) } else { (by, ay) };
+        let from = y0.max(lo);
+        let to = y1.min(hi);
+        if from > to {
+            return;
+        }
+        let dy = sub(by, ay);
+        if dy == 0 || dy == -1 {
+            return;
+        }
+        for y in [from, to] {
+            xs.push(add(ax, sub(bx, ax).saturating_mul(sub(y, ay)) / dy));
+        }
+    }
+    for &x in xs.as_slice() {
+        *span = match *span {
+            Some((l, r)) => Some((l.min(x), r.max(x))),
+            None => Some((x, x)),
+        };
+    }
+}
+
+/// A quadratic curve from `a` through control `c` to `b`, cut into lines.
+fn quad(span: &mut Option<(i64, i64)>, a: (i64, i64), c: (i64, i64), b: (i64, i64), lo: i64, hi: i64) {
+    let mut prev = a;
+    for k in 1..(STEPS + 1) {
+        let (w0, w1, w2) = ((STEPS - k) * (STEPS - k), 2 * (STEPS - k) * k, k * k);
+        let at = |p: i64, q: i64, r: i64| -> i64 {
+            add(add(p.saturating_mul(w0), q.saturating_mul(w1)), r.saturating_mul(w2)) / (STEPS * STEPS)
+        };
+        let p = (at(a.0, c.0, b.0), at(a.1, c.1, b.1));
+        cut(span, prev, p, lo, hi);
+        prev = p;
+    }
+}
+
+/// A cubic curve from `a` through controls `c` and `e` to `b`, cut into lines.
+fn cubic(span: &mut Option<(i64, i64)>, a: (i64, i64), c: (i64, i64), e: (i64, i64), b: (i64, i64), lo: i64, hi: i64) {
+    let mut prev = a;
+    for k in 1..(STEPS + 1) {
+        let u = STEPS - k;
+        let (w0, w1, w2, w3) = (u * u * u, 3 * u * u * k, 3 * u * k * k, k * k * k);
+        let at = |p: i64, q: i64, r: i64, s: i64| -> i64 {
+            add(add(p.saturating_mul(w0), q.saturating_mul(w1)), add(r.saturating_mul(w2), s.saturating_mul(w3))) / (STEPS * STEPS * STEPS)
+        };
+        let p = (at(a.0, c.0, e.0, b.0), at(a.1, c.1, e.1, b.1));
+        cut(span, prev, p, lo, hi);
+        prev = p;
+    }
+}
+
+fn mid(a: (i64, i64), b: (i64, i64)) -> (i64, i64) {
+    (add(a.0, b.0) / 2, add(a.1, b.1) / 2)
+}
+
+/// The leftmost and rightmost points of glyph `g`'s outline at `size` (1/64 px) with y between
+/// `lo` and `hi` above the baseline (1/64 px), from its origin; `None` if none is.
+pub fn intercept(font: &Font, g: usize, size: u32, lo: i64, hi: i64) -> Option<(i64, i64)> {
+    let o = outline(font, g, scale(font, size));
+    let mut span: Option<(i64, i64)> = None;
+    let mut first: usize = 0;
+    for &end in o.ends.as_slice() {
+        let end = end.min(o.xs.len()).min(o.ys.len()).min(o.on.len());
+        if end <= first {
+            first = end.max(first);
+            continue;
+        }
+        let n = end - first;
+        let pt = |k: usize| -> (i64, i64) {
+            let i = first + k % n;
+            (o.xs.get(i).copied().unwrap_or(0) as i64, o.ys.get(i).copied().unwrap_or(0) as i64)
+        };
+        let on = |k: usize| -> bool { o.on.get(first + k % n).copied().unwrap_or(true) };
+        // Start on a point on the curve, or between the last and first off it.
+        let mut s: usize = n;
+        for k in 0..n {
+            if on(k) {
+                s = k;
+                break;
+            }
+        }
+        let start = if s < n { pt(s) } else { mid(pt(n - 1), pt(0)) };
+        let begin = if s < n { s + 1 } else { 0 };
+        let mut cur = start;
+        let mut offs: Vec<(i64, i64)> = Vec::new();
+        for step in 0..n {
+            let k = begin + step;
+            let last = step + 1 == n && s < n;
+            let p = if last { start } else { pt(k) };
+            if last || on(k) {
+                match (offs.first().copied(), offs.get(1).copied()) {
+                    (Some(c), Some(e)) => cubic(&mut span, cur, c, e, p, lo, hi),
+                    (Some(c), None) => quad(&mut span, cur, c, p, lo, hi),
+                    _ => cut(&mut span, cur, p, lo, hi),
+                }
+                cur = p;
+                offs.clear();
+            } else if o.cubic {
+                offs.push(p);
+            } else {
+                if let Some(c) = offs.first().copied() {
+                    let m = mid(c, p);
+                    quad(&mut span, cur, c, m, lo, hi);
+                    cur = m;
+                    offs.clear();
+                }
+                offs.push(p);
+            }
+        }
+        if s >= n {
+            // A contour with no point on the curve closes back to its start.
+            match (offs.first().copied(), offs.get(1).copied()) {
+                (Some(c), Some(e)) => cubic(&mut span, cur, c, e, start, lo, hi),
+                (Some(c), None) => quad(&mut span, cur, c, start, lo, hi),
+                _ => cut(&mut span, cur, start, lo, hi),
+            }
+        }
+        first = end;
+    }
+    span
+}
+
+/// The gaps (1/64 px, whole pixels) that the glyphs of `s` in `face_id` at `size`, its pen
+/// from `x` on baseline `y`, leave in a line whose band is `top` to `bottom` (y down, 1/64 px),
+/// each widened by `dilation`; added to `out`.
+pub fn gaps(fonts: &[Font], face_id: usize, size: i64, s: &[u8], x: i64, y: i64, band: (i64, i64), dilation: i64, out: &mut Vec<(i64, i64)>) {
+    let size = crate::text::size_of(size);
+    let (top, bottom) = band;
+    let (a, b) = (sub(y, bottom), sub(y, top));
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let d = dilation.max(0).min(MAX_DILATION);
+    let mut total: i64 = 0;
+    let mut units: i64 = 0;
+    let mut upem: i64 = 1000;
+    let mut current = usize::MAX;
+    let mut previous: Option<usize> = None;
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() || out.len() >= 4096 {
+            break;
+        }
+        let at = i;
+        let (cp, next) = next_char(s, i);
+        i = next.max(i.saturating_add(1));
+        if cp == raster::text::ZWJ || raster::text::invisible(cp) {
+            continue;
+        }
+        let j = pick_at(fonts, face_id, s, at);
+        let Some(font) = face(fonts, j) else {
+            continue
+        };
+        if j != current {
+            total = add(total, units.saturating_mul(size as i64) / upem.max(16));
+            units = 0;
+            upem = (font.units_per_em as i64).max(16);
+            current = j;
+            previous = None;
+        }
+        if font.is_color() {
+            let end = crate::emoji::sequence_end(font, s, at);
+            units = units.saturating_add(crate::text::joined_units(font, s, at, end)).min(1 << 40);
+            previous = None;
+            i = end.max(i);
+            continue;
+        }
+        let g = font.glyph(cp);
+        if let Some(p) = previous {
+            units = units.saturating_add(font.kerning(p, g) as i64);
+        }
+        previous = Some(g);
+        let pen = add(x, add(total, units.saturating_mul(size as i64) / upem.max(16)));
+        if let Some((l, r)) = intercept(font, g, size, lo, hi) {
+            out.push((round_px(sub(add(pen, l), d)), round_px(add(add(pen, r), d))));
+        }
+        units = units.saturating_add(font.metrics(g).0 as i64).max(-(1 << 40)).min(1 << 40);
+    }
+}

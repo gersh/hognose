@@ -163,7 +163,7 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   Chromium's on `webfonts-woff2.html`; TrueType, OpenType and WOFF 1.0, every box within 1 px
   on `webfonts.html`; and GPOS pair kerning), GSUB/GPOS
   shaping (Indic) (bidi, right-to-left paragraphs, flex, grid, tables and logical properties
-  are done), `text-decoration-skip-ink`. (Done: color emoji from Noto Color Emoji, with
+  are done). (Done: `text-decoration-skip-ink`, 99.9% of its hand page's pixels; color emoji from Noto Color Emoji, with
   skin tones, flags and sequences joined by U+200D, 99.7% of both hand pages' pixels. Fallback to
   FreeSans and FreeSerif, Arabic joining, and marks on ligatures (`GPOS` mark-to-ligature), are done; `text-decoration` lines in the color
   of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of

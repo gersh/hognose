@@ -7,8 +7,9 @@
 //! (`text-underline-offset` below it when given), an overline sits on the font's ascent, and a
 //! line through is centered 5/16 of the size above the baseline. Dashes are 3 thicknesses long
 //! with gaps of 2 (2 and 1 from 3 pixels), dots a thickness wide with gaps as wide (round from
-//! 3 pixels), and a wavy line is Blink's run of cubic curves. Chromium leaves gaps in
-//! underlines where descenders cross them (`text-decoration-skip-ink`); these don't.
+//! 3 pixels), and a wavy line is Blink's run of cubic curves. Underlines and overlines leave
+//! gaps where the text's glyphs cross them (`text-decoration-skip-ink: auto`, `skip_ink.rt`):
+//! the line is drawn clipped to the pieces between the gaps.
 
 use crate::paint::Item;
 use crate::{Doc, style_of, visual_of};
@@ -73,14 +74,46 @@ fn rect(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32, round: b
     out.push(Item::Round { shape: Shape { x, y, w, h, radii: [r; 8] }, inner: None, argb });
 }
 
+/// Text whose glyphs underlines and overlines skip: each piece's pen (1/64 px), face, size and
+/// text, on the line's baseline.
+pub type Ink = Vec<(i64, usize, i64, Vec<u8>)>;
+
 /// The lines on the text of element `n` that `through` asks for, on a word at `(x, y, w)`.
 /// `origin` is where the line's content starts: dashes, dots and waves are laid from there,
-/// so that they run on from word to word.
-pub fn draw(out: &mut Vec<Item>, d: &Doc, n: usize, through: bool, word: (i64, i64, i64, i64), size: i64, ascent: i64) {
+/// so that they run on from word to word. `ink` is the text they skip (the word and its
+/// neighbours), when the text's `text-decoration-skip-ink` is `auto`.
+pub fn draw(out: &mut Vec<Item>, d: &Doc, n: usize, through: bool, word: (i64, i64, i64, i64), size: i64, ascent: i64, ink: &Ink) {
     let (x, y, w, origin) = word;
+    let none: Ink = Vec::new();
+    // A text node takes its element's `text-decoration-skip-ink`.
+    let owner = if crate::build::is_text(d, n) { d.dom.parent(n).unwrap_or(n) } else { n };
+    let ink = if visual_of(d, owner).decor.line.skip { ink } else { &none };
     for l in lines_of(d, n).as_slice() {
-        items(out, l, through, (x, y, w, origin), size, ascent);
+        items(out, d.fonts, l, through, (x, y, w, origin), size, ascent, ink);
     }
+}
+
+/// The pieces of `[x, x + w)` between `gaps`, in order.
+fn pieces(x: i64, w: i64, gaps: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    out.push((x, add(x, w)));
+    for &(a, b) in gaps {
+        let mut next: Vec<(i64, i64)> = Vec::new();
+        for &(l, r) in out.as_slice() {
+            if b <= l || a >= r {
+                next.push((l, r));
+                continue;
+            }
+            if a > l {
+                next.push((l, a));
+            }
+            if b < r {
+                next.push((b, r));
+            }
+        }
+        out = next;
+    }
+    out
 }
 
 /// The first place at or before `x` that is `origin` and a whole number of `period`s.
@@ -94,7 +127,7 @@ fn aligned(x: i64, origin: i64, period: i64) -> i64 {
 /// The lines of `line` that `through` asks for (lines through the text, or the others) on a
 /// word `w` wide whose pen starts at `x` on baseline `y`, in a face of `size` with ascent
 /// `ascent` (1/64 pixels).
-pub fn items(out: &mut Vec<Item>, line: &Line, through: bool, word: (i64, i64, i64, i64), size: i64, ascent: i64) {
+pub fn items(out: &mut Vec<Item>, fonts: &[font::Font], line: &Line, through: bool, word: (i64, i64, i64, i64), size: i64, ascent: i64, ink: &Ink) {
     let (x, y, w, origin) = word;
     if w <= 0 || line.argb >> 24 == 0 {
         return;
@@ -116,7 +149,23 @@ pub fn items(out: &mut Vec<Item>, line: &Line, through: bool, word: (i64, i64, i
         } else {
             round_px(sub(sub(y, size.saturating_mul(5) / 16), solid / 2))
         };
-        styled(out, line, kind, (x, w, origin), top, solid, fine);
+        let mut gaps: Vec<(i64, i64)> = Vec::new();
+        if kind != THROUGH {
+            // The band the glyphs are cut by: the line, unrounded, half a pixel in from each side.
+            let band = (add(top, 32), sub(add(top, fine), 32));
+            for (px, face, sz, text) in ink.as_slice() {
+                crate::skip_ink::gaps(fonts, *face, *sz, text.as_slice(), *px, y, band, fine, &mut gaps);
+            }
+        }
+        if gaps.is_empty() {
+            styled(out, line, kind, (x, w, origin), top, solid, fine);
+            continue;
+        }
+        for (l, r) in pieces(x, w, gaps.as_slice()) {
+            out.push(Item::Clip { x: l, y: sub(top, 1 << 16), w: sub(r, l), h: 1 << 17 });
+            styled(out, line, kind, (x, w, origin), top, solid, fine);
+            out.push(Item::Unclip);
+        }
     }
 }
 
@@ -127,8 +176,9 @@ fn styled(out: &mut Vec<Item>, line: &Line, kind: u8, span: (i64, i64, i64), top
     let center = add(top, solid / 2);
     let t = fine.max(16);
     if line.style == DOUBLE {
-        let gap = floor_px(solid / 2).max(64);
-        let second = if kind == OVER { sub(top, add(solid, gap)) } else { add(top, add(solid, gap)) };
+        // Blink puts the second line the thickness, unrounded, and a pixel past the first.
+        let apart = round_px(add(fine, 64));
+        let second = if kind == OVER { sub(top, apart) } else { add(top, apart) };
         out.push(Item::Fill { x, y: top, w, h: solid, argb });
         out.push(Item::Fill { x, y: second, w, h: solid, argb });
     } else if line.style == DASHED || line.style == DOTTED {
