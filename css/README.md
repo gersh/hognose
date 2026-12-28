@@ -245,9 +245,13 @@ keeps its first two names, declared or not.
     `option` and `fieldset` by HTML's "disabled": their own `disabled` attribute, an `option`'s
     disabled `optgroup`, or a disabled `fieldset` around one, unless it is in that fieldset's
     first `legend`.
-  - User-action, other form-state (`:checked` among them: whether a box is checked is kept by
-    the script engine, which the matcher doesn't see) and other dynamic pseudo-classes never
-    match. So do pseudo-elements
+  - `:hover`, `:active`, `:focus`, `:focus-within`, `:focus-visible` and `:checked` match by
+    marks the graphical browser puts on the copy of the document it draws (`state.rt`,
+    attributes `hognose-state` and `hognose-checked`, as `hognose-scope` marks a shadow tree).
+    Without them (the text browser, scripts' `matches()`), the user-action ones never match and
+    `:checked` is the markup's: a checkbox or radio button with `checked`, an `option` with
+    `selected`. The other user-action, form-state and dynamic pseudo-classes never match. So do
+    pseudo-elements
     other than `::before` and `::after` (and those anywhere but at the end of a selector).
 - **Generated content** (`generated.rt`, for the graphical browser): `generate` adds to a copy
   of the document a stand-in element for each `::before` and `::after` whose `content` isn't

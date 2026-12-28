@@ -108,6 +108,16 @@ the page the last one left.
 
 ## How it works
 
+`:hover`, `:active`, `:focus`, `:focus-within`, `:focus-visible` and `:checked` (`acts.rt`):
+the page keeps the element under the pointer, the one the primary button is held on and
+whether Tab moved the focus last; laying out marks them, with the focused control and the
+controls' checks, on the copy of the document it draws (`css::state`), for the style sheets that
+name them. `:focus-visible` holds for a control the keyboard focused, and for one that takes
+text however it was focused. A pointer move lays the page out again only if the element under it
+or the one pressed changed and the page's sheets name `:hover` or `:active`; a page without
+them doesn't even hit-test the move. Toggling a checkbox lays out again (instead of only
+repainting) when the sheets name `:checked`.
+
 Each step lays the page out as `boxdump` does: the `css` cascade, `visual`'s box properties,
 `boxes::layout` and its display list, painted on a `raster::Canvas` with the page scrolled under
 the bar; the bar is drawn over the top 36 rows. Images come from the loader's cache, and the
@@ -154,7 +164,7 @@ Not proved: that what is shown is what a browser would show. The tests check tha
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and
 what the site was asked for. After every step, the framebuffer built from incremental updates
 (CopyRect, ZRLE or Raw) must equal a full update of the same moment, which checks the damage and
-the copies. 57 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
+the copies. 60 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
 
 - the first frame; a link, back, forward, reload, Alt+Left; a link without scripts;
 - the wheel (with a CopyRect), Page Down, Home, End, and no update when nothing moved; a
@@ -180,6 +190,10 @@ the copies. 57 cases, all passing (the vncdotool one is skipped without `--vncdo
   refuses the page by `X-Frame-Options: DENY`, by `frame-ancestors 'none'`, by `SAMEORIGIN`
   from another origin, or by `frame-ancestors 'self'` from another origin (which wins over its
   `X-Frame-Options`);
+- `:hover` on and off as the pointer enters and leaves, a parent's over its child, `:active`
+  while the button is held; a move within one element, or on a page without `:hover`, laying
+  nothing out again; `:focus` after a click and after Tab, `:focus-within` on the form,
+  `:focus-visible` after Tab and not after a click, `:checked` as a box is toggled;
 - frames in frames (src in src, srcdoc in src, src in srcdoc) drawn; a child the parent's own
   `frame-src` refuses, or whose `frame-ancestors 'self'` or `X-Frame-Options: SAMEORIGIN`
   the page fails, not drawn; three levels and no fourth; a document framing itself ends

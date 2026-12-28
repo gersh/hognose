@@ -2103,6 +2103,197 @@ def case_frame_scroll(base):
 # Every update() also checks that the incremental frame equals a full one, so a frame redraw
 # that main.rt's damage tracking missed (e.g. a CopyRect sent for a frame-only change) fails.
 
+SITE['/hover.html'] = STYLE + """<style>
+#h { height: 50px; background: #ff0000 } #h:hover { background: #00aa00 }
+#p { height: 100px; padding-left: 200px; background: #ff0000 } #p:hover { background: #0000ff }
+#k { height: 50px; width: 100px; background: #ffffff }
+#a { height: 50px; background: #ff0000 } #a:active { background: #0000ff }
+</style><div id=h></div><div id=p><div id=k></div></div><div id=a></div>"""
+
+# Layout of /focus.html (the form has 10px of padding; every child is a block, no margin,
+# border or padding; the .s blocks are 100px wide at x 10..110):
+#   #one  y  10..40   a field          .s  y  40..70   green while #one:focus
+#   #two  y  70..100  a field          .s  y 100..130  green while #two:focus
+#   #c    y 130..160  a checkbox (x 10..40)
+#   label y 160..190  green while #c:checked
+#   #v    y 190..220  green while #c:focus-visible
+# The form's own background (seen at x 400) is white, blue while :focus-within.
+SITE['/focus.html'] = STYLE + """<style>
+form { display: block; margin: 0; padding: 10px; background: #ffffff }
+form:focus-within { background: #0000ff }
+form > * { display: block; margin: 0; border: 0; padding: 0 }
+input { width: 300px; height: 30px }
+#c { width: 30px; height: 30px }
+.s { width: 100px; height: 30px; background: #ff0000 }
+#one:focus + .s, #two:focus + .s, #c:checked + .s, #c:focus-visible ~ #v { background: #00aa00 }
+</style><form><input id=one><div class=s></div><input id=two><div class=s></div>
+<input type=checkbox id=c><label for=c class=s></label><div class=s id=v></div></form>"""
+
+def case_hover_active(base):
+    """:hover follows the pointer, on the element under it and on its ancestors, and comes off
+    when the pointer leaves; :active holds while the primary button is down on the element. With
+    scripts and without."""
+    for args in (['--no-js'], ['--engine', ENGINE]):
+        g = Gui(base + '/hover.html', args)
+        what = args[0]
+        try:
+            c = g.connect()
+            expect(c, 100, BAR + 25, RED, 'nothing hovered yet (%s)' % what)
+            c.pointer(100, BAR + 25)
+            update(c, 'hover')
+            expect(c, 100, BAR + 25, GREEN, ':hover under the pointer (%s)' % what)
+            expect(c, 50, BAR + 125, RED, 'only what is under the pointer is hovered (%s)' % what)
+            c.pointer(400, BAR + 350)
+            update(c, 'left')
+            expect(c, 100, BAR + 25, RED, ':hover off once the pointer left (%s)' % what)
+            c.pointer(250, BAR + 75)     # over the child #k
+            update(c, 'child')
+            expect(c, 50, BAR + 125, BLUE, "the parent's :hover over its child (%s)" % what)
+            expect(c, 250, BAR + 75, WHITE, 'the child keeps its own background (%s)' % what)
+            expect(c, 100, BAR + 25, RED, 'a sibling is not hovered (%s)' % what)
+            # Onto the parent itself: the chain changed, what is drawn did not.
+            c.pointer(50, BAR + 125)
+            no_update(c)
+            c.pointer(100, BAR + 175)    # over #a, no button
+            update(c, 'over a')
+            expect(c, 100, BAR + 175, RED, 'not :active without the button (%s)' % what)
+            expect(c, 50, BAR + 125, RED, "the parent's :hover off (%s)" % what)
+            c.pointer(100, BAR + 175, 1)
+            update(c, 'pressed')
+            expect(c, 100, BAR + 175, BLUE, ':active while the button is held (%s)' % what)
+            c.pointer(100, BAR + 175, 0)
+            update(c, 'released')
+            expect(c, 100, BAR + 175, RED, ':active off once released (%s)' % what)
+        finally:
+            g.close()
+
+def layouts(path, moves):
+    """How many times gui lays out `path` (without scripts) when the pointer makes `moves`."""
+    env = dict(os.environ, HOGNOSE_TRACE_LAYOUT='1')
+    g = Gui(path, ['--no-js'], env=env)
+    try:
+        c = g.connect()
+        time.sleep(0.5)
+        for x, y in moves:
+            c.pointer(x, y)
+        # Moves may change nothing on the screen: let them be handled, then take a full frame.
+        time.sleep(0.5)
+        c.request(False)
+        c.message()
+    finally:
+        g.close()
+    return g.p.stderr.read().count(b'gui: laid out')
+
+def case_hover_layouts(base):
+    """A pointer move lays the page out again only when the element under it changes, and only
+    on a page whose style sheets name :hover."""
+    within = [(20 + 10 * k, BAR + 120 + k % 3) for k in range(20)]    # all in #p's own part
+    across = [(100, BAR + 25), (50, BAR + 125)] * 3                   # #h, #p, #h, #p, ...
+    still = layouts(base + '/hover.html', [])
+    assert layouts(base + '/hover.html', within) == still + 1, 'moves within one element laid it out again'
+    assert layouts(base + '/hover.html', across) == still + len(across), 'a change of element was not laid out once'
+    plain = layouts(base + '/red.html', [])
+    assert layouts(base + '/red.html', across + within) == plain, 'a page without :hover was laid out on pointer moves'
+
+def case_focus_checked(base):
+    """:focus on a field clicked and on one Tab moved to, :focus-within on their form,
+    :focus-visible on a checkbox the keyboard focused but not on one clicked, and :checked as
+    Space and clicks toggle it. With scripts and without."""
+    for args in (['--no-js'], ['--engine', ENGINE]):
+        g = Gui(base + '/focus.html', args)
+        what = args[0]
+        try:
+            c = g.connect()
+            expect(c, 50, BAR + 55, RED, 'nothing focused (%s)' % what)
+            expect(c, 400, BAR + 55, WHITE, 'the form, nothing focused within (%s)' % what)
+            expect(c, 50, BAR + 175, RED, 'the label, unchecked (%s)' % what)
+            c.click(100, BAR + 25)       # the first field
+            update(c, 'focus one')
+            expect(c, 50, BAR + 55, GREEN, ':focus on the clicked field (%s)' % what)
+            expect(c, 50, BAR + 115, RED, 'the other field is not focused (%s)' % what)
+            expect(c, 400, BAR + 55, BLUE, ':focus-within on the form (%s)' % what)
+            c.tap(0xff09)                # Tab: the second field
+            update(c, 'tab')
+            expect(c, 50, BAR + 55, RED, ':focus off the field Tab left (%s)' % what)
+            expect(c, 50, BAR + 115, GREEN, ':focus on the field Tab moved to (%s)' % what)
+            expect(c, 400, BAR + 55, BLUE, ':focus-within still (%s)' % what)
+            expect(c, 50, BAR + 205, RED, 'no :focus-visible on the checkbox yet (%s)' % what)
+            c.tap(0xff09)                # Tab: the checkbox
+            update(c, 'tab to box')
+            expect(c, 50, BAR + 205, GREEN, ':focus-visible on a checkbox the keyboard focused (%s)' % what)
+            expect(c, 50, BAR + 115, RED, ':focus off the second field (%s)' % what)
+            c.tap(0x20)                  # Space checks it
+            update(c, 'space')
+            expect(c, 50, BAR + 175, GREEN, ':checked after Space (%s)' % what)
+            c.click(25, BAR + 145)       # a click unchecks it, and focuses it by the pointer
+            update(c, 'clicked box')
+            expect(c, 50, BAR + 175, RED, ':checked off after a click (%s)' % what)
+            expect(c, 50, BAR + 205, RED, 'no :focus-visible on a checkbox the pointer focused (%s)' % what)
+            c.click(25, BAR + 145)
+            update(c, 'clicked again')
+            expect(c, 50, BAR + 175, GREEN, ':checked after a click (%s)' % what)
+            c.click(400, BAR + 350)      # below the form: the focus goes
+            update(c, 'blur')
+            expect(c, 400, BAR + 55, WHITE, ':focus-within off (%s)' % what)
+            expect(c, 50, BAR + 175, GREEN, 'the check stays (%s)' % what)
+        finally:
+            g.close()
+
+# Planted bugs, and the assertion that catches each:
+#
+# case_hover_active
+#   - `track` never lays out again (restyled always false), or `uses` misses `:hover`
+#     (e.g. scanning for b":hover" after the split, which drops the colon)
+#       -> ':hover under the pointer'
+#   - `Pseudo::Hover` still mapped to Some(None) / matches_pseudo arm returns false
+#       -> ':hover under the pointer'
+#   - `mark` marks every element, or `chain` starts at the root, or the hit test's page_node
+#     is skipped so a text node is marked -> 'only what is under the pointer is hovered' /
+#     'a sibling is not hovered' / ':hover under the pointer'
+#   - hover never cleared when the pointer leaves the element (element_under keeps the old
+#     node on a miss, or `clear` is not run so the previous layout's marks survive -- they don't
+#     since each arrange copies the page's DOM, but a cached drawn DOM would)
+#       -> ':hover off once the pointer left'
+#   - `chain` marks only the element, not its ancestors -> "the parent's :hover over its child"
+#   - `chain` marks descendants instead / the child takes the parent's rule
+#       -> 'the child keeps its own background'
+#   - a no-op re-layout on a chain change that differs (e.g. zoom or scroll reset by arrange)
+#       -> no_update after moving onto the parent
+#   - active set from hover whatever the buttons (`pressed & 1` test dropped)
+#       -> 'not :active without the button'
+#   - active not set on press (USES_ACTIVE missing from `restyled`, or `pressed` computed
+#     after `b.buttons = buttons`) -> ':active while the button is held'
+#   - active not cleared on release (`buttons & 1 == 0` branch dropped)
+#       -> ':active off once released'
+#
+# case_hover_layouts (the performance strategy)
+#   - re-laying out on every move (restyled ignores whether hover changed)
+#       -> 'moves within one element laid it out again'
+#   - comparing the hit node rather than its element (text vs element flip-flop), or laying out
+#     twice per change -> 'a change of element was not laid out once'
+#   - ignoring `uses` (laying out on hover changes for every page)
+#       -> 'a page without :hover was laid out on pointer moves'
+#
+# case_focus_checked
+#   - `:focus` not marked (USES_FOCUS bit unset because "focus" is tested case-sensitively
+#     against e.g. ":FOCUS", or FOCUS mark missing) -> ':focus on the clicked field'
+#   - focus marked on the hovered element instead of `p.focus` -> 'the other field is not focused'
+#   - `:focus-within` chain not marked, or marked on the focused element only
+#       -> ':focus-within on the form'
+#   - next_control not re-arranging / stale marks -> ':focus off the field Tab left',
+#     ':focus on the field Tab moved to'
+#   - `keyboard` flag never set by Tab -> ':focus-visible on a checkbox the keyboard focused'
+#   - `:focus-visible` marked on any focus (no rule) or `keyboard` not reset by a press
+#       -> 'no :focus-visible on a checkbox the pointer focused'
+#   - `:focus-visible` marked before focus moves (on the field) -> 'no :focus-visible on the
+#     checkbox yet'
+#   - `:checked` taken from the markup only (ignoring `controls`/typed), or fixed_controls still
+#     only repainting a live page's check (--engine) -> ':checked after Space', ':checked off
+#     after a click'
+#   - set_checked inverted (c.checked == 1 read as on) -> ':checked off after a click'
+#   - blur not clearing WITHIN (marks not cleared each arrange) -> ':focus-within off'
+#   - checks lost on blur (controls passed to `mark` from the wrong place) -> 'the check stays'
+
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith('case_')]
 
 def main():

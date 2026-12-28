@@ -1,0 +1,214 @@
+//! What the user does that styles a page: the element under the pointer (`:hover`), the one the
+//! primary button is held on (`:active`), where the keyboard is and how it got there (`:focus`,
+//! `:focus-within`, `:focus-visible`), and the controls' checks (`:checked`). `mark` writes them
+//! on the document drawn, for the cascade (`css::state`).
+//!
+//! A pointer move lays the page out again only when what the marks would say changes: the
+//! element under it (so its chain of ancestors) or the one pressed, and only for the
+//! pseudo-classes the page's style sheets name (`css::state::uses`, found each time it is laid
+//! out). A page that names neither `:hover` nor `:active` costs a pointer move nothing, not even
+//! a hit test.
+
+use boxes::control::{Control, hit};
+use html::{Data, Dom, Tag};
+use crate::page::*;
+
+/// What the user is doing on a page.
+#[derive(Clone, Copy, Drop)]
+pub struct Acts {
+    /// The element under the pointer, or `usize::MAX`.
+    pub hover: usize,
+    /// The element the primary button is held on, or `usize::MAX`.
+    pub active: usize,
+    /// Whether the keyboard (Tab) moved the focus last, rather than the pointer.
+    pub keyboard: bool,
+    /// The pseudo-classes the page's style sheets name, as it was last laid out
+    /// (`css::state::uses`).
+    pub uses: u8,
+}
+
+/// A page the user hasn't touched.
+#[total]
+pub fn none() -> Acts {
+    Acts { hover: usize::MAX, active: usize::MAX, keyboard: false, uses: 0 }
+}
+
+/// Whether the page's style sheets see a difference between `was` and `now`.
+#[total]
+pub fn restyled(was: Acts, now: Acts) -> bool {
+    (now.uses & css::state::USES_HOVER != 0 && now.hover != was.hover)
+        || (now.uses & css::state::USES_ACTIVE != 0 && now.active != was.active)
+}
+
+/// The pointer at window point `(x, y)`, with `buttons` held, `pressed` of them just now: what
+/// it is over and what it holds, and the page laid out again if its style sheets see that.
+#[partial]
+#[unconfined]
+pub fn track(b: &mut Browser, buttons: u8, pressed: u8, x: i64, y: i64) {
+    let was = b.page.acts;
+    let mut now = was;
+    let wanted = was.uses & (css::state::USES_HOVER | css::state::USES_ACTIVE) != 0;
+    now.hover = if wanted { element_under(b, x, y) } else { usize::MAX };
+    if pressed & 1 != 0 {
+        now.active = now.hover;
+        now.keyboard = false;
+    } else if buttons & 1 == 0 {
+        now.active = usize::MAX;
+    }
+    b.page.acts = now;
+    if b.page.arranged.is_some() && restyled(was, now) {
+        arrange(b);
+    }
+}
+
+/// The element of the page under window point `(x, y)`, or `usize::MAX`.
+#[partial]
+#[unconfined]
+fn element_under(b: &Browser, x: i64, y: i64) -> usize {
+    let top = crate::tabs::top(b);
+    if y < top || y >= top.saturating_add(view_height(b)) || b.popup.is_some() {
+        return usize::MAX;
+    }
+    let Some(a) = b.page.arranged.as_ref() else {
+        return usize::MAX
+    };
+    let py = y.saturating_sub(top).saturating_add(b.page.scroll);
+    let d = crate::input::boxes_of(b, a);
+    let z = a.zoom;
+    let Some(n) = hit(&d, &a.layout, boxes::zoom::unscale(x.saturating_mul(64), z), boxes::zoom::unscale(py.saturating_mul(64), z)) else {
+        return usize::MAX
+    };
+    let dom = dom_of(&b.page);
+    let e = crate::tools::element_of(dom, page_node(a, dom.len(), n));
+    if dom.element(e).is_some() { e } else { usize::MAX }
+}
+
+/// Marks on `d`, the copy of the page to be drawn, what the user is doing, for the
+/// pseudo-classes `uses` names (`css::state`): the element under the pointer and its ancestors,
+/// the one pressed and its ancestors, the focused control `focus` and its ancestors, and the
+/// checks of the controls (`controls`, as the page's scripts or the user left them). A focused
+/// control shows its focus (`:focus-visible`) if the keyboard moved it there or it takes text.
+#[total]
+pub fn mark(d: &mut Dom, acts: Acts, focus: usize, controls: &[Control], uses: u8) {
+    if uses == 0 {
+        return;
+    }
+    for k in 0..d.len() {
+        css::state::clear(d, k);
+    }
+    if uses & css::state::USES_HOVER != 0 {
+        chain(d, acts.hover, css::state::HOVER);
+    }
+    if uses & css::state::USES_ACTIVE != 0 {
+        chain(d, acts.active, css::state::ACTIVE);
+    }
+    if uses & css::state::USES_FOCUS != 0 && d.element(focus).is_some() {
+        css::state::add_mark(d, focus, css::state::FOCUS);
+        if acts.keyboard || css::state::takes_text(d, focus) {
+            css::state::add_mark(d, focus, css::state::VISIBLE);
+        }
+        chain(d, focus, css::state::WITHIN);
+    }
+    if uses & css::state::USES_CHECKED != 0 {
+        checks(d, controls);
+    }
+}
+
+/// Gives mark `m` to element `from` and its ancestors (at most every node once).
+#[total]
+fn chain(d: &mut Dom, from: usize, m: u8) {
+    let mut at = from;
+    for _ in 0..d.len() {
+        if d.element(at).is_some() {
+            css::state::add_mark(d, at, m);
+        }
+        match d.parent(at) {
+            Some(p) => at = p,
+            None => return,
+        }
+    }
+}
+
+/// Marks each checkbox and radio button checked or not, as `controls` has it (1 off, 2 on) or
+/// else as its markup says, and the options of each select that picks one: the one it shows.
+#[total]
+fn checks(d: &mut Dom, controls: &[Control]) {
+    for k in 0..d.len() {
+        if css::state::checkable(d, k) {
+            let left = match control(controls, k) {
+                Some(c) => c.checked,
+                None => 0,
+            };
+            let on = if left == 0 { d.attribute(k, b"checked").is_some() } else { left == 2 };
+            css::state::set_checked(d, k, on);
+        } else if d.is_html(k, Tag::Select) && d.attribute(k, b"multiple").is_none() {
+            let shown = chosen(d, k, controls);
+            for o in options_of(d, k) {
+                css::state::set_checked(d, o, Some(o) == shown);
+            }
+        }
+    }
+}
+
+/// What `controls` has for node `n`.
+#[total]
+fn control(controls: &[Control], n: usize) -> Option<&Control> {
+    for c in controls {
+        if c.node == n {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Select `s`'s options, its own and those in its `optgroup`s, in order.
+#[total]
+fn options_of(d: &Dom, s: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for &c in d.children(s) {
+        if d.is_html(c, Tag::Option) {
+            out.push(c);
+        } else if d.is_html(c, Tag::Optgroup) {
+            for &o in d.children(c) {
+                if d.is_html(o, Tag::Option) {
+                    out.push(o);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The option select `s` shows, as `boxes::control::state` finds it: the one whose text is the
+/// value picked (`controls`), else the first `selected` one, else the first.
+#[total]
+fn chosen(d: &Dom, s: usize, controls: &[Control]) -> Option<usize> {
+    let all = options_of(d, s);
+    if let Some(c) = control(controls, s) {
+        for &o in all.as_slice() {
+            if text_of(d, o) == c.value {
+                return Some(o);
+            }
+        }
+    }
+    for &o in all.as_slice() {
+        if d.attribute(o, b"selected").is_some() {
+            return Some(o);
+        }
+    }
+    all.first().copied()
+}
+
+/// The text of node `n`'s text children.
+#[total]
+fn text_of(d: &Dom, n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in d.children(n) {
+        if let Some(node) = d.node(c) {
+            if let Data::Text(t) = &node.data {
+                out.extend_from_slice(t.as_slice());
+            }
+        }
+    }
+    out
+}

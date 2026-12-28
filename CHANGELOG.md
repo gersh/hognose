@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`:hover`, `:active`, `:focus` and `:checked`.** Style sheets' user-action classes match in
+  the window: `:hover` on the element under the pointer and its ancestors, `:active` while the
+  button is held, `:focus`, `:focus-within` and `:focus-visible` (after Tab, or on a field that
+  takes text), and `:checked` as the user toggles a checkbox, radio button or option. A pointer
+  move lays the page out again only when the element under it changes, and only on a page
+  whose sheets name `:hover` or `:active`. Scripts' `matches(':checked')` now follows the
+  `checked` and `selected` attributes.
 - **Frames in frames.** A frame's own frames are drawn in it, three levels below the page:
   fetched a level at a time under each frame document's own policy, shown only if every
   document above them may frame them (`frame-ancestors` for each ancestor, and

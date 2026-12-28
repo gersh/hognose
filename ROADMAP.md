@@ -96,8 +96,9 @@ site match Chromium on 99.7% or more of the picture, and so do Wikipedia's first
 WHATWG spec matches on 99%. Further down the pages, and on sites not in the suite, missing CSS
 shows (the README's site table lists what the suite's sites miss):
 
-- `:hover`, `:focus` and `:checked` (they never match yet; generated content and background
-  images are done);
+- `:hover` and the other user-action classes inside frames, and `:hover` after the keyboard
+  scrolls (they work on the page under the pointer; generated content and background images
+  are done);
 - opacity on inline elements, scaling and rotation, and masks over more than a background
   color;
 - shaping for Indic conjuncts (`@font-face` with WOFF2, WOFF, TrueType and OpenType is
