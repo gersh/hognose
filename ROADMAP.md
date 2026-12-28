@@ -101,7 +101,7 @@ shows (the README's site table lists what the suite's sites miss):
 - playing video and audio, and loading frames (`<iframe>`): they take their room, and a
   video shows its poster, but nothing plays and a frame stays empty.
 
-**JavaScript is slow.** The interpreter takes about 2 ns per WebAssembly instruction. That
+**JavaScript is slow.** The interpreter takes about 1.8 ns per WebAssembly instruction. That
 makes QuickJS 50–90× slower than native, and a JIT browser is faster again. Menus and content
 scripts are fine; frameworks start in under half a second on small pages; heavy single-page apps
 are unusable. A busy script gets a slice of fuel (about six seconds) each time something
@@ -222,8 +222,8 @@ suite is twice as fast as today.
   stack checks the validator has already proved unnecessary. The aim is 2–3× faster. Started:
   fused instructions and dispatch by class give 1.05–1.33× (`wasm/README.md`, Tuning). Done:
   building with Rattle's O3 preset, whose theorem is the dev preset's, which keeps the loop's
-  state in registers: 2.1 ns per instruction, not 3.4, so QuickJS is 1.5–1.8× faster (52–89×
-  native) and the page tests 1.6× (10.6 s → 6.6 s). A lazy operand stack (6% fewer
+  state in registers, and inlined helpers: 1.8 ns per instruction, not 3.4, so QuickJS is
+  1.6–1.9× faster (51–89× native) and the page tests 1.6× (10.6 s → 6.6 s). A lazy operand stack (6% fewer
   instructions, heavier ones) gained too little and was set aside.
 - Snapshot QuickJS after it starts, so each page skips the start-up work. Done: the engine is
   saved after its prelude (`jsdom/README.md`, Starting from a snapshot). An empty page starts 7×

@@ -147,7 +147,7 @@ semantic bug for the tests to catch, not a safety one.
   `wasm-tools smith` (2.0 without SIMD, every item exported, loops bounded, NaNs canonicalized),
   runs them on both, calls each exported function and reads each exported global after every
   call. In 7,500 modules (seeds 1–5, 1,500 each), 7,483 ran the same on both, none differed, and 17 asked for memory past the 1 GiB cap. A planted semantic bug (`memory.copy` copying the wrong way round over overlapping regions) failed 34 spec checks but no fuzz cases, so, as for validation, the spec tests are the sharper check.
-- **Speed.** `wasm/bench.py` runs the W0 spike's two benchmarks. Built with `-c opt`, and since R3 with Rattle's O3 preset (Tuning, below), it takes 2.1–2.2 ns per instruction; at the dev preset it took 3.2–3.5 ns, and before the tuning 5.2–6.3 ns.
+- **Speed.** `wasm/bench.py` runs the W0 spike's two benchmarks. Built with `-c opt`, and since R3 with Rattle's O3 preset (Tuning, below), it takes 1.8–1.9 ns per instruction; at the dev preset it took 3.2–3.5 ns, and before the tuning 5.2–6.3 ns.
 
 ### Tuning
 
@@ -176,6 +176,13 @@ values per instruction (a register-based code) or compiled code; the roadmap has
   and no assumption is added. It made the interpreter 1.6× faster (3.4 → 2.1 ns per
   instruction), QuickJS 1.5–1.8×, and the page tests 1.6× (10.6 s → 6.6 s); the full test
   suites took 16 minutes, where they had taken 17–20.
+- **Inlined helpers and whole-word memory access.** At O3 the i32 operation of the fused
+  instructions (`bin32`) is inlined, and loads and stores of 1, 4 and 8 bytes read and write
+  their bytes in one expression rather than a loop. Each keeps its bounds check (a planted
+  bug, `four` without it, is refused). 1.8 ns per instruction, not 2.1; `fib(25)` 13% faster,
+  JSON 5%. Two planted byte-order bugs in them failed 30 and 123 spec checks.
+  What is left is mostly the dispatch itself: the checks at the head of the loop and the jump
+  through the table, which only fewer, bigger instructions or compiled code would cut.
 - **Tried and set aside: a lazy operand stack.** The compiler kept `local.get` and
   `i32.const` pending and compiled an i32 operation on them as one instruction on frame
   slots, writing straight into a local when `local.set` or `local.tee` followed. QuickJS ran
