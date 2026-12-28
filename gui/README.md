@@ -154,7 +154,7 @@ Not proved: that what is shown is what a browser would show. The tests check tha
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and
 what the site was asked for. After every step, the framebuffer built from incremental updates
 (CopyRect, ZRLE or Raw) must equal a full update of the same moment, which checks the damage and
-the copies. 50 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
+the copies. 51 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
 
 - the first frame; a link, back, forward, reload, Alt+Left; a link without scripts;
 - the wheel (with a CopyRect), Page Down, Home, End, and no update when nothing moved; a
@@ -180,6 +180,7 @@ the copies. 50 cases, all passing (the vncdotool one is skipped without `--vncdo
   refuses the page by `X-Frame-Options: DENY`, by `frame-ancestors 'none'`, by `SAMEORIGIN`
   from another origin, or by `frame-ancestors 'self'` from another origin (which wins over its
   `X-Frame-Options`);
+- a frame's own web font drawing its text, and not when its own `font-src 'none'` refuses it;
 - a frame's own style sheet, image and background image drawn, and an image and a background
   its own `img-src 'none'` refuses not drawn, without that policy becoming the page's (an image a script adds afterwards shows);
   frames' images bounded together (one 4096 × 4096 image five times and as a background: four

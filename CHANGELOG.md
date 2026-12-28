@@ -5,8 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
-- **Frames draw their style sheets and images.** A frame from its `src` now has its linked
-  style sheets, its images and its background images, fetched as the frame document's own `Content-Security-Policy`
+- **Frames draw their style sheets, images and fonts.** A frame from its `src` now has its
+  linked style sheets, its images, its background images and its web fonts (at most 16 for
+  all the frames), fetched as the frame document's own `Content-Security-Policy`
   allows (and the page's policy put back after). The frames' images share one store, so
   together they're bounded as a page's are: 32 images and 256 MiB of pixels.
 - **Scripts copy memory natively.** QuickJS is built with bulk memory, so its memcpy and

@@ -205,6 +205,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = {'styled.html': b"<link rel=stylesheet href=sheet.css><body style='margin:0'>",
                     'picture.html': picture, 'noimages.html': picture,
                     'backdrop.html': backdrop, 'nobackdrop.html': backdrop,
+                    # Text in a web font of the frame's own, and without one.
+                    'font.html': (STYLE + FACE % ('/fonts/free.woff', 'woff') + TEXT).encode(),
+                    'nofonts.html': (STYLE + FACE % ('/fonts/free.woff', 'woff') + TEXT).encode(),
+                    'plainfont.html': (STYLE + "<style>p {font: 40px 'Web Face', sans-serif; margin: 0}</style>" + TEXT).encode(),
                     # One 4096 × 4096 image five times and as the background: 384 MiB of pixels
                     # to copy, past the budget.
                     'many.html': b"<style>body { margin: 0; display: flex; background: url(/huge.png) }</style><body>"
@@ -216,6 +220,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header('X-Frame-Options', 'DENY')
             if name == 'same.html':
                 self.send_header('X-Frame-Options', 'SAMEORIGIN')
+            if name == 'nofonts.html':
+                self.send_header('Content-Security-Policy', "font-src 'none'")
             if name in ('noimages.html', 'nobackdrop.html'):
                 # Its own policy, not the page's, decides its images.
                 self.send_header('Content-Security-Policy', "img-src 'none'")
@@ -1469,6 +1475,27 @@ def case_frame_parts(base):
             assert all(near(x, w) for x, w in zip(got, want)), f'{args}: {[hex(x) for x in got]}, not {[hex(w) for w in want]}'
         finally:
             g.close()
+
+SITE['/framefonts.html'] = STYLE + ''.join(
+    f"<iframe src=/framed/{n} style='display:block; border:0; width:400px; height:50px'></iframe>"
+    for n in ('font.html', 'plainfont.html', 'nofonts.html'))
+
+def case_frame_fonts(base):
+    """A frame's own `@font-face` font draws its text; one its own `font-src 'none'` refuses
+    doesn't."""
+    g = Gui(base + '/framefonts.html', ['--no-js'])
+    try:
+        c = g.connect()
+        time.sleep(1.0)
+        c.request(False)
+        c.message()
+        rows = [tuple(at(c, x, y) for y in range(BAR + 50 * k, BAR + 50 * k + 50, 2) for x in range(0, 400, 2)) for k in range(3)]
+        web, plain, refused = rows
+        assert len(set(plain)) > 1, 'the frames drew their text'
+        assert web != plain, "the frame's web font draws its text"
+        assert refused == plain, "a font the frame's policy refuses isn't used"
+    finally:
+        g.close()
 
 SITE['/framebudget.html'] = STYLE + frame("src=/framed/many.html")
 

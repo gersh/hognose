@@ -106,8 +106,8 @@ shows (the README's site table lists what the suite's sites miss):
 - playing video and audio: they take their room and a video shows its poster, but nothing
   plays. Frames (`<iframe>`) show their documents (`srcdoc`, or `src` over http and https
   when the page's `frame-src` and the document's `frame-ancestors` or `X-Frame-Options`
-  allow it) in the window, drawn as pictures with their style sheets, images and background
-  images (fetched as their own policy allows): their own scripts, frames and web fonts
+  allow it) in the window, drawn as pictures with their style sheets, images, background
+  images and web fonts (fetched as their own policy allows): their own scripts and frames
   aren't loaded, clicks and scrolling don't reach into them, and the text browser
   doesn't show them.
 
