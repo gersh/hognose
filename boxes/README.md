@@ -12,7 +12,7 @@ control::hit(&doc, &layout, x, y) -> Option<usize>      // the element under a p
 
 `styles` come from the `css` crate's cascade, `visuals` from the `visual` crate (colors, font
 sizes and families, margins, borders, padding, widths, `line-height`, `vertical-align`),
-`fonts` are the six DejaVu faces, then the fallbacks (FreeSans, FreeSerif, WenQuanYi Zen Hei for CJK, Loma for Thai and Unifont, the last three where they are installed), `pictures` the intrinsic sizes of the page's images,
+`fonts` are the six DejaVu faces, then the fallbacks (FreeSans, FreeSerif, WenQuanYi Zen Hei for CJK, Loma for Thai, Unifont and Noto Color Emoji, the last four where they are installed), `pictures` the intrinsic sizes of the page's images,
 `controls` the form controls' live values (a page's scripts', or what was typed) and `focus` the
 control with the keyboard.
 
@@ -500,7 +500,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,293,971 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,299,934 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -574,7 +574,11 @@ reversed, each letter with its marks. A
 character a face lacks is measured and drawn in a fallback (DejaVu Sans first for the serif
 and mono faces): FreeSans, Loma (Thai), FreeSerif, WenQuanYi Zen Hei and Unifont (Khmer,
 Myanmar, Telugu), in that order, as fontconfig orders them for Chromium; serif text tries
-FreeSerif before FreeSans. With `line-height: normal` its line is as tall as that font's would
+FreeSerif before FreeSans. Noto Color Emoji comes last; but a character shown as an emoji by
+default (`Emoji_Presentation`, `emoji.rt`) that the text's own face lacks is drawn in it before
+any other fallback, as Chromium does; its glyphs are PNG images (`font::cbdt`), drawn by
+`raster::emoji` scaled from their strike to the text's size (`emoji.html`: every box within
+1 px, 99.7% of pixels). Sequences (ZWJ, flags, skin tones) aren't joined yet. With `line-height: normal` its line is as tall as that font's would
 be. Loma and Unifont have CFF outlines, drawn by the `font` crate's CFF interpreter; the
 graphical browser loads them where they are installed, and the Docker image and installers
 include them.
@@ -638,11 +642,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 183 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 184 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 366/366 page layouts, 11,640/11,640 elements;
+    800 and 360 px wide: 368/368 page layouts, 11,666/11,666 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

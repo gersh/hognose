@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Color emoji.** Emoji the text faces lack are drawn in color from Noto Color Emoji, where
+  it is installed (the Docker image and installers include it): the `font` crate reads its
+  PNG glyphs (`CBLC`/`CBDT`), `raster` draws them scaled to the text, and an emoji by default
+  goes to the emoji font before other fallbacks, as in Chromium (`emoji.html`, 99.7% of
+  pixels). They used to be black outlines from FreeSerif or Unifont, or boxes. ZWJ sequences,
+  flags and skin tones aren't joined yet.
 - **Up to eight gradient layers** in one background, where only the two topmost were drawn
   (`gradient-layers.html`, 99.8% of pixels; patterns built of stacked gradients now look right).
 - **`background-clip: text`** shows the background through the glyphs, as browsers do:

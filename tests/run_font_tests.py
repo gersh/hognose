@@ -19,7 +19,7 @@ FreeType is freetype-py's bundled build (2.13.2 when this was written).
 Usage: run_font_tests.py FONT.ttf... [--binary PATH] [--glyphs N] [-v]
 """
 import io
-import os, random, subprocess, sys
+import copy, os, random, subprocess, sys
 
 import freetype
 import numpy as np
@@ -312,6 +312,41 @@ def check_rendering(binary, path, data, tt, count, rng, verbose):
     return within == total
 
 
+def check_color(binary, path, data, tt, rng, count=None):
+    """A color bitmap font's glyph images (`CBLC` and `CBDT`): each glyph's strike, metrics and
+    PNG bytes against fontTools', for every glyph (or `--glyphs` of them, at random)."""
+    strikes = tt["CBLC"].strikes
+    glyphs = list(range(len(tt.getGlyphOrder())))
+    count = int(arg("--glyphs", "0")) if count is None else count
+    if count:
+        glyphs = sorted(rng.sample(glyphs, min(count, len(glyphs))))
+    bad = drawn = 0
+    for size in (16, 48, 300):
+        # The strike the font crate chooses: the smallest at or above the size, else the largest.
+        sizes = sorted(s.bitmapSizeTable.ppemX for s in strikes)
+        want = next((p for p in sizes if p >= size), sizes[-1])
+        k = [s.bitmapSizeTable.ppemX for s in strikes].index(want)
+        data_k = tt["CBDT"].strikeData[k]
+        names = tt.getGlyphOrder()
+        out = dump(binary, ["color", size * 64] + glyphs, data).decode().split("\n")
+        for g, line in zip(glyphs, out):
+            img = data_k.get(names[g])
+            if img is None:
+                expect = f"{g} none"
+            else:
+                img.decompile() if hasattr(img, "decompile") and not hasattr(img, "metrics") else None
+                m = img.metrics
+                png = img.imageData
+                expect = " ".join(str(v) for v in [g, want, m.width, m.height, m.BearingX, m.BearingY, len(png), sum(png) % 2**32])
+                drawn += 1
+            if line.strip() != expect:
+                bad += 1
+                if bad <= 5:
+                    print(f"      glyph {g} at {size}px: ours {line.strip()!r}, fontTools {expect!r}")
+    print(f"{'ok   ' if bad == 0 else 'FAIL '} {os.path.basename(path)}: color images of {len(glyphs)} glyphs at 3 sizes, {drawn} drawn ({bad} wrong)")
+    return bad == 0
+
+
 def main():
     # A collection (.ttc) is read as its first font, by us and by both references.
     paths = [a for a in sys.argv[1:] if a.endswith((".ttf", ".otf", ".ttc"))]
@@ -331,6 +366,21 @@ def main():
             ok &= fine
             continue
         ok &= check_metrics(binary, path, data, tt)
+        if "CBDT" in tt and "glyf" not in tt:
+            # Color bitmaps only: their images, not outlines, are checked.
+            ok &= check_color(binary, path, data, tt, rng)
+            # And with a second strike, a copy of the first at half its size, so which strike a
+            # size takes is checked: the smallest at or above it, else the largest.
+            two = TTFont(io.BytesIO(data))
+            extra = copy.deepcopy(two["CBLC"].strikes[0])
+            extra.bitmapSizeTable.ppemX = extra.bitmapSizeTable.ppemY = max(extra.bitmapSizeTable.ppemX // 2, 1)
+            two["CBLC"].strikes.append(extra)
+            two["CBDT"].strikeData.append(copy.deepcopy(two["CBDT"].strikeData[0]))
+            buf = io.BytesIO()
+            two.save(buf)
+            print(f"      {os.path.basename(path)} with a second strike:")
+            ok &= check_color(binary, path, buf.getvalue(), TTFont(io.BytesIO(buf.getvalue())), random.Random(2), 300)
+            continue
         ok &= check_kerning(binary, path, data, tt, rng)
         ok &= check_attachment(binary, path, data, tt, rng)
         ok &= check_rendering(binary, path, data, tt, count, rng, verbose)

@@ -20,9 +20,11 @@ if [ -f "$wqy" ]; then
   cp "$wqy" "$stage/usr/local/share/hognose/fonts/"
   cp /usr/share/doc/fonts-wqy-zenhei/copyright "$stage/usr/local/share/hognose/fonts/LICENSE.wqy-zenhei"
 fi
-# Loma (Thai; fonts-tlwg-loma-otf) and Unifont (fonts-unifont) where they are installed.
-for f in tlwg/Loma.otf:fonts-tlwg-loma-otf unifont/unifont.otf:fonts-unifont; do
-  path=/usr/share/fonts/opentype/${f%%:*}
+# Loma (Thai; fonts-tlwg-loma-otf), Unifont (fonts-unifont) and Noto Color Emoji
+# (fonts-noto-color-emoji) where they are installed.
+for f in opentype/tlwg/Loma.otf:fonts-tlwg-loma-otf opentype/unifont/unifont.otf:fonts-unifont \
+    truetype/noto/NotoColorEmoji.ttf:fonts-noto-color-emoji; do
+  path=/usr/share/fonts/${f%%:*}
   package=${f##*:}
   if [ -f "$path" ]; then
     cp "$path" "$stage/usr/local/share/hognose/fonts/"

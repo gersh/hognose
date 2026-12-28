@@ -65,6 +65,11 @@ They are in `tests/planted_bugs.py`.
 - Text: UTF-8, with each malformed byte or cut-off sequence drawn as U+FFFD. Each glyph comes
   from the font's cache at the pen's 1/64-pixel shift, the pen moves by the glyph's advance and
   by the `kern` pair, scaled as FreeType scales kerning.
+- Color glyphs (`emoji.rt`, a font with `CBLC`/`CBDT`): the glyph's PNG is decoded once, kept in
+  the font's cache (the last 64), and drawn as an image into its box, the strike's bearings
+  and size times the text's size over the strike's, rounded to whole pixels; a knocked-out
+  background (`knock.rt`, `background-clip: text`) is the canvas before mixed with the
+  background by a white mask's green.
 - Rounded shapes (`shape.rt`) are in 1/64 pixels. The radii are first scaled down together, by
   the smallest side over the sum of its two corners' radii (in 1/65536ths), until they fit
   (CSS Backgrounds §5.5). A pixel's coverage is how many of 16 points, on a 4 × 4 grid at

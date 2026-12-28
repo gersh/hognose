@@ -1,0 +1,135 @@
+//! Color bitmap glyphs (OpenType `CBLC` and `CBDT`, as color emoji fonts have them): a glyph's
+//! PNG image in a strike of one size, with where it sits on the pen and the baseline. The
+//! index (`CBLC`) is read in its formats 1 and 3 (an offset per glyph, of 32 or 16 bits) and 2
+//! (images of one size, metrics shared); the images (`CBDT`) in formats 17 (small metrics),
+//! 18 (big metrics) and 19 (the metrics in the index).
+
+use crate::{Font, byte, u16_at, u32_at};
+
+/// A glyph's color image: its PNG data, its size in pixels and where its top left corner is
+/// from the pen on the baseline (`bearing_y` up), all at the strike's size, `ppem` pixels an em.
+#[derive(Clone, Drop)]
+pub struct Color {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub bearing_x: i32,
+    pub bearing_y: i32,
+    pub ppem: u32,
+}
+
+/// A byte as a signed number.
+fn signed(v: u32) -> i32 {
+    let v = (v & 255) as i32;
+    if v >= 128 { v - 256 } else { v }
+}
+
+/// The most strikes and index subtables looked at.
+const MAX_STRIKES: usize = 64;
+const MAX_SUBTABLES: usize = 4096;
+/// The largest image read, in bytes.
+const MAX_PNG: usize = 1 << 22;
+
+impl Font {
+    /// Whether the font's glyphs are color bitmaps (it has `CBLC` and `CBDT`, and no outlines).
+    pub fn is_color(&self) -> bool {
+        self.cblc_len > 0 && self.cbdt_len > 0
+    }
+
+    /// Glyph `glyph`'s color image, from the strike nearest above `size` (1/64 pixels an em),
+    /// else the largest.
+    pub fn color(&self, glyph: usize, size: u32) -> Option<Color> {
+        if !self.is_color() {
+            return None;
+        }
+        let d = self.data.as_slice();
+        let (lc, lc_len) = (self.cblc as usize, self.cblc_len as usize);
+        let strikes = (u32_at(d, lc.saturating_add(4)) as usize).min(MAX_STRIKES);
+        // The strike: the smallest at or above the size, else the largest.
+        let want = (size / 64).max(1);
+        let mut best: Option<(usize, u32)> = None;
+        for k in 0..strikes {
+            let at = lc.saturating_add(8).saturating_add(k.saturating_mul(48));
+            if at.saturating_add(48) > lc.saturating_add(lc_len) {
+                break;
+            }
+            let ppem = byte(d, at.saturating_add(44));
+            let start = u16_at(d, at.saturating_add(40)) as usize;
+            let end = u16_at(d, at.saturating_add(42)) as usize;
+            if glyph < start || glyph > end || ppem == 0 {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, p)) => {
+                    if p >= want { ppem >= want && ppem < p } else { ppem > p }
+                }
+            };
+            if better {
+                best = Some((at, ppem));
+            }
+        }
+        let (at, ppem) = best?;
+        let array = lc.saturating_add(u32_at(d, at) as usize);
+        let count = (u32_at(d, at.saturating_add(8)) as usize).min(MAX_SUBTABLES);
+        for k in 0..count {
+            let e = array.saturating_add(k.saturating_mul(8));
+            let first = u16_at(d, e) as usize;
+            let last = u16_at(d, e.saturating_add(2)) as usize;
+            if glyph < first || glyph > last {
+                continue;
+            }
+            let sub = array.saturating_add(u32_at(d, e.saturating_add(4)) as usize);
+            return self.image(sub, glyph.saturating_sub(first), ppem);
+        }
+        None
+    }
+
+    /// The image of the `n`th glyph of the index subtable at `sub`.
+    fn image(&self, sub: usize, n: usize, ppem: u32) -> Option<Color> {
+        let d = self.data.as_slice();
+        let index_format = u16_at(d, sub);
+        let image_format = u16_at(d, sub.saturating_add(2));
+        let base = (self.cbdt as usize).saturating_add(u32_at(d, sub.saturating_add(4)) as usize);
+        let (start, end, shared) = match index_format {
+            1 => {
+                let o = sub.saturating_add(8).saturating_add(n.saturating_mul(4));
+                (u32_at(d, o) as usize, u32_at(d, o.saturating_add(4)) as usize, None)
+            }
+            3 => {
+                let o = sub.saturating_add(8).saturating_add(n.saturating_mul(2));
+                (u16_at(d, o) as usize, u16_at(d, o.saturating_add(2)) as usize, None)
+            }
+            2 => {
+                let size = u32_at(d, sub.saturating_add(8)) as usize;
+                let m = sub.saturating_add(12);
+                (n.saturating_mul(size), n.saturating_add(1).saturating_mul(size), Some(m))
+            }
+            _ => return None,
+        };
+        if end <= start {
+            return None;
+        }
+        let at = base.saturating_add(start);
+        let stop = base.saturating_add(end).min((self.cbdt as usize).saturating_add(self.cbdt_len as usize));
+        // The metrics: small (5 bytes) or big (8; the horizontal ones first).
+        let (metrics, data) = match image_format {
+            17 => (at, at.saturating_add(5)),
+            18 => (at, at.saturating_add(8)),
+            19 => (shared?, at),
+            _ => return None,
+        };
+        let height = byte(d, metrics);
+        let width = byte(d, metrics.saturating_add(1));
+        let bearing_x = signed(byte(d, metrics.saturating_add(2)));
+        let bearing_y = signed(byte(d, metrics.saturating_add(3)));
+        let len = (u32_at(d, data) as usize).min(MAX_PNG);
+        let from = data.saturating_add(4);
+        let to = from.saturating_add(len).min(stop).min(d.len());
+        let png = match d.get(from..to) {
+            Some(s) => s.to_vec(),
+            None => return None,
+        };
+        Some(Color { png, width, height, bearing_x, bearing_y, ppem })
+    }
+}

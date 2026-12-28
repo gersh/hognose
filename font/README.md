@@ -130,7 +130,10 @@ and `kern CP CP...` print what the tables say.
     system fonts that kern only in `GPOS` (Inter and Inter Display, Carlito, Caladea, Loma and
     others), each also as WOFF, 1,892,454 pairs, all equal;
   - 637,460 bitmaps, every one identical to FreeType's;
-  - the color emoji font (bitmaps only) refused.
+  - the color emoji font (bitmaps only, `cbdt.rt`): metrics of its 1,494 code points, and
+    every glyph's image (its strike, size, bearings and PNG bytes) at 16, 48 and 300 px, 11,802
+    images, all equal to fontTools'; and again with a second strike at half the size, so the
+    strike each size takes is checked.
 - The same test over the 47 CFF fonts on the test machine (Inter and Inter Display in 36
   weights and styles, the four Loma faces, and seven Unifont fonts, which are CID-keyed): metrics
   of 458,898 code points, and 353,580 bitmaps, every one identical to FreeType's.
