@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Dashed and dotted borders on rounded boxes**: drawn as dashes that run round the corners,
+  as Chromium draws them (they were drawn solid). `dashed-rounded.html`: every box within 1 px,
+  99.7% of pixels.
 - **`text-overflow` with a string, and on right-to-left lines**: `text-overflow: " [more]"`
   marks the cut with the string, and a line keeps at least its first character. A
   right-to-left line too long for its box now starts at the right and overflows past the left,

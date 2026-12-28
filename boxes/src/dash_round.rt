@@ -1,0 +1,273 @@
+//! `dashed` and `dotted` borders on a box with rounded corners, as Blink draws them
+//! (`BoxBorderPainter::DrawDashedDottedBoxSideFromPath`): the border's centerline, the rounded
+//! rectangle halfway through the border, is stroked with one dash pattern all the way round,
+//! corners included. Dashes are as on straight sides (`dash`): three times the width under 3
+//! pixels and twice it from there, their gaps chosen so that a whole number of dashes and gaps
+//! goes round (Blink's `SelectBestDashGap` for a closed path); each dash fills the border's ring
+//! across. Dots wider than 3 pixels are circles as wide as the border, centered on the line; thinner
+//! ones are squares, drawn as dashes as long as they are wide.
+//!
+//! The dashes are drawn into a coverage mask, 4 × 4 samples a pixel: each sample in the ring is
+//! placed along the centerline at its nearest point on it (a polyline with 16 pieces a corner).
+//! Only borders whose four sides have one style, width and color are drawn so; the others stay
+//! solid.
+
+use crate::block::{add, clamp, sub};
+use crate::paint::Item;
+use crate::svg::{isqrt, sin_cos};
+use raster::Shape;
+use visual::BorderStyle;
+
+/// One pixel, in the 1/64 pixels lengths are in.
+const PX: i64 = 64;
+/// Pieces of each corner's quarter ellipse.
+const STEPS: i64 = 16;
+/// The largest box (each way, 1/64 pixels) drawn so: 4,096 pixels.
+const LARGEST: i64 = 4096 * PX;
+/// Samples a pixel each way.
+const SUB: i64 = 4;
+/// Which of the centerline's eight corner points the dashes start from: Skia's `addRRect` starts
+/// a clockwise rounded rectangle at its bottom edge's left end.
+const START: usize = 1;
+
+/// Whether the dashes are the corner-following kind, and if so draws them: box `v`'s border box
+/// `outer` (rounded), its side widths `widths` (top, right, bottom, left).
+pub fn ring(out: &mut Vec<Item>, v: &visual::Visual, outer: Shape, widths: [i64; 4]) -> bool {
+    let sides = [&v.border_top, &v.border_right, &v.border_bottom, &v.border_left];
+    let style = v.border_top.style;
+    if style != BorderStyle::Dashed && style != BorderStyle::Dotted {
+        return false;
+    }
+    let w = widths[0];
+    let argb = v.border_top.color;
+    for k in 0..4 {
+        if sides[k].style != style || widths[k] != w || sides[k].color != argb {
+            return false;
+        }
+    }
+    if w <= 0 || outer.w <= 0 || outer.h <= 0 || outer.w > LARGEST || outer.h > LARGEST || w > LARGEST {
+        return false;
+    }
+    if argb >> 24 == 0 {
+        return true;
+    }
+    let half = w / 2;
+    let center = crate::round::inset(outer, [half, half, half, half]);
+    let inner = crate::round::inset(outer, widths);
+    let (pts, marks) = centerline(center);
+    let lengths = cumulative(pts.as_slice());
+    let total = match lengths.last() {
+        Some(&t) => t,
+        None => 0,
+    };
+    let round = style == BorderStyle::Dotted && w > 3 * PX;
+    let (dash, gap) = if style == BorderStyle::Dotted {
+        (w, w)
+    } else if w < 3 * PX {
+        (w.saturating_mul(3), w.saturating_mul(2))
+    } else {
+        (w.saturating_mul(2), w)
+    };
+    if total <= dash.saturating_mul(2) {
+        // No room for two dashes: solid.
+        return false;
+    }
+    let (dash, period) = pattern(total, dash, gap);
+    let start = match marks.get(START) {
+        Some(&k) => lengths.get(k).copied().unwrap_or(0),
+        None => 0,
+    };
+    let x0 = outer.x / PX;
+    let y0 = outer.y / PX;
+    let x1 = add(outer.x, outer.w).saturating_add(PX - 1) / PX;
+    let y1 = add(outer.y, outer.h).saturating_add(PX - 1) / PX;
+    let (pw, ph) = (sub(x1, x0).max(0), sub(y1, y0).max(0));
+    let mut cov: Vec<u8> = Vec::new();
+    cov.resize((pw as usize).saturating_mul(ph as usize), 0);
+    let step = PX / SUB;
+    let r2 = (w / 2).saturating_mul(w / 2);
+    for j in 0..(ph as usize) {
+        for i in 0..(pw as usize) {
+            let px = add(x0, i as i64).saturating_mul(PX);
+            let py = add(y0, j as i64).saturating_mul(PX);
+            // Pixels wholly inside the inner edge are skipped.
+            if inside(inner, px, py) && inside(inner, add(px, PX), py) && inside(inner, px, add(py, PX)) && inside(inner, add(px, PX), add(py, PX)) {
+                continue;
+            }
+            let mut hits: i64 = 0;
+            for sj in 0..SUB {
+                for si in 0..SUB {
+                    let sx = add(px, si * step + step / 2);
+                    let sy = add(py, sj * step + step / 2);
+                    if !inside(outer, sx, sy) || inside(inner, sx, sy) {
+                        continue;
+                    }
+                    let (s, _) = nearest(pts.as_slice(), lengths.as_slice(), sx, sy);
+                    let along = wrap(sub(s, start), total);
+                    let on = if round {
+                        let k = along.saturating_add(period / 2) / period.max(1);
+                        let at = wrap(add(start, k.saturating_mul(period)), total);
+                        let (cx, cy) = point_at(pts.as_slice(), lengths.as_slice(), at);
+                        let (dx, dy) = (sub(sx, cx), sub(sy, cy));
+                        dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r2
+                    } else {
+                        along % period.max(1) < dash
+                    };
+                    if on {
+                        hits = hits.saturating_add(1).min(SUB * SUB);
+                    }
+                }
+            }
+            if hits > 0 {
+                let k = j.saturating_mul(pw as usize).saturating_add(i);
+                if let Some(c) = cov.get_mut(k) {
+                    *c = (hits.max(0).min(SUB * SUB) * 255 / (SUB * SUB)).min(255).max(0) as u8;
+                }
+            }
+        }
+    }
+    out.push(Item::Mask { x: x0.saturating_mul(PX), y: y0.saturating_mul(PX), w: pw as usize, h: ph as usize, cov, argb });
+    true
+}
+
+/// The dash length and the period (dash and gap) for a closed path `total` long, with nominal
+/// `dash` and `gap` (Blink's `StrokeData::SetupPaintDashPathEffect`).
+fn pattern(total: i64, dash: i64, gap: i64) -> (i64, i64) {
+    let two = dash.saturating_mul(2).saturating_add(gap);
+    if total <= two {
+        // Exactly two dashes, both shrunk.
+        let d = dash.saturating_mul(total) / two.max(1);
+        return (d, total / 2);
+    }
+    let (total, dash, gap) = (clamp(total).max(0), clamp(dash).max(1), clamp(gap).max(0));
+    let n = (total / dash.saturating_add(gap).max(1)).max(1).min(1 << 20);
+    let fewer = clamp(sub(total, dash.saturating_mul(n)) / n);
+    let more = clamp(sub(total, dash.saturating_mul(n + 1)) / (n + 1));
+    let g = if more <= 0 || fewer.saturating_sub(gap).max(-(1 << 40)).min(1 << 40).abs() < more.saturating_sub(gap).max(-(1 << 40)).min(1 << 40).abs() { fewer } else { more };
+    (dash, add(dash, g).max(1))
+}
+
+/// `v` brought into `0..total`.
+fn wrap(v: i64, total: i64) -> i64 {
+    if total <= 0 {
+        return 0;
+    }
+    let r = v % total;
+    if r < 0 { add(r, total) } else { r }
+}
+
+/// Whether point `(x, y)` is inside rounded rectangle `s`.
+fn inside(s: Shape, x: i64, y: i64) -> bool {
+    x >= s.x && y >= s.y && x < add(s.x, s.w) && y < add(s.y, s.h) && crate::round::contains(s, x, y)
+}
+
+/// A point on quarter ellipse about `(cx, cy)` with radii `rx`, `ry`, at `deg` degrees (0 to the
+/// right, 90 down).
+fn on_ellipse(cx: i64, cy: i64, rx: i64, ry: i64, deg: i64) -> (i64, i64) {
+    let (s, c) = sin_cos(deg.saturating_mul(65536));
+    (add(cx, rx.saturating_mul(c) / 65536), add(cy, ry.saturating_mul(s) / 65536))
+}
+
+/// The centerline as a closed polyline, clockwise from the top edge's left end, and the index in
+/// it of each of the eight points where a corner meets a side, in Skia's order: the left side's
+/// top end (0), the top side's left end (1), its right end, the right side's top end, its bottom
+/// end, the bottom side's right end, its left end (6), the left side's bottom end (7).
+fn centerline(c: Shape) -> (Vec<(i64, i64)>, [usize; 8]) {
+    let [tlx, tly, trx, try_, brx, bry, blx, bly] = c.radii;
+    let (l, t) = (c.x, c.y);
+    let (r, b) = (add(c.x, c.w), add(c.y, c.h));
+    let mut pts: Vec<(i64, i64)> = Vec::new();
+    let mut marks = [0usize; 8];
+    // The top side's left end, then the top right corner, from -90° to 0°.
+    marks[1] = pts.len();
+    pts.push((add(l, tlx), t));
+    marks[2] = pts.len();
+    arc(&mut pts, sub(r, trx), add(t, try_), trx, try_, -90);
+    marks[3] = pts.len().saturating_sub(1);
+    marks[4] = pts.len();
+    arc(&mut pts, sub(r, brx), sub(b, bry), brx, bry, 0);
+    marks[5] = pts.len().saturating_sub(1);
+    marks[6] = pts.len();
+    arc(&mut pts, add(l, blx), sub(b, bly), blx, bly, 90);
+    marks[7] = pts.len().saturating_sub(1);
+    marks[0] = pts.len();
+    arc(&mut pts, add(l, tlx), add(t, tly), tlx, tly, 180);
+    (pts, marks)
+}
+
+/// The points of a quarter ellipse from `from` degrees on, clockwise.
+fn arc(pts: &mut Vec<(i64, i64)>, cx: i64, cy: i64, rx: i64, ry: i64, from: i64) {
+    for k in 0..(STEPS + 1) {
+        let p = on_ellipse(cx, cy, rx, ry, add(from, 90 * k / STEPS));
+        if pts.last() != Some(&p) {
+            pts.push(p);
+        }
+    }
+}
+
+/// The distance along the closed polyline `pts` to each point, then its whole length last.
+fn cumulative(pts: &[(i64, i64)]) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let mut s: i64 = 0;
+    let n = pts.len();
+    for k in 0..n {
+        out.push(s);
+        let a = pts[k];
+        let b = if k + 1 < n { pts[k + 1] } else { pts[0] };
+        s = add(s, dist(a, b));
+    }
+    out.push(s);
+    out
+}
+
+fn dist(a: (i64, i64), b: (i64, i64)) -> i64 {
+    let (dx, dy) = (clamp(sub(b.0, a.0)), clamp(sub(b.1, a.1)));
+    isqrt(dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)))
+}
+
+/// How far along the closed polyline its nearest point to `(x, y)` is, and the square of the
+/// distance to it.
+fn nearest(pts: &[(i64, i64)], lengths: &[i64], x: i64, y: i64) -> (i64, i64) {
+    let n = pts.len();
+    let mut best = (0i64, i64::MAX);
+    for k in 0..n {
+        let a = pts[k];
+        let b = if k + 1 < n { pts[k + 1] } else { pts[0] };
+        let (ex, ey) = (clamp(sub(b.0, a.0)), clamp(sub(b.1, a.1)));
+        let (qx, qy) = (clamp(sub(x, a.0)), clamp(sub(y, a.1)));
+        let len2 = ex.saturating_mul(ex).saturating_add(ey.saturating_mul(ey));
+        let dot = qx.saturating_mul(ex).saturating_add(qy.saturating_mul(ey));
+        // The nearest point's place on the piece, in 1/65536 of it.
+        let t = if len2 <= 0 { 0 } else { (dot.max(0).min(len2).min(1 << 40).saturating_mul(65536) / len2).max(0).min(65536) };
+        let px = add(a.0, ex.saturating_mul(t) / 65536);
+        let py = add(a.1, ey.saturating_mul(t) / 65536);
+        let (dx, dy) = (clamp(sub(x, px)), clamp(sub(y, py)));
+        let d2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+        if d2 < best.1 {
+            let base = lengths.get(k).copied().unwrap_or(0);
+            let seg = sub(lengths.get(k + 1).copied().unwrap_or(base), base);
+            best = (add(base, seg.saturating_mul(t) / 65536), d2);
+        }
+    }
+    best
+}
+
+/// The point `s` along the closed polyline.
+fn point_at(pts: &[(i64, i64)], lengths: &[i64], s: i64) -> (i64, i64) {
+    let n = pts.len();
+    for k in 0..n {
+        let base = lengths.get(k).copied().unwrap_or(0);
+        let next = lengths.get(k + 1).copied().unwrap_or(base);
+        if s >= base && s <= next {
+            let a = pts[k];
+            let b = if k + 1 < n { pts[k + 1] } else { pts[0] };
+            let seg = sub(next, base).max(1);
+            let t = sub(s, base);
+            return (add(a.0, sub(b.0, a.0).saturating_mul(t) / seg), add(a.1, sub(b.1, a.1).saturating_mul(t) / seg));
+        }
+    }
+    match pts.first() {
+        Some(&p) => p,
+        None => (0, 0),
+    }
+}
