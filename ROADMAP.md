@@ -71,8 +71,11 @@ Roughly from cheapest to hardest:
    `cors::Readable` and a proved `jsdom::push_event`; see `cors/README.md`. `document.cookie`
    is proved to use the document's own host and never HTTP, so its reads follow the proved
    cookie policy (`cookie/README.md`). A request's `Cookie` header is proved to hold only cookies chosen
-   for its own host, by a sealed `cookie::Sending`. Left to the code: that `net` passes the
-   right same-site flags.)
+   for its own host, by a sealed `cookie::Sending`. And `net` no longer chooses the same-site
+   and top-level flags: `cookie::request_context` and `for_request` work them out from the
+   request, proved lax-safe only for a top-level `GET` or `HEAD` and same-site only within a
+   scheme. Left to the code: that `site` compares registrable domains, which the SameSite live
+   test checks.)
 2. **Layout invariants.** Turn what `tests/run_box_props.py` checks on random pages into
    theorems: boxes are finite, children stay inside a clipping parent, hit testing returns a
    box under the point.

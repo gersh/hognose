@@ -7,7 +7,9 @@ and every function returns, on any input.
 ```
 store(jar, header, r) -> bool       // a Set-Cookie header (or a document.cookie write) from r
 cookie_string(jar, r) -> Vec<u8>    // the Cookie header (or document.cookie) for r
-context(url, http, same_site, top_level_safe, now) -> Context
+context(url, http, same_site, top_level_safe, now) -> Context   // a script's (document.cookie)
+request_context(url, initiator, top_level, method, now) -> Context   // a request's, flags worked out
+for_request(jar, url, initiator, top_level, method, now, credentials) -> Sending
 same_site(a, b) -> bool             // schemeful same-site, by registrable domain
 to_text(jar, now) / from_text(text, now)   // the cookie file
 ```
@@ -45,13 +47,21 @@ The policy is stated in `specs/Lib.antt` and is the contract of the code that en
   field is private is Rattle's type checking (see the README's Assumptions), and that the loader
   passes the document's own URL is held by its code. 
 - **A request's cookies are its own URL's.** `net` gets a request's cookies only as a
-  `Sending` (private fields), made by `sending`, proved to record the host it chose them for,
+  `Sending` (private fields), made only by `for_request`, proved to record the host it chose them for,
   and writes them only through `request`, which puts them in the request for `url` only if
   they were chosen for `url`'s host and path (`value_for`, proved for the host). So the
   `Cookie` header of a request, redirects included, holds only cookies the proved policy chose
   for that request's own host. Held by the code, not proved: that nothing else builds a request
-  with `web::http` (only `cookie::request` does, by `grep`), and that `net` gives `sending` the
-  right same-site and top-level flags.
+  with `web::http` (only `cookie::request` does, by `grep`).
+- **A request's same-site and top-level flags are worked out from the request.** `net` no
+  longer passes them: it gives `request_context` and `for_request` the URL, the page that made
+  the request (none for the user's own) and whether it navigates the window, with its method,
+  and the flags are computed there. Proved: a request is lax-safe only if it navigates the
+  window and its method is `GET` or `HEAD`; it is same-site only if the user made it or its
+  initiator has the URL's scheme (`same_site` is proved to need equal schemes; that it compares
+  registrable domains is held by its code and the SameSite live test). Two planted bugs
+  (every initiator same-site; lax-safe without a top-level navigation) are refused by the
+  prover, and a third (any two hosts same-site) fails the live test.
 
 Five planted bugs check these proofs: sending without the domain check, sending a Secure
 cookie over http, sending a Strict cookie cross-site, letting a script set an HttpOnly cookie,
