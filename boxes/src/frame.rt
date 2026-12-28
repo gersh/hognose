@@ -6,6 +6,7 @@
 //! its own frames, background images and web fonts aren't drawn, and it has no scripts.
 
 use html::{Dom, Tag};
+use web::url::Url;
 
 use crate::paint::{Bitmap, display_list, paint};
 use crate::{Doc, Kind, Layout, Picture, WebFace, layout, visual_of};
@@ -16,13 +17,16 @@ use raster::Canvas;
 pub const MAX_FRAMES: usize = 16;
 pub const MAX_SIDE: i64 = 4096;
 
-/// A frame's document as its `src` gave it, with what it needs to be drawn: its style sheets
-/// (`<style>` and linked, in order) and its images' sizes and pixels, by the nodes of
-/// `html::parse(html)`.
+/// A frame's document as its `src` (or a link in it) gave it, with what it needs to be drawn:
+/// its style sheets (`<style>` and linked, in order) and its images' sizes and pixels, by the
+/// nodes of `html::parse(html)`.
 #[derive(Clone, Drop)]
 pub struct Page {
     pub node: usize,
     pub html: Vec<u8>,
+    /// Where it came from, after redirects: its links and `<base href>` are resolved against
+    /// it. None for a document that wasn't fetched.
+    pub url: Option<Url>,
     pub sheets: Vec<Vec<u8>>,
     pub pictures: Vec<Picture>,
     pub bitmaps: Vec<Bitmap>,
@@ -32,6 +36,26 @@ pub struct Page {
     /// Its web fonts (`@font-face`), each face's `font` a place in `fonts`.
     pub faces: Vec<WebFace>,
     pub fonts: Vec<Font>,
+}
+
+/// A frame's document laid out: what drawing it and finding what a point in it hits need. Its
+/// `fonts` are the browser's followed by the document's own when it has web fonts, else none
+/// (it is laid out in the browser's, which `doc_of` is given).
+#[derive(Drop)]
+pub struct Laid {
+    pub dom: Dom,
+    pub styles: Vec<css::cascade::Style>,
+    pub visuals: Vec<visual::Visual>,
+    pub grids: visual::Grids,
+    pub pictures: Vec<Picture>,
+    pub bitmaps: Vec<Bitmap>,
+    pub fonts: Vec<Font>,
+    pub faces: Vec<WebFace>,
+    pub layout: Layout,
+    pub root: usize,
+    /// The size it is laid out at, in CSS pixels (1 to `MAX_SIDE`).
+    pub w: i64,
+    pub h: i64,
 }
 
 /// The document element of `dom`, the root a frame's document is laid out from.
@@ -62,11 +86,11 @@ fn channels(p: u32) -> [u32; 3] {
     [(p >> 16) & 255, (p >> 8) & 255, p & 255]
 }
 
-/// The document `page` (a frame's `srcdoc`, or what its `src` gave) drawn at `w` × `h` CSS
-/// pixels in the browser's `fonts`, as the picture of node `node`; none if it has no root. Its
-/// style sheets, images, background images and web fonts are those of `parts` (what the loader
-/// fetched for its `src`); without it, only its `<style>` elements.
-pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i64, h: i64) -> Option<Bitmap> {
+/// The document `page` (a frame's `srcdoc`, or what its `src` gave) laid out at `w` × `h` CSS
+/// pixels (each kept within 1 to `MAX_SIDE`) in the browser's `fonts`; none if it has no root.
+/// Its style sheets, images, background images and web fonts are those of `parts` (what the
+/// loader fetched for its `src`); without it, only its `<style>` elements.
+pub fn arrange(page: &[u8], parts: Option<&Page>, fonts: &[Font], w: i64, h: i64) -> Option<Laid> {
     let (sheets, pictures, bitmaps, backgrounds): (Option<&[Vec<u8>]>, &[Picture], &[Bitmap], &[(Vec<u8>, Picture, Bitmap)]) = match parts {
         Some(p) => (Some(p.sheets.as_slice()), p.pictures.as_slice(), p.bitmaps.as_slice(), p.backgrounds.as_slice()),
         None => (None, &[], &[], &[]),
@@ -85,7 +109,6 @@ pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i
             all.extend_from_slice(p.fonts.as_slice());
         }
     }
-    let fonts: &[Font] = if all.len() > 0 { all.as_slice() } else { fonts };
     let w = w.max(1).min(MAX_SIDE);
     let h = h.max(1).min(MAX_SIDE);
     let mut dom = html::parse(page).dom;
@@ -108,23 +131,56 @@ pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i
             bitmaps.push(Bitmap { node: key, width: m.width, height: m.height, rgba: m.rgba.clone() });
         }
     }
-    let bitmaps = bitmaps.as_slice();
-    let d = Doc {
-        dom: &dom,
-        styles: styles.as_slice(),
-        visuals: visuals.as_slice(),
-        grids: &grids,
-        fonts,
-        faces: faces.as_slice(),
-        pictures: pictures.as_slice(),
+    let l = {
+        let d = Doc {
+            dom: &dom,
+            styles: styles.as_slice(),
+            visuals: visuals.as_slice(),
+            grids: &grids,
+            fonts: if all.len() > 0 { all.as_slice() } else { fonts },
+            faces: faces.as_slice(),
+            pictures: pictures.as_slice(),
+            controls: &[],
+            focus: usize::MAX,
+            width: w,
+            height: h,
+        };
+        layout(&d, root)
+    };
+    Some(Laid { dom, styles, visuals, grids, pictures, bitmaps, fonts: all, faces, layout: l, root, w, h })
+}
+
+/// The document of `l`, to draw it or hit-test it, in its own fonts if it has them, else in
+/// the browser's `fonts` (the ones `arrange` was given).
+pub fn doc_of<'a>(l: &'a Laid, fonts: &'a [Font]) -> Doc<'a> {
+    Doc {
+        dom: &l.dom,
+        styles: l.styles.as_slice(),
+        visuals: l.visuals.as_slice(),
+        grids: &l.grids,
+        fonts: if l.fonts.len() > 0 { l.fonts.as_slice() } else { fonts },
+        faces: l.faces.as_slice(),
+        pictures: l.pictures.as_slice(),
         controls: &[],
         focus: usize::MAX,
-        width: w,
-        height: h,
-    };
-    let l = layout(&d, root);
-    let items = display_list(&d, &l, root);
-    let (cw, ch) = (w as usize, h as usize);
+        width: l.w,
+        height: l.h,
+    }
+}
+
+/// The document `page` (a frame's `srcdoc`, or what its `src` gave) drawn at `w` × `h` CSS
+/// pixels in the browser's `fonts`, as the picture of node `node`; none if it has no root. Its
+/// style sheets, images, background images and web fonts are those of `parts` (what the loader
+/// fetched for its `src`); without it, only its `<style>` elements.
+pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i64, h: i64) -> Option<Bitmap> {
+    let laid = arrange(page, parts, fonts, w, h)?;
+    let d = doc_of(&laid, fonts);
+    let fonts = d.fonts;
+    let root = laid.root;
+    let l = &laid.layout;
+    let bitmaps = laid.bitmaps.as_slice();
+    let items = display_list(&d, l, root);
+    let (cw, ch) = (laid.w.max(1) as usize, laid.h.max(1) as usize);
     let mut caches: Vec<Cache> = Vec::new();
     let own = own_background(&d, root);
     let mut dark = Canvas::new(cw, ch, if own { l.canvas & 0xffffff } else { 0 })?;
@@ -158,9 +214,55 @@ pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i
     Some(Bitmap { node, width: cw, height: ch, rgba })
 }
 
-/// The pictures of the frames laid out in `l` with a document: their `srcdoc`, else the one
-/// `pages` holds for them (what their `src` gave, by node), each drawn at its content size; at
-/// most `MAX_FRAMES`.
+/// The size a frame's document is laid out at, in CSS pixels, for a content box of `cw` × `ch`
+/// (1/64 pixels): the nearest whole pixels.
+pub fn frame_size(cw: i64, ch: i64) -> (i64, i64) {
+    (cw.saturating_add(32) / 64, ch.saturating_add(32) / 64)
+}
+
+/// What frame `node` of `dom` shows: the document `pages` holds for it (what its `src` gave, or
+/// a link in it), with its parts; else its `srcdoc`, which has none; none without either.
+pub fn source_of<'a>(dom: &'a Dom, node: usize, pages: &'a [Page]) -> Option<(&'a [u8], Option<&'a Page>)> {
+    let mut fetched: Option<&Page> = None;
+    for p in pages {
+        if p.node == node && fetched.is_none() {
+            fetched = Some(p);
+        }
+    }
+    match fetched {
+        Some(p) => Some((p.html.as_slice(), Some(p))),
+        None => match dom.attribute(node, b"srcdoc") {
+            Some(s) => Some((s, None)),
+            None => None,
+        },
+    }
+}
+
+/// The point `(fx, fy)` of a frame's content box, which is `cw` × `ch` (1/64 pixels, from its
+/// top left), in its document laid out at `w` × `h` CSS pixels (kept within `MAX_SIDE`, as
+/// `arrange` keeps them), in 1/64 pixels; none outside the box. The picture is stretched over
+/// the box, so the point is scaled by the document's size over the box's.
+pub fn to_frame(fx: i64, fy: i64, cw: i64, ch: i64, w: i64, h: i64) -> Option<(i64, i64)>
+    ensures { (x y : ℤ) → result ≡ Some (x, y) → (pos 0 ≤ℤ x) × (x <ℤ w *ℤ pos 64) × (pos 0 ≤ℤ y) × (y <ℤ h *ℤ pos 64) }
+{
+    if fx < 0 || fy < 0 || fx >= cw || fy >= ch || w <= 0 || h <= 0 {
+        return None;
+    }
+    // No box is this large; below it the products stay under 2^58.
+    if cw > (1 << 40) || ch > (1 << 40) {
+        return None;
+    }
+    let sw = if w > MAX_SIDE { MAX_SIDE } else { w };
+    let sh = if h > MAX_SIDE { MAX_SIDE } else { h };
+    // 0 ≤ fx < cw, so 0 ≤ fx · sw · 64 / cw < sw · 64 ≤ w · 64.
+    let x = fx * (sw * 64) / cw;
+    let y = fy * (sh * 64) / ch;
+    Some((x, y))
+}
+
+/// The pictures of the frames laid out in `l` with a document: the one `pages` holds for them
+/// (what their `src` gave, or a link in them, by node), else their `srcdoc`, each drawn at its
+/// content size; at most `MAX_FRAMES`.
 pub fn frames(d: &Doc, l: &Layout, pages: &[Page]) -> Vec<Bitmap> {
     let mut out: Vec<Bitmap> = Vec::new();
     for b in l.boxes.as_slice() {
@@ -170,20 +272,10 @@ pub fn frames(d: &Doc, l: &Layout, pages: &[Page]) -> Vec<Bitmap> {
         if b.kind != Kind::Image || !d.dom.is_html(b.node, Tag::Iframe) || out.iter().any(|m| m.node == b.node) {
             continue;
         }
-        let fetched = pages.iter().find(|p| p.node == b.node);
-        let page: Option<&[u8]> = match d.dom.attribute(b.node, b"srcdoc") {
-            Some(s) => Some(s),
-            None => fetched.map(|p| p.html.as_slice()),
-        };
-        let Some(page) = page else {
+        let Some((page, parts)) = source_of(d.dom, b.node, pages) else {
             continue
         };
-        let parts = match d.dom.attribute(b.node, b"srcdoc") {
-            Some(_) => None,
-            None => fetched,
-        };
-        let w = b.content_width().saturating_add(32) / 64;
-        let h = b.h.saturating_sub(b.vertical_extra()).saturating_add(32) / 64;
+        let (w, h) = frame_size(b.content_width(), b.h.saturating_sub(b.vertical_extra()));
         if w <= 0 || h <= 0 {
             continue;
         }

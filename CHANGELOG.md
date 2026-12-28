@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Links in frames work.** A click in a frame follows the link under it in the frame's own
+  document, resolved against the frame's URL: with no target, `_self` or the frame's own
+  name it replaces the frame's document (checked again against the page's `frame-src` and
+  the document's `frame-ancestors` or `X-Frame-Options`); `_top`, `_parent`, `_blank` or
+  another name send the window (a `<base target>` counts when the link has none). Ctrl-click
+  and middle-click open a frame's link in a tab. A frame's navigation adds no history entry,
+  and the page's scripts don't hear clicks in frames.
 - **Frames draw their style sheets, images and fonts.** A frame from its `src` now has its
   linked style sheets, its images, its background images and its web fonts (at most 16 for
   all the frames), fetched as the frame document's own `Content-Security-Policy`
@@ -19,7 +26,7 @@ new; the README has what is verified and how it is tested.
   (99.8% of pixels as Chromium on `tests/boxes/frames.html`). A frame's `src` follows the
   page's `frame-src`, and the document is shown only if its `frame-ancestors`, else its
   `X-Frame-Options`, allows the page. Frames are pictures for now: their own scripts and
-  frames aren't loaded, and clicks don't reach into them. A frame's document is fetched
+  frames aren't loaded. A frame's document is fetched
   after its page is shown, with the page's pictures, so a slow one doesn't hold the page back. With
   scripts on, a same-origin frame's document is still asked for twice: by the page's scripts
   (for `contentDocument`) and to be drawn.

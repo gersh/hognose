@@ -620,7 +620,8 @@ from its `src` comes with its style sheets, images, background images and web fo
 which the loader fills under the frame document's own policy; background images are those
 its styles name at 300 × 150, so one only a media query at the frame's own size asks for is
 missed); a `srcdoc` frame has only its `<style>` elements. Its own frames and scripts aren't
-loaded. At most 16 frames a page are drawn, at
+loaded. `frame::arrange` lays a frame's document out for the gui to hit-test a click in it, at
+the point `frame::to_frame` gives (proved inside the document). At most 16 frames a page are drawn, at
 most 4096 pixels a side. `tests/boxes/frames.html` matches Chromium at 99.8% of pixels.
 
 Inset, outset, groove and ridge borders are shaded as Chromium shades them: the dark side

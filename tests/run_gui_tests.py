@@ -1519,6 +1519,176 @@ def case_frame_budget(base):
     finally:
         g.close()
 
+YELLOW = 0xffff00
+
+def link_frame(src, name=None):
+    """A frame 400 × 50 at x 100: its left half (x 100 to 300) not a link, its right half
+    (300 to 500) a red link, as `link_doc` lays them out."""
+    n = f" name={name}" if name else ''
+    return (f"<iframe src={src}{n} style='display:block; border:0; margin-left:100px;"
+            f" width:400px; height:50px'></iframe>")
+
+def link_doc(href, target=None, head=''):
+    t = f" target={target}" if target else ''
+    return (f"{head}<body style='margin:0'><a href={href}{t} style='display:block;"
+            f" margin-left:200px; width:200px; height:50px; background:#ff0000'></a>")
+
+# Relative links: against the frame's URL they are /linkframe/next.html (green); against the
+# page's, /next.html (not found: white).
+SITE['/linkframe/self.html'] = link_doc('next.html')
+SITE['/linkframe/top.html'] = link_doc('/blue.html', '_top')
+SITE['/linkframe/based.html'] = link_doc('/blue.html', head='<head><base target=_parent></head>')
+SITE['/linkframe/deny.html'] = link_doc('/framed/deny.html')
+SITE['/linkframe/named.html'] = link_doc('next.html', 'inner')
+SITE['/linkframe/next.html'] = "<body style='margin:0; background:#00aa00'>"
+SITE['/framelinks.html'] = (STYLE + block('#ffff00', 20) + link_frame('/linkframe/self.html')
+    + link_frame('/linkframe/top.html') + link_frame('/linkframe/based.html')
+    + link_frame('/linkframe/deny.html') + link_frame('/linkframe/named.html', 'inner'))
+
+# Frame k is at y BAR + 20 + 50k to BAR + 70 + 50k; its middle row, its link's middle, and a
+# point in its left half (no link).
+def row(k):
+    return BAR + 45 + 50 * k
+LINK_X, PLAIN_X = 400, 200
+
+def frames_drawn(c):
+    """Waits until the page and its five frames are drawn: the yellow strip, each frame's red
+    link, and white to the left of it."""
+    want = [((50, BAR + 10), YELLOW)] + [((LINK_X, row(k)), RED) for k in range(5)] + [((PLAIN_X, row(0)), WHITE)]
+    for _ in range(100):
+        c.request(False)
+        c.message()
+        if all(near(at(c, x, y), w) for (x, y), w in want):
+            return
+        time.sleep(0.1)
+    got = [hex(at(c, x, y)) for (x, y), _ in want]
+    raise AssertionError(f'the frames were not drawn: {got}')
+
+def frame_click(base, args, k, x=LINK_X):
+    """A gui on /framelinks.html with its frames drawn, after a click at x in frame k, and how
+    many times the page itself had been asked for before it."""
+    g = Gui(base + '/framelinks.html', args)
+    c = g.connect()
+    frames_drawn(c)
+    pages = len(requested('/framelinks.html'))
+    c.click(x, row(k))
+    update(c, f'frame-{k}')
+    return g, c, pages
+
+def case_frame_links(base):
+    """A link in a frame: with no target, it goes in the frame, resolved against the frame's URL,
+    and the page stays; a click beside it does nothing; `target=_top` and `<base target=_parent>`
+    send the window; the frame's own name keeps it in the frame; a document that refuses to be
+    framed leaves the frame empty; a middle click opens a frame's link in a tab behind. With
+    scripts and without."""
+    for args in (['--no-js'], ['--engine', ENGINE]):
+        Handler.log.clear()
+        # Beside the link, then on it.
+        g = Gui(base + '/framelinks.html', args)
+        try:
+            c = g.connect()
+            frames_drawn(c)
+            pages = len(requested('/framelinks.html'))
+            c.click(PLAIN_X, row(0))
+            # Nothing should change, so no update may come: wait, then take a full frame.
+            time.sleep(0.5)
+            c.request(False)
+            c.message()
+            assert not requested('/linkframe/next.html'), f'{args}: a click beside the link followed it'
+            assert not requested('/next.html'), f'{args}: a click beside the link followed it'
+            expect(c, LINK_X, row(0), RED, f'{args}: the frame after a click beside its link')
+            c.click(LINK_X, row(0))
+            update(c, 'in-frame')
+            assert requested('/linkframe/next.html'), f"{args}: the link wasn't resolved against the frame's URL"
+            expect(c, LINK_X, row(0), GREEN, f'{args}: the frame after its link')
+            expect(c, PLAIN_X, row(0), GREEN, f'{args}: the whole frame after its link')
+            expect(c, 50, BAR + 10, YELLOW, f'{args}: the page after a link in its frame')
+            expect(c, LINK_X, row(1), RED, f'{args}: the next frame after a link in the first')
+            expect(c, LINK_X, row(4), RED, f'{args}: the last frame after a link in the first')
+            assert len(requested('/framelinks.html')) == pages, f'{args}: the page was loaded again'
+        finally:
+            g.close()
+        # target=_top, and <base target=_parent>: the window goes to /blue.html.
+        for k, what in ((1, 'target=_top'), (2, '<base target=_parent>')):
+            g, c, pages = frame_click(base, args, k)
+            try:
+                expect(c, 50, BAR + 10, BLUE, f'{args}: the window after a link with {what}')
+                expect(c, LINK_X, BAR + 100, WHITE, f'{args}: the frames are gone after {what}')
+            finally:
+                g.close()
+        # A document that refuses to be framed: fetched, and not drawn.
+        g, c, pages = frame_click(base, args, 3)
+        try:
+            assert requested('/framed/deny.html'), f'{args}: the refused document was not fetched'
+            expect(c, LINK_X, row(3), WHITE, f'{args}: a frame whose new document refuses it')
+            expect(c, 50, BAR + 10, YELLOW, f'{args}: the page after a refused frame link')
+        finally:
+            g.close()
+        # target=inner in the frame named inner: the frame goes.
+        g, c, pages = frame_click(base, args, 4)
+        try:
+            expect(c, LINK_X, row(4), GREEN, f"{args}: the frame after a link to its own name")
+            expect(c, 50, BAR + 10, YELLOW, f"{args}: the page after a link to its frame's name")
+            expect(c, LINK_X, row(0), RED, f"{args}: another frame after a link to the named one")
+        finally:
+            g.close()
+        # A middle click on a frame's link opens it in a tab behind, resolved as the frame's.
+        Handler.log.clear()
+        g = Gui(base + '/framelinks.html', args)
+        try:
+            c = g.connect()
+            frames_drawn(c)
+            c.pointer(LINK_X, row(0), 2); c.pointer(LINK_X, row(0), 0)
+            update(c, 'opened behind')
+            expect(c, 50, BAR + STRIP + 10, YELLOW, f'{args}: the page, under the strip')
+            expect(c, LINK_X, row(0) + STRIP, RED, f'{args}: the frame stays after a middle click')
+            c.key(0xffe3, True); c.tap(0xff09); c.key(0xffe3, False)  # Ctrl+Tab
+            update(c, 'second tab')
+            expect(c, 100, BAR + STRIP + 10, GREEN, f"{args}: the frame's link in the tab behind")
+        finally:
+            g.close()
+
+# The planted bugs each assertion catches:
+#
+# 'a click beside the link followed it' / 'the frame after a click beside its link':
+#   - frame_at doesn't subtract the frame's left edge (cx): x 200 becomes 200 px in the frame
+#     document, on the link;
+#   - link_in_frame doesn't hit-test, and takes the document's first <a href>;
+#   - to_frame scales by the wrong ratio (e.g. by w / cw without the 64, or doubled).
+# "the link wasn't resolved against the frame's URL":
+#   - the link resolved against the page's base URL (/next.html, not /linkframe/next.html);
+#   - Page.url never set in page_of (link_in_frame then returns None: nothing requested);
+#   - frame_at doesn't subtract the frame's top (cy): for frame 0 the error is only the 20 px
+#     strip, but see row(4) below;
+#   - the input.rt patch missing, or placed after the hit test (with scripts, the page's
+#     scripts get a click on the <iframe> and nothing goes).
+# 'the frame after its link' / 'the whole frame after its link' (GREEN):
+#   - follow doesn't replace the node's entry in b.page.frames (or pushes a second one that
+#     source_of never picks), or doesn't call arrange: the old red link stays;
+#   - follow navigates the window instead (chooses_frame wrong for an empty target): the yellow
+#     strip check fails too.
+# 'the page after a link in its frame' / 'the page was loaded again':
+#   - follow calls go() for a frame target; or navigate_frame is given the page's URL.
+# 'the next frame' / 'the last frame after a link in the first':
+#   - the new document stored under the wrong node (e.g. frames[0] overwritten whatever the
+#     node), or every frame replaced.
+# 'the window after a link with target=_top':
+#   - chooses_frame treats every target as the frame, or compares `_top` case-sensitively
+#     against a list that misses it;
+#   - link_in_frame reads target from the iframe element (a.dom) instead of the frame's <a>.
+# 'the window after a link with <base target=_parent>':
+#   - base_target not consulted (no target → frame), or looked up in the page's DOM.
+# 'the frames are gone': the window really navigated (not just the frame showing blue.html).
+# 'the refused document was not fetched' / 'a frame whose new document refuses it' (WHITE):
+#   - navigate_frame skips may_frame, or skips the X-Frame-Options check: red shows;
+#   - navigate_frame returns the old page (or follow keeps it) on refusal: the red link stays;
+#   - navigate_frame refuses without fetching (e.g. a policy check against the wrong page).
+# "the frame after a link to its own name" / "another frame after a link to the named one":
+#   - chooses_frame ignores the frame's name (window goes: yellow check fails);
+#   - link_in_frame takes the name of another frame, or follow replaces the wrong frame;
+#   - frame_at ignores the vertical offset (cy): a click at row(4) is 200 px into frame 4's
+#     document, outside it: nothing happens.
+
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith('case_')]
 
 def main():
