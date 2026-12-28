@@ -1,0 +1,145 @@
+//! Ligatures (OpenType `GSUB` lookup type 4, and type 7 extensions of it) of a font's `ccmp`
+//! feature, as a color emoji font joins sequences with them (an emoji and its skin tone, two
+//! regional indicators into a flag, people and things joined by U+200D). Only a color font's are
+//! read, so text in other fonts is shaped as it was.
+
+use crate::gpos::{coverage, lookups_of};
+use crate::{Font, u16_at, u32_at};
+
+/// The most ligature subtables read, and the most components a ligature has.
+pub const MAX_SUBTABLES: usize = 256;
+const MAX_COMPONENTS: usize = 32;
+
+fn add(a: usize, b: usize) -> usize {
+    a.saturating_add(b)
+}
+
+/// The `ccmp` feature's LigatureSubst subtables (format 1), in lookup order, of the `GSUB`
+/// table at `gsub`: where each starts.
+pub fn ligature_subtables(d: &[u8], gsub: usize, len: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    if len < 10 || u16_at(d, gsub) != 1 {
+        return out;
+    }
+    let features = add(gsub, u16_at(d, add(gsub, 6)) as usize);
+    let lookups = add(gsub, u16_at(d, add(gsub, 8)) as usize);
+    // "ccmp"
+    let wanted = lookups_of(d, features, (0x6363, 0x6d70));
+    let count = u16_at(d, lookups) as usize;
+    for k in 0..count {
+        if !wanted.get(k).copied().unwrap_or(false) {
+            continue;
+        }
+        let l = add(lookups, u16_at(d, add(lookups, add(2, k.saturating_mul(2)))) as usize);
+        let kind = u16_at(d, l);
+        let n = u16_at(d, add(l, 4)) as usize;
+        for s in 0..n {
+            if out.len() >= MAX_SUBTABLES {
+                break;
+            }
+            let mut at = add(l, u16_at(d, add(l, add(6, s.saturating_mul(2)))) as usize);
+            let mut t = kind;
+            // An extension: the subtable it points to, of the type it names.
+            if t == 7 && u16_at(d, at) == 1 {
+                t = u16_at(d, add(at, 2));
+                at = add(at, u32_at(d, add(at, 4)) as usize);
+            }
+            if t == 4 && u16_at(d, at) == 1 && at < (1usize << 32) {
+                out.push(at as u32);
+            }
+        }
+    }
+    out
+}
+
+/// The longest ligature of the subtable at `at` that `glyphs` starts with: its glyph and how
+/// many glyphs it takes.
+fn longest(d: &[u8], at: usize, glyphs: &[usize]) -> Option<(usize, usize)> {
+    let first = *glyphs.first()?;
+    let k = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), (first & 0xffff) as u32)?;
+    if k >= u16_at(d, add(at, 4)) as usize {
+        return None;
+    }
+    let set = add(at, u16_at(d, add(at, add(6, k.saturating_mul(2)))) as usize);
+    let n = u16_at(d, set) as usize;
+    let mut best: Option<(usize, usize)> = None;
+    for j in 0..n {
+        let lig = add(set, u16_at(d, add(set, add(2, j.saturating_mul(2)))) as usize);
+        let count = u16_at(d, add(lig, 2)) as usize;
+        if count < 2 || count > MAX_COMPONENTS || count > glyphs.len() {
+            continue;
+        }
+        let mut all = true;
+        for c in 1..count {
+            let want = u16_at(d, add(lig, add(4, (c - 1).saturating_mul(2)))) as usize;
+            if glyphs.get(c).copied() != Some(want) {
+                all = false;
+                break;
+            }
+        }
+        let longer = match best {
+            Some((_, m)) => count > m,
+            None => true,
+        };
+        if all && longer {
+            best = Some((u16_at(d, lig) as usize, count));
+        }
+    }
+    best
+}
+
+/// Whether `cp` is dropped before a color font's ligatures are looked up: the variation
+/// selectors U+FE0E and U+FE0F (the emoji font has neither; HarfBuzz leaves them out of its
+/// joins).
+pub fn selector(cp: u32) -> bool {
+    cp == 0xfe0e || cp == 0xfe0f
+}
+
+impl Font {
+    /// `cps` as glyphs, the `ccmp` feature's ligatures joined: at each place, the first
+    /// subtable (in lookup order) with a ligature there gives its longest; variation selectors
+    /// are dropped first, and a zero width joiner no ligature takes after.
+    pub fn joined(&self, cps: &[u32]) -> Vec<usize> {
+        let mut glyphs: Vec<usize> = Vec::new();
+        for &cp in cps {
+            if !selector(cp) {
+                glyphs.push(self.glyph(cp));
+            }
+        }
+        if self.ligatures.is_empty() {
+            return glyphs;
+        }
+        let d = self.data.as_slice();
+        let zwj = self.glyph(0x200d);
+        let mut out: Vec<usize> = Vec::new();
+        let mut i: usize = 0;
+        for _ in 0..glyphs.len() {
+            if i >= glyphs.len() {
+                break;
+            }
+            let rest = glyphs.get(i..).unwrap_or(&[]);
+            let mut found: Option<(usize, usize)> = None;
+            for &at in self.ligatures.as_slice() {
+                if let Some(f) = longest(d, at as usize, rest) {
+                    found = Some(f);
+                    break;
+                }
+            }
+            match found {
+                Some((g, n)) => {
+                    out.push(g);
+                    i = i.saturating_add(n.max(1));
+                }
+                None => {
+                    // A zero width joiner that joins nothing isn't a glyph.
+                    let g = rest.first().copied().unwrap_or(0);
+                    if g != zwj || zwj == 0 {
+                        out.push(g);
+                    }
+                    i = i.saturating_add(1);
+                }
+            }
+        }
+        out
+    }
+}

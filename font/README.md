@@ -133,7 +133,9 @@ and `kern CP CP...` print what the tables say.
   - the color emoji font (bitmaps only, `cbdt.rt`): metrics of its 1,494 code points, and
     every glyph's image (its strike, size, bearings and PNG bytes) at 16, 48 and 300 px, 11,802
     images, all equal to fontTools'; and again with a second strike at half the size, so the
-    strike each size takes is checked.
+    strike each size takes is checked; and its `ccmp` ligatures (`gsub.rt`, read only for a
+    color font): every one of its 3,993 sequences (and a few with selectors or nothing to
+    join) joined as HarfBuzz joins them.
 - The same test over the 47 CFF fonts on the test machine (Inter and Inter Display in 36
   weights and styles, the four Loma faces, and seven Unifont fonts, which are CID-keyed): metrics
   of 458,898 code points, and 353,580 bitmaps, every one identical to FreeType's.

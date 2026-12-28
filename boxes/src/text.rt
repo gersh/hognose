@@ -36,8 +36,9 @@ pub fn pick(fonts: &[Font], face_id: usize, cp: u32) -> usize {
             return face_id;
         }
     }
-    // Of the fallbacks, an emoji by default is drawn in the emoji font first, if it has it.
-    if crate::emoji::presented(cp) {
+    // Of the fallbacks, an emoji by default is drawn in the emoji font first, if it has it (a
+    // regional indicator only as half of a flag: `pick_at`).
+    if crate::emoji::presented(cp) && !crate::emoji::regional(cp) {
         if let Some(f) = fonts.get(EMOJI) {
             if EMOJI < n && f.is_color() && f.glyph(cp) != 0 {
                 return EMOJI;
@@ -168,12 +169,13 @@ pub fn width(fonts: &[Font], _adv: &mut Advances, face_id: usize, size: i64, s: 
     let mut previous: Option<usize> = None;
     let mut i: usize = 0;
     while i < s.len() {
+        let at = i;
         let (cp, next) = next_char(s, i);
         i = next.max(i + 1);
         if cp == raster::text::ZWJ || raster::text::invisible(cp) {
             continue;
         }
-        let j = pick(fonts, face_id, cp);
+        let j = pick_at(fonts, face_id, s, at);
         let Some(font) = face(fonts, j) else {
             continue
         };
@@ -184,6 +186,14 @@ pub fn width(fonts: &[Font], _adv: &mut Advances, face_id: usize, size: i64, s: 
             current = j;
             previous = None;
         }
+        if font.is_color() {
+            // An emoji sequence, measured as the font's ligatures join it.
+            let end = crate::emoji::sequence_end(font, s, at);
+            units = units.saturating_add(joined_units(font, s, at, end)).max(-(1 << 40)).min(1 << 40);
+            previous = None;
+            i = end.max(i);
+            continue;
+        }
         let g = font.glyph(cp);
         if let Some(p) = previous {
             units = units.saturating_add(font.kerning(p, g) as i64);
@@ -192,6 +202,16 @@ pub fn width(fonts: &[Font], _adv: &mut Advances, face_id: usize, size: i64, s: 
         units = units.saturating_add(font.metrics(g).0 as i64).max(-(1 << 40)).min(1 << 40);
     }
     clamp(total.saturating_add(units.saturating_mul(size) / upem.max(16)))
+}
+
+/// The advances, in font units, of `s[at..end]`'s glyphs in the color font `font`, as its
+/// ligatures join them.
+fn joined_units(font: &Font, s: &[u8], at: usize, end: usize) -> i64 {
+    let mut units: i64 = 0;
+    for &g in font.joined(crate::emoji::code_points(s, at, end).as_slice()).as_slice() {
+        units = units.saturating_add(font.metrics(g).0 as i64).min(1 << 40);
+    }
+    units
 }
 
 /// The fraction of a 1/64 pixel that `width_fine` measures in.
@@ -212,12 +232,13 @@ pub fn width_fine(fonts: &[Font], face_id: usize, size: i64, s: &[u8]) -> i64 {
     let mut previous: Option<usize> = None;
     let mut i: usize = 0;
     while i < s.len() {
+        let at = i;
         let (cp, next) = next_char(s, i);
         i = next.max(i + 1);
         if cp == raster::text::ZWJ || raster::text::invisible(cp) {
             continue;
         }
-        let j = pick(fonts, face_id, cp);
+        let j = pick_at(fonts, face_id, s, at);
         let Some(font) = face(fonts, j) else {
             continue
         };
@@ -227,6 +248,14 @@ pub fn width_fine(fonts: &[Font], face_id: usize, size: i64, s: &[u8]) -> i64 {
             upem = (font.units_per_em as i64).max(16);
             current = j;
             previous = None;
+        }
+        if font.is_color() {
+            // An emoji sequence, measured as the font's ligatures join it.
+            let end = crate::emoji::sequence_end(font, s, at);
+            units = units.saturating_add(joined_units(font, s, at, end)).max(-(1 << 40)).min(1 << 40);
+            previous = None;
+            i = end.max(i);
+            continue;
         }
         let g = font.glyph(cp);
         if let Some(p) = previous {
@@ -267,19 +296,42 @@ pub fn pair_kern(fonts: &[Font], face_id: usize, size: i64, a: u32, b: u32) -> i
     units.saturating_mul(size) / (font.units_per_em as i64).max(16)
 }
 
+/// `pick` for the character at byte `i` of `s`, seen with the one after it: an emoji sequence
+/// (a character then U+FE0F, or two regional indicators, a flag) is drawn in the emoji font,
+/// when it has the character, even where the face has it, as Chromium does.
+pub fn pick_at(fonts: &[Font], face_id: usize, s: &[u8], i: usize) -> usize {
+    let (cp, next) = next_char(s, i);
+    let n = fonts.len().min(FONTS);
+    if EMOJI < n && next < s.len() {
+        if let Some(f) = fonts.get(EMOJI) {
+            let (after, _) = next_char(s, next);
+            let flag = crate::emoji::regional(cp) && crate::emoji::regional(after);
+            if f.is_color() && f.glyph(cp) != 0 && (after == 0xfe0f || flag) {
+                return EMOJI;
+            }
+        }
+    }
+    pick(fonts, face_id, cp)
+}
+
 /// Where `s` changes from one font to the next, for face `face`: each run's end and font.
 pub fn runs(fonts: &[Font], face_id: usize, s: &[u8]) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = Vec::new();
     let mut current = face_id;
     let mut i: usize = 0;
     while i < s.len() {
-        let (cp, next) = next_char(s, i);
-        let j = pick(fonts, face_id, cp);
+        let (_, next) = next_char(s, i);
+        let j = pick_at(fonts, face_id, s, i);
         if j != current && i > 0 {
             out.push((i, current));
         }
         current = j;
-        i = next.max(i + 1);
+        // An emoji sequence stays in the emoji font, joiners and all.
+        let end = match face(fonts, j) {
+            Some(font) if font.is_color() => crate::emoji::sequence_end(font, s, i),
+            _ => 0,
+        };
+        i = next.max(i + 1).max(end);
     }
     out.push((s.len(), current));
     out

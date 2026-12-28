@@ -9,8 +9,13 @@ new; the README has what is verified and how it is tested.
   it is installed (the Docker image and installers include it): the `font` crate reads its
   PNG glyphs (`CBLC`/`CBDT`), `raster` draws them scaled to the text, and an emoji by default
   goes to the emoji font before other fallbacks, as in Chromium (`emoji.html`, 99.7% of
-  pixels). They used to be black outlines from FreeSerif or Unifont, or boxes. ZWJ sequences,
-  flags and skin tones aren't joined yet.
+  pixels). They used to be black outlines from FreeSerif or Unifont, or boxes.
+- **Emoji sequences.** Skin tones, flags, subdivision flags and sequences joined by U+200D
+  (families, professions, the rainbow flag) are one emoji, joined by the emoji font's `ccmp`
+  ligatures (`font::gsub`, all 3,993 of its sequences as HarfBuzz joins them); a character
+  followed by U+FE0F is drawn in the emoji font, as Chromium does (`emoji-sequences.html`,
+  every box within 1 px, 99.7% of pixels). JSR's page, whose emoji end in U+FE0F, went
+  from 98.3% to 100% of tiles.
 - **Up to eight gradient layers** in one background, where only the two topmost were drawn
   (`gradient-layers.html`, 99.8% of pixels; patterns built of stacked gradients now look right).
 - **`background-clip: text`** shows the background through the glyphs, as browsers do:

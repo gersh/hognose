@@ -347,6 +347,54 @@ def check_color(binary, path, data, tt, rng, count=None):
     return bad == 0
 
 
+def check_joins(binary, path, data, tt):
+    """A color font's emoji sequences: every sequence its `ccmp` ligatures make (from the
+    components' code points), and some with variation selectors, joined by the font crate as
+    HarfBuzz shapes them."""
+    import uharfbuzz as hb
+    cmap = tt.getBestCmap()
+    rev = {}
+    for cp, name in sorted(cmap.items(), reverse=True):
+        rev[name] = cp
+    order = tt.getGlyphOrder()
+    index = {name: k for k, name in enumerate(order)}
+    seqs = []
+    gsub = tt["GSUB"].table
+    for lookup in gsub.LookupList.Lookup:
+        for st in lookup.SubTable:
+            st = getattr(st, "ExtSubTable", st)
+            for first, ligs in getattr(st, "ligatures", {}).items():
+                for lig in ligs:
+                    comps = [first] + lig.Component
+                    if all(c in rev for c in comps):
+                        seqs.append([rev[c] for c in comps])
+    seqs += [[0x2764, 0xFE0F], [0x1F3F3, 0xFE0F, 0x200D, 0x1F308], [0x31, 0xFE0F, 0x20E3],
+             [0x1F44D, 0x200D, 0x1F44D], [0x1F1FA], [0x1F1FA, 0x1F1F8, 0x1F1EF, 0x1F1F5],
+             [0x1F469, 0x1F3FD, 0x200D, 0x1F4BB, 0x1F600]]
+    face = hb.Face(data)
+    font = hb.Font(face)
+    args = ["join"]
+    for s in seqs:
+        args += s + [0]
+    out = dump(binary, args, data).decode().split("\n")
+    bad = 0
+    for s, line in zip(seqs, out):
+        buf = hb.Buffer()
+        buf.add_codepoints(s)
+        buf.guess_segment_properties()
+        hb.shape(font, buf, {})
+        # HarfBuzz keeps a joiner that joins nothing as a hidden glyph (the space's); the font
+        # crate drops it.
+        hidden = index.get(cmap.get(0x20), -1) if 0x200D in s else -1
+        want = " ".join(str(i.codepoint) for i in buf.glyph_infos if i.codepoint != hidden)
+        if line.strip() != want:
+            bad += 1
+            if bad <= 5:
+                print(f"      {[hex(c) for c in s]}: ours {line.strip()!r}, HarfBuzz {want!r}")
+    print(f"{'ok   ' if bad == 0 else 'FAIL '} {os.path.basename(path)}: {len(seqs)} emoji sequences joined ({bad} wrong)")
+    return bad == 0
+
+
 def main():
     # A collection (.ttc) is read as its first font, by us and by both references.
     paths = [a for a in sys.argv[1:] if a.endswith((".ttf", ".otf", ".ttc"))]
@@ -369,6 +417,7 @@ def main():
         if "CBDT" in tt and "glyf" not in tt:
             # Color bitmaps only: their images, not outlines, are checked.
             ok &= check_color(binary, path, data, tt, rng)
+            ok &= check_joins(binary, path, data, tt)
             # And with a second strike, a copy of the first at half its size, so which strike a
             # size takes is checked: the smallest at or above it, else the largest.
             two = TTFont(io.BytesIO(data))

@@ -94,9 +94,7 @@ shows (the README's site table lists what the suite's sites miss):
 - opacity on inline elements, scaling and rotation, and masks over more than a background
   color;
 - shaping for Indic conjuncts (`@font-face` with WOFF2, WOFF, TrueType and OpenType is
-  done) (Arabic letters join now),
-  emoji sequences (joined with ZWJ, flags, skin tones: the color emoji font draws single
-  emoji now);
+  done) (Arabic letters join now; color emoji and their sequences are drawn);
 - table cells spanning rows (inline SVG shapes, text, arcs and SVG files are drawn);
 - playing video and audio, and loading frames (`<iframe>`): they take their room, and a
   video shows its poster, but nothing plays and a frame stays empty.
@@ -165,8 +163,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   Chromium's on `webfonts-woff2.html`; TrueType, OpenType and WOFF 1.0, every box within 1 px
   on `webfonts.html`; and GPOS pair kerning), GSUB/GPOS
   shaping (Indic) (bidi, right-to-left paragraphs, flex, grid, tables and logical properties
-  are done), emoji sequences (ZWJ, flags, skin tones), `text-decoration-skip-ink`. (Done:
-  color emoji from Noto Color Emoji, 99.7% of the hand page's pixels. Fallback to
+  are done), `text-decoration-skip-ink`. (Done: color emoji from Noto Color Emoji, with
+  skin tones, flags and sequences joined by U+200D, 99.7% of both hand pages' pixels. Fallback to
   FreeSans and FreeSerif, Arabic joining, and marks on ligatures (`GPOS` mark-to-ligature), are done; `text-decoration` lines in the color
   of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of
   the hand page's pixels, which took JSR from 98.3% to 100% of tiles.)
