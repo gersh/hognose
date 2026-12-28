@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG `textLength`**: text spread or squeezed to the length given (`lengthAdjust="spacing"`),
+  or its glyphs stretched (`spacingAndGlyphs`), as Chromium fits it. `svg-text-length.html`:
+  every box within 1 px, 100.0% of pixels.
 - **SVG text placed character by character**: lists of `x`, `y`, `dx`, `dy` and `rotate` on
   `<text>` and `<tspan>`, as SVG 2 lays them out (only the first `x` and `y` were read, and
   `rotate` was ignored). `svg-text-positions.html`: every box within 1 px, 100.0% of pixels.

@@ -29,6 +29,9 @@ struct Placed {
     owner: usize,
     /// Its rotation about its pen, in degrees (fixed point, `svg::ONE` a degree).
     turn: i64,
+    /// Its outline's horizontal scale (fixed point, `svg::ONE` its own width), from
+    /// `lengthAdjust="spacingAndGlyphs"`.
+    stretch: i64,
     advance: i64,
     ascent: i64,
     descent: i64,
@@ -247,7 +250,7 @@ fn lay(d: &Doc, n: usize, screen: i64) -> Option<Laid> {
                 let spacing = if cp == 0x20 { letter.saturating_add(word) } else { letter };
                 let advance = cap(units(font.metrics(g).0 as i64, size, upem).saturating_add(spacing));
                 let ink = ink_of(font, g, size);
-                glyphs.push(Placed { font: j, glyph: g, x, y, size, owner, turn, advance, ascent, descent, ink });
+                glyphs.push(Placed { font: j, glyph: g, x, y, size, owner, turn, stretch: crate::svg::ONE, advance, ascent, descent, ink });
                 x = cap(x.saturating_add(advance));
                 previous = Some((j, g, size));
                 if glyphs.len() >= MAX_CHARS {
@@ -284,6 +287,7 @@ fn lay(d: &Doc, n: usize, screen: i64) -> Option<Laid> {
             }
         }
     }
+    length(d, n, &mut glyphs, runs.as_slice());
     // Each run moved by its anchor: half or all of its advance back.
     for r in 0..runs.len() {
         let Some(&(start, pen)) = runs.get(r) else {
@@ -312,6 +316,85 @@ fn lay(d: &Doc, n: usize, screen: i64) -> Option<Laid> {
         }
     }
     Some(Laid { glyphs })
+}
+
+/// Fits the glyphs of each element in text `n` that has a `textLength` to it (SVG 2 §11.8.2):
+/// with `lengthAdjust="spacing"`, the difference spread over the gaps between its characters,
+/// as Chromium has it (the text after it moved on by one gap more); with `spacingAndGlyphs`,
+/// its glyphs and their places scaled along the line. The rest of the chunk follows.
+fn length(d: &Doc, n: usize, glyphs: &mut Vec<Placed>, runs: &[(usize, i64)]) {
+    let mut elements: Vec<usize> = Vec::new();
+    elements.push(n);
+    for p in glyphs.iter() {
+        if !elements.contains(&p.owner) {
+            elements.push(p.owner);
+        }
+    }
+    for &e in elements.iter() {
+        let Some(&want) = list(d, e, b"textLength").first() else {
+            continue
+        };
+        if want < 0 {
+            continue;
+        }
+        let mut mine: Vec<usize> = Vec::new();
+        for i in 0..glyphs.len() {
+            if let Some(p) = glyphs.get(i) {
+                if within(d, p.owner, e) {
+                    mine.push(i);
+                }
+            }
+        }
+        let (Some(&first), Some(&last)) = (mine.first(), mine.last()) else {
+            continue
+        };
+        let (Some(a), Some(b)) = (glyphs.get(first).copied(), glyphs.get(last).copied()) else {
+            continue
+        };
+        let start = a.x;
+        let natural = cap(b.x.saturating_add(b.advance).saturating_sub(start));
+        // The chunk ends where the next run starts.
+        let mut limit = glyphs.len();
+        for &(r, _) in runs.iter() {
+            if r > last && r < limit {
+                limit = r;
+            }
+        }
+        let glyphs_too = matches!(d.dom.attribute(e, b"lengthAdjust"), Some(v) if v == b"spacingAndGlyphs");
+        let count = mine.len() as i64;
+        let after = if glyphs_too {
+            if natural <= 0 {
+                continue;
+            }
+            let scale = cap(want.saturating_mul(crate::svg::ONE) / natural);
+            for &i in mine.iter() {
+                if let Some(p) = glyphs.get_mut(i) {
+                    p.x = cap(start.saturating_add(crate::svg::mul(p.x.saturating_sub(start), scale)));
+                    p.advance = crate::svg::mul(p.advance, scale);
+                    p.stretch = crate::svg::mul(p.stretch, scale);
+                }
+            }
+            cap(want.saturating_sub(natural))
+        } else {
+            if count < 2 {
+                continue;
+            }
+            let extra = cap(want.saturating_sub(natural) / (count - 1));
+            for k in 0..mine.len() {
+                if let Some(&i) = mine.get(k) {
+                    if let Some(p) = glyphs.get_mut(i) {
+                        p.x = cap(p.x.saturating_add(extra.saturating_mul(k as i64)));
+                    }
+                }
+            }
+            extra.saturating_mul(count)
+        };
+        for i in (last + 1)..limit {
+            if let Some(p) = glyphs.get_mut(i) {
+                p.x = cap(p.x.saturating_add(after));
+            }
+        }
+    }
 }
 
 /// Glyph `g`'s ink at `size` from its origin (left, top, right, bottom, y down; user units,
@@ -431,7 +514,7 @@ pub fn segs(d: &Doc, n: usize, screen: i64) -> Vec<Seg> {
         // `rotate` turns the glyph about its pen, clockwise.
         let (sin, cos) = if p.turn == 0 { (0, crate::svg::ONE) } else { crate::svg::sin_cos(p.turn) };
         for i in 0..o.xs.len() {
-            let fx = units(o.xs.get(i).copied().unwrap_or(0) as i64, p.size, upem);
+            let fx = crate::svg::mul(units(o.xs.get(i).copied().unwrap_or(0) as i64, p.size, upem), p.stretch);
             let fy = 0i64.saturating_sub(units(o.ys.get(i).copied().unwrap_or(0) as i64, p.size, upem));
             let rx = crate::svg::mul(fx, cos).saturating_sub(crate::svg::mul(fy, sin));
             let ry = crate::svg::mul(fx, sin).saturating_add(crate::svg::mul(fy, cos));
@@ -574,8 +657,9 @@ pub fn cell(d: &Doc, n: usize, screen: i64) -> Option<(i64, i64, i64, i64)> {
             }
             continue;
         }
-        x0 = x0.min(p.x).min(p.x.saturating_add(p.ink.0));
-        x1 = x1.max(p.x.saturating_add(p.advance)).max(p.x.saturating_add(p.ink.2));
+        let (i0, i2) = (crate::svg::mul(p.ink.0, p.stretch), crate::svg::mul(p.ink.2, p.stretch));
+        x0 = x0.min(p.x).min(p.x.saturating_add(i0));
+        x1 = x1.max(p.x.saturating_add(p.advance)).max(p.x.saturating_add(i2));
         y0 = y0.min(p.y.saturating_sub(p.ascent)).min(p.y.saturating_add(p.ink.1));
         y1 = y1.max(p.y.saturating_add(p.descent)).max(p.y.saturating_add(p.ink.3));
     }
