@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Content Security Policy for `style` and event handler attributes.** A page whose policy
+  doesn't allow inline styles (`style-src-attr`, else `style-src`, else `default-src`) no
+  longer has its `style` attributes applied, from markup or `setAttribute`; a script's changes
+  through `element.style` still apply, as in Chromium. Event handler attributes follow
+  `script-src-attr`. A request's `SameSite` flags are now worked out, and proved, in the
+  `cookie` crate rather than by `net`.
 - **Underlines skip descenders.** `text-decoration-skip-ink` (`auto` by default, as in
   browsers): underlines and overlines leave a gap where a glyph crosses them, worked out from
   the glyph outlines as Chromium's Skia does (`skip-ink.html`, 99.9% of pixels; every gap but

@@ -377,11 +377,14 @@
     owners[node] = doc;
   }
   // Whether the page's Content Security Policy lets inline code run: with `nonce`, a script
-  // carrying it; without, an event handler attribute, a `javascript:` URL, an inserted script.
+  // carrying it; without, a `javascript:` URL or an inserted script.
   let inlineOK = null;
   const inlineAllowed = (nonce = '') => (nonce
     ? dom(POLICY, 0, 0, 0, nonce) === 1
     : (inlineOK === null ? (inlineOK = dom(POLICY, 0, 0, 0, '') === 1) : inlineOK));
+  // An event handler attribute is checked against `script-src-attr` (then `script-src`).
+  let handlerOK = null;
+  const handlerAllowed = () => (handlerOK === null ? (handlerOK = dom(POLICY, 0, 2, 0, '') === 1) : handlerOK);
   // Without 'unsafe-eval' in the page's policy, code isn't made from strings: the page's eval,
   // Function and the async and generator function constructors throw, and a timer given a
   // string does nothing.
@@ -1057,7 +1060,7 @@
     const src = handlerSource(t, type, h);
     if (src === null) return null;
     if (h.attr !== src) {
-      if (!inlineAllowed()) h.compiled = null;
+      if (!handlerAllowed()) h.compiled = null;
       else try { h.compiled = new RealFunction('event', src); } catch (err) { reportError(err); h.compiled = null; }
       h.attr = src;
     }
@@ -1721,9 +1724,9 @@
     if ((qname === 'xmlns' || prefix === 'xmlns') !== (ns === 'http://www.w3.org/2000/xmlns/')) fail('NamespaceError');
     return { ns, prefix, local, qname };
   }
-  function setAttribute(n, name, value) {
+  function setAttribute(n, name, value, cssom = 0) {
     const old = doms(GET_ATTR, n, 0, 0, name);
-    const r = dom(SET_ATTR, n, 0, 0, name, value);
+    const r = dom(SET_ATTR, n, cssom, 0, name, value);
     if (r < 0) fail('InvalidStateError');
     changed(n);
     record('attributes', n, { attributeName: attrLocal(n, name), attributeNamespace: attrNSOf(n, name), oldValue: old });
@@ -1892,7 +1895,9 @@
   class CSSStyleDeclaration {
     constructor() { throw new TypeError('Illegal constructor'); }
     get _decls() { return parseStyle(doms(GET_ATTR, state(this).n, 0, 0, 'style')); }
-    _write(d) { setAttribute(state(this).n, 'style', writeStyle(d)); }
+    // Written through the CSSOM: it applies even where the page's policy blocks `style`
+    // attributes.
+    _write(d) { setAttribute(state(this).n, 'style', writeStyle(d), 1); }
     get cssText() { return writeStyle(this._decls); }
     set cssText(v) { this._write(parseStyle(String(v))); }
     get length() { return this._decls.length; }

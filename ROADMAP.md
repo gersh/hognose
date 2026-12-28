@@ -295,8 +295,10 @@ same as Chromium's on the test pages).
   helper and curl are gone, and ECDSA is fast enough).
 - Mixed content blocking: done. An `https:` page loads no `http:` parts and a web page no local
   files, checked at every redirect (`cors::mixed`, proved).
-- Content Security Policy: done for loads, inline code and `eval` (`csp`, with its source
-  matching proved); not for `style` attributes or reports.
+- Content Security Policy: done for loads, inline code, `eval`, `style` attributes
+  (`style-src-attr`, with changes through the CSSOM still applied, as in Chromium) and event
+  handler attributes (`script-src-attr`) (`csp`, with its source matching proved); not for
+  reports.
 - One process per site.
 
 **Done when** no unverified code sits between the network and the page except the Wasm-sandboxed

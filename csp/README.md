@@ -8,10 +8,17 @@ elements; `loader/src/policy.rt`) and asks this crate before:
   (`style-src-elem`, `style-src`, `default-src`), image, `data:` included (`img-src`), and
   script request (`connect-src`);
 - each of the page's inline scripts and `<style>` elements, by its nonce or `'unsafe-inline'`;
+- the page's `style` attributes (`style-src-attr`, `style-src`, `default-src`), by
+  `'unsafe-inline'` alone: where they're blocked the loader marks the document
+  (`Dom::inline_styles`), and every reader of `style` attributes (the cascades, SVG, the
+  inspector) asks `Dom::style_attribute`, which then gives nothing. As in Chromium, the
+  attribute stays in the document for scripts, `setAttribute('style', ...)` is blocked too, and
+  a script's changes through `element.style` still apply (`Dom::cssom_styles`);
 - and, through the page engine (the `POLICY` call), each inline script a script inserts, each
   event handler attribute, each `javascript:` URL, and code made from strings: without
   `'unsafe-eval'`, the page's `eval`, `Function` and the async and generator function
-  constructors throw an `EvalError`, and a timer given a string does nothing.
+  constructors throw an `EvalError`, and a timer given a string does nothing. Event handler
+  attributes are checked against `script-src-attr`, then `script-src` and `default-src`.
 
 Every policy must allow a load. `add` parses a header's value (several policies, apart by
 commas; a directive named twice counts once). Sources: `'self'`, `*`, schemes (`https:`), hosts
@@ -29,7 +36,7 @@ The crate is `#![total]`. Proved:
 
 Four planted bugs check that the prover bites.
 
-Not done: `style` attributes aren't checked, `WebAssembly` compiling isn't refused (the engine
+Not done: `'unsafe-hashes'` (a hash for an attribute's code), `WebAssembly` compiling isn't refused (the engine
 has none), frames, fonts and media aren't loaded so their directives don't come up, there are no
 reports (`report-uri`, `report-to`), `Content-Security-Policy-Report-Only` is ignored, and
 `'strict-dynamic'` is a source that matches nothing. Scripts that scripts insert with a `src`

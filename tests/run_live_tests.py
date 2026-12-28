@@ -142,11 +142,16 @@ go.onclick = async () => {
 # A page whose two policies (in two headers) allow scripts from itself and with a nonce, and
 # nothing else: no inline style, no other origin's script or response.
 CSP_PAGE = b"""<title>CSP</title><style>.up { text-transform: uppercase }</style>
-<p class=up>inline style</p><pre id=out></pre>
+<p class=up>inline style</p><p style="text-transform: uppercase">attribute style</p>
+<p id=set>set attribute</p><p id=om>cssom style</p><p id=both>cssom then set</p><pre id=out></pre>
 <script>document.getElementById('out').textContent += 'no nonce ran\\n';</script>
 <script nonce=n1>
 const line = (s) => { document.getElementById('out').textContent += s + '\\n'; };
 line('nonce ran');
+document.getElementById('set').setAttribute('style', 'text-transform: uppercase');
+document.getElementById('om').style.textTransform = 'uppercase';
+document.getElementById('both').style.color = 'red';
+document.getElementById('both').setAttribute('style', 'text-transform: uppercase');
 const a = document.createElement('script'); a.textContent = "line('inserted ran')"; document.body.appendChild(a);
 const b = document.createElement('script'); b.setAttribute('nonce', 'n1'); b.textContent = "line('inserted with nonce ran')"; document.body.appendChild(b);
 try { eval('1'); line('eval ran'); } catch (e) { line('eval refused ' + e.name); }
@@ -157,6 +162,13 @@ fetch('/api/items?n=1').then((r) => line('self fetch ' + r.status), () => line('
 fetch('http://localhost:PORT/cors/star').then((r) => line('other fetch ' + r.status), () => line('other fetch blocked'));
 </script>
 <script src="/csp.js"></script><script src="http://localhost:PORT/csp2.js"></script>
+<p><button onclick="line('handler ran')">B</button>"""
+
+# Attributes under their own directives: `script-src-attr` lets handlers run where `script-src`
+# wouldn't, and `style-src-attr` blocks `style` attributes where `style-src` allows `<style>`.
+CSP_ATTR_PAGE = b"""<title>CSP attributes</title><style>.up { text-transform: uppercase }</style>
+<p class=up>sheet style</p><p style="text-transform: uppercase">attribute style</p><pre id=out></pre>
+<script nonce=n2>const line = (s) => { document.getElementById('out').textContent += s + '\\n'; };</script>
 <p><button onclick="line('handler ran')">B</button>"""
 
 def png(w, h, px):
@@ -240,6 +252,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/csp-attr.html":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Security-Policy", "script-src 'nonce-n2'; script-src-attr 'unsafe-inline'; style-src 'unsafe-inline'; style-src-attr 'none'")
+            self.send_header("Content-Length", str(len(CSP_ATTR_PAGE)))
+            self.end_headers()
+            self.wfile.write(CSP_ATTR_PAGE)
         elif path in ("/csp.js", "/csp2.js"):
             self.reply(b"line('" + (b"self" if path == "/csp.js" else b"other") + b" script ran');", "text/javascript")
         elif path.startswith("/cors/"):
@@ -337,9 +356,12 @@ def cases():
             lambda o: cors_ok(screens(o)[1])),
         ("CSP: only what the page's policies allow runs and loads", "/csp.html", ["1", "q"],
             lambda o: all(w in screens(o)[1] for w in ["inline style", "nonce ran", "inserted with nonce ran", "self fetch 200",
-                "other fetch blocked", "self script ran", "eval refused EvalError", "constructor refused", "async constructor refused"])
-                and not any(w in o for w in ["INLINE STYLE", "no nonce ran", "inserted ran\n", "other script ran", "handler ran",
+                "other fetch blocked", "self script ran", "eval refused EvalError", "constructor refused", "async constructor refused",
+                "attribute style", "set attribute", "CSSOM STYLE", "cssom then set"])
+                and not any(w in o for w in ["INLINE STYLE", "ATTRIBUTE STYLE", "SET ATTRIBUTE", "cssom style", "CSSOM THEN SET", "no nonce ran", "inserted ran\n", "other script ran", "handler ran",
                 "other fetch 200", "eval ran", "constructor ran", "string timer ran"])),
+        ("CSP: script-src-attr lets handlers run, style-src-attr blocks style attributes", "/csp-attr.html", ["1", "q"],
+            lambda o: all(w in screens(o)[1] for w in ["SHEET STYLE", "attribute style", "handler ran"]) and "ATTRIBUTE STYLE" not in o),
         ("timers run while the pager waits", "/timer.html", ["w 1000", "q"],
             lambda o: "waiting" in screens(o)[0] and "fired" in screens(o)[1] and "\n3\n" in screens(o)[1]),
         ("a script's location.href loads the page", "/nav.html", ["1", "q"],
