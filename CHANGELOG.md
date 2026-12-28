@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **A page's pictures are bounded.** At most 32 images (proved) and 256 MiB of pixels
+  together; past that an image shows as one that didn't load. The window had been adding
+  pictures without the loader's check.
 - **A document's size is capped, and proved.** No document holds more than 4,194,304 nodes,
   whether the parser, a script, cloning or `innerHTML` makes them; past that the parser leaves
   the rest of the page out. Before, only nodes a script made one at a time were capped.

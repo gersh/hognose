@@ -49,6 +49,11 @@ FILES = {
     "/tiny.png": png(Image.new("RGB", (16, 16), (1, 2, 3))),
     "/bad.png": b"\x89PNG\r\n\x1a\nnot really",
 }
+# Five images of 4096 × 4096 (64 MiB of pixels each): a page keeps 256 MiB of pixels at most
+# (loader::pictures::MAX_BYTES), so the fifth is kept empty: its box, two rows of cells each,
+# stays blank.
+for k in range(1, 6):
+    FILES["/huge%d.png" % k] = png(Image.new("RGB", (4096, 4096), (40 * k, 0, 0)))
 
 PAGES = {
     "/solid": '<p>A <img src="red.png" alt="red"> B',
@@ -67,6 +72,7 @@ PAGES = {
     "/linked": '<a href="/solid"><img src="red.png" alt=""></a>',
     "/hidden": '<p><img src="red.png" alt="hid" style="display:none">shown',
     "/relative": '<base href="/sub/"><img src="../red.png" alt="rel">',
+    "/budget": "".join('<p><img src="huge%d.png" alt="huge%d" width="80" height="32">' % (k, k) for k in range(1, 6)),
 }
 
 
@@ -165,6 +171,7 @@ CASES = [
     ("/bad", lambda o: None if cells(o) == [] and "[broken]" in text(o) else "bad drawn"),
     ("/missing", lambda o: None if cells(o) == [] and "[missing]" in text(o) else "missing drawn"),
     ("/linked", lambda o: solid(cells(o), 10, 4, (255, 0, 0))),
+    ("/budget", lambda o: None if text(o).count("\u2580" * 10) == 8 else f"budget {text(o)!r}"),
     ("/hidden", lambda o: None if cells(o) == [] and "shown" in text(o) else "hidden drawn"),
     ("/relative", lambda o: solid(cells(o), 10, 4, (255, 0, 0))),
 ]

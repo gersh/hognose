@@ -82,7 +82,9 @@ Roughly from cheapest to hardest:
 3. **Memory bounds.** Prove caps on what one page can allocate (DOM size, image pixels, style
    data), so a hostile page can't exhaust memory. (Done: no document holds more than 2²² nodes,
    proved in `html::Dom` for the parser, scripts and generated content alike; each image is at
-   most 2²⁴ pixels. Not yet: the number of images, style data, text sizes.)
+   most 2²⁴ pixels; a page keeps at most 32 images (proved, `loader::pictures`) with 256 MiB of
+   pixels together (held by its code, and tested), and its scripts' images and canvases were
+   bounded already. Not yet: style data, text sizes.)
 4. **Conformance against spec models.** Write a spec algorithm a second time as a model, for
    example the URL parser or the tokenizer's state machine, and prove the code agrees with it.
    This takes weeks per component.
