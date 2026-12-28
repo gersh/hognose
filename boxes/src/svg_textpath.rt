@@ -1,0 +1,171 @@
+//! SVG `<textPath>` (SVG 2 §11.8.3): the path a text element's glyphs are set along, its
+//! length, and the point and direction at a distance along it.
+
+use crate::Doc;
+use crate::svg::{IDENTITY, flatten_by, isqrt, shape};
+
+const LIMIT: i64 = 1 << 40;
+/// The most points a path is cut into.
+const MAX_POINTS: usize = 1 << 16;
+
+/// The `<textPath>` that `n` is in (or is), up to its `<text>`.
+pub fn path_of(d: &Doc, n: usize) -> Option<usize> {
+    let mut at = n;
+    for _ in 0..64 {
+        let e = d.dom.element(at)?;
+        if e.name.as_slice() == b"textPath" {
+            return Some(at);
+        }
+        if e.name.as_slice() == b"text" {
+            return None;
+        }
+        at = d.dom.parent(at)?;
+    }
+    None
+}
+
+/// The path that `<textPath>` `t` refers to (`href`), cut into lines: its first subpath's
+/// points, in its user units, back to its start if it is closed.
+pub fn line(d: &Doc, t: usize) -> Option<Vec<(i64, i64)>> {
+    let h = crate::svg_image::link(&d.dom, t)?;
+    if h.len() < 2 || h[0] != b'#' {
+        return None;
+    }
+    let p = crate::svg_mask::by_id(d, 0, &h[1..])?;
+    let name = d.dom.element(p)?.name.clone();
+    let segs = shape(d, p, name.as_slice())?;
+    // Cut finer than for drawing: the glyphs follow its direction.
+    let parts = flatten_by(segs.as_slice(), IDENTITY, 64);
+    let (pts, closed) = parts.first()?;
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for &q in pts.iter() {
+        if out.len() >= MAX_POINTS {
+            break;
+        }
+        out.push(q);
+    }
+    if *closed {
+        if let Some(&q) = pts.first() {
+            out.push(q);
+        }
+    }
+    if out.len() < 2 { None } else { Some(out) }
+}
+
+fn dist(a: (i64, i64), b: (i64, i64)) -> i64 {
+    let dx = b.0.saturating_sub(a.0).max(-LIMIT).min(LIMIT) / 16;
+    let dy = b.1.saturating_sub(a.1).max(-LIMIT).min(LIMIT) / 16;
+    isqrt(dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))).saturating_mul(16)
+}
+
+/// The length of line `pts`.
+pub fn length(pts: &[(i64, i64)]) -> i64 {
+    let mut s: i64 = 0;
+    for k in 1..pts.len() {
+        s = s.saturating_add(dist(pts[k - 1], pts[k]));
+    }
+    s.min(LIMIT)
+}
+
+/// `<textPath>` `t`'s `startOffset` on a path `total` long: a length, or a percentage of it.
+pub fn start_offset(d: &Doc, t: usize, total: i64) -> i64 {
+    let Some(v) = d.dom.attribute(t, b"startOffset") else {
+        return 0
+    };
+    let Some((x, next)) = crate::svg::number(v, 0) else {
+        return 0
+    };
+    let x = x.max(-LIMIT).min(LIMIT);
+    if v.get(next) == Some(&b'%') {
+        return total.max(0).min(LIMIT).saturating_mul(x / 65536) / 100;
+    }
+    x
+}
+
+/// The point `s` along line `pts`, and the line's direction there (cosine and sine, fixed
+/// point); None off either end.
+pub fn at(pts: &[(i64, i64)], s: i64) -> Option<(i64, i64, i64, i64)> {
+    if s < 0 {
+        return None;
+    }
+    let mut walked: i64 = 0;
+    for k in 1..pts.len() {
+        let (a, b) = (pts[k - 1], pts[k]);
+        let l = dist(a, b);
+        if l <= 0 {
+            continue;
+        }
+        if s <= walked.saturating_add(l) {
+            let t = s.saturating_sub(walked).max(0).min(l);
+            let (dx, dy) = (b.0.saturating_sub(a.0).max(-LIMIT).min(LIMIT), b.1.saturating_sub(a.1).max(-LIMIT).min(LIMIT));
+            let x = a.0.saturating_add(dx.saturating_mul(t) / l);
+            let y = a.1.saturating_add(dy.saturating_mul(t) / l);
+            let (c, n) = (dx.saturating_mul(65536) / l, dy.saturating_mul(65536) / l);
+            // A curve is cut into short lines: its direction is blended from one end of the
+            // line to the other, toward the average with the line before and after, where they
+            // turn only a little (a corner stays sharp).
+            let before = if k >= 2 { unit(pts[k - 2], a) } else { None };
+            let after = if k + 1 < pts.len() { unit(b, pts[k + 1]) } else { None };
+            // At an end of the path, the direction there carried on past the line's middle.
+            let start = match before {
+                Some(_) => smooth((c, n), before),
+                None => outward((c, n), after),
+            };
+            let end = match after {
+                Some(_) => smooth((c, n), after),
+                None => outward((c, n), before),
+            };
+            let mixed = (
+                start.0.saturating_mul(l.saturating_sub(t)).saturating_add(end.0.saturating_mul(t)) / l,
+                start.1.saturating_mul(l.saturating_sub(t)).saturating_add(end.1.saturating_mul(t)) / l,
+            );
+            let (c, n) = normal(mixed).unwrap_or((c, n));
+            return Some((x, y, c.max(-65536).min(65536), n.max(-65536).min(65536)));
+        }
+        walked = walked.saturating_add(l);
+    }
+    None
+}
+
+/// The direction from `a` to `b` (fixed point), if they differ.
+fn unit(a: (i64, i64), b: (i64, i64)) -> Option<(i64, i64)> {
+    let l = dist(a, b);
+    if l <= 0 {
+        return None;
+    }
+    let (dx, dy) = (b.0.saturating_sub(a.0).max(-LIMIT).min(LIMIT), b.1.saturating_sub(a.1).max(-LIMIT).min(LIMIT));
+    Some((dx.saturating_mul(65536) / l, dy.saturating_mul(65536) / l))
+}
+
+/// `v` scaled to length one (fixed point), if it isn't zero.
+fn normal(v: (i64, i64)) -> Option<(i64, i64)> {
+    let (x, y) = (v.0.max(-(1 << 20)).min(1 << 20), v.1.max(-(1 << 20)).min(1 << 20));
+    let l = isqrt(x.saturating_mul(x).saturating_add(y.saturating_mul(y)));
+    if l <= 0 {
+        return None;
+    }
+    Some((x.saturating_mul(65536) / l, y.saturating_mul(65536) / l))
+}
+
+/// The direction where a line `d` meets its neighbour `o`: their average if they turn by under
+/// about 20 degrees, else `d`.
+fn smooth(d: (i64, i64), o: Option<(i64, i64)>) -> (i64, i64) {
+    let Some(o) = o else {
+        return d
+    };
+    let dot = d.0.saturating_mul(o.0).saturating_add(d.1.saturating_mul(o.1)) / 65536;
+    if dot < 61_584 {
+        return d;
+    }
+    normal((d.0.saturating_add(o.0), d.1.saturating_add(o.1))).unwrap_or(d)
+}
+
+/// The direction at the free end of a line `d` whose other end meets `o`: `d` turned away from
+/// the average there as far again, where they turn only a little.
+fn outward(d: (i64, i64), o: Option<(i64, i64)>) -> (i64, i64) {
+    let m = smooth(d, o);
+    if m == d {
+        return d;
+    }
+    normal((d.0.saturating_mul(2).saturating_sub(m.0), d.1.saturating_mul(2).saturating_sub(m.1))).unwrap_or(d)
+}

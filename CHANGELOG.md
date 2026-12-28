@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG `<textPath>`**: text set along a path, each glyph turned to the path's direction,
+  from its `startOffset`; glyphs past the path's end aren't drawn (the text used to be
+  dropped). `svg-text-path.html`: every box within 1 px, 100.0% of pixels.
 - **SVG `textLength`**: text spread or squeezed to the length given (`lengthAdjust="spacing"`),
   or its glyphs stretched (`spacingAndGlyphs`), as Chromium fits it. `svg-text-length.html`:
   every box within 1 px, 100.0% of pixels.

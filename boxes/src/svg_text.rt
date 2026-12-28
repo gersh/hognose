@@ -32,6 +32,10 @@ struct Placed {
     /// Its outline's horizontal scale (fixed point, `svg::ONE` its own width), from
     /// `lengthAdjust="spacingAndGlyphs"`.
     stretch: i64,
+    /// The direction of its line (cosine and sine, fixed point): along a `<textPath>`, the path's.
+    dir: (i64, i64),
+    /// Whether it is past the end of its `<textPath>`, and so not drawn.
+    hidden: bool,
     advance: i64,
     ascent: i64,
     descent: i64,
@@ -243,14 +247,19 @@ fn lay(d: &Doc, n: usize, screen: i64) -> Option<Laid> {
                 let g = font.glyph(cp);
                 if let Some((pf, pg, ps)) = previous {
                     if pf == j && ps == size {
-                        x = cap(x.saturating_add(units(font.kerning(pg, g) as i64, size, upem)));
+                        // Kerning is part of the glyph before's advance, as HarfBuzz gives it.
+                        let kern = units(font.kerning(pg, g) as i64, size, upem);
+                        x = cap(x.saturating_add(kern));
+                        if let Some(last) = glyphs.last_mut() {
+                            last.advance = cap(last.advance.saturating_add(kern));
+                        }
                     }
                 }
                 // Its advance takes its spacing, as Chromium counts it in the glyph's cell.
                 let spacing = if cp == 0x20 { letter.saturating_add(word) } else { letter };
                 let advance = cap(units(font.metrics(g).0 as i64, size, upem).saturating_add(spacing));
                 let ink = ink_of(font, g, size);
-                glyphs.push(Placed { font: j, glyph: g, x, y, size, owner, turn, stretch: crate::svg::ONE, advance, ascent, descent, ink });
+                glyphs.push(Placed { font: j, glyph: g, x, y, size, owner, turn, stretch: crate::svg::ONE, dir: (crate::svg::ONE, 0), hidden: false, advance, ascent, descent, ink });
                 x = cap(x.saturating_add(advance));
                 previous = Some((j, g, size));
                 if glyphs.len() >= MAX_CHARS {
@@ -262,7 +271,7 @@ fn lay(d: &Doc, n: usize, screen: i64) -> Option<Laid> {
         let Some(e) = d.dom.element(m) else {
             continue
         };
-        if e.name.as_slice() != b"tspan" && e.name.as_slice() != b"a" {
+        if e.name.as_slice() != b"tspan" && e.name.as_slice() != b"a" && e.name.as_slice() != b"textPath" {
             continue;
         }
         // A `<tspan>`'s lists place the characters in it.
@@ -315,7 +324,60 @@ fn lay(d: &Doc, n: usize, screen: i64) -> Option<Laid> {
             }
         }
     }
+    along(d, &mut glyphs);
     Some(Laid { glyphs })
+}
+
+/// Sets the glyphs in each `<textPath>` along its path: a glyph's middle at its distance along
+/// the line from the path's start (its `startOffset` on, where the text path's first glyph is),
+/// turned to the path's direction there; one whose middle is off the path isn't drawn.
+fn along(d: &Doc, glyphs: &mut Vec<Placed>) {
+    let mut current: Option<usize> = None;
+    let mut line: Vec<(i64, i64)> = Vec::new();
+    let (mut base, mut offset, mut baseline) = (0i64, 0i64, 0i64);
+    for i in 0..glyphs.len() {
+        let Some(p) = glyphs.get(i).copied() else {
+            continue
+        };
+        let Some(t) = crate::svg_textpath::path_of(d, p.owner) else {
+            continue
+        };
+        if current != Some(t) {
+            current = Some(t);
+            line = crate::svg_textpath::line(d, t).unwrap_or(Vec::new());
+            offset = crate::svg_textpath::start_offset(d, t, crate::svg_textpath::length(line.as_slice()));
+            base = p.x;
+            baseline = p.y;
+        }
+        let half = p.advance / 2;
+        let s = offset.saturating_add(p.x.saturating_sub(base)).saturating_add(half);
+        let Some(q) = glyphs.get_mut(i) else {
+            continue
+        };
+        match crate::svg_textpath::at(line.as_slice(), s) {
+            Some((x, y, c, n)) => {
+                // Shifted off the line as far as the glyph is off its baseline.
+                let off = q.y.saturating_sub(baseline);
+                q.x = cap(x.saturating_sub(crate::svg::mul(half, c)).saturating_sub(crate::svg::mul(off, n)));
+                q.y = cap(y.saturating_sub(crate::svg::mul(half, n)).saturating_add(crate::svg::mul(off, c)));
+                q.dir = (c, n);
+            }
+            // Off the path: not drawn, but in the text's box with its middle at the origin, as
+            // Chromium places it.
+            None => {
+                q.hidden = true;
+                q.x = cap(0i64.saturating_sub(half));
+                q.y = 0;
+            }
+        }
+    }
+}
+
+/// The sine and cosine a glyph is turned by: its `rotate` and its line's direction together.
+fn turned(p: &Placed) -> (i64, i64) {
+    let (s, c) = if p.turn == 0 { (0, crate::svg::ONE) } else { crate::svg::sin_cos(p.turn) };
+    let (dc, ds) = p.dir;
+    (crate::svg::mul(s, dc).saturating_add(crate::svg::mul(c, ds)), crate::svg::mul(c, dc).saturating_sub(crate::svg::mul(s, ds)))
 }
 
 /// Fits the glyphs of each element in text `n` that has a `textLength` to it (SVG 2 §11.8.2):
@@ -502,7 +564,7 @@ pub fn segs(d: &Doc, n: usize, screen: i64) -> Vec<Seg> {
         return out
     };
     for p in laid.glyphs.as_slice() {
-        if p.owner != n {
+        if p.owner != n || p.hidden {
             continue;
         }
         let Some(font) = crate::text::face(d.fonts, p.font) else {
@@ -512,7 +574,7 @@ pub fn segs(d: &Doc, n: usize, screen: i64) -> Vec<Seg> {
         let o = font::glyf::outline(font, p.glyph, 65536);
         let mut pts: Vec<(i64, i64)> = Vec::new();
         // `rotate` turns the glyph about its pen, clockwise.
-        let (sin, cos) = if p.turn == 0 { (0, crate::svg::ONE) } else { crate::svg::sin_cos(p.turn) };
+        let (sin, cos) = turned(p);
         for i in 0..o.xs.len() {
             let fx = crate::svg::mul(units(o.xs.get(i).copied().unwrap_or(0) as i64, p.size, upem), p.stretch);
             let fy = 0i64.saturating_sub(units(o.ys.get(i).copied().unwrap_or(0) as i64, p.size, upem));
@@ -622,7 +684,7 @@ pub fn cells(d: &Doc, n: usize, screen: i64) -> Vec<(i64, i64, i64, i64)> {
         return out
     };
     for p in laid.glyphs.as_slice() {
-        if p.owner == n {
+        if p.owner == n && !p.hidden {
             out.push((p.x, p.y.saturating_sub(p.ascent), p.x.saturating_add(p.advance), p.y.saturating_add(p.descent)));
         }
     }
@@ -641,9 +703,9 @@ pub fn cell(d: &Doc, n: usize, screen: i64) -> Option<(i64, i64, i64, i64)> {
             continue;
         }
         any = true;
-        if p.turn != 0 {
+        if p.turn != 0 || p.dir != (crate::svg::ONE, 0) {
             // A rotated glyph: the corners of its cell and its ink, turned about its pen.
-            let (sin, cos) = crate::svg::sin_cos(p.turn);
+            let (sin, cos) = turned(&p);
             let rects = [(0, 0i64.saturating_sub(p.ascent), p.advance, p.descent), p.ink];
             for r in rects {
                 for (cx, cy) in [(r.0, r.1), (r.2, r.1), (r.0, r.3), (r.2, r.3)] {

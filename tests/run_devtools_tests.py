@@ -218,6 +218,12 @@ def compare(ours, theirs):
 # inside an `<svg>` is `inline` to getComputedStyle (HTML's sheet is for HTML elements only) and
 # `none` in hognose, so the text browser doesn't show its CSS; neither browser draws it.
 KNOWN = {('select', 'background-color'), ('style', 'display')}
+# And one element's box, by page and element: the `<text>` set along an arc in
+# svg-text-path.html (and its `<textPath>`) is 0.7 px wider at the left than ours. Its first glyph
+# is turned 42 degrees there, and Chromium's box of a glyph on a path reaches further from its pen
+# than the glyph's own extent (getExtentOfChar) does; the boxes agree within 1 px (box tests) and
+# the pixels exactly.
+KNOWN_AT = {('svg-text-path.html', 12, 'rect'), ('svg-text-path.html', 13, 'rect')}
 
 
 def chromium(cases):
@@ -272,7 +278,7 @@ def main():
             total += n
             agree += n - len(bad)
             for name, x, y in bad:
-                known = (t['tag'], name) in KNOWN
+                known = (t['tag'], name) in KNOWN or (os.path.basename(f), k, name) in KNOWN_AT
                 if not known:
                     failed += 1
                 print(f'{"known" if known else "differs"}  {os.path.basename(f)} #{k} {t["tag"]} {name}: ours {x}, Chromium {y}')

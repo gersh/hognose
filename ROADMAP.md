@@ -181,7 +181,7 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   96.4% to 99.9% of tiles.)
   (Done: inline SVG shapes and arcs, drawn and measured as Chromium does; SVG files as images;
   SVG text placed character by character from `x`, `y`, `dx`, `dy` and `rotate` lists, 100%;
-  `textLength` with both `lengthAdjust` values, 100%. Not yet: SVG `textPath`.)
+  `textLength` with both `lengthAdjust` values, 100%; `textPath` with `startOffset`, 100%.)
   (Done: images kept in proportion by `min-`/`max-` sizes; `:nth-child()` and its family,
   which took sfpw from 90.9% to 96.1% of boxes, its hero overlays now on the right side.)
 - More sites in `tests/run_site_tests.py`, so progress is measured on what people visit.
