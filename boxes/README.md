@@ -619,8 +619,10 @@ it is drawn over black and over white, and each pixel's opacity is the differenc
 from its `src` comes with its style sheets, images, background images and web fonts (`frame::Page`,
 which the loader fills under the frame document's own policy; background images are those
 its styles name at 300 × 150, so one only a media query at the frame's own size asks for is
-missed); a `srcdoc` frame has only its `<style>` elements. Its own frames and scripts aren't
-loaded. A frame is drawn from an offset down its document, kept within it (`frame::offset`), and
+missed); a `srcdoc` frame has only its `<style>` elements. Its own frames are drawn into its
+picture before it is painted, `frame::MAX_DEPTH` (3) levels below the page, with one count of
+`MAX_FRAMES` for them all (the recursion ends as the depth falls: its measure is proved); its
+scripts aren't loaded. A frame is drawn from an offset down its document, kept within it (`frame::offset`), and
 `frame::chain` splits a wheel step between the frame and the page: the frame takes it if it can
 move at all that way, else the page gets all of it (both proved). `frame::arrange` lays a frame's document out for the gui to hit-test a click in it, at
 the point `frame::to_frame` gives (proved inside the document). At most 16 frames a page are drawn, at

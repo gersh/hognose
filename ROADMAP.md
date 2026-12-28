@@ -107,10 +107,11 @@ shows (the README's site table lists what the suite's sites miss):
   plays. Frames (`<iframe>`) show their documents (`srcdoc`, or `src` over http and https
   when the page's `frame-src` and the document's `frame-ancestors` or `X-Frame-Options`
   allow it) in the window, drawn as pictures with their style sheets, images, background
-  images and web fonts (fetched as their own policy allows): their own scripts and frames
+  images, web fonts and their own frames, three levels deep (fetched as their own policy
+  allows, and only where every document above them may frame them): their own scripts
   aren't loaded, a click in one follows only its links (by their target or `<base target>`:
   the frame itself, or the window), the wheel scrolls one (and the page once it can't go
-  further), and the text browser doesn't show them.
+  further), a frame in a frame takes neither clicks nor the wheel, and the text browser doesn't show them.
 
 **JavaScript is slow.** The interpreter takes about 1.8 ns per WebAssembly instruction. That
 makes QuickJS 50–90× slower than native, and a JIT browser is faster again. Menus and content

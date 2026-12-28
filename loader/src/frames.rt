@@ -2,8 +2,11 @@
 //! the page's policy lets it load them (`frame-src`) and they agree to be framed by it (their
 //! `frame-ancestors`, else their `X-Frame-Options`). Each is drawn as a picture
 //! (`boxes::frame`), with its style sheets and images, fetched as its own policy (its
-//! `Content-Security-Policy` header and `<meta>`) allows; its own scripts and frames aren't
-//! loaded. The frames' images share one store, so together they are bounded as a page's are.
+//! `Content-Security-Policy` header and `<meta>`) allows; its own scripts aren't loaded. Its own
+//! frames are, as its policy lets it load them, if they agree to be framed by every document
+//! they are in (`may_frame_in`): a level at a time, `boxes::frame::MAX_DEPTH` levels below the
+//! page, at most `boxes::frame::MAX_FRAMES` fetched in all. The frames' images share one store,
+//! so together they are bounded as a page's are, and so are their fonts.
 
 use html::{Dom, Tag};
 use net::Fetched;
@@ -18,15 +21,31 @@ use crate::pictures::MAX_BYTES;
 use crate::webfonts::{MAX_FONTS, fetch_fonts};
 use crate::{Fetcher, Pictures, SEEN_PIXELS, base_url, decode, fetch_pictures, image_sources, is_html, is_text, no_pictures, plain_html, policy, same_origin, send_with, sheets_of, uses_of};
 
-/// Whether `got`, fetched for a frame of the page at `page`, may be shown there: by its own
-/// policies' `frame-ancestors` if they have one, else by its `X-Frame-Options` (HTML §7.1.7:
-/// `deny` anywhere in it refuses; otherwise `sameorigin` in every value asks for the page to
-/// have the document's origin; any other value is ignored).
+/// Whether `got`, fetched for a frame of the page at `page`, may be shown there: `may_frame_in`
+/// with the page alone.
 pub fn may_frame(got: &Fetched, page: &Url) -> bool {
+    may_frame_in(got, &[page.clone()])
+}
+
+/// Whether `got`, fetched for a frame, may be shown in the documents `ancestors` it would be in
+/// (the page first, the frame's parent last; a `srcdoc` document by its parent's URL, whose
+/// origin it has): by its own policies' `frame-ancestors` if they have one, which every one of
+/// them must pass (CSP 3 §6.4.2.1), else by its `X-Frame-Options` (HTML §7.1.7: `deny` anywhere
+/// in it refuses; otherwise `sameorigin` in every value asks for every one of them to have the
+/// document's origin; any other value is ignored).
+pub fn may_frame_in(got: &Fetched, ancestors: &[Url]) -> bool {
     let mut p = csp::none();
     csp::add(&mut p, got.csp.as_slice());
-    if let Some(allowed) = csp::ancestors(&p, page, &got.url) {
-        return allowed;
+    let mut ruled = false;
+    for a in ancestors {
+        match csp::ancestors(&p, a, &got.url) {
+            Some(false) => return false,
+            Some(true) => ruled = true,
+            None => {}
+        }
+    }
+    if ruled {
+        return true;
     }
     let mut values = 0usize;
     let mut same = 0usize;
@@ -43,23 +62,53 @@ pub fn may_frame(got: &Fetched, page: &Url) -> bool {
         }
     }
     if same > 0 && same == values {
-        return same_origin(page, &got.url);
+        for a in ancestors {
+            if !same_origin(a, &got.url) {
+                return false;
+            }
+        }
     }
     true
 }
 
-/// The frames under `root` that have a `src` and no `srcdoc`, by node, with their URLs (against
-/// `base`): `http:` and `https:` ones the policy of the page at `page` lets it load (`frame-src`),
-/// at most `boxes::frame::MAX_FRAMES`. Nothing is fetched, so a page can go ahead of them.
+/// The frames under `root` that have a `src` and no `srcdoc`, by path (`Page::path`), with
+/// their URLs (against `base`): `http:` and `https:` ones the policy of the page at `page` lets
+/// it load (`frame-src`), at most `boxes::frame::MAX_FRAMES`. Those in its `srcdoc` frames are
+/// among them, with paths through those (`sources_in`). Nothing is fetched, so a page can go
+/// ahead of them.
 #[partial]
 #[unconfined]
-pub fn frame_sources(dom: &Dom, root: usize, base: &Url, page: &Url, f: &Fetcher) -> Vec<(usize, Url)> {
-    let mut out: Vec<(usize, Url)> = Vec::new();
+pub fn frame_sources(dom: &Dom, root: usize, base: &Url, page: &Url, f: &Fetcher) -> Vec<(Vec<usize>, Url)> {
+    let mut out: Vec<(Vec<usize>, Url)> = Vec::new();
+    sources_in(dom, root, base, page, f, &[], boxes::frame::MAX_DEPTH, &mut out);
+    out
+}
+
+/// `frame_sources` for the document `dom` that `within` leads to (the frames from the page down
+/// to it), `depth` levels from the bottom: its frames that have a `src` go in `out` by their
+/// paths, while it holds fewer than `boxes::frame::MAX_FRAMES`; above 1, so do those of its
+/// `srcdoc` frames, whose documents have its origin, its policy and its base URL (unless they
+/// have a `<base>` of their own).
+#[partial]
+#[unconfined]
+fn sources_in(dom: &Dom, root: usize, base: &Url, page: &Url, f: &Fetcher, within: &[usize], depth: usize, out: &mut Vec<(Vec<usize>, Url)>) {
     for &n in css::selector::tree(dom, root).order.as_slice() {
         if out.len() >= boxes::frame::MAX_FRAMES {
             break;
         }
-        if !dom.is_html(n, Tag::Iframe) || dom.attribute(n, b"srcdoc").is_some() {
+        if !dom.is_html(n, Tag::Iframe) {
+            continue;
+        }
+        let mut path = within.to_vec();
+        path.push(n);
+        if let Some(s) = dom.attribute(n, b"srcdoc") {
+            if depth > 1 {
+                let inner = html::parse(s).dom;
+                if let Some(r) = boxes::frame::root_of(&inner) {
+                    let b = base_url(&inner, base);
+                    sources_in(&inner, r, &b, page, f, path.as_slice(), depth - 1, out);
+                }
+            }
             continue;
         }
         let Some(src) = dom.attribute(n, b"src") else {
@@ -74,60 +123,102 @@ pub fn frame_sources(dom: &Dom, root: usize, base: &Url, page: &Url, f: &Fetcher
         if !policy::permitted(f, csp::FRAME, &url, page) {
             continue;
         }
-        out.push((n, url));
+        out.push((path, url));
     }
-    out
 }
 
 /// The documents of the frames `sources` (from `frame_sources`) of the page at `page`, fetched
-/// as HTML or plain text, those that agree to be framed by it (`may_frame`), each with its
-/// style sheets and images.
+/// as HTML or plain text, those that agree to be framed by it (`may_frame_in`), each with its
+/// style sheets and images; then those of the frames in them (`descend`).
 #[partial]
 #[unconfined]
-pub fn fetch_frames(sources: &[(usize, Url)], page: &Url, f: &mut Fetcher) -> Vec<Page> {
-    let mut out: Vec<Page> = Vec::new();
+pub fn fetch_frames(sources: &[(Vec<usize>, Url)], page: &Url, f: &mut Fetcher) -> Vec<Page> {
+    let mut first: Vec<(Vec<usize>, Url, Vec<Url>)> = Vec::new();
+    for (path, url) in sources {
+        // A frame in a `srcdoc` frame is in documents of the page's origin alone.
+        first.push((path.clone(), url.clone(), vec![page.clone()]));
+    }
     let mut store = no_pictures();
     let mut bytes: usize = 0;
     let mut fonts: usize = 0;
-    for (n, url) in sources {
-        if let Some(p) = fetch_frame(*n, url, page, f, &mut store, &mut bytes, &mut fonts) {
+    descend(first, f, &mut store, &mut bytes, &mut fonts)
+}
+
+/// The documents of the frames `first` (each by its path, with its URL and the URLs of the
+/// documents it would be in, the page first), as `fetch_frame` fetches them, and of the frames
+/// in those, a level at a time: at most `boxes::frame::MAX_DEPTH` levels (a frame's path is
+/// one longer at each), and at most `boxes::frame::MAX_FRAMES` fetched in all, on every level
+/// together. Their images go in `store` and count in `bytes`, their fonts in `fonts`.
+#[partial]
+#[unconfined]
+fn descend(first: Vec<(Vec<usize>, Url, Vec<Url>)>, f: &mut Fetcher, store: &mut Pictures, bytes: &mut usize, fonts: &mut usize) -> Vec<Page> {
+    let mut out: Vec<Page> = Vec::new();
+    let mut sent: usize = 0;
+    let mut level = first;
+    for _ in 0..boxes::frame::MAX_DEPTH {
+        let mut next: Vec<(Vec<usize>, Url, Vec<Url>)> = Vec::new();
+        for (path, url, ancestors) in level {
+            if sent >= boxes::frame::MAX_FRAMES {
+                break;
+            }
+            sent = sent.saturating_add(1);
+            // Levels from the bottom, as `boxes::frame::draw` counts them: MAX_DEPTH for the
+            // page's own frames.
+            let depth = boxes::frame::MAX_DEPTH.saturating_add(1).saturating_sub(path.len());
+            let Some((p, inner)) = fetch_frame(path, &url, ancestors.as_slice(), f, store, bytes, fonts, depth) else {
+                continue
+            };
+            for (q, u) in inner {
+                let mut chain = ancestors.clone();
+                if let Some(at) = &p.url {
+                    chain.push(at.clone());
+                }
+                next.push((q, u, chain));
+            }
             out.push(p);
         }
+        level = next;
     }
     out
 }
 
 /// The document of frame `n` of the page at `page` after a link in it goes to `url`, as
-/// `fetch_frames` fetches one, with its own store of images; a document with nothing in it
-/// (which draws nothing) if `url` isn't `http:` or `https:`, the page's policy doesn't let it
-/// load it as a frame (`frame-src`), it can't be fetched or isn't HTML or text, or it refuses to
-/// be framed by the page (`may_frame`).
+/// `fetch_frames` fetches one, with its own store of images, first, then those of the frames in
+/// it (`descend`); only a document with nothing in it (which draws nothing) if `url` isn't
+/// `http:` or `https:`, the page's policy doesn't let it load it as a frame (`frame-src`), it
+/// can't be fetched or isn't HTML or text, or it refuses to be framed by the page (`may_frame_in`).
 #[partial]
 #[unconfined]
-pub fn navigate_frame(n: usize, url: &Url, page: &Url, f: &mut Fetcher) -> Page {
+pub fn navigate_frame(n: usize, url: &Url, page: &Url, f: &mut Fetcher) -> Vec<Page> {
     let fetchable = url.scheme.as_slice() == b"http" || url.scheme.as_slice() == b"https";
     if fetchable && policy::permitted(f, csp::FRAME, url, page) {
         let mut store = no_pictures();
         let mut bytes: usize = 0;
         let mut fonts: usize = 0;
-        if let Some(p) = fetch_frame(n, url, page, f, &mut store, &mut bytes, &mut fonts) {
-            return p;
+        let first = vec![(vec![n], url.clone(), vec![page.clone()])];
+        // The frame's own document comes first: the others are found in it.
+        let docs = descend(first, f, &mut store, &mut bytes, &mut fonts);
+        if docs.len() > 0 {
+            return docs;
         }
     }
-    Page { node: n, html: Vec::new(), url: Some(url.clone()), sheets: Vec::new(), pictures: Vec::new(), bitmaps: Vec::new(), backgrounds: Vec::new(), faces: Vec::new(), fonts: Vec::new() }
+    vec![Page { path: vec![n], node: n, html: Vec::new(), url: Some(url.clone()), sheets: Vec::new(), pictures: Vec::new(), bitmaps: Vec::new(), backgrounds: Vec::new(), faces: Vec::new(), fonts: Vec::new() }]
 }
 
-/// Frame `n`'s document from `url`, for the page at `page`: fetched as HTML or plain text, if it
-/// agrees to be framed by the page (`may_frame`), with its style sheets and images (`page_of`,
-/// with `store`, `bytes` and `fonts`); none otherwise.
+/// The document from `url` of the frame at `path` (`Page::path`), which would be in the
+/// documents `ancestors` (the page first, its parent last): fetched as HTML or plain text, if it
+/// agrees to be framed by them all (`may_frame_in`), with its style sheets and images
+/// (`page_of`, with `store`, `bytes` and `fonts`) and, `depth` levels from the bottom, the
+/// frames in it to fetch next; none otherwise.
 #[partial]
 #[unconfined]
-fn fetch_frame(n: usize, url: &Url, page: &Url, f: &mut Fetcher, store: &mut Pictures, bytes: &mut usize, fonts: &mut usize) -> Option<Page> {
-    let origin = net::by_page(page, false);
+fn fetch_frame(path: Vec<usize>, url: &Url, ancestors: &[Url], f: &mut Fetcher, store: &mut Pictures, bytes: &mut usize, fonts: &mut usize, depth: usize) -> Option<(Page, Vec<(Vec<usize>, Url)>)> {
+    let parent = ancestors.last()?;
+    let origin = net::by_page(parent, false);
     let Ok(got) = send_with(f, url, b"GET", b"", b"", &origin) else {
         return None
     };
-    if got.status >= 400 || !may_frame(&got, page) {
+    if got.status >= 400 || !may_frame_in(&got, ancestors) {
         return None;
     }
     let ct = match &got.content_type {
@@ -142,24 +233,35 @@ fn fetch_frame(n: usize, url: &Url, page: &Url, f: &mut Fetcher, store: &mut Pic
     } else {
         return None
     };
-    Some(page_of(n, html, &got, f, store, bytes, fonts))
+    Some(page_of(path, html, &got, f, store, bytes, fonts, depth))
 }
 
-/// Frame `n`'s document `html` (from `got`) with its style sheets and images, fetched under its
-/// own policy: the page's is set aside meanwhile and put back after. Its images go in `store`,
-/// shared by the page's frames, and their pixels are copied out while `bytes` stays within
-/// `MAX_BYTES`; past it an image is left out. Its web fonts count in `fonts`, the frames' together
-/// at most `webfonts::MAX_FONTS`.
+/// The document `html` (from `got`) of the frame at `path` with its style sheets and images,
+/// fetched under its own policy: the page's is set aside meanwhile and put back after. Its
+/// images go in `store`, shared by the page's frames, and their pixels are copied out while
+/// `bytes` stays within `MAX_BYTES`; past it an image is left out. Its web fonts count in
+/// `fonts`, the frames' together at most `webfonts::MAX_FONTS`. With it, `depth` levels from the
+/// bottom (above 1), the frames in it that its own policy lets it load (`frame-src`), by their
+/// paths (`sources_in`), to fetch next.
 #[partial]
 #[unconfined]
-fn page_of(n: usize, html: Vec<u8>, got: &Fetched, f: &mut Fetcher, store: &mut Pictures, bytes: &mut usize, fonts: &mut usize) -> Page {
+fn page_of(path: Vec<usize>, html: Vec<u8>, got: &Fetched, f: &mut Fetcher, store: &mut Pictures, bytes: &mut usize, fonts: &mut usize, depth: usize) -> (Page, Vec<(Vec<usize>, Url)>) {
+    let n = match path.last() {
+        Some(&k) => k,
+        None => 0,
+    };
     let dom = html::parse(html.as_slice()).dom;
     let Some(root) = boxes::frame::root_of(&dom) else {
-        return Page { node: n, html, url: Some(got.url.clone()), sheets: Vec::new(), pictures: Vec::new(), bitmaps: Vec::new(), backgrounds: Vec::new(), faces: Vec::new(), fonts: Vec::new() }
+        return (Page { path, node: n, html, url: Some(got.url.clone()), sheets: Vec::new(), pictures: Vec::new(), bitmaps: Vec::new(), backgrounds: Vec::new(), faces: Vec::new(), fonts: Vec::new() }, Vec::new())
     };
     let saved = (f.page.clone(), f.csp_header.clone(), f.policy.clone());
     policy::adopt(f, &got.url, got.csp.as_slice());
     let base = base_url(&dom, &got.url);
+    // Its own frames, as its own policy lets it load them, a level down.
+    let mut inner: Vec<(Vec<usize>, Url)> = Vec::new();
+    if depth > 1 {
+        sources_in(&dom, root, &base, &got.url, f, path.as_slice(), depth - 1, &mut inner);
+    }
     let sheets = sheets_of(&dom, root, &base, f);
     // Only the images its policy allows: the store may have others' from an earlier frame.
     let mut sources: Vec<(usize, Vec<u8>)> = Vec::new();
@@ -218,7 +320,7 @@ fn page_of(n: usize, html: Vec<u8>, got: &Fetched, f: &mut Fetcher, store: &mut 
         let p = Picture { node: 0, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized };
         backgrounds.push((written, p, Bitmap { node: 0, width: im.width, height: im.height, rgba: im.rgba.clone() }));
     }
-    Page { node: n, html, url: Some(got.url.clone()), sheets, pictures, bitmaps, backgrounds, faces, fonts: own }
+    (Page { path, node: n, html, url: Some(got.url.clone()), sheets, pictures, bitmaps, backgrounds, faces, fonts: own }, inner)
 }
 
 /// The background images the styles of `dom` (with `sheets`) name at 300 × 150, that the

@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Frames in frames.** A frame's own frames are drawn in it, three levels below the page:
+  fetched a level at a time under each frame document's own policy, shown only if every
+  document above them may frame them (`frame-ancestors` for each ancestor, and
+  `X-Frame-Options: SAMEORIGIN` only when all are same-origin), with one limit of 16 frames
+  and the same image and font budgets for all of them. Frames inside frames get no clicks or
+  wheel yet.
 - **Frames scroll.** The wheel over a frame scrolls its document, and once the frame can't go
   further that way (or its document fits), the page. Where the frame is drawn from is kept
   within its document (proved), and a click in a scrolled frame lands on what is shown there.

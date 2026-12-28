@@ -2,11 +2,15 @@
 //! a picture, which the frame then shows as an image shows its own. A frame is transparent where
 //! its document draws nothing, as Chromium's are: unless its root or body has a background, it
 //! is drawn twice, over black and over white, and each pixel's opacity is read from the
-//! difference. A frame fetched from its `src` comes with its style sheets and images (`Page`);
-//! its own frames, background images and web fonts aren't drawn, and it has no scripts.
+//! difference. A frame fetched from its `src` comes with its style sheets, images, background
+//! images and web fonts (`Page`); it has no scripts. Its own frames are drawn into its picture
+//! before it is painted, and theirs into theirs: `MAX_DEPTH` levels below the page, and
+//! `MAX_FRAMES` frames in all, on every level together. A frame's document is found by its path,
+//! the frames from the page down to it (`Page::path`), so a frame in a `srcdoc` frame has one too.
 //!
 //! A frame scrolls: it is drawn from an offset down its document, kept within it (`offset`),
-//! and a wheel step it can't take that way goes on to the page (`chain`).
+//! and a wheel step it can't take that way goes on to the page (`chain`). Only the page's own
+//! frames do: a frame in a frame is drawn at its top.
 
 use html::{Dom, Tag};
 use web::url::Url;
@@ -20,11 +24,18 @@ use raster::Canvas;
 pub const MAX_FRAMES: usize = 16;
 pub const MAX_SIDE: i64 = 4096;
 
+/// How many levels of frames are drawn: the page's, the frames in their documents, and the
+/// frames in those.
+pub const MAX_DEPTH: usize = 3;
+
 /// A frame's document as its `src` (or a link in it) gave it, with what it needs to be drawn:
 /// its style sheets (`<style>` and linked, in order) and its images' sizes and pixels, by the
 /// nodes of `html::parse(html)`.
 #[derive(Clone, Drop)]
 pub struct Page {
+    /// The frame it is the document of: its node in each document from the page's down, the
+    /// page's first (one node for a frame of the page). `node` is the last.
+    pub path: Vec<usize>,
     pub node: usize,
     pub html: Vec<u8>,
     /// Where it came from, after redirects: its links and `<base href>` are resolved against
@@ -172,13 +183,27 @@ pub fn doc_of<'a>(l: &'a Laid, fonts: &'a [Font]) -> Doc<'a> {
 }
 
 /// The document `page` (a frame's `srcdoc`, or what its `src` gave) drawn at `w` × `h` CSS
-/// pixels in the browser's `fonts`, as the picture of node `node`, scrolled `scroll` CSS pixels
-/// down it (kept within it by `offset`); none if it has no root. With it, the document's
-/// height in CSS pixels (at least `h`, as a layout is at least its view's height). Its style
-/// sheets, images, background images and web fonts are those of `parts` (what the loader
-/// fetched for its `src`); without it, only its `<style>` elements.
-pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i64, h: i64, scroll: i64) -> Option<(Bitmap, i64)> {
-    let laid = arrange(page, parts, fonts, w, h)?;
+/// pixels in the browser's `fonts`, as the picture of frame `node` of the document that
+/// `within` leads to (the frames from the page down to it, as `Page::path` has them: none for
+/// the page's own frames), scrolled `scroll` CSS pixels down it (kept within it by `offset`);
+/// none if it has no root. With it, the document's height in CSS pixels (at least `h`, as a
+/// layout is at least its view's height). Its style sheets, images, background images and web
+/// fonts are those of `parts` (what the loader fetched for its `src`); without it, only its
+/// `<style>` elements. It is `depth` levels from the bottom (`MAX_DEPTH` for a frame of the
+/// page): above 1, its own frames are drawn into it first (`frames`, from `pages` by their
+/// paths, at their tops), each taking one of the `left` that may still be drawn.
+pub fn draw(page: &[u8], parts: Option<&Page>, pages: &[Page], fonts: &[Font], within: &[usize], node: usize, w: i64, h: i64, scroll: i64, depth: usize, left: &mut usize) -> Option<(Bitmap, i64)> {
+    let mut laid = arrange(page, parts, fonts, w, h)?;
+    // Its frames' pictures go with its images, as the page's frames' go with the page's.
+    if depth > 1 {
+        let mut path = within.to_vec();
+        path.push(node);
+        let shown = {
+            let d = doc_of(&laid, fonts);
+            frames(&d, &laid.layout, pages, &[], path.as_slice(), depth - 1, left).0
+        };
+        laid.bitmaps.extend(shown);
+    }
     let d = doc_of(&laid, fonts);
     let fonts = d.fonts;
     let root = laid.root;
@@ -280,12 +305,27 @@ pub fn frame_size(cw: i64, ch: i64) -> (i64, i64) {
     (cw.saturating_add(32) / 64, ch.saturating_add(32) / 64)
 }
 
-/// What frame `node` of `dom` shows: the document `pages` holds for it (what its `src` gave, or
-/// a link in it), with its parts; else its `srcdoc`, which has none; none without either.
-pub fn source_of<'a>(dom: &'a Dom, node: usize, pages: &'a [Page]) -> Option<(&'a [u8], Option<&'a Page>)> {
+/// Whether `p` is the document of frame `node` of the document that `within` leads to (the
+/// frames from the page down to it: none for the page's own frames).
+pub fn is_at(p: &Page, within: &[usize], node: usize) -> bool {
+    if p.node != node || p.path.len() != within.len().saturating_add(1) {
+        return false;
+    }
+    for k in 0..within.len() {
+        if p.path.get(k) != within.get(k) {
+            return false;
+        }
+    }
+    p.path.get(within.len()) == Some(&node)
+}
+
+/// What frame `node` of `dom` shows, `dom` being the document that `within` leads to (none for
+/// the page): the document `pages` holds for it by its path (what its `src` gave, or a link in
+/// it), with its parts; else its `srcdoc`, which has none; none without either.
+pub fn source_of<'a>(dom: &'a Dom, within: &[usize], node: usize, pages: &'a [Page]) -> Option<(&'a [u8], Option<&'a Page>)> {
     let mut fetched: Option<&Page> = None;
     for p in pages {
-        if p.node == node && fetched.is_none() {
+        if is_at(p, within, node) && fetched.is_none() {
             fetched = Some(p);
         }
     }
@@ -320,32 +360,47 @@ pub fn to_frame(fx: i64, fy: i64, cw: i64, ch: i64, w: i64, h: i64) -> Option<(i
     Some((x, y))
 }
 
-/// The pictures of the frames laid out in `l` with a document: the one `pages` holds for them
-/// (what their `src` gave, or a link in them, by node), else their `srcdoc`, each drawn at its
-/// content size, scrolled down it as far as `scrolls` says for its node (CSS pixels, kept
-/// within the document by `offset`); at most `MAX_FRAMES`. With them, for each one drawn, its
-/// node, its document's height and its view's height, in CSS pixels (what `chain` takes).
-pub fn frames(d: &Doc, l: &Layout, pages: &[Page], scrolls: &[(usize, i64)]) -> (Vec<Bitmap>, Vec<(usize, i64, i64)>) {
+/// The pictures of the frames laid out in `l` with a document, `d` being the document that
+/// `within` leads to (the frames from the page down to it: none for the page): the one `pages`
+/// holds for them (what their `src` gave, or a link in them, by path), else their `srcdoc`,
+/// each drawn at its content size, scrolled down it as far as `scrolls` says for its node (CSS
+/// pixels, kept within the document by `offset`), with its own frames in it (`draw`) while
+/// `depth` (`MAX_DEPTH` for the page) allows; none for a `depth` of 0. Each one drawn, and each
+/// in it, takes one of `left`, the frames that may still be drawn, shared by every level (start
+/// it at `MAX_FRAMES`): each frame before its own frames. With them, for each one drawn, its
+/// node, its document's height and its view's height, in CSS pixels (what `chain` takes), and
+/// what was left for its own frames (what drawing it again gives them).
+pub fn frames(d: &Doc, l: &Layout, pages: &[Page], scrolls: &[(usize, i64)], within: &[usize], depth: usize, left: &mut usize) -> (Vec<Bitmap>, Vec<(usize, i64, i64, usize)>) {
     let mut out: Vec<Bitmap> = Vec::new();
-    let mut sizes: Vec<(usize, i64, i64)> = Vec::new();
+    let mut sizes: Vec<(usize, i64, i64, usize)> = Vec::new();
+    if depth == 0 {
+        return (out, sizes);
+    }
     for b in l.boxes.as_slice() {
-        if out.len() >= MAX_FRAMES {
+        if *left == 0 {
             break;
         }
         if b.kind != Kind::Image || !d.dom.is_html(b.node, Tag::Iframe) || out.iter().any(|m| m.node == b.node) {
             continue;
         }
-        let Some((page, parts)) = source_of(d.dom, b.node, pages) else {
+        let Some((page, parts)) = source_of(d.dom, within, b.node, pages) else {
             continue
         };
         let (w, h) = frame_size(b.content_width(), b.h.saturating_sub(b.vertical_extra()));
         if w <= 0 || h <= 0 {
             continue;
         }
-        if let Some((m, tall)) = draw(page, parts, d.fonts, b.node, w, h, scroll_of(scrolls, b.node)) {
-            out.push(m);
-            // The view as `arrange` keeps it (h > 0 here).
-            sizes.push((b.node, tall, h.min(MAX_SIDE)));
+        // Its own turn first, then its frames take theirs from what is left.
+        *left = left.saturating_sub(1);
+        let inner = *left;
+        match draw(page, parts, pages, d.fonts, within, b.node, w, h, scroll_of(scrolls, b.node), depth, left) {
+            Some((m, tall)) => {
+                out.push(m);
+                // The view as `arrange` keeps it (h > 0 here).
+                sizes.push((b.node, tall, h.min(MAX_SIDE), inner));
+            }
+            // Not drawn (no root): it gives its turn back.
+            None => *left = left.saturating_add(1),
         }
     }
     (out, sizes)

@@ -234,6 +234,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path.startswith('/nest/'):
+            # Frames in frames (case_nested_frames and after): each document with its headers.
+            name = path[len('/nest/'):]
+            if name not in NEST:
+                self.reply(None)
+                return
+            body, headers = NEST[name]
+            body = body.encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif path == '/css/site.css':
             self.reply(SITE[path].encode(), 'text/css')
         elif path == '/echo':
@@ -1518,6 +1533,200 @@ def case_frame_budget(base):
         assert all(near(x, w) for x, w in zip(got, want)), f'{[hex(x) for x in got]}, not {[hex(w) for w in want]}'
     finally:
         g.close()
+
+# Frames in frames. A holder is a frame's document that shows its own background (red unless
+# said) right of x 100 and a frame 100 px wide at its left; a leaf is green. In a page's frame
+# (frame(): 200 × 50 at x 0), x 150 is the frame's own document and x 50 the one in it.
+def inner(attr, w=100, h=50):
+    return f"<iframe {attr} style='display:block; border:0; width:{w}px; height:{h}px'></iframe>"
+
+def holder(attr, w=100, color='#ff0000'):
+    return f"<body style='margin:0; background:{color}'>" + inner(attr, w)
+
+LEAF = "<body style='margin:0; background:#00aa00'>"
+NEST = {
+    'leaf.html': (LEAF, {}),
+    'unseen.html': (LEAF, {}),
+    # src in src, srcdoc in src.
+    'a.html': (holder('src=leaf.html'), {}),
+    'srcdoc.html': (holder("srcdoc=\"<body style='margin:0; background:#0000ff'>\""), {}),
+    # Its own policy, not the page's (which has none), decides its frames.
+    'nosrc.html': (holder('src=unseen.html'), {'Content-Security-Policy': "frame-src 'none'"}),
+    # Served from localhost, framing a document of localhost that wants every document it is
+    # in to be of its origin: the page (127.0.0.1) isn't.
+    'outer.html': (holder('src=self.html'), {}),
+    'outer-same.html': (holder('src=sameorigin.html'), {}),
+    'outer-ok.html': (holder('src=leaf.html'), {}),
+    'self.html': (LEAF, {'Content-Security-Policy': "frame-ancestors 'self'"}),
+    'sameorigin.html': (LEAF, {'X-Frame-Options': 'SAMEORIGIN'}),
+    # 127.0.0.1 all the way down: self.html may show here.
+    'home.html': (holder('src=self.html'), {}),
+    # Four levels, each frame narrower than its parent: red, blue, green, yellow.
+    'd1.html': (holder('src=d2.html', 150, '#ff0000'), {}),
+    'd2.html': (holder('src=d3.html', 100, '#0000ff'), {}),
+    'd3.html': (holder('src=d4.html', 50, '#00aa00'), {}),
+    'd4.html': ("<body style='margin:0; background:#ffff00'>", {}),
+    # Frames itself four times: unbounded, 4^k documents on level k.
+    'loop.html': ("<body style='margin:0; background:#00aa00'>" + inner('src=loop.html', 200) * 4, {}),
+}
+
+SITE['/nested.html'] = (STYLE + frame("src=/nest/a.html") + frame("src=/nest/srcdoc.html")
+    + frame("srcdoc=\"<body style='margin:0; background:#ff0000'>" + inner('src=/nest/leaf.html') + "\"")
+    + frame("src=/nest/nosrc.html")
+    + frame("src=http://localhost:PORT/nest/outer.html") + frame("src=http://localhost:PORT/nest/outer-same.html")
+    + frame("src=http://localhost:PORT/nest/outer-ok.html") + frame("src=/nest/home.html"))
+
+def case_nested_frames(base):
+    """Frames in frames are drawn: src in src, srcdoc in src, src in srcdoc. Not one that the
+    frame's own policy refuses (frame-src 'none'), nor one that refuses a document it would be
+    in other than its parent: frame-ancestors 'self' or X-Frame-Options: SAMEORIGIN, served from
+    the origin of its parent but not of the page. With scripts on and off."""
+    # Row k: (what x 50 shows, what x 150 shows, what).
+    want = [(GREEN, RED, 'src in src'), (BLUE, RED, 'srcdoc in src'), (GREEN, RED, 'src in srcdoc'),
+            (RED, RED, "a frame its parent's frame-src 'none' refuses"),
+            (RED, RED, "frame-ancestors 'self' under a page of another origin"),
+            (RED, RED, 'SAMEORIGIN under a page of another origin'),
+            (GREEN, RED, 'a frame of another origin in a frame of it'),
+            (GREEN, RED, "frame-ancestors 'self' with every document of its origin")]
+    for args in (['--no-js'], ['--engine', ENGINE]):
+        Handler.log.clear()
+        g = Gui(base + '/nested.html', args)
+        try:
+            c = g.connect()
+            got = []
+            for _ in range(100):
+                c.request(False)
+                c.message()
+                got = [(at(c, 50, BAR + 25 + 50 * k), at(c, 150, BAR + 25 + 50 * k)) for k in range(len(want))]
+                if all(near(a, w[0]) and near(b, w[1]) for (a, b), w in zip(got, want)):
+                    break
+                time.sleep(0.1)
+            for k, ((a, b), (wa, wb, what)) in enumerate(zip(got, want)):
+                assert near(b, wb), f'{args}: {what}: its parent shows #{b:06x}, not #{wb:06x}'
+                assert near(a, wa), f'{args}: {what}: #{a:06x}, not #{wa:06x}'
+            assert not requested('/nest/unseen.html'), f"{args}: a frame its parent's policy refuses was fetched"
+            assert requested('/nest/sameorigin.html'), f'{args}: the SAMEORIGIN grandchild was not fetched'
+        finally:
+            g.close()
+
+SITE['/deepframes.html'] = STYLE + frame("src=/nest/d1.html")
+
+def case_frame_depth(base):
+    """Three levels of frames are drawn under the page, and no fourth is fetched or drawn:
+    the third level's green shows where the fourth's yellow would be."""
+    Handler.log.clear()
+    g = Gui(base + '/deepframes.html', ['--no-js'])
+    try:
+        c = g.connect()
+        want = [(175, RED), (125, BLUE), (75, GREEN), (25, GREEN)]
+        got = []
+        for _ in range(100):
+            c.request(False)
+            c.message()
+            got = [at(c, x, BAR + 25) for x, _ in want]
+            if all(near(a, w) for a, (_, w) in zip(got, want)):
+                break
+            time.sleep(0.1)
+        assert all(near(a, w) for a, (_, w) in zip(got, want)), f'{[hex(a) for a in got]}, not {[hex(w) for _, w in want]}'
+        assert requested('/nest/d3.html'), 'the third level was not fetched'
+        assert not requested('/nest/d4.html'), 'a fourth level was fetched'
+    finally:
+        g.close()
+
+SITE['/frameloop.html'] = STYLE + frame("src=/nest/loop.html")
+
+def case_frame_loop(base):
+    """A document that frames itself four times: the page is drawn once its frames are in,
+    and at most MAX_FRAMES (16) of them were asked for: 1, then 4, then 11 of the 16 on the
+    third level."""
+    Handler.log.clear()
+    g = Gui(base + '/frameloop.html', ['--no-js'])
+    try:
+        c = g.connect()
+        drawn = False
+        for _ in range(150):
+            c.request(False)
+            c.message()
+            if near(at(c, 100, BAR + 25), GREEN):
+                drawn = True
+                break
+            time.sleep(0.1)
+        assert drawn, 'the frames never came: the loop did not end'
+        n = len(requested('/nest/loop.html'))
+        assert n <= 16, f'{n} frames fetched, past MAX_FRAMES'
+        assert n > 5, f'only {n} frames fetched: the third level was not'
+    finally:
+        g.close()
+
+# Fifteen srcdoc frames and a holder 25 px tall: the holder is the sixteenth frame drawn, so the
+# leaf in it would be the seventeenth.
+SITE['/framebudget2.html'] = (STYLE + inner("srcdoc=\"<body style='margin:0; background:#0000ff'>\"", 200, 25) * 15
+    + inner('src=/nest/a.html', 200, 25))
+
+def case_frame_budget_nested(base):
+    """MAX_FRAMES counts the frames in frames with the page's: with sixteen frames on the page,
+    the last one's own frame isn't drawn (its leaf was fetched; only drawing refuses it), while
+    that last frame is."""
+    g = Gui(base + '/framebudget2.html', ['--no-js'])
+    try:
+        c = g.connect()
+        y = BAR + 15 * 25 + 12
+        want = [((100, BAR + 14 * 25 + 12), BLUE), ((150, y), RED), ((50, y), RED)]
+        got = []
+        for _ in range(100):
+            c.request(False)
+            c.message()
+            got = [at(c, x, yy) for (x, yy), _ in want]
+            if all(near(a, w) for a, (_, w) in zip(got, want)):
+                break
+            time.sleep(0.1)
+        assert near(got[0], BLUE), f'the fifteenth srcdoc frame: #{got[0]:06x}'
+        assert near(got[1], RED), f'the sixteenth frame: #{got[1]:06x}, not red'
+        assert near(got[2], RED), f'the frame in the sixteenth: #{got[2]:06x}, not red (past MAX_FRAMES)'
+    finally:
+        g.close()
+
+# Planted bugs each assertion above catches:
+# case_nested_frames
+#   'src in src' x 50 green:
+#   - draw doesn't call frames for its own document (or calls it with depth 0): red;
+#   - frames gives draw the wrong `within` (e.g. `within` instead of within + [node]), or
+#     is_at compares only `node`/only the length: source_of finds no Page, red;
+#   - fetch_frames doesn't descend (no `descend`, or page_of drops `inner`): leaf never fetched;
+#   - page_of builds the Page with `path: vec![n]` (the last node only): not found at [a, n].
+#   'srcdoc in src' x 50 blue: draw recursing only for fetched frames (source_of's srcdoc
+#     branch skipped below the page).
+#   'src in srcdoc' x 50 green: sources_in still skipping `srcdoc` frames (the old
+#     `attribute(n, b"srcdoc").is_some() → continue`), or recursing with `within` not extended by
+#     the srcdoc frame's node (path [m] instead of [n, m]: the page's frame lookup would find it).
+#   any x 150 not red (white): the parent not drawn, e.g. a page-level lookup (source_of with
+#     `&[]`) that no longer matches path.len() == 1 Pages, or draw returning None when its frames
+#     fail.
+#   frame-src 'none' (x 50 red, unseen.html not requested): sources_in called after
+#     page_of restores the page's policy (or before adopting the frame's), so the page's policy
+#     (none: everything allowed) decides.
+#   frame-ancestors 'self' under another origin (red): may_frame_in checking only the last
+#     ancestor (the old may_frame(got, parent)), or `ruled` returning true on the first pass.
+#   SAMEORIGIN under another origin (red; sameorigin.html requested, so it is refused, not
+#     skipped): the X-Frame-Options branch comparing only the parent's origin.
+#   the two controls (green): may_frame_in refusing every cross-origin chain, putting the framed
+#     document's own URL among the ancestors wrongly, or comparing 'self' with the parent's
+#     origin instead of the framed document's.
+# case_frame_depth
+#   x 125 blue: draw not recursing at all (red). x 75 green: only two levels (MAX_DEPTH 2, or
+#   frames(depth - 2)): blue. x 25 green: a fourth level drawn (`depth > 0` in draw, MAX_DEPTH 4):
+#   yellow. d4 not requested: descend/sources_in one level too deep (depth computed from
+#   path.len() off by one, or `depth > 0` in page_of/sources_in). d3 requested: one level short.
+# case_frame_loop
+#   drawn at all: descend looping until a level is empty, with no MAX_DEPTH bound and no shared
+#   count (never ends). n <= 16: the count of fetches kept per level or per document instead of
+#   across descend (1 + 4 + 16 = 21), or sources_in's cap not applied. n > 5: the third level
+#   not fetched (page_of passing depth - 1 twice, or `depth > 2`).
+# case_frame_budget_nested
+#   the leaf not drawn (x 50 red): `left` not shared (a fresh MAX_FRAMES for each document's
+#   frames, or the old `out.len() >= MAX_FRAMES` per document): green. The sixteenth frame drawn
+#   (x 150 red): a frame taking its turn after its own frames (leaf takes the last slot, the
+#   holder none: white), or a failed draw not giving its turn back earlier on the page.
 
 YELLOW = 0xffff00
 
