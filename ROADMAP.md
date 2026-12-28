@@ -96,8 +96,8 @@ site match Chromium on 99.7% or more of the picture, and so do Wikipedia's first
 WHATWG spec matches on 99%. Further down the pages, and on sites not in the suite, missing CSS
 shows (the README's site table lists what the suite's sites miss):
 
-- background images (rounded corners, linear gradients and shadows are done);
-- `:hover` and `:focus` (generated content is done);
+- `:hover`, `:focus` and `:checked` (they never match yet; generated content and background
+  images are done);
 - opacity on inline elements, scaling and rotation, and masks over more than a background
   color;
 - shaping for Indic conjuncts (`@font-face` with WOFF2, WOFF, TrueType and OpenType is
@@ -119,12 +119,13 @@ scripts are fine; frameworks start in under half a second on small pages; heavy 
 are unusable. A busy script gets a slice of fuel (about six seconds) each time something
 happens.
 
-**Pages load while the window waits.** The loader fetches the page and its resources one at a
-time (over kept connections, compressed, through a cache in memory), in the background, but
-nothing shows until all of it is in.
+**Pages don't stream.** The loader fetches a page's resources six at a time (over kept
+connections, compressed, through a cache), in the background, and shows the page as parsed once
+its HTML and style sheets are in; the HTML itself isn't drawn as it arrives.
 
-**The window is basic.** It is a fixed-size VNC framebuffer, with one tab and no zoom, find,
-text selection, copying out, bookmarks or downloads. The installers aren't signed.
+**The window is plain.** It has tabs, zoom, find, text selection and copying, bookmarks and
+downloads, in an X11 window on Linux or a viewer elsewhere; the macOS app's window doesn't
+resize, and the installers aren't signed.
 
 **Scripts are partly confined.** CORS works only in part (no scripts' own request headers, no
 preflight cache), and the History API's entries
