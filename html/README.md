@@ -8,6 +8,17 @@ element (`<title>`, `<script>`, `<textarea>`, …) asks for it.
 or loop forever, on any input. That is not a proof that the tree matches the spec. For that, see
 the tests below.
 
+**Proved: no document holds more than `MAX_NODES` (2²², 4,194,304) nodes.** `Dom`'s nodes are
+private, and only `new`, `try_add` and `copy` add any, each proved to stay within the cap
+(`try_add` refuses at it; `copy`'s loop keeps it). This holds for every document, whoever builds
+it: the parser, page scripts (`jsdom`, whose old checks before each call now come from here, and
+whose fragment parsing and cloning were not capped before), generated content and the XML parser.
+When the cap is reached, the parser ignores the rest of the input, and a step that couldn't make
+its node (an element, a clone for the adoption agency or reconstruction) does nothing.
+`tests/run_tree_tests.py` checks it on 4.3 million `<br>`: 4,194,299 are kept, after the
+document, doctype, `html`, `head` and `body`. Three planted bugs (the cap off by one, no cap in
+`try_add`, `copy` unguarded) are refused by the prover.
+
 ## Conformance
 
 html5lib-tests' tree-construction suite, from commit `9329e64` (2026-06-22). After that commit the

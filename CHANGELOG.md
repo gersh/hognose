@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **A document's size is capped, and proved.** No document holds more than 4,194,304 nodes,
+  whether the parser, a script, cloning or `innerHTML` makes them; past that the parser leaves
+  the rest of the page out. Before, only nodes a script made one at a time were capped.
 - **Content Security Policy for `style` and event handler attributes.** A page whose policy
   doesn't allow inline styles (`style-src-attr`, else `style-src`, else `default-src`) no
   longer has its `style` attributes applied, from markup or `setAttribute`; a script's changes

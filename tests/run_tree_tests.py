@@ -96,6 +96,24 @@ def main():
     if args.results:
         with open(args.results, "w") as f:
             f.write(table + "\n")
+    if not node_cap(args.binary):
+        sys.exit(1)
+
+
+MAX_NODES = 1 << 22
+
+
+def node_cap(binary):
+    """A document holds at most MAX_NODES nodes (html::MAX_NODES): past it, the rest of the input is
+    left out. 4.3 million <br> after the document, doctype, html, head and body: MAX_NODES - 5 are
+    kept, and the closing paragraph isn't."""
+    data = b"<!doctype html><body>" + b"<br>" * 4300000 + b"<p>the end"
+    p = subprocess.run([binary], input=data, capture_output=True, timeout=120)
+    got = p.stdout.decode("utf-8", "surrogateescape")
+    brs = got.count("<br>")
+    ok = p.returncode == 0 and brs == MAX_NODES - 5 and "the end" not in got
+    print("node cap: %s (%d <br> kept, of 4300000)" % ("ok" if ok else "FAIL", brs))
+    return ok
 
 
 if __name__ == "__main__":
