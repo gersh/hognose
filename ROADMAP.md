@@ -138,8 +138,9 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   `url()` images with their repeat, position and size, 99.9%; the site scores didn't move;
   `text-shadow`, blurred as Skia blurs, several and inherited, 100% of the hand page;
   `conic-gradient` and its repeating form, angles by CORDIC, 100% of the hand page.)
-- Text overflow: `text-overflow` with a string, and the ellipsis on right-to-left lines.
-  (Done: `text-overflow: ellipsis`, 100% of the hand page's pixels.)
+- Text overflow: a right-to-left word cut inside itself. (Done: `text-overflow: ellipsis`,
+  100% of the hand page's pixels; a string, and right-to-left lines, which now overflow past
+  the left as Chromium's do, 100%.)
 - Borders and outlines: dashed, dotted and double sides on rounded boxes (drawn solid),
   outlines that follow rounded corners. (Done: `double` sides, Chromium's stripes, 100% of the
   hand page's pixels; `dashed` and `dotted` sides with Chromium's

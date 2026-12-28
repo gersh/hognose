@@ -1,6 +1,9 @@
-//! `text-overflow: ellipsis` (CSS Overflow 3 §3.1): in a box that clips its overflow, a line
-//! that runs past the content box's right edge is cut where its text and a "…" fit, and the
-//! "…" drawn after it; what follows on the line isn't drawn.
+//! `text-overflow` (CSS Overflow 3 §3.1): in a box that clips its overflow, a line that runs
+//! past the content box's end edge is cut where its text and the mark fit, at a character
+//! boundary, and the mark drawn after it; what follows on the line isn't drawn. The mark is "…"
+//! for `ellipsis`, or the string given. A line keeps at least its first character. On a
+//! right-to-left line the cut is at the left edge, the text's end kept, and a mark with no
+//! letters is drawn backwards with its brackets mirrored, as Chromium draws it.
 
 use crate::block::{add, clamp, sub};
 use crate::text::{Advances, width};
@@ -56,13 +59,193 @@ pub fn fitting(d: &Doc, adv: &mut Advances, face: usize, size: i64, text: &[u8],
     }
 }
 
-/// How a word piece is drawn on a cut line, its right `limit` given: whole (None), or cut to
-/// the text returned with the ellipsis after it (and nothing more on the line drawn after it).
-pub fn cut(d: &Doc, adv: &mut Advances, f: &Frag, limit: i64) -> Option<Vec<u8>> {
-    let mark = width(d.fonts, adv, f.face, f.size, &MARK);
-    let room = sub(sub(limit, mark), f.x);
-    if add(f.x, clamp(f.width)) <= sub(limit, mark) {
-        return None;
+/// How a block's lines are cut: on the lines at `lines` (their baselines), with the `mark`.
+/// A left-to-right block cuts at its right `edge`; a right-to-left one at its left `edge`, where
+/// `cross` holds each cut line's baseline and the `x` of the piece cut there (those left of it
+/// aren't drawn, those right of it are).
+#[derive(Drop)]
+pub struct Plan {
+    pub lines: Vec<i64>,
+    pub rtl: bool,
+    edge: i64,
+    /// Where the lines start (from the same edge as the pieces' `x`).
+    start: i64,
+    mark: Vec<u8>,
+    cross: Vec<(i64, i64)>,
+}
+
+/// What a piece of a cut line is drawn as.
+#[derive(Drop)]
+pub enum Act {
+    Draw,
+    Skip,
+    /// The text kept, how far right of the piece it is drawn, and how far right the mark is.
+    Cut(Vec<u8>, i64, i64),
+}
+
+/// The mark `text-overflow` gives (`visual::Flow::mark`), as a line of direction `rtl` draws
+/// it: a right-to-left mark with no letters in it reads backwards, its brackets mirrored.
+pub fn mark_of(d: &Doc, mark: u32, rtl: bool) -> Vec<u8> {
+    let text = if mark == 0 {
+        MARK.to_vec()
+    } else {
+        match d.grids.urls.get((mark - 1) as usize) {
+            Some(t) => t.clone(),
+            None => MARK.to_vec(),
+        }
+    };
+    if !rtl || text.iter().any(|&b| b.is_ascii_alphanumeric() || b >= 0x80) {
+        return text;
     }
-    Some(fitting(d, adv, f.face, f.size, f.text.as_slice(), room))
+    let mut out: Vec<u8> = Vec::new();
+    for k in 0..text.len() {
+        let b = text.get(text.len() - 1 - k).copied().unwrap_or(b' ');
+        out.push(mirrored(b));
+    }
+    out
+}
+
+/// An ASCII bracket's mirror image (Unicode's Bidi_Mirroring_Glyph), else the byte.
+fn mirrored(b: u8) -> u8 {
+    match b {
+        b'(' => b')',
+        b')' => b'(',
+        b'[' => b']',
+        b']' => b'[',
+        b'{' => b'}',
+        b'}' => b'{',
+        b'<' => b'>',
+        b'>' => b'<',
+        _ => b,
+    }
+}
+
+/// The plan for a block whose content box runs from `left` to `right` (from its border box's
+/// left edge), with `mark` and direction `rtl`, its lines' pieces `frags`.
+pub fn plan(d: &Doc, adv: &mut Advances, frags: &[Frag], mark: u32, rtl: bool, left: i64, right: i64) -> Plan {
+    let text = mark_of(d, mark, rtl);
+    if !rtl {
+        return Plan { lines: overflowing(frags, right), rtl, edge: right, start: left, mark: text, cross: Vec::new() };
+    }
+    let mut lines: Vec<i64> = Vec::new();
+    for f in frags {
+        if f.shown && f.kind == FragKind::Word && f.x < left && !lines.contains(&f.baseline) {
+            lines.push(f.baseline);
+        }
+    }
+    // On each cut line, the rightmost piece that starts left of where the mark ends is cut.
+    let mut cross: Vec<(i64, i64)> = Vec::new();
+    for f in frags {
+        let piece = f.kind == FragKind::Word || f.kind == FragKind::Space;
+        if !f.shown || !piece || !lines.contains(&f.baseline) {
+            continue;
+        }
+        let ends = add(left, width(d.fonts, adv, f.face, f.size, text.as_slice()));
+        if f.x >= ends {
+            continue;
+        }
+        let mut found = false;
+        for c in cross.iter_mut() {
+            if c.0 == f.baseline {
+                found = true;
+                if f.x > c.1 {
+                    c.1 = f.x;
+                }
+            }
+        }
+        if !found {
+            cross.push((f.baseline, f.x));
+        }
+    }
+    Plan { lines, rtl, edge: left, start: right, mark: text, cross }
+}
+
+/// The mark the plan draws.
+pub fn mark(p: &Plan) -> Vec<u8> {
+    p.mark.clone()
+}
+
+/// The longest end of `text` (whole characters) at most `room` wide in face `face` at `size`.
+fn fitting_end(d: &Doc, adv: &mut Advances, face: usize, size: i64, text: &[u8], room: i64) -> Vec<u8> {
+    let mut best: usize = text.len();
+    for i in 0..text.len() {
+        let k = text.len() - 1 - i;
+        let boundary = match text.get(k) {
+            Some(&b) => starts(b),
+            None => false,
+        };
+        if boundary {
+            let Some(part) = text.get(k..) else {
+                break
+            };
+            if width(d.fonts, adv, face, size, part) > room {
+                break;
+            }
+            best = k;
+        }
+    }
+    match text.get(best..) {
+        Some(p) => p.to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// What piece `f` (a word or a space) of a line is drawn as under plan `p`.
+pub fn act(d: &Doc, adv: &mut Advances, p: &Plan, f: &Frag) -> Act {
+    if !p.lines.contains(&f.baseline) {
+        return Act::Draw;
+    }
+    let mw = width(d.fonts, adv, f.face, f.size, p.mark.as_slice());
+    if !p.rtl {
+        if f.kind != FragKind::Word {
+            return Act::Draw;
+        }
+        let room = sub(sub(p.edge, mw), f.x);
+        if add(f.x, clamp(f.width)) <= sub(p.edge, mw) {
+            return Act::Draw;
+        }
+        let mut text = fitting(d, adv, f.face, f.size, f.text.as_slice(), room);
+        if text.len() == 0 && f.x <= p.start {
+            // A line keeps at least its first character (CSS Overflow 3 §3.1).
+            text = first_char(f.text.as_slice());
+        }
+        let w = width(d.fonts, adv, f.face, f.size, text.as_slice());
+        return Act::Cut(text, 0, w);
+    }
+    let mut cx: Option<i64> = None;
+    for c in p.cross.as_slice() {
+        if c.0 == f.baseline {
+            cx = Some(c.1);
+        }
+    }
+    let Some(cx) = cx else {
+        return Act::Draw
+    };
+    if f.x < cx {
+        return Act::Skip;
+    }
+    if f.x > cx {
+        return Act::Draw;
+    }
+    let end = add(f.x, clamp(f.width));
+    let room = sub(end, add(p.edge, mw));
+    // A space cut keeps nothing (its text is empty): the mark is drawn against what follows.
+    let text = fitting_end(d, adv, f.face, f.size, f.text.as_slice(), room);
+    let dx = sub(clamp(f.width), width(d.fonts, adv, f.face, f.size, text.as_slice()));
+    Act::Cut(text, dx, sub(dx, mw))
+}
+
+/// The first character of `text`.
+fn first_char(text: &[u8]) -> Vec<u8> {
+    let mut n: usize = 1;
+    for k in 1..text.len() {
+        match text.get(k) {
+            Some(&b) if !starts(b) && n == k => n = k + 1,
+            _ => {}
+        }
+    }
+    match text.get(0..n.min(text.len())) {
+        Some(p) => p.to_vec(),
+        None => Vec::new(),
+    }
 }

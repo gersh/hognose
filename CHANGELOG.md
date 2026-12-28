@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`text-overflow` with a string, and on right-to-left lines**: `text-overflow: " [more]"`
+  marks the cut with the string, and a line keeps at least its first character. A
+  right-to-left line too long for its box now starts at the right and overflows past the left,
+  as Chromium lays it out (it used to start at the left), and its ellipsis is at the left,
+  with marks like `<<` mirrored. `text-overflow-string.html`: every box within 1 px, 100% of
+  pixels.
 - **Faster everything, JavaScript most**: every binary is built with Rattle's O3 preset,
   whose backend theorem is the default preset's, so nothing proved changes. The WebAssembly
   interpreter, with its i32 operations inlined and whole-word memory access, takes 1.8 ns per

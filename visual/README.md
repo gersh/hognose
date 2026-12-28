@@ -40,7 +40,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   SVG elements' presentation attributes `font-size`, `font-family`, `letter-spacing`,
   `word-spacing` and `text-anchor` (and in `css`, `font-weight` and `font-style`) are author
   declarations below every rule, as SVG 2 §6.6 has them; a bare number is in pixels.
-  `text-overflow` (`clip` or `ellipsis`) among the flow properties.
+  `text-overflow` (`clip`, `ellipsis` or a string, the string kept in `Grids::urls` and
+  numbered in `Flow::mark`) among the flow properties.
   And `outline` (`outline.rt`): its width, style and color in any order, and `outline-offset`.
   And `text-decoration` (`textline.rt`): `text-decoration-line`, `-style`, `-color` and
   `-thickness`, the shorthand with its parts in any order, and the inherited
