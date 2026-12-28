@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Faster everything, JavaScript most**: every binary is built with Rattle's O3 preset,
+  whose backend theorem is the default preset's, so nothing proved changes. The WebAssembly
+  interpreter takes 2.1 ns per instruction, not 3.4: QuickJS runs 1.5–1.8× faster (JSON round
+  trip 2.6 s → 1.75 s, `fib(25)` 0.90 s → 0.54 s), the page tests 1.6× (10.6 s → 6.6 s), and
+  and the full test suites take 16 minutes, not 17–20.
 - **SVG text**: `<text>` and `<tspan>` are drawn, as glyph outlines filled and stroked like
   any shape, with `text-anchor`, `x`/`y`/`dx`/`dy`, per-`<tspan>` fonts and paint, white space
   collapsed, under any transform or `viewBox`; they used to draw nothing. Their boxes and hit

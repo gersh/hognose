@@ -71,13 +71,14 @@ and so does each WASI call.
 
   | script | Wasm instructions | jsrun | native | |
   |---|---|---|---|---|
-  | start up, run nothing | 2.8 M | 0.048 s | 0.002 s | 24× |
-  | 2,000 element-like objects, filtered, joined as HTML | 49 M | 0.29 s | 0.004 s | 72× |
-  | regex replace over 40 KB | 63 M | 0.30 s | 0.004 s | 75× |
-  | JSON round trip of 5,000 records | 429 M | 2.5 s | 0.020 s | 125× |
-  | `fib(25)`, recursive | 210 M | 0.85 s | 0.008 s | 105× |
+  | start up, run nothing | 2.8 M | 0.031 s | 0.002 s | 19× |
+  | 2,000 element-like objects, filtered, joined as HTML | 49 M | 0.19 s | 0.004 s | 52× |
+  | regex replace over 40 KB | 63 M | 0.21 s | 0.004 s | 55× |
+  | JSON round trip of 5,000 records | 429 M | 1.75 s | 0.020 s | 89× |
+  | `fib(25)`, recursive | 210 M | 0.54 s | 0.007 s | 74× |
 
-  That is with the tuning in `wasm/README.md` (fused instructions, dispatch by class), which made
-  these 1.05–1.33× faster; before it, 5.9–6.5 ns per WebAssembly instruction. The native times are
+  That is with the tuning in `wasm/README.md`: Rattle's O3 preset, which made these 1.5–1.8×
+  faster (JSON 2.6 s, `fib` 0.90 s before it), and fused instructions and dispatch by class,
+  1.05–1.33× before that, when it was 5.9–6.5 ns per WebAssembly instruction. The native times are
   small enough that the ratios are rough, and the machine's timings vary by 10–20% from run to
   run.

@@ -147,7 +147,7 @@ semantic bug for the tests to catch, not a safety one.
   `wasm-tools smith` (2.0 without SIMD, every item exported, loops bounded, NaNs canonicalized),
   runs them on both, calls each exported function and reads each exported global after every
   call. In 7,500 modules (seeds 1–5, 1,500 each), 7,483 ran the same on both, none differed, and 17 asked for memory past the 1 GiB cap. A planted semantic bug (`memory.copy` copying the wrong way round over overlapping regions) failed 34 spec checks but no fuzz cases, so, as for validation, the spec tests are the sharper check.
-- **Speed.** `wasm/bench.py` runs the W0 spike's two benchmarks. Built with `-c opt`, it takes 5.2–6.3 ns per instruction; the spike, which had only i32 and a few instructions, took 4.9–5.1 ns on the same machine.
+- **Speed.** `wasm/bench.py` runs the W0 spike's two benchmarks. Built with `-c opt`, and since R3 with Rattle's O3 preset (Tuning, below), it takes 2.1–2.2 ns per instruction; at the dev preset it took 3.2–3.5 ns, and before the tuning 5.2–6.3 ns.
 
 ### Tuning
 
@@ -167,3 +167,17 @@ Against the code before, on CPU time (best of five, interleaved): `fib(25)` 1.33
 enough to keep its state in registers, gained nothing and was taken out: the backend keeps the
 code pointer, its length and the frame in memory even there. Getting much further needs fewer
 values per instruction (a register-based code) or compiled code; the roadmap has both.
+
+- **Rattle's O3 preset.** Every binary is built with `o3 = True`. Rattle's dev preset, the
+  default, keeps most of a big loop's values in memory: in `go` only the stack pointer, the
+  fuel and the stack had registers, and each instruction cost about 45 machine instructions
+  before its own work. O3 optimizes in rounds and places spills by need. Rattle's backend
+  theorem holds for O3 as for dev (`specs/Build.antt` in Rattle), so nothing proved changes
+  and no assumption is added. It made the interpreter 1.6× faster (3.4 → 2.1 ns per
+  instruction), QuickJS 1.5–1.8×, and the page tests 1.6× (10.6 s → 6.6 s); the full test
+  suites took 16 minutes, where they had taken 17–20.
+- **Tried and set aside: a lazy operand stack.** The compiler kept `local.get` and
+  `i32.const` pending and compiled an i32 operation on them as one instruction on frame
+  slots, writing straight into a local when `local.set` or `local.tee` followed. QuickJS ran
+  6% fewer instructions, but each was heavier: at O3, `fib(25)` was 6% faster and the rest
+  within 3% either way, which was not worth the code.

@@ -119,7 +119,8 @@ engine file beside it. Even so, it is only data to the interpreter, which checks
 in a snapshot as it does in any engine.
 
 It makes an empty page 7× faster to start (0.29 s → 0.04 s), and the page tests 1.5× faster
-(6.4 s → 4.4 s; 7.5 s before the interpreter's tuning, so 1.7× in all).
+(6.4 s → 4.4 s; 7.5 s before the interpreter's tuning, so 1.7× in all). The tests have grown
+since; building with Rattle's O3 preset took them from 10.6 s to 6.6 s.
 `tests/run_page_tests.py` runs three pages both ways and compares what they print. It also
 checks that a snapshot cut short, one with a byte more, one with a memory piece past the
 memory's end, and one of another engine are refused. And it checks that an engine that asks
