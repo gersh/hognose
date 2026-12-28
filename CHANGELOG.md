@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **SVG text placed character by character**: lists of `x`, `y`, `dx`, `dy` and `rotate` on
+  `<text>` and `<tspan>`, as SVG 2 lays them out (only the first `x` and `y` were read, and
+  `rotate` was ignored). `svg-text-positions.html`: every box within 1 px, 100.0% of pixels.
 - **Dashed and dotted borders on rounded boxes**: drawn as dashes that run round the corners,
   as Chromium draws them (they were drawn solid). Dashed and dotted outlines around rounded
   corners follow them too (they were square), and so do rounded borders whose sides differ
