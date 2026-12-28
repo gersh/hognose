@@ -167,7 +167,8 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   skin tones, flags and sequences joined by U+200D, 99.7% of both hand pages' pixels. Fallback to
   FreeSans and FreeSerif, Arabic joining, and marks on ligatures (`GPOS` mark-to-ligature), are done; `text-decoration` lines in the color
   of the element that sets them, its styles, thickness and `text-underline-offset`, 99.8% of
-  the hand page's pixels, which took JSR from 98.3% to 100% of tiles.)
+  the hand page's pixels. JSR's tile score, once put down to this, moves between 98.3% and
+  100% with its logo's animation.)
 - Multi-column layout: content split into balanced columns. (Done: a multicol container is a
   new formatting context, which keeps its last child's margin inside it; Wikipedia's article
   went from 54.9% to 96.3% of boxes, as everything after its reference list had moved 7 px.)
@@ -191,7 +192,9 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   the text cascade's properties; their SVG logos brought `<style>` inside SVG and masks.)
 
 **Done when** Wikipedia and the WHATWG spec reach 95% of tiles, and ten more popular sites are
-in the suite with their baselines.
+in the suite with their baselines. (Reached: Wikipedia's article 99.8% and main page 99.6%,
+the WHATWG spec 99.9%, and ten more sites in the suite. The items above stay open as the
+breadth still to cover.)
 
 ### R2. Pages load quickly, without freezing the window
 
