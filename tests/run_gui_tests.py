@@ -200,11 +200,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             color = {'ok.html': '#0000ff', 'same.html': '#00aa00', 'slow.html': '#00aa00'}.get(name, '#ff0000')
             body = f"<body style='margin:0;background:{color}'>".encode()
             # Frames with a style sheet and with an image of their own (green).
+            backdrop = b"<style>body { margin: 0; background: url(/square.png) 0 0 / 100% 100% }</style><body>"
             picture = b"<body style='margin:0'><img src=/square.png style='display:block; width:200px; height:50px'>"
             body = {'styled.html': b"<link rel=stylesheet href=sheet.css><body style='margin:0'>",
                     'picture.html': picture, 'noimages.html': picture,
-                    # One 4096 × 4096 image five times: 320 MiB of pixels to copy, past the budget.
-                    'many.html': b"<body style='margin:0; display:flex'>" + b"<img src=/huge.png style='width:40px; height:50px'>" * 5,
+                    'backdrop.html': backdrop, 'nobackdrop.html': backdrop,
+                    # One 4096 × 4096 image five times and as the background: 384 MiB of pixels
+                    # to copy, past the budget.
+                    'many.html': b"<style>body { margin: 0; display: flex; background: url(/huge.png) }</style><body>"
+                        + b"<img src=/huge.png style='width:30px; height:50px'>" * 5,
                     }.get(name, body)
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
@@ -212,7 +216,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header('X-Frame-Options', 'DENY')
             if name == 'same.html':
                 self.send_header('X-Frame-Options', 'SAMEORIGIN')
-            if name == 'noimages.html':
+            if name in ('noimages.html', 'nobackdrop.html'):
                 # Its own policy, not the page's, decides its images.
                 self.send_header('Content-Security-Policy', "img-src 'none'")
             if name == 'none.html':
@@ -1439,19 +1443,21 @@ def case_slow_frame(base):
             g.close()
 
 SITE['/frameparts.html'] = (STYLE + frame("src=/framed/styled.html") + frame("src=/framed/picture.html")
-    + frame("src=/framed/noimages.html") + "<div id=late></div>"
+    + frame("src=/framed/noimages.html") + frame("src=/framed/backdrop.html")
+    + frame("src=/framed/nobackdrop.html") + "<div id=late></div>"
     + "<script>setTimeout(() => { const i = document.createElement('img'); i.src = '/thin.png';"
     + " i.style = 'display:block; width:200px; height:50px'; late.append(i); }, 1500)</script>")
 
 def case_frame_parts(base):
-    """A frame's own style sheet and image are drawn; an image its own policy refuses isn't,
+    """A frame's own style sheet, image and background image are drawn; an image or background
+    its own policy refuses isn't,
     and that policy doesn't become the page's: an image the page's script adds afterwards
     shows."""
     for args in (['--no-js'], ['--engine', ENGINE]):
         g = Gui(base + '/frameparts.html', args)
         try:
             c = g.connect()
-            want = [BLUE, GREEN, WHITE] + ([] if args == ['--no-js'] else [GREEN])
+            want = [BLUE, GREEN, WHITE, GREEN, WHITE] + ([] if args == ['--no-js'] else [GREEN])
             got = []
             for _ in range(100):
                 c.request(False)
@@ -1468,16 +1474,17 @@ SITE['/framebudget.html'] = STYLE + frame("src=/framed/many.html")
 
 def case_frame_budget(base):
     """Frames' images are bounded together, as a page's are: one 4096 × 4096 image used five
-    times is 320 MiB of pixels, so the first four show and the fifth doesn't."""
+    times and as the background is 384 MiB of pixels, so the first four show, and neither the
+    fifth nor the background does."""
     g = Gui(base + '/framebudget.html', ['--no-js'])
     try:
         c = g.connect()
-        want = [GREEN] * 4 + [WHITE]
+        want = [GREEN] * 4 + [WHITE, WHITE]
         got = []
         for _ in range(150):
             c.request(False)
             c.message()
-            got = [at(c, 20 + 40 * k, BAR + 25) for k in range(5)]
+            got = [at(c, 15 + 30 * k, BAR + 25) for k in range(5)] + [at(c, 180, BAR + 25)]
             if all(near(x, w) for x, w in zip(got, want)):
                 break
             time.sleep(0.1)

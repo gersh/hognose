@@ -180,9 +180,10 @@ the copies. 50 cases, all passing (the vncdotool one is skipped without `--vncdo
   refuses the page by `X-Frame-Options: DENY`, by `frame-ancestors 'none'`, by `SAMEORIGIN`
   from another origin, or by `frame-ancestors 'self'` from another origin (which wins over its
   `X-Frame-Options`);
-- a frame's own style sheet and image drawn, and an image its own `img-src 'none'` refuses not
-  drawn, without that policy becoming the page's (an image a script adds afterwards shows);
-  frames' images bounded together (one 4096 × 4096 image five times: four drawn);
+- a frame's own style sheet, image and background image drawn, and an image and a background
+  its own `img-src 'none'` refuses not drawn, without that policy becoming the page's (an image a script adds afterwards shows);
+  frames' images bounded together (one 4096 × 4096 image five times and as a background: four
+  drawn);
 - a frame whose document takes 2.5 s: the page shows first, as its scripts leave it or without
   scripts, and the frame's document comes after it, with the pictures;
 - with `--vncdo PATH`, [vncdotool](https://github.com/sibson/vncdotool), an independent client,

@@ -121,7 +121,7 @@ pub fn fetch_frames(sources: &[(usize, Url)], page: &Url, f: &mut Fetcher) -> Ve
 fn page_of(n: usize, html: Vec<u8>, got: &Fetched, f: &mut Fetcher, store: &mut Pictures, bytes: &mut usize) -> Page {
     let dom = html::parse(html.as_slice()).dom;
     let Some(root) = boxes::frame::root_of(&dom) else {
-        return Page { node: n, html, sheets: Vec::new(), pictures: Vec::new(), bitmaps: Vec::new() }
+        return Page { node: n, html, sheets: Vec::new(), pictures: Vec::new(), bitmaps: Vec::new(), backgrounds: Vec::new() }
     };
     let saved = (f.page.clone(), f.csp_header.clone(), f.policy.clone());
     policy::adopt(f, &got.url, got.csp.as_slice());
@@ -137,6 +137,10 @@ fn page_of(n: usize, html: Vec<u8>, got: &Fetched, f: &mut Fetcher, store: &mut 
         }
     }
     fetch_pictures(sources.as_slice(), &base, f, store);
+    // Its background images, as its styles name them at a frame's usual size (300 × 150).
+    let backdrops = background_sources(&dom, root, sheets.as_slice(), &base, f);
+    let fetch: Vec<(usize, Vec<u8>)> = backdrops.iter().enumerate().map(|(k, b)| (k, b.1.clone())).collect();
+    fetch_pictures(fetch.as_slice(), &base, f, store);
     f.page = saved.0;
     f.csp_header = saved.1;
     f.policy = saved.2;
@@ -153,5 +157,47 @@ fn page_of(n: usize, html: Vec<u8>, got: &Fetched, f: &mut Fetcher, store: &mut 
         pictures.push(Picture { node, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized });
         bitmaps.push(Bitmap { node, width: im.width, height: im.height, rgba: im.rgba.clone() });
     }
-    Page { node: n, html, sheets, pictures, bitmaps }
+    let mut backgrounds: Vec<(Vec<u8>, Picture, Bitmap)> = Vec::new();
+    for (written, url) in backdrops {
+        let Some(k) = store.index(url.as_slice()) else {
+            continue
+        };
+        let Some(im) = store.pictures().get(k) else {
+            continue
+        };
+        if im.width == 0 || im.height == 0 || im.rgba.len() > MAX_BYTES - (*bytes).min(MAX_BYTES) {
+            continue;
+        }
+        *bytes = bytes.saturating_add(im.rgba.len());
+        let p = Picture { node: 0, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized };
+        backgrounds.push((written, p, Bitmap { node: 0, width: im.width, height: im.height, rgba: im.rgba.clone() }));
+    }
+    Page { node: n, html, sheets, pictures, bitmaps, backgrounds }
+}
+
+/// The background images the styles of `dom` (with `sheets`) name at 300 × 150, that the
+/// policy in `f` allows: each by its URL as written, and as fetched (absolute, or a `data:` URL
+/// as it is).
+#[partial]
+#[unconfined]
+fn background_sources(dom: &Dom, root: usize, sheets: &[Vec<u8>], base: &Url, f: &Fetcher) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let screen = Some(css::media::Screen { width: 300, height: 150 });
+    let mut copy = dom.copy();
+    css::generated::generate(&mut copy, root, sheets, screen);
+    let styles = css::cascade::compute_on(&copy, root, sheets, screen);
+    let (_, grids) = visual::compute_grids(&copy, root, sheets, 300, 150, styles.as_slice());
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for u in grids.urls.iter() {
+        if u.first() == Some(&b'#') || out.iter().any(|o| o.0 == *u) {
+            continue;
+        }
+        if boxes::data_url::is_data(u.as_slice()) {
+            out.push((u.clone(), u.clone()));
+        } else if let Some(abs) = web::url::parse(u.as_slice(), Some(base)) {
+            if policy::permitted(f, csp::IMG, &abs, base) {
+                out.push((u.clone(), web::url::serialize(&abs, false)));
+            }
+        }
+    }
+    out
 }

@@ -616,9 +616,11 @@ A frame (`frame.rt`) shows its document, from `srcdoc` or what the loader fetche
 `src`, laid out at the frame's content size and drawn as its picture. Where the document draws
 nothing the frame is transparent, as Chromium's are: unless its root or body has a background
 it is drawn over black and over white, and each pixel's opacity is the difference. A frame
-from its `src` comes with its style sheets and images (`frame::Page`, which the loader fills
-under the frame document's own policy); a `srcdoc` frame has only its `<style>` elements. Its
-own frames, background images, web fonts and scripts aren't loaded. At most 16 frames a page are drawn, at
+from its `src` comes with its style sheets, images and background images (`frame::Page`,
+which the loader fills under the frame document's own policy; background images are those
+its styles name at 300 × 150, so one only a media query at the frame's own size asks for is
+missed); a `srcdoc` frame has only its `<style>` elements. Its own frames, web fonts and
+scripts aren't loaded. At most 16 frames a page are drawn, at
 most 4096 pixels a side. `tests/boxes/frames.html` matches Chromium at 99.8% of pixels.
 
 Inset, outset, groove and ridge borders are shaded as Chromium shades them: the dark side
