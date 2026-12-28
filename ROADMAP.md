@@ -129,7 +129,8 @@ a test suite, site scores, or a benchmark.
 The engine of most visible progress. For each feature: the property in `visual`, the layout or
 painting in `boxes`, a hand page checked against Chromium, a planted bug, and the site scores.
 
-- Backgrounds: more than two gradient layers. (Done: `background-clip: text`, the background
+- Backgrounds: more than one `url()` image among the layers, and more than eight gradients.
+  (Done: up to eight gradient layers, 99.8% of the hand page; `background-clip: text`, the background
   drawn through the glyphs of the box and the boxes in it, 100.0% of the hand page's pixels;
   `background-clip` and `-origin`, gradients tiled into the border area, 99.0% of the hand
   page; `radial-gradient`, repeating gradients and layers, the hand page 99.7%;

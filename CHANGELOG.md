@@ -5,6 +5,8 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Up to eight gradient layers** in one background, where only the two topmost were drawn
+  (`gradient-layers.html`, 99.8% of pixels; patterns built of stacked gradients now look right).
 - **`background-clip: text`** shows the background through the glyphs, as browsers do:
   gradient headings now look like Chromium's (`background-clip-text.html`, 100.0% of pixels).
   Before, such text was drawn in one color taken from the middle of the gradient, and text

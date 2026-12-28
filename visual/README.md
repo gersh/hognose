@@ -26,7 +26,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `ellipse`, an extent keyword or a size, `at` a position of one or two parts), or a
   `repeating-` one. Its tokens go in the grid side table
   and are read when the value is computed, with the element's `currentColor`. Of a list of
-  layers, the two topmost gradients are kept, with their layer numbers. A `url()` image (`backdrop.rt`) is numbered in the side table's list
+  layers, the eight topmost gradients are kept, with their layer numbers. A `url()` image (`backdrop.rt`) is numbered in the side table's list
   of URLs, with `background-repeat`, `background-position` (one, two or four values) and
   `background-size`, read from their longhands or the `background` shorthand (the position
   before a `/`, the size after it). `mask-image`, `-repeat`, `-position` and `-size`, their
