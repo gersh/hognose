@@ -323,9 +323,12 @@ control with the keyboard.
   drawn, bottom layer first (`paint::layered`); the image takes the other lists' entries for
   its layer. `background-clip` and `-origin` (`backdrop::area_of`): the color and images
   drawn inside the clip box, placed in the origin box; a gradient is a tile the origin box's
-  size, repeated into the rest of the clip box. Not done: `conic-gradient`, and
-  `background-clip: text` really showing the background through the glyphs (`visual` gives
-  such text one color of the gradient instead).
+  size, repeated into the rest of the clip box. `background-clip: text` (`through.rt`): the
+  background is drawn over the border box between `Item::Knock` and `Stencil`, then the glyphs
+  of the box and the boxes in it are drawn again in white as its mask, and at `Unknock` each
+  pixel is the canvas before mixed with the background by the mask (`raster`'s `knock.rt`);
+  the text itself is then drawn in its own color over it, and the border as usual
+  (`background-clip-text.html`: 100.0% of pixels).
 - SVG files as images (`svg_file.rt`), for `<img>` and `url()` when the file is not PNG, GIF or
   JPEG: parsed as an `<svg>` element and drawn with the same shapes at the file's size (its
   `width` and `height`, or one of them and the viewBox's proportions). A file with only a viewBox
@@ -497,7 +500,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,282,045 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,288,008 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -635,11 +638,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 181 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 182 hand-written pages (block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 362/362 page layouts, 11,588/11,588 elements;
+    800 and 360 px wide: 364/364 page layouts, 11,616/11,616 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

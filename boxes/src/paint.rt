@@ -64,6 +64,11 @@ pub enum Item {
     /// about `(x, y)`.
     Turn { turn: i64, x: i64, y: i64 },
     Unturn,
+    /// A background drawn through text (`through.rt`): what follows up to `Stencil` is the
+    /// background, what follows up to `Unknock` its mask, in white.
+    Knock,
+    Stencil,
+    Unknock,
 }
 
 fn body_of(d: &Doc, root: usize) -> Option<usize> {
@@ -233,7 +238,7 @@ fn layered(out: &mut Vec<Item>, v: &visual::Visual, gradients: bool, area: Shape
 
 /// A box's background and borders; for a fieldset with a legend, `legend` is how far down its
 /// border is drawn and where along its top the legend breaks it.
-fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend: Option<(i64, i64, i64)>) {
+fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend: Option<(i64, i64, i64)>, mask: Vec<Item>) {
     let mut v = visual_of(d, b.node);
     // A table's captions sit above and below its border; a fieldset's border goes through its
     // legend's middle.
@@ -283,7 +288,13 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
         let back = v.decor.back;
         let clip = crate::backdrop::area_of(outer, b.border, b.padding, back.clip);
         let origin = crate::backdrop::area_of(outer, b.border, b.padding, back.origin);
-        if back.clip != visual::backdrop::TEXT {
+        if back.clip == visual::backdrop::TEXT && !skip_background && !v.flow.masked {
+            out.push(Item::Knock);
+            crate::round::decorate(out, outer, bg, [0, 0, 0, 0], [0, 0, 0, 0]);
+            let picture = crate::backdrop::item(d, b.node, outer, (origin.x, origin.y, origin.w, origin.h));
+            clipped_layers(out, &v, image.is_some(), origin, outer, picture);
+            through(out, mask);
+        } else if back.clip != visual::backdrop::TEXT {
             crate::round::decorate(out, clip, bg, [0, 0, 0, 0], [0, 0, 0, 0]);
             let picture = if !skip_background && !v.flow.masked {
                 crate::backdrop::item(d, b.node, clip, (origin.x, origin.y, origin.w, origin.h))
@@ -307,7 +318,13 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
     if !skip_background && !v.flow.masked && !text {
         fill(out, clip.x, clip.y, clip.w, clip.h, v.background);
     }
-    if !text {
+    if text && !skip_background && !v.flow.masked {
+        out.push(Item::Knock);
+        fill(out, border_box.x, border_box.y, border_box.w, border_box.h, v.background);
+        let picture = crate::backdrop::item(d, b.node, border_box, (origin.x, origin.y, origin.w, origin.h));
+        clipped_layers(out, &v, image.is_some(), origin, border_box, picture);
+        through(out, mask);
+    } else if !text {
         let picture = if !skip_background && !v.flow.masked { crate::backdrop::item(d, b.node, clip, (origin.x, origin.y, origin.w, origin.h)) } else { None };
         clipped_layers(out, &v, image.is_some(), origin, clip, picture);
     }
@@ -347,6 +364,15 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
 }
 
 /// A span's background image over its border box `shape`, placed in its padding box.
+/// The end of a background drawn through text: its mask, `mask`.
+fn through(out: &mut Vec<Item>, mask: Vec<Item>) {
+    out.push(Item::Stencil);
+    for m in mask {
+        out.push(m);
+    }
+    out.push(Item::Unknock);
+}
+
 fn span_image(d: &Doc, out: &mut Vec<Item>, s: &crate::Span, v: &visual::Visual, shape: Shape) {
     let l = if s.first { v.border_left.width } else { 0 };
     let r = if s.last { v.border_right.width } else { 0 };
@@ -359,7 +385,7 @@ fn span_image(d: &Doc, out: &mut Vec<Item>, s: &crate::Span, v: &visual::Visual,
 
 /// What a box's inline content draws: its inline elements' backgrounds and borders, its words
 /// and their decorations, and a list item's marker.
-fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut Advances) {
+pub fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut Advances) {
     let Some(b) = get(l.boxes.as_slice(), i) else {
         return
     };
@@ -476,7 +502,7 @@ fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut 
         }
         let x = add(b.x, f.x);
         let y = add(b.y, f.baseline);
-        let argb = if f.color >> 24 == 0 { visual_of(d, f.node).decor.ink } else { f.color };
+        let argb = f.color;
         let italic = crate::slanted(d, f.node, f.face);
         match crate::ellipsis::act(d, adv, &plan, f) {
             crate::ellipsis::Act::Draw => {}
@@ -704,7 +730,9 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
                 },
                 None => None,
             };
-            decorate(d, out, b, skip, legend);
+            let v = visual_of(d, b.node);
+            let mask = if v.decor.back.clip == visual::backdrop::TEXT { crate::through::mask(d, l, i, adv) } else { Vec::new() };
+            decorate(d, out, b, skip, legend, mask);
             crate::dash::outline(out, &visual_of(d, b.node), (b.x, b.y, b.w, b.h));
         }
         if visual_of(d, b.node).flow.clips {
@@ -1255,6 +1283,8 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
     let mut fades: Vec<(u32, Vec<u32>)> = Vec::new();
     // The open turned groups: each one's turn, origin and the canvas before it.
     let mut turns: Vec<(i64, i64, i64, Vec<u32>)> = Vec::new();
+    // The open backgrounds drawn through text: the canvas before each, and with it.
+    let mut knocks: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
     for item in items {
         match item {
             Item::Clip { x, y, w, h } => {
@@ -1285,6 +1315,24 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                     turns.push((*turn, *x, sub(*y, dy), c.snapshot()));
                 } else {
                     turns.push((0, 0, 0, Vec::new()));
+                }
+            }
+            Item::Knock => {
+                knocks.push((if knocks.len() < MAX_FADES { c.snapshot() } else { Vec::new() }, Vec::new()));
+            }
+            Item::Stencil => {
+                if let Some(last) = knocks.last_mut() {
+                    if !last.0.is_empty() {
+                        last.1 = c.snapshot();
+                        c.stencil();
+                    }
+                }
+            }
+            Item::Unknock => {
+                if let Some((before, painted)) = knocks.pop() {
+                    if !painted.is_empty() {
+                        c.knock(before.as_slice(), painted.as_slice());
+                    }
                 }
             }
             Item::Unturn => {

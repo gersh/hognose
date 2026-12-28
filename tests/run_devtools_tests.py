@@ -150,7 +150,9 @@ def color(s):
         return 'transparent'
     out = '#%02x%02x%02x' % (r, g, b)
     if a < 1:
-        out += '%02x' % round(a * 255)
+        # To 8 bits, halves up as hognose and Blink round: 0.3 is 77 (Python's `round` would
+        # give 76, halves to even).
+        out += '%02x' % int(a * 255 + 0.5)
     return out
 
 

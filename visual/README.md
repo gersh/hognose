@@ -50,9 +50,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `strike` and `del`, as the `css` crate's does.
   `background-clip` (and `-webkit-`) and `background-origin`, also from the `background`
   shorthand's box keywords (one for both, or the origin then the clip). With
-  `background-clip: text`, transparent text in the element is drawn in the color halfway along
-  the gradient (`decor::ink`, a paint-time color: the computed `color` stays transparent) and
-  the box draws no background.
+  `background-clip: text` the background is kept; `boxes` draws it through the text.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (its color,
   a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
   `grid-row`, `grid-column`, `border-radius` (with `/` for elliptical corners, and

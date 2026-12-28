@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **`background-clip: text`** shows the background through the glyphs, as browsers do:
+  gradient headings now look like Chromium's (`background-clip-text.html`, 100.0% of pixels).
+  Before, such text was drawn in one color taken from the middle of the gradient, and text
+  with `color` set was drawn over nothing.
 - **SVG `<textPath>`**: text set along a path, each glyph turned to the path's direction,
   from its `startOffset`; glyphs past the path's end aren't drawn (the text used to be
   dropped). `svg-text-path.html`: every box within 1 px, 100.0% of pixels.
