@@ -10,7 +10,10 @@ new; the README has what is verified and how it is tested.
   (99.8% of pixels as Chromium on `tests/boxes/frames.html`). A frame's `src` follows the
   page's `frame-src`, and the document is shown only if its `frame-ancestors`, else its
   `X-Frame-Options`, allows the page. Frames are pictures for now: their own scripts, images
-  and frames aren't loaded, and clicks don't reach into them.
+  and frames aren't loaded, and clicks don't reach into them. A frame's document is fetched
+  after its page is shown, with the page's pictures, so a slow one doesn't hold the page back. With
+  scripts on, a same-origin frame's document is still asked for twice: by the page's scripts
+  (for `contentDocument`) and to be drawn.
 - **Inset, outset, groove and ridge borders shade as Chromium's.** Without a color they're
   drawn from #eeeeee (but a table's and a cell's), very dark colors are lightened first and
   near-white ones aren't lightened.

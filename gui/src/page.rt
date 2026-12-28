@@ -158,7 +158,8 @@ pub struct Loaded {
 #[derive(Drop)]
 pub enum Opened {
     Page(Result<Page, Vec<u8>>),
-    Pictures(loader::Pictures),
+    /// With the documents of its frames (`loader::frames`).
+    Pictures(loader::Pictures, Vec<(usize, Vec<u8>)>),
 }
 
 /// Where a load puts the page it shows before its pictures have come.
@@ -436,10 +437,11 @@ pub fn poll(b: &mut Browser) -> bool {
             let going = l.going;
             show(b, going.url, going.form, going.push, going.view, page);
         }
-        Opened::Pictures(pictures) => {
+        Opened::Pictures(pictures, frames) => {
             if !l.shown_early {
                 return false;
             }
+            b.page.frames = frames;
             // The pictures of the page shown: added, and the page laid out with them.
             let (urls, pictures) = pictures.into_parts();
             for (url, picture) in urls.into_iter().zip(pictures.into_iter()) {
@@ -547,7 +549,7 @@ fn show(b: &mut Browser, url: Url, form: Option<Form>, push: bool, view: bool, o
 #[unconfined]
 pub fn open(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool, downloads: &Option<Vec<u8>>, early: &Early) -> Opened {
     match open_page(f, engine, url, form, origin, view, downloads, early) {
-        Ok(Some(pictures)) => Opened::Pictures(pictures),
+        Ok(Some((pictures, frames))) => Opened::Pictures(pictures, frames),
         Ok(None) => Opened::Page(Err(b"the page went ahead without its pictures".to_vec())),
         Err(page) => Opened::Page(page),
     }
@@ -557,21 +559,32 @@ pub fn open(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Opt
 /// `sources`.
 #[partial]
 #[unconfined]
-fn send_ahead(page: Page, sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher, early: &Early) -> loader::Pictures {
+fn send_ahead(page: Page, sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher, early: &Early) -> (loader::Pictures, Vec<(usize, Vec<u8>)>) {
+    // The frames' URLs, found before the page goes; their documents come with the pictures.
+    let frames = match (&page.url, &page.source) {
+        (Some(u), Source::Live(d)) => loader::frames::frame_sources(jsdom::view(&d.session.page), page.root, base, u, f),
+        (Some(u), Source::Still(d)) => loader::frames::frame_sources(d, page.root, base, u, f),
+        _ => Vec::new(),
+    };
+    let url = page.url.clone();
     {
         let mut g = early.lock();
         *g = Some(page);
     }
     let mut pictures = loader::no_pictures();
     loader::fetch_pictures(sources, base, f, &mut pictures);
-    pictures
+    let documents = match &url {
+        Some(u) => loader::frames::fetch_frames(frames.as_slice(), u, f),
+        None => Vec::new(),
+    };
+    (pictures, documents)
 }
 
 /// `open`: `Err` with the page (or why there is none) when it is done, or `Ok` with the pictures
 /// of a page sent ahead.
 #[partial]
 #[unconfined]
-fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool, downloads: &Option<Vec<u8>>, early: &Early) -> Result<Option<loader::Pictures>, Result<Page, Vec<u8>>> {
+fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Option<&Form>, origin: &net::Origin, view: bool, downloads: &Option<Vec<u8>>, early: &Early) -> Result<Option<(loader::Pictures, Vec<(usize, Vec<u8>)>)>, Result<Page, Vec<u8>>> {
     let fetched = match loader::fetch(url, form, origin, f) {
         Ok(g) => g,
         Err(e) => return Err(Err(net::describe(&e))),
@@ -628,7 +641,6 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
             sheets.extend_from_slice(doc.sheets.as_slice());
             let mut page = Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new() };
             attach_fonts(&mut page, &base, f);
-            attach_frames(&mut page, &base, f);
             return Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)));
         }
     }
@@ -639,22 +651,7 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
     let sources = loader::image_sources(&parsed.dom, root, &base, loader::SEEN_PIXELS);
     let mut page = Page { source: Source::Still(parsed.dom), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new() };
     attach_fonts(&mut page, &base, f);
-    attach_frames(&mut page, &base, f);
     Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)))
-}
-
-/// Fetches the documents of `page`'s frames that have a `src` (`loader::frames`).
-#[partial]
-#[unconfined]
-fn attach_frames(page: &mut Page, base: &Url, f: &mut Fetcher) {
-    let Some(url) = &page.url else {
-        return
-    };
-    let dom = match &page.source {
-        Source::Live(d) => jsdom::view(&d.session.page),
-        Source::Still(d) => d,
-    };
-    page.frames = loader::frames::frame_pages(dom, page.root, base, url, f);
 }
 
 /// Fetches the web fonts of `page`'s style sheets (`loader::webfonts`), and if any came, gives

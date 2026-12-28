@@ -189,7 +189,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith('/framed/'):
             # A frame's document, red unless it may be shown, with the headers that say so.
             name = path[len('/framed/'):]
-            color = {'ok.html': '#0000ff', 'same.html': '#00aa00'}.get(name, '#ff0000')
+            if name == 'slow.html':
+                time.sleep(2.5)
+            color = {'ok.html': '#0000ff', 'same.html': '#00aa00', 'slow.html': '#00aa00'}.get(name, '#ff0000')
             body = f"<body style='margin:0;background:{color}'>".encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
@@ -1389,6 +1391,34 @@ def case_frames(base):
             expect(c, 100, BAR + 275, WHITE, 'a frame of another origin\'s SAMEORIGIN document')
             expect(c, 100, BAR + 325, WHITE, "another origin's frame-ancestors 'self'")
             assert requested('/framed/ok.html')
+        finally:
+            g.close()
+
+SITE['/slowframe.html'] = (STYLE + block('#ff0000', id='b') + frame("src=/framed/slow.html")
+    + "<script>document.getElementById('b').style.background = '#0000ff'</script>")
+
+def case_slow_frame(base):
+    """A frame whose document takes 2.5 s doesn't hold its page back: without scripts the page
+    shows first, and with them the page as its scripts leave it (blue) shows first; the
+    frame's document comes after."""
+    for args, color in ((['--no-js'], RED), (['--engine', ENGINE], BLUE)):
+        g = Gui(None, args)
+        try:
+            c = g.connect()
+            go_to(c, base + '/slowframe.html')
+            seen = green = False
+            for _ in range(150):
+                c.request(False)
+                c.message()
+                green = near(at(c, 100, BAR + 75), GREEN)
+                if near(at(c, 100, BAR + 25), color) and not seen:
+                    seen = True
+                    assert not green, f'the page waited for its frame ({args})'
+                if green:
+                    break
+                time.sleep(0.05)
+            assert seen, f'the page never showed ({args})'
+            assert green, f'the frame never showed ({args})'
         finally:
             g.close()
 
