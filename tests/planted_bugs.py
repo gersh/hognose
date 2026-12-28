@@ -1502,6 +1502,21 @@ BUGS = [
      "            if k >= mask.len() {\n                continue;\n            }\n            let was",
      "            if k > mask.len() {\n                continue;\n            }\n            let was",
      "//jsdom"),
+    ("a multiple substitution inserts its glyphs past the syllable's end",
+     "shaping/src/lookups.rt",
+     "        let to = add(i, j).min(buf.len());",
+     "        let to = add(i, j);",
+     "//shaping"),
+    ("a moved reph or matra is inserted past the syllable's end",
+     "shaping/src/deva.rt",
+     "    buf.insert(to.min(buf.len()), s);",
+     "    buf.insert(to, s);",
+     "//shaping"),
+    ("a lookup's steps over a syllable are unbounded (it may not end)",
+     "shaping/src/lookups.rt",
+     "    for _ in 0..MAX_STEPS {\n        let Some(&s) = buf.get(i) else {",
+     "    loop {\n        let Some(&s) = buf.get(i) else {",
+     "//shaping"),
 ]
 
 def main():

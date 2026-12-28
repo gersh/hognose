@@ -1,6 +1,8 @@
 //! A run of text drawn with a font: UTF-8 decoded (a malformed sequence is U+FFFD), each code
 //! point's glyph drawn at the pen, which then moves by the glyph's advance and by the pair's
-//! kerning. The pen is in 26.6, so glyphs land at fractions of a pixel.
+//! kerning. The pen is in 26.6, so glyphs land at fractions of a pixel. A run of Devanagari is
+//! shaped first (`shaping::deva`): its glyphs are drawn in the order the shaper gives, its
+//! marks on their bases' `GPOS` anchors.
 
 use crate::Canvas;
 use font::{Cache, Font};
@@ -109,6 +111,124 @@ pub fn invisible(c: u32) -> bool {
     unseen(c) || c == SHY
 }
 
+/// Whether `c` starts a run of text shaped as Devanagari (`shaping::deva`).
+pub fn indic(c: u32) -> bool {
+    shaping::deva::devanagari(c)
+}
+
+/// Where the run of Devanagari at `s[i..]` ends: past its Devanagari letters and marks, and
+/// the joiners and dotted circles among them. One font draws the whole run.
+pub fn indic_end(s: &[u8], i: usize) -> usize {
+    let mut j = i;
+    for _ in 0..s.len() {
+        if j >= s.len() {
+            break;
+        }
+        let (cp, next) = next_char(s, j);
+        if !shaping::deva::devanagari(cp) && !shaping::deva::joins(cp) {
+            break;
+        }
+        j = next.max(j.saturating_add(1));
+    }
+    j
+}
+
+/// The code points of `s[at..end]`, each with the byte it starts at.
+fn code_points(s: &[u8], at: usize, end: usize) -> (Vec<u32>, Vec<usize>) {
+    let mut cps: Vec<u32> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let end = end.min(s.len());
+    let mut j = at;
+    for _ in 0..end.saturating_sub(at) {
+        if j >= end {
+            break;
+        }
+        let (cp, next) = next_char(s, j);
+        cps.push(cp);
+        starts.push(j);
+        j = next.max(j.saturating_add(1));
+    }
+    (cps, starts)
+}
+
+/// The glyphs `font` draws for the Devanagari of `s[at..end]`, shaped (`shaping::deva::shape`),
+/// in drawing order.
+pub fn indic_glyphs(font: &Font, s: &[u8], at: usize, end: usize) -> Vec<usize> {
+    let (cps, _) = code_points(s, at, end);
+    let mut out: Vec<usize> = Vec::new();
+    for &(g, _) in shaping::deva::shape(font, cps.as_slice()).as_slice() {
+        out.push(g);
+    }
+    out
+}
+
+/// The advances and kerning of `glyphs`, in `font`'s units, the first kerned with `previous`;
+/// and the last glyph.
+pub fn indic_units(font: &Font, glyphs: &[usize], previous: Option<usize>) -> (i64, Option<usize>) {
+    let mut units: i64 = 0;
+    let mut previous = previous;
+    for &g in glyphs {
+        if let Some(p) = previous {
+            units = units.saturating_add(font.kerning(p, g) as i64);
+        }
+        previous = Some(g);
+        units = units.saturating_add(font.metrics(g).0 as i64).max(-(1 << 40)).min(1 << 40);
+    }
+    (units, previous)
+}
+
+/// For each byte of `s`, whether a caret may go before it: at the start of each character, but
+/// in Devanagari only at the start of a syllable (a syllable is drawn as one cluster).
+pub fn caret_stops(s: &[u8]) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::new();
+    for &b in s {
+        out.push(b & 0xc0 != 0x80);
+    }
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (cp, next) = next_char(s, i);
+        if !indic(cp) {
+            i = next.max(i.saturating_add(1));
+            continue;
+        }
+        let end = indic_end(s, i);
+        let (cps, starts) = code_points(s, i, end);
+        let stops = shaping::deva::starts(cps.as_slice());
+        for k in 0..starts.len() {
+            let at = starts.get(k).copied().unwrap_or(0);
+            if let Some(o) = out.get_mut(at) {
+                *o = stops.get(k).copied().unwrap_or(true);
+            }
+        }
+        i = end.max(i.saturating_add(1));
+    }
+    out
+}
+
+/// The glyphs drawn for the text at `s[i..]`, and where the text after them starts: a run of
+/// Devanagari, shaped; else one character's glyph, None for a zero width joiner (the next
+/// component of a ligature), or nothing for an invisible character.
+pub fn glyphs_at(font: &Font, s: &[u8], i: usize) -> (Vec<Option<usize>>, usize) {
+    let (cp, next) = next_char(s, i);
+    let mut out: Vec<Option<usize>> = Vec::new();
+    if indic(cp) {
+        let end = indic_end(s, i);
+        for &g in indic_glyphs(font, s, i, end).as_slice() {
+            out.push(Some(g));
+        }
+        return (out, end.max(next));
+    }
+    if cp == ZWJ {
+        out.push(None);
+    } else if !invisible(cp) {
+        out.push(Some(font.glyph(cp)));
+    }
+    (out, next)
+}
+
 /// `text`, slanted as a synthetic italic when `italic`.
 pub fn text_in(c: &mut Canvas, font: &Font, cache: &mut Cache, s: &[u8], x: i64, y: i64, size: u32, argb: u32, italic: bool) -> i64 {
     if font.is_color() {
@@ -126,58 +246,60 @@ pub fn text_in(c: &mut Canvas, font: &Font, cache: &mut Cache, s: &[u8], x: i64,
     let mut component: usize = 0;
     let mut i: usize = 0;
     while i < s.len() {
-        let (cp, next) = next_char(s, i);
+        let (glyphs, next) = glyphs_at(font, s, i);
         i = next.max(i + 1);
-        if cp == ZWJ {
-            component = component.saturating_add(1);
-            mark = None;
-            continue;
-        }
-        if invisible(cp) {
-            continue;
-        }
-        let g = font.glyph(cp);
-        let on_mark = match mark {
-            Some((m, mx, my)) => font.attachment(m, g, true, 0).map(|(dx, dy)| (mx, my, dx, dy)),
-            None => None,
-        };
-        let on_base = match base {
-            Some((b, bx)) if on_mark.is_none() => font.attachment(b, g, false, component).map(|(dx, dy)| (bx, y.saturating_mul(64), dx, dy)),
-            _ => None,
-        };
-        let placed = match on_mark.or(on_base) {
-            Some((ox, oy, dx, dy)) => {
-                let at = (ox.saturating_add(scaled(font, dx as i64, size)), oy.saturating_sub(scaled(font, dy as i64, size)));
-                mark = Some((g, at.0, at.1));
-                Some(at)
+        for k in 0..glyphs.len() {
+            let g = match glyphs.get(k) {
+                Some(Some(g)) => *g,
+                Some(None) => {
+                    component = component.saturating_add(1);
+                    mark = None;
+                    continue;
+                }
+                None => break,
+            };
+            let on_mark = match mark {
+                Some((m, mx, my)) => font.attachment(m, g, true, 0).map(|(dx, dy)| (mx, my, dx, dy)),
+                None => None,
+            };
+            let on_base = match base {
+                Some((b, bx)) if on_mark.is_none() => font.attachment(b, g, false, component).map(|(dx, dy)| (bx, y.saturating_mul(64), dx, dy)),
+                _ => None,
+            };
+            let placed = match on_mark.or(on_base) {
+                Some((ox, oy, dx, dy)) => {
+                    let at = (ox.saturating_add(scaled(font, dx as i64, size)), oy.saturating_sub(scaled(font, dy as i64, size)));
+                    mark = Some((g, at.0, at.1));
+                    Some(at)
+                }
+                None => None,
+            };
+            if placed.is_none() {
+                if let Some(p) = previous {
+                    pen = pen.saturating_add(scaled(font, font.kerning(p, g) as i64, size));
+                }
+                base = Some((g, pen));
+                mark = None;
+                component = 0;
             }
-            None => None,
-        };
-        if placed.is_none() {
-            if let Some(p) = previous {
-                pen = pen.saturating_add(scaled(font, font.kerning(p, g) as i64, size));
+            previous = Some(g);
+            let (gx, gy) = match placed {
+                Some((ax, ay)) => (ax.max(-(1 << 40)).min(1 << 40), ay.saturating_add(32).div_euclid(64)),
+                None => (pen, y),
+            };
+            let shift = (gx & 63) as u32;
+            let b = cache.glyph(font, g, size, shift);
+            let left = gx.wrapping_shr(6).saturating_add(b.left as i64);
+            let top = gy.saturating_sub(b.top as i64);
+            if italic {
+                let (cov, w2, moved) = slant(b.coverage.as_slice(), b.width, b.height, b.top as i64);
+                c.glyph(cov.as_slice(), w2, b.height, left.saturating_add(moved), top, argb);
+            } else {
+                c.glyph(b.coverage.as_slice(), b.width, b.height, left, top, argb);
             }
-            base = Some((g, pen));
-            mark = None;
-            component = 0;
-        }
-        previous = Some(g);
-        let (gx, gy) = match placed {
-            Some((ax, ay)) => (ax.max(-(1 << 40)).min(1 << 40), ay.saturating_add(32).div_euclid(64)),
-            None => (pen, y),
-        };
-        let shift = (gx & 63) as u32;
-        let b = cache.glyph(font, g, size, shift);
-        let left = gx.wrapping_shr(6).saturating_add(b.left as i64);
-        let top = gy.saturating_sub(b.top as i64);
-        if italic {
-            let (cov, w2, moved) = slant(b.coverage.as_slice(), b.width, b.height, b.top as i64);
-            c.glyph(cov.as_slice(), w2, b.height, left.saturating_add(moved), top, argb);
-        } else {
-            c.glyph(b.coverage.as_slice(), b.width, b.height, left, top, argb);
-        }
-        if placed.is_none() {
-            pen = pen.saturating_add(b.advance).max(-(1 << 40)).min(1 << 40);
+            if placed.is_none() {
+                pen = pen.saturating_add(b.advance).max(-(1 << 40)).min(1 << 40);
+            }
         }
     }
     pen

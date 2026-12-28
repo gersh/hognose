@@ -1,0 +1,699 @@
+//! A font's `GSUB` substitutions, applied to the glyphs of one syllable as a shaper applies
+//! them: the lookups that a script's features name, gathered into stages (`stage`), and each
+//! lookup applied from the first glyph to the last (`apply`). At each glyph whose mask has one of
+//! the lookup's feature bits, and that its flag doesn't pass over, the first of its subtables
+//! that applies there is applied, and the lookup goes on past what it took.
+//!
+//! Lookup types 1 (single), 2 (multiple), 4 (ligature), 5 and 6 (context and chained context,
+//! formats 1 to 3) and 7 (extension) are applied; 3 (alternate) and 8 (reverse chaining) are
+//! not. A lookup's flag passes over glyphs by their `GDEF` class: bases, ligatures, marks, marks
+//! of another attachment class, or marks outside its mark filtering set. As in HarfBuzz, each
+//! component of a ligature and each input glyph of a context rule must have one of the feature's
+//! bits too; a context rule's backtrack and lookahead need not. A context rule's nested lookups
+//! are applied once each, at their glyph, with their own flags; a nested lookup of type 5 or 6
+//! is not followed, so nothing recurses. Zero width joiners are never passed over (the Indic
+//! features handle them themselves).
+
+use font::gpos::{class, coverage};
+use font::{u16_at, u32_at};
+
+/// The most glyphs a syllable has while it is shaped.
+pub const MAX_GLYPHS: usize = 64;
+/// The most steps one lookup takes over a syllable.
+const MAX_STEPS: usize = 256;
+/// The most glyphs a ligature or a context rule's sequence names, and the most nested lookups.
+const MAX_RULE: usize = 32;
+/// The most ligatures or rules tried at one glyph.
+const MAX_RULES: usize = 512;
+/// The most lookups in a stage.
+const MAX_LOOKUPS: usize = 1024;
+
+/// How a context rule's values name glyphs: as glyphs, as classes in a class definition, or as
+/// offsets of coverage tables from the subtable.
+const BY_GLYPH: u32 = 0;
+const BY_CLASS: u32 = 1;
+const BY_COVERAGE: u32 = 2;
+
+fn add(a: usize, b: usize) -> usize {
+    a.saturating_add(b)
+}
+
+/// A glyph being shaped, with what the shaper knows of it.
+#[derive(Clone, Copy, Drop)]
+pub struct Slot {
+    pub glyph: usize,
+    /// The index of the code point it came from (after `shape` has run, its syllable's first).
+    pub source: usize,
+    /// The features that may apply to it, as bits (`deva::GLOBAL` and the rest).
+    pub mask: u32,
+    /// Its Indic category and position (`deva`), which substitutions keep.
+    pub category: u8,
+    pub position: u8,
+    /// Whether a ligature made it, and whether a multiple substitution did.
+    pub ligated: bool,
+    pub multiplied: bool,
+}
+
+/// Where a font's `GSUB` and `GDEF` tables start in its bytes (0 for one it lacks).
+#[derive(Clone, Copy, Drop)]
+pub struct Tables {
+    pub gsub: usize,
+    pub gdef: usize,
+}
+
+/// A lookup: where it starts, its flag, its mark filtering set (0 when the flag names none) and
+/// how many subtables it has.
+#[derive(Clone, Copy, Drop)]
+struct Lookup {
+    at: usize,
+    flag: u32,
+    set: usize,
+    count: usize,
+}
+
+/// What a lookup is applied with: the tables, the lookup's flag and mark filtering set, and the
+/// mask bits of the features it is applied for.
+#[derive(Clone, Copy, Drop)]
+struct Pass {
+    gsub: usize,
+    gdef: usize,
+    flag: u32,
+    set: usize,
+    mask: u32,
+}
+
+/// A context rule, as places in the font: how its values name glyphs, the subtable its coverage
+/// offsets are from, the class definitions of its backtrack, input and lookahead (0 for none),
+/// and its sequences and nested lookup records, each a count and where its values start. The
+/// input leaves out the first glyph, which the subtable's coverage or class matched already.
+#[derive(Clone, Copy, Drop)]
+struct Rule {
+    how: u32,
+    base: usize,
+    classes: (usize, usize, usize),
+    back: (usize, usize),
+    input: (usize, usize),
+    ahead: (usize, usize),
+    records: (usize, usize),
+}
+
+/// The features (indices into the feature list) of script `tag`'s default language system in
+/// the `GSUB` at `gsub`, its required feature first; None if it has no such script.
+pub fn script_features(d: &[u8], gsub: usize, tag: (u32, u32)) -> Option<Vec<u32>> {
+    if gsub == 0 || u16_at(d, gsub) != 1 {
+        return None;
+    }
+    let scripts = add(gsub, u16_at(d, add(gsub, 4)) as usize);
+    let n = u16_at(d, scripts) as usize;
+    for i in 0..n {
+        let rec = add(scripts, add(2, i.saturating_mul(6)));
+        if (u16_at(d, rec), u16_at(d, add(rec, 2))) != tag {
+            continue;
+        }
+        let script = add(scripts, u16_at(d, add(rec, 4)) as usize);
+        let mut out: Vec<u32> = Vec::new();
+        let off = u16_at(d, script) as usize;
+        if off == 0 {
+            return Some(out);
+        }
+        let sys = add(script, off);
+        let required = u16_at(d, add(sys, 2));
+        if required != 0xffff {
+            out.push(required);
+        }
+        let m = u16_at(d, add(sys, 4)) as usize;
+        for j in 0..m {
+            out.push(u16_at(d, add(sys, add(6, j.saturating_mul(2)))));
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// One stage of shaping: the lookups of those of `features` whose tags `tags` lists (each tag as
+/// two halves, with its mask bits), in lookup order, each with the bits of every feature that
+/// names it. A stage's lookups are applied one after another, in that order.
+pub fn stage(d: &[u8], gsub: usize, features: &[u32], tags: &[(u32, u32, u32)]) -> Vec<(usize, u32)> {
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    if gsub == 0 {
+        return out;
+    }
+    let list = add(gsub, u16_at(d, add(gsub, 6)) as usize);
+    let count = u16_at(d, list) as usize;
+    for &f in features {
+        let f = f as usize;
+        if f >= count {
+            continue;
+        }
+        let rec = add(list, add(2, f.saturating_mul(6)));
+        let tag = (u16_at(d, rec), u16_at(d, add(rec, 2)));
+        let mut mask: u32 = 0;
+        for &(hi, lo, bits) in tags {
+            if tag == (hi, lo) {
+                mask |= bits;
+            }
+        }
+        if mask == 0 {
+            continue;
+        }
+        let feature = add(list, u16_at(d, add(rec, 4)) as usize);
+        let m = u16_at(d, add(feature, 2)) as usize;
+        for j in 0..m {
+            let l = u16_at(d, add(feature, add(4, j.saturating_mul(2)))) as usize;
+            insert(&mut out, l, mask);
+        }
+    }
+    out
+}
+
+/// Adds lookup `l`, for features with bits `mask`, to `ls`, which stays in lookup order with no
+/// lookup twice.
+fn insert(ls: &mut Vec<(usize, u32)>, l: usize, mask: u32) {
+    let mut at = ls.len();
+    for k in 0..ls.len() {
+        let Some(&(m, bits)) = ls.get(k) else {
+            break
+        };
+        if m == l {
+            if let Some(e) = ls.get_mut(k) {
+                *e = (m, bits | mask);
+            }
+            return;
+        }
+        if m > l {
+            at = k;
+            break;
+        }
+    }
+    if ls.len() < MAX_LOOKUPS {
+        ls.insert(at.min(ls.len()), (l, mask));
+    }
+}
+
+/// Applies a stage's lookups to `buf`, in order.
+pub fn run(d: &[u8], t: Tables, lookups: &[(usize, u32)], buf: &mut Vec<Slot>) {
+    for &(k, mask) in lookups {
+        apply(d, t, k, mask, buf);
+    }
+}
+
+/// Lookup `k` of the `GSUB` at `gsub`, if there is one.
+fn lookup(d: &[u8], gsub: usize, k: usize) -> Option<Lookup> {
+    if gsub == 0 {
+        return None;
+    }
+    let list = add(gsub, u16_at(d, add(gsub, 8)) as usize);
+    if k >= u16_at(d, list) as usize {
+        return None;
+    }
+    let at = add(list, u16_at(d, add(list, add(2, k.saturating_mul(2)))) as usize);
+    let flag = u16_at(d, add(at, 2));
+    let count = u16_at(d, add(at, 4)) as usize;
+    let set = if flag & 0x10 != 0 { u16_at(d, add(at, add(6, count.saturating_mul(2)))) as usize } else { 0 };
+    Some(Lookup { at, flag, set, count })
+}
+
+/// Subtable `s` of the lookup at `l`: its type and where it starts, through an extension (type 7).
+fn subtable(d: &[u8], l: usize, s: usize) -> (u32, usize) {
+    let kind = u16_at(d, l);
+    let at = add(l, u16_at(d, add(l, add(6, s.saturating_mul(2)))) as usize);
+    if kind == 7 && u16_at(d, at) == 1 {
+        return (u16_at(d, add(at, 2)), add(at, u32_at(d, add(at, 4)) as usize));
+    }
+    (kind, at)
+}
+
+/// Glyph `g`'s class in the class definition at `at` (0 for none, or when `at` is 0).
+fn class_in(d: &[u8], at: usize, g: usize) -> usize {
+    if at == 0 {
+        return 0;
+    }
+    class(d, at, (g & 0xffff) as u32)
+}
+
+/// The position of the table that the 16-bit offset at `at + field` names, from `at` (0 when the
+/// offset is null).
+fn offset(d: &[u8], at: usize, field: usize) -> usize {
+    let o = u16_at(d, add(at, field)) as usize;
+    if o == 0 { 0 } else { add(at, o) }
+}
+
+/// Glyph `g`'s class in the `GDEF` at `gdef`: 1 base, 2 ligature, 3 mark, 4 component; 0 none.
+pub fn glyph_class(d: &[u8], gdef: usize, g: usize) -> usize {
+    if gdef == 0 {
+        return 0;
+    }
+    class_in(d, offset(d, gdef, 4), g)
+}
+
+/// Whether a lookup with flag `flag` and mark filtering set `set` passes over glyph `g`.
+fn skips(d: &[u8], gdef: usize, flag: u32, set: usize, g: usize) -> bool {
+    let c = glyph_class(d, gdef, g);
+    if (c == 1 && flag & 2 != 0) || (c == 2 && flag & 4 != 0) {
+        return true;
+    }
+    if c != 3 {
+        return false;
+    }
+    if flag & 8 != 0 {
+        return true;
+    }
+    if flag & 0x10 != 0 {
+        return !in_set(d, gdef, set, g);
+    }
+    let kind = (flag >> 8) as usize;
+    kind != 0 && class_in(d, offset(d, gdef, 10), g) != kind
+}
+
+/// Whether mark `g` is in mark glyph set `set` of the `GDEF` at `gdef` (version 1.2 and later).
+fn in_set(d: &[u8], gdef: usize, set: usize, g: usize) -> bool {
+    if u32_at(d, gdef) < 0x0001_0002 {
+        return false;
+    }
+    let sets = offset(d, gdef, 12);
+    if sets == 0 || u16_at(d, sets) != 1 || set >= u16_at(d, add(sets, 2)) as usize {
+        return false;
+    }
+    let cov = add(sets, u32_at(d, add(sets, add(4, set.saturating_mul(4)))) as usize);
+    coverage(d, cov, (g & 0xffff) as u32).is_some()
+}
+
+/// The first glyph after `i` in `buf` that pass `p` doesn't pass over.
+fn next_of(d: &[u8], p: Pass, buf: &[Slot], i: usize) -> Option<usize> {
+    for j in add(i, 1)..buf.len() {
+        let Some(s) = buf.get(j) else {
+            return None
+        };
+        if !skips(d, p.gdef, p.flag, p.set, s.glyph) {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// The last glyph before `i` in `buf` that pass `p` doesn't pass over.
+fn prev_of(d: &[u8], p: Pass, buf: &[Slot], i: usize) -> Option<usize> {
+    let mut j = i.min(buf.len());
+    for _ in 0..buf.len() {
+        if j == 0 {
+            return None;
+        }
+        j -= 1;
+        let Some(s) = buf.get(j) else {
+            return None
+        };
+        if !skips(d, p.gdef, p.flag, p.set, s.glyph) {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// Applies lookup `k` to the glyphs of `buf` whose masks have a bit of `mask`.
+pub fn apply(d: &[u8], t: Tables, k: usize, mask: u32, buf: &mut Vec<Slot>) {
+    let Some(l) = lookup(d, t.gsub, k) else {
+        return
+    };
+    let p = Pass { gsub: t.gsub, gdef: t.gdef, flag: l.flag, set: l.set, mask };
+    let mut i: usize = 0;
+    for _ in 0..MAX_STEPS {
+        let Some(&s) = buf.get(i) else {
+            break
+        };
+        // Where to go on: the next glyph, or past what a subtable took.
+        let mut next = add(i, 1);
+        if s.mask & mask != 0 && !skips(d, t.gdef, l.flag, l.set, s.glyph) {
+            for j in 0..l.count {
+                let (kind, at) = subtable(d, l.at, j);
+                if let Some(e) = at_glyph(d, p, kind, at, buf, i) {
+                    next = e.max(add(i, 1));
+                    break;
+                }
+            }
+        }
+        i = next;
+    }
+}
+
+/// Applies the subtable of type `kind` at `at` to glyph `i` of `buf`, if it applies there:
+/// where the lookup goes on.
+fn at_glyph(d: &[u8], p: Pass, kind: u32, at: usize, buf: &mut Vec<Slot>, i: usize) -> Option<usize> {
+    if kind == 5 || kind == 6 {
+        return context(d, p, kind == 6, at, buf, i);
+    }
+    simple(d, p, kind, at, buf, i)
+}
+
+/// `at_glyph` for the subtables that take no context: single, multiple and ligature.
+fn simple(d: &[u8], p: Pass, kind: u32, at: usize, buf: &mut Vec<Slot>, i: usize) -> Option<usize> {
+    if kind == 1 {
+        let g = single(d, at, buf.get(i)?.glyph)?;
+        if let Some(s) = buf.get_mut(i) {
+            s.glyph = g;
+        }
+        return Some(add(i, 1));
+    }
+    if kind == 2 {
+        return multiple(d, at, buf, i);
+    }
+    if kind == 4 {
+        return ligature(d, p, at, buf, i);
+    }
+    None
+}
+
+/// What the SingleSubst subtable at `at` (format 1 or 2) puts in place of glyph `g`, if it
+/// covers it.
+fn single(d: &[u8], at: usize, g: usize) -> Option<usize> {
+    let g = (g & 0xffff) as u32;
+    let k = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), g)?;
+    let format = u16_at(d, at);
+    if format == 1 {
+        return Some((g.wrapping_add(u16_at(d, add(at, 4))) & 0xffff) as usize);
+    }
+    if format == 2 && k < u16_at(d, add(at, 4)) as usize {
+        return Some(u16_at(d, add(at, add(6, k.saturating_mul(2)))) as usize);
+    }
+    None
+}
+
+/// `s` as glyph `g`, made by a multiple substitution.
+fn component(s: Slot, g: usize) -> Slot {
+    Slot { glyph: g, source: s.source, mask: s.mask, category: s.category, position: s.position, ligated: s.ligated, multiplied: true }
+}
+
+/// Applies the MultipleSubst subtable at `at` (format 1) to glyph `i`: it becomes the glyphs of
+/// its sequence, each keeping what the shaper knew of it (or is removed, for an empty one).
+fn multiple(d: &[u8], at: usize, buf: &mut Vec<Slot>, i: usize) -> Option<usize> {
+    let s = *buf.get(i)?;
+    if u16_at(d, at) != 1 {
+        return None;
+    }
+    let k = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), (s.glyph & 0xffff) as u32)?;
+    if k >= u16_at(d, add(at, 4)) as usize {
+        return None;
+    }
+    let seq = add(at, u16_at(d, add(at, add(6, k.saturating_mul(2)))) as usize);
+    let n = u16_at(d, seq) as usize;
+    if n > MAX_RULE || buf.len().saturating_add(n) > MAX_GLYPHS || i >= buf.len() {
+        return None;
+    }
+    buf.remove(i);
+    for j in 0..n {
+        let g = u16_at(d, add(seq, add(2, j.saturating_mul(2)))) as usize;
+        let to = add(i, j).min(buf.len());
+        buf.insert(to, component(s, g));
+    }
+    Some(add(i, n))
+}
+
+/// Whether glyph `m` of `buf` is `want` and has a bit of `mask`.
+fn takes(buf: &[Slot], m: usize, want: usize, mask: u32) -> bool {
+    match buf.get(m) {
+        Some(s) => s.glyph == want && s.mask & mask != 0,
+        None => false,
+    }
+}
+
+/// Applies the LigatureSubst subtable at `at` (format 1) to glyph `i`: the first of its
+/// ligatures whose other components follow, past the glyphs the lookup passes over, becomes the
+/// first component's glyph, and the others are removed.
+fn ligature(d: &[u8], p: Pass, at: usize, buf: &mut Vec<Slot>, i: usize) -> Option<usize> {
+    let first = buf.get(i)?.glyph;
+    if u16_at(d, at) != 1 {
+        return None;
+    }
+    let k = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), (first & 0xffff) as u32)?;
+    if k >= u16_at(d, add(at, 4)) as usize {
+        return None;
+    }
+    let set = add(at, u16_at(d, add(at, add(6, k.saturating_mul(2)))) as usize);
+    let n = u16_at(d, set) as usize;
+    for j in 0..n.min(MAX_RULES) {
+        let lig = add(set, u16_at(d, add(set, add(2, j.saturating_mul(2)))) as usize);
+        let count = u16_at(d, add(lig, 2)) as usize;
+        if count == 0 || count > MAX_RULE {
+            continue;
+        }
+        let mut found: Vec<usize> = Vec::new();
+        let mut last = i;
+        for c in 1..count {
+            let want = u16_at(d, add(lig, add(4, (c - 1).saturating_mul(2)))) as usize;
+            match next_of(d, p, buf.as_slice(), last) {
+                Some(m) if takes(buf.as_slice(), m, want, p.mask) => {
+                    found.push(m);
+                    last = m;
+                }
+                _ => break,
+            }
+        }
+        if found.len().saturating_add(1) != count {
+            continue;
+        }
+        if let Some(s) = buf.get_mut(i) {
+            s.glyph = u16_at(d, lig) as usize;
+            s.ligated = true;
+            s.multiplied = false;
+        }
+        // The other components, last first, so that the earlier ones stay where they are.
+        let mut r = found.len();
+        for _ in 0..found.len() {
+            if r == 0 {
+                break;
+            }
+            r -= 1;
+            let m = found.get(r).copied().unwrap_or(0);
+            if m > i && m < buf.len() {
+                buf.remove(m);
+            }
+        }
+        return Some(add(i, 1));
+    }
+    None
+}
+
+/// Whether glyph `g` is what value `v` of a sequence of rule `r` names, `classes` being that
+/// sequence's class definition.
+fn names(d: &[u8], r: Rule, classes: usize, v: usize, g: usize) -> bool {
+    if r.how == BY_GLYPH {
+        return v == g;
+    }
+    if r.how == BY_CLASS {
+        return class_in(d, classes, g) == v;
+    }
+    coverage(d, add(r.base, v), (g & 0xffff) as u32).is_some()
+}
+
+/// Where rule `r`'s input glyphs are in `buf` when it matches with its first input glyph at
+/// `i`: each later input glyph the next one that the lookup doesn't pass over, with one of the
+/// feature's bits, then the lookahead after them and the backtrack before `i`.
+fn rule_matches(d: &[u8], p: Pass, r: Rule, buf: &[Slot], i: usize) -> Option<Vec<usize>> {
+    if r.back.0 > MAX_RULE || r.input.0 > MAX_RULE || r.ahead.0 > MAX_RULE {
+        return None;
+    }
+    let mut at: Vec<usize> = Vec::new();
+    at.push(i);
+    let mut last = i;
+    for k in 0..r.input.0 {
+        let v = u16_at(d, add(r.input.1, k.saturating_mul(2))) as usize;
+        let m = next_of(d, p, buf, last)?;
+        let s = buf.get(m)?;
+        if s.mask & p.mask == 0 || !names(d, r, r.classes.1, v, s.glyph) {
+            return None;
+        }
+        at.push(m);
+        last = m;
+    }
+    for k in 0..r.ahead.0 {
+        let v = u16_at(d, add(r.ahead.1, k.saturating_mul(2))) as usize;
+        let m = next_of(d, p, buf, last)?;
+        if !names(d, r, r.classes.2, v, buf.get(m)?.glyph) {
+            return None;
+        }
+        last = m;
+    }
+    let mut first = i;
+    for k in 0..r.back.0 {
+        let v = u16_at(d, add(r.back.1, k.saturating_mul(2))) as usize;
+        let m = prev_of(d, p, buf, first)?;
+        if !names(d, r, r.classes.0, v, buf.get(m)?.glyph) {
+            return None;
+        }
+        first = m;
+    }
+    Some(at)
+}
+
+/// The rule at `rule` of a context (`chained` false) or chained context subtable of format 1 or
+/// 2, whose values name glyphs as `how` says.
+fn rule_at(d: &[u8], rule: usize, chained: bool, how: u32, classes: (usize, usize, usize)) -> Rule {
+    if !chained {
+        let n = u16_at(d, rule) as usize;
+        let input = add(rule, 4);
+        let records = add(input, n.saturating_sub(1).saturating_mul(2));
+        return Rule { how, base: 0, classes, back: (0, 0), input: (n.saturating_sub(1), input), ahead: (0, 0), records: (u16_at(d, add(rule, 2)) as usize, records) };
+    }
+    let nb = u16_at(d, rule) as usize;
+    let back = add(rule, 2);
+    let input_at = add(back, nb.saturating_mul(2));
+    let ni = u16_at(d, input_at) as usize;
+    let input = add(input_at, 2);
+    let ahead_at = add(input, ni.saturating_sub(1).saturating_mul(2));
+    let na = u16_at(d, ahead_at) as usize;
+    let ahead = add(ahead_at, 2);
+    let records_at = add(ahead, na.saturating_mul(2));
+    Rule { how, base: 0, classes, back: (nb, back), input: (ni.saturating_sub(1), input), ahead: (na, ahead), records: (u16_at(d, records_at) as usize, add(records_at, 2)) }
+}
+
+/// The one rule of a context (`chained` false) or chained context subtable of format 3 at `at`,
+/// and where its first input coverage's offset is (0 if it has no input).
+fn rule_of(d: &[u8], at: usize, chained: bool) -> (usize, Rule) {
+    if !chained {
+        let n = u16_at(d, add(at, 2)) as usize;
+        let input = add(at, 6);
+        let records = add(input, n.saturating_mul(2));
+        let first = if n == 0 { 0 } else { input };
+        return (first, Rule { how: BY_COVERAGE, base: at, classes: (0, 0, 0), back: (0, 0), input: (n.saturating_sub(1), add(input, 2)), ahead: (0, 0), records: (u16_at(d, add(at, 4)) as usize, records) });
+    }
+    let nb = u16_at(d, add(at, 2)) as usize;
+    let back = add(at, 4);
+    let input_at = add(back, nb.saturating_mul(2));
+    let ni = u16_at(d, input_at) as usize;
+    let input = add(input_at, 2);
+    let ahead_at = add(input, ni.saturating_mul(2));
+    let na = u16_at(d, ahead_at) as usize;
+    let ahead = add(ahead_at, 2);
+    let records_at = add(ahead, na.saturating_mul(2));
+    let first = if ni == 0 { 0 } else { input };
+    (first, Rule { how: BY_COVERAGE, base: at, classes: (0, 0, 0), back: (nb, back), input: (ni.saturating_sub(1), add(input, 2)), ahead: (na, ahead), records: (u16_at(d, records_at) as usize, add(records_at, 2)) })
+}
+
+/// Applies the context (`chained` false) or chained context subtable at `at` to glyph `i`: the
+/// first of its rules for the glyph that matches there.
+fn context(d: &[u8], p: Pass, chained: bool, at: usize, buf: &mut Vec<Slot>, i: usize) -> Option<usize> {
+    let g = buf.get(i)?.glyph;
+    let format = u16_at(d, at);
+    if format == 3 {
+        let (first, r) = rule_of(d, at, chained);
+        if first == 0 || !names(d, r, 0, u16_at(d, first) as usize, g) {
+            return None;
+        }
+        return run_rule(d, p, r, buf, i);
+    }
+    if format != 1 && format != 2 {
+        return None;
+    }
+    let k = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), (g & 0xffff) as u32)?;
+    // Where the count of rule sets is, and format 2's class definitions.
+    let (sets, classes) = if format == 1 {
+        (add(at, 4), (0, 0, 0))
+    } else if chained {
+        (add(at, 10), (offset(d, at, 4), offset(d, at, 6), offset(d, at, 8)))
+    } else {
+        let c = offset(d, at, 4);
+        (add(at, 6), (c, c, c))
+    };
+    let index = if format == 1 { k } else { class_in(d, classes.1, g) };
+    if index >= u16_at(d, sets) as usize {
+        return None;
+    }
+    let o = u16_at(d, add(sets, add(2, index.saturating_mul(2)))) as usize;
+    if o == 0 {
+        return None;
+    }
+    let set = add(at, o);
+    let how = if format == 1 { BY_GLYPH } else { BY_CLASS };
+    let n = u16_at(d, set) as usize;
+    for j in 0..n.min(MAX_RULES) {
+        let rule = add(set, u16_at(d, add(set, add(2, j.saturating_mul(2)))) as usize);
+        if let Some(e) = run_rule(d, p, rule_at(d, rule, chained, how, classes), buf, i) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+/// `x`, a place in a buffer that went from `before` glyphs to `after`, moved by the difference.
+fn shift(x: usize, before: usize, after: usize) -> usize {
+    if after >= before { x.saturating_add(after - before) } else { x.saturating_sub(before - after) }
+}
+
+/// Applies rule `r` at glyph `i` of `buf`, if it matches there: each of its nested lookups at its
+/// input glyph, in order, the input glyphs after one moved by what it did. Where the lookup goes
+/// on: past the input.
+fn run_rule(d: &[u8], p: Pass, r: Rule, buf: &mut Vec<Slot>, i: usize) -> Option<usize> {
+    let mut at = rule_matches(d, p, r, buf.as_slice(), i)?;
+    let mut end = add(at.last().copied().unwrap_or(i), 1);
+    for k in 0..r.records.0.min(MAX_RULE) {
+        let rec = add(r.records.1, k.saturating_mul(4));
+        let Some(&q) = at.get(u16_at(d, rec) as usize) else {
+            continue
+        };
+        let before = buf.len();
+        nested(d, p, u16_at(d, add(rec, 2)) as usize, buf, q);
+        let after = buf.len();
+        for m in 0..at.len() {
+            if let Some(x) = at.get_mut(m) {
+                if *x > q {
+                    *x = shift(*x, before, after);
+                }
+            }
+        }
+        end = shift(end, before, after).max(add(q, 1));
+    }
+    Some(end)
+}
+
+/// Applies lookup `k`, nested in a context rule, at glyph `q` of `buf`: the first of its single,
+/// multiple or ligature subtables that applies there, with the lookup's own flag.
+fn nested(d: &[u8], p: Pass, k: usize, buf: &mut Vec<Slot>, q: usize) {
+    let Some(l) = lookup(d, p.gsub, k) else {
+        return
+    };
+    let inner = Pass { gsub: p.gsub, gdef: p.gdef, flag: l.flag, set: l.set, mask: p.mask };
+    for j in 0..l.count {
+        let (kind, at) = subtable(d, l.at, j);
+        if simple(d, inner, kind, at, buf, q).is_some() {
+            return;
+        }
+    }
+}
+
+/// Whether the LigatureSubst subtable at `at` joins exactly glyphs `a` then `b`.
+fn joins_pair(d: &[u8], at: usize, a: usize, b: usize) -> bool {
+    if u16_at(d, at) != 1 {
+        return false;
+    }
+    let Some(k) = coverage(d, add(at, u16_at(d, add(at, 2)) as usize), (a & 0xffff) as u32) else {
+        return false
+    };
+    if k >= u16_at(d, add(at, 4)) as usize {
+        return false;
+    }
+    let set = add(at, u16_at(d, add(at, add(6, k.saturating_mul(2)))) as usize);
+    let n = u16_at(d, set) as usize;
+    for j in 0..n.min(MAX_RULES) {
+        let lig = add(set, u16_at(d, add(set, add(2, j.saturating_mul(2)))) as usize);
+        if u16_at(d, add(lig, 2)) == 2 && u16_at(d, add(lig, 4)) as usize == b {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether one of `lookups` has a ligature (type 4, or an extension of one) of exactly glyphs
+/// `a` then `b`: HarfBuzz's test of what a feature would do to a pair, with no context.
+pub fn ligates(d: &[u8], gsub: usize, lookups: &[(usize, u32)], a: usize, b: usize) -> bool {
+    for &(k, _) in lookups {
+        let Some(l) = lookup(d, gsub, k) else {
+            continue
+        };
+        for j in 0..l.count {
+            let (kind, at) = subtable(d, l.at, j);
+            if kind == 4 && joins_pair(d, at, a, b) {
+                return true;
+            }
+        }
+    }
+    false
+}

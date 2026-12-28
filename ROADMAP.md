@@ -101,8 +101,8 @@ shows (the README's site table lists what the suite's sites miss):
   are done);
 - opacity on inline elements, scaling and rotation, and masks over more than a background
   color;
-- shaping for Indic conjuncts (`@font-face` with WOFF2, WOFF, TrueType and OpenType is
-  done) (Arabic letters join now; color emoji and their sequences are drawn);
+- shaping for the Indic scripts other than Devanagari (Devanagari is shaped as HarfBuzz
+  shapes it; `@font-face` with WOFF2, WOFF, TrueType and OpenType is done) (Arabic letters join now; color emoji and their sequences are drawn);
 - table cells spanning rows (inline SVG shapes, text, arcs and SVG files are drawn);
 - playing video and audio: they take their room and a video shows its poster, but nothing
   plays. Frames (`<iframe>`) show their documents (`srcdoc`, or `src` over http and https
@@ -178,7 +178,7 @@ painting in `boxes`, a hand page checked against Chromium, a planted bug, and th
   against the reference decoder but not proved against a spec, every box within 1 px of
   Chromium's on `webfonts-woff2.html`; TrueType, OpenType and WOFF 1.0, every box within 1 px
   on `webfonts.html`; and GPOS pair kerning), GSUB/GPOS
-  shaping (Indic) (bidi, right-to-left paragraphs, flex, grid, tables and logical properties
+  shaping for Indic scripts besides Devanagari (bidi, right-to-left paragraphs, flex, grid, tables and logical properties
   are done). (Done: `text-decoration-skip-ink`, 99.9% of its hand page's pixels; color emoji from Noto Color Emoji, with
   skin tones, flags and sequences joined by U+200D, 99.7% of both hand pages' pixels. Fallback to
   FreeSans and FreeSerif, Arabic joining, and marks on ligatures (`GPOS` mark-to-ligature), are done; `text-decoration` lines in the color

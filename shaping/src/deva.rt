@@ -1,0 +1,1100 @@
+//! Devanagari, shaped as OpenType's Indic model has it (Microsoft's "Developing OpenType Fonts
+//! for Devanagari Script") and as HarfBuzz applies it, with the font's own `GSUB` lookups: the
+//! `dev2` script's, else `deva`'s (the old model, whose halant moves after the last consonant),
+//! else the default script's.
+//!
+//! The text is first made ready as HarfBuzz's normalizer makes it (`prepared`): a dotted circle
+//! where Unicode forbids a matra after an independent vowel, the nukta letters QA to YYA, NNNA
+//! and LLLA decomposed, nukta before virama. It is cut into syllables (`syllable_end`): a
+//! consonant (or independent vowel) with its nuktas, then more consonants joined by viramas (a
+//! conjunct), matras, and the signs after them; a syllable that starts with a mark gets a dotted
+//! circle for its base. In each syllable:
+//!
+//! 1. `locl` and `ccmp`;
+//! 2. the initial reordering (`initial`): the base is the last consonant that has no below-base
+//!    form (by the font's `blwf` and `vatu`); a Ra and virama at the start become a reph if the
+//!    font's `rphf` joins them and another consonant follows; the pre-base matra (ि) goes first;
+//!    consonants before the base may take `half` forms (`blwf` too, in the `dev2` model), those
+//!    after it `blwf`, `abvf` and `pstf`; a zero width non-joiner keeps the half form off;
+//! 3. `nukt`, `akhn`, `rphf`, `rkrf`, `pref`, `blwf`, `abvf`, `half`, `pstf`, `vatu` and `cjct`,
+//!    one after another, each to the glyphs with its bit;
+//! 4. the final reordering (`last`): the pre-base matra moves to just before the base unless a
+//!    virama that no ligature took stands between them, and the reph moves to after the base and
+//!    the matras, before the syllable's signs;
+//! 5. `init`, `pres`, `abvs`, `blws`, `psts` and `haln`, with `calt`, `clig`, `liga`, `rclt`
+//!    and `rlig`, in lookup order.
+//!
+//! The glyphs come out in drawing order, each with the index of its syllable's first code point,
+//! so that a syllable is one cluster: a caret goes only between syllables (`starts`). Zero width
+//! joiners and non-joiners are dropped once they have done their work. Marks are placed later, by
+//! `GPOS` (`font::gpos`'s `abvm`, `blwm`, `mark` and `mkmk`).
+
+use crate::lookups::{MAX_GLYPHS, Slot, Tables, ligates, run, script_features, stage};
+use font::Font;
+
+/// The most code points in a syllable (a longer one is cut).
+pub const MAX_SYLLABLE: usize = 32;
+
+/// Categories, as HarfBuzz's Indic shaper has them (`X` for anything else, `NONE` past the end).
+const X: u8 = 0;
+const C: u8 = 1;
+const V: u8 = 2;
+const N: u8 = 3;
+const H: u8 = 4;
+const ZWNJ: u8 = 5;
+const ZWJ: u8 = 6;
+const M: u8 = 7;
+const SM: u8 = 8;
+const A: u8 = 9;
+const PLACEHOLDER: u8 = 10;
+const CIRCLE: u8 = 11;
+const RA: u8 = 12;
+const SYMBOL: u8 = 13;
+const NONE: u8 = 255;
+
+/// Positions in a syllable, in the order they are sorted into.
+const START: u8 = 0;
+const RA_TO_BECOME_REPH: u8 = 1;
+const PRE_M: u8 = 2;
+const PRE_C: u8 = 3;
+const BASE_C: u8 = 4;
+const BELOW_C: u8 = 8;
+const AFTER_SUB: u8 = 9;
+const POST_C: u8 = 11;
+const FINAL_C: u8 = 13;
+const SMVD: u8 = 14;
+
+/// Feature bits: the features every glyph takes, and those the reordering gives some glyphs.
+pub const GLOBAL: u32 = 1;
+const RPHF: u32 = 2;
+const PREF: u32 = 4;
+const BLWF: u32 = 8;
+const ABVF: u32 = 16;
+const HALF: u32 = 32;
+const PSTF: u32 = 64;
+const INIT: u32 = 128;
+
+/// The scripts tried, best first, and whether each is the old Indic model.
+const SCRIPTS: [(u32, u32, bool); 4] = [(0x6465, 0x7632, false), (0x6465, 0x7661, true), (0x4446, 0x4c54, true), (0x6c61, 0x746e, true)];
+
+/// Each stage's features: their tags (as two halves) and bits.
+const FIRST: [(u32, u32, u32); 2] = [(0x6c6f, 0x636c, GLOBAL), (0x6363, 0x6d70, GLOBAL)];
+const BASIC: [(u32, u32, u32); 11] = [
+    (0x6e75, 0x6b74, GLOBAL), // nukt
+    (0x616b, 0x686e, GLOBAL), // akhn
+    (0x7270, 0x6866, RPHF),   // rphf
+    (0x726b, 0x7266, GLOBAL), // rkrf
+    (0x7072, 0x6566, PREF),   // pref
+    (0x626c, 0x7766, BLWF),   // blwf
+    (0x6162, 0x7666, ABVF),   // abvf
+    (0x6861, 0x6c66, HALF),   // half
+    (0x7073, 0x7466, PSTF),   // pstf
+    (0x7661, 0x7475, GLOBAL), // vatu
+    (0x636a, 0x6374, GLOBAL), // cjct
+];
+const LAST: [(u32, u32, u32); 11] = [
+    (0x696e, 0x6974, INIT),   // init
+    (0x7072, 0x6573, GLOBAL), // pres
+    (0x6162, 0x7673, GLOBAL), // abvs
+    (0x626c, 0x7773, GLOBAL), // blws
+    (0x7073, 0x7473, GLOBAL), // psts
+    (0x6861, 0x6c6e, GLOBAL), // haln
+    (0x6361, 0x6c74, GLOBAL), // calt
+    (0x636c, 0x6967, GLOBAL), // clig
+    (0x6c69, 0x6761, GLOBAL), // liga
+    (0x7263, 0x6c74, GLOBAL), // rclt
+    (0x726c, 0x6967, GLOBAL), // rlig
+];
+
+/// Whether `cp` is shaped with the Devanagari around it: the Devanagari block (U+0900 to U+097F)
+/// and Devanagari Extended (U+A8E0 to U+A8FF).
+pub fn devanagari(cp: u32) -> bool {
+    (cp >= 0x900 && cp < 0x980) || (cp >= 0xa8e0 && cp < 0xa900)
+}
+
+/// Whether `cp` belongs to a run of Devanagari it is in, though not Devanagari: the zero width
+/// non-joiner and joiner, and the dotted circle.
+pub fn joins(cp: u32) -> bool {
+    cp == 0x200c || cp == 0x200d || cp == 0x25cc
+}
+
+/// Code point `c`'s category (from Unicode's Indic syllabic categories, as HarfBuzz reads them).
+fn category(c: u32) -> u8 {
+    if c == 0x200c {
+        return ZWNJ;
+    }
+    if c == 0x200d {
+        return ZWJ;
+    }
+    if c == 0x25cc {
+        return CIRCLE;
+    }
+    if c == 0xa0 {
+        return PLACEHOLDER;
+    }
+    if c < 0x900 || c >= 0x980 {
+        return X;
+    }
+    if c <= 0x903 {
+        return SM;
+    }
+    if c <= 0x914 {
+        return V;
+    }
+    if c == 0x930 {
+        return RA;
+    }
+    if c <= 0x939 {
+        return C;
+    }
+    if c == 0x93a || c == 0x93b {
+        return M;
+    }
+    if c == 0x93c {
+        return N;
+    }
+    if c == 0x93d {
+        return SYMBOL;
+    }
+    if c <= 0x94c {
+        return M;
+    }
+    if c == 0x94d {
+        return H;
+    }
+    if c <= 0x94f {
+        return M;
+    }
+    if c >= 0x951 && c <= 0x954 {
+        return A;
+    }
+    if c >= 0x955 && c <= 0x957 {
+        return M;
+    }
+    if c >= 0x958 && c <= 0x95f {
+        return C;
+    }
+    if c == 0x960 || c == 0x961 {
+        return V;
+    }
+    if c == 0x962 || c == 0x963 {
+        return M;
+    }
+    if c >= 0x966 && c <= 0x96f {
+        return PLACEHOLDER;
+    }
+    if c >= 0x972 && c <= 0x977 {
+        return V;
+    }
+    if c >= 0x978 {
+        return C;
+    }
+    X
+}
+
+/// Whether category `c` is a mark's (which may not start a syllable).
+fn mark_category(c: u8) -> bool {
+    c == N || c == H || c == M || c == SM || c == A
+}
+
+/// Whether category `c` can be a syllable's base.
+fn base_category(c: u8) -> bool {
+    c == C || c == RA || c == V || c == PLACEHOLDER || c == CIRCLE
+}
+
+/// Whether category `c` is a joiner's.
+fn joiner_category(c: u8) -> bool {
+    c == ZWJ || c == ZWNJ
+}
+
+/// Whether slot `s`, which no ligature made, is a base, a joiner or a halant (a ligature counts
+/// as none of them, as in HarfBuzz).
+fn consonant(s: &Slot) -> bool {
+    !s.ligated && base_category(s.category)
+}
+
+fn joiner(s: &Slot) -> bool {
+    !s.ligated && joiner_category(s.category)
+}
+
+fn halant(s: &Slot) -> bool {
+    !s.ligated && s.category == H
+}
+
+/// Where matra `c` goes: before the base (ि and ॎ), else after the below-base forms.
+fn matra_position(c: u32) -> u8 {
+    if c == 0x93f || c == 0x94e { PRE_M } else { AFTER_SUB }
+}
+
+/// The canonical combining class of `c` among Devanagari's marks (0 for the rest).
+fn combining(c: u32) -> u32 {
+    if c == 0x93c {
+        return 7;
+    }
+    if c == 0x94d {
+        return 9;
+    }
+    if c == 0x952 {
+        return 220;
+    }
+    if c == 0x951 || c == 0x953 || c == 0x954 {
+        return 230;
+    }
+    0
+}
+
+/// The letter that nukta letter `c` is made of with a nukta, for those HarfBuzz decomposes (QA
+/// to YYA, NNNA and LLLA; not RRA).
+fn decomposed(c: u32) -> Option<u32> {
+    match c {
+        0x929 => Some(0x928),
+        0x934 => Some(0x933),
+        0x958 => Some(0x915),
+        0x959 => Some(0x916),
+        0x95a => Some(0x917),
+        0x95b => Some(0x91c),
+        0x95c => Some(0x921),
+        0x95d => Some(0x922),
+        0x95e => Some(0x92b),
+        0x95f => Some(0x92f),
+        _ => None,
+    }
+}
+
+/// The nukta letter that letter `c` and a nukta make again (NNNA, RRA and LLLA).
+fn composed(c: u32) -> Option<u32> {
+    match c {
+        0x928 => Some(0x929),
+        0x930 => Some(0x931),
+        0x933 => Some(0x934),
+        _ => None,
+    }
+}
+
+/// Whether Unicode forbids matra `m` after independent vowel `v` (HarfBuzz's vowel constraints:
+/// a dotted circle goes between them).
+fn forbidden(v: u32, m: u32) -> bool {
+    match v {
+        0x905 => matches!(m, 0x93a | 0x93b | 0x93e | 0x945 | 0x946 | 0x949 | 0x94a | 0x94b | 0x94c | 0x94f | 0x956 | 0x957),
+        0x906 => matches!(m, 0x93a | 0x945 | 0x946 | 0x947 | 0x948),
+        0x909 => m == 0x941,
+        0x90f => matches!(m, 0x945 | 0x946 | 0x947),
+        _ => false,
+    }
+}
+
+/// `cps` made ready to shape, each with the index it came from: with a dotted circle (when
+/// `circle`) after an independent vowel that a forbidden matra follows, and after Ra and virama
+/// before letter I; the nukta letters decomposed; and each run of marks in canonical order.
+fn prepared(cps: &[u32], circle: bool) -> Vec<(u32, usize)> {
+    let mut out: Vec<(u32, usize)> = Vec::new();
+    for k in 0..cps.len() {
+        let Some(&c) = cps.get(k) else {
+            break
+        };
+        let after = cps.get(k.saturating_add(1)).copied().unwrap_or(0);
+        let before = if k > 0 { cps.get(k - 1).copied().unwrap_or(0) } else { 0 };
+        match decomposed(c) {
+            Some(b) => {
+                out.push((b, k));
+                out.push((0x93c, k));
+            }
+            None => out.push((c, k)),
+        }
+        if circle && (forbidden(c, after) || (c == 0x94d && before == 0x930 && after == 0x907)) {
+            out.push((0x25cc, k));
+        }
+    }
+    // Canonical order: each mark moved back past the marks of a higher class before it.
+    for j in 1..out.len() {
+        let mut k = j;
+        for _ in 0..j {
+            if k == 0 || k >= out.len() {
+                break;
+            }
+            let x = out.get(k - 1).copied().unwrap_or((0, 0));
+            let y = out.get(k).copied().unwrap_or((0, 0));
+            let a = combining(x.0);
+            let b = combining(y.0);
+            if a == 0 || b == 0 || a <= b {
+                break;
+            }
+            if let Some(e) = out.get_mut(k - 1) {
+                *e = y;
+            }
+            if let Some(e) = out.get_mut(k) {
+                *e = x;
+            }
+            k -= 1;
+        }
+    }
+    out
+}
+
+/// `list` with NNNA, RRA and LLLA composed again from a letter and a nukta where `font` has the
+/// composed letter, if `cps` has a mark after its first character (HarfBuzz recomposes only
+/// then).
+fn recomposed(font: &Font, cps: &[u32], list: Vec<(u32, usize)>) -> Vec<(u32, usize)> {
+    let mut marks = false;
+    for k in 1..cps.len() {
+        if mark_category(category(cps.get(k).copied().unwrap_or(0))) {
+            marks = true;
+        }
+    }
+    if !marks {
+        return list;
+    }
+    let mut out: Vec<(u32, usize)> = Vec::new();
+    for &(c, k) in list.as_slice() {
+        if c == 0x93c {
+            if let Some(&(b, j)) = out.last() {
+                if let Some(n) = composed(b) {
+                    if font.glyph(n) != 0 {
+                        if let Some(e) = out.last_mut() {
+                            *e = (n, j);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push((c, k));
+    }
+    out
+}
+
+/// Category `k` of `cats`, or `NONE` at or past `limit`.
+fn cat_at(cats: &[u8], k: usize, limit: usize) -> u8 {
+    if k < limit { cats.get(k).copied().unwrap_or(NONE) } else { NONE }
+}
+
+/// Where the syllable that starts at `start` ends, and whether it is broken (has no base of its
+/// own, and takes a dotted circle): HarfBuzz's syllable machine for Devanagari, as a longest
+/// match.
+pub fn syllable_end(cats: &[u8], start: usize) -> (usize, bool) {
+    let limit = start.saturating_add(MAX_SYLLABLE).min(cats.len());
+    let first = cat_at(cats, start, limit);
+    // Past Ra, virama and any joiners: a halant or matra there makes Ra and virama a reph with
+    // no base (a broken cluster), as does a nukta right after them.
+    let mut j = start.saturating_add(2);
+    for _ in 0..2 {
+        if joiner_category(cat_at(cats, j, limit)) {
+            j = j.saturating_add(1);
+        }
+    }
+    let after = cat_at(cats, j, limit);
+    let reph = first == RA && cat_at(cats, start.saturating_add(1), limit) == H;
+    let (mut i, broken) = if reph && (after == H || after == M || (after == N && j == start.saturating_add(2))) {
+        (start.saturating_add(2), true)
+    } else if base_category(first) {
+        (start.saturating_add(1), false)
+    } else if mark_category(first) {
+        (start, true)
+    } else {
+        return (start.saturating_add(1), false);
+    };
+    // The consonants of a conjunct, each with its nuktas, joined by viramas.
+    for _ in 0..MAX_SYLLABLE {
+        if cat_at(cats, i, limit) == ZWJ && !broken {
+            i = i.saturating_add(1);
+        }
+        for _ in 0..2 {
+            if cat_at(cats, i, limit) == N {
+                i = i.saturating_add(1);
+            }
+        }
+        let mut h = i;
+        if joiner_category(cat_at(cats, h, limit)) && cat_at(cats, h.saturating_add(1), limit) == H {
+            h = h.saturating_add(1);
+        }
+        if cat_at(cats, h, limit) != H {
+            break;
+        }
+        h = h.saturating_add(1);
+        let next = cat_at(cats, h, limit);
+        if next == ZWNJ {
+            return (tail(cats, h.saturating_add(1), limit), broken);
+        }
+        if next == ZWJ {
+            h = h.saturating_add(1);
+            if cat_at(cats, h, limit) == N {
+                h = h.saturating_add(1);
+            }
+        }
+        i = h;
+        let c = cat_at(cats, i, limit);
+        // Another consonant; or after a reph, an independent vowel or a dotted circle as base.
+        if c == C || c == RA || (reph && i == start.saturating_add(2) && (c == V || c == CIRCLE)) {
+            i = i.saturating_add(1);
+            continue;
+        }
+        return (tail(cats, i, limit), broken);
+    }
+    // Matras, each with a nukta and a virama after it.
+    for _ in 0..MAX_SYLLABLE {
+        let mut m = i;
+        for _ in 0..MAX_SYLLABLE {
+            if !joiner_category(cat_at(cats, m, limit)) {
+                break;
+            }
+            m = m.saturating_add(1);
+        }
+        if cat_at(cats, m, limit) != M {
+            break;
+        }
+        m = m.saturating_add(1);
+        if cat_at(cats, m, limit) == N {
+            m = m.saturating_add(1);
+        }
+        if cat_at(cats, m, limit) == H {
+            m = m.saturating_add(1);
+        }
+        i = m;
+    }
+    (tail(cats, i, limit), broken)
+}
+
+/// Where a syllable's signs after `i` end: one or two syllable modifiers (anusvara, candrabindu,
+/// visarga), then stress signs.
+fn tail(cats: &[u8], i: usize, limit: usize) -> usize {
+    let mut i = i;
+    let mut j = i;
+    if joiner_category(cat_at(cats, j, limit)) && cat_at(cats, j.saturating_add(1), limit) == SM {
+        j = j.saturating_add(1);
+    }
+    if cat_at(cats, j, limit) == SM {
+        j = j.saturating_add(1);
+        if cat_at(cats, j, limit) == SM {
+            j = j.saturating_add(1);
+        }
+        if cat_at(cats, j, limit) == ZWNJ {
+            j = j.saturating_add(1);
+        }
+        i = j;
+    }
+    for _ in 0..MAX_SYLLABLE {
+        if cat_at(cats, i, limit) != A {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    i
+}
+
+/// For each of `cps`, whether a syllable starts at it: where a caret may go in Devanagari text
+/// (true for every code point that isn't Devanagari).
+pub fn starts(cps: &[u32]) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::new();
+    out.resize(cps.len(), false);
+    let list = prepared(cps, true);
+    let mut cats: Vec<u8> = Vec::new();
+    for &(c, _) in list.as_slice() {
+        cats.push(category(c));
+    }
+    let mut i: usize = 0;
+    for _ in 0..cats.len() {
+        if i >= cats.len() {
+            break;
+        }
+        if let Some(&(_, k)) = list.get(i) {
+            if let Some(s) = out.get_mut(k) {
+                *s = true;
+            }
+        }
+        let (end, _) = syllable_end(cats.as_slice(), i);
+        i = end.max(i.saturating_add(1));
+    }
+    out
+}
+
+/// What shaping with one font needs: its tables, whether its script is the old model, each
+/// stage's lookups, the lookups of the features that say where consonants' forms go, and its
+/// virama and dotted circle (0 if it has none).
+#[derive(Clone, Drop)]
+struct Plan {
+    t: Tables,
+    old: bool,
+    first: Vec<(usize, u32)>,
+    basic: Vec<Vec<(usize, u32)>>,
+    last: Vec<(usize, u32)>,
+    rphf: Vec<(usize, u32)>,
+    blwf: Vec<(usize, u32)>,
+    pstf: Vec<(usize, u32)>,
+    vatu: Vec<(usize, u32)>,
+    virama: usize,
+    circle: usize,
+}
+
+/// The plan for `font`, from its first script of `SCRIPTS` (none: no lookups, but the
+/// reordering still done).
+fn plan(font: &Font) -> Plan {
+    let d = font.data();
+    let gsub = if font.gsub_len >= 10 { font.gsub as usize } else { 0 };
+    let gdef = if font.gdef_len >= 12 { font.gdef as usize } else { 0 };
+    let mut features: Vec<u32> = Vec::new();
+    let mut old = true;
+    for (hi, lo, older) in SCRIPTS {
+        if let Some(f) = script_features(d, gsub, (hi, lo)) {
+            features = f;
+            old = older;
+            break;
+        }
+    }
+    let f = features.as_slice();
+    let mut basic: Vec<Vec<(usize, u32)>> = Vec::new();
+    for k in 0..BASIC.len() {
+        if let Some(&b) = BASIC.get(k) {
+            basic.push(stage(d, gsub, f, &[b]));
+        }
+    }
+    Plan {
+        t: Tables { gsub, gdef },
+        old,
+        first: stage(d, gsub, f, FIRST.as_slice()),
+        basic,
+        last: stage(d, gsub, f, LAST.as_slice()),
+        rphf: stage(d, gsub, f, &[(0x7270, 0x6866, RPHF)]),
+        blwf: stage(d, gsub, f, &[(0x626c, 0x7766, BLWF)]),
+        pstf: stage(d, gsub, f, &[(0x7073, 0x7466, PSTF)]),
+        vatu: stage(d, gsub, f, &[(0x7661, 0x7475, GLOBAL)]),
+        virama: font.glyph(0x94d),
+        circle: font.glyph(0x25cc),
+    }
+}
+
+/// A slot for glyph `g` from code point `source`, of category `category` at `position`.
+fn slot(g: usize, source: usize, category: u8, position: u8) -> Slot {
+    Slot { glyph: g, source, mask: GLOBAL, category, position, ligated: false, multiplied: false }
+}
+
+/// The glyphs of `cps` as `font` shapes them, in drawing order, each with the index in `cps` of
+/// its syllable's first code point. Code points that aren't Devanagari are each a syllable of
+/// their own, given only the global features.
+pub fn shape(font: &Font, cps: &[u32]) -> Vec<(usize, usize)> {
+    let p = plan(font);
+    let d = font.data();
+    let list = recomposed(font, cps, prepared(cps, p.circle != 0));
+    let mut cats: Vec<u8> = Vec::new();
+    for &(c, _) in list.as_slice() {
+        cats.push(category(c));
+    }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i: usize = 0;
+    for _ in 0..list.len() {
+        if i >= list.len() {
+            break;
+        }
+        let (end, broken) = syllable_end(cats.as_slice(), i);
+        let end = end.max(i.saturating_add(1)).min(list.len());
+        let source = match list.get(i) {
+            Some(&(_, k)) => k,
+            None => 0,
+        };
+        let mut buf: Vec<Slot> = Vec::new();
+        if broken && p.circle != 0 {
+            buf.push(slot(p.circle, source, CIRCLE, BASE_C));
+        }
+        for k in i..end {
+            let Some(&(c, from)) = list.get(k) else {
+                break
+            };
+            let cat = cats.get(k).copied().unwrap_or(X);
+            let position = if cat == M {
+                matra_position(c)
+            } else if cat == SM || cat == A {
+                SMVD
+            } else {
+                BASE_C
+            };
+            if buf.len() < MAX_GLYPHS {
+                buf.push(slot(font.glyph(c), from, cat, position));
+            }
+        }
+        run(d, p.t, p.first.as_slice(), &mut buf);
+        if broken || base_category(cats.get(i).copied().unwrap_or(X)) {
+            initial(d, &p, &mut buf);
+            for s in p.basic.as_slice() {
+                run(d, p.t, s.as_slice(), &mut buf);
+            }
+            let word = i == 0 || cats.get(i - 1).copied().unwrap_or(X) == X;
+            last(&p, &mut buf, word);
+        }
+        run(d, p.t, p.last.as_slice(), &mut buf);
+        for s in buf.as_slice() {
+            if !joiner(s) {
+                out.push((s.glyph, source));
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+/// Where a consonant of glyph `g` goes when it follows a virama or comes before one: below the
+/// base if the font's `blwf` or `vatu` joins them, after it if `pstf` does, else it may be the
+/// base.
+fn consonant_position(d: &[u8], p: &Plan, g: usize) -> u8 {
+    let v = p.virama;
+    let gsub = p.t.gsub;
+    let below = p.blwf.as_slice();
+    let vatu = p.vatu.as_slice();
+    if ligates(d, gsub, below, v, g) || ligates(d, gsub, below, g, v) || ligates(d, gsub, vatu, v, g) || ligates(d, gsub, vatu, g, v) {
+        return BELOW_C;
+    }
+    let post = p.pstf.as_slice();
+    if ligates(d, gsub, post, v, g) || ligates(d, gsub, post, g, v) {
+        return POST_C;
+    }
+    BASE_C
+}
+
+/// Slot `k`'s category (`NONE` past the end).
+fn cat(buf: &[Slot], k: usize) -> u8 {
+    match buf.get(k) {
+        Some(s) => s.category,
+        None => NONE,
+    }
+}
+
+/// Slot `k`'s position (`START` past the end).
+fn pos(buf: &[Slot], k: usize) -> u8 {
+    match buf.get(k) {
+        Some(s) => s.position,
+        None => START,
+    }
+}
+
+fn set_pos(buf: &mut Vec<Slot>, k: usize, v: u8) {
+    if let Some(s) = buf.get_mut(k) {
+        s.position = v;
+    }
+}
+
+fn add_mask(buf: &mut Vec<Slot>, k: usize, m: u32) {
+    if let Some(s) = buf.get_mut(k) {
+        s.mask |= m;
+    }
+}
+
+/// Whether slot `k` is a consonant, a joiner, a halant (none of them for a ligature).
+fn consonant_at(buf: &[Slot], k: usize) -> bool {
+    match buf.get(k) {
+        Some(s) => consonant(s),
+        None => false,
+    }
+}
+
+fn joiner_at(buf: &[Slot], k: usize) -> bool {
+    match buf.get(k) {
+        Some(s) => joiner(s),
+        None => false,
+    }
+}
+
+fn halant_at(buf: &[Slot], k: usize) -> bool {
+    match buf.get(k) {
+        Some(s) => halant(s),
+        None => false,
+    }
+}
+
+/// Moves slot `from` of `buf` to `to`, the slots between moving up or down by one.
+fn move_slot(buf: &mut Vec<Slot>, from: usize, to: usize) {
+    if from >= buf.len() {
+        return;
+    }
+    let s = buf.remove(from);
+    buf.insert(to.min(buf.len()), s);
+}
+
+/// Swaps slots `a` and `b` of `buf` (if both are there).
+fn swap(buf: &mut Vec<Slot>, a: usize, b: usize) {
+    let Some(&x) = buf.get(a) else {
+        return
+    };
+    let Some(&y) = buf.get(b) else {
+        return
+    };
+    if let Some(s) = buf.get_mut(a) {
+        *s = y;
+    }
+    if let Some(s) = buf.get_mut(b) {
+        *s = x;
+    }
+}
+
+/// Reverses slots `from..to` of `buf`.
+fn reverse(buf: &mut Vec<Slot>, from: usize, to: usize) {
+    let mut a = from;
+    let mut b = to.min(buf.len());
+    for _ in 0..buf.len() {
+        if a.saturating_add(1) >= b {
+            break;
+        }
+        b -= 1;
+        swap(buf, a, b);
+        a = a.saturating_add(1);
+    }
+}
+
+/// The initial reordering of a syllable's slots (HarfBuzz's `initial_reordering_consonant_syllable`
+/// with the base last, the reph before the post-base forms, below-base forms before and after
+/// the base): finds the base and the reph, gives each slot its position, sorts them by it, and
+/// sets the bits of the features each may take.
+fn initial(d: &[u8], p: &Plan, buf: &mut Vec<Slot>) {
+    let end = buf.len();
+    for k in 0..end {
+        let Some(&s) = buf.get(k) else {
+            break
+        };
+        if s.category == C || s.category == RA {
+            set_pos(buf, k, consonant_position(d, p, s.glyph));
+        }
+    }
+    // A reph: Ra and virama at the start, which the font's `rphf` joins, before more.
+    let mut base = end;
+    let mut has_reph = false;
+    let mut limit: usize = 0;
+    if p.rphf.len() > 0 && end >= 3 && cat(buf.as_slice(), 0) == RA && cat(buf.as_slice(), 1) == H && !joiner_at(buf.as_slice(), 2) {
+        let ra = buf.get(0).map(|s| s.glyph).unwrap_or(0);
+        let virama = buf.get(1).map(|s| s.glyph).unwrap_or(0);
+        if ligates(d, p.t.gsub, p.rphf.as_slice(), ra, virama) {
+            limit = 2;
+            for _ in 0..end {
+                if limit >= end || !joiner_at(buf.as_slice(), limit) {
+                    break;
+                }
+                limit += 1;
+            }
+            base = 0;
+            has_reph = true;
+        }
+    }
+    // The base: from the end, the first consonant with no below-base or post-base form, or the
+    // first consonant of all; a joiner after a halant stops the search (a half form is asked for).
+    let mut i = end;
+    let mut seen_below = false;
+    for _ in 0..end {
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+        if consonant_at(buf.as_slice(), i) {
+            let at = pos(buf.as_slice(), i);
+            if at != BELOW_C && (at != POST_C || seen_below) {
+                base = i;
+                break;
+            }
+            if at == BELOW_C {
+                seen_below = true;
+            }
+            base = i;
+        } else if i > 0 && cat(buf.as_slice(), i) == ZWJ && cat(buf.as_slice(), i - 1) == H {
+            break;
+        }
+        if i <= limit {
+            break;
+        }
+    }
+    // With no other consonant, Ra is the base and there is no reph.
+    if has_reph && base == 0 && limit <= 2 {
+        has_reph = false;
+    }
+    for k in 0..base.min(end) {
+        let at = pos(buf.as_slice(), k);
+        set_pos(buf, k, at.min(PRE_C));
+    }
+    if base < end {
+        set_pos(buf, base, BASE_C);
+    }
+    // A consonant after a matra is final.
+    for k in base.saturating_add(1)..end {
+        if cat(buf.as_slice(), k) == M {
+            for j in k.saturating_add(1)..end {
+                if consonant_at(buf.as_slice(), j) {
+                    set_pos(buf, j, FINAL_C);
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if has_reph {
+        set_pos(buf, 0, RA_TO_BECOME_REPH);
+    }
+    // The old model: the first halant after the base goes after the last consonant.
+    if p.old {
+        for k in base.saturating_add(1)..end {
+            if cat(buf.as_slice(), k) == H {
+                let mut j = end.saturating_sub(1);
+                for _ in 0..end {
+                    if j <= k || consonant_at(buf.as_slice(), j) {
+                        break;
+                    }
+                    j -= 1;
+                }
+                if cat(buf.as_slice(), j) != H && j > k {
+                    move_slot(buf, k, j);
+                }
+                break;
+            }
+        }
+    }
+    // Joiners, nuktas and halants go with what is before them (a halant after a pre-base matra
+    // with what is before the matra).
+    let mut last_pos = START;
+    for k in 0..end {
+        let c = cat(buf.as_slice(), k);
+        if joiner_category(c) || c == N || c == H {
+            set_pos(buf, k, last_pos);
+            if c == H && last_pos == PRE_M {
+                let mut j = k;
+                for _ in 0..end {
+                    if j == 0 {
+                        break;
+                    }
+                    if pos(buf.as_slice(), j - 1) != PRE_M {
+                        let at = pos(buf.as_slice(), j - 1);
+                        set_pos(buf, k, at);
+                        break;
+                    }
+                    j -= 1;
+                }
+            }
+        } else if pos(buf.as_slice(), k) != SMVD {
+            last_pos = pos(buf.as_slice(), k);
+        }
+    }
+    // What follows the base goes with the next consonant after it, back to the last consonant
+    // or matra.
+    let mut last_c = base;
+    for k in base.saturating_add(1)..end {
+        if consonant_at(buf.as_slice(), k) {
+            let at = pos(buf.as_slice(), k);
+            for j in last_c.saturating_add(1)..k {
+                if pos(buf.as_slice(), j) < SMVD {
+                    set_pos(buf, j, at);
+                }
+            }
+            last_c = k;
+        } else if cat(buf.as_slice(), k) == M {
+            last_c = k;
+        }
+    }
+    // Sorted by position, keeping the order of equals.
+    for j in 1..buf.len() {
+        let mut k = j;
+        for _ in 0..j {
+            if k == 0 || k >= buf.len() {
+                break;
+            }
+            if pos(buf.as_slice(), k - 1) <= pos(buf.as_slice(), k) {
+                break;
+            }
+            swap(buf, k - 1, k);
+            k -= 1;
+        }
+    }
+    // The base again; and several pre-base matras keep their order, each with its marks.
+    let end = buf.len();
+    base = end;
+    let mut first_matra = end;
+    let mut last_matra = end;
+    for k in 0..end {
+        let at = pos(buf.as_slice(), k);
+        if at == BASE_C {
+            base = k;
+            break;
+        }
+        if at == PRE_M {
+            if first_matra == end {
+                first_matra = k;
+            }
+            last_matra = k;
+        }
+    }
+    if first_matra < last_matra {
+        reverse(buf, first_matra, last_matra.saturating_add(1));
+        let mut from = first_matra;
+        for j in first_matra..last_matra.saturating_add(1) {
+            if cat(buf.as_slice(), j) == M {
+                reverse(buf, from, j.saturating_add(1));
+                from = j.saturating_add(1);
+            }
+        }
+    }
+    // The features each slot may take.
+    for k in 0..end {
+        if pos(buf.as_slice(), k) == RA_TO_BECOME_REPH {
+            add_mask(buf, k, RPHF);
+        }
+    }
+    let pre = if p.old { HALF } else { HALF | BLWF };
+    for k in 0..base.min(end) {
+        add_mask(buf, k, pre);
+    }
+    for k in base.saturating_add(1)..end {
+        add_mask(buf, k, BLWF | ABVF | PSTF);
+    }
+    // The old model: a Ra and halant before the base take `blwf` too, unless a joiner follows.
+    if p.old {
+        for k in 0..base.saturating_sub(1) {
+            if cat(buf.as_slice(), k) == RA && cat(buf.as_slice(), k.saturating_add(1)) == H && (k.saturating_add(2) == base || cat(buf.as_slice(), k.saturating_add(2)) != ZWJ) {
+                add_mask(buf, k, BLWF);
+                add_mask(buf, k.saturating_add(1), BLWF);
+            }
+        }
+    }
+    // A zero width non-joiner keeps the half form off the consonant before it.
+    for k in 1..end {
+        if joiner_at(buf.as_slice(), k) && cat(buf.as_slice(), k) == ZWNJ {
+            let mut j = k;
+            for _ in 0..end {
+                if j == 0 {
+                    break;
+                }
+                j -= 1;
+                if let Some(s) = buf.get_mut(j) {
+                    s.mask &= !HALF;
+                }
+                if j == 0 || consonant_at(buf.as_slice(), j) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The final reordering of a syllable's slots, once the basic features have applied
+/// (HarfBuzz's `final_reordering_syllable_indic`): the pre-base matra moved to just before the
+/// base, past half forms; the reph moved after the base and its matras; `init` for a pre-base
+/// matra at a word's start.
+fn last(p: &Plan, buf: &mut Vec<Slot>, word: bool) {
+    let end = buf.len();
+    // A virama that a ligature and then a multiple substitution left is a halant again.
+    if p.virama != 0 {
+        for k in 0..end {
+            if let Some(s) = buf.get_mut(k) {
+                if s.glyph == p.virama && s.ligated && s.multiplied {
+                    s.category = H;
+                    s.ligated = false;
+                    s.multiplied = false;
+                }
+            }
+        }
+    }
+    // The base: the first slot at or after the base's position (the one before it, if it is
+    // past it), back over nuktas and halants.
+    let mut base: usize = 0;
+    for _ in 0..end {
+        if base >= end {
+            break;
+        }
+        let at = pos(buf.as_slice(), base);
+        if at >= BASE_C {
+            if base > 0 && at > BASE_C {
+                base -= 1;
+            }
+            break;
+        }
+        base += 1;
+    }
+    if base == end && base > 0 && cat(buf.as_slice(), base - 1) == ZWJ && !buf.get(base - 1).map(|s| s.ligated).unwrap_or(true) {
+        base -= 1;
+    }
+    if base < end {
+        for _ in 0..end {
+            let c = cat(buf.as_slice(), base);
+            let ligated = buf.get(base).map(|s| s.ligated).unwrap_or(true);
+            if base == 0 || ligated || (c != N && c != H) {
+                break;
+            }
+            base -= 1;
+        }
+    }
+    // The pre-base matra: after the last halant before the base that no ligature took (but not
+    // one a joiner follows), else where it is.
+    if end > 1 && base > 0 {
+        let mut to = if base == end { base.saturating_sub(2) } else { base - 1 };
+        for _ in 0..end {
+            for _ in 0..end {
+                let c = cat(buf.as_slice(), to);
+                let free = !buf.get(to).map(|s| s.ligated).unwrap_or(true);
+                if to == 0 || (free && (c == M || c == H)) {
+                    break;
+                }
+                to -= 1;
+            }
+            if halant_at(buf.as_slice(), to) && pos(buf.as_slice(), to) != PRE_M {
+                if to.saturating_add(1) < end && cat(buf.as_slice(), to.saturating_add(1)) == ZWJ && to > 0 {
+                    to -= 1;
+                    continue;
+                }
+            } else {
+                to = 0;
+            }
+            break;
+        }
+        if to > 0 && pos(buf.as_slice(), to) != PRE_M {
+            let mut k = to;
+            for _ in 0..end {
+                if k == 0 {
+                    break;
+                }
+                if pos(buf.as_slice(), k - 1) == PRE_M {
+                    let from = k - 1;
+                    if from < base && base <= to {
+                        base -= 1;
+                    }
+                    move_slot(buf, from, to);
+                    to = to.saturating_sub(1);
+                }
+                k -= 1;
+            }
+        }
+    }
+    // The reph: after the first halant between it and the base that no ligature took (and a
+    // joiner after that), else at the end, before the signs, and before a final halant that
+    // follows a matra.
+    let end = buf.len();
+    let reph = match buf.get(0) {
+        Some(s) => end > 1 && s.position == RA_TO_BECOME_REPH && s.ligated && !s.multiplied,
+        None => false,
+    };
+    if reph {
+        let mut to: usize = 1;
+        for _ in 0..end {
+            if to >= base || halant_at(buf.as_slice(), to) {
+                break;
+            }
+            to += 1;
+        }
+        if to < base && halant_at(buf.as_slice(), to) {
+            if to.saturating_add(1) < base && joiner_at(buf.as_slice(), to.saturating_add(1)) {
+                to += 1;
+            }
+        } else {
+            to = end.saturating_sub(1);
+            for _ in 0..end {
+                if to == 0 || pos(buf.as_slice(), to) != SMVD {
+                    break;
+                }
+                to -= 1;
+            }
+            if halant_at(buf.as_slice(), to) {
+                for k in base.saturating_add(1)..end {
+                    if k >= to {
+                        break;
+                    }
+                    if cat(buf.as_slice(), k) == M {
+                        to = to.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        move_slot(buf, 0, to);
+    }
+    if word && pos(buf.as_slice(), 0) == PRE_M {
+        add_mask(buf, 0, INIT);
+    }
+}

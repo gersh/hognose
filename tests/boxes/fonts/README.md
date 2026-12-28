@@ -14,3 +14,8 @@ kerned):
 For `webfonts-woff2.html`, the same fonts as WOFF2, written by fontTools (`woff2.compress`):
 `serif.woff2` and `kern.woff2` with the default transforms (`glyf` and `loca`; `kern` has CFF
 outlines, so none), `bold.woff2` with `hmtx` transformed too, and `italic.woff2` with none.
+
+For `devanagari.html`, FreeSerif (`deva.woff`) and FreeSans (`devasans.woff`) cut down to
+printable ASCII and Devanagari with every layout feature kept (`--unicodes=U+20-7E,U+0900-097F,
+U+200C-200D,U+25CC --layout-features='*' --no-hinting --flavor=woff`), so that both browsers
+shape the text with the same `GSUB` and `GPOS`.

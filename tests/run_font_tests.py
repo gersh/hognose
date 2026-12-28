@@ -123,14 +123,14 @@ def check_gpos_kerning(binary, path, data, tt, rng):
 
 
 def attachments(tt):
-    """The `mark` and `mkmk` features' attachment subtables (types 4, 5 and 6, format 1, also
-    through extension lookups) in lookup order, as fontTools reads them."""
+    """The `mark`, `mkmk`, `abvm` and `blwm` features' attachment subtables (types 4, 5 and 6,
+    format 1, also through extension lookups) in lookup order, as fontTools reads them."""
     if "GPOS" not in tt:
         return []
     g = tt["GPOS"].table
     wanted = set()
     for fr in g.FeatureList.FeatureRecord if g.FeatureList else []:
-        if fr.FeatureTag in ("mark", "mkmk"):
+        if fr.FeatureTag in ("mark", "mkmk", "abvm", "blwm"):
             wanted.update(fr.Feature.LookupListIndex)
     out = []
     for i in sorted(wanted):
@@ -395,6 +395,74 @@ def check_joins(binary, path, data, tt):
     return bad == 0
 
 
+# Words whose shaping takes each part of the Indic model: conjuncts (akhn, rkrf), reph, the
+# pre-base matra before half forms, nukta forms, joiners, vowel signs on independent vowels.
+DEVANAGARI_WORDS = [
+    "क्ष", "त्र", "ज्ञ", "श्र", "र्क", "कि", "क्ति", "द्ध", "हिन्दी", "संस्कृत", "नमस्ते", "प्रकृति",
+    "स्त्री", "स्प", "द्व", "ह्य", "ट्ट", "कर्म", "र्कि", "क़", "ऩ्य", "ऱ्य", "अॅ", "आई",
+    "क\u094d\u200dष", "क\u094d\u200cष", "र\u094d\u200dक", "र\u094d\u0907", "\u093f", "\u094dक",
+    "कं्", "क्\u093c", "धर्मार्थ", "उज्ज्वल", "विश्वविद्यालय", "ज़िन्दगी", "मैं", "फ़्रांस",
+    "र्क्\u200d", "र्र्फ़",
+]
+
+
+def devanagari_sequences(rng, n):
+    """`n` random sequences of up to 7 Devanagari code points, weighted to make conjuncts: consonants
+    (Ra often), viramas, matras (the pre-base one often), signs, nuktas, joiners, independent
+    vowels, stress marks, and the broken clusters marks make without a base."""
+    cons = list(range(0x915, 0x93A)) + [0x958, 0x959, 0x95E]
+    pool = [(cons, 10), ([0x94D], 8), (list(range(0x93E, 0x94D)) + [0x93F] * 3, 5),
+            ([0x902, 0x901, 0x903], 2), ([0x93C], 1), ([0x200D, 0x200C], 1), ([0x930], 4),
+            (list(range(0x905, 0x915)), 1), ([0x951, 0x952], 0.3)]
+    groups, weights = [p for p, _ in pool], [w for _, w in pool]
+    return [[rng.choice(rng.choices(groups, weights)[0]) for _ in range(rng.randint(1, 7))] for _ in range(n)]
+
+
+def check_devanagari(binary, path, data, tt, rng, randoms=1500):
+    """Devanagari shaped (`shaping::deva` through `glyphdump shape`) glyph for glyph as HarfBuzz
+    shapes it, words and random sequences, by the font's `dev2` script and again, in a copy
+    without it, by `deva` (the old model: the halant after the last consonant)."""
+    import uharfbuzz as hb
+    cmap = tt.getBestCmap()
+    index = {name: k for k, name in enumerate(tt.getGlyphOrder())}
+    seqs = [[ord(c) for c in w] for w in DEVANAGARI_WORDS] + devanagari_sequences(rng, randoms)
+    copies = [("", data)]
+    scripts = [s.ScriptTag for s in tt["GSUB"].table.ScriptList.ScriptRecord]
+    if "dev2" in scripts and "deva" in scripts:
+        old = TTFont(io.BytesIO(data))
+        records = old["GSUB"].table.ScriptList.ScriptRecord
+        old["GSUB"].table.ScriptList.ScriptRecord = [s for s in records if s.ScriptTag != "dev2"]
+        old["GSUB"].table.ScriptList.ScriptCount -= 1
+        buf = io.BytesIO()
+        old.save(buf)
+        copies.append((" (deva only)", buf.getvalue()))
+    good = True
+    for label, font_data in copies:
+        font = hb.Font(hb.Face(font_data))
+        args = ["shape"]
+        for s in seqs:
+            args += s + [0]
+        out = dump(binary, args, font_data).decode().split("\n")
+        bad = 0
+        for s, line in zip(seqs, out):
+            buf = hb.Buffer()
+            buf.add_codepoints(s)
+            buf.direction, buf.script = "ltr", "Deva"
+            hb.shape(font, buf, {})
+            # HarfBuzz keeps a joiner as a hidden glyph (the space's); the shaper drops it.
+            hidden = index.get(cmap.get(0x20), -1) if 0x200C in s or 0x200D in s else -1
+            want = " ".join(str(i.codepoint) for i in buf.glyph_infos if i.codepoint != hidden)
+            if line.strip() != want:
+                bad += 1
+                if bad <= 5:
+                    print(f"      {''.join(map(chr, s))} {[hex(c) for c in s]}: ours {line.strip()!r}, HarfBuzz {want!r}")
+        if len(out) < len(seqs):
+            bad += len(seqs) - len(out)
+        print(f"{'ok   ' if bad == 0 else 'FAIL '} {os.path.basename(path)}{label}: {len(DEVANAGARI_WORDS)} Devanagari words and {randoms} random sequences shaped ({bad} wrong)")
+        good &= bad == 0
+    return good
+
+
 def main():
     # A collection (.ttc) is read as its first font, by us and by both references.
     paths = [a for a in sys.argv[1:] if a.endswith((".ttf", ".otf", ".ttc"))]
@@ -432,6 +500,8 @@ def main():
             continue
         ok &= check_kerning(binary, path, data, tt, rng)
         ok &= check_attachment(binary, path, data, tt, rng)
+        if 0x915 in (tt.getBestCmap() or {}) and "GSUB" in tt:
+            ok &= check_devanagari(binary, path, data, tt, random.Random(3))
         ok &= check_rendering(binary, path, data, tt, count, rng, verbose)
         if path.endswith(".ttc"):
             continue

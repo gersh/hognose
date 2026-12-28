@@ -103,6 +103,12 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
 
 Hinting (the bytecode interpreter and the CFF hinter), variable fonts (`gvar`, CFF2) and color glyphs are not done.
 
+Shaping with `GSUB` (Devanagari's conjuncts, reph and matras) is the `shaping` crate's, over
+the table offsets `Font` keeps (`gsub`, `gdef`) and `gpos::coverage` and `gpos::class`; its
+marks and reph are placed here, by the `abvm` and `blwm` features' attachments as well as
+`mark` and `mkmk`'s. `run_font_tests.py` checks a font with Devanagari glyph for glyph against
+HarfBuzz (`glyphdump shape`).
+
 ## How it is tested
 
 `glyphdump` is a small CLI over the crate. It reads a command line, then the font file, from

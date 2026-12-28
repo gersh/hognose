@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Devanagari is shaped.** A new crate, `shaping`, applies a font's own `GSUB` to
+  Devanagari as OpenType's Indic model has it (syllables, the reph, half and below-base forms,
+  conjuncts, the pre-base matra moved before its cluster), proved total whatever the font's
+  bytes, and gives the same glyphs as HarfBuzz on every word and random sequence tried in
+  FreeSerif and FreeSans. Pages, find and selection use it (canvas text doesn't yet); Devanagari marks also
+  take their `abvm` and `blwm` positions.
 - **`:hover`, `:active`, `:focus` and `:checked`.** Style sheets' user-action classes match in
   the window: `:hover` on the element under the pointer and its ancestors, `:active` while the
   button is held, `:focus`, `:focus-within` and `:focus-visible` (after Tab, or on a field that
