@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Frames draw their style sheets and images.** A frame from its `src` now has its linked
+  style sheets and its images, fetched as the frame document's own `Content-Security-Policy`
+  allows (and the page's policy put back after). The frames' images share one store, so
+  together they're bounded as a page's are: 32 images and 256 MiB of pixels.
 - **Scripts copy memory natively.** QuickJS is built with bulk memory, so its memcpy and
   memset are single `memory.copy` and `memory.fill` instructions, and the interpreter does
   those as one slice copy or fill (proved in bounds). Benchmarks that build objects and
@@ -13,8 +17,8 @@ new; the README has what is verified and how it is tested.
   gives over http or https, laid out at the frame's size, transparent where it draws nothing
   (99.8% of pixels as Chromium on `tests/boxes/frames.html`). A frame's `src` follows the
   page's `frame-src`, and the document is shown only if its `frame-ancestors`, else its
-  `X-Frame-Options`, allows the page. Frames are pictures for now: their own scripts, images
-  and frames aren't loaded, and clicks don't reach into them. A frame's document is fetched
+  `X-Frame-Options`, allows the page. Frames are pictures for now: their own scripts and
+  frames aren't loaded, and clicks don't reach into them. A frame's document is fetched
   after its page is shown, with the page's pictures, so a slow one doesn't hold the page back. With
   scripts on, a same-origin frame's document is still asked for twice: by the page's scripts
   (for `contentDocument`) and to be drawn.

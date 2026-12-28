@@ -1,13 +1,20 @@
 //! Frames' documents from their `src`: fetched as the page's other resources are, kept only if
 //! the page's policy lets it load them (`frame-src`) and they agree to be framed by it (their
 //! `frame-ancestors`, else their `X-Frame-Options`). Each is drawn as a picture
-//! (`boxes::frame`): its own scripts, frames, style sheets and images aren't loaded.
+//! (`boxes::frame`), with its style sheets and images, fetched as its own policy (its
+//! `Content-Security-Policy` header and `<meta>`) allows; its own scripts and frames aren't
+//! loaded. The frames' images share one store, so together they are bounded as a page's are.
 
 use html::{Dom, Tag};
 use net::Fetched;
 use web::url::Url;
 
-use crate::{Fetcher, decode, is_html, is_text, plain_html, policy, same_origin, send_with};
+use boxes::Picture;
+use boxes::frame::Page;
+use boxes::paint::Bitmap;
+
+use crate::pictures::MAX_BYTES;
+use crate::{Fetcher, Pictures, SEEN_PIXELS, base_url, decode, fetch_pictures, image_sources, is_html, is_text, no_pictures, plain_html, policy, same_origin, send_with, sheets_of, uses_of};
 
 /// Whether `got`, fetched for a frame of the page at `page`, may be shown there: by its own
 /// policies' `frame-ancestors` if they have one, else by its `X-Frame-Options` (HTML §7.1.7:
@@ -71,11 +78,14 @@ pub fn frame_sources(dom: &Dom, root: usize, base: &Url, page: &Url, f: &Fetcher
 }
 
 /// The documents of the frames `sources` (from `frame_sources`) of the page at `page`, fetched
-/// as HTML or plain text, those that agree to be framed by it (`may_frame`).
+/// as HTML or plain text, those that agree to be framed by it (`may_frame`), each with its
+/// style sheets and images.
 #[partial]
 #[unconfined]
-pub fn fetch_frames(sources: &[(usize, Url)], page: &Url, f: &mut Fetcher) -> Vec<(usize, Vec<u8>)> {
-    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+pub fn fetch_frames(sources: &[(usize, Url)], page: &Url, f: &mut Fetcher) -> Vec<Page> {
+    let mut out: Vec<Page> = Vec::new();
+    let mut store = no_pictures();
+    let mut bytes: usize = 0;
     for (n, url) in sources {
         let n = *n;
         let origin = net::by_page(page, false);
@@ -90,11 +100,58 @@ pub fn fetch_frames(sources: &[(usize, Url)], page: &Url, f: &mut Fetcher) -> Ve
             None => None,
         };
         let text = decode(got.body.as_slice(), ct);
-        if is_html(&got.content_type) {
-            out.push((n, text));
+        let html = if is_html(&got.content_type) {
+            text
         } else if is_text(&got.content_type) {
-            out.push((n, plain_html(text.as_slice())));
-        }
+            plain_html(text.as_slice())
+        } else {
+            continue
+        };
+        out.push(page_of(n, html, &got, f, &mut store, &mut bytes));
     }
     out
+}
+
+/// Frame `n`'s document `html` (from `got`) with its style sheets and images, fetched under its
+/// own policy: the page's is set aside meanwhile and put back after. Its images go in `store`,
+/// shared by the page's frames, and their pixels are copied out while `bytes` stays within
+/// `MAX_BYTES`; past it an image is left out.
+#[partial]
+#[unconfined]
+fn page_of(n: usize, html: Vec<u8>, got: &Fetched, f: &mut Fetcher, store: &mut Pictures, bytes: &mut usize) -> Page {
+    let dom = html::parse(html.as_slice()).dom;
+    let Some(root) = boxes::frame::root_of(&dom) else {
+        return Page { node: n, html, sheets: Vec::new(), pictures: Vec::new(), bitmaps: Vec::new() }
+    };
+    let saved = (f.page.clone(), f.csp_header.clone(), f.policy.clone());
+    policy::adopt(f, &got.url, got.csp.as_slice());
+    let base = base_url(&dom, &got.url);
+    let sheets = sheets_of(&dom, root, &base, f);
+    // Only the images its policy allows: the store may have others' from an earlier frame.
+    let mut sources: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (node, u) in image_sources(&dom, root, &base, SEEN_PIXELS) {
+        if let Some(url) = web::url::parse(u.as_slice(), Some(&base)) {
+            if policy::permitted(f, csp::IMG, &url, &base) {
+                sources.push((node, u));
+            }
+        }
+    }
+    fetch_pictures(sources.as_slice(), &base, f, store);
+    f.page = saved.0;
+    f.csp_header = saved.1;
+    f.policy = saved.2;
+    let mut pictures: Vec<Picture> = Vec::new();
+    let mut bitmaps: Vec<Bitmap> = Vec::new();
+    for (node, k) in uses_of(sources.as_slice(), store) {
+        let Some(im) = store.pictures().get(k) else {
+            continue
+        };
+        if im.width == 0 || im.height == 0 || im.rgba.len() > MAX_BYTES - (*bytes).min(MAX_BYTES) {
+            continue;
+        }
+        *bytes = bytes.saturating_add(im.rgba.len());
+        pictures.push(Picture { node, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized });
+        bitmaps.push(Bitmap { node, width: im.width, height: im.height, rgba: im.rgba.clone() });
+    }
+    Page { node: n, html, sheets, pictures, bitmaps }
 }

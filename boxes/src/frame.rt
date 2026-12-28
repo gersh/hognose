@@ -2,12 +2,13 @@
 //! a picture, which the frame then shows as an image shows its own. A frame is transparent where
 //! its document draws nothing, as Chromium's are: unless its root or body has a background, it
 //! is drawn twice, over black and over white, and each pixel's opacity is read from the
-//! difference. Its own frames, pictures and web fonts aren't drawn, and it has no scripts.
+//! difference. A frame fetched from its `src` comes with its style sheets and images (`Page`);
+//! its own frames, background images and web fonts aren't drawn, and it has no scripts.
 
 use html::{Dom, Tag};
 
 use crate::paint::{Bitmap, display_list, paint};
-use crate::{Doc, Kind, Layout, layout, visual_of};
+use crate::{Doc, Kind, Layout, Picture, layout, visual_of};
 use font::{Cache, Font};
 use raster::Canvas;
 
@@ -15,7 +16,20 @@ use raster::Canvas;
 pub const MAX_FRAMES: usize = 16;
 pub const MAX_SIDE: i64 = 4096;
 
-fn root_of(dom: &Dom) -> Option<usize> {
+/// A frame's document as its `src` gave it, with what it needs to be drawn: its style sheets
+/// (`<style>` and linked, in order) and its images' sizes and pixels, by the nodes of
+/// `html::parse(html)`.
+#[derive(Clone, Drop)]
+pub struct Page {
+    pub node: usize,
+    pub html: Vec<u8>,
+    pub sheets: Vec<Vec<u8>>,
+    pub pictures: Vec<Picture>,
+    pub bitmaps: Vec<Bitmap>,
+}
+
+/// The document element of `dom`, the root a frame's document is laid out from.
+pub fn root_of(dom: &Dom) -> Option<usize> {
     for &c in dom.children(0) {
         if dom.is_html(c, Tag::Html) {
             return Some(c);
@@ -43,14 +57,19 @@ fn channels(p: u32) -> [u32; 3] {
 }
 
 /// The document `page` (a frame's `srcdoc`, or what its `src` gave) drawn at `w` × `h` CSS
-/// pixels in the browser's `fonts`, as the picture of node `node`; none if it has no root.
-pub fn draw(page: &[u8], fonts: &[Font], node: usize, w: i64, h: i64) -> Option<Bitmap> {
+/// pixels in the browser's `fonts`, as the picture of node `node`; none if it has no root. Its
+/// style sheets are `sheets`, or without them its `<style>` elements; its images are
+/// `pictures` and `bitmaps`.
+pub fn draw(page: &[u8], sheets: Option<&[Vec<u8>]>, pictures: &[Picture], bitmaps: &[Bitmap], fonts: &[Font], node: usize, w: i64, h: i64) -> Option<Bitmap> {
     let w = w.max(1).min(MAX_SIDE);
     let h = h.max(1).min(MAX_SIDE);
     let mut dom = html::parse(page).dom;
     let root = root_of(&dom)?;
     let screen = Some(css::media::Screen { width: w, height: h });
-    let sheets = css::cascade::style_elements(&dom, root);
+    let sheets = match sheets {
+        Some(s) => s.to_vec(),
+        None => css::cascade::style_elements(&dom, root),
+    };
     css::generated::generate(&mut dom, root, sheets.as_slice(), screen);
     let styles = css::cascade::compute_on(&dom, root, sheets.as_slice(), screen);
     let (visuals, grids) = visual::compute_grids(&dom, root, sheets.as_slice(), w, h, styles.as_slice());
@@ -61,7 +80,7 @@ pub fn draw(page: &[u8], fonts: &[Font], node: usize, w: i64, h: i64) -> Option<
         grids: &grids,
         fonts,
         faces: &[],
-        pictures: &[],
+        pictures,
         controls: &[],
         focus: usize::MAX,
         width: w,
@@ -73,7 +92,7 @@ pub fn draw(page: &[u8], fonts: &[Font], node: usize, w: i64, h: i64) -> Option<
     let mut caches: Vec<Cache> = Vec::new();
     let own = own_background(&d, root);
     let mut dark = Canvas::new(cw, ch, if own { l.canvas & 0xffffff } else { 0 })?;
-    paint(items.as_slice(), &mut dark, fonts, &mut caches, &[], 0);
+    paint(items.as_slice(), &mut dark, fonts, &mut caches, bitmaps, 0);
     let mut rgba: Vec<u8> = Vec::new();
     if own {
         for &p in dark.pixels() {
@@ -83,7 +102,7 @@ pub fn draw(page: &[u8], fonts: &[Font], node: usize, w: i64, h: i64) -> Option<
         return Some(Bitmap { node, width: cw, height: ch, rgba });
     }
     let mut light = Canvas::new(cw, ch, 0xffffff)?;
-    paint(items.as_slice(), &mut light, fonts, &mut caches, &[], 0);
+    paint(items.as_slice(), &mut light, fonts, &mut caches, bitmaps, 0);
     for (&p, &q) in dark.pixels().iter().zip(light.pixels().iter()) {
         let b = channels(p);
         let wh = channels(q);
@@ -106,7 +125,7 @@ pub fn draw(page: &[u8], fonts: &[Font], node: usize, w: i64, h: i64) -> Option<
 /// The pictures of the frames laid out in `l` with a document: their `srcdoc`, else the one
 /// `pages` holds for them (what their `src` gave, by node), each drawn at its content size; at
 /// most `MAX_FRAMES`.
-pub fn frames(d: &Doc, l: &Layout, pages: &[(usize, Vec<u8>)]) -> Vec<Bitmap> {
+pub fn frames(d: &Doc, l: &Layout, pages: &[Page]) -> Vec<Bitmap> {
     let mut out: Vec<Bitmap> = Vec::new();
     for b in l.boxes.as_slice() {
         if out.len() >= MAX_FRAMES {
@@ -115,19 +134,24 @@ pub fn frames(d: &Doc, l: &Layout, pages: &[(usize, Vec<u8>)]) -> Vec<Bitmap> {
         if b.kind != Kind::Image || !d.dom.is_html(b.node, Tag::Iframe) || out.iter().any(|m| m.node == b.node) {
             continue;
         }
+        let fetched = pages.iter().find(|p| p.node == b.node);
         let page: Option<&[u8]> = match d.dom.attribute(b.node, b"srcdoc") {
             Some(s) => Some(s),
-            None => pages.iter().find(|p| p.0 == b.node).map(|p| p.1.as_slice()),
+            None => fetched.map(|p| p.html.as_slice()),
         };
         let Some(page) = page else {
             continue
+        };
+        let (sheets, pictures, bitmaps): (Option<&[Vec<u8>]>, &[Picture], &[Bitmap]) = match (d.dom.attribute(b.node, b"srcdoc"), fetched) {
+            (None, Some(p)) => (Some(p.sheets.as_slice()), p.pictures.as_slice(), p.bitmaps.as_slice()),
+            _ => (None, &[], &[]),
         };
         let w = b.content_width().saturating_add(32) / 64;
         let h = b.h.saturating_sub(b.vertical_extra()).saturating_add(32) / 64;
         if w <= 0 || h <= 0 {
             continue;
         }
-        if let Some(m) = draw(page, d.fonts, b.node, w, h) {
+        if let Some(m) = draw(page, sheets, pictures, bitmaps, d.fonts, b.node, w, h) {
             out.push(m);
         }
     }
