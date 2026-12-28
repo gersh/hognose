@@ -183,6 +183,17 @@ values per instruction (a register-based code) or compiled code; the roadmap has
   JSON 5%. Two planted byte-order bugs in them failed 30 and 123 spec checks.
   What is left is mostly the dispatch itself: the checks at the head of the loop and the jump
   through the table, which only fewer, bigger instructions or compiled code would cut.
+- **Bulk memory in QuickJS, and native `memory.copy` and `memory.fill`.** QuickJS-ng and the
+  page engine are built with `-mbulk-memory` (`jsdom/engine/build.sh`), so memcpy and memset
+  are one instruction rather than a loop of interpreted loads and stores. `memory.copy` of
+  ranges that don't overlap is one `copy_from_slice` between the halves of a split, and
+  `memory.fill` one `fill`; overlapping copies keep the byte loop. Against the build before
+  (`jsrun/bench/run.py`, two runs interleaved): the element objects 12–15% faster, JSON 6–11%,
+  regex 5–7%, `fib` unchanged; a page running the JSON and element benchmarks in `jspage` 7%
+  (1.80 s → 1.68 s). The page tests didn't move beyond their noise. `-O3` in place of `-O2`
+  for the engine changed nothing measurable. Planted bugs: the halves swapped and overlapping
+  ranges taken as apart are refused by the prover; a fill one byte short failed 43 spec
+  checks.
 - **Tried and set aside: a lazy operand stack.** The compiler kept `local.get` and
   `i32.const` pending and compiled an i32 operation on them as one instruction on frame
   slots, writing straight into a local when `local.set` or `local.tee` followed. QuickJS ran

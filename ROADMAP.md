@@ -250,6 +250,9 @@ suite is twice as fast as today.
   faster, and the page tests run 1.7× faster than before R3 (7.5 s → 4.4 s). What is left of
   them is mostly the pages' own work: a 5 MB `localStorage` value, jQuery, and decoding and
   compiling the engine (about 25 ms).
+- Bulk memory: QuickJS built with `-mbulk-memory`, and the interpreter's `memory.copy` and
+  `memory.fill` one slice operation each. Done: 5–15% on the benchmarks that copy, 7% on a
+  script-heavy page, `fib` unchanged (`wasm/README.md`, Tuning).
 - Research: a verified compiler from WebAssembly to x86-64, so that compiled code inherits the
   sandbox proof. This is a big project and what it would take for heavy apps.
 

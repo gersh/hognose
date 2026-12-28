@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Scripts copy memory natively.** QuickJS is built with bulk memory, so its memcpy and
+  memset are single `memory.copy` and `memory.fill` instructions, and the interpreter does
+  those as one slice copy or fill (proved in bounds). Benchmarks that build objects and
+  strings run 5–15% faster.
 - **Frames show their documents.** An `<iframe>` draws its `srcdoc`, or the document its `src`
   gives over http or https, laid out at the frame's size, transparent where it draws nothing
   (99.8% of pixels as Chromium on `tests/boxes/frames.html`). A frame's `src` follows the

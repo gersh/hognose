@@ -81,4 +81,5 @@ and so does each WASI call.
   these 1.6–1.9× faster (JSON 2.6 s, `fib` 0.90 s before them), and fused instructions and dispatch by class,
   1.05–1.33× before that, when it was 5.9–6.5 ns per WebAssembly instruction. The native times are
   small enough that the ratios are rough, and the machine's timings vary by 10–20% from run to
-  run.
+  run. Since then QuickJS is built with bulk memory, which took the element objects 12–15%
+  and JSON 6–11% further (`wasm/README.md`, Tuning).
