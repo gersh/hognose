@@ -109,8 +109,8 @@ shows (the README's site table lists what the suite's sites miss):
   allow it) in the window, drawn as pictures with their style sheets, images, background
   images and web fonts (fetched as their own policy allows): their own scripts and frames
   aren't loaded, a click in one follows only its links (by their target or `<base target>`:
-  the frame itself, or the window), scrolling doesn't reach into them, and the text
-  browser doesn't show them.
+  the frame itself, or the window), the wheel scrolls one (and the page once it can't go
+  further), and the text browser doesn't show them.
 
 **JavaScript is slow.** The interpreter takes about 1.8 ns per WebAssembly instruction. That
 makes QuickJS 50–90× slower than native, and a JIT browser is faster again. Menus and content

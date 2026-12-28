@@ -4,6 +4,9 @@
 //! is drawn twice, over black and over white, and each pixel's opacity is read from the
 //! difference. A frame fetched from its `src` comes with its style sheets and images (`Page`);
 //! its own frames, background images and web fonts aren't drawn, and it has no scripts.
+//!
+//! A frame scrolls: it is drawn from an offset down its document, kept within it (`offset`),
+//! and a wheel step it can't take that way goes on to the page (`chain`).
 
 use html::{Dom, Tag};
 use web::url::Url;
@@ -169,10 +172,12 @@ pub fn doc_of<'a>(l: &'a Laid, fonts: &'a [Font]) -> Doc<'a> {
 }
 
 /// The document `page` (a frame's `srcdoc`, or what its `src` gave) drawn at `w` × `h` CSS
-/// pixels in the browser's `fonts`, as the picture of node `node`; none if it has no root. Its
-/// style sheets, images, background images and web fonts are those of `parts` (what the loader
+/// pixels in the browser's `fonts`, as the picture of node `node`, scrolled `scroll` CSS pixels
+/// down it (kept within it by `offset`); none if it has no root. With it, the document's
+/// height in CSS pixels (at least `h`, as a layout is at least its view's height). Its style
+/// sheets, images, background images and web fonts are those of `parts` (what the loader
 /// fetched for its `src`); without it, only its `<style>` elements.
-pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i64, h: i64) -> Option<Bitmap> {
+pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i64, h: i64, scroll: i64) -> Option<(Bitmap, i64)> {
     let laid = arrange(page, parts, fonts, w, h)?;
     let d = doc_of(&laid, fonts);
     let fonts = d.fonts;
@@ -181,20 +186,22 @@ pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i
     let bitmaps = laid.bitmaps.as_slice();
     let items = display_list(&d, l, root);
     let (cw, ch) = (laid.w.max(1) as usize, laid.h.max(1) as usize);
+    let tall = l.height / 64;
+    let top = offset(scroll, tall, laid.h);
     let mut caches: Vec<Cache> = Vec::new();
     let own = own_background(&d, root);
     let mut dark = Canvas::new(cw, ch, if own { l.canvas & 0xffffff } else { 0 })?;
-    paint(items.as_slice(), &mut dark, fonts, &mut caches, bitmaps, 0);
+    paint(items.as_slice(), &mut dark, fonts, &mut caches, bitmaps, top);
     let mut rgba: Vec<u8> = Vec::new();
     if own {
         for &p in dark.pixels() {
             let c = channels(p);
             rgba.extend_from_slice(&[c[0].min(255) as u8, c[1].min(255) as u8, c[2].min(255) as u8, 255]);
         }
-        return Some(Bitmap { node, width: cw, height: ch, rgba });
+        return Some((Bitmap { node, width: cw, height: ch, rgba }, tall));
     }
     let mut light = Canvas::new(cw, ch, 0xffffff)?;
-    paint(items.as_slice(), &mut light, fonts, &mut caches, bitmaps, 0);
+    paint(items.as_slice(), &mut light, fonts, &mut caches, bitmaps, top);
     for (&p, &q) in dark.pixels().iter().zip(light.pixels().iter()) {
         let b = channels(p);
         let wh = channels(q);
@@ -211,7 +218,60 @@ pub fn draw(page: &[u8], parts: Option<&Page>, fonts: &[Font], node: usize, w: i
             rgba.extend_from_slice(&[un(b[0]), un(b[1]), un(b[2]), a.min(255) as u8]);
         }
     }
-    Some(Bitmap { node, width: cw, height: ch, rgba })
+    Some((Bitmap { node, width: cw, height: ch, rgba }, tall))
+}
+
+/// How far down a frame shows its document, for an offset of `scroll` CSS pixels, a document
+/// `tall` pixels high and a view `view` high: within 0 to `tall - view`, and 0 if the document
+/// is no taller than the view. The height and the view are first kept within 0 to 2^40.
+pub fn offset(scroll: i64, tall: i64, view: i64) -> i64
+    ensures low { pos 0 ≤ℤ result }
+    ensures high { pos 0 ≤ℤ tall -ℤ view → result ≤ℤ tall -ℤ view }
+    ensures short { tall ≤ℤ view → result ≡ pos 0 }
+    ensures kept { (pos 0 ≤ℤ scroll) → (scroll ≤ℤ tall -ℤ view) → (pos 0 ≤ℤ view) → (tall ≤ℤ pos 1099511627776) → result ≡ scroll }
+{
+    let t = if tall < 0 { 0 } else if tall > (1 << 40) { 1 << 40 } else { tall };
+    let v = if view < 0 { 0 } else if view > (1 << 40) { 1 << 40 } else { view };
+    // 0 ≤ v < t ≤ 2^40, so this doesn't overflow.
+    let top = if t > v { t - v } else { 0 };
+    if scroll < 0 { 0 } else if scroll > top { top } else { scroll }
+}
+
+/// A wheel step of `d` CSS pixels (down if positive) over a frame scrolled `scroll` down a
+/// document `tall` pixels high in a view `view` high: the frame's new offset, and what of the
+/// step is left for the page. The offset is first kept within the document (as `offset` keeps
+/// it). If the frame can move at all that way, it takes the whole step, stopping at its end
+/// (0 or `tall - view`), and nothing is left; else (it is at that end already, its document is
+/// no taller than it, or `d` is 0) it stays and the page gets all of `d`. The height, the view
+/// and the step are first kept within ±2^40.
+pub fn chain(scroll: i64, d: i64, tall: i64, view: i64) -> (i64, i64)
+    ensures low { pos 0 ≤ℤ result.0 }
+    ensures high { pos 0 ≤ℤ tall -ℤ view → result.0 ≤ℤ tall -ℤ view }
+    ensures short { tall ≤ℤ view → (result.0 ≡ pos 0) × (result.1 ≡ d) }
+    ensures either { (result.1 ≡ pos 0) ⊎ (result.1 ≡ d) }
+    ensures kept { (pos 0 ≤ℤ scroll) → (scroll ≤ℤ tall -ℤ view) → (pos 0 ≤ℤ view) → (tall ≤ℤ pos 1099511627776) → result.1 ≢ pos 0 → result.0 ≡ scroll }
+    ensures down { (pos 0 <ℤ d) → (d ≤ℤ pos 1099511627776) → (pos 0 ≤ℤ scroll) → (scroll <ℤ tall -ℤ view) → (pos 0 ≤ℤ view) → (tall ≤ℤ pos 1099511627776) → result.1 ≡ pos 0 }
+    ensures up { (pos 0 ≤ℤ d +ℤ pos 1099511627776) → (d <ℤ pos 0) → (pos 0 <ℤ scroll) → (scroll ≤ℤ tall -ℤ view) → (pos 0 ≤ℤ view) → (tall ≤ℤ pos 1099511627776) → result.1 ≡ pos 0 }
+{
+    let t = if tall < 0 { 0 } else if tall > (1 << 40) { 1 << 40 } else { tall };
+    let v = if view < 0 { 0 } else if view > (1 << 40) { 1 << 40 } else { view };
+    let step = if d < -(1 << 40) { -(1 << 40) } else if d > (1 << 40) { 1 << 40 } else { d };
+    let top = if t > v { t - v } else { 0 };
+    let now = if scroll < 0 { 0 } else if scroll > top { top } else { scroll };
+    // 0 ≤ now ≤ 2^40 and |step| ≤ 2^40: the sum doesn't overflow.
+    let to = now + step;
+    let to = if to < 0 { 0 } else if to > top { top } else { to };
+    if to != now { (to, 0) } else { (now, d) }
+}
+
+/// The offset `scrolls` holds for frame `node` (node, CSS pixels), the first one; 0 for none.
+pub fn scroll_of(scrolls: &[(usize, i64)], node: usize) -> i64 {
+    for e in scrolls {
+        if e.0 == node {
+            return e.1;
+        }
+    }
+    0
 }
 
 /// The size a frame's document is laid out at, in CSS pixels, for a content box of `cw` × `ch`
@@ -262,9 +322,12 @@ pub fn to_frame(fx: i64, fy: i64, cw: i64, ch: i64, w: i64, h: i64) -> Option<(i
 
 /// The pictures of the frames laid out in `l` with a document: the one `pages` holds for them
 /// (what their `src` gave, or a link in them, by node), else their `srcdoc`, each drawn at its
-/// content size; at most `MAX_FRAMES`.
-pub fn frames(d: &Doc, l: &Layout, pages: &[Page]) -> Vec<Bitmap> {
+/// content size, scrolled down it as far as `scrolls` says for its node (CSS pixels, kept
+/// within the document by `offset`); at most `MAX_FRAMES`. With them, for each one drawn, its
+/// node, its document's height and its view's height, in CSS pixels (what `chain` takes).
+pub fn frames(d: &Doc, l: &Layout, pages: &[Page], scrolls: &[(usize, i64)]) -> (Vec<Bitmap>, Vec<(usize, i64, i64)>) {
     let mut out: Vec<Bitmap> = Vec::new();
+    let mut sizes: Vec<(usize, i64, i64)> = Vec::new();
     for b in l.boxes.as_slice() {
         if out.len() >= MAX_FRAMES {
             break;
@@ -279,9 +342,11 @@ pub fn frames(d: &Doc, l: &Layout, pages: &[Page]) -> Vec<Bitmap> {
         if w <= 0 || h <= 0 {
             continue;
         }
-        if let Some(m) = draw(page, parts, d.fonts, b.node, w, h) {
+        if let Some((m, tall)) = draw(page, parts, d.fonts, b.node, w, h, scroll_of(scrolls, b.node)) {
             out.push(m);
+            // The view as `arrange` keeps it (h > 0 here).
+            sizes.push((b.node, tall, h.min(MAX_SIDE)));
         }
     }
-    out
+    (out, sizes)
 }

@@ -1,0 +1,120 @@
+//! Wheel scrolling in frames (`<iframe>`): a wheel step over a frame scrolls its document, as
+//! far as it goes that way; a step it can't take at all (it is at its end that way, or its
+//! document is no taller than it) scrolls the page instead (`boxes::frame::chain`). Each
+//! frame's offset is kept in the page (`Page::frame_scroll`, CSS pixels by node) while it shows
+//! the same document, also when the page is laid out again; the frames are drawn at it
+//! (`boxes::frame::frames`), and a click in a frame hits its document where it is scrolled to
+//! (`framelink::frame_at`). Frames in frames aren't drawn, so they don't scroll.
+
+use crate::page::*;
+
+/// The heights frame `node` of `a` was drawn with: its document's and its view's, in CSS
+/// pixels; none for a frame that wasn't drawn.
+#[total]
+pub fn sizes(a: &Arranged, node: usize) -> Option<(i64, i64)> {
+    for s in a.frame_sizes.as_slice() {
+        if s.0 == node {
+            return Some((s.1, s.2));
+        }
+    }
+    None
+}
+
+/// How far frame `node` of `a` is scrolled as drawn, in CSS pixels: its offset in `scrolls`,
+/// kept within its document as `boxes::frame::draw` keeps it; 0 for a frame not drawn.
+#[total]
+pub fn shown(a: &Arranged, scrolls: &[(usize, i64)], node: usize) -> i64 {
+    match sizes(a, node) {
+        Some((tall, view)) => boxes::frame::offset(boxes::frame::scroll_of(scrolls, node), tall, view),
+        None => 0,
+    }
+}
+
+/// `scrolls` without frame `node`'s offset.
+#[total]
+pub fn without(scrolls: &[(usize, i64)], node: usize) -> Vec<(usize, i64)> {
+    let mut out: Vec<(usize, i64)> = Vec::new();
+    for e in scrolls {
+        if e.0 != node {
+            out.push((e.0, e.1));
+        }
+    }
+    out
+}
+
+/// `scrolls` with frame `node`'s offset `s`, in place of the one it had.
+#[total]
+pub fn put(scrolls: &[(usize, i64)], node: usize, s: i64) -> Vec<(usize, i64)> {
+    let mut out = without(scrolls, node);
+    out.push((node, s));
+    out
+}
+
+/// A wheel step of `d` window pixels (down if positive) at window point `(x, y)`: taken by the
+/// frame there, if there is one and it can scroll that way at all, which is then drawn again
+/// at its new offset. What is left, all of `d` or nothing, is for the page (`input::scroll_by`).
+#[partial]
+#[unconfined]
+pub fn wheel(b: &mut Browser, x: i64, y: i64, d: i64) -> i64 {
+    if y < crate::tabs::top(b) {
+        return d;
+    }
+    let Some((node, _, _)) = crate::framelink::frame_at(b, x, y) else {
+        return d
+    };
+    let (now, tall, view) = match &b.page.arranged {
+        Some(a) => match sizes(a, node) {
+            Some((tall, view)) => (shown(a, b.page.frame_scroll.as_slice(), node), tall, view),
+            None => return d,
+        },
+        None => return d,
+    };
+    let (to, rest) = boxes::frame::chain(now, d, tall, view);
+    if to != now {
+        b.page.frame_scroll = put(b.page.frame_scroll.as_slice(), node, to);
+        redraw(b, node);
+    }
+    rest
+}
+
+/// Draws frame `node` of the page again at its offset, in place of the picture it had: its
+/// document laid out at the size `boxes::frame::frames` drew it, without laying out the page.
+#[partial]
+#[unconfined]
+fn redraw(b: &mut Browser, node: usize) {
+    let drawn = match &b.page.arranged {
+        Some(a) => match crate::framelink::content_box(a, node) {
+            Some((_, _, cw, ch)) => {
+                let (w, h) = boxes::frame::frame_size(cw, ch);
+                match boxes::frame::source_of(&a.dom, node, b.page.frames.as_slice()) {
+                    Some((page, parts)) => {
+                        let scroll = boxes::frame::scroll_of(b.page.frame_scroll.as_slice(), node);
+                        boxes::frame::draw(page, parts, fonts_of(b), node, w, h, scroll)
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        },
+        None => None,
+    };
+    let Some((m, _)) = drawn else {
+        return
+    };
+    let Some(a) = &mut b.page.arranged else {
+        return
+    };
+    // The frames' pictures come after the page's own (`page::arrange_once`): the last one of
+    // this node is the frame's.
+    let mut at: Option<usize> = None;
+    for (k, p) in a.bitmaps.iter().enumerate() {
+        if p.node == node {
+            at = Some(k);
+        }
+    }
+    if let Some(k) = at {
+        if let Some(slot) = a.bitmaps.get_mut(k) {
+            *slot = m;
+        }
+    }
+}

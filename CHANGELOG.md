@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Frames scroll.** The wheel over a frame scrolls its document, and once the frame can't go
+  further that way (or its document fits), the page. Where the frame is drawn from is kept
+  within its document (proved), and a click in a scrolled frame lands on what is shown there.
+  Only the frame is drawn again on each step. Its offset stays when the page is laid out
+  again and goes when the frame goes to another document.
 - **Links in frames work.** A click in a frame follows the link under it in the frame's own
   document, resolved against the frame's URL: with no target, `_self` or the frame's own
   name it replaces the frame's document (checked again against the page's `frame-src` and

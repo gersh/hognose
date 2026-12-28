@@ -1689,6 +1689,211 @@ def case_frame_links(base):
 #   - frame_at ignores the vertical offset (cy): a click at row(4) is 200 px into frame 4's
 #     document, outside it: nothing happens.
 
+MAGENTA, CYAN = 0xff00ff, 0x00ffff
+WHEEL = 48  # gui's STEP: a wheel step, in pixels
+
+# Frame A's document: red 50 px, a green link 50 px, blue 1000 px: 1100 px in a 50 px view, so
+# it scrolls 0 to 1050. Frame B's: blue, 30 px of content in a 50 px view: it can't scroll.
+SITE['/scrollframe/tall.html'] = ("<body style='margin:0'><div style='height:50px; background:#ff0000'></div>"
+    "<a href=next.html style='display:block; height:50px; background:#00aa00'></a>"
+    "<div style='height:1000px; background:#0000ff'></div>")
+SITE['/scrollframe/short.html'] = "<body style='margin:0; background:#0000ff'><div style='height:30px'></div>"
+# Where A's link goes: magenta 50 px over cyan, so a kept offset of 48 would show cyan at the top.
+SITE['/scrollframe/next.html'] = ("<body style='margin:0'><div style='height:50px; background:#ff00ff'></div>"
+    "<div style='height:1000px; background:#00ffff'></div>")
+# A yellow strip (page y 0 to 20), A (20 to 70), B (70 to 120), then 2000 px of yellow that a
+# click turns cyan (with scripts), which lays the page out again.
+SITE['/framescroll.html'] = (STYLE + block('#ffff00', 20)
+    + "<iframe src=/scrollframe/tall.html style='display:block; border:0; width:400px; height:50px'></iframe>"
+    + "<iframe src=/scrollframe/short.html style='display:block; border:0; width:400px; height:50px'></iframe>"
+    + "<div id=below style='height:2000px; background:#ffff00'></div>"
+    + "<script>document.getElementById('below').onclick = () => {"
+    + " document.getElementById('below').style.background = '#00ffff'; };</script>")
+
+# Frame A alone, on a page whose script makes it 500 px tall when the page is clicked.
+SITE['/framegrow.html'] = (STYLE + block('#ffff00', 20)
+    + "<iframe id=a src=/scrollframe/tall.html style='display:block; border:0; width:400px; height:50px'></iframe>"
+    + "<div style='height:2000px; background:#ffff00'></div>"
+    + "<script>document.body.onclick = () => { document.getElementById('a').style.height = '500px'; };</script>")
+
+A_TOP = BAR + 20   # frame A's top in the window, page unscrolled
+FX = 200           # inside both frames (0 to 400)
+BESIDE = 450       # right of the frames: the page itself
+
+def a_row(r):
+    """The window y of row r of frame A's view, page unscrolled."""
+    return A_TOP + r
+
+def wheel(c, x, y, button, n=1):
+    for _ in range(n):
+        c.pointer(x, y, button); c.pointer(x, y, 0)
+
+def scroll_frames_drawn(c):
+    want = [((BESIDE, BAR + 10), YELLOW), ((FX, a_row(25)), RED), ((FX, BAR + 95), BLUE), ((FX, BAR + 200), YELLOW)]
+    for _ in range(100):
+        c.request(False)
+        c.message()
+        if all(near(at(c, x, y), w) for (x, y), w in want):
+            return
+        time.sleep(0.1)
+    raise AssertionError(f'the frames were not drawn: {[hex(at(c, x, y)) for (x, y), _ in want]}')
+
+def case_frame_scroll(base):
+    """The wheel over a frame scrolls its document by a step, and not the page; it stops at the
+    document's end (nothing below it shows); then the next step scrolls the page (chaining); over
+    a frame no taller than its document the wheel scrolls the page; up again, it stops at the
+    top; the page laid out again keeps the frame's offset; a click in a scrolled frame hits what
+    is drawn there, and the frame's new document starts at its top. With scripts and without."""
+    for args in (['--no-js'], ['--engine', ENGINE]):
+        Handler.log.clear()
+        g = Gui(base + '/framescroll.html', args)
+        try:
+            c = g.connect()
+            scroll_frames_drawn(c)
+            # One step down over A: A shows its document from 48 px down; the page stays.
+            wheel(c, FX, a_row(25), 16)
+            update(c, 'frame-step')
+            expect(c, FX, a_row(0), RED, f'{args}: row 0 of A after a step (document row 48)')
+            expect(c, FX, a_row(10), GREEN, f'{args}: row 10 of A after a step (document row 58)')
+            expect(c, FX, a_row(45), GREEN, f'{args}: row 45 of A after a step (document row 93)')
+            expect(c, BESIDE, BAR + 18, YELLOW, f'{args}: the page after a step over A')
+            expect(c, FX, BAR + 95, BLUE, f'{args}: frame B after a step over A')
+            # 21 more: 22 × 48 = 1056 > 1050, so the last one stops A at its end, and the page
+            # still stays (the frame took the whole step).
+            wheel(c, FX, a_row(25), 16, 21)
+            update(c, 'frame-end')
+            expect(c, FX, a_row(0), BLUE, f'{args}: row 0 of A at its end (document row 1050)')
+            expect(c, FX, a_row(49), BLUE, f'{args}: row 49 of A at its end (document row 1099)')
+            expect(c, BESIDE, BAR + 18, YELLOW, f'{args}: the page when A reaches its end')
+            # One more: A can't move, so the page goes down 48: B is now at BAR + 22 to 72 and
+            # yellow below it.
+            wheel(c, FX, a_row(25), 16)
+            update(c, 'chained')
+            expect(c, FX, BAR + 100, YELLOW, f'{args}: the page after a step past A\'s end (page y 148)')
+            expect(c, FX, BAR + 50, BLUE, f'{args}: frame B, moved up with the page')
+            expect(c, FX, BAR + 10, BLUE, f'{args}: A still at its end after the page moved')
+            # Over B, whose document is no taller than it: the page goes down 48 more.
+            wheel(c, FX, BAR + 50, 16)
+            update(c, 'short-frame')
+            expect(c, FX, BAR + 50, YELLOW, f'{args}: the page after a step over a short frame (page y 146)')
+            expect(c, FX, BAR + 10, BLUE, f'{args}: frame B, moved up again')
+            # Home: the page at its top. A is still at its end.
+            c.tap(0xff50)
+            update(c, 'home')
+            expect(c, BESIDE, BAR + 10, YELLOW, f'{args}: the page after Home')
+            expect(c, FX, a_row(0), BLUE, f'{args}: A kept its offset while the page scrolled')
+            # 22 steps up over A: 1050 − 22 × 48 < 0, so it stops at its top.
+            wheel(c, FX, a_row(25), 8, 22)
+            update(c, 'frame-top')
+            expect(c, FX, a_row(0), RED, f'{args}: row 0 of A back at its top')
+            expect(c, FX, a_row(49), RED, f'{args}: row 49 of A back at its top')
+            expect(c, BESIDE, BAR + 18, YELLOW, f'{args}: the page after steps up over A')
+            # One step down again, for the click.
+            wheel(c, FX, a_row(25), 16)
+            update(c, 'frame-step-again')
+            expect(c, FX, a_row(10), GREEN, f'{args}: A one step down again')
+            if args != ['--no-js']:
+                # The page's script changes it: it is laid out again, and A keeps its offset.
+                c.click(FX, BAR + 300)
+                update(c, 'relaid')
+                expect(c, FX, BAR + 300, CYAN, f'{args}: the page after its script changed it')
+                expect(c, FX, a_row(0), RED, f'{args}: row 0 of A after the page was laid out again')
+                expect(c, FX, a_row(10), GREEN, f'{args}: row 10 of A after the page was laid out again')
+            # A click at row 25 of A is document row 73: the green link (row 25 is red, no link).
+            c.click(FX, a_row(25))
+            update(c, 'link')
+            assert requested('/scrollframe/next.html'), f'{args}: a click in a scrolled frame missed the link drawn there'
+            expect(c, FX, a_row(0), MAGENTA, f"{args}: A's new document at its top (row 0)")
+            expect(c, FX, a_row(25), MAGENTA, f"{args}: A's new document at its top (row 25)")
+            expect(c, BESIDE, BAR + 10, YELLOW, f'{args}: the page after a link in a scrolled frame')
+        finally:
+            g.close()
+    # A frame scrolled to its end, then made taller by the page's script: its offset is past
+    # the new end, and it is drawn from the new end (nothing below its document shows).
+    g = Gui(base + '/framegrow.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, FX, a_row(25), RED, 'the growing frame drawn')
+        wheel(c, FX, a_row(25), 16, 22)
+        update(c, 'grow-end')
+        expect(c, FX, a_row(49), BLUE, 'the growing frame at its end')
+        c.click(BESIDE, a_row(25))
+        update(c, 'grown')
+        expect(c, FX, a_row(100), BLUE, 'the grown frame at row 100 (document row 700)')
+        expect(c, FX, a_row(250), BLUE, 'the grown frame at row 250 (document row 850)')
+    finally:
+        g.close()
+
+# The planted bugs each assertion catches:
+#
+# 'row 0 / row 10 / row 45 of A after a step':
+#   - input.rt unchanged (the wheel ignores frames): A still red at rows 10 and 45;
+#   - wheel stores the offset but doesn't redraw (no redraw, or redraw replaces another
+#     bitmap, e.g. the first one of the node instead of the last, or draws at scroll 0);
+#   - the offset in the wrong unit: × 64 (3072, clamped to 1050: blue) or ÷ 64 (0: red);
+#   - draw ignores `scroll` on either canvas: this document has no background of its own, so
+#     it is painted over black and over white; with only `dark` at the offset, row 10 is green
+#     on one and red on the other, which reads as transparent (white), not green;
+#   - frames reports (node, view, tall) swapped: chain sees a document no taller than its
+#     view, and the page scrolls instead (the page checks below fail too);
+#   - draw applies the offset upward (paints at −48: clamped to 0 by `offset`, red), or
+#     `offset` returns `top` whenever scroll > 0.
+# 'the page after a step over A' / 'frame B after a step over A':
+#   - chain returns (to, d) when the frame moved (both scroll: the strip edge at page y 18
+#     moves to 66, white, and B moves);
+#   - input.rt calls scroll_by(b, ±STEP) as well as wheel.
+# 'row 0 / row 49 of A at its end':
+#   - offset/chain don't clamp to tall − view (offset 1056: row 49 is document row 1105,
+#     past the document: transparent, white shows);
+#   - the document's height taken from the content (layout boxes) rather than
+#     layout.height, or a stale height from before the frame's document came: the end is
+#     wrong either way.
+# 'the page when A reaches its end':
+#   - a partial step passes the rest to the page (step 22 moves A by 42 and the page by 6:
+#     the strip's edge at page y 18 then 24 is white) — the contract says the frame takes
+#     the whole step;
+#   - chain compares the unclamped target (now + d) with top and passes d on whenever it
+#     overshoots.
+# "the page after a step past A's end" / 'frame B, moved up with the page':
+#   - no chaining: chain returns (now, 0) when the frame can't move (the page never scrolls
+#     from over a frame);
+#   - wheel returns 0 when sizes() finds the frame but chain passes d.
+# 'A still at its end after the page moved':
+#   - wheel stores `to` even when the page took the step, with a stale value (e.g. now + d
+#     unclamped), or frame_scroll is cleared by scroll_by/clamp.
+# 'the page after a step over a short frame':
+#   - chain/offset treat tall ≤ view as scrollable (top computed as tall − view without the
+#     max with 0: a negative top that `now` is clamped to, so to != now and the frame
+#     "absorbs" the step);
+#   - wheel returns 0 whenever frame_at finds a frame, scrollable or not.
+# 'A kept its offset while the page scrolled':
+#   - Page.frame_scroll reset by scroll_by/clamp, or offsets kept on Arranged (lost if
+#     something re-arranged), or Home routed through wheel.
+# 'row 0 / row 49 of A back at its top' / 'the page after steps up over A':
+#   - the up direction not handled (chain only moves for d > 0): A stays blue, and the page
+#     (already at 0) shows nothing; or negative offsets not clamped at 0 (row 0 white).
+# 'the page after its script changed it' / 'row 0 / row 10 of A after the page was laid out
+#   again' (scripts only):
+#   - arrange_once passes &[] (or a fresh Vec) as the frames' scrolls: A redrawn at 0 (red
+#     at row 10);
+#   - Page::frame_scroll stored on Arranged and rebuilt empty with it;
+#   - the heights not recorded on the new Arranged (frame_sizes: Vec::new()): the next
+#     click's frame_at adds 0 and misses the link (caught by the link assertion below).
+# 'a click in a scrolled frame missed the link drawn there':
+#   - framelink::frame_at not patched (document row 25: red, no link: nothing requested);
+#   - the offset added in CSS pixels instead of 1/64 (row 25 + 48/64: still red);
+#   - the offset subtracted, or added to fx.
+# "A's new document at its top" (MAGENTA at rows 0 and 25):
+#   - follow doesn't forget the frame's offset: next.html (1050 px of room) drawn at 48:
+#     rows 2..49 cyan.
+# 'the page after a link in a scrolled frame':
+#   - the window navigated instead of the frame (e.g. frame_at returning None for the
+#     shifted point, so the click went to the page's <iframe>), or the page scroll left over
+#     from the chained steps (Home not reaching scroll_by).
+#
+# Every update() also checks that the incremental frame equals a full one, so a frame redraw
+# that main.rt's damage tracking missed (e.g. a CopyRect sent for a frame-only change) fails.
+
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith('case_')]
 
 def main():
