@@ -26,6 +26,11 @@ new; the README has what is verified and how it is tested.
   ends of inline elements, so it went below the float; a block with `align-content` set (not
   `normal`) is a new formatting context. fr.wikipedia goes from 65% to 96.5% of boxes within
   1 px, and abril.com.br to 100%.
+- **afternic.com from 44.8% to 93.8% of boxes.** Grid items placed by the line names of the
+  track list (`grid-column: icon / end`); `repeat(auto-fit, minmax(0, 1fr))`, whose tracks
+  repeated only once; `p:not(:has(+ p))` and `:is(:has(...))`, which made the whole rule invalid;
+  and form controls stretched in grid areas and flex lines as Chromium stretches them (a search
+  field was 24px wide), with a stretched checkbox drawn to its size.
 - **`display: revert`, and replaced flex items sized by a percentage height.** `revert` and
   `revert-layer` of `display` roll back to the browser's value (a WordPress figure was laid out
   inline). An image or SVG flex item with `height: 100%` in a container of definite height

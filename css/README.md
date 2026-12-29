@@ -225,7 +225,9 @@ keeps its first two names, declared or not.
   - `:has()` (`has.rt`) with relative selectors of one compound each (`:not()` and `:is()` in
     it too): `:has(.x)`, `:has(> img)`, `:has(+ p)`, `:has(~ .x)`, and lists of them. A
     longer relative selector (`:has(.a .b)`) or a `:has()` inside one makes the selector
-    invalid, as does any other invalid argument (`:has()` isn't forgiving).
+    invalid, as does any other invalid argument (`:has()` isn't forgiving). A `:has()` that is
+    all of a `:not()`'s or `:is()`'s argument works too: `p:not(:has(+ p))` is a `p` with no `p`
+    after it (`not-is-has.html`); one beside other selectors there is still invalid.
   - `:lang(L)`: the nearest `xml:lang` or `lang` attribute, on the element or an ancestor, is L
     or starts with `L-`, ignoring case (an empty one is no language). The document's
     `Content-Language` isn't consulted.

@@ -178,9 +178,12 @@ control with the keyboard.
 - Grid (`grid.rt`, CSS Grid 1): `display: grid` and `inline-grid`; `grid-template-columns`/`-rows`
   with lengths, percentages, `fr`, `auto`, `min-content`, `max-content`, `minmax()`,
   `fit-content()` and `repeat()` (a count, `auto-fill` and `auto-fit`, whose empty tracks
-  collapse); `grid-template-areas`; `grid-auto-columns`/`-rows`; the `grid-template`, `grid`,
+  collapse, and whose tracks count as 1px at least when finding how often they repeat, so
+  `repeat(auto-fit, minmax(0, 1fr))` shares the row among the items, `grid-auto-fit-zero.html`); `grid-template-areas`; `grid-auto-columns`/`-rows`; the `grid-template`, `grid`,
   `grid-area`, `grid-row` and `grid-column` shorthands; items placed by line numbers (negative
-  ones too), spans and area names (and their `-start`/`-end` lines), and the rest auto-placed row
+  ones too), spans, area names (and their `-start`/`-end` lines) and the line names of the
+  track list (`[icon] 40px [text] auto [end]`; a name no line has is the first implicit line,
+  `grid-line-names.html`; names after an automatic repetition aren't kept), and the rest auto-placed row
   by row; implicit tracks before and after the explicit grid. Track sizing is §12's: base sizes
   and growth limits from single-span items, then from spanning ones, maximizing, `fr` with a
   definite and an indefinite size, and stretching `auto` tracks under `justify-content:
@@ -554,7 +557,10 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
   as Chromium measures them (exact at whole-pixel sizes);
 - checkboxes and radio buttons 13×13 with their margins; buttons from their label; a select from
   its widest option plus the arrow; a textarea from `cols` and `rows` in the monospace face;
-- baselines where Chromium puts them (a text field's in its middle, a checkbox's at its bottom).
+- baselines where Chromium puts them (a text field's in its middle, a checkbox's at its bottom);
+- stretched in grid areas and flex lines as blocks are, though laid out as atoms: a text field,
+  select, textarea or checkbox fills its area (an image button doesn't), and a checkbox bigger
+  than 13×13 is drawn as a square of its shorter side (`control-stretch.html`).
 
 They are painted with their values: the text (a password as bullets, a placeholder in gray), a
 caret in the focused field, checked boxes and radio buttons, a select's option and arrow, a
@@ -566,7 +572,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,550,380 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,574,232 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -735,7 +741,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 452/452 page layouts, 13,568/13,568 elements;
+    800 and 360 px wide: 460/460 page layouts, 13,744/13,744 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly
