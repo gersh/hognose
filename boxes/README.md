@@ -29,7 +29,8 @@ control with the keyboard.
 - Inline formatting: white space collapsing and `white-space` (`pre`, `nowrap`, `pre-wrap`,
   `pre-line`), greedy line breaking at spaces, `<wbr>` (even between `nowrap` runs; it has no
   box, `wbr.rt`) and `<br>` (with `text-wrap: balance`, as
-  narrow as the lines can be without taking more of them, up to six lines, as Blink does;
+  narrow as the lines can be without taking more of them, up to six lines, as Blink does, an
+  absolutely positioned child among them not stopping it, `balance-with-absolute.html`;
   `balance.rt`), `text-align`, `line-height` (normal,
   numbers, lengths) with half-leading as Chromium rounds it, `vertical-align` (baseline, sub,
   super, middle, top, bottom, text-top, text-bottom, a length, and a percentage of the line
@@ -430,6 +431,12 @@ control with the keyboard.
   children are the container's items, however deep the `contents` elements nest
   (`flex-contents-items.html`), and a percentage height inside it is of its nearest ancestor
   with a box (`contents-pct-height.html`).
+- An absolutely positioned box with `height: auto` and both `top` and `bottom` has the height
+  between them while it is laid out, when its containing block's height is known by then, so
+  percentage heights inside it resolve; and a replaced box's percentage `max-height` limits it
+  (its width following by its ratio) where its containing block's height is known
+  (`abs-stretch-pct-height.html`). Not yet: a containing block whose height comes from its
+  content.
 - A line may break before or after an image or inline block only where the inline element it is
   in wraps: not inside a `white-space: nowrap` span in a block that wraps.
 - Images that fail to load: with alt text, that text after room for Chromium's 16-pixel
@@ -580,7 +587,7 @@ boxes are over the rest by `z-index`, then by the tree order of the outermost po
 each is in, as Chromium paints them (`positioned-hit-order.html`: an absolutely positioned box
 inside a static block is under a later one). Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,610,010 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,627,899 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -749,7 +756,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 472/472 page layouts, 13,940/13,940 elements;
+    800 and 360 px wide: 478/478 page layouts, 14,076/14,076 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

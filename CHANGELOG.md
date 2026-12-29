@@ -26,7 +26,11 @@ new; the README has what is verified and how it is tested.
   ends of inline elements, so it went below the float; a block with `align-content` set (not
   `normal`) is a new formatting context. fr.wikipedia goes from 65% to 96.5% of boxes within
   1 px, and abril.com.br to 100%.
-- **myspace.com passes (43.0% to 98.1% of boxes); cloudflare.com from 33.0% to 46.6%.** A
+- **cloudflare.com to 47.7%.** `text-wrap: balance` balances lines with an absolutely
+  positioned child among them; negative `scale` and `scaleX()` mirror (they were taken as
+  zero); an absolutely positioned box stretched by `top` and `bottom` gives percentage heights
+  inside it something to resolve against; a replaced box's percentage `max-height` counts.
+- **myspace.com passes (43.0% to 98.1% of boxes); cloudflare.com from 39.1% to 46.6%.** A
   box that holds its floats lets its margins go under floats beside it, as Chromium does (a
   category bar with `overflow: hidden` was narrowed by its margin and the float both, and its
   items wrapped). A percentage height inside `display: contents` is of the nearest ancestor with

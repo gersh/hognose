@@ -93,7 +93,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   box; nested in `@media` too. An `inline-size` container's height is taken as zero, where
   Chromium takes a condition on it as unknown. `style()` queries are false.
 - the `scale` property, which multiplies `transform`'s scaling rather than replacing it
-  (`scale-with-transform.html`);
+  (`scale-with-transform.html`); negative scales mirror the boxes inside and SVG drawings (painted
+  and hit mirrored too); text in a mirrored box is drawn unmirrored (`scale-negative.html`);
 - `transform`'s `rotate()` and the `rotate` property, as a turn in millidegrees (`turn.rt`); and
   `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
 - Cascade layers and registered custom properties (in `css`): rules in `@layer` blocks count
