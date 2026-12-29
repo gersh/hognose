@@ -414,7 +414,9 @@ control with the keyboard.
 - Percentage `min-height` and `max-height` are of the containing block's height where it is
   definite (a length, or a percentage of one), and count as `auto` and `none` where it isn't.
 - `display: contents`: the element has no box, nor margins, borders, padding or background;
-  its content is laid out where it is (as an inline's would be).
+  its content is laid out where it is (as an inline's would be). In a flex container its
+  children are the container's items, however deep the `contents` elements nest
+  (`flex-contents-items.html`).
 - A line may break before or after an image or inline block only where the inline element it is
   in wraps: not inside a `white-space: nowrap` span in a block that wraps.
 - Images that fail to load: with alt text, that text after room for Chromium's 16-pixel
@@ -423,9 +425,19 @@ control with the keyboard.
   style), and a blockified one (a flex or grid item, a block, an inline block, a float or an
   absolutely positioned one) keeps them, with the text inside (`broken::inline_alt`). A
   box whose height comes from `aspect-ratio` grows to its content while `min-height` is `auto`
-  and it doesn't clip. Without alt text, a box of their size, or 16 pixels square. One
-  limit: an image with only a `width` attribute takes it, where Chromium shows the 16-pixel
-  icon.
+  and it doesn't clip. Without alt text, and without both a `width` and a `height` attribute,
+  it is a box holding the icon, with no proportions (`block::icon_only`): an inline one is the
+  16-pixel icon, whatever its `width` or `height` (unless both are set, when it is an inline
+  block of that size); a block in flow is as wide as a block, and one that shrinks to fit (a
+  float, a flex item, an absolutely positioned one) as wide as the icon, both 16 pixels tall,
+  unless their `width` and `height` say otherwise (`broken-icon-only.html`). With an
+  `aspect-ratio` the icon's size stays its natural one. Not yet: `zoom`, which Chromium
+  applies to the icon too.
+- `<picture>` (`picture_src.rt`): the layout takes the first `<source>` before the `<img>`
+  whose `type` is a format it decodes (or none) and whose `media` matches the viewport, by
+  its first `srcset` candidate, else the image's `src` (`picture-source.html`). Not yet: the
+  window's loader still fetches `src`, and of several candidates (`1x`, `2x`, widths) only
+  the first is taken, where Chromium picks by the device's pixel ratio.
 - Quirks mode (a page without a DOCTYPE): the line height quirk, for the block's strut and
   for inline boxes without text of their own or vertical borders and padding, in limited
   quirks mode too; the root element and body fill the viewport (quirks mode only).
@@ -548,7 +560,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.8% of 1,478,824 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,514,602 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -717,7 +729,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 428/428 page layouts, 12,972/12,972 elements;
+    800 and 360 px wide: 440/440 page layouts, 13,260/13,260 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

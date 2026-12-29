@@ -26,6 +26,16 @@ new; the README has what is verified and how it is tested.
   ends of inline elements, so it went below the float; a block with `align-content` set (not
   `normal`) is a new formatting context. fr.wikipedia goes from 65% to 96.5% of boxes within
   1 px, and abril.com.br to 100%.
+- **More of Apple, nicsell and nodejs.org as Chromium lays them out.** The children of
+  `display: contents` elements in a flex container are its items; an absolutely positioned
+  box that shrinks to fit leaves out its `left` or `right` offset from its room; a percentage
+  width of a grid item counts as `auto` when its tracks are sized, and a set `min-width` is
+  then its least contribution; a column flex container passes what is left after shrinking to
+  `justify-content`, and lays its items out again in a height it is given after its content
+  (by `top` and `bottom`, or a stretched parent) that is less than they need; `<picture>`
+  takes its first matching `<source>`; a broken image without alt text is a box with the
+  icon, not a 16-pixel square image (a block one fills the width, an inline one ignores a lone
+  `width` or `height`).
 - **The top-100 snapshots force DejaVu Sans where pages can't undo it**: the rule now goes
   right after the doctype too, where an unclosed `<style>` of the page's can't swallow it.
 - **More of the top sites lay out as Chromium does.** A nested `<svg>` is a viewport with its own

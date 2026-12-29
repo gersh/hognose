@@ -217,6 +217,28 @@ fn broken(d: &Doc, node: usize) -> bool {
     d.dom.is_html(node, html::Tag::Img) && !picture_of(d, node) && !is_svg(d, node) && alt_text(d, node).is_none()
 }
 
+/// Whether `node` is an `<img>` without a picture or an `alt` attribute, and without both a
+/// `width` and a `height` attribute: Chromium shows it as a box holding the 16-pixel
+/// broken-image icon, not as an image. An inline one is just the icon (`broken::inline_alt`);
+/// one laid out as a block is as wide as a block (or as the icon, shrinking to fit), and as
+/// tall as the icon, unless its `width` and `height` say otherwise, with no proportions.
+pub fn icon_only(d: &Doc, node: usize) -> bool {
+    d.dom.is_html(node, html::Tag::Img) && !picture_of(d, node) && !is_svg(d, node)
+        && d.dom.attribute(node, b"alt").is_none()
+        && !(d.dom.attribute(node, b"width").is_some() && d.dom.attribute(node, b"height").is_some())
+}
+
+/// Whether image `node` is a block in flow: not floated, positioned out of flow, or a flex or
+/// grid item.
+fn block_in_flow(d: &Doc, node: usize, v: &Visual) -> bool {
+    let item = match d.dom.parent(node) {
+        Some(p) => if p < d.visuals.len() { visual_of(d, p).flow.flex || visual_of(d, p).flow.grid } else { false },
+        None => false,
+    };
+    crate::style_of(d, node).display == css::Display::Block && v.flow.float == visual::Float::None
+        && v.flow.position != visual::Position::Absolute && v.flow.position != visual::Position::Fixed && !item
+}
+
 /// Whether image `node`'s picture, if it has one, has a size of its own.
 fn picture_sized(d: &Doc, node: usize) -> bool {
     for p in d.pictures {
@@ -343,9 +365,20 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
     let pic = picture(d, node);
     // A control's sides, and a video's, canvas's or frame's (they have no aspect ratio of their
     // own here), are set apart.
+    // (With an `aspect-ratio`, it keeps the icon's size as its natural one.)
+    let icon = icon_only(d, node) && v.flow.ratio == 0;
     let control = crate::control::widget(d, node).is_some()
-        || (media_size(d, node).is_some() && !picture_of(d, node) && !(sized_media(d, node)));
+        || (media_size(d, node).is_some() && !picture_of(d, node) && !(sized_media(d, node)))
+        || icon;
     let w = resolve(v.width, cw);
+    // A broken-image box in flow as a block is as wide as one.
+    let w = if w.is_none() && icon && block_in_flow(d, node, &v) {
+        let edges = add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)));
+        let margins = add(px(v.margin.left), px(v.margin.right));
+        Some(add(sub(sub(cw, margins), edges).max(0), if v.border_box { edges } else { 0 }))
+    } else {
+        w
+    };
     let h = match (v.height, ch) {
         (Len::Px(x), _) => Some(clamp(x)),
         (Len::Pct(_, _), Some(c)) => resolve(v.height, c),
@@ -839,7 +872,14 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             // §10.3.9, §10.3.5; HTML §15.3.13).
             let ml = or_zero(v.margin.left, cw);
             let mr = or_zero(v.margin.right, cw);
-            let avail = sub(cw, add(add(ml, mr), extra)).max(0);
+            // An absolutely positioned box with one of `left` and `right` set has the room
+            // beside it, the other taken as 0 (CSS 2.1 §10.3.7).
+            let inset = if boxes[i].out {
+                resolve(v.flow.inset[3], cw).or(resolve(v.flow.inset[1], cw)).unwrap_or(0)
+            } else {
+                0
+            };
+            let avail = sub(sub(cw, inset), add(add(ml, mr), extra)).max(0);
             let b = &boxes[i];
             let least = b.content_min;
             let by_ratio = ratio_width(&v, parent_height, extra)
