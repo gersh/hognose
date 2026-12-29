@@ -5,6 +5,17 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Grid percentages and max-content, replaced cells, hits in tree order.** A grid item's
+  percentage height is of its grid area when the rows it spans have fixed sizes, and counts as
+  `auto` while other rows are sized, the item then filling its area. At a grid's max-content
+  size, items in flexible columns set the size of an `fr` whatever the columns' minimums
+  (`minmax(0, 1fr)`). A `width` of `max-content` or `min-content` is both of a box's intrinsic
+  widths. An image, control or `<svg>` with `display: table-cell` goes in an anonymous cell, and
+  an image shown by its alternative text gives a cell no baseline. `white-space: nowrap` keeps
+  `word-break: break-word` from narrowing a word's min-content width. A point over boxes that
+  overlap hits the one later in tree order, not the one laid out later. mail.ru passes; apple.com
+  goes from 75.7% to 81.1% of boxes, plus.google.com from 76.9% to 81.5%, vimeo.com from 74.4%
+  to 76.0%.
 - **Animations and icon fonts; nicsell.com and line.me pass.** Endless CSS animations are drawn
   at their first keyframe, and ones that end at their end (`@keyframes`, the `animation`
   properties); the Chromium side of the tests pins endless ones at their start, where they had

@@ -447,6 +447,39 @@ struct Sizing {
     flex: bool,
 }
 
+/// The largest size of one `fr` that the items crossing flexible tracks in `ts` ask for: each
+/// one's max-content contribution less the other tracks' sizes and the gaps it spans, over the
+/// sum of the `fr`s it crosses (at least one).
+fn item_unit(ts: &[Sizing], wants: &[Want], gap: i64) -> i64 {
+    let mut unit: i64 = 0;
+    for w in wants {
+        let end = w.end.min(ts.len());
+        if w.start >= end {
+            continue;
+        }
+        let mut sum: i64 = 0;
+        let mut rest = w.max;
+        for k in w.start..end {
+            let Some(t) = ts.get(k) else {
+                continue
+            };
+            match t.fr {
+                Some(f) => sum = add(sum, f),
+                None => rest = sub(rest, t.base),
+            }
+            if k + 1 < end {
+                rest = sub(rest, gap);
+            }
+        }
+        if sum == 0 {
+            continue;
+        }
+        let sum = sum.max(1_000_000);
+        unit = unit.max(clamp(rest.max(0).min(HUGE).saturating_mul(1000) / (sum / 1000).max(1)));
+    }
+    unit
+}
+
 /// The intrinsic part of an item's wish for room: what it needs at least (`min`) or most.
 fn wish(s: Size, w: &Want, avail: Option<i64>) -> Option<i64> {
     match s {
@@ -676,6 +709,11 @@ fn sizes(tracks: &[Track], collapsed: &[bool], wants: &[Want], avail: Option<i64
                         unit = unit.max(share);
                     }
                 }
+                // At its max-content size, each item that crosses a flexible track asks for an
+                // `fr` that gives it its max-content width (§12.7.1), whatever the tracks' minimums.
+                if widest {
+                    unit = unit.max(item_unit(ts.as_slice(), wants, gap));
+                }
                 unit
             }
         };
@@ -848,6 +886,8 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
     let cl = b.content_left();
     let v = visual_of(d, b.node);
     let g = gap_of(v.flow.column_gap, cw);
+    let b_h = b.fixed_height;
+    let rg = gap_of(v.flow.row_gap, b_h.unwrap_or(0));
     let p = plan(d, boxes.as_slice(), i, Some(cw), b.fixed_height);
     let wants = widths_wanted(d, boxes.as_slice(), &p, cw);
     let justify = v.flow.justify;
@@ -911,10 +951,35 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             }
         };
         boxes[k].w = box_w;
+        boxes[k].in_grid = true;
+        boxes[k].area_h = fixed_rows(p.rows.as_slice(), c.r0, c.r1, b_h, rg);
         boxes[k].margin[3] = add(ml, shift);
         boxes[k].margin[1] = sub(area, add(box_w, add(ml, shift)));
         boxes[k].x = clamp(cl.saturating_add(left).saturating_add(ml).saturating_add(shift));
     }
+}
+
+/// The height of rows `r0..r1` of `rows`, with the gaps `gap` between them, if each has a fixed
+/// size (both its limits one length, of a container `base` high): what a grid item's
+/// percentage heights resolve against. `None` if any is sized by its content or the room left.
+fn fixed_rows(rows: &[Track], r0: usize, r1: usize, base: Option<i64>, gap: i64) -> Option<i64> {
+    if r0 >= r1 || r1 > rows.len() {
+        return None;
+    }
+    let mut total: i64 = 0;
+    for r in r0..r1 {
+        let t = rows.get(r)?;
+        let lo = fixed(t.min, base)?;
+        let hi = fixed(t.max, base)?;
+        if lo != hi {
+            return None;
+        }
+        total = add(total, lo);
+        if r + 1 < r1 {
+            total = add(total, gap);
+        }
+    }
+    Some(total)
 }
 
 /// Lays out container `i`'s items down, once their heights are known: returns its content
@@ -955,6 +1020,7 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, i: usize) -> i64 {
         }
         let area = span_size(at.as_slice(), s.as_slice(), c.r0, c.r1);
         let top = if c.r0 < at.len() { at[c.r0] } else { 0 };
+        percent_in_area(d, boxes, k, area);
         let off = fit(d, boxes, k, area, v.flow.align_items);
         if k >= boxes.len() {
             continue;
@@ -977,6 +1043,30 @@ pub fn heights(d: &Doc, boxes: &mut Vec<Box>, i: usize) -> i64 {
         boxes[i].through = false;
     }
     if at.len() > 0 { at[at.len() - 1].max(0) } else { 0 }
+}
+
+/// Item `k` in an area `area` high whose rows weren't all of fixed sizes: a percentage `height`,
+/// which counted as `auto` while the rows were sized, is now of the area (as Chromium lays the
+/// item out again in it).
+fn percent_in_area(d: &Doc, boxes: &mut Vec<Box>, k: usize, area: i64) {
+    let Some(b) = get(boxes.as_slice(), k) else {
+        return
+    };
+    if !b.in_grid || b.area_h.is_some() || !styled(b.kind) || b.kind == Kind::Image {
+        return;
+    }
+    let iv = item_visual(d, b);
+    let Len::Pct(_, _) = iv.height else {
+        return
+    };
+    let Some(h) = resolve(iv.height, area) else {
+        return
+    };
+    let vextra = b.vertical_extra();
+    let h = if iv.border_box { h.max(vextra) } else { add(h.max(0), vextra) };
+    if let Some(x) = boxes.get_mut(k) {
+        x.h = h;
+    }
 }
 
 /// Item `k` in an area `area` high, of a container whose `align-items` is `items`: stretched to
