@@ -1,0 +1,345 @@
+//! CSS animations as a page is drawn a moment after it has loaded (CSS Animations 1): which
+//! keyframes apply to each element then. An element's `animation-name`, `-duration`, `-delay`,
+//! `-iteration-count`, `-direction` and `-fill-mode` (and the `animation` shorthand) are
+//! cascaded here on their own; of a list of animations only the first is taken.
+//!
+//! An animation that ends is over: it applies its end frame only if it fills forwards (the
+//! last keyframe, or the first where it runs in reverse or alternates back to its start). An
+//! endless one is drawn at its start: at its first frame (its last in reverse) if it has started
+//! (no delay; a negative one is taken as none) or fills backwards. The frame's declarations
+//! override the element's own (not their `!important` ones).
+
+use css::keyframes::Keyframes;
+use css::media::Screen;
+use css::parse::{Decl, lower, style_attribute, stylesheet_on};
+use css::selector::{Tree, parse_list, select};
+use css::syntax::Tok;
+use html::Dom;
+
+/// One element's animation properties, each with the rank and order of the declaration it
+/// came from.
+#[derive(Clone, Drop)]
+struct Props {
+    name: Option<(usize, usize, Vec<u8>)>,
+    /// In milliseconds.
+    duration: Option<(usize, usize, i64)>,
+    delay: Option<(usize, usize, i64)>,
+    /// 0 `normal`, 1 `reverse`, 2 `alternate`, 3 `alternate-reverse`.
+    direction: Option<(usize, usize, u8)>,
+    /// How many times it runs: None for `infinite`.
+    count: Option<(usize, usize, Option<i64>)>,
+    /// Whether it fills backwards, and forwards.
+    fill: Option<(usize, usize, (bool, bool))>,
+}
+
+/// What one declaration sets (each of the five, or not).
+#[derive(Clone, Drop)]
+struct Sets {
+    name: Option<Vec<u8>>,
+    duration: Option<i64>,
+    delay: Option<i64>,
+    direction: Option<u8>,
+    count: Option<Option<i64>>,
+    fill: Option<(bool, bool)>,
+}
+
+fn nothing() -> Sets {
+    Sets { name: None, duration: None, delay: None, direction: None, count: None, fill: None }
+}
+
+/// The tokens of a value up to its first top-level comma, without whitespace.
+fn first_item(value: &[Tok]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in value {
+        match t {
+            Tok::Comma if depth == 0 => break,
+            Tok::Whitespace => continue,
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            out.push(t.clone());
+        } else if let Tok::Function(_) = t {
+            // A timing function: only that there is one matters.
+            out.push(Tok::Delim(b'f'));
+        }
+    }
+    out
+}
+
+/// A time in milliseconds.
+fn time(t: &Tok) -> Option<i64> {
+    let Tok::Dimension(n, unit) = t else {
+        return if let Tok::Number(n) = t { if css::calc::number(n.as_slice()) == Some(0) { Some(0) } else { None } } else { None }
+    };
+    let micro = css::calc::number(n.as_slice())?;
+    match lower(unit.as_slice()).as_slice() {
+        b"s" => Some(micro / 1000),
+        b"ms" => Some(micro / 1_000_000),
+        _ => None,
+    }
+}
+
+fn direction(w: &[u8]) -> Option<u8> {
+    match w {
+        b"normal" => Some(0),
+        b"reverse" => Some(1),
+        b"alternate" => Some(2),
+        b"alternate-reverse" => Some(3),
+        _ => None,
+    }
+}
+
+/// An iteration count, rounded: None for `infinite`.
+fn count(t: &Tok) -> Option<Option<i64>> {
+    match t {
+        Tok::Ident(w) if lower(w.as_slice()).as_slice() == b"infinite" => Some(None),
+        Tok::Number(n) => {
+            let micro = css::calc::number(n.as_slice())?;
+            if micro < 0 { None } else { Some(Some(micro.saturating_add(500_000) / 1_000_000)) }
+        }
+        _ => None,
+    }
+}
+
+fn fill(w: &[u8]) -> Option<(bool, bool)> {
+    match w {
+        b"none" => Some((false, false)),
+        b"forwards" => Some((false, true)),
+        b"backwards" => Some((true, false)),
+        b"both" => Some((true, true)),
+        _ => None,
+    }
+}
+
+fn is_other_keyword(w: &[u8]) -> bool {
+    match w {
+        b"ease" | b"linear" | b"ease-in" | b"ease-out" | b"ease-in-out" | b"step-start" | b"step-end" | b"running" | b"paused" => true,
+        _ => false,
+    }
+}
+
+/// What declaration `d` sets.
+fn sets(d: &Decl) -> Sets {
+    let mut s = nothing();
+    let name = lower(d.name.as_slice());
+    let item = first_item(d.value.as_slice());
+    let word = match item.first() {
+        Some(Tok::Ident(w)) if item.len() == 1 => Some(lower(w.as_slice())),
+        _ => None,
+    };
+    match name.as_slice() {
+        b"animation-name" | b"-webkit-animation-name" => {
+            s.name = match item.first() {
+                Some(Tok::Ident(w)) if item.len() == 1 => Some(w.clone()),
+                Some(Tok::Str(w)) if item.len() == 1 => Some(w.clone()),
+                _ => None,
+            };
+        }
+        b"animation-duration" | b"-webkit-animation-duration" => s.duration = item.first().and_then(time),
+        b"animation-delay" | b"-webkit-animation-delay" => s.delay = item.first().and_then(time),
+        b"animation-direction" | b"-webkit-animation-direction" => s.direction = word.and_then(|w| direction(w.as_slice())),
+        b"animation-iteration-count" | b"-webkit-animation-iteration-count" => s.count = item.first().and_then(count),
+        b"animation-fill-mode" | b"-webkit-animation-fill-mode" => s.fill = word.and_then(|w| fill(w.as_slice())),
+        b"animation" | b"-webkit-animation" => {
+            // Every longhand is set, to its initial value where the item leaves it out.
+            let mut name: Option<Vec<u8>> = None;
+            let mut times: Vec<i64> = Vec::new();
+            let mut dir: u8 = 0;
+            let mut runs: Option<i64> = Some(1);
+            let mut fills = (false, false);
+            for t in item.as_slice() {
+                match t {
+                    Tok::Ident(w) => {
+                        let l = lower(w.as_slice());
+                        let l = l.as_slice();
+                        if let Some(r) = direction(l) {
+                            dir = r;
+                        } else if l == b"infinite" {
+                            runs = None;
+                        } else if l != b"none" && fill(l).is_some() {
+                            fills = fill(l).unwrap_or((false, false));
+                        } else if is_other_keyword(l) {
+                        } else if name.is_none() {
+                            name = Some(w.clone());
+                        }
+                    }
+                    Tok::Str(w) => {
+                        if name.is_none() {
+                            name = Some(w.clone());
+                        }
+                    }
+                    Tok::Number(_) => {
+                        if let Some(Some(n)) = count(t) {
+                            runs = Some(n);
+                        }
+                    }
+                    _ => {
+                        if let Some(ms) = time(t) {
+                            times.push(ms);
+                        }
+                    }
+                }
+            }
+            s.name = Some(name.unwrap_or(b"none".to_vec()));
+            s.duration = Some(times.first().copied().unwrap_or(0));
+            s.delay = Some(times.get(1).copied().unwrap_or(0));
+            s.direction = Some(dir);
+            s.count = Some(runs);
+            s.fill = Some(fills);
+        }
+        _ => {}
+    }
+    s
+}
+
+fn wins<T: Clone>(slot: &Option<(usize, usize, T)>, rank: usize, seq: usize) -> bool {
+    match slot {
+        Some((r, q, _)) => rank > *r || (rank == *r && seq >= *q),
+        None => true,
+    }
+}
+
+fn offer(p: &mut Props, s: &Sets, rank: usize, seq: usize) {
+    if let Some(v) = &s.name {
+        if wins(&p.name, rank, seq) {
+            p.name = Some((rank, seq, v.clone()));
+        }
+    }
+    if let Some(v) = s.duration {
+        if wins(&p.duration, rank, seq) {
+            p.duration = Some((rank, seq, v));
+        }
+    }
+    if let Some(v) = s.delay {
+        if wins(&p.delay, rank, seq) {
+            p.delay = Some((rank, seq, v));
+        }
+    }
+    if let Some(v) = s.direction {
+        if wins(&p.direction, rank, seq) {
+            p.direction = Some((rank, seq, v));
+        }
+    }
+    if let Some(v) = s.count {
+        if wins(&p.count, rank, seq) {
+            p.count = Some((rank, seq, v));
+        }
+    }
+    if let Some(v) = s.fill {
+        if wins(&p.fill, rank, seq) {
+            p.fill = Some((rank, seq, v));
+        }
+    }
+}
+
+/// The number of the keyframes rule of `name` in `frames`.
+fn position(frames: &[Keyframes], name: &[u8]) -> Option<usize> {
+    for (k, f) in frames.iter().enumerate() {
+        if f.name.as_slice() == name {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn animated(name: &[u8]) -> bool {
+    let n = lower(name);
+    n.as_slice().starts_with(b"animation") || n.as_slice().starts_with(b"-webkit-animation")
+}
+
+/// The elements an animation applies a frame to when the page has loaded: each, the number of
+/// its keyframes rule in `frames`, and whether the frame is the last (else the first).
+pub fn playing(dom: &Dom, t: &Tree, sheets: &[Vec<u8>], screen: Screen, frames: &[Keyframes]) -> Vec<(usize, usize, bool)> {
+    let mut out: Vec<(usize, usize, bool)> = Vec::new();
+    if frames.len() == 0 {
+        return out;
+    }
+    let n = dom.len();
+    let mut props: Vec<Props> = Vec::new();
+    for _ in 0..n {
+        props.push(Props { name: None, duration: None, delay: None, direction: None, count: None, fill: None });
+    }
+    let mut seq: usize = 0;
+    for css in sheets {
+        for rule in stylesheet_on(css.as_slice(), Some(screen)) {
+            let mut any = false;
+            for d in rule.decls.as_slice() {
+                any = any || animated(d.name.as_slice());
+            }
+            if !any {
+                continue;
+            }
+            let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
+                continue
+            };
+            for sel in selectors.as_slice() {
+                let marked = select(dom, t, sel);
+                for d in rule.decls.as_slice() {
+                    if !animated(d.name.as_slice()) {
+                        continue;
+                    }
+                    let s = sets(d);
+                    let r = crate::rank(false, d.important, sel.specificity);
+                    seq = seq.saturating_add(1);
+                    for &e in t.order.as_slice() {
+                        if marked.get(e).copied().unwrap_or(false) {
+                            if let Some(p) = props.get_mut(e) {
+                                offer(p, &s, r, seq);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &e in t.order.as_slice() {
+        if let Some(css) = dom.style_attribute(e) {
+            for d in style_attribute(css).as_slice() {
+                if animated(d.name.as_slice()) {
+                    seq = seq.saturating_add(1);
+                    if let Some(p) = props.get_mut(e) {
+                        offer(p, &sets(d), crate::rank(false, d.important, crate::STYLE_ATTRIBUTE), seq);
+                    }
+                }
+            }
+        }
+    }
+    for &e in t.order.as_slice() {
+        let Some(p) = props.get(e) else {
+            continue
+        };
+        let Some((_, _, name)) = &p.name else {
+            continue
+        };
+        let Some(k) = position(frames, name.as_slice()) else {
+            continue
+        };
+        let duration = p.duration.as_ref().map(|x| x.2).unwrap_or(0);
+        let delay = p.delay.as_ref().map(|x| x.2).unwrap_or(0);
+        let dir = p.direction.as_ref().map(|x| x.2).unwrap_or(0);
+        let runs = p.count.as_ref().map(|x| x.2).unwrap_or(Some(1));
+        let (backwards, forwards) = p.fill.as_ref().map(|x| x.2).unwrap_or((false, false));
+        // Whether it starts at its last keyframe.
+        let reversed = dir == 1 || dir == 3;
+        match runs {
+            Some(n) => {
+                // Over: at the end of its last run, which alternates back on even ones.
+                let back = (dir == 2 || dir == 3) && n % 2 == 0;
+                if forwards && n > 0 {
+                    out.push((e, k, reversed == back));
+                } else if forwards && n == 0 && backwards {
+                    out.push((e, k, reversed));
+                }
+            }
+            None => {
+                if duration > 0 && (delay <= 0 || backwards) {
+                    out.push((e, k, reversed));
+                }
+            }
+        }
+    }
+    out
+}

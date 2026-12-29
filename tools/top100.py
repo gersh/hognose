@@ -5,7 +5,7 @@
 
 The sites are tests/top100.json (Moz's Top 500, the first 100 root domains). Each is fetched
 once from https://DOMAIN/ as tests/run_site_tests.py does it (the page as served, its style
-sheets put inline, its images fetched, scripts out, every font DejaVu Sans) and kept in
+sheets put inline, its images fetched, scripts out, every font DejaVu Sans, the pseudo-elements' too) and kept in
 tests/sites/cache/top100/ (not in git). Each snapshot is laid out by `boxdump` and by Chromium
 (Playwright's) at 1280 x 800, and scored:
 

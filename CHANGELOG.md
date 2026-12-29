@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Animations and icon fonts; nicsell.com and line.me pass.** Endless CSS animations are drawn
+  at their first keyframe, and ones that end at their end (`@keyframes`, the `animation`
+  properties); the Chromium side of the tests pins endless ones at their start, where they had
+  been measured wherever they had got to. The top-100 snapshots force DejaVu Sans on
+  `::before`, `::after` and `::marker` too (an icon font's `::before` fell back to Liberation
+  Serif, which only Chromium has). An empty element on a line of no height has an empty box
+  where the line starts.
 - **Closed `<details>` and `:where()` of complex selectors; afternic.com passes.** A closed
   `<details>`' hidden children are laid out, as Chromium lays them out, in a slot of no height
   after the summary (they had no boxes); `:is()` and `:where()` with complex selectors in them

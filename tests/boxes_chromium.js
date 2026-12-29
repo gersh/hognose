@@ -32,10 +32,12 @@ const fs = require('fs');
     // Web fonts load as the page is laid out: measured once they are in.
     await page.evaluate(() => document.fonts.ready);
     // Animations that end are measured at their end, as a reader sees the page a moment after
-    // it loads (hognose doesn't animate: it draws a box's own values). Endless ones are left.
+    // it loads (hognose draws that frame: a box's own values, or the last keyframe's where the
+    // animation fills forwards). Endless ones are measured at their start, as hognose draws
+    // them: left running, they would be wherever they had got to by chance.
     await page.evaluate(() => {
       for (const a of document.getAnimations()) {
-        try { a.finish(); } catch (e) {}
+        try { a.finish(); } catch (e) { a.pause(); a.currentTime = 0; }
       }
     });
     out.push(await page.evaluate(() => {

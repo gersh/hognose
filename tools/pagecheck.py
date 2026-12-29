@@ -61,6 +61,15 @@ def load(page):
         return html, None, images
     body, charset = fetch(page)
     html = body.decode(charset, errors='replace')
+    # A page that only sends the reader on at once (`<meta http-equiv=refresh content="0;
+    # URL=...">`, as mail.ru's does) is followed, as a browser would, up to three times.
+    for _ in range(3):
+        m = re.search(r'<meta\b[^>]*http-equiv=["\']?refresh["\']?[^>]*content=["\']\s*0\s*[;,]\s*url\s*=\s*[\'"]?([^"\'>]+)', html, re.I)
+        if not m:
+            break
+        page = urllib.parse.urljoin(page, m.group(1).strip().replace('&amp;', '&'))
+        body, charset = fetch(page)
+        html = body.decode(charset, errors='replace')
     images, seen = [], {}
 
     def get(url):
@@ -130,7 +139,9 @@ def prepare(html, keep_scripts, keep_fonts):
         # never renders; we parse with scripting off. Drop it so the trees match.
         html = re.sub(r'<noscript\b.*?</noscript\s*>', '', html, flags=re.S | re.I)
     if not keep_fonts:
-        force = "<style>*{font-family:'DejaVu Sans' !important}</style>"
+        # The pseudo-elements too: `*` doesn't match them, and an icon font's ::before would
+        # otherwise fall back to a face that only Chromium has (Liberation Serif, here).
+        force = "<style>*,::before,::after,::marker{font-family:'DejaVu Sans' !important}</style>"
         # After the doctype, which must stay first (or the page would be in quirks mode), where
         # nothing of the page's can swallow it (an unclosed <style> above </head> would).
         m = re.match(r'\s*<!doctype[^>]*>', html, re.I)

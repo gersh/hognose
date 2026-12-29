@@ -111,6 +111,14 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `transparent`, `currentcolor`) and `color-mix()` (`mix.rt`: premultiplied, in sRGB whatever
   space is named, so exact only when one color is transparent or both are the same); `inherit`, `initial`, `unset`; `!important`; quirks-mode
   unitless lengths.
+- Animations (`animate.rt`, with `@keyframes` read by `css/src/keyframes.rt`), as the page is
+  a moment after it loads: an animation that ends is over, and applies its end keyframe only
+  if it fills forwards; an endless one is at its start, its first keyframe (its last in
+  reverse) applied if it has started or fills backwards. The keyframe's declarations win over
+  the element's own, not over its `!important` ones. Only the first of a list of animations is
+  taken, and a negative delay as none. The Chromium side of the tests settles its animations
+  the same way (`tests/boxes_chromium.js`: `finish()`, or for an endless one `pause()` at time
+  0), so that what it measures doesn't depend on how long the page took.
 - The user-agent sheet (`ua.rt`), as Chromium's for these properties.
 - HTML's presentational attributes (`hints.rt`): `width`, `height`, `bgcolor`, `<body text>`,
   `border` (tables, their cells, images), `cellpadding`, `cellspacing`, `valign`, and

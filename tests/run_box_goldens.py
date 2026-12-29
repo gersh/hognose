@@ -47,6 +47,13 @@ const fs = require('fs');
   for (const c of cases) {
     current = c;
     await page.goto('http://boxes.test/page.html', { waitUntil: 'load' });
+    // Animations as tests/boxes_chromium.js settles them: those that end at their end, endless
+    // ones at their start.
+    await page.evaluate(() => {
+      for (const a of document.getAnimations()) {
+        try { a.finish(); } catch (e) { a.pause(); a.currentTime = 0; }
+      }
+    });
     await page.screenshot({ path: c.out });
   }
   await browser.close();
