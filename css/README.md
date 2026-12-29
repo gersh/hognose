@@ -242,9 +242,11 @@ keeps its first two names, declared or not.
   - `:is()`, `:where()` and `:not()` take compound selectors, except that a selector that
     begins with `:is()` or `:where()` may have complex ones in it (`:is(main h1, main h2):first-child`,
     as CSS nesting and Tailwind write it): it becomes one selector per alternative, with the
-    rest of the selector after each (`leading.rt`), as specific as `:is()` makes it. Elsewhere a
-    complex argument is dropped from `:is()`/`:where()` (they are forgiving) and makes `:not()`
-    invalid.
+    rest of the selector after each (`leading.rt`), as specific as `:is()` makes it. Elsewhere
+    (`:root :where(.a .b)`, as WordPress writes it) an `:is()` or `:where()` with a complex
+    argument keeps each alternative as a chain of compounds matched back from the element
+    (`chain.rt`, at most 65,536 steps a match). In `:has()` and `:not()` a complex argument is
+    still dropped from `:is()`/`:where()` (they are forgiving) and makes `:not()` invalid.
   - `:link` and `:any-link` match an HTML `a` or `area` with an `href` (HTML §16.3.1; a `link`
     element is not one). `:enabled` and `:disabled` match the form controls, `optgroup`,
     `option` and `fieldset` by HTML's "disabled": their own `disabled` attribute, an `option`'s

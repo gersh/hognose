@@ -1,0 +1,217 @@
+//! `:is()` and `:where()` of complex selectors inside a compound (Selectors 4 §4.2, §4.3):
+//! `:root :where(.a .b)` matches an element that `.a .b` matches, anchored at the element, and
+//! that has a `:root` ancestor. Each alternative is a chain of compounds joined by combinators,
+//! the compounds without `:has()`. (A selector that starts with one is expanded instead, by
+//! `leading.rt`.)
+
+use html::Dom;
+use crate::selector::{Comb, Plain, Tree, close_paren, delim, matches_plain, relative_compound, skip_ws};
+use crate::syntax::Tok;
+
+/// One complex selector: `combs[k]` joins `parts[k]` and `parts[k + 1]`.
+#[derive(Clone, Drop)]
+pub struct Chain {
+    pub parts: Vec<Plain>,
+    pub combs: Vec<Comb>,
+}
+
+/// The most states one match explores; past it, it doesn't match.
+const MOST_STATES: usize = 1 << 16;
+
+/// Where the alternative from `t[from]` ends: the next comma outside parentheses, or `end`.
+fn alternative_end(t: &[Tok], from: usize, end: usize) -> usize {
+    let mut j = from;
+    for _ in 0..end {
+        if j >= end || j >= t.len() {
+            break;
+        }
+        match &t[j] {
+            Tok::Comma => return j,
+            Tok::Function(_) | Tok::OpenParen => {
+                let c = close_paren(t, j, end);
+                j = if c > j { c } else { j.saturating_add(1) };
+            }
+            _ => j = j.saturating_add(1),
+        }
+    }
+    j.min(end)
+}
+
+/// Whether one of the alternatives in `t[from..to]` has a combinator between compounds, by its
+/// tokens: whitespace, `>`, `+` or `~` outside brackets, with something other than a comma or
+/// another combinator on both sides of it.
+pub fn has_combinator(t: &[Tok], from: usize, to: usize) -> bool {
+    let end = to.min(t.len());
+    let mut depth: usize = 0;
+    // Whether a compound has started in this alternative, and whether a combinator follows it.
+    let mut started = false;
+    let mut pending = false;
+    for k in from..end {
+        let Some(tok) = t.get(k) else {
+            break
+        };
+        let comb = match tok {
+            Tok::Whitespace => true,
+            Tok::Delim(c) => *c == b'>' || *c == b'+' || *c == b'~',
+            _ => false,
+        };
+        if depth > 0 {
+            match tok {
+                Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => depth = depth.saturating_add(1),
+                Tok::CloseParen | Tok::CloseSquare => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            continue;
+        }
+        match tok {
+            Tok::Comma => {
+                started = false;
+                pending = false;
+            }
+            _ if comb => {
+                if started {
+                    pending = true;
+                }
+            }
+            _ => {
+                if pending {
+                    return true;
+                }
+                started = true;
+                match tok {
+                    Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => depth = 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The chain `t[from..stop]` is, and its packed specificity; None if it isn't one.
+fn parse(t: &[Tok], from: usize, stop: usize) -> Option<(Chain, usize)> {
+    let stop = stop.min(t.len());
+    let mut parts: Vec<Plain> = Vec::new();
+    let mut combs: Vec<Comb> = Vec::new();
+    let mut spec: usize = 0;
+    let mut i = skip_ws(t, from, stop);
+    for _ in 0..stop {
+        if i >= stop {
+            break;
+        }
+        let (p, k, s) = relative_compound(t, i, stop)?;
+        if k <= i {
+            return None;
+        }
+        parts.push(p);
+        spec = spec.saturating_add(s);
+        let after = skip_ws(t, k, stop);
+        if after >= stop {
+            return Some((Chain { parts, combs }, spec));
+        }
+        let comb = if delim(t, after, b'>') {
+            Comb::Child
+        } else if delim(t, after, b'+') {
+            Comb::Next
+        } else if delim(t, after, b'~') {
+            Comb::Subsequent
+        } else if after > k {
+            Comb::Descendant
+        } else {
+            return None;
+        };
+        combs.push(comb);
+        i = if comb == Comb::Descendant { after } else { skip_ws(t, after.saturating_add(1), stop) };
+    }
+    None
+}
+
+/// Parses the alternatives in `t[from..to]` into `out`, leaving out the invalid ones (`:is()`
+/// and `:where()` forgive them): the packed specificity of the most specific.
+pub fn chains(t: &[Tok], from: usize, to: usize, out: &mut Vec<Chain>) -> usize {
+    let end = to.min(t.len());
+    let mut best: usize = 0;
+    let mut i = from;
+    for _ in 0..end {
+        if i >= end {
+            break;
+        }
+        let stop = alternative_end(t, i, end);
+        if let Some((c, s)) = parse(t, i, stop) {
+            best = best.max(s);
+            out.push(c);
+        }
+        i = stop.saturating_add(1);
+    }
+    best
+}
+
+/// Whether element `e` matches one of `alts`, each anchored at `e`.
+pub fn matches(dom: &Dom, tree: &Tree, alts: &[Chain], e: usize) -> bool {
+    for c in alts {
+        if matches_one(dom, tree, c, e) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether element `e` matches chain `c`: its last compound matches `e`, and the compounds
+/// before it match elements related to it as the combinators say, searched back from `e`.
+fn matches_one(dom: &Dom, tree: &Tree, c: &Chain, e: usize) -> bool {
+    let n = c.parts.len();
+    if n == 0 {
+        return false;
+    }
+    let mut todo: Vec<(usize, usize)> = Vec::new();
+    todo.push((n - 1, e));
+    let limit = dom.len().saturating_add(1).saturating_mul(n).min(MOST_STATES);
+    for _ in 0..limit {
+        let Some((k, x)) = todo.pop() else {
+            return false
+        };
+        let Some(part) = c.parts.get(k) else {
+            continue
+        };
+        if !matches_plain(dom, tree, part, x) {
+            continue;
+        }
+        if k == 0 {
+            return true;
+        }
+        let comb = c.combs.get(k - 1).copied().unwrap_or(Comb::Descendant);
+        match comb {
+            Comb::Child => {
+                if let Some(p) = dom.parent(x) {
+                    todo.push((k - 1, p));
+                }
+            }
+            Comb::Next => {
+                if let Some(&Some(p)) = tree.prev.get(x) {
+                    todo.push((k - 1, p));
+                }
+            }
+            Comb::Descendant => {
+                let mut a = dom.parent(x);
+                for _ in 0..dom.len() {
+                    let Some(p) = a else {
+                        break
+                    };
+                    todo.push((k - 1, p));
+                    a = dom.parent(p);
+                }
+            }
+            Comb::Subsequent => {
+                let mut a = tree.prev.get(x).copied().unwrap_or(None);
+                for _ in 0..dom.len() {
+                    let Some(p) = a else {
+                        break
+                    };
+                    todo.push((k - 1, p));
+                    a = tree.prev.get(p).copied().unwrap_or(None);
+                }
+            }
+        }
+    }
+    false
+}

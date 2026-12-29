@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Closed `<details>` and `:where()` of complex selectors; afternic.com passes.** A closed
+  `<details>`' hidden children are laid out, as Chromium lays them out, in a slot of no height
+  after the summary (they had no boxes); `:is()` and `:where()` with complex selectors in them
+  work after a combinator too (`:root :where(.a .b)`, all over WordPress sites).
+  afternic.com goes from 94.1% to 97.7% of boxes, files.wordpress.com from 3.8% to 9.8%.
 - **Wikipedia and more top sites lay out as Chromium does.** Fixed: a `white-space: nowrap` span
   let lines break around its images; percentage heights inside stretched flex items, and flex
   containers that grow so; synthesized small capitals making lines taller; `border-collapse`

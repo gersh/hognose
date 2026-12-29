@@ -104,6 +104,9 @@ pub struct Compound {
     pub has: Vec<Vec<crate::has::Relative>>,
     /// `:not(:has(...))`s: the element matches none of each one's relative selectors.
     pub not_has: Vec<Vec<crate::has::Relative>>,
+    /// `:is()`s and `:where()`s with a complex selector among their alternatives: the element
+    /// matches one of each one's alternatives (`chain.rt`).
+    pub chains: Vec<Vec<crate::chain::Chain>>,
 }
 
 /// A compound selector without `:has()`, as the relative selectors in `:has()` are.
@@ -448,11 +451,18 @@ fn simple_compound(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &m
 pub fn relative_compound(t: &[Tok], i: usize, end: usize) -> Option<(Plain, usize, usize)> {
     let mut n = Counts { a: 0, b: 0, c: 0 };
     let mut spans: Vec<(usize, usize, bool)> = Vec::new();
-    let (c, k) = plain(t, i, end, &mut n, &mut spans)?;
+    let mut chain_spans: Vec<(usize, usize, bool)> = Vec::new();
+    let (c, k) = plain(t, i, end, &mut n, &mut spans, &mut chain_spans)?;
     if spans.len() > 0 {
         return None;
     }
-    Some((Plain { simples: c.simples, not: c.not, is: c.is, nth_of: c.nth_of }, k, pack(n)))
+    let mut is = c.is;
+    // An `:is()` of complex selectors in one matches nothing here (they are left out as
+    // invalid, which `:is()` forgives).
+    for _ in chain_spans.as_slice() {
+        is.push(Vec::new());
+    }
+    Some((Plain { simples: c.simples, not: c.not, is, nth_of: c.nth_of }, k, pack(n)))
 }
 
 /// Parses an optional type or universal selector at `i`.
@@ -637,7 +647,21 @@ fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts
 /// Parses a compound selector from `i`, with `:not()`, `:is()`, `:where()` and `:has()`.
 fn compound(t: &[Tok], i: usize, end: usize, n: &mut Counts) -> Option<(Compound, usize)> {
     let mut spans: Vec<(usize, usize, bool)> = Vec::new();
-    let (mut c, j) = plain(t, i, end, n, &mut spans)?;
+    let mut chain_spans: Vec<(usize, usize, bool)> = Vec::new();
+    let (mut c, j) = plain(t, i, end, n, &mut spans, &mut chain_spans)?;
+    let mut at: usize = 0;
+    while at < chain_spans.len() {
+        let Some(&(from, to, weighs)) = chain_spans.get(at) else {
+            break
+        };
+        at += 1;
+        let mut chains = Vec::new();
+        let s = crate::chain::chains(t, from, to, &mut chains);
+        if weighs {
+            add_packed(n, s);
+        }
+        c.chains.push(chains);
+    }
     for &(from, to, negated) in spans.as_slice() {
         let mut rel = Vec::new();
         let s = crate::has::relatives(t, from, to, &mut rel)?;
@@ -653,9 +677,10 @@ fn compound(t: &[Tok], i: usize, end: usize, n: &mut Counts) -> Option<(Compound
 
 /// Parses a compound selector from `i`, with `:not()`, `:is()` and `:where()`; a `:has()`'s
 /// argument is left in `spans` (from, to, and whether it is negated), for `compound`, and so is
-/// one that is all of a `:not()`'s or `:is()`'s argument.
-fn plain(t: &[Tok], i: usize, end: usize, n: &mut Counts, spans: &mut Vec<(usize, usize, bool)>) -> Option<(Compound, usize)> {
-    let mut c = Compound { simples: Vec::new(), not: Vec::new(), is: Vec::new(), nth_of: Vec::new(), has: Vec::new(), not_has: Vec::new() };
+/// one that is all of a `:not()`'s or `:is()`'s argument. An `:is()` or `:where()` of complex
+/// selectors is left in `chain_spans` (from, to, and whether it adds to the specificity).
+fn plain(t: &[Tok], i: usize, end: usize, n: &mut Counts, spans: &mut Vec<(usize, usize, bool)>, chain_spans: &mut Vec<(usize, usize, bool)>) -> Option<(Compound, usize)> {
+    let mut c = Compound { simples: Vec::new(), not: Vec::new(), is: Vec::new(), nth_of: Vec::new(), has: Vec::new(), not_has: Vec::new(), chains: Vec::new() };
     let mut j = type_selector(t, i, end, &mut c.simples, n)?;
     while j < end && j < t.len() {
         let before = j;
@@ -678,6 +703,9 @@ fn plain(t: &[Tok], i: usize, end: usize, n: &mut Counts, spans: &mut Vec<(usize
                         b"is" | b"matches" | b"-webkit-any" if crate::has::only_has(t, k + 1, last).is_some() => {
                             let (f, l) = crate::has::only_has(t, k + 1, last).unwrap_or((k + 1, last));
                             spans.push((f, l, false));
+                        }
+                        b"is" | b"matches" | b"-webkit-any" | b"where" if crate::chain::has_combinator(t, k + 1, last) => {
+                            chain_spans.push((k + 1, last, name.as_slice() != b"where"));
                         }
                         b"not" => {
                             let s = alternatives(t, k + 1, last, false, &mut alts)?;
@@ -924,7 +952,28 @@ fn absent(tree: &Tree, sel: &Selector) -> bool {
 /// have, or every element in `tree` when it needs none.
 fn candidates<'a>(tree: &'a Tree, part: &Compound) -> &'a [usize] {
     let mut best: &'a [usize] = tree.order.as_slice();
-    for s in &part.simples {
+    // An `:is()` of one complex selector matches only what its last compound does.
+    for alts in part.chains.as_slice() {
+        if alts.len() == 1 {
+            if let Some(last) = alts[0].parts.last() {
+                let p = smallest(tree, last.simples.as_slice());
+                if p.len() < best.len() {
+                    best = p;
+                }
+            }
+        }
+    }
+    let own = smallest(tree, part.simples.as_slice());
+    if own.len() < best.len() {
+        best = own;
+    }
+    best
+}
+
+/// The smallest posting list among `simples`' types, ids and classes (all elements if none).
+fn smallest<'a>(tree: &'a Tree, simples: &[Simple]) -> &'a [usize] {
+    let mut best: &'a [usize] = tree.order.as_slice();
+    for s in simples {
         let p = match s {
             Simple::Type(name) => posts(&tree.types, name.as_slice()),
             Simple::Id(id) => posts(&tree.ids, id.as_slice()),
@@ -1519,6 +1568,11 @@ pub fn matches_compound(dom: &Dom, tree: &Tree, c: &Compound, e: usize) -> bool 
     }
     for rel in c.not_has.as_slice() {
         if crate::has::matches(dom, tree, rel.as_slice(), e) {
+            return false;
+        }
+    }
+    for alts in c.chains.as_slice() {
+        if !crate::chain::matches(dom, tree, alts.as_slice(), e) {
             return false;
         }
     }

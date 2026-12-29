@@ -38,14 +38,8 @@ pub fn is_text(d: &Doc, n: usize) -> bool {
     }
 }
 
-/// The text of text node `n`; none for text right inside a closed `<details>`, which shows only
-/// its summary (HTML §4.11.1).
+/// The text of text node `n` (text right inside a closed `<details>` is laid out in its slot).
 fn text_of<'a>(d: &Doc<'a>, n: usize) -> &'a [u8] {
-    if let Some(p) = d.dom.parent(n) {
-        if d.dom.is_html(p, Tag::Details) && d.dom.attribute(p, b"open").is_none() {
-            return &[];
-        }
-    }
     match d.dom.node(n) {
         Some(node) => match &node.data {
             Data::Text(t) => t.as_slice(),
@@ -87,6 +81,28 @@ fn empty_element(d: &Doc, n: usize) -> bool {
 }
 
 fn level(d: &Doc, blocky: &[bool], n: usize) -> Level {
+    // A closed details' first summary is built apart from the rest of its children (and its
+    // slot), by `details_content`.
+    if let Some(p) = d.dom.parent(n) {
+        if closed_details(d, p) && first_summary(d, p) == Some(n) {
+            return Level::Hidden;
+        }
+    }
+    level_shown(d, blocky, n)
+}
+
+/// The first `<summary>` child of element `p`.
+fn first_summary(d: &Doc, p: usize) -> Option<usize> {
+    for &c in d.dom.children(p) {
+        if d.dom.is_html(c, Tag::Summary) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Node `n`'s level, as `level` gives it, for a closed details' first summary too.
+fn level_shown(d: &Doc, blocky: &[bool], n: usize) -> Level {
     let Some(e) = d.dom.element(n) else {
         return if is_text(d, n) && !in_table_part(d, n) { Level::Text } else { Level::Hidden }
     };
@@ -314,6 +330,11 @@ fn has_inline_content(st: &Builder, node: usize, from: usize, to: usize) -> bool
 
 fn content(st: &mut Builder, adv: &mut Advances, w: Work) {
     let to = w.to.min(st.d.dom.children(w.node).len());
+    // A closed `<details>`: its first summary, then the slot for the rest.
+    if w.from == 0 && to == st.d.dom.children(w.node).len() && closed_details(st.d, w.node) && w.b < st.boxes.len() && st.boxes[w.b].kind == Kind::Block {
+        details_content(st, w, to);
+        return;
+    }
     if w.b < st.boxes.len() && st.boxes[w.b].flex {
         flex_items(st, w, to);
         return;
@@ -368,6 +389,38 @@ fn content(st: &mut Builder, adv: &mut Advances, w: Work) {
     if let Some(s) = run {
         let _ = anonymous(st, w.b, w.node, s, to);
     }
+}
+
+/// Whether element `n` is a `<details>` without `open`.
+fn closed_details(d: &Doc, n: usize) -> bool {
+    d.dom.is_html(n, Tag::Details) && d.dom.attribute(n, b"open").is_none()
+}
+
+/// The boxes of closed `<details>` `w.node` in its box `w.b`: its first `<summary>`, then an
+/// anonymous slot box holding its other children in order (`level` leaves the summary out of
+/// it).
+fn details_content(st: &mut Builder, w: Work, to: usize) {
+    let mut summary: Option<usize> = None;
+    for i in 0..to {
+        if st.d.dom.is_html(child(st.d, w.node, i), Tag::Summary) {
+            summary = Some(i);
+            break;
+        }
+    }
+    if let Some(s) = summary {
+        let c = child(st.d, w.node, s);
+        let l = level_shown(st.d, st.blocky.as_slice(), c);
+        if l != Level::Hidden {
+            block_box(st, w.b, c, if block_level(l) { l } else { Level::Block });
+        }
+    }
+    let slot = push_box(&mut st.boxes, Kind::Anonymous, w.node, w.b);
+    if slot < st.boxes.len() {
+        st.boxes[slot].slot = true;
+    }
+    // (`content` takes it as a box of the details' children, not as the details again: the
+    // slot isn't a block.)
+    st.work.push(Work { b: slot, node: w.node, from: 0, to });
 }
 
 /// The inside marker that starts box `b`'s first line, taken from the builder's list.
