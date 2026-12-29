@@ -1,0 +1,255 @@
+//! Multi-column layout (CSS Multi-column 1): a block container with `column-count` or
+//! `column-width` lays its children out in columns of one width, side by side, balanced to the
+//! least height that holds them. A child isn't broken across columns: each goes whole into one
+//! (a line box or a list item, as Chromium breaks the content, stays whole, but a paragraph
+//! of many lines does too, where Chromium carries its lines on into the next column).
+
+use crate::block::{add, clamp, get, or_zero, resolve, sub};
+use crate::{Box, Doc, Kind, visual_of};
+use visual::Float;
+
+/// The number of columns, their width and the gap between them, in a multi-column container
+/// whose content box is `avail` wide (§3.4, the pseudo-algorithm); none if `i` isn't one.
+pub fn columns(d: &Doc, b: &Box) -> Option<(i64, i64, i64)> {
+    if (b.kind != Kind::Block && b.kind != Kind::InlineBlock) || b.flex || b.grid || b.ifc.is_some() {
+        return None;
+    }
+    let v = visual_of(d, b.node);
+    if !v.flow.multicol {
+        return None;
+    }
+    let avail = b.content_width();
+    let gap = if v.flow.gap_normal { v.font_size.max(0) } else { or_zero(v.flow.column_gap, avail).max(0) };
+    let count = v.flow.column_count;
+    let width = resolve(v.flow.column_width, avail);
+    let n = match width {
+        Some(w) => {
+            let fit = (add(avail, gap) / add(w.max(1), gap).max(1)).max(1);
+            if count > 0 { fit.min(count) } else { fit }
+        }
+        None => count.max(1),
+    };
+    let n = n.max(1).min(1000);
+    let w = (sub(add(avail, gap), clamp(n.saturating_mul(gap))) / n).max(0);
+    Some((n, w, gap))
+}
+
+/// Whether box `c` is a plain block that holds blocks: its children go into the columns, and it
+/// is broken across them where they are.
+fn wraps(d: &Doc, boxes: &[Box], c: usize) -> bool {
+    match get(boxes, c) {
+        Some(x) => {
+            (x.kind == Kind::Block || x.kind == Kind::Anonymous)
+                && x.ifc.is_none()
+                && !x.flex
+                && !x.grid
+                && x.children.len() > 0
+                && columns(d, x).is_none()
+                && !crate::block::holds(d, boxes, c)
+        }
+        None => false,
+    }
+}
+
+/// The boxes that go into the columns of container `i`, in document order, each with its place
+/// down from the container's border box; and the boxes broken across them that hold them.
+fn gather(d: &Doc, boxes: &[Box], i: usize) -> (Vec<(usize, i64)>, Vec<usize>) {
+    let mut units: Vec<(usize, i64)> = Vec::new();
+    let mut wrappers: Vec<usize> = Vec::new();
+    let mut stack: Vec<(usize, i64)> = Vec::new();
+    if let Some(b) = get(boxes, i) {
+        let mut k = b.children.len();
+        for _ in 0..b.children.len() {
+            if k == 0 {
+                break;
+            }
+            k -= 1;
+            if let Some(&c) = b.children.get(k) {
+                stack.push((c, 0));
+            }
+        }
+    }
+    for _ in 0..boxes.len() {
+        let Some((c, above)) = stack.pop() else {
+            break
+        };
+        let Some(x) = get(boxes, c) else {
+            continue
+        };
+        if x.out || x.float != Float::None {
+            continue;
+        }
+        let top = add(above, x.y);
+        if wraps(d, boxes, c) {
+            wrappers.push(c);
+            let mut k = x.children.len();
+            for _ in 0..x.children.len() {
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+                if let Some(&g) = x.children.get(k) {
+                    stack.push((g, top));
+                }
+            }
+        } else {
+            units.push((c, top));
+        }
+    }
+    (units, wrappers)
+}
+
+/// How many columns the boxes `units` take, each column no taller than `h`, starting each at
+/// the top `ct` of the content box.
+fn needed(boxes: &[Box], units: &[(usize, i64)], ct: i64, h: i64) -> i64 {
+    let mut cols: i64 = 1;
+    let mut shift: i64 = 0;
+    let mut first = true;
+    for &(c, top) in units {
+        if let Some(x) = get(boxes, c) {
+            let end = add(top, x.h);
+            if first {
+                shift = 0;
+                first = false;
+            } else if sub(sub(end, shift), ct) > h {
+                cols = cols.saturating_add(1);
+                shift = sub(top, ct);
+            }
+        }
+    }
+    cols
+}
+
+/// Lays the children of multi-column container `i`, already stacked in one column whose
+/// content is `content` high, out in its columns; returns the content height (the tallest
+/// column's).
+pub fn balance(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) -> i64 {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return content
+    };
+    let Some((n, w, gap)) = columns(d, b) else {
+        return content
+    };
+    let ct = b.content_top();
+    let (units, wrappers) = gather(d, boxes.as_slice(), i);
+    if n <= 1 || units.len() == 0 {
+        return content;
+    }
+    // The least height: the tallest box's; the most: all of them in one column.
+    let mut lo: i64 = 0;
+    for &(c, _) in units.as_slice() {
+        if let Some(x) = get(boxes.as_slice(), c) {
+            lo = lo.max(x.h);
+        }
+    }
+    let mut hi = content.max(lo);
+    // The least height that needs no more than `n` columns, found by halving.
+    for _ in 0..48 {
+        if lo >= hi {
+            break;
+        }
+        let mid = add(lo, sub(hi, lo) / 2);
+        if needed(boxes.as_slice(), units.as_slice(), ct, mid) <= n {
+            hi = mid;
+        } else {
+            lo = add(mid, 1);
+        }
+    }
+    let h = hi;
+    // Into the columns: each column's first box at the top, the rest below it as they were.
+    let mut col: i64 = 0;
+    let mut shift: i64 = 0;
+    let mut first = true;
+    let mut tallest: i64 = 0;
+    let mut moved: Vec<usize> = Vec::new();
+    for &(c, top) in units.as_slice() {
+        let end = match get(boxes.as_slice(), c) {
+            Some(x) => add(top, x.h),
+            None => continue,
+        };
+        if first {
+            // The first column's content stays where it flows (a negative margin may lift it
+            // above the top); each other column's starts at the top.
+            shift = 0;
+            first = false;
+        } else if sub(sub(end, shift), ct) > h && col < n.saturating_sub(1) {
+            col = col.saturating_add(1);
+            shift = sub(top, ct);
+        }
+        tallest = tallest.max(sub(sub(end, shift), ct));
+        if col > 0 || shift != 0 {
+            moved.push(c);
+        }
+        if let Some(x) = boxes.get_mut(c) {
+            x.x = clamp(x.x.saturating_add(col.saturating_mul(add(w, gap))));
+            x.y = sub(x.y, shift);
+        }
+    }
+    // A box broken across columns covers its pieces, from the first's top left to the last's
+    // bottom right (as `getBoundingClientRect` gives it); its children keep their places.
+    let mut k = wrappers.len();
+    for _ in 0..wrappers.len() {
+        if k == 0 {
+            break;
+        }
+        k -= 1;
+        let Some(&p) = wrappers.get(k) else {
+            continue
+        };
+        cover(boxes, p, &mut moved);
+    }
+    tallest.max(0)
+}
+
+/// Box `p`, a wrapper broken across columns, made to cover its children in flow, if any of them
+/// moved (`moved`, to which it is added then).
+fn cover(boxes: &mut Vec<Box>, p: usize, moved: &mut Vec<usize>) {
+    let Some(b) = get(boxes.as_slice(), p) else {
+        return
+    };
+    let kids = b.children.clone();
+    let mut any = false;
+    let mut left = i64::MAX;
+    let mut right = i64::MIN;
+    let mut top = i64::MAX;
+    let mut bottom = i64::MIN;
+    for &c in kids.as_slice() {
+        if let Some(x) = get(boxes.as_slice(), c) {
+            if x.out || x.float != Float::None {
+                continue;
+            }
+            if moved.contains(&c) {
+                any = true;
+            }
+            left = left.min(x.x);
+            right = right.max(add(x.x, x.w));
+            top = top.min(x.y);
+            bottom = bottom.max(add(x.y, x.h));
+        }
+    }
+    if !any || left > right || top > bottom {
+        return;
+    }
+    let (cl, ctop) = (b.content_left(), b.content_top());
+    let rest_w = sub(sub(b.w, cl), b.content_width()).max(0);
+    let rest_h = sub(b.vertical_extra(), ctop).max(0);
+    // In the box's own place: its content starts at (`cl`, `ctop`).
+    let new_left = sub(left, cl).min(0);
+    let new_top = sub(top, ctop).min(0);
+    let new_right = add(right, rest_w).max(b.w);
+    let new_bottom = add(bottom, rest_h);
+    let (dx, dy) = (new_left, new_top);
+    if let Some(x) = boxes.get_mut(p) {
+        x.x = add(x.x, dx);
+        x.y = add(x.y, dy);
+        x.w = sub(new_right, new_left).max(0);
+        x.h = sub(new_bottom, new_top).max(0);
+    }
+    for &c in kids.as_slice() {
+        if let Some(x) = boxes.get_mut(c) {
+            x.x = sub(x.x, dx);
+            x.y = sub(x.y, dy);
+        }
+    }
+    moved.push(p);
+}

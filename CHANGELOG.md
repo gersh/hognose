@@ -19,6 +19,13 @@ new; the README has what is verified and how it is tested.
   rule belongs in `@media` swallowed the rule after the block; a column flex container stopped
   by `max-height` didn't place its items in the room it has; `flex-basis: min-content`,
   `max-content` and `fit-content`.
+- **Multiple columns, and the French Wikipedia passes.** `column-count`, `column-width` and
+  `columns` lay a block's content out in balanced columns, and lists that wrap items break across
+  them. Fixed: a line could not break at a space that collapsed into the one before it, where
+  either side lets it break; a line beside a float counted the space at its end before the
+  ends of inline elements, so it went below the float; a block with `align-content` set (not
+  `normal`) is a new formatting context. fr.wikipedia goes from 65% to 96.5% of boxes within
+  1 px, and abril.com.br to 100%.
 - **The top-100 snapshots force DejaVu Sans where pages can't undo it**: the rule now goes
   right after the doctype too, where an unclosed `<style>` of the page's can't swallow it.
 - **More of the top sites lay out as Chromium does.** A nested `<svg>` is a viewport with its own

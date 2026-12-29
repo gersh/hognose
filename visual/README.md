@@ -13,7 +13,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   padding, border widths, styles and colors, `width`, `height`, `min-`/`max-`, `box-sizing`,
   `border-spacing`, `vertical-align`, `letter-spacing`, `word-spacing` (lengths, or percentages of the font size; one inherited takes the length), `text-indent` (a length or percentage, with `hanging` and `each-line`, inherited), `font-variant`/`font-variant-caps` (`small-caps`, also from the `font` shorthand), and `overflow-wrap` (`word-wrap`) and `word-break` (`break-word`, `anywhere`, `break-all`; all inherited), `-webkit-line-clamp` and `-webkit-box-orient` (a vertical `-webkit-box` computes to a block that holds its floats); and for floats and flexbox (`flow.rt`): `float`, `clear`,
   `display: flex`/`-webkit-box`/`flow-root`, `flex-direction`, `flex-wrap`, `flex-grow`,
-  `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`,
+  `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`, `column-count`, `column-width`, `columns`,
   `row-gap`, `order` (an integer, for flex and grid items), and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):
   `display: grid`/`inline-grid`, `grid-template-columns`/`-rows`/`-areas`,
   `grid-auto-columns`/`-rows`, `grid-row-start`/`-end`, `grid-column-start`/`-end`,
