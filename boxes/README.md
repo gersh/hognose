@@ -129,8 +129,8 @@ control with the keyboard.
   shorter beside them, a float in the middle of a line goes on it if it fits and below it if not,
   floats stack along their side and drop below when there's no room, `clear` and
   `<br clear>`, a float's width shrinks to fit, and boxes that hold their floats (the root, floats,
-  inline-blocks, cells, `overflow` other than `visible`, `display: flow-root`, flex containers and
-  items) grow to hold them. A box that holds its own floats goes beside the floats around it,
+  inline-blocks, cells, `overflow` other than `visible` or `clip`, `display: flow-root`, flex
+  containers and items) grow to hold them. A box that holds its own floats goes beside the floats around it,
   narrowed if its width is `auto` (laid out again at that width), or below them.
   Floats inside blocks that don't hold them (however deep, in the same formatting context) are
   cleared and avoided by the boxes after those blocks, so a clearfix (`::after { clear: both;
@@ -160,6 +160,11 @@ control with the keyboard.
   `row-reverse` and grid auto-placement all follow it. A column container too short for its
   items shrinks those that clip their content (whose `min-height: auto` is 0) by `flex-shrink`
   times their content height, down to their `min-height` (in one pass, without freezing).
+  A column container whose height is automatic but stopped by `max-height` has that much room,
+  so `justify-content` may put its items above its top (as `center` does when there's no room).
+  A row item's `flex-basis` may be `min-content`, `max-content` or `fit-content`: that width of
+  its content (the `-webkit-` forms are not taken, as in Chromium). An item whose `overflow` is
+  `clip` keeps its automatic minimum size, as one with `visible` does.
   A column container with room to spare grows its items from their flex base sizes (`flex-basis`,
   else `height`, else their content), freezing those that `min-height` or `max-height` stops, as
   §9.7 has it (`flex_grow.rt`).
@@ -183,7 +188,8 @@ control with the keyboard.
   added) and sit in them, nested subgrids too, and the subgrid is stretched over them. Not yet:
   column subgrids, a subgrid's own `row-gap`, items past a subgrid's last row.
 - A box that starts a formatting context (the root, floats, inline-blocks, cells, `overflow`
-  other than `visible`, `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
+  other than `visible` or `clip` (CSS Overflow 3 §3.1: `clip` makes no scroll container),
+  `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
   children's margins inside it. The body's `overflow` goes to the viewport when the root's is
   `visible`, so then the body is not one.
 - `scrollbar-gutter: stable` on the root narrows the page by a scrollbar's 15 px, as Chromium
@@ -706,7 +712,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 412/412 page layouts, 12,574/12,574 elements;
+    800 and 360 px wide: 420/420 page layouts, 12,714/12,714 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

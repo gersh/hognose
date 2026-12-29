@@ -14,6 +14,11 @@ new; the README has what is verified and how it is tested.
   `display: contents` boxes; letter-spaced words breaking where they overflow; `@supports` of
   logical properties. The German, Spanish and Portuguese Wikipedias now pass, as do
   LinkedIn, VK, Netvibes, Indiatimes and Issuu.
+- **WhatsApp, wa.me and Wikimedia pass too.** Fixed: `overflow: clip` made a scroll container
+  (so a flex item with it lost its automatic minimum width); a declaration standing where a
+  rule belongs in `@media` swallowed the rule after the block; a column flex container stopped
+  by `max-height` didn't place its items in the room it has; `flex-basis: min-content`,
+  `max-content` and `fit-content`.
 - **The top-100 snapshots force DejaVu Sans where pages can't undo it**: the rule now goes
   right after the doctype too, where an unclosed `<style>` of the page's can't swallow it.
 - **More of the top sites lay out as Chromium does.** A nested `<svg>` is a viewport with its own

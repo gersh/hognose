@@ -135,7 +135,7 @@ python3 tests/run_cascade_tests.py
 - decoration propagation;
 - shorthand resets;
 - invalid values and invalid selectors (which drop the whole rule);
-- `@media`, `@supports`, `@import` and other at-rules;
+- `@media`, `@supports`, `@import` and other at-rules (in a block, a prelude that meets the block's `}` before any `{`, as a stray declaration does, is dropped and the `}` still closes the block);
 - `var()` fallbacks (the text cascade's);
 - comments, `<!--` and `-->`;
 - escapes;
