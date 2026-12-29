@@ -141,7 +141,9 @@ def prepare(html, keep_scripts, keep_fonts):
     if not keep_fonts:
         # The pseudo-elements too: `*` doesn't match them, and an icon font's ::before would
         # otherwise fall back to a face that only Chromium has (Liberation Serif, here).
-        force = "<style>*,::before,::after,::marker{font-family:'DejaVu Sans' !important}</style>"
+        force = "<style>%s{font-family:'DejaVu Sans' !important}</style>" % ','.join(
+            # Ids no page has, for a specificity that beats a page's own `!important` rules.
+            '*:not(#_a#_b#_c)' + p for p in ('', '::before', '::after', '::marker'))
         # After the doctype, which must stay first (or the page would be in quirks mode), where
         # nothing of the page's can swallow it (an unclosed <style> above </head> would).
         m = re.match(r'\s*<!doctype[^>]*>', html, re.I)
