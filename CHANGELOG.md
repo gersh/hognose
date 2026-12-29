@@ -26,6 +26,14 @@ new; the README has what is verified and how it is tested.
   ends of inline elements, so it went below the float; a block with `align-content` set (not
   `normal`) is a new formatting context. fr.wikipedia goes from 65% to 96.5% of boxes within
   1 px, and abril.com.br to 100%.
+- **myspace.com passes (43.0% to 98.1% of boxes); cloudflare.com from 33.0% to 46.6%.** A
+  box that holds its floats lets its margins go under floats beside it, as Chromium does (a
+  category bar with `overflow: hidden` was narrowed by its margin and the float both, and its
+  items wrapped). A percentage height inside `display: contents` is of the nearest ancestor with
+  a box. The `scale` property multiplies `transform`'s scaling (a `transform: translateZ(0)`
+  had reset it). Letter and word spacing round to the nearest 1/64 pixel (a negative spacing
+  lost 1/64 pixel a letter). SVG shapes' percentages are of the viewport, not of 100. Hit
+  testing stacks positioned boxes in tree order, not in the order they were laid out.
 - **afternic.com from 44.8% to 93.8% of boxes.** Grid items placed by the line names of the
   track list (`grid-column: icon / end`); `repeat(auto-fit, minmax(0, 1fr))`, whose tracks
   repeated only once; `p:not(:has(+ p))` and `:is(:has(...))`, which made the whole rule invalid;

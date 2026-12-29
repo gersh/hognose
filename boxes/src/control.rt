@@ -577,6 +577,23 @@ fn symbol_box(m: &[u8], a: i64) -> Option<(i64, i64)> {
     Some(((offset + 8) * PX, ((offset + 1) / 2 + 2) * PX))
 }
 
+/// Each node's place in tree order (from the document's root).
+fn tree_rank(d: &Doc) -> Vec<usize> {
+    let mut rank: Vec<usize> = Vec::new();
+    for _ in 0..d.dom.len() {
+        rank.push(0);
+    }
+    let order = crate::build::preorder(d, 0);
+    let mut k: usize = 0;
+    for &n in order.as_slice() {
+        if let Some(slot) = rank.get_mut(n) {
+            *slot = k;
+        }
+        k = k.saturating_add(1);
+    }
+    rank
+}
+
 /// Whether the pixel whose top left is `(x, y)` overlaps the rectangle.
 fn overlaps(x: i64, y: i64, bx: i64, by: i64, bw: i64, bh: i64) -> bool {
     x < add(bx, bw) && add(x, PX) > bx && y < add(by, bh) && add(y, PX) > by
@@ -599,6 +616,17 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
     let mut layer: Vec<i64> = Vec::new();
     layer.push(0);
     let mut top: i64 = i64::MIN;
+    // Positioned boxes are drawn, and hit, as Chromium stacks them: by `z-index`, then by the
+    // tree order of the outermost positioned box each is in (its layer), which is not always
+    // the order of the boxes (an absolutely positioned box is laid out after its block).
+    let rank = tree_rank(d);
+    let rank_of = |i: usize| match get(l.boxes.as_slice(), i) {
+        Some(b) => rank.get(b.node).copied().unwrap_or(0),
+        None => 0,
+    };
+    let mut layer_root: Vec<usize> = Vec::new();
+    layer_root.push(0);
+    let mut top_rank: usize = 0;
     let mut i: usize = 1;
     while i < l.boxes.len() {
         let up = match get(l.boxes.as_slice(), i) {
@@ -615,8 +643,13 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
             }
             None => 0,
         };
+        let own_root = match get(l.boxes.as_slice(), i) {
+            Some(b) if b.parent < lifted.len() && lifted[b.parent] && b.parent < layer_root.len() => layer_root[b.parent],
+            _ => i,
+        };
         lifted.push(up);
         layer.push(z);
+        layer_root.push(own_root);
         if let Some(b) = get(l.boxes.as_slice(), i) {
             let (hx, hy) = crate::turned::at_box(&frames, i);
             let inside = |bx: i64, by: i64, bw: i64, bh: i64| overlaps(hx, hy, bx, by, bw, bh);
@@ -670,10 +703,12 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
             let row_under = b.kind == crate::Kind::Row && cell_table == Some(b.parent);
             let rounded_out = crate::paint::outside_own_corners(d, b, hx, hy);
             if inside(bx, by, bw, bh) && !gone && !clipped && !row_under && !rounded_out {
+                let r = rank_of(own_root);
                 if up {
-                    if z >= top {
+                    if z > top || (z == top && r >= top_rank) {
                         over = Some(b.node);
                         top = z;
+                        top_rank = r;
                     }
                 } else {
                     found = Some(b.node);
@@ -687,7 +722,13 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
                 if b.kind == crate::Kind::Image && crate::block::is_svg(d, b.node) {
                     let area = (add(b.x, b.content_left()), add(b.y, b.content_top()), b.content_width(), sub(b.h, b.vertical_extra()).max(0));
                     if let Some(shape) = crate::svg_paint::hit(d, b.node, area, hx, hy) {
-                        if up { over = Some(shape) } else { found = Some(shape) }
+                        if up {
+                            if z == top && r == top_rank {
+                                over = Some(shape);
+                            }
+                        } else {
+                            found = Some(shape)
+                        }
                     }
                 }
             }

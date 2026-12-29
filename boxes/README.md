@@ -131,7 +131,9 @@ control with the keyboard.
   `<br clear>`, a float's width shrinks to fit, and boxes that hold their floats (the root, floats,
   inline-blocks, cells, `overflow` other than `visible` or `clip`, `display: flow-root`, flex
   containers and items) grow to hold them. A box that holds its own floats goes beside the floats around it,
-  narrowed if its width is `auto` (laid out again at that width), or below them.
+  narrowed if its width is `auto` (laid out again at that width), or below them; its margins may
+  go under the floats and its border box not, so a margin on the floats' side counts only where
+  it reaches past them (`bfc-margin-under-float.html`).
   Floats inside blocks that don't hold them (however deep, in the same formatting context) are
   cleared and avoided by the boxes after those blocks, so a clearfix (`::after { clear: both;
   content: ""; display: table }`) encloses floats nested in its element's children.
@@ -216,7 +218,9 @@ control with the keyboard.
   (filling the containing block's width when that is all it has). Its shapes (`svg.rt`,
   `svg_paint.rt`): `path` (all commands; arcs are made cubics in `svg_arc.rt`, from SVG 2's
   endpoint-to-center conversion, with angles found by bisection on the sine and cosine),
-  `rect` (with rounded corners), `circle`, `ellipse`, `line`, `polyline` and `polygon`, inside `g`, `a` and nested
+  `rect` (with rounded corners), `circle`, `ellipse`, `line`, `polyline` and `polygon` (their
+  percentages of the viewport's width, height, or normalized diagonal for `r`,
+  `svg-percent-shapes.html`; in a clip path or under a `textPath` still of 100), inside `g`, `a` and nested
   `svg` elements (a nested `svg` a viewport of its own, its `viewBox` fitted into its `x`, `y`,
   `width` and `height`, `svg_nested.rt`) and what a `use` draws (an element of the same document by `#id`, moved by
   its `x` and `y`; a `symbol`'s `viewBox` fitted to the `use`'s `width` and `height`, or the
@@ -424,7 +428,8 @@ control with the keyboard.
 - `display: contents`: the element has no box, nor margins, borders, padding or background;
   its content is laid out where it is (as an inline's would be). In a flex container its
   children are the container's items, however deep the `contents` elements nest
-  (`flex-contents-items.html`).
+  (`flex-contents-items.html`), and a percentage height inside it is of its nearest ancestor
+  with a box (`contents-pct-height.html`).
 - A line may break before or after an image or inline block only where the inline element it is
   in wraps: not inside a `white-space: nowrap` span in a block that wraps.
 - Images that fail to load: with alt text, that text after room for Chromium's 16-pixel
@@ -570,9 +575,12 @@ textarea's lines, and Chromium's flat 1 px borders.
 
 `control::hit` finds the element under a pixel as `document.elementFromPoint` does: the last box
 painted that overlaps the pixel's square, with table cells taking half the border spacing
-around them and list items their marker; then the deepest inline element there. Outside every
+around them and list items their marker; then the deepest inline element there. Positioned
+boxes are over the rest by `z-index`, then by the tree order of the outermost positioned box
+each is in, as Chromium paints them (`positioned-hit-order.html`: an absolutely positioned box
+inside a static block is under a later one). Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,574,232 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,610,010 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -741,7 +749,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 460/460 page layouts, 13,744/13,744 elements;
+    800 and 360 px wide: 472/472 page layouts, 13,940/13,940 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

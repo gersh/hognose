@@ -11,7 +11,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 
 - Properties: `color`, `background-color`, `font-size`, `font-family`, `line-height`, margins,
   padding, border widths, styles and colors, `width`, `height`, `min-`/`max-`, `box-sizing`,
-  `border-spacing`, `vertical-align`, `letter-spacing`, `word-spacing` (lengths, or percentages of the font size; one inherited takes the length), `text-indent` (a length or percentage, with `hanging` and `each-line`, inherited), `font-variant`/`font-variant-caps` (`small-caps`, also from the `font` shorthand), and `overflow-wrap` (`word-wrap`) and `word-break` (`break-word`, `anywhere`, `break-all`; all inherited), `-webkit-line-clamp` and `-webkit-box-orient` (a vertical `-webkit-box` computes to a block that holds its floats); and for floats and flexbox (`flow.rt`): `float`, `clear`,
+  `border-spacing`, `vertical-align`, `letter-spacing`, `word-spacing` (lengths, rounded to the nearest 1/64 pixel, or percentages of the font size; one inherited takes the length), `text-indent` (a length or percentage, with `hanging` and `each-line`, inherited), `font-variant`/`font-variant-caps` (`small-caps`, also from the `font` shorthand), and `overflow-wrap` (`word-wrap`) and `word-break` (`break-word`, `anywhere`, `break-all`; all inherited), `-webkit-line-clamp` and `-webkit-box-orient` (a vertical `-webkit-box` computes to a block that holds its floats); and for floats and flexbox (`flow.rt`): `float`, `clear`,
   `display: flex`/`-webkit-box`/`flow-root`, `flex-direction`, `flex-wrap`, `flex-grow`,
   `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`, `column-count`, `column-width`, `columns`,
   `row-gap`, `order` (an integer, for flex and grid items), and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):
@@ -92,6 +92,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   query's `width`, `height`, `aspect-ratio` and `orientation` read on the container's content
   box; nested in `@media` too. An `inline-size` container's height is taken as zero, where
   Chromium takes a condition on it as unknown. `style()` queries are false.
+- the `scale` property, which multiplies `transform`'s scaling rather than replacing it
+  (`scale-with-transform.html`);
 - `transform`'s `rotate()` and the `rotate` property, as a turn in millidegrees (`turn.rt`); and
   `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
 - Cascade layers and registered custom properties (in `css`): rules in `@layer` blocks count

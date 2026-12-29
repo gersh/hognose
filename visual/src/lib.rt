@@ -313,7 +313,11 @@ const TEXT_ANCHOR: usize = 135;
 const SKIP_INK: usize = 136;
 /// `scrollbar-gutter`.
 const SCROLLBAR_GUTTER: usize = 137;
-pub const PROPS: usize = 138;
+/// The `scale` property, apart from `transform`'s scaling (which is with the flow properties):
+/// the two multiply.
+const OWN_SCALE_X: usize = 138;
+const OWN_SCALE_Y: usize = 139;
+pub const PROPS: usize = 140;
 
 pub const INDENT_HANGING: u8 = 1;
 pub const INDENT_EACH_LINE: u8 = 2;
@@ -355,7 +359,9 @@ pub fn families_apart() -> bool
         && CLIP_RULE < TEXT_ANCHOR
         && TEXT_ANCHOR < SKIP_INK
         && SKIP_INK < SCROLLBAR_GUTTER
-        && SCROLLBAR_GUTTER < PROPS
+        && SCROLLBAR_GUTTER < OWN_SCALE_X
+        && OWN_SCALE_X < OWN_SCALE_Y
+        && OWN_SCALE_Y < PROPS
 }
 
 
@@ -1004,6 +1010,7 @@ fn longhands_one(name: &[u8]) -> Vec<usize> {
         b"place-content" => [ALIGN_CONTENT, FLOW + flow::JUSTIFY].to_vec(),
         b"place-items" => [FLOW + flow::ALIGN_ITEMS].to_vec(),
         b"place-self" => [FLOW + flow::ALIGN_SELF].to_vec(),
+        b"scale" => [OWN_SCALE_X, OWN_SCALE_Y].to_vec(),
         _ if textline::longhands(name).is_some() => {
             let mut out: Vec<usize> = Vec::new();
             for &p in textline::longhands(name).unwrap_or(Vec::new()).as_slice() {
@@ -1097,6 +1104,12 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
         if let Some(a) = turn::property(v) {
             out.push((TURN, Spec::Number(a)));
         }
+        return;
+    }
+    if name == b"scale" {
+        let (x, y) = flow::scale_property(v);
+        out.push((OWN_SCALE_X, Spec::Number(x)));
+        out.push((OWN_SCALE_Y, Spec::Number(y)));
         return;
     }
     if name == b"transform" || name == b"-webkit-transform" {
@@ -1759,7 +1772,13 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             From::Parent => inherited,
             From::Init => 0,
             From::Own => match sp {
-                Spec::Length(x, u) => to_px(x, u, &b).max(-(1 << 26)).min(1 << 26),
+                // Rounded to the nearest 1/64 pixel (truncating would shorten every letter of
+                // a negative spacing, as Chromium's doesn't).
+                Spec::Length(x, u) => {
+                    let fine = to_px(x.max(-(1 << 40)).min(1 << 40).saturating_mul(16), u, &b).max(-(1 << 32)).min(1 << 32);
+                    let near = if fine < 0 { (fine - 8) / 16 } else { (fine + 8) / 16 };
+                    near.max(-(1 << 26)).min(1 << 26)
+                }
                 // Of the element's own font size. (One that inherits it takes the length.)
                 Spec::Percent(x) => (v.font_size.max(0).min(1 << 30).saturating_mul(x.max(-(1 << 30)).min(1 << 30)) / (100 * MICRO)).max(-(1 << 26)).min(1 << 26),
                 _ => inherited,
@@ -1981,6 +2000,17 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     v.flow.translate = [
         flow_len(flow::TRANSLATE_X, Len::Px(0), parent.flow.translate[0]),
         flow_len(flow::TRANSLATE_Y, Len::Px(0), parent.flow.translate[1]),
+    ];
+    // The `scale` property scales on top of `transform`'s scaling.
+    let own_scale = |p: usize| -> i64 {
+        match spec(p) {
+            Spec::Number(x) => x.max(0).min(1_000_000_000),
+            _ => 1_000_000,
+        }
+    };
+    v.flow.scale = [
+        (v.flow.scale[0].min(1_000_000_000).saturating_mul(own_scale(OWN_SCALE_X)) / 1_000_000).min(1_000_000_000),
+        (v.flow.scale[1].min(1_000_000_000).saturating_mul(own_scale(OWN_SCALE_Y)) / 1_000_000).min(1_000_000_000),
     ];
     let mut gs: Vec<Spec> = Vec::new();
     for k in 0..grid::COUNT {
