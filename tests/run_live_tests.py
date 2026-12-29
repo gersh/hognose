@@ -129,6 +129,8 @@ go.onclick = async () => {
   await get('same-origin mode', there + '/cors/star', { mode: 'same-origin' });
   await get('redirect away', '/cors/away');
   await get('redirect to a secret', '/cors/away-none');
+  await get('same-origin mode redirected away', '/cors/away', { mode: 'same-origin' });
+  await get('redirect keeps cookies home', '/cors/away-peek');
   const x = new XMLHttpRequest();
   x.open('GET', there + '/cors/star');
   x.onload = () => line('xhr: ' + x.status + ' ' + x.responseText);
@@ -160,6 +162,7 @@ try { (async () => {}).constructor('return 1'); line('async constructor ran'); }
 setTimeout("line('string timer ran')", 0);
 fetch('/api/items?n=1').then((r) => line('self fetch ' + r.status), () => line('self fetch blocked'));
 fetch('http://localhost:PORT/cors/star').then((r) => line('other fetch ' + r.status), () => line('other fetch blocked'));
+fetch('/cors/away').then((r) => line('redirected fetch ' + r.status), () => line('redirected fetch blocked'));
 </script>
 <script src="/csp.js"></script><script src="http://localhost:PORT/csp2.js"></script>
 <p><button onclick="line('handler ran')">B</button>"""
@@ -210,9 +213,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(PIC)
             return True
-        elif path in ("/cors/away", "/cors/away-none"):
+        elif path == "/cors/peek":
+            # What cookies a request redirected here from the page's own origin carried.
+            PEEKED.append(cookie)
+            headers, body = [("Access-Control-Allow-Origin", "*")], b"peek"
+        elif path in ("/cors/away", "/cors/away-none", "/cors/away-peek"):
             self.send_response(302)
-            to = "star" if path == "/cors/away" else "none"
+            to = {"/cors/away": "star", "/cors/away-none": "none", "/cors/away-peek": "peek"}[path]
             self.send_header("Location", f"http://localhost:{self.server.server_address[1]}/cors/{to}")
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -315,13 +322,19 @@ CORS_EXPECTED = [
     "same-origin mode: blocked",
     "redirect away: 200 star",
     "redirect to a secret: blocked",
+    "same-origin mode redirected away: blocked",
+    "redirect keeps cookies home: 200 peek",
     "xhr: 200 star",
 ]
+
+# The cookies each request that a redirect brought to `/cors/peek` carried.
+PEEKED = []
 
 def cors_ok(screen):
     port = re.search(r"127\.0\.0\.1:(\d+)", screen)
     want = [l.replace("PORT", port.group(1) if port else "?") for l in CORS_EXPECTED]
-    return all(w in screen for w in want)
+    # A same-origin credentials request, redirected to another origin, leaves its cookies home.
+    return all(w in screen for w in want) and PEEKED == ["none"]
 
 def cases():
     return [
@@ -356,10 +369,10 @@ def cases():
             lambda o: cors_ok(screens(o)[1])),
         ("CSP: only what the page's policies allow runs and loads", "/csp.html", ["1", "q"],
             lambda o: all(w in screens(o)[1] for w in ["inline style", "nonce ran", "inserted with nonce ran", "self fetch 200",
-                "other fetch blocked", "self script ran", "eval refused EvalError", "constructor refused", "async constructor refused",
+                "other fetch blocked", "redirected fetch blocked", "self script ran", "eval refused EvalError", "constructor refused", "async constructor refused",
                 "attribute style", "set attribute", "CSSOM STYLE", "cssom then set"])
                 and not any(w in o for w in ["INLINE STYLE", "ATTRIBUTE STYLE", "SET ATTRIBUTE", "cssom style", "CSSOM THEN SET", "no nonce ran", "inserted ran\n", "other script ran", "handler ran",
-                "other fetch 200", "eval ran", "constructor ran", "string timer ran"])),
+                "other fetch 200", "redirected fetch 200", "eval ran", "constructor ran", "string timer ran"])),
         ("CSP: script-src-attr lets handlers run, style-src-attr blocks style attributes", "/csp-attr.html", ["1", "q"],
             lambda o: all(w in screens(o)[1] for w in ["SHEET STYLE", "attribute style", "handler ran"]) and "ATTRIBUTE STYLE" not in o),
         ("timers run while the pager waits", "/timer.html", ["w 1000", "q"],

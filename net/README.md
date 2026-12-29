@@ -57,7 +57,10 @@ it, and it counts as a safe top-level navigation if it is top-level and uses `GE
 redirect leads to), `send` asks `cors::mixed::allowed`, and fails with `Failure::Blocked` if the
 answer is no: a page that isn't a `file:` page loads no `file:` URL, and an `https:` page loads no
 `http:` part but from `localhost` or `127.0.0.1`. The user's own requests have no initiator and
-aren't checked.
+aren't checked. A script's request also carries a `csp::gate` (`Origin::gate`): on
+every hop `send` asks `csp::gate::hop`, which is proved to let it through only where the page's
+policies and the request's mode allow, and which decides whether that hop carries cookies (in
+place of `credentials`). `send_all` leaves gated requests to `send`.
 
 **Proved:** the crate is `#![never_panics]`: no function in it can panic, overflow or index out
 of bounds, whatever the network, the file system or the peer does. I/O can't be proved total,

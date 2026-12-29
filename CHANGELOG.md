@@ -15,6 +15,18 @@ new; the README has what is verified and how it is tested.
   handshake and opens each record, as a total machine over bytes; `Open::read` is proved to pass
   on only what the next record of the server's opened to under the handshake's keys. `net::https`
   is now only a loop that moves bytes between the socket and it.
+- **Scripts are kept in their box, and the proofs say so.** CSP's `allows` is proved against a
+  spec written from CSP §6.6–6.8 (fallbacks, and scheme, `'self'`, host, port and path
+  matching), and a new `csp::gate`, through which `net` sends every hop of a script's request, is
+  proved to let a hop out only where every policy allows it, a `same-origin` request only to the
+  page's origin, and cookies only where the credentials mode allows them. `jsdom::call` is
+  proved not to change whose cookies `document.cookie` is, and a page is proved to get only its
+  own origin's `localStorage`. `tests/run_box_checks.py` checks that the crates a script's reach
+  goes through stay total and that no native JavaScript engine is built.
+- **Fixed: a script's request was checked at its first URL only.** A fetch that a page's
+  policy allowed could be redirected to a URL it didn't, a `same-origin` mode request could be
+  redirected to another origin, and a request with the `same-origin` credentials mode took its
+  cookies to the origin it was redirected to. Each hop is now checked.
 - **Devanagari is shaped.** A new crate, `shaping`, applies a font's own `GSUB` to
   Devanagari as OpenType's Indic model has it (syllables, the reph, half and below-base forms,
   conjuncts, the pre-base matra moved before its cluster), proved total whatever the font's

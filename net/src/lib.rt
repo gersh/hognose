@@ -143,16 +143,20 @@ pub struct Origin {
     pub credentials: bool,
     /// More headers to send with it (`Origin`, and a preflight's).
     pub extra: Vec<Header>,
+    /// For a script's request: the gate each hop goes through (`csp::gate::hop`), which says
+    /// whether the page's policies and the request's mode let it go to that URL, and whether
+    /// cookies go with it there (in place of `credentials`).
+    pub gate: Option<csp::gate::Gate>,
 }
 
 /// A request made by the user.
 pub fn by_user() -> Origin {
-    Origin { initiator: None, top_level: true, credentials: true, extra: Vec::new() }
+    Origin { initiator: None, top_level: true, credentials: true, extra: Vec::new(), gate: None }
 }
 
 /// A request made by a page at `page` (with cookies): a whole page if `top_level`, else a part.
 pub fn by_page(page: &Url, top_level: bool) -> Origin {
-    Origin { initiator: Some(page.clone()), top_level, credentials: true, extra: Vec::new() }
+    Origin { initiator: Some(page.clone()), top_level, credentials: true, extra: Vec::new(), gate: None }
 }
 
 /// Seconds since 1970, or 0 if the clock can't be read.
@@ -691,6 +695,14 @@ fn send_after(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &
                 return Err(Failure::Blocked);
             }
         }
+        // A script's request: each hop as the page's policies and the request's mode allow.
+        let mut hop = origin.clone();
+        if let Some(g) = &origin.gate {
+            match csp::gate::hop(g, &current) {
+                Some(c) => hop.credentials = c,
+                None => return Err(Failure::Blocked),
+            }
+        }
         let scheme = current.scheme.as_slice();
         if scheme == b"file" {
             return read_file(&current);
@@ -699,10 +711,10 @@ fn send_after(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &
         if scheme != b"http" && scheme != b"https" {
             return Err(Failure::Scheme(current.scheme.clone()));
         }
-        let sending = cookie::for_request(jar, &current, &origin.initiator, origin.top_level, method.as_slice(), now_seconds(), origin.credentials);
+        let sending = cookie::for_request(jar, &current, &origin.initiator, origin.top_level, method.as_slice(), now_seconds(), hop.credentials);
         let response = match first.take() {
             Some(got) => got?,
-            None => cached_send(&current, method.as_slice(), content_type, body.as_slice(), &sending, jar, &r, origin, pool)?,
+            None => cached_send(&current, method.as_slice(), content_type, body.as_slice(), &sending, jar, &r, &hop, pool)?,
         };
         if let Some(next) = redirect(&response, &current) {
             if let Some(i) = &origin.initiator {
@@ -822,6 +834,10 @@ pub fn send_all(urls: &[Url], jar: &mut Jar, origin: &Origin, pool: &mut Pool) -
                 if !cors::mixed::allowed(p, url, origin.top_level) {
                     continue;
                 }
+            }
+            // Scripts' requests go one at a time (`send`), through their gate.
+            if origin.gate.is_some() {
+                continue;
             }
             let p = match prepare(url, b"GET", pool) {
                 Ok(fresh) => {

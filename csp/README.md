@@ -37,8 +37,26 @@ The crate is `#![total]`. Proved:
 - `*` lets in only `http:`, `https:` and the page's own scheme, so never `data:` or `blob:` on
   a web page;
 - `'unsafe-inline'`, `'unsafe-eval'`, nonces, hashes and keywords this doesn't know match no URL.
+- `allows` keeps the spec in `specs/Lib.antt`, written from CSP §6.6.2 and §6.7.2: it lets a URL
+  in only if, for every policy, the directive that governs the kind (`governing`, the first of
+  §6.8.3's fallback list that the policy has, each named by `fallback`) has a source that
+  `Matches` the URL, or the policy has none of those directives. `Matches` is §6.7.2.5–9: a
+  scheme source by scheme (`http:` lets in `https:`), `'self'` by origin (or the `https:`
+  upgrade of the page's own host), a host source by scheme, host (`*` any, `*.example.com`
+  only hosts under it), port (the scheme's default when none is written, `*` any) and path
+  (a prefix ending in `/`, else the whole path). Origins are `cors::specs::SameOrigin`.
 
-Four planted bugs check that the prover bites.
+`gate` is what a script's request goes through, on every hop, from `net::send` (`net::Origin`'s
+`gate`): `hop` says whether the request may go to a URL and whether its cookies go with it. Proved:
+it lets a hop through only if `allows` does for the gate's kind, a `same-origin` mode request
+only to the page's own origin, and cookies only with the `include` credentials mode or with
+`same-origin` to the page's own origin. A `Gate` is made only by `gate::gate` (its fields are
+the crate's). Before it, a script's request was checked at its first URL only: a fetch the
+policy allowed could be redirected anywhere, a `same-origin` mode request could be redirected to
+another origin, and a same-origin request took its cookies along (the live tests' three
+redirect cases).
+
+Eleven planted bugs check that the prover bites (`tests/planted_bugs.py csp`).
 
 Not done: `'unsafe-hashes'` (a hash for an attribute's code), `WebAssembly` compiling isn't refused (the engine
 has none), media isn't loaded so its directives don't come up, there are no

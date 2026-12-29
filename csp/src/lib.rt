@@ -19,10 +19,13 @@
 #![total]
 
 pub mod source;
+pub mod gate;
 
 use web::url::Url;
 use cors::same;
 use source::Source;
+
+ghost { from native.List use get_elem? };
 
 /// What is loaded.
 pub const SCRIPT: u8 = 0;
@@ -160,50 +163,75 @@ pub fn add(p: &mut Policies, value: &[u8]) {
     }
 }
 
-/// The directives that govern `kind`, most specific first (§6.8.3).
-fn names(kind: u8) -> &'static [&'static [u8]] {
+/// The directives that govern `kind`, most specific first (§6.8.3): name `i` of three (a shorter
+/// list has its last repeated).
+fn fallback(kind: u8, i: usize) -> &'static [u8]
+    ensures { result.now ≡ specs.fallback kind i }
+{
     if kind == SCRIPT {
-        &[b"script-src-elem", b"script-src", b"default-src"]
+        if i == 0 { b"script-src-elem" } else if i == 1 { b"script-src" } else { b"default-src" }
     } else if kind == STYLE {
-        &[b"style-src-elem", b"style-src", b"default-src"]
+        if i == 0 { b"style-src-elem" } else if i == 1 { b"style-src" } else { b"default-src" }
     } else if kind == IMG {
-        &[b"img-src", b"default-src"]
+        if i == 0 { b"img-src" } else if i == 1 { b"default-src" } else { b"default-src" }
     } else if kind == CONNECT {
-        &[b"connect-src", b"default-src"]
+        if i == 0 { b"connect-src" } else if i == 1 { b"default-src" } else { b"default-src" }
     } else if kind == FONT {
-        &[b"font-src", b"default-src"]
+        if i == 0 { b"font-src" } else if i == 1 { b"default-src" } else { b"default-src" }
     } else if kind == STYLE_ATTR {
-        &[b"style-src-attr", b"style-src", b"default-src"]
+        if i == 0 { b"style-src-attr" } else if i == 1 { b"style-src" } else { b"default-src" }
     } else if kind == SCRIPT_ATTR {
-        &[b"script-src-attr", b"script-src", b"default-src"]
+        if i == 0 { b"script-src-attr" } else if i == 1 { b"script-src" } else { b"default-src" }
     } else if kind == EVAL {
-        &[b"script-src", b"default-src"]
+        if i == 0 { b"script-src" } else if i == 1 { b"default-src" } else { b"default-src" }
     } else if kind == FRAME {
-        &[b"frame-src", b"child-src", b"default-src"]
+        if i == 0 { b"frame-src" } else if i == 1 { b"child-src" } else { b"default-src" }
     } else if kind == ANCESTORS {
-        &[b"frame-ancestors"]
+        if i == 0 { b"frame-ancestors" } else if i == 1 { b"frame-ancestors" } else { b"frame-ancestors" }
     } else {
-        &[b"media-src", b"default-src"]
+        if i == 0 { b"media-src" } else if i == 1 { b"default-src" } else { b"default-src" }
     }
 }
 
-/// The directive of `p` that governs `kind`, if it has one.
-fn governing(p: &Policy, kind: u8) -> Option<usize> {
-    let all = names(kind);
-    for n in 0..all.len() {
-        let name = all[n];
-        for i in 0..p.directives.len() {
-            if same(p.directives[i].name.as_slice(), name) {
-                return Some(i);
-            }
+/// The first directive of `p` named `name`, if there is one.
+fn first_named(p: &Policy, name: &[u8]) -> Option<usize>
+    ensures {
+        elim result [ Some i ↦ specs.First (λ d. d.name) p.now.directives name.now i
+            | None ↦ specs.Absent (λ d. d.name) p.now.directives name.now ]
+    }
+{
+    let mut i: usize = 0;
+    while i < p.directives.len() {
+        if same(p.directives[i].name.as_slice(), name) {
+            return Some(i);
         }
+        i += 1;
     }
     None
+}
+
+/// The directive of `p` that governs `kind`, if it has one.
+fn governing(p: &Policy, kind: u8) -> Option<usize>
+    ensures { specs.Governs (λ d. d.name) p.now.directives kind result }
+{
+    if let Some(i) = first_named(p, fallback(kind, 0)) {
+        return Some(i);
+    }
+    if let Some(i) = first_named(p, fallback(kind, 1)) {
+        return Some(i);
+    }
+    first_named(p, fallback(kind, 2))
 }
 
 /// Whether a directive's sources let the page `page` load `url`.
 pub fn list_allows(list: &[Source], url: &Url, page: &Url) -> bool
     ensures { result ≡ true → 0 < length list.now }
+    ensures {
+        result ≡ true → (i : ℕ) × elim (get_elem? list.now i) [
+            Some s ↦ specs.Matches s.kind s.scheme s.host s.any_port s.port s.path
+                url.now.scheme url.now.host url.now.port url.now.opaque url.now.path page.now.scheme page.now.host page.now.port
+            | None ↦ ⊥ ]
+    }
 {
     for i_s in 0..list.len() {
         let s = &list[i_s];
@@ -262,15 +290,33 @@ pub fn eval(p: &Policies) -> bool {
     true
 }
 
+/// Whether `policy` lets page `page` load `url` as a `kind`: its governing directive's sources
+/// match `url`, or it has no such directive.
+pub fn policy_allows(policy: &Policy, kind: u8, url: &Url, page: &Url) -> bool
+    ensures {
+        result ≡ true → specs.Restricts (λ q. q.directives) (λ d. d.name)
+            (λ d. specs.Exists (λ s. specs.Matches s.kind s.scheme s.host s.any_port s.port s.path url.now.scheme url.now.host url.now.port url.now.opaque url.now.path page.now.scheme page.now.host page.now.port) d.sources) kind policy.now
+    }
+{
+    match governing(policy, kind) {
+        Some(i) => i < policy.directives.len() && list_allows(policy.directives[i].sources.as_slice(), url, page),
+        None => true,
+    }
+}
+
 /// Whether every policy lets page `page` load `url` as a `kind`.
-pub fn allows(p: &Policies, kind: u8, url: &Url, page: &Url) -> bool {
-    for i_policy in 0..p.list.len() {
-        let policy = &p.list[i_policy];
-        if let Some(i) = governing(policy, kind) {
-            if i < policy.directives.len() && !list_allows(policy.directives[i].sources.as_slice(), url, page) {
-                return false;
-            }
+pub fn allows(p: &Policies, kind: u8, url: &Url, page: &Url) -> bool
+    ensures {
+        result ≡ true → specs.Every (specs.Restricts (λ q. q.directives) (λ d. d.name)
+            (λ d. specs.Exists (λ s. specs.Matches s.kind s.scheme s.host s.any_port s.port s.path url.now.scheme url.now.host url.now.port url.now.opaque url.now.path page.now.scheme page.now.host page.now.port) d.sources) kind) p.now.list
+    }
+{
+    let mut i: usize = 0;
+    while i < p.list.len() {
+        if !policy_allows(&p.list[i], kind, url, page) {
+            return false;
         }
+        i += 1;
     }
     true
 }
