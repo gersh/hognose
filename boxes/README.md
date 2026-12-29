@@ -149,33 +149,42 @@ control with the keyboard.
   Chromium's results: a second such block right after one collapses through when the floats
   came out of a first child joined with the parent's top margin, and a last such child keeps its
   bottom margin inside its parent).
-- Flexbox: `display: flex` (and `-webkit-box`), `flex-direction` (row, column, reversed rows),
-  `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
-  automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
-  center, baseline), `align-content` for the lines of a multi-line row container of a set
-  height, the `place-content`/`-items`/`-self` shorthands (their `justify-` halves dropped),
-  auto margins, `gap`; a flex container's intrinsic widths; absolutely
+- Flexbox (`flex.rt`, `column.rt`, CSS Flexbox 1 §9): `display: flex` (and `-webkit-box`),
+  `flex-direction`, `flex-wrap` (`wrap-reverse` too), `flex` and `flex-grow`/`-shrink`/`-basis`
+  with the spec's freezing loop and automatic minimum sizes, `justify-content`,
+  `align-items`/`align-self` (stretch, start, end, center, baseline), `align-content`, the
+  `place-content`/`-items`/`-self` shorthands (their `justify-` halves dropped), auto margins,
+  `gap`; a flex container's intrinsic widths; absolutely
   positioned children start where its only item would (§4.1). Text of white space only between
-  a flex or grid container's children makes no item, whatever `white-space` says. An item stretched
-  across its line has a definite height: a row container stretched so lays its own lines out
-  in it again, and stretches its items (and theirs) too; a flex container stretched to its grid
-  area does the same, a column one growing its items into the height; any other item's children
-  take their percentage heights of it, and what follows them moves down (`stretch_pct.rt`); a
-  flex container among them that grows so lays its lines out again, and in a row container
-  stretched so, its items' own percentage heights are of it too.
+  a flex or grid container's children makes no item, whatever `white-space` says.
   `order` (`order.rt`) puts a flex or
   grid container's children in order-modified document order once the tree is built, so lines,
-  `row-reverse` and grid auto-placement all follow it. A column container too short for its
-  items shrinks those that clip their content (whose `min-height: auto` is 0) by `flex-shrink`
-  times their content height, down to their `min-height` (in one pass, without freezing).
-  A column container whose height is automatic but stopped by `max-height` has that much room,
-  so `justify-content` may put its items above its top (as `center` does when there's no room).
-  A row item's `flex-basis` may be `min-content`, `max-content` or `fit-content`: that width of
-  its content (the `-webkit-` forms are not taken, as in Chromium). An item whose `overflow` is
-  `clip` keeps its automatic minimum size, as one with `visible` does.
-  A column container with room to spare grows its items from their flex base sizes (`flex-basis`,
-  else `height`, else their content), freezing those that `min-height` or `max-height` stops, as
-  §9.7 has it (`flex_grow.rt`).
+  `row-reverse` and grid auto-placement all follow it.
+  A row item's `flex-basis` may be `min-content`, `max-content`, `fit-content` or `content`: that
+  width of its content (the `-webkit-` forms are not taken, as in Chromium). An item whose
+  `overflow` is `clip` keeps its automatic minimum size, as one with `visible` does.
+  A column's items go from their flex base sizes (`flex-basis`, percentages of a definite height
+  and `content` too, else `height`, else their content) to its height, no smaller than their
+  `min-height`, or for `auto` the lesser of their content's height and their own
+  (`flex-column-basis.html`, `flex-column-shrink-min.html`); auto margins take the free room first
+  (`flex-column-auto-margins.html`). A column whose height is automatic but stopped by
+  `max-height` has that much room. One that wraps goes on in further columns, each as wide as
+  its widest item, placed or widened by `align-content` (`flex-column-wrap.html`).
+  Replaced items stretch both ways, their other side following their ratio
+  (`flex-images.html`); they shrink to the lesser of their size and their natural one, and a
+  control whose width is a percentage to nothing (`flex-replaced-min.html`). Not done: `start` and `end` where they aren't `flex-start` and
+  `flex-end` (`wrap-reverse` and the reversed directions) and baselines in a column. A box that
+  shrinks to fit a wrapping column is as wide as its columns together, which takes a second
+  layout of the page (`flex-column-wrap-fit.html`).
+- Definite heights (`definite.rt`): a box whose height is settled after its content was laid out
+  has its content laid out again in it, once, from the root down: a flex item stretched across
+  its line or flexed down a column of a definite height (CSS Flexbox 1 §9.8), a grid item
+  stretched to its area or a percentage of it (CSS Grid 1 §6.2), an absolutely positioned box
+  between its offsets or a percentage of its containing block, and a box that `min-height` or
+  `max-height` changes. Percentage heights in it resolve then, replaced elements' and controls'
+  too, its flex lines and grid tracks share the room, and so on down through any nesting of
+  them, blocks in inline elements too (`definite-block.html`, `-replaced`, `-flex`, `-grid`,
+  `-inline`).
 - Multi-column layout (`multicol.rt`, CSS Multi-column 1): `column-count`, `column-width`,
   `columns` and `column-gap` (`normal` is 1em) give the number and width of the columns (§3.4);
   the container is a new formatting context. Its blocks are balanced: the least height that
@@ -209,8 +218,8 @@ control with the keyboard.
   whose `height` is `min-content`, `max-content` or `fit-content` isn't stretched, in a grid or
   a flex line (`stretch-fit-height.html`). `justify-items`/`-self` and
   `align-items`/`-self` (stretch, start, end, center, baseline as start), auto margins,
-  `gap`; a grid's intrinsic widths. A grid stretched by its container (a grid area or a flex
-  line) has a definite height, which its `auto` rows grow to fill (`grid_stretch.rt`). Row
+  `gap`; a grid's intrinsic widths. A grid whose container or `min-height` makes it taller than its
+  rows shares the room among its `auto` and `fr` rows. Row
   subgrids (`subgrid.rt`, CSS Grid 2 §9): `grid-template-rows: subgrid` gives an item its
   parent's rows; its items size them (those on its edge rows with its margin, border and padding
   added) and sit in them, nested subgrids too, and the subgrid is stretched over them. Not yet:
@@ -326,9 +335,9 @@ control with the keyboard.
   `absolute` and `fixed` (taken out of flow; the containing block is the nearest positioned
   ancestor's padding box, or the viewport; `left`/`right`/`top`/`bottom` and `inset`,
   stretching between two offsets, percentage heights, `auto` margins centring between offsets,
-  and the static place, inline or block, when there are none); a shrink-to-fit width. A flex
-  or grid container stretched taller by its offsets lays its content out again in that height
-  (`refit.rt`). `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
+  and the static place, inline or block, when there are none); a shrink-to-fit width, in the
+  room left from the static place where there are no offsets (`position-static-fit.html`; not in
+  a grid container's own absolute children, nor where a transform or a scroll moves the place). `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
 - `transform` and `translate` as a translation (`translate`, `translate3d`, `translateX`/`Y`,
   `matrix`'s), percentages of the box's own size, scaled by the scalings before it.
 - `transform`'s scalings (`scale`, `scale3d`, `scaleX`/`Y`) and the `scale` property: the box
@@ -354,7 +363,8 @@ control with the keyboard.
   that were open around them; an atom on a line (an inline-block or inline image) is drawn
   whole in its place among the line content, after the floats, as a float is drawn whole
   (`float-paint.html`, `float-over-text.html`: 99.9% of pixels, the rest where a clip cuts
-  through a line of text); positioned
+  through a line of text); flex and grid items are drawn whole too, one after another, and one
+  with a `z-index` as if positioned (CSS Flexbox 1 §5.4, `flex-paint-order.html`); positioned
   boxes after the flow, sorted by `z-index` (stable, tree order for
   ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
   partial opacity keeps its positioned descendants to itself, drawn after it; one with

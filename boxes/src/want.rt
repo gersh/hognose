@@ -1,0 +1,91 @@
+//! What a grid's items want of its tracks (CSS Grid 1 §12.5): their min- and max-content sizes and
+//! their minimum contributions, which the automatic minimum size of a grid item (§6.6) or its
+//! `min-width` or `min-height` gives.
+
+use crate::block::{add, clamp, get, height_limits, horizontal_px, or_zero, resolve, specified_width};
+use crate::grid::item_visual;
+use crate::place::Cell;
+use crate::{Box, Doc, Kind};
+use visual::Len;
+
+/// An item's contribution on an axis: the size it wants at least and at most, its margins in.
+#[derive(Clone, Copy, Drop)]
+pub struct Want {
+    pub start: usize,
+    pub end: usize,
+    pub min: i64,
+    pub max: i64,
+    /// Its minimum contribution to an `auto` track when the room is known (§12.5.1 with
+    /// §6.6): its min-content width, or none but its edges for a scroll container whose
+    /// `min-width` is `auto`, whose automatic minimum size is 0.
+    pub floor: i64,
+    /// The same where it is across several tracks, one of them flexible: its automatic minimum
+    /// size is 0 there (§6.6).
+    pub across: i64,
+}
+
+/// What the items want across: their min- and max-content widths, with their margins, borders
+/// and padding.
+pub fn widths_wanted(d: &Doc, boxes: &[Box], cells: &[Cell], cw: i64) -> Vec<Want> {
+    let mut out: Vec<Want> = Vec::new();
+    for c in cells {
+        let Some(x) = get(boxes, c.item) else {
+            continue
+        };
+        let v = item_visual(d, x);
+        let extra = horizontal_px(&v, x.kind);
+        let m = add(or_zero(v.margin.left, cw), or_zero(v.margin.right, cw));
+        // A percentage width is of the grid area, which the tracks being sized make: here it
+        // counts as `auto` (CSS Grid 1 §6.6, CSS Sizing 3 §5.2.1).
+        let own = match v.width {
+            Len::Pct(p, _) if p != 0 => None,
+            _ => specified_width(&v, cw, extra),
+        };
+        let (min, max) = match own {
+            Some(w) => (add(w, extra), add(w, extra)),
+            None => (add(x.min_content, extra), add(x.max_content, extra)),
+        };
+        let scrolls = own.is_none() && v.flow.scrolls && v.min_width == Len::Auto;
+        // Its least contribution is its `min-width` where that is set (its content's only for
+        // `auto`), with a preferred width that is a percentage, which counts as `auto` here.
+        let set_min = match v.min_width {
+            Len::Auto => None,
+            l => if own.is_none() { resolve(l, cw) } else { None },
+        };
+        let floor = match set_min {
+            Some(lo) => {
+                let outer = if v.border_box { lo.max(extra) } else { add(lo.max(0), extra) };
+                add(outer.min(min), m)
+            }
+            None => if scrolls { add(extra, m) } else { add(min, m) },
+        };
+        let across = if own.is_some() || set_min.is_some() { floor } else { add(extra, m) };
+        out.push(Want { start: c.c0, end: c.c1, min: add(min, m), max: add(max.max(min), m), floor, across });
+    }
+    out
+}
+
+/// What item `k` in rows `start` to `end` wants down, as tall as it is by itself, with `more`
+/// added for the edges of the subgrids it is in.
+pub fn down(d: &Doc, boxes: &[Box], k: usize, start: usize, end: usize, more: i64) -> Option<Want> {
+    let x = get(boxes, k)?;
+    let v = item_visual(d, x);
+    let around = add(add(x.margin[0], x.margin[2]), more);
+    let h = clamp(around.saturating_add(x.h));
+    // A percentage height counts as `auto` while the rows are sized.
+    let own = x.kind == Kind::Table || match v.height {
+        Len::Auto => v.flow.ratio > 0,
+        Len::Pct(_, _) => x.area_h.is_some(),
+        _ => true,
+    };
+    let least = add(add(height_limits(d, boxes, k).0, x.vertical_extra()), around);
+    let image = x.kind == Kind::Image;
+    let (floor, across) = if own {
+        (h, h)
+    } else if v.min_height != Len::Auto || v.flow.scrolls || (image && crate::block::ratio_alone(d, x.node)) {
+        (least.min(h), least.min(h))
+    } else {
+        (h, if image { h } else { least.min(h) })
+    };
+    Some(Want { start, end, min: h, max: h, floor, across })
+}

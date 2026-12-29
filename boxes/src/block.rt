@@ -95,8 +95,21 @@ fn picture(d: &Doc, node: usize) -> Option<(i64, i64)> {
 /// a frame's page) isn't shown. (`<embed>` and `<object>` aren't sized this way.)
 pub fn media_size(d: &Doc, node: usize) -> Option<(i64, i64)> {
     let dom = &d.dom;
-    if dom.is_html(node, html::Tag::Video) || dom.is_html(node, html::Tag::Canvas) {
-        // HTML maps a video's or canvas's `width` and `height` to its aspect ratio, as an
+    if dom.is_html(node, html::Tag::Canvas) {
+        // A canvas's `width` and `height` are its natural size.
+        let side = |name: &[u8], or: i64| -> i64 {
+            match dom.attribute(node, name) {
+                Some(v) => {
+                    let n = crate::build::small_number(v).min(1_000_000) as i64;
+                    if n > 0 { clamp(n.saturating_mul(64)) } else { or }
+                }
+                None => or,
+            }
+        };
+        return Some((side(b"width", 300 * 64), side(b"height", 150 * 64)));
+    }
+    if dom.is_html(node, html::Tag::Video) {
+        // HTML maps a video's `width` and `height` to its aspect ratio, as an
         // image's: with both, `height: auto` follows the width in that proportion.
         if let Some(size) = attribute_pair(d, node) {
             return Some(size);
@@ -172,9 +185,9 @@ fn attribute_size(d: &Doc, node: usize) -> Option<(i64, i64)> {
     Some((clamp(w.saturating_mul(64)), clamp(h.saturating_mul(64))))
 }
 
-/// Whether video or canvas `node` has proportions from its `width` and `height` attributes.
+/// Whether `node` is a canvas, or a video with proportions from its `width` and `height`.
 fn sized_media(d: &Doc, node: usize) -> bool {
-    (d.dom.is_html(node, html::Tag::Video) || d.dom.is_html(node, html::Tag::Canvas)) && attribute_pair(d, node).is_some()
+    d.dom.is_html(node, html::Tag::Canvas) || (d.dom.is_html(node, html::Tag::Video) && attribute_pair(d, node).is_some())
 }
 
 /// The size element `node`'s `width` and `height` attributes give, with both there and positive.
@@ -237,6 +250,11 @@ fn block_in_flow(d: &Doc, node: usize, v: &Visual) -> bool {
     };
     crate::style_of(d, node).display == css::Display::Block && v.flow.float == visual::Float::None
         && v.flow.position != visual::Position::Absolute && v.flow.position != visual::Position::Fixed && !item
+}
+
+/// Whether image `node` has proportions but no size of its own.
+pub fn ratio_alone(d: &Doc, node: usize) -> bool {
+    (is_svg(d, node) && proportions_only(d, node)) || !picture_sized(d, node)
 }
 
 /// Whether image `node`'s picture, if it has one, has a size of its own.
@@ -345,6 +363,67 @@ pub fn image_in(d: &Doc, node: usize, cw: i64, ch: Option<i64>) -> (i64, i64) {
     image_with(d, node, visual_of(d, node), cw, ch)
 }
 
+/// `image_in` for an image whose content width is `w`, which its container gave it: its
+/// height follows unless it is set.
+pub fn image_across(d: &Doc, node: usize, cw: i64, ch: Option<i64>, w: i64) -> (i64, i64) {
+    let mut v = visual_of(d, node);
+    v.width = Len::Px(add(w, if v.border_box { horizontal_edges(&v) } else { 0 }));
+    v.min_width = Len::Px(0);
+    v.max_width = Len::Unlimited;
+    image_with(d, node, v, cw, ch)
+}
+
+/// The content width an image's ratio gives it where its container makes its content `h`
+/// high.
+pub fn image_down(d: &Doc, node: usize, cw: i64, h: i64) -> i64 {
+    let mut v = visual_of(d, node);
+    let edges = add(add(v.border_top.width, v.border_bottom.width), add(px(v.padding.top), px(v.padding.bottom)));
+    v.height = Len::Px(add(h, if v.border_box { edges } else { 0 }));
+    v.min_height = Len::Auto;
+    v.max_height = Len::Unlimited;
+    image_with(d, node, v, cw, None).0
+}
+
+/// The least content width of an image that is a flex item with `min-width: auto`, whatever its
+/// `width` (Flexbox §4.5): its natural one, or what its height gives it through its ratio.
+pub(crate) fn image_least(d: &Doc, node: usize, cw: i64, ch: Option<i64>) -> i64 {
+    let mut v = visual_of(d, node);
+    // A control whose width is a percentage can be squeezed whole (CSS Sizing 3 §5.2.2).
+    let squeezed = match v.width {
+        Len::Pct(_, _) => crate::control::widget(d, node).is_some(),
+        _ => false,
+    };
+    if squeezed || d.dom.is_html(node, html::Tag::Textarea) || ratio_alone(d, node) {
+        return 0;
+    }
+    v.width = Len::Auto;
+    v.min_width = Len::Auto;
+    v.max_width = Len::Unlimited;
+    image_with(d, node, v, cw, ch).0
+}
+
+/// The same for the content height of one in a column, `w` wide if its width doesn't follow
+/// from its height.
+pub(crate) fn image_least_down(d: &Doc, node: usize, cw: i64, w: Option<i64>) -> i64 {
+    let mut v = visual_of(d, node);
+    if d.dom.is_html(node, html::Tag::Textarea) || ratio_alone(d, node) {
+        return 0;
+    }
+    v.height = Len::Auto;
+    v.min_height = Len::Auto;
+    v.max_height = Len::Unlimited;
+    if let Some(w) = w {
+        v.width = Len::Px(add(w, if v.border_box { horizontal_edges(&v) } else { 0 }));
+        v.min_width = Len::Auto;
+        v.max_width = Len::Unlimited;
+    }
+    image_with(d, node, v, cw, None).1
+}
+
+fn horizontal_edges(v: &Visual) -> i64 {
+    add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)))
+}
+
 /// An image's content width where its containing block's isn't known yet, as for its
 /// intrinsic widths: percentages of that width are `auto` (`none` for `max-width`).
 pub fn image_intrinsic(d: &Doc, node: usize) -> i64 {
@@ -398,13 +477,6 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
         (Len::Pct(_, _), Some(c)) => resolve(v.height, c),
         _ => None,
     };
-    // An `<svg>` with proportions but no size fills its containing block's width.
-    let ratio_only = (is_svg(d, node) && proportions_only(d, node)) || !picture_sized(d, node);
-    let w = if w.is_none() && h.is_none() && ratio_only {
-        Some(sub(cw, add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)))).max(0))
-    } else {
-        w
-    };
     let extra_w = add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)));
     let extra_h = add(add(v.border_top.width, v.border_bottom.width), add(px(v.padding.top), px(v.padding.bottom)));
     let w = match w {
@@ -422,6 +494,16 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
         clamp(iw.min(1 << 40).saturating_mul(1_000_000) / v.flow.ratio)
     } else {
         ih
+    };
+    // An `<svg>` with proportions but no size fills its containing block's width, within its
+    // limits.
+    let fill = sub(cw, extra_w).max(0);
+    let (w, iw, ih) = match (w, h) {
+        (None, None) if ratio_alone(d, node) => {
+            let tall = follow(fill, ih, iw);
+            if iw > 0 && ih > 0 && tall > 0 { (None, fill, tall) } else { (Some(fill), iw, ih) }
+        }
+        _ => (w, iw, ih),
     };
     // The limits are of the border box with `box-sizing: border-box`.
     let less = |x: i64, extra: i64| if v.border_box { sub(x, extra).max(0) } else { x };
@@ -835,7 +917,7 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, _ifcs: &[Ifc]) {
 }
 
 /// Box `i`'s width, margins and place across, from its parent's content box (CSS 2.1 §10.3).
-fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
+pub(crate) fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
     if i >= boxes.len() {
         return;
     }
@@ -875,7 +957,11 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         let kept = (boxes[i].x, boxes[i].w, boxes[i].margin[1], boxes[i].margin[3]);
         let floats = boxes[i].float != visual::Float::None || boxes[i].out;
         if k == Kind::Image {
-            let (w, h) = image_in(d, node, cw, parent_height);
+            let (w, h) = if boxes[i].item && !boxes[i].in_grid {
+                image_across(d, node, cw, parent_height, sub(boxes[i].w, extra).max(0))
+            } else {
+                image_in(d, node, cw, parent_height)
+            };
             boxes[i].w = clamp(w.saturating_add(extra));
             boxes[i].fixed_height = Some(h);
             boxes[i].last_baseline = crate::control::baseline(d, node, &boxes[i], h);
@@ -1017,18 +1103,37 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
 /// resolves (its border box's with `box-sizing: border-box`, `hextra` being its sides' borders
 /// and padding): CSS Sizing 4 §5.1, the ratio taking the width from the height, past its
 /// containing block's if need be, as Chromium does.
-/// The height box `p`'s children resolve percentages against: its own, or for the box of an
-/// element with `display: contents` (which has none), its nearest real ancestor's.
+/// The height box `p`'s children resolve percentages against: its own, or for an anonymous
+/// block or the box of an element with `display: contents` (which have none), its nearest real
+/// ancestor's.
 fn definite_height(d: &Doc, boxes: &[Box], p: usize) -> Option<i64> {
     let mut p = p;
     for _ in 0..MAX_CONTENTS {
-        match get(boxes, p) {
-            Some(b) if b.kind == Kind::Block && style_of(d, b.node).display == css::Display::Contents => p = b.parent,
-            Some(b) => return b.fixed_height,
-            None => return None,
+        let b = get(boxes, p)?;
+        if !no_height(d, boxes, b) {
+            return b.fixed_height;
         }
+        p = b.parent;
     }
     None
+}
+
+/// Whether `b` is a box that percentage heights look through: an anonymous block, or the box of
+/// an element with `display: contents` or of an inline one.
+pub(crate) fn no_height(d: &Doc, boxes: &[Box], b: &Box) -> bool {
+    match b.kind {
+        Kind::Anonymous => !b.slot && match get(boxes, b.parent) {
+            Some(p) => p.kind != Kind::Table && p.kind != Kind::Row,
+            None => false,
+        },
+        Kind::Block => match style_of(d, b.node).display {
+            css::Display::Contents => true,
+            // (An inline element a block is in, laid out as a block itself.)
+            css::Display::Inline => !b.item && !b.out && b.float == visual::Float::None,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The content height of absolutely positioned box `i` whose `height` is `auto` and whose `top`
@@ -1047,7 +1152,7 @@ fn between_offsets(d: &Doc, boxes: &[Box], i: usize, v: &Visual) -> Option<i64> 
 }
 
 /// How many `display: contents` elements in a row a percentage height looks through.
-const MAX_CONTENTS: usize = 64;
+pub(crate) const MAX_CONTENTS: usize = 64;
 
 pub fn ratio_width(v: &Visual, parent_height: Option<i64>, hextra: i64) -> Option<i64> {
     let r = v.flow.ratio;
@@ -1490,46 +1595,78 @@ pub(crate) fn limit(l: Len, of: Option<i64>) -> Option<i64> {
     }
 }
 
-/// Box `i`'s height from its content's.
-fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
-    if i >= boxes.len() {
-        return;
+/// The least and most content heights `min-height` and `max-height` give box `i`, percentages
+/// being of its containing block's height where that is definite.
+pub(crate) fn height_limits(d: &Doc, boxes: &[Box], i: usize) -> (i64, Option<i64>) {
+    let Some(b) = get(boxes, i) else {
+        return (0, None)
+    };
+    if !styled(b.kind) {
+        return (0, None);
     }
-    let k = boxes[i].kind;
-    let v = sized_visual(d, boxes[i].node);
-    // The height percentages of `min-height` and `max-height` are of: the containing block's,
-    // where it is definite.
-    let ph = if boxes[i].out {
-        crate::position::block_size(d, boxes.as_slice(), i).1
+    let v = sized_visual(d, b.node);
+    let ph = if b.out {
+        crate::position::block_size(d, boxes, i).1
+    } else if b.in_grid && b.area_h.is_some() {
+        b.area_h
     } else {
-        match get(boxes.as_slice(), boxes[i].parent) {
-            Some(p) if p.kind != Kind::Table && p.kind != Kind::Row => p.fixed_height,
+        match get(boxes, b.parent) {
+            Some(p) if p.kind != Kind::Table && p.kind != Kind::Row && !b.in_grid => definite_height(d, boxes, b.parent),
             _ => None,
         }
     };
-    let b = &mut boxes[i];
     let vextra = b.vertical_extra();
+    let inner = |m: i64| -> i64 { if v.border_box { sub(m, vextra).max(0) } else { m.max(0) } };
+    let least = match limit(v.min_height, ph) {
+        Some(m) => inner(m),
+        None => 0,
+    };
+    let most = match limit(v.max_height, ph) {
+        Some(m) => Some(inner(m)),
+        None => None,
+    };
+    (least, most)
+}
+
+/// Box `i`'s own content height, whatever its container then makes of it, for content `content`
+/// high: its `height` if that resolves, between its limits.
+pub(crate) fn own_height(d: &Doc, boxes: &[Box], i: usize, content: i64) -> i64 {
+    let Some(b) = get(boxes, i) else {
+        return 0
+    };
+    if b.kind == Kind::Image {
+        return content;
+    }
     // A table is at least as tall as its rows and captions, whatever its height.
-    let mut h = if k == Kind::Image {
-        content
-    } else if k == Kind::Table {
+    let mut h = if b.kind == Kind::Table {
         content.max(b.fixed_height.unwrap_or(0))
     } else {
         b.fixed_height.unwrap_or(content)
     };
     // A height from `aspect-ratio` is at least the content's while `min-height` is `auto` and
     // the content isn't clipped (CSS Sizing 4 §5.1, the automatic minimum size).
-    if k != Kind::Image && v.flow.ratio > 0 && v.height == Len::Auto && v.min_height == Len::Auto && !v.flow.scrolls {
+    let v = sized_visual(d, b.node);
+    if v.flow.ratio > 0 && v.height == Len::Auto && v.min_height == Len::Auto && !v.flow.scrolls {
         h = h.max(content);
     }
-    if styled(k) && k != Kind::Image {
-        if let Some(m) = limit(v.max_height, ph) {
-            h = h.min(if v.border_box { sub(m, vextra).max(0) } else { m });
-        }
-        if let Some(m) = limit(v.min_height, ph) {
-            h = h.max(if v.border_box { sub(m, vextra).max(0) } else { m });
-        }
+    if styled(b.kind) {
+        let (least, most) = height_limits(d, boxes, i);
+        h = h.min(most.unwrap_or(i64::MAX)).max(least);
     }
+    h
+}
+
+/// Box `i`'s height from its content's.
+pub(crate) fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
+    let h = own_height(d, boxes.as_slice(), i, content);
+    if i >= boxes.len() {
+        return;
+    }
+    let k = boxes[i].kind;
+    let b = &mut boxes[i];
+    let vextra = b.vertical_extra();
+    b.content_h = content;
+    b.laid = b.w;
     if h != content && b.through {
         // An empty box that has a height is not collapsed through.
         b.through = false;
@@ -1614,11 +1751,11 @@ fn fill_viewport(d: &Doc, boxes: &mut Vec<Box>) {
 }
 
 /// How deeply boxes beside floats are laid out again inside each other.
-const RELAYOUTS: usize = 4;
+pub(crate) const RELAYOUTS: usize = 4;
 
 /// Box `i`'s height and its content's places down, its children's being done. Boxes beside
 /// floats may be laid out again, `fuel` deep.
-fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usize) {
+pub(crate) fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usize) {
     if i >= boxes.len() {
         return;
     }
@@ -1651,9 +1788,6 @@ fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel:
     if k == Kind::Row || i >= boxes.len() {
         return;
     }
-    if boxes[i].flex {
-        crate::grid_stretch::restretch(d, boxes, i);
-    }
     finish(d, boxes, i, content);
     crate::button::center(d, boxes, ifcs, i, content);
     // A closed details' slot takes no height, whatever its content's.
@@ -1663,36 +1797,31 @@ fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel:
 }
 
 /// Lays box `c` out again `w` wide (its border box), with everything in it: for a box that
-/// holds its own floats, narrowed beside floats outside it.
-fn relayout(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, c: usize, w: i64, fuel: usize) {
+/// holds its own floats, narrowed beside floats outside it, and for one whose content's heights
+/// follow from its own (`definite`).
+pub(crate) fn relayout(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, c: usize, w: i64, fuel: usize) {
     if c >= boxes.len() {
         return;
     }
     boxes[c].w = clamp(w.max(0));
     width_after(d, boxes, c);
-    // Its descendants: each box comes after its parent.
-    let n = boxes.len();
-    let mut inside: Vec<bool> = Vec::new();
-    let mut i: usize = 0;
-    while i < n {
-        if i >= boxes.len() {
-            break;
-        }
-        let p = boxes[i].parent;
-        inside.push(i > c && p < i && (p == c || (p < inside.len() && inside[p])));
-        i += 1;
+    // Its descendants, each after its parent.
+    let mut inside: Vec<usize> = Vec::new();
+    if let Some(b) = get(boxes.as_slice(), c) {
+        inside.extend_from_slice(b.children.as_slice());
     }
-    let mut i: usize = c;
-    while i < n {
-        if i < inside.len() && inside[i] {
-            width_of(d, boxes, i);
+    for k in 0..boxes.len() {
+        let Some(&i) = inside.get(k) else {
+            break
+        };
+        width_of(d, boxes, i);
+        if let Some(b) = get(boxes.as_slice(), i) {
+            inside.extend_from_slice(b.children.as_slice());
         }
-        i += 1;
     }
-    let mut i = n;
-    while i > c {
-        i -= 1;
-        if i < inside.len() && inside[i] {
+    let n = inside.len();
+    for k in 0..n {
+        if let Some(&i) = inside.get(n - 1 - k) {
             height_of(d, boxes, ifcs, i, fuel);
         }
     }

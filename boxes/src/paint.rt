@@ -706,9 +706,14 @@ fn padding_area(b: &Box) -> (i64, i64, i64, i64) {
     (add(b.x, b.border[3]), add(b.y, b.border[0]), sub(b.w, add(b.border[1], b.border[3])).max(0), sub(b.h, add(b.border[0], b.border[2])).max(0))
 }
 
-/// Whether box `b` is positioned, so it is drawn after the boxes in flow.
+/// Whether box `b` is positioned, so it is drawn after the boxes in flow; a flex or grid item
+/// with a `z-index` is drawn as if it were (CSS Flexbox 1 §5.4).
 fn positioned(d: &Doc, b: &Box) -> bool {
-    b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.position != visual::Position::Static
+    if b.kind == Kind::Root || b.kind == Kind::Anonymous {
+        return false;
+    }
+    let f = visual_of(d, b.node).flow;
+    f.position != visual::Position::Static || (b.item && !f.z_auto)
 }
 
 /// How far a box is turned (`rotate`), in millidegrees.
@@ -937,8 +942,9 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
             floats.push(Later { i, clips: clips.clone(), whole: false });
             continue;
         }
-        // An atom on a line is drawn whole with the line's content (step 7).
-        if deferring && i != start && b.atom {
+        // An atom on a line is drawn whole with the line's content (step 7), and so is a flex or
+        // grid item (CSS Flexbox 1 §5.4).
+        if deferring && i != start && (b.atom || b.item) {
             later.push(Later { i, clips: clips.clone(), whole: true });
             continue;
         }
@@ -966,45 +972,34 @@ fn floated(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
     let mut first: Vec<Later> = Vec::new();
     let mut texts: Vec<Later> = Vec::new();
     subtree(d, l, out, start, root, adv, defer, true, &mut first, &mut texts, &[]);
-    // The inline content set aside, a group for each box drawn; and what is left to draw: a
-    // float (with the clips open around it) or a group of inline content (by its number).
+    // The inline content set aside, a group for each box drawn; and what is left to draw, the
+    // next last: a float (with the clips open around it), or a group of inline content (by its
+    // number, and how much of it is drawn).
     let mut groups: Vec<Vec<Later>> = Vec::new();
     groups.push(texts);
-    let mut queue: Vec<(bool, Later)> = Vec::new();
-    for f in first.as_slice() {
-        queue.push((false, f.clone()));
+    let mut left: Vec<Todo> = Vec::new();
+    left.push(Todo::Content(0, 0));
+    for f in first.iter().rev() {
+        left.push(Todo::Whole(f.clone()));
     }
-    queue.push((true, Later { i: 0, clips: Vec::new(), whole: false }));
-    let mut k: usize = 0;
     for _ in 0..l.boxes.len().saturating_mul(4).saturating_add(4) {
-        let Some((text, f)) = queue.get(k).cloned() else {
-            break
-        };
-        k += 1;
-        if text {
-            let g = match groups.get(f.i) {
-                Some(g) => g.clone(),
-                None => Vec::new(),
-            };
-            // The content up to the first atom; the atom is drawn next, whole, then the rest.
-            let cut = g.iter().position(|t| t.whole).unwrap_or(g.len());
-            draw_later(d, l, out, &g.as_slice()[0..cut], adv);
-            if let Some(atom) = g.get(cut) {
-                let rest: Vec<Later> = g.as_slice()[cut.saturating_add(1)..].to_vec();
-                let mut next: Vec<(bool, Later)> = Vec::new();
-                for m in 0..k.min(queue.len()) {
-                    next.push(queue[m].clone());
+        let f = match left.pop() {
+            Some(Todo::Whole(f)) => f,
+            Some(Todo::Content(n, from)) => {
+                // The content up to the first atom; the atom is drawn next, whole, then the rest.
+                if let Some(g) = groups.get(n) {
+                    let g = &g.as_slice()[from.min(g.len())..];
+                    let cut = g.iter().position(|t| t.whole).unwrap_or(g.len());
+                    draw_later(d, l, out, &g[0..cut], adv);
+                    if let Some(atom) = g.get(cut) {
+                        left.push(Todo::Content(n, from.saturating_add(cut).saturating_add(1)));
+                        left.push(Todo::Whole(atom.clone()));
+                    }
                 }
-                next.push((false, Later { i: atom.i, clips: atom.clips.clone(), whole: false }));
-                next.push((true, Later { i: groups.len(), clips: Vec::new(), whole: false }));
-                groups.push(rest);
-                for m in k..queue.len() {
-                    next.push(queue[m].clone());
-                }
-                queue = next;
+                continue;
             }
-            continue;
-        }
+            None => break,
+        };
         // The float inside the clips that were open around it.
         let mut opened: usize = 0;
         for &c in f.clips.as_slice() {
@@ -1020,20 +1015,19 @@ fn floated(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
             out.push(Item::Unclip);
         }
         // Next: its floats, then its inline content, then the rest.
-        let mut next: Vec<(bool, Later)> = Vec::new();
-        for m in 0..k.min(queue.len()) {
-            next.push(queue[m].clone());
-        }
-        for g in inner.as_slice() {
-            next.push((false, g.clone()));
-        }
-        next.push((true, Later { i: groups.len(), clips: Vec::new(), whole: false }));
+        left.push(Todo::Content(groups.len(), 0));
         groups.push(own);
-        for m in k..queue.len() {
-            next.push(queue[m].clone());
+        for g in inner.iter().rev() {
+            left.push(Todo::Whole(g.clone()));
         }
-        queue = next;
     }
+}
+
+/// What `floated` has left to draw.
+#[derive(Drop)]
+enum Todo {
+    Whole(Later),
+    Content(usize, usize),
 }
 
 /// Whether box `i` is positioned with `z-index: auto` and makes no stacking context of its own

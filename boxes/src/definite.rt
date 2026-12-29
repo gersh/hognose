@@ -1,0 +1,399 @@
+//! Definite heights. A box's height is often known only once its container is laid out: a flex
+//! item stretched across its line or flexed down a column (CSS Flexbox 1 §9.4, §9.8), a grid item
+//! in its area (CSS Grid 1 §6.2), an absolutely positioned box between its `top` and `bottom` or a
+//! percentage of its containing block (CSS 2.1 §10.5, §10.6.4), or one that `min-height` or
+//! `max-height` changes. Its content was laid out before that, so here it is laid out again in
+//! the height the box has: percentage heights in it resolve, flex lines and grid tracks share
+//! its room, and what is stretched in those has a definite height in turn.
+//!
+//! It is one pass over the boxes, each after its parent, so a box's own height is its last by
+//! the time its content is seen to. Nothing outside a box follows from it: its size is settled.
+
+use crate::block::{MAX_CONTENTS, RELAYOUTS, add, clamp, clamp_size, finish, get, height_of, limits, no_height, relayout, sub, width_of};
+use crate::{Box, Doc, Ifc, Kind, style_of, visual_of};
+use visual::{Justify, Len, Place, Visual};
+
+/// How a box has the height it has.
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Height {
+    /// By its content, or by a `height` its content was laid out in.
+    Own,
+    /// Its container or its limits set it, but percentages of it don't resolve (Flexbox §9.8).
+    Given,
+    /// Its `min-height` or `max-height` made it other than its content.
+    Limited,
+    /// It is definite.
+    Definite,
+}
+
+fn percent(l: Len) -> bool {
+    match l {
+        Len::Pct(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Which boxes have children whose sizes follow from their height: percentages of it, or
+/// an image's width through its ratio, stretched across a flex line.
+fn followed(d: &Doc, boxes: &[Box]) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::new();
+    for _ in 0..boxes.len() {
+        out.push(false);
+    }
+    for b in boxes {
+        if b.out || b.kind == Kind::Anonymous || b.kind == Kind::Root {
+            continue;
+        }
+        let v = visual_of(d, b.node);
+        if !(percent(v.height) || percent(v.min_height) || percent(v.max_height) || stretched_image(d, boxes, b, &v)) {
+            continue;
+        }
+        let mut p = b.parent;
+        for _ in 0..MAX_CONTENTS {
+            let Some(x) = get(boxes, p) else {
+                break
+            };
+            if p < out.len() {
+                out[p] = true;
+            }
+            if !no_height(d, boxes, x) {
+                break;
+            }
+            p = x.parent;
+        }
+    }
+    out
+}
+
+fn stretched_image(d: &Doc, boxes: &[Box], b: &Box, v: &Visual) -> bool {
+    if b.kind != Kind::Image || !b.item || v.width != Len::Auto || v.height != Len::Auto {
+        return false;
+    }
+    match get(boxes, b.parent) {
+        Some(p) => {
+            let f = visual_of(d, p.node).flow;
+            !p.grid && !f.column && !f.wrap && crate::flex::stretched_down(&f, v)
+        }
+        None => false,
+    }
+}
+
+/// Lays out again what is in the boxes whose heights were settled after it was, and gives
+/// the absolutely positioned boxes their sizes and static positions.
+pub fn settle(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
+    let follow = followed(d, boxes.as_slice());
+    if let Some(b) = boxes.get_mut(0) {
+        b.settled = true;
+    }
+    for i in 1..boxes.len() {
+        let on = follow.get(i).copied().unwrap_or(false);
+        let kind = match get(boxes.as_slice(), i) {
+            Some(b) => b.kind,
+            None => Kind::Root,
+        };
+        if kind == Kind::Block || kind == Kind::InlineBlock || kind == Kind::Table || kind == Kind::Image {
+            sized_out(d, boxes, ifcs, i, on);
+            fitted(d, boxes, ifcs, i);
+            again(d, boxes, ifcs, i, on);
+            placed_out(d, boxes, i);
+        }
+        if let Some(b) = boxes.get_mut(i) {
+            b.settled = true;
+        }
+    }
+}
+
+/// How box `i` has its height, its container being settled.
+fn height(d: &Doc, boxes: &[Box], i: usize) -> Height {
+    let Some(b) = get(boxes, i) else {
+        return Height::Own
+    };
+    // (A subgrid's items are in its parent's rows already.)
+    if b.kind == Kind::Image || crate::subgrid::rows_subgrid(d, boxes, i) {
+        return Height::Own;
+    }
+    let inner = sub(b.h, b.vertical_extra()).max(0);
+    if let (true, false, Some(p)) = (b.item, b.out, get(boxes, b.parent)) {
+        let v = if b.kind == Kind::Anonymous { visual::initial() } else { visual_of(d, b.node) };
+        let f = visual_of(d, p.node).flow;
+        if p.grid {
+            if percent(v.height) || crate::grid::stretched_down(d, b, &v, f.align_items) {
+                return Height::Definite;
+            }
+        } else if f.column {
+            // Definite where the container's height is, or the size it is flexed from.
+            let sure = p.fixed_height.is_some() || crate::column::definite_basis(&v, b.fixed_height.is_some());
+            return if sure { Height::Definite } else { Height::Given };
+        } else if crate::flex::stretched_down(&f, &v) {
+            return Height::Definite;
+        }
+    }
+    match b.fixed_height {
+        Some(h) => if h != inner && b.kind != Kind::Table { Height::Definite } else { Height::Own },
+        None => if b.flex { Height::Limited } else { Height::Own },
+    }
+}
+
+/// Lays out the content of box `i` again if it was laid out for another size than the box has;
+/// `on` is whether its children's sizes follow from its height.
+fn again(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, on: bool) {
+    let how = height(d, boxes.as_slice(), i);
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return
+    };
+    let (w, h, flex, grid, table) = (b.w, b.h, b.flex, b.grid, b.kind == Kind::Table);
+    let inner = sub(h, b.vertical_extra()).max(0);
+    // Another width: an item of a column that `flex-wrap` made, stretched across it.
+    let wide = b.item && !b.out && b.kind != Kind::Image && b.laid != w;
+    // Its own `height`, which counted as definite, isn't.
+    let lost = how == Height::Given && b.item && b.fixed_height.is_some() && !table;
+    if (how == Height::Own || (b.fixed_height == Some(inner) && !table)) && !wide && !(lost && on) {
+        return;
+    }
+    let percents = grid && crate::grid::percent_rows(d, b);
+    // As tall as its content makes it by itself, it is laid out as it should be.
+    if (how == Height::Given || how == Height::Limited) && !wide && inner == b.content_h && !percents {
+        return;
+    }
+    let taller = inner > b.content_h;
+    if table && !taller && !wide {
+        return;
+    }
+    let sure = how == Height::Definite;
+    let button = crate::button::is_button(d, boxes.as_slice(), i);
+    let redo = wide || button || table || (lost && on) || (sure && on && alone(d, boxes.as_slice(), i));
+    // A table's height is its rows', beside its captions.
+    let given = if table { sub(inner, add(b.shift, b.below)).max(0) } else { inner };
+    if sure || table || button {
+        if let Some(x) = boxes.get_mut(i) {
+            x.fixed_height = Some(given);
+        }
+    }
+    if lost && !button {
+        if let Some(x) = boxes.get_mut(i) {
+            x.fixed_height = None;
+        }
+    }
+    if redo {
+        relayout(d, boxes, ifcs, i, w, RELAYOUTS);
+    }
+    if !(redo && sure) {
+        if grid {
+            if sure {
+                crate::grid::widths(d, boxes, i);
+            }
+            // (Percentage rows have it sized again as in a definite height.)
+            let whole = how == Height::Limited && !percents;
+            crate::grid::arrange(d, boxes, i, Some(inner), whole);
+        } else if flex {
+            crate::flex::arrange(d, boxes, i, Some(inner));
+        }
+    }
+    if let Some(x) = boxes.get_mut(i) {
+        x.h = h;
+    }
+}
+
+/// Whether no float outside box `i` shortens the lines in it.
+fn alone(d: &Doc, boxes: &[Box], i: usize) -> bool {
+    let mut c = i;
+    for _ in 0..boxes.len() {
+        if crate::block::holds(d, boxes, c) {
+            return true;
+        }
+        let Some(b) = get(boxes, c) else {
+            return true
+        };
+        let Some(p) = get(boxes, b.parent) else {
+            return true
+        };
+        for &k in p.children.as_slice() {
+            if let Some(x) = get(boxes, k) {
+                if x.float != visual::Float::None {
+                    return false;
+                }
+            }
+        }
+        if b.parent == 0 {
+            return true;
+        }
+        c = b.parent;
+    }
+    true
+}
+
+/// Gives absolutely positioned box `i` the size it has in its containing block, whose height
+/// is known now, if it follows from it.
+fn sized_out(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, on: bool) {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return
+    };
+    if !b.out {
+        return;
+    }
+    let v = visual_of(d, b.node);
+    let limited = percent(v.min_height) || percent(v.max_height);
+    let between = v.height == Len::Auto && v.flow.inset[0] != Len::Auto && v.flow.inset[2] != Len::Auto;
+    if !(percent(v.height) || limited || between) {
+        return;
+    }
+    let (x, y, w, fixed, content) = (b.x, b.y, b.w, b.fixed_height, b.content_h);
+    let holds_boxes = b.flex || b.kind == Kind::Table || b.kind == Kind::Image;
+    width_of(d, boxes, i);
+    let Some(b) = boxes.get_mut(i) else {
+        return
+    };
+    // Its static position is where it was.
+    b.x = x;
+    b.y = y;
+    let (nw, same) = (b.w, b.w == w && b.fixed_height == fixed);
+    if same && !limited && !b.flex {
+        return;
+    }
+    if nw != w || (on && !same) {
+        relayout(d, boxes, ifcs, i, nw, RELAYOUTS);
+    } else if holds_boxes || crate::button::is_button(d, boxes.as_slice(), i) {
+        height_of(d, boxes, ifcs, i, RELAYOUTS);
+    } else {
+        finish(d, boxes, i, content);
+    }
+}
+
+/// Where a static position holds a box: by its start, its middle or its end.
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Held {
+    Left,
+    Middle,
+    Right,
+}
+
+/// The place across in box `p` where its absolutely positioned child `c` would be in flow, and
+/// what part of the child's margin box goes there.
+fn held(d: &Doc, boxes: &[Box], p: &Box, c: usize) -> Option<(i64, Held)> {
+    let b = get(boxes, c)?;
+    let rtl = style_of(d, p.node).rtl;
+    let (left, w) = (p.content_left(), p.content_width());
+    if p.grid || p.kind == Kind::Row {
+        return None;
+    }
+    let at = if p.flex {
+        let f = visual_of(d, p.node).flow;
+        let (at, turned) = if f.column {
+            let at = match crate::flex::alignment(&f, &visual_of(d, b.node)) {
+                Place::Center => Held::Middle,
+                Place::End => Held::Right,
+                _ => Held::Left,
+            };
+            (at, rtl != f.wrap_reverse)
+        } else {
+            let at = match f.justify {
+                Justify::Center | Justify::Around | Justify::Evenly => Held::Middle,
+                Justify::End => Held::Right,
+                _ => Held::Left,
+            };
+            (at, rtl != f.reverse)
+        };
+        match (at, turned) {
+            (Held::Left, true) => Held::Right,
+            (Held::Right, true) => Held::Left,
+            _ => at,
+        }
+    } else if p.ifc.is_some() && !(rtl && style_of(d, b.node).display == css::Display::Block) {
+        // On its line.
+        return Some((sub(b.x, b.margin[3]), Held::Left));
+    } else if rtl {
+        Held::Right
+    } else {
+        Held::Left
+    };
+    Some((match at {
+        Held::Left => left,
+        Held::Middle => add(left, w / 2),
+        Held::Right => add(left, w),
+    }, at))
+}
+
+/// Shrinks absolutely positioned box `i`, with neither `left` nor `right`, to the room its
+/// containing block has from its static position (CSS Positioned Layout 3 §4.1), and in a
+/// right-to-left block puts it at the right.
+fn fitted(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize) {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return
+    };
+    if !b.out {
+        return;
+    }
+    let v = visual_of(d, b.node);
+    if v.flow.inset[1] != Len::Auto || v.flow.inset[3] != Len::Auto {
+        return;
+    }
+    let Some(p) = get(boxes.as_slice(), b.parent) else {
+        return
+    };
+    let Some((at, side)) = held(d, boxes.as_slice(), p, i) else {
+        return
+    };
+    let extra = b.horizontal_extra();
+    let c = crate::position::containing(d, boxes.as_slice(), i);
+    let fits = b.kind != Kind::Image && (v.fit == visual::FIT_CONTENT
+        || (v.fit == 0 && v.width == Len::Auto && v.flow.ratio == 0));
+    let mut w = b.w;
+    if let (true, Some(cb)) = (fits, get(boxes.as_slice(), c)) {
+        // Where that is in the containing block.
+        let mut x = at;
+        let mut k = b.parent;
+        for _ in 0..boxes.len() {
+            if k == c || k == 0 {
+                break;
+            }
+            let Some(q) = get(boxes.as_slice(), k) else {
+                break
+            };
+            x = add(x, q.x);
+            k = q.parent;
+        }
+        let (room, _) = crate::position::block_size(d, boxes.as_slice(), i);
+        let x = if c == 0 { x } else { sub(x, cb.border[3]) };
+        let avail = match side {
+            Held::Left => sub(room, x),
+            Held::Middle => clamp(x.min(sub(room, x)).saturating_mul(2)),
+            Held::Right => x,
+        };
+        let avail = sub(avail, add(extra, add(b.margin[1], b.margin[3]))).max(0);
+        let (min, max) = limits(&v, room, extra);
+        w = add(clamp_size(avail.max(b.min_content).min(b.max_content), min, max), extra);
+        if cb.grid {
+            w = b.w;
+        }
+    }
+    let (old, right, flex) = (b.w, b.margin[1], p.flex);
+    if w != old {
+        relayout(d, boxes, ifcs, i, w, RELAYOUTS);
+    }
+    if side == Held::Right && !flex {
+        if let Some(x) = boxes.get_mut(i) {
+            x.x = sub(at, add(x.w, right));
+        }
+    }
+}
+
+/// Puts absolutely positioned box `i` where it would be in flow, if its parent is a flex or grid
+/// container, which align it by its size.
+fn placed_out(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return
+    };
+    let p = b.parent;
+    let Some(x) = get(boxes.as_slice(), p) else {
+        return
+    };
+    if !b.out || !x.flex {
+        return;
+    }
+    let ch = sub(x.h, x.vertical_extra()).max(0);
+    if x.grid {
+        crate::grid_out::place_out(d, boxes, p, i, ch);
+    } else {
+        crate::flex::place_out(d, boxes, p, i, ch);
+    }
+}

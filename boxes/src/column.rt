@@ -1,0 +1,339 @@
+//! Column flex containers (CSS Flexbox 1 §9 with the main axis down): items one below the other,
+//! each from its flex base size, grown or shrunk to the container's height (§9.7) down to its
+//! automatic minimum (§4.5), the free room going to `auto` margins and then to
+//! `justify-content` (§9.5). With `flex-wrap` they go on in further columns once the
+//! container's height or `max-height` is full (§9.3), each as wide as its widest item, placed or
+//! widened by `align-content` (§9.4, §9.6).
+//!
+//! Items' heights follow from their widths, so `widths` gives each the width it has in the
+//! container (or, in one that wraps, the width it wants there) before they are laid out, and
+//! `arrange` settles the rest after. An item `arrange` makes wider is laid out again by
+//! `definite`.
+
+use crate::block::{add, clamp, get, height_limits, horizontal_px, limits, or_zero, own_height, resolve, specified_width, sub};
+use crate::flex::{Item, alignment, clamp_item, gap, in_flow, outer, placed, resolve_line, spread_from};
+use crate::{Box, Doc, Kind, visual_of};
+use visual::{Flow, Len, Place, Visual};
+
+fn item_visual(d: &Doc, b: &Box) -> Visual {
+    if b.kind == Kind::Anonymous { visual::initial() } else { visual_of(d, b.node) }
+}
+
+/// Whether an item with visual `v` is stretched across a column.
+fn stretches(f: &Flow, v: &Visual) -> bool {
+    alignment(f, v) == Place::Stretch && v.width == Len::Auto && v.fit == 0
+        && v.margin.left != Len::Auto && v.margin.right != Len::Auto
+}
+
+/// Item `c`'s content width in a column `line` wide of a container `cw` wide: the column's
+/// if it is `stretched`, else its `width`, or what its content wants of the room.
+fn width_in(d: &Doc, b: &Box, v: &Visual, cw: i64, line: i64, ch: Option<i64>, stretched: bool) -> i64 {
+    let extra = b.horizontal_extra();
+    let margins = add(or_zero(v.margin.left, cw), or_zero(v.margin.right, cw));
+    let avail = sub(line, add(margins, extra)).max(0);
+    if b.kind == Kind::Image && !stretched {
+        // A replaced item is as wide as its own sizes make it.
+        return crate::block::image_in(d, b.node, cw, ch).0.max(0);
+    }
+    let w = match specified_width(v, cw, extra) {
+        Some(w) => w,
+        None => if stretched {
+            avail
+        } else {
+            match v.fit {
+                visual::MIN_CONTENT => b.content_min,
+                visual::MAX_CONTENT => b.max_content,
+                _ => avail.max(b.min_content).min(b.max_content),
+            }
+        },
+    };
+    let (min, max) = limits(v, cw, extra);
+    w.min(max.unwrap_or(i64::MAX)).max(min)
+}
+
+/// How far item `c` with visual `v` goes from the start of a line with `room` left beside its
+/// margin box: `auto` margins take it, else its alignment.
+fn across(f: &Flow, v: &Visual, room: i64, from_end: bool, rtl: bool) -> i64 {
+    let (left, right) = (v.margin.left == Len::Auto, v.margin.right == Len::Auto);
+    if left || right {
+        let room = room.max(0);
+        return if left && right { room / 2 } else if left { room } else { 0 };
+    }
+    match alignment(f, v) {
+        Place::Center => room / 2,
+        Place::End => if from_end { 0 } else { room },
+        // (By the baseline, as the direction starts, even with `wrap-reverse`.)
+        Place::Baseline => if rtl { room } else { 0 },
+        _ => if from_end { room } else { 0 },
+    }
+}
+
+/// The items' widths and places across, in column container `i` of the width it has.
+pub(crate) fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize, f: &Flow) {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return
+    };
+    let (cw, cl, ch) = (b.content_width(), b.content_left(), b.fixed_height);
+    let rtl = crate::style_of(d, b.node).rtl;
+    let kids = in_flow(boxes.as_slice(), i);
+    for &c in kids.as_slice() {
+        let Some(x) = boxes.get_mut(c) else {
+            continue
+        };
+        let v = item_visual(d, x);
+        // (`arrange` stretches the items of one that wraps, once it has its columns.)
+        let w = width_in(d, x, &v, cw, cw, ch, !f.wrap && stretches(f, &v));
+        put(x, &v, cw, w, cl, cw, across(f, &v, room_beside(x, &v, cw, w, cw), rtl, rtl));
+        x.column = 0;
+    }
+}
+
+/// The room a line `line` wide has beside item `x`'s margin box, its content `w` wide.
+fn room_beside(x: &Box, v: &Visual, cw: i64, w: i64, line: i64) -> i64 {
+    let margins = add(or_zero(v.margin.left, cw), or_zero(v.margin.right, cw));
+    sub(line, add(add(w, x.horizontal_extra()), margins))
+}
+
+/// Puts item `x`, its content `w` wide, `off` from the start of the line at `at`, `line` wide.
+fn put(x: &mut Box, v: &Visual, cw: i64, w: i64, at: i64, line: i64, off: i64) {
+    let ml = or_zero(v.margin.left, cw);
+    x.w = add(w, x.horizontal_extra());
+    x.margin[3] = add(ml, off);
+    x.margin[1] = sub(line, add(x.w, x.margin[3]));
+    x.x = clamp(at.saturating_add(ml).saturating_add(off));
+}
+
+/// Whether an item with visual `v` in a column of no definite height has one all the same, by the
+/// `flex-basis` or `height` it is flexed from (`fixed` being whether that resolves).
+pub(crate) fn definite_basis(v: &Visual, fixed: bool) -> bool {
+    match v.flow.basis {
+        Len::Px(_) => true,
+        Len::Auto => v.flow.basis_fit == 0 && fixed,
+        _ => false,
+    }
+}
+
+/// The items `kids` of a column container with flow `f`, whose content box is `cw` wide and `ch` high if that is definite
+/// (what their percentages are of), as items to flex: their flex base sizes and limits.
+fn items(d: &Doc, boxes: &[Box], kids: &[usize], f: &Flow, cw: i64, ch: Option<i64>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    for &c in kids {
+        let Some(x) = get(boxes, c) else {
+            continue
+        };
+        let v = item_visual(d, x);
+        let extra = x.vertical_extra();
+        let image = x.kind == Kind::Image;
+        // Its height by its content, and by its `height` (or its ratio) if that resolves.
+        let natural = if image { x.fixed_height.unwrap_or(0) } else { x.content_h };
+        let set = if image { None } else { x.fixed_height };
+        let own = if set.is_some() && v.height == Len::Auto {
+            // (By its ratio: at least its content's.)
+            Some(own_height(d, boxes, c, natural))
+        } else {
+            set
+        };
+        // The size its ratio gives it is its content's too.
+        let natural = if set.is_some() && v.height == Len::Auto { own.unwrap_or(natural) } else { natural };
+        let basis = match (v.flow.basis, ch) {
+            (Len::Px(_), _) => resolve(v.flow.basis, 0),
+            (Len::Pct(_, _), Some(h)) => resolve(v.flow.basis, h),
+            _ => None,
+        };
+        let base = match basis {
+            Some(b) => if v.border_box { sub(b, extra).max(0) } else { b.max(0) },
+            // `content`, and a percentage of a height that isn't definite, are the content's.
+            None => if v.flow.basis != Len::Auto || v.flow.basis_fit != 0 { natural } else { own.unwrap_or(natural) },
+        };
+        let (least, most) = height_limits(d, boxes, c);
+        let min = if x.kind == Kind::Table {
+            least.max(natural)
+        } else if v.min_height != Len::Auto || v.flow.scrolls || v.flow.container == 2 {
+            least
+        } else if image {
+            let across = if stretches(f, &v) || v.width != Len::Auto { Some(x.content_width()) } else { None };
+            crate::block::image_least_down(d, x.node, cw, across).min(natural).min(most.unwrap_or(i64::MAX))
+        } else {
+            natural.min(own.unwrap_or(i64::MAX)).min(most.unwrap_or(i64::MAX))
+        };
+        let mut it = Item {
+            b: c,
+            base,
+            hyp: 0,
+            min,
+            max: most,
+            extra,
+            margins: add(x.margin[0], x.margin[2]),
+            grow: v.flow.grow,
+            shrink: v.flow.shrink,
+            target: 0,
+            frozen: false,
+        };
+        it.hyp = clamp_item(&it, base);
+        out.push(it);
+    }
+    out
+}
+
+/// The items' heights and places in column container `i`, its content box `main` high if that
+/// is known (else as high as its longest column, between its limits); returns the content height
+/// its columns make by themselves.
+pub(crate) fn arrange(d: &Doc, boxes: &mut Vec<Box>, i: usize, kids: &Vec<usize>, main: Option<i64>) -> i64 {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return 0
+    };
+    let (cw, cl, top0, ch) = (b.content_width(), b.content_left(), b.content_top(), b.fixed_height);
+    let own = visual_of(d, b.node);
+    let f = own.flow;
+    let rtl = crate::style_of(d, b.node).rtl;
+    let (low, high) = height_limits(d, boxes.as_slice(), i);
+    let g = gap(f.row_gap, main.unwrap_or(0));
+    let all = items(d, boxes.as_slice(), kids.as_slice(), &f, cw, ch);
+    // As many items to a column as fit the container's height or its limit.
+    let full = if f.wrap { main.or(high).unwrap_or(i64::MAX) } else { i64::MAX };
+    let mut lines: Vec<Vec<Item>> = Vec::new();
+    let mut line: Vec<Item> = Vec::new();
+    let mut used: i64 = 0;
+    let mut total: i64 = 0;
+    for it in all.as_slice() {
+        let h = outer(it, it.hyp);
+        if line.len() > 0 && add(add(used, g), h) > full {
+            total = total.max(used);
+            lines.push(line);
+            line = Vec::new();
+        }
+        used = if line.len() > 0 { add(add(used, g), h) } else { h };
+        line.push(*it);
+    }
+    total = total.max(used);
+    lines.push(line);
+    let inner = main.unwrap_or(total.min(high.unwrap_or(i64::MAX)).max(low));
+    if f.wrap {
+        columns(d, boxes, i, lines.as_slice(), &own, cl, cw, ch, rtl);
+    }
+    let mut first: Option<i64> = None;
+    for (l, members) in lines.iter().enumerate() {
+        let mut members = members.clone();
+        let n = members.len().min(1 << 30) as i64;
+        let gaps = clamp(g.saturating_mul((n - 1).max(0)));
+        resolve_line(&mut members, inner, gaps);
+        let mut free = sub(inner, gaps);
+        let mut autos: i64 = 0;
+        for it in members.as_slice() {
+            free = sub(free, outer(it, it.target));
+            if let Some(x) = get(boxes.as_slice(), it.b) {
+                let v = item_visual(d, x);
+                autos = add(autos, if v.margin.top == Len::Auto { 1 } else { 0 });
+                autos = add(autos, if v.margin.bottom == Len::Auto { 1 } else { 0 });
+            }
+        }
+        // Auto margins take the free room first; else `justify-content` places the items.
+        let (lead, between) = if autos > 0 && free > 0 { (0, 0) } else { spread_from(f.justify, free, n, f.reverse) };
+        let each = if autos > 0 { free.max(0) / autos.max(1) } else { 0 };
+        let mut y = lead;
+        for it in members.as_slice() {
+            let Some(x) = boxes.get_mut(it.b) else {
+                continue
+            };
+            let v = item_visual(d, x);
+            let above = if v.margin.top == Len::Auto { each } else { x.margin[0] };
+            let below = if v.margin.bottom == Len::Auto { each } else { x.margin[2] };
+            x.h = add(it.target, it.extra);
+            x.column = l;
+            let size = add(x.h, add(above, below));
+            // `column-reverse` goes up from the bottom.
+            let at = if f.reverse { sub(sub(inner, y), size) } else { y };
+            x.y = clamp(top0.saturating_add(at).saturating_add(above));
+            // The top item's baseline, or one synthesized from its border box's bottom (CSS
+            // Flexbox 1 §8.5).
+            if first.is_none() || (f.reverse && l == 0) {
+                first = Some(add(x.y, x.first_baseline.unwrap_or(x.h)));
+            }
+            y = clamp(y.saturating_add(size).saturating_add(g).saturating_add(between));
+        }
+        shrunk_images(d, boxes, members.as_slice(), &f, cw, rtl);
+    }
+    placed(boxes, i, first);
+    total
+}
+
+/// The containers whose columns want more room than they have, which their widths were found
+/// without, and the widths they want.
+pub(crate) fn wider(boxes: &[Box]) -> Vec<(usize, i64)> {
+    let mut out: Vec<(usize, i64)> = Vec::new();
+    for (i, b) in boxes.iter().enumerate() {
+        if b.columns_w > b.max_content && b.columns_w > b.content_width() {
+            out.push((i, b.columns_w));
+        }
+    }
+    out
+}
+
+/// An image flexed to another height, and not stretched across, is as wide as its ratio makes it.
+fn shrunk_images(d: &Doc, boxes: &mut Vec<Box>, members: &[Item], f: &Flow, cw: i64, rtl: bool) {
+    for it in members {
+        let Some(x) = boxes.get_mut(it.b) else {
+            continue
+        };
+        if x.kind != Kind::Image || Some(it.target) == x.fixed_height {
+            continue;
+        }
+        let v = item_visual(d, x);
+        if v.width != Len::Auto || stretches(f, &v) {
+            continue;
+        }
+        let w = crate::block::image_down(d, x.node, cw, it.target);
+        let (at, line) = (sub(x.x, x.margin[3]), add(x.w, add(x.margin[1], x.margin[3])));
+        put(x, &v, cw, w, at, line, across(f, &v, room_beside(x, &v, cw, w, line), rtl != f.wrap_reverse, rtl));
+    }
+}
+
+/// The items' widths and places across in the columns `lines` of a container whose content box
+/// starts at `cl` and is `cw` wide (and `ch` high, if that is definite).
+fn columns(d: &Doc, boxes: &mut Vec<Box>, i: usize, lines: &[Vec<Item>], own: &Visual, cl: i64, cw: i64, ch: Option<i64>, rtl: bool) {
+    let f = own.flow;
+    let g = gap(f.column_gap, cw);
+    let n = lines.len().min(1 << 30) as i64;
+    let mut sizes: Vec<i64> = Vec::new();
+    let gaps = clamp(g.saturating_mul((n - 1).max(0)));
+    let mut free = sub(cw, gaps);
+    let mut wanted = gaps;
+    for members in lines {
+        let mut size: i64 = 0;
+        let mut widest: i64 = 0;
+        for it in members.as_slice() {
+            if let Some(x) = get(boxes.as_slice(), it.b) {
+                let v = item_visual(d, x);
+                let w = width_in(d, x, &v, cw, cw, ch, false);
+                size = size.max(sub(0, room_beside(x, &v, cw, w, 0)));
+                widest = widest.max(add(x.max_content, horizontal_px(&v, x.kind)));
+            }
+        }
+        sizes.push(size);
+        free = sub(free, size);
+        wanted = add(wanted, widest);
+    }
+    if let Some(x) = boxes.get_mut(i) {
+        x.columns_w = if n > 1 { wanted } else { 0 };
+    }
+    // The columns share the room they leave (`align-content: normal`), or are placed in it.
+    let (more, (lead, between)) = match own.align_content {
+        None => (free.max(0) / n.max(1), (0, 0)),
+        Some(j) => (0, spread_from(j, free, n, f.wrap_reverse)),
+    };
+    let from_end = rtl != f.wrap_reverse;
+    let mut at = lead;
+    for (l, members) in lines.iter().enumerate() {
+        let size = add(sizes.get(l).copied().unwrap_or(0), more);
+        let x0 = if from_end { sub(sub(cw, at), size) } else { at };
+        for it in members.as_slice() {
+            if let Some(x) = boxes.get_mut(it.b) {
+                let v = item_visual(d, x);
+                let whole = stretches(&f, &v);
+                let w = width_in(d, x, &v, cw, if whole { size } else { cw }, ch, whole);
+                put(x, &v, cw, w, add(cl, x0), size, across(&f, &v, room_beside(x, &v, cw, w, size), from_end, rtl));
+            }
+        }
+        at = clamp(at.saturating_add(size).saturating_add(g).saturating_add(between));
+    }
+}
