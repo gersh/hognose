@@ -33,15 +33,22 @@ authenticated under keys from a handshake that `Accepted` holds for.
 
 The key schedule (`specs/Schedule.antt`), the records (`specs/Record.antt`) and
 CertificateVerify (`specs/Verify.antt`) are each proved equal to their spec, function by
-function, over the proved `crypto` crate.
+function, over the proved `crypto` crate. So are the ClientHello, byte for byte
+(`specs/Hello.antt`: TLS 1.3 alone, the two suites, X25519 alone, the signature algorithms,
+server_name for a host of 1 to 255 bytes), and the handshake keys that decrypt the server's
+flight (`HandshakeKeys` in `specs/Handshake.antt`: those of section 7.3 from the handshake
+traffic secrets of this transcript).
+
+The math under the checks is proved too: `crypto/proofs/PrimeCerts.antt` proves P-256's and
+P-384's p and n, and 2^255 − 19, prime, by Pocklington certificates checked by computation
+over `crypto/proofs/Primes.antt` (Euclid's lemma, Fermat's little theorem by the binomial
+theorem, Pocklington's criterion; no axiom). So the inverse x ^ (p − 2) that the ECDSA and
+X25519 specs use is the inverse modulo each (`p256-p-finv` and the others, `x25519-inverse`).
+`tools/prime_certs.py check` checks the certificates again in Python, and `emit` writes the
+file from `tools/prime_certs.json`.
 
 ## What is not proved
 
-- **The ClientHello**, which `client::client_hello` builds: the theorem holds whatever the
-  client sent (the server signs and MACs the transcript with it in), but that it offers what
-  the comments say is tested, not proved.
-- **The handshake keys** for the server's flight (`client::handshake_keys`, and `client::Keys`).
-  The theorem doesn't need them: whatever decrypted the flight, `accept` checks what is in it.
 - **`net::https`**: reading records off the socket, finding where the flight ends, sending the
   client's Finished and the request, and when to stop reading. It is `never_panics`, not total.
   It trusts nothing it reads: every check is `tls`'s.

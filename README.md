@@ -95,14 +95,14 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 288 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 297 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
 What's not proved: spec conformance (that's what the tests are for), what `net::https` does
 with the socket (it reads records and passes them to the proved `tls`, which makes every
-check), the ClientHello's contents, and Rattle's own trusted base (see [Assumptions](#assumptions)). For cookies, the policy is proved but these parts
+check), and Rattle's own trusted base (see [Assumptions](#assumptions)). For cookies, the policy is proved but these parts
 are only tested: the public suffix rule and IP hosts, the cookie file (read without the storage
 checks, as the user's own), and which page a request comes from (decided in `browse`). The
 suffix list's data is under MPL-2.0. [cookie/README.md](cookie/README.md) has the details.

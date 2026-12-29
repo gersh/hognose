@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **The math under TLS is proved.** P-256's and P-384's field primes and group orders, and
+  2^255 − 19, are proved prime inside the proofs (Pocklington certificates checked by
+  computation, over Fermat's little theorem and Pocklington's criterion proved from scratch,
+  with no axiom), so the inverses the ECDSA and X25519 specs use are proved to be inverses.
+  The ClientHello is proved byte for byte against a spec of what it offers, and the handshake
+  keys for the server's flight against RFC 8446's key schedule.
 - **Devanagari is shaped.** A new crate, `shaping`, applies a font's own `GSUB` to
   Devanagari as OpenType's Indic model has it (syllables, the reph, half and below-base forms,
   conjuncts, the pre-base matra moved before its cluster), proved total whatever the font's

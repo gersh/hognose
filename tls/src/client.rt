@@ -3,16 +3,16 @@
 //! can only be made from keys that `handshake::accept` gave, so every record it opens is
 //! authenticated under the keys of a handshake that `Accepted` holds for.
 
-use crypto::sha256::sha256;
 use crypto::x25519::x25519;
 
-use crate::handshake::{accept, hello};
+use crate::handshake::{accept, exchange, transcript};
 use crate::record::{key_length, open, seal, AES, CHACHA};
 use crate::schedule;
 
 ghost { use Rattle.tls.specs.Handshake as hs };
 ghost { use Rattle.tls.specs.Record as rec };
 ghost { use Rattle.tls.specs.Schedule as sch };
+ghost { use Rattle.tls.specs.Hello as hello_spec };
 ghost { from native.List use length };
 
 /// The X25519 public key for a private key.
@@ -22,19 +22,19 @@ pub fn public_key(priv_key: &[u8; 32]) -> Vec<u8> {
     x25519(priv_key, &base)
 }
 
-fn push16(v: &mut Vec<u8>, n: usize) {
+fn push16(v: &mut Vec<u8>, n: usize)
+    ensures { v.new ≡ v.old ++ hello_spec.be16 n }
+{
     v.push((n / 256 % 256) as u8);
     v.push((n % 256) as u8);
 }
 
-/// The ClientHello handshake message (section 4.1.2) for host, with the 32 random bytes and the
-/// X25519 public key: TLS 1.3 only, ChaCha20-Poly1305 then AES-128-GCM, X25519, ECDSA P-256 and
-/// P-384 and RSA-PSS for CertificateVerify (and PKCS #1 v1.5 for certificates), and the host's
-/// name unless it is empty.
-pub fn client_hello(random: &[u8], public: &[u8], host: &[u8]) -> Vec<u8> {
+/// The server_name extension for host, if it has 1 to 255 bytes; nothing otherwise.
+fn server_name(host: &[u8]) -> Vec<u8>
+    ensures { result ≡ hello_spec.server_name host.now }
+{
     let mut ext = Vec::new();
     if host.len() > 0 && host.len() < 256 {
-        // server_name
         push16(&mut ext, 0);
         push16(&mut ext, host.len() + 5);
         push16(&mut ext, host.len() + 3);
@@ -42,22 +42,46 @@ pub fn client_hello(random: &[u8], public: &[u8], host: &[u8]) -> Vec<u8> {
         push16(&mut ext, host.len());
         ext.extend_from_slice(host);
     }
-    // supported_groups: x25519
+    ext
+}
+
+/// The extensions: server_name, supported_groups (x25519), signature_algorithms,
+/// supported_versions (TLS 1.3) and key_share (x25519, with the public key).
+fn extensions(public: &[u8], host: &[u8]) -> Vec<u8>
+    ensures { result ≡ hello_spec.extensions public.now host.now }
+{
+    let mut ext = server_name(host);
     ext.extend_from_slice(&[0, 10, 0, 4, 0, 2, 0, 29]);
-    // signature_algorithms
     ext.extend_from_slice(&[0, 13, 0, 18, 0, 16, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1]);
-    // supported_versions: TLS 1.3
     ext.extend_from_slice(&[0, 43, 0, 3, 2, 3, 4]);
-    // key_share: x25519
     ext.extend_from_slice(&[0, 51, 0, 38, 0, 36, 0, 29, 0, 32]);
     ext.extend_from_slice(public);
+    ext
+}
+
+/// The ClientHello's body: the version 3.3, the random, an empty legacy_session_id, the suites,
+/// no compression, and the extensions with their length.
+fn body(random: &[u8], public: &[u8], host: &[u8]) -> Vec<u8>
+    ensures { result ≡ hello_spec.body random.now public.now host.now }
+{
+    let ext = extensions(public, host);
     let mut body = Vec::new();
     body.extend_from_slice(&[3, 3]);
     body.extend_from_slice(random);
-    // An empty legacy_session_id; the suites; no compression.
     body.extend_from_slice(&[0, 0, 4, 19, 3, 19, 1, 1, 0]);
     push16(&mut body, ext.len());
     body.extend_from_slice(&ext);
+    body
+}
+
+/// The ClientHello handshake message (section 4.1.2) for host, with the 32 random bytes and the
+/// X25519 public key: TLS 1.3 only, ChaCha20-Poly1305 then AES-128-GCM, X25519, ECDSA P-256 and
+/// P-384 and RSA-PSS for CertificateVerify (and PKCS #1 v1.5 for certificates), and the host's
+/// name unless it is empty. Byte for byte `specs/Hello.antt`'s.
+pub fn client_hello(random: &[u8], public: &[u8], host: &[u8]) -> Vec<u8>
+    ensures { result ≡ hello_spec.client_hello random.now public.now host.now }
+{
+    let body = body(random, public, host);
     let mut m = Vec::new();
     m.push(1);
     m.push(0);
@@ -67,22 +91,15 @@ pub fn client_hello(random: &[u8], public: &[u8], host: &[u8]) -> Vec<u8> {
 }
 
 /// The suite and the handshake keys and IVs, the client's and the server's, for the
-/// ServerHello sh, if it is one the client takes.
-pub fn handshake_keys(ch: &[u8], priv_key: &[u8; 32], sh: &[u8]) -> Option<(u16, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+/// ServerHello sh, if it is one the client takes and the shared secret isn't zero.
+pub fn handshake_keys(ch: &[u8], priv_key: &[u8; 32], sh: &[u8]) -> Option<(u16, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>
+    ensures { (s : ℕ) (ck ci sk si : List ℕ) → result ≡ Some (s, ck, ci, sk, si) → hs.HandshakeKeys ch.now priv_key.now sh.now s ck ci sk si }
+{
     if ch.len() >= 1 << 24 || sh.len() >= 1 << 24 {
         return None;
     }
-    let (s, k) = hello(sh)?;
-    let Some((kk, _)) = k.split_first_chunk::<32>() else {
-        return None;
-    };
-    let z = x25519(priv_key, kk);
-    if z.len() != 32 {
-        return None;
-    }
-    let mut t = ch.to_vec();
-    t.extend_from_slice(sh);
-    let h = sha256(&t);
+    let (s, z) = exchange(priv_key, sh)?;
+    let (h, _, _, _) = transcript(ch, sh, &[], 0, 0);
     let c = schedule::c_hs(&z, &h);
     let sv = schedule::s_hs(&z, &h);
     if c.len() >= 1 << 40 || sv.len() >= 1 << 40 {

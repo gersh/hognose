@@ -394,8 +394,9 @@ Later, each number in `bignum.rt` and `ecdsa.rt` was made at its full size
 renamed a hypothesis): a connection to Wikipedia, whose chain has three P-384 signatures and
 whose CertificateVerify is P-256, went from 3.8 s to about 2 s.
 
-Left for later, in [ROADMAP.md](ROADMAP.md): projective coordinates (they need Fermat's little
-theorem for p, which the proofs don't have yet: the field inverse would no longer be one
+Left for later, in [ROADMAP.md](ROADMAP.md): projective coordinates (Fermat's little theorem
+and the primality of each p are now proved, in `crypto/proofs/Primes.antt` and
+`PrimeCerts.antt`, but the field inverse would no longer be one
 exponentiation, so the spec's affine formulas would have to be shown equal by field algebra),
 constant-time AES and the curves.
 
