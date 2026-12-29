@@ -1,0 +1,492 @@
+//! The elements a selector matches (Selectors 4 §17), found by sets.
+//!
+//! For `A > B C` the elements that match `A` are found, then those that match `B` with one of
+//! them as parent, then those that match `C` with one of those as an ancestor. A compound is
+//! tried only on the elements that have a name it needs, by the tree's index. There is no
+//! backtracking: finding which elements have a marked ancestor or earlier sibling costs at most
+//! a pass over the document.
+//!
+//! `:has(> a b)` goes the other way: the elements that match `b`, then those that match `a`
+//! with one of them as a descendant, then the parents of those.
+//!
+//! A list of simple selectors (`:not(.a, .b)`) is checked on each element. The elements any
+//! other nested list matches are found before the selector's own (`nested`), the innermost
+//! lists first, and only among the elements the compound around it would otherwise match, where
+//! that is enough.
+
+use html::Dom;
+use crate::selector::{BEFORE, Comb, Complex, Compound, List, Selector, Simple, Tree, Use, get, is_element, matches_all, nth, posts, smallest};
+use crate::selector_parse::light;
+
+/// The elements a nested list matches: a flag by node, and each once.
+#[derive(Drop)]
+struct Found {
+    flags: Vec<bool>,
+    elements: Vec<usize>,
+    done: bool,
+}
+
+/// The elements a nested list is asked about: none, all, or some.
+#[derive(Drop)]
+struct Need {
+    wanted: bool,
+    all: bool,
+    elements: Vec<usize>,
+}
+
+fn on(flags: &[bool], e: usize) -> bool {
+    e < flags.len() && flags[e]
+}
+
+/// Sets flag `e`: whether it wasn't set.
+fn put(flags: &mut Vec<bool>, e: usize) -> bool {
+    if e < flags.len() && !flags[e] {
+        flags[e] = true;
+        return true;
+    }
+    false
+}
+
+/// The flags of `elements`, of a document of `n` nodes.
+fn flags_of(n: usize, elements: &[usize]) -> Vec<bool> {
+    let mut flags: Vec<bool> = Vec::zeroed(n);
+    for &e in elements {
+        put(&mut flags, e);
+    }
+    flags
+}
+
+/// Whether some part of `c` needs a class, id or type that no element in `tree` has, or a list
+/// all of whose alternatives do (`empty`), so that `c` matches nothing.
+fn lacking(tree: &Tree, empty: &[bool], c: &Complex) -> bool {
+    for part in c.parts.as_slice() {
+        for s in part.simples.as_slice() {
+            let missing = match s {
+                Simple::Type(name) => posts(&tree.types, name.as_slice()).is_none(),
+                Simple::Id(id) => posts(&tree.ids, id.as_slice()).is_none(),
+                Simple::Class(c) => posts(&tree.classes, c.as_slice()).is_none(),
+                Simple::Never => true,
+                _ => false,
+            };
+            if missing {
+                return true;
+            }
+        }
+        for &(u, l) in part.lists.as_slice() {
+            if u != Use::Not && empty.get(l).copied().unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// For each of `lists`, whether all its alternatives lack a name.
+fn empties(tree: &Tree, lists: &[List]) -> Vec<bool> {
+    let mut empty: Vec<bool> = Vec::new();
+    for _ in lists {
+        empty.push(false);
+    }
+    for i in 0..lists.len() {
+        let l = lists.len().saturating_sub(i).saturating_sub(1);
+        let Some(list) = lists.get(l) else {
+            continue
+        };
+        let mut all = true;
+        for c in list.alts.as_slice() {
+            all = all && lacking(tree, empty.as_slice(), c);
+        }
+        if let Some(x) = empty.get_mut(l) {
+            *x = all;
+        }
+    }
+    empty
+}
+
+/// Whether `e` is an element that `c`'s simple selectors and light lists match.
+fn firm(dom: &Dom, tree: &Tree, lists: &[List], c: &Compound, e: usize) -> bool {
+    if !is_element(dom, e) || !matches_all(dom, tree, c.simples.as_slice(), e) {
+        return false;
+    }
+    for &(u, l) in c.lists.as_slice() {
+        if light(lists, u, l) {
+            let mut any = false;
+            if let Some(list) = lists.get(l) {
+                for alt in list.alts.as_slice() {
+                    if let Some(p) = alt.parts.first() {
+                        any = any || matches_all(dom, tree, p.simples.as_slice(), e);
+                    }
+                }
+            }
+            if any == (u == Use::Not) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether `e` is an element that compound `c` matches.
+fn holds(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Compound, e: usize) -> bool {
+    for &(u, l) in c.lists.as_slice() {
+        if light(lists, u, l) {
+            continue;
+        }
+        let hit = match found.get(l) {
+            Some(f) => on(f.flags.as_slice(), e),
+            None => false,
+        };
+        if hit == (u == Use::Not) {
+            return false;
+        }
+        if let (Use::Nth(a, b, last), Some(f)) = (u, found.get(l)) {
+            let links = if last { tree.next.as_slice() } else { tree.prev.as_slice() };
+            if !nth(a, b, place_among(dom, links, f.flags.as_slice(), e)) {
+                return false;
+            }
+        }
+    }
+    firm(dom, tree, lists, c, e)
+}
+
+/// Element `e`'s place, from 1, among its siblings before it (or after it, by `links`) that
+/// have a flag.
+fn place_among(dom: &Dom, links: &[Option<usize>], flags: &[bool], e: usize) -> i64 {
+    let mut cur = get(links, e);
+    let mut count: i64 = 1;
+    for _ in 0..dom.len() {
+        let Some(s) = cur else {
+            return count
+        };
+        if on(flags, s) {
+            count = count.saturating_add(1);
+        }
+        cur = get(links, s);
+    }
+    count
+}
+
+/// The elements `c` can match: those with the name it needs that the fewest have, or those one
+/// of its lists matches if they are fewer, or all.
+fn pool<'a>(tree: &'a Tree, lists: &[List], found: &'a [Found], c: &Compound) -> &'a [usize] {
+    let mut best: &'a [usize] = smallest(tree, c.simples.as_slice());
+    for &(u, l) in c.lists.as_slice() {
+        if u != Use::Not && !light(lists, u, l) {
+            if let Some(f) = found.get(l) {
+                if f.done && f.elements.len() < best.len() {
+                    best = f.elements.as_slice();
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The next node from `e` towards what `comb` relates it to on its left: its parent or its
+/// previous sibling.
+fn step(dom: &Dom, tree: &Tree, comb: Comb, e: usize) -> Option<usize> {
+    match comb {
+        Comb::Descendant | Comb::Child => dom.parent(e),
+        Comb::Next | Comb::Subsequent => get(tree.prev.as_slice(), e),
+    }
+}
+
+/// Whether the walk along `comb` stops at its first step.
+fn near(comb: Comb) -> bool {
+    comb == Comb::Child || comb == Comb::Next
+}
+
+/// Whether `comb` relates `e` to a node with a flag, walking from `e`; None once `steps` have
+/// been taken in all.
+fn walk(dom: &Dom, tree: &Tree, comb: Comb, flags: &[bool], e: usize, steps: &mut usize) -> Option<bool> {
+    let mut x = e;
+    for _ in 0..dom.len() {
+        if *steps == 0 {
+            return None;
+        }
+        *steps = steps.saturating_sub(1);
+        let Some(p) = step(dom, tree, comb, x) else {
+            return Some(false)
+        };
+        if on(flags, p) {
+            return Some(true);
+        }
+        if near(comb) {
+            return Some(false);
+        }
+        x = p;
+    }
+    Some(false)
+}
+
+/// The flags of every node that `comb` relates to one with a flag. Tree order visits a node's
+/// parent and previous siblings before it, so what they came to is known.
+fn spread(dom: &Dom, tree: &Tree, comb: Comb, flags: &[bool]) -> Vec<bool> {
+    let mut reach: Vec<bool> = Vec::zeroed(dom.len());
+    for &e in tree.order.as_slice() {
+        if let Some(p) = step(dom, tree, comb, e) {
+            if on(flags, p) || (!near(comb) && on(reach.as_slice(), p)) {
+                put(&mut reach, e);
+            }
+        }
+    }
+    reach
+}
+
+/// The elements complex selector `c` matches, each once. With `within`, those outside it may be
+/// left out or be wrong.
+fn forward(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Complex, within: Option<&[usize]>) -> Vec<usize> {
+    let mut cur: Vec<usize> = Vec::new();
+    for (k, part) in c.parts.as_slice().iter().enumerate() {
+        let mut base = pool(tree, lists, found, part);
+        if let Some(w) = within {
+            if k.saturating_add(1) == c.parts.len() && w.len() < base.len() {
+                base = w;
+            }
+        }
+        let mut next: Vec<usize> = Vec::new();
+        if k == 0 {
+            for &e in base {
+                if holds(dom, tree, lists, found, part, e) {
+                    next.push(e);
+                }
+            }
+        } else {
+            let comb = c.combs.get(k.saturating_sub(1)).copied().unwrap_or(Comb::Descendant);
+            let flags = flags_of(dom.len(), cur.as_slice());
+            let mut steps = tree.order.len().saturating_mul(4);
+            let mut reach: Option<Vec<bool>> = None;
+            // Few elements are walked from; for many, one pass answers for all.
+            if !near(comb) && base.len().saturating_mul(8) > tree.order.len() {
+                steps = 0;
+            }
+            for &e in base {
+                let mut known = match &reach {
+                    Some(r) => Some(on(r.as_slice(), e)),
+                    None => walk(dom, tree, comb, flags.as_slice(), e, &mut steps),
+                };
+                if known.is_none() {
+                    let r = spread(dom, tree, comb, flags.as_slice());
+                    known = Some(on(r.as_slice(), e));
+                    reach = Some(r);
+                }
+                if known == Some(true) && holds(dom, tree, lists, found, part, e) {
+                    next.push(e);
+                }
+            }
+        }
+        if next.len() == 0 {
+            return next;
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// The nodes from which `comb` leads to one of `elements`: each once.
+fn back(dom: &Dom, tree: &Tree, comb: Comb, elements: &[usize]) -> Vec<usize> {
+    let mut flags: Vec<bool> = Vec::zeroed(dom.len());
+    let mut out: Vec<usize> = Vec::new();
+    for &e in elements {
+        let mut x = e;
+        for _ in 0..dom.len() {
+            let Some(p) = step(dom, tree, comb, x) else {
+                break
+            };
+            // What is beyond a flagged one has its flag too.
+            if !put(&mut flags, p) {
+                break;
+            }
+            out.push(p);
+            if near(comb) {
+                break;
+            }
+            x = p;
+        }
+    }
+    out
+}
+
+/// The elements from which relative selector `c` finds something (`:has()`).
+fn anchors(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Complex) -> Vec<usize> {
+    let mut cur: Vec<usize> = Vec::new();
+    let n = c.parts.len();
+    for i in 0..n {
+        let k = n.saturating_sub(i).saturating_sub(1);
+        let Some(part) = c.parts.get(k) else {
+            break
+        };
+        let mut next: Vec<usize> = Vec::new();
+        let from: &[usize] = if i == 0 { pool(tree, lists, found, part) } else { cur.as_slice() };
+        for &e in from {
+            if holds(dom, tree, lists, found, part, e) {
+                next.push(e);
+            }
+        }
+        let comb = if k == 0 { c.lead } else { c.combs.get(k.saturating_sub(1)).copied().unwrap_or(Comb::Descendant) };
+        cur = back(dom, tree, comb, next.as_slice());
+        if cur.len() == 0 {
+            break;
+        }
+    }
+    cur
+}
+
+/// Asks `c`'s lists that aren't light about the elements the rest of `c` matches (of `within`,
+/// if given): false if there are none.
+fn ask(dom: &Dom, tree: &Tree, lists: &[List], c: &Compound, within: Option<&[usize]>, needs: &mut Vec<Need>) -> bool {
+    let mut deep = false;
+    let mut rest = c.simples.len() > 0;
+    for &(u, l) in c.lists.as_slice() {
+        if light(lists, u, l) {
+            rest = true;
+        } else {
+            deep = true;
+        }
+    }
+    if !deep {
+        return true;
+    }
+    let mut asked: Vec<usize> = Vec::new();
+    // Nothing else to go by: every element.
+    let all = !rest && within.is_none();
+    if !all {
+        let mut base = smallest(tree, c.simples.as_slice());
+        if let Some(w) = within {
+            if w.len() < base.len() {
+                base = w;
+            }
+        }
+        for &e in base {
+            if firm(dom, tree, lists, c, e) {
+                asked.push(e);
+            }
+        }
+    }
+    for &(u, l) in c.lists.as_slice() {
+        if !light(lists, u, l) {
+            // An element's place needs its siblings' answers.
+            let whole = match u {
+                Use::Nth(_, _, _) => true,
+                _ => all,
+            };
+            if let Some(need) = needs.get_mut(l) {
+                need.wanted = true;
+                need.all = whole;
+                need.elements = if whole { Vec::new() } else { asked.clone() };
+            }
+        }
+    }
+    all || asked.len() > 0
+}
+
+/// What the nested lists of `sel` match, those that aren't light; None if `sel` can match
+/// nothing.
+fn nested(dom: &Dom, tree: &Tree, sel: &Selector) -> Option<Vec<Found>> {
+    let lists = sel.lists.as_slice();
+    let mut needs: Vec<Need> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    for _ in lists {
+        needs.push(Need { wanted: false, all: false, elements: Vec::new() });
+        found.push(Found { flags: Vec::new(), elements: Vec::new(), done: false });
+    }
+    for part in sel.whole.parts.as_slice() {
+        if !ask(dom, tree, lists, part, None, &mut needs) {
+            return None;
+        }
+    }
+    // A list's own lists come after it.
+    for (l, list) in lists.iter().enumerate() {
+        let within: Option<Vec<usize>> = match needs.get(l) {
+            Some(n) => {
+                if !n.wanted {
+                    continue;
+                }
+                if n.all || list.relative { None } else { Some(n.elements.clone()) }
+            }
+            None => continue,
+        };
+        for alt in list.alts.as_slice() {
+            for (k, part) in alt.parts.as_slice().iter().enumerate() {
+                let last = k.saturating_add(1) == alt.parts.len();
+                let limit = match &within {
+                    Some(w) if last => Some(w.as_slice()),
+                    _ => None,
+                };
+                ask(dom, tree, lists, part, limit, &mut needs);
+            }
+        }
+    }
+    for i in 0..lists.len() {
+        let l = lists.len().saturating_sub(i).saturating_sub(1);
+        let (Some(list), Some(need)) = (lists.get(l), needs.get(l)) else {
+            continue
+        };
+        if !need.wanted {
+            continue;
+        }
+        let mut flags: Vec<bool> = Vec::zeroed(dom.len());
+        let mut elements: Vec<usize> = Vec::new();
+        for alt in list.alts.as_slice() {
+            let some = if list.relative {
+                anchors(dom, tree, lists, found.as_slice(), alt)
+            } else {
+                let within = if need.all { None } else { Some(need.elements.as_slice()) };
+                forward(dom, tree, lists, found.as_slice(), alt, within)
+            };
+            for &e in some.as_slice() {
+                if put(&mut flags, e) {
+                    elements.push(e);
+                }
+            }
+        }
+        if let Some(f) = found.get_mut(l) {
+            *f = Found { flags, elements, done: true };
+        }
+    }
+    Some(found)
+}
+
+/// The elements `sel` matches but for its pseudo-element: each once, in no set order.
+pub fn hosts(dom: &Dom, tree: &Tree, sel: &Selector) -> Vec<usize> {
+    let lists = sel.lists.as_slice();
+    let empty = if lists.len() > 0 { empties(tree, lists) } else { Vec::new() };
+    if lacking(tree, empty.as_slice(), &sel.whole) {
+        return Vec::new();
+    }
+    let found = if sel.deep {
+        match nested(dom, tree, sel) {
+            Some(f) => f,
+            None => return Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    forward(dom, tree, lists, found.as_slice(), &sel.whole, None)
+}
+
+/// The elements `sel` matches (the stand-ins, for a pseudo-element): each once, in no set order.
+pub fn matched(dom: &Dom, tree: &Tree, sel: &Selector) -> Vec<usize> {
+    if sel.pseudo == 0 {
+        return hosts(dom, tree, sel);
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let name: &[u8] = if sel.pseudo == BEFORE { b"::before" } else { b"::after" };
+    let Some(stand_ins) = posts(&tree.types, name) else {
+        return out
+    };
+    let of = flags_of(dom.len(), hosts(dom, tree, sel).as_slice());
+    for &e in stand_ins {
+        if let Some(p) = dom.parent(e) {
+            if on(of.as_slice(), p) {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+/// `matched` as flags indexed by node.
+pub fn select(dom: &Dom, tree: &Tree, sel: &Selector) -> Vec<bool> {
+    flags_of(dom.len(), matched(dom, tree, sel).as_slice())
+}

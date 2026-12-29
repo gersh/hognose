@@ -124,6 +124,19 @@ python3 tests/run_css_tests.py --runs 2000 --seed 1
   - 403 cases were skipped because cssselect rejects `:not(a, b)` with a list argument, which this
     crate supports.
 
+**Selectors and `@supports`, against Chromium.**
+
+```bash
+python3 tests/run_selector_tests.py --runs 3000 --seed 1
+python3 tests/run_supports_tests.py
+```
+
+- The first matches random selectors with functional pseudo-classes nested in each other, form
+  states and invalid arguments, on random pages, and cascades pairs of rules to compare their
+  specificities.
+- The second asks both browsers each condition of `tests/css/supports.txt`: conditions of the
+  top 100 sites, their declarations, and sweeps of values and syntax.
+
 **The cascade, by hand.**
 
 ```bash
@@ -172,10 +185,15 @@ Ten planted bugs were refused by the prover:
 |---|---|
 | `src/syntax.rt` | the tokenizer (CSS Syntax §4), with input preprocessing |
 | `src/parse.rt` | style sheets, rules, declaration lists, `style` attributes |
+| `src/alias.rt` | the `-webkit-` names of standard properties |
 | `src/vars.rt` | custom properties: their cascade per element and `var()` substitution |
 | `src/media.rt` | media queries evaluated on a screen |
 | `src/calc.rt` | `calc()`, `min()`, `max()` and `clamp()` as sums of terms by unit |
-| `src/selector.rt` | selector parsing, specificity, matching |
+| `src/selector.rt` | selectors as data, the document's index, matching a simple selector |
+| `src/selector_parse.rt` | selector parsing and specificity |
+| `src/matching.rt` | matching whole selectors |
+| `src/forms.rt` | the pseudo-classes of form controls, and `:defined` |
+| `src/supports.rt`, `src/supports_names.rt` | `@supports`, and the properties and values it knows |
 | `src/cascade.rt` | property values, the cascade, inheritance |
 | `src/ua.rt` | the user-agent style sheet |
 | `src/dump.rt` | the text dumps that `cssdump` prints, for the tests |
@@ -201,6 +219,12 @@ needs a name is tried only on the elements that have it (`candidates`), the fewe
 Neither changes what matches. `run_css_tests.py` lets an id be the same as a class, so a lookup
 in the wrong index fails it.
 
+Functional pseudo-classes keep their lists in an array (`Selector::lists`), each list after the
+one it is written in, so nothing recurses. A list is worked out as a set too, the innermost
+first, and only when a compound that uses it has elements left to try. `:has()` goes the other
+way: from the elements that match its last compound back to those the relative selector starts
+at. So the cost stays linear in the document at any depth of nesting.
+
 ## Web fonts
 
 `faces.rt` reads a sheet's `@font-face` rules (at most 64): the family, `font-weight` (bold at
@@ -220,33 +244,22 @@ keeps its first two names, declared or not.
 
 - **Selectors:**
   - `:nth-child()`, `:nth-last-child()`, `:nth-of-type()` and `:nth-last-of-type()` take
-    `An+B`, `odd` and `even`; the first two also `An+B of S`, with S a list of compound
-    selectors. A and B are kept within 10^9.
-  - `:has()` (`has.rt`) with relative selectors of one compound each (`:not()` and `:is()` in
-    it too): `:has(.x)`, `:has(> img)`, `:has(+ p)`, `:has(~ .x)`, and lists of them. A
-    longer relative selector (`:has(.a .b)`) or a `:has()` inside one makes the selector
-    invalid, as does any other invalid argument (`:has()` isn't forgiving). A `:has()` that is
-    all of a `:not()`'s or `:is()`'s argument works too: `p:not(:has(+ p))` is a `p` with no `p`
-    after it (`not-is-has.html`); one beside other selectors there is still invalid.
+    `An+B`, `odd` and `even`; the first two also `An+B of S`, with S any selector list. A and B
+    are kept within 10^9.
+  - `:is()`, `:where()`, `:not()`, `:has()` and `of S` take lists of complex selectors, `:has()`
+    relative ones, inside each other to any depth. `:is()` and `:where()` are forgiving: what
+    doesn't parse is left out of them. In the others it makes the whole selector invalid, as a
+    `:has()` inside a `:has()` does. They weigh as Selectors 4 §17 says, `:where()` nothing.
   - `:lang(L)`: the nearest `xml:lang` or `lang` attribute, on the element or an ancestor, is L
     or starts with `L-`, ignoring case (an empty one is no language). The document's
     `Content-Language` isn't consulted.
   - Namespaces: `*|E` (any namespace) and `|E` (none), for elements and attributes. A named
-    prefix needs `@namespace`, which isn't supported, so it makes the selector invalid; so does
-    `:dir()`.
+    prefix needs `@namespace`, which isn't supported, so it makes the selector invalid.
   - `:scope` is the element a query runs on (`querySelector`, `matches`), and `:root` in a
     style sheet.
   - A pseudo-element browsers don't know (`::example`) makes the selector invalid; the ones
     they know, and any `::-webkit-` one, are kept. A `]` missing at the very end is taken as
     there.
-  - `:is()`, `:where()` and `:not()` take compound selectors, except that a selector that
-    begins with `:is()` or `:where()` may have complex ones in it (`:is(main h1, main h2):first-child`,
-    as CSS nesting and Tailwind write it): it becomes one selector per alternative, with the
-    rest of the selector after each (`leading.rt`), as specific as `:is()` makes it. Elsewhere
-    (`:root :where(.a .b)`, as WordPress writes it) an `:is()` or `:where()` with a complex
-    argument keeps each alternative as a chain of compounds matched back from the element
-    (`chain.rt`, at most 65,536 steps a match). In `:has()` and `:not()` a complex argument is
-    still dropped from `:is()`/`:where()` (they are forgiving) and makes `:not()` invalid.
   - `:link` and `:any-link` match an HTML `a` or `area` with an `href` (HTML §16.3.1; a `link`
     element is not one). `:enabled` and `:disabled` match the form controls, `optgroup`,
     `option` and `fieldset` by HTML's "disabled": their own `disabled` attribute, an `option`'s
@@ -257,9 +270,17 @@ keeps its first two names, declared or not.
     attributes `hognose-state` and `hognose-checked`, as `hognose-scope` marks a shadow tree).
     Without them (the text browser, scripts' `matches()`), the user-action ones never match and
     `:checked` is the markup's: a checkbox or radio button with `checked`, an `option` with
-    `selected`. The other user-action, form-state and dynamic pseudo-classes never match. So do
-    pseudo-elements
-    other than `::before` and `::after` (and those anywhere but at the end of a selector).
+    `selected`, or the first one of a menu that has none.
+  - `:defined` (`forms.rt`) matches every element but the custom ones (a name with a hyphen, or
+    an `is` attribute); on a page whose scripts run, the graphical browser marks those as defined
+    too, since `customElements.define` here doesn't upgrade them.
+  - `:required`, `:optional`, `:read-only`, `:read-write`, `:placeholder-shown`,
+    `:indeterminate`, `:default`, `:valid`, `:invalid`, `:in-range`, `:out-of-range` and `:open`
+    (`forms.rt`) are the markup's, or for a control the reader changed what the graphical browser
+    says it holds (`hognose-value`). Validity knows missing required values, addresses without
+    `@`, URLs without a scheme and numbers out of range, not `pattern` or `step`.
+  - The other dynamic pseudo-classes (`:target`, `:visited`, `:autofill`, `:fullscreen`, ...)
+    never match. Neither do pseudo-elements other than `::before` and `::after`.
 - **Generated content** (`generated.rt`, for the graphical browser): `generate` adds to a copy
   of the document a stand-in element for each `::before` and `::after` whose `content` isn't
   `none` or `normal`, named `::before` or `::after` (a name no parser makes), as its element's
@@ -292,13 +313,13 @@ keeps its first two names, declared or not.
 - **Rules:**
   - `@media` is evaluated by media type only: `all`, `screen` or none matches, and media features
     are taken to hold.
-  - `@supports` (`src/supports.rt`) applies its block when the condition holds: `not`, `and`,
-    `or`, parentheses, `selector(...)` (true if the selector parses here), and declarations. A
-    declaration is supported if Hognose reads its property and its value calls no function
-    Hognose doesn't evaluate; `display` also needs a value Hognose lays out. The logical
-    properties (`inset-inline-start`, `margin-block`, ...) count, being read as physical ones. Masks are read only
-    to skip the background they cut out, so `mask-image` counts as unsupported. Chromium
-    supports properties Hognose doesn't, so some blocks Chromium applies are skipped here.
+  - `@supports` (`src/supports.rt`) answers as Chromium does, so that a site takes the same one
+    of its designs here: `not`, `and`, `or`, parentheses, `selector()` (one selector, nothing
+    dropped from a forgiving list), `font-tech()`, `font-format()`, `at-rule()` and
+    declarations. A declaration holds if Chromium has the property and every component of the
+    value is of a kind, or a keyword, that it takes (`src/supports_names.rt`). What is inside a
+    function, the order of components and most limits on their number aren't checked. It is yes
+    for properties Hognose doesn't draw, too.
   - `@layer`, `@container` and other block at-rules are skipped with their contents.
   - Nested style rules (CSS nesting) are skipped; the declarations around them still apply.
 - **Quadratic case:** `-of-type` pseudo-classes walk the siblings. 20,000 siblings that all have

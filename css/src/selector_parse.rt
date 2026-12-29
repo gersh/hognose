@@ -1,0 +1,1026 @@
+//! Reading selectors from tokens (Selectors 4 §18), as Chromium does where it differs.
+//!
+//! The arguments of `:is()`, `:where()`, `:not()`, `:has()` and `:nth-child(… of S)` aren't read
+//! where they stand but put on a list of jobs, each read in turn and adding its own nested ones
+//! at the end. Then, the last first, so that a list's nested lists are settled before it, each
+//! gets its specificity, and an invalid alternative is left out (`:is()` and `:where()` are
+//! forgiving) or makes the selector around it invalid.
+
+use crate::forms::State;
+use crate::parse::lower;
+use crate::selector::{AFTER, BEFORE, Comb, Complex, Compound, List, Op, Pseudo, Selector, Simple, Use, eq_ignore_case};
+use crate::syntax::{Tok, add};
+
+/// Specificity counts.
+#[derive(Clone, Copy, Drop)]
+struct Counts {
+    a: usize,
+    b: usize,
+    c: usize,
+}
+
+fn cap(x: usize) -> usize
+    ensures { result ≤ 255 }
+{
+    if x < 255 { x } else { 255 }
+}
+
+fn pack(n: Counts) -> usize {
+    cap(n.a) * 65536 + cap(n.b) * 256 + cap(n.c)
+}
+
+/// Adds packed specificity `s` to `n`.
+fn add_packed(n: &mut Counts, s: usize) {
+    n.a = add(n.a, s / 65536);
+    n.b = add(n.b, (s / 256) % 256);
+    n.c = add(n.c, s % 256);
+}
+
+fn is_ws(t: &Tok) -> bool {
+    match t {
+        Tok::Whitespace => true,
+        _ => false,
+    }
+}
+
+fn skip_ws(t: &[Tok], i: usize, end: usize) -> usize
+    ensures { i ≤ result }
+{
+    let mut j = i;
+    while j < end && j < t.len() && is_ws(&t[j]) {
+        j += 1;
+    }
+    j
+}
+
+fn delim(t: &[Tok], i: usize, c: u8) -> bool {
+    if i < t.len() {
+        if let Tok::Delim(d) = &t[i] {
+            return *d == c;
+        }
+    }
+    false
+}
+
+/// The position just after the `)` that closes the function or parenthesis at `i`, or `end`.
+fn close_paren(t: &[Tok], i: usize, end: usize) -> usize
+    ensures { i ≤ result }
+{
+    let mut depth: usize = 0;
+    let mut j = i;
+    while j < end && j < t.len() {
+        match &t[j] {
+            Tok::Function(_) | Tok::OpenParen => depth = add(depth, 1),
+            Tok::CloseParen => {
+                if depth <= 1 {
+                    return j + 1;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Parses an attribute selector whose `[` is at `i`, pushing it onto `out`, and returns the
+/// position after its `]`.
+fn attribute(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>) -> Option<usize> {
+    let mut j = skip_ws(t, add(i, 1), end);
+    // `*|` (any namespace) or `|` (none) before the name.
+    if delim(t, j, b'*') && delim(t, add(j, 1), b'|') {
+        j = add(j, 2);
+    } else if delim(t, j, b'|') && !delim(t, add(j, 1), b'=') {
+        j = add(j, 1);
+    }
+    if j >= end || j >= t.len() {
+        return None;
+    }
+    let name = match &t[j] {
+        Tok::Ident(n) => lower(n.as_slice()),
+        _ => return None,
+    };
+    j = skip_ws(t, add(j, 1), end);
+    // A `]` missing at the very end is taken as there.
+    if j >= t.len() {
+        out.push(Simple::Attr(name, Op::Exists, Vec::new(), false));
+        return Some(j);
+    }
+    if j >= end {
+        return None;
+    }
+    if let Tok::CloseSquare = &t[j] {
+        out.push(Simple::Attr(name, Op::Exists, Vec::new(), false));
+        return Some(j + 1);
+    }
+    let op = if delim(t, j, b'=') {
+        j += 1;
+        Op::Equals
+    } else {
+        let op = if delim(t, j, b'~') {
+            Op::Includes
+        } else if delim(t, j, b'|') {
+            Op::DashMatch
+        } else if delim(t, j, b'^') {
+            Op::Prefix
+        } else if delim(t, j, b'$') {
+            Op::Suffix
+        } else if delim(t, j, b'*') {
+            Op::Substring
+        } else {
+            return None;
+        };
+        if !delim(t, add(j, 1), b'=') {
+            return None;
+        }
+        j = add(j, 2);
+        op
+    };
+    j = skip_ws(t, j, end);
+    if j >= end || j >= t.len() {
+        return None;
+    }
+    let value = match &t[j] {
+        Tok::Ident(v) | Tok::Str(v) => v.clone(),
+        _ => return None,
+    };
+    j = skip_ws(t, add(j, 1), end);
+    if j >= t.len() {
+        out.push(Simple::Attr(name, op, value, false));
+        return Some(j);
+    }
+    if j >= end {
+        return None;
+    }
+    let mut insensitive = false;
+    if let Tok::Ident(flag) = &t[j] {
+        let f = lower(flag.as_slice());
+        if f.as_slice() == b"i" {
+            insensitive = true;
+        // HTML's case-sensitive `type` (HTML §4.16.4): the user-agent sheet's `s`, which
+        // Chromium doesn't take from a page.
+        } else if f.as_slice() != b"-internal-s" {
+            return None;
+        }
+        j = skip_ws(t, add(j, 1), end);
+    }
+    if j >= t.len() {
+        out.push(Simple::Attr(name, op, value, insensitive));
+        return Some(j);
+    }
+    if j >= end {
+        return None;
+    }
+    if let Tok::CloseSquare = &t[j] {
+        out.push(Simple::Attr(name, op, value, insensitive));
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+/// Whether `name` (lowercase) is a pseudo-element Chromium knows, other than `::before` and
+/// `::after`. It keeps every `::-webkit-` one.
+fn pseudo_element(name: &[u8]) -> bool {
+    match name {
+        b"first-line" | b"first-letter" | b"marker" | b"placeholder" | b"selection" | b"backdrop"
+        | b"file-selector-button" | b"cue" | b"grammar-error" | b"spelling-error"
+        | b"target-text" | b"search-text" | b"details-content" | b"view-transition"
+        | b"scroll-marker" | b"scroll-marker-group" | b"picker-icon" | b"checkmark" | b"column" => true,
+        _ => webkit(name),
+    }
+}
+
+fn webkit(name: &[u8]) -> bool {
+    name.len() > 8 && &name[..8] == b"-webkit-"
+}
+
+/// Whether a `::-webkit-` pseudo-element is one Chromium has, for `@supports selector()`.
+fn webkit_known(name: &[u8]) -> bool {
+    if !webkit(name) || name.len() < 8 {
+        return true;
+    }
+    let n = &name[8..];
+    match n {
+        b"scrollbar" | b"scrollbar-thumb" | b"scrollbar-track" | b"scrollbar-track-piece"
+        | b"scrollbar-button" | b"scrollbar-corner" | b"resizer" | b"inner-spin-button"
+        | b"search-cancel-button" | b"input-placeholder" | b"file-upload-button"
+        | b"calendar-picker-indicator" | b"date-and-time-value" | b"color-swatch"
+        | b"color-swatch-wrapper" => true,
+        _ => {
+            n.starts_with(b"slider-") || n.starts_with(b"meter-") || n.starts_with(b"progress-")
+                || n.starts_with(b"datetime-edit") || n.starts_with(b"media-")
+        }
+    }
+}
+
+/// The pseudo-elements that are written as functions.
+fn pseudo_element_function(name: &[u8]) -> bool {
+    match name {
+        b"part" | b"slotted" | b"highlight" | b"cue" | b"picker" | b"scroll-button"
+        | b"view-transition-group" | b"view-transition-image-pair" | b"view-transition-old"
+        | b"view-transition-new" | b"view-transition-group-children" => true,
+        _ => false,
+    }
+}
+
+/// What a pseudo-class name (lowercase, without the colon) stands for: `Some(None)` for one that
+/// never matches, `None` for one this module does not know.
+fn pseudo_class(name: &[u8]) -> Option<Option<Pseudo>> {
+    match name {
+        b"first-child" => Some(Some(Pseudo::FirstChild)),
+        b"last-child" => Some(Some(Pseudo::LastChild)),
+        b"only-child" => Some(Some(Pseudo::OnlyChild)),
+        b"first-of-type" => Some(Some(Pseudo::FirstOfType)),
+        b"last-of-type" => Some(Some(Pseudo::LastOfType)),
+        b"only-of-type" => Some(Some(Pseudo::OnlyOfType)),
+        b"root" => Some(Some(Pseudo::Root)),
+        b"scope" => Some(Some(Pseudo::Scope)),
+        b"empty" => Some(Some(Pseudo::Empty)),
+        b"link" | b"any-link" | b"-webkit-any-link" => Some(Some(Pseudo::Link)),
+        b"enabled" => Some(Some(Pseudo::Enabled)),
+        b"disabled" => Some(Some(Pseudo::Disabled)),
+        b"hover" => Some(Some(Pseudo::Hover)),
+        b"active" => Some(Some(Pseudo::Active)),
+        b"focus" => Some(Some(Pseudo::Focus)),
+        b"focus-within" => Some(Some(Pseudo::FocusWithin)),
+        b"focus-visible" => Some(Some(Pseudo::FocusVisible)),
+        b"checked" => Some(Some(Pseudo::Checked)),
+        b"defined" => Some(Some(Pseudo::Defined)),
+        b"required" => Some(Some(Pseudo::Form(State::Required))),
+        b"optional" => Some(Some(Pseudo::Form(State::Optional))),
+        b"read-only" => Some(Some(Pseudo::Form(State::ReadOnly))),
+        b"read-write" => Some(Some(Pseudo::Form(State::ReadWrite))),
+        b"placeholder-shown" => Some(Some(Pseudo::Form(State::PlaceholderShown))),
+        b"indeterminate" => Some(Some(Pseudo::Form(State::Indeterminate))),
+        b"valid" => Some(Some(Pseudo::Form(State::Valid))),
+        b"invalid" => Some(Some(Pseudo::Form(State::Invalid))),
+        b"in-range" => Some(Some(Pseudo::Form(State::InRange))),
+        b"out-of-range" => Some(Some(Pseudo::Form(State::OutOfRange))),
+        b"default" => Some(Some(Pseudo::Form(State::Default))),
+        b"open" => Some(Some(Pseudo::Form(State::Open))),
+        b"visited" | b"target" | b"target-current" | b"autofill" | b"-webkit-autofill"
+        | b"user-valid" | b"user-invalid" | b"fullscreen"
+        | b"-webkit-full-screen" | b"-webkit-full-page-media" | b"modal" | b"popover-open"
+        | b"picture-in-picture" | b"playing" | b"paused" | b"muted" | b"seeking" | b"buffering"
+        | b"stalled" | b"volume-locked" | b"current" | b"past" | b"future" | b"interest-source"
+        | b"interest-target" | b"active-view-transition" | b"xr-overlay" | b"corner-present"
+        | b"horizontal" | b"vertical" | b"single-button" | b"double-button" | b"no-button"
+        | b"start" | b"end" | b"increment" | b"decrement" | b"window-inactive" => Some(None),
+        // A shadow tree's host: there are no shadow trees here.
+        b"host" => Some(None),
+        // The pseudo-elements that may be written with one colon.
+        b"first-line" | b"first-letter" => Some(None),
+        _ => None,
+    }
+}
+
+/// `::before` or `::after` (lowercase, without colons).
+fn generated_name(name: &[u8]) -> u8 {
+    if name == b"before" {
+        BEFORE
+    } else if name == b"after" {
+        AFTER
+    } else {
+        0
+    }
+}
+
+/// Parses an optional type or universal selector at `i`.
+fn type_selector(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
+    if i >= end || i >= t.len() {
+        return Some(i);
+    }
+    // A namespace prefix: `*|` for any namespace, `|` for none. (A named prefix needs an
+    // `@namespace` rule, which isn't supported.)
+    let mut k = i;
+    if delim(t, i, b'|') {
+        out.push(Simple::NoNamespace);
+        k = add(i, 1);
+    } else if delim(t, i, b'*') && delim(t, add(i, 1), b'|') {
+        k = add(i, 2);
+    }
+    if k >= end || k >= t.len() {
+        return if k > i { None } else { Some(i) };
+    }
+    let j = match &t[k] {
+        Tok::Ident(name) => {
+            out.push(Simple::Type(lower(name.as_slice())));
+            n.c = add(n.c, 1);
+            k + 1
+        }
+        Tok::Delim(b'*') => k + 1,
+        _ => {
+            if k > i {
+                return None;
+            }
+            k
+        }
+    };
+    if delim(t, j, b'|') {
+        return None;
+    }
+    Some(j)
+}
+
+/// Parses one simple selector (other than a type selector) at `i`, or none: then it returns `i`.
+fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
+    if i >= end || i >= t.len() {
+        return Some(i);
+    }
+    match &t[i] {
+        Tok::Hash(v, true) => {
+            out.push(Simple::Id(v.clone()));
+            n.a = add(n.a, 1);
+            Some(i + 1)
+        }
+        Tok::Hash(_, false) => None,
+        Tok::Delim(b'.') => {
+            let j = i + 1;
+            if j < end && j < t.len() {
+                if let Tok::Ident(c) = &t[j] {
+                    out.push(Simple::Class(c.clone()));
+                    n.b = add(n.b, 1);
+                    return Some(j + 1);
+                }
+            }
+            None
+        }
+        Tok::OpenSquare => {
+            n.b = add(n.b, 1);
+            attribute(t, i, end, out)
+        }
+        Tok::Colon => {
+            let j = i + 1;
+            if j >= end || j >= t.len() {
+                return None;
+            }
+            match &t[j] {
+                Tok::Colon => {
+                    // A pseudo-element.
+                    let k = j + 1;
+                    if k >= end || k >= t.len() {
+                        return None;
+                    }
+                    n.c = add(n.c, 1);
+                    match &t[k] {
+                        Tok::Ident(name) => {
+                            let low = lower(name.as_slice());
+                            let g = generated_name(low.as_slice());
+                            if g == 0 && !pseudo_element(low.as_slice()) {
+                                return None;
+                            }
+                            out.push(if g > 0 { Simple::Generated(g) } else { Simple::Never });
+                            Some(k + 1)
+                        }
+                        Tok::Function(name) => {
+                            let low = lower(name.as_slice());
+                            if !pseudo_element_function(low.as_slice()) {
+                                return None;
+                            }
+                            out.push(Simple::Never);
+                            Some(close_paren(t, k, end))
+                        }
+                        _ => None,
+                    }
+                }
+                Tok::Ident(name) if generated_name(lower(name.as_slice()).as_slice()) > 0 => {
+                    out.push(Simple::Generated(generated_name(lower(name.as_slice()).as_slice())));
+                    n.c = add(n.c, 1);
+                    Some(j + 1)
+                }
+                Tok::Function(name) => {
+                    let close = close_paren(t, j, end);
+                    let kind = match lower(name.as_slice()).as_slice() {
+                        b"host" | b"host-context" | b"state" | b"active-view-transition-type" => {
+                            // Only in a shadow tree, of which there are none here.
+                            out.push(Simple::Never);
+                            n.b = add(n.b, 1);
+                            return Some(close);
+                        }
+                        b"lang" => {
+                            // One language, an identifier, as in Chromium.
+                            let a = skip_ws(t, j + 1, close);
+                            let tag = match t.get(a) {
+                                Some(Tok::Ident(v)) => lower(v.as_slice()),
+                                _ => return None,
+                            };
+                            if skip_ws(t, add(a, 1), close.saturating_sub(1)) < close.saturating_sub(1) {
+                                return None;
+                            }
+                            out.push(Simple::Lang(tag));
+                            n.b = add(n.b, 1);
+                            return Some(close);
+                        }
+                        b"dir" => {
+                            let a = skip_ws(t, j + 1, close);
+                            let rtl = match t.get(a) {
+                                Some(Tok::Ident(v)) => {
+                                    let v = lower(v.as_slice());
+                                    if v.as_slice() == b"rtl" {
+                                        true
+                                    } else if v.as_slice() == b"ltr" {
+                                        false
+                                    } else {
+                                        out.push(Simple::Never);
+                                        n.b = add(n.b, 1);
+                                        return Some(close);
+                                    }
+                                }
+                                _ => return None,
+                            };
+                            out.push(Simple::Dir(rtl));
+                            n.b = add(n.b, 1);
+                            return Some(close);
+                        }
+                        b"nth-child" => 0,
+                        b"nth-last-child" => 1,
+                        b"nth-of-type" => 2,
+                        b"nth-last-of-type" => 3,
+                        _ => return None,
+                    };
+                    let last = if close > j + 1 { close - 1 } else { j + 1 };
+                    let (a, b) = an_b(t, j + 1, last)?;
+                    out.push(Simple::Pseudo(Pseudo::Nth(kind, a, b)));
+                    n.b = add(n.b, 1);
+                    Some(close)
+                }
+                Tok::Ident(name) => match pseudo_class(lower(name.as_slice()).as_slice()) {
+                    Some(Some(p)) => {
+                        out.push(Simple::Pseudo(p));
+                        n.b = add(n.b, 1);
+                        Some(j + 1)
+                    }
+                    Some(None) => {
+                        out.push(Simple::Never);
+                        n.b = add(n.b, 1);
+                        Some(j + 1)
+                    }
+                    None => None,
+                },
+                _ => None,
+            }
+        }
+        _ => Some(i),
+    }
+}
+
+/// The `A` and `B` of an `An+B` in `t[from..to]` (CSS Syntax §6): `odd`, `even`, or an
+/// integer, `n` with a factor, or both, from the tokens' text. Each is kept below 10^9.
+fn an_b(t: &[Tok], from: usize, to: usize) -> Option<(i64, i64)> {
+    let mut text: Vec<u8> = Vec::new();
+    for tok in t.iter().skip(from).take(to.saturating_sub(from)) {
+        match tok {
+            Tok::Whitespace => text.push(b' '),
+            Tok::Ident(x) => text.extend_from_slice(x.as_slice()),
+            Tok::Number(x) => text.extend_from_slice(x.as_slice()),
+            Tok::Dimension(x, u) => {
+                text.extend_from_slice(x.as_slice());
+                text.extend_from_slice(u.as_slice());
+            }
+            Tok::Delim(c) => text.push(*c),
+            _ => return None,
+        }
+    }
+    let text = lower(text.trim_ascii());
+    let s = text.as_slice();
+    if s == b"odd" {
+        return Some((2, 1));
+    }
+    if s == b"even" {
+        return Some((2, 0));
+    }
+    let mut at_n: Option<usize> = None;
+    let mut k: usize = 0;
+    for &c in s {
+        if c == b'n' && at_n.is_none() {
+            at_n = Some(k);
+        }
+        k = k.saturating_add(1);
+    }
+    match at_n {
+        Some(k) if k < s.len() => {
+            let a = match &s[..k] {
+                b"" | b"+" => 1,
+                b"-" => -1,
+                f => signed(f)?,
+            };
+            // Spaces may stand only around B's sign.
+            let rest = s[k + 1..].trim_ascii();
+            let b = match rest.first() {
+                None => 0,
+                Some(sign) if rest.len() > 1 && (*sign == b'+' || *sign == b'-') => {
+                    let v = count(rest[1..].trim_ascii())?;
+                    if *sign == b'-' { 0i64.saturating_sub(v) } else { v }
+                }
+                _ => return None,
+            };
+            Some((a, b))
+        }
+        _ => Some((0, signed(s)?)),
+    }
+}
+
+/// Where the `of` of an `An+B of S` is in `t[from..to]`, if it has one.
+fn of_at(t: &[Tok], from: usize, to: usize) -> Option<usize> {
+    let mut k = from;
+    for tok in t.iter().skip(from).take(to.saturating_sub(from)) {
+        if let Tok::Ident(x) = tok {
+            if eq_ignore_case(x.as_slice(), b"of") {
+                return Some(k);
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    None
+}
+
+/// An integer with or without a sign, below 10^9 in size.
+fn signed(s: &[u8]) -> Option<i64> {
+    match s.first() {
+        Some(b'+') if s.len() > 1 => count(&s[1..]),
+        Some(b'-') if s.len() > 1 => Some(0i64.saturating_sub(count(&s[1..])?)),
+        _ => count(s),
+    }
+}
+
+/// Digits, as a number below 10^9.
+fn count(digits: &[u8]) -> Option<i64> {
+    if digits.len() == 0 || digits.len() > 9 {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &c in digits {
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
+    }
+    Some(v)
+}
+
+/// An argument to read: `t[from..to]`, and how.
+#[derive(Clone, Copy, Drop)]
+struct Job {
+    from: usize,
+    to: usize,
+    how: How,
+}
+
+/// How a selector list is read.
+#[derive(Clone, Copy, Drop)]
+struct How {
+    /// Inside a pseudo-class: pseudo-elements are invalid.
+    nested: bool,
+    /// The list of an `An+B of S` that isn't inside another pseudo-class: Chromium takes
+    /// pseudo-elements there, and they match nothing.
+    of: bool,
+    /// `:has()`'s argument, whose selectors may start with a combinator.
+    relative: bool,
+    /// Inside a `:has()`, in which another is invalid.
+    in_has: bool,
+    /// An invalid alternative is left out.
+    forgiving: bool,
+    /// The most specific alternative counts (not for `:where()`).
+    weighs: bool,
+    /// `:-webkit-any()`'s, which takes only compounds.
+    compounds: bool,
+}
+
+/// The function name (lowercase) of a functional pseudo-class at `i`.
+fn function_at(t: &[Tok], i: usize) -> Option<Vec<u8>> {
+    match (t.get(i), t.get(add(i, 1))) {
+        (Some(Tok::Colon), Some(Tok::Function(name))) => Some(lower(name.as_slice())),
+        _ => None,
+    }
+}
+
+/// Where the argument of the function token at `open` ends, and the position after its `)`: a
+/// `)` missing at the end is taken as there.
+fn argument(t: &[Tok], open: usize, end: usize) -> (usize, usize) {
+    let end = end.min(t.len());
+    let mut depth: usize = 0;
+    for k in add(open, 1)..end {
+        match t.get(k) {
+            Some(Tok::Function(_)) | Some(Tok::OpenParen) => depth = add(depth, 1),
+            Some(Tok::CloseParen) => {
+                if depth == 0 {
+                    return (k, add(k, 1));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    (end, end)
+}
+
+/// `t[from..to]` split at the commas outside parentheses, as spans.
+fn split(t: &[Tok], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let end = to.min(t.len());
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut start = from;
+    let mut depth: usize = 0;
+    for k in from..end {
+        match t.get(k) {
+            Some(Tok::Function(_)) | Some(Tok::OpenParen) => depth = add(depth, 1),
+            Some(Tok::CloseParen) => depth = depth.saturating_sub(1),
+            Some(Tok::Comma) if depth == 0 => {
+                out.push((start, k));
+                start = add(k, 1);
+            }
+            _ => {}
+        }
+    }
+    out.push((start, end));
+    out
+}
+
+/// What pseudo-element is at `i`: 0 none; 1 one of a kind that takes no pseudo-class after it
+/// but a forgiving one; 2 another; 3 an unknown `::-webkit-` one.
+fn pseudo_element_at(t: &[Tok], i: usize) -> u8 {
+    let Some(Tok::Colon) = t.get(i) else {
+        return 0
+    };
+    match t.get(add(i, 1)) {
+        Some(Tok::Ident(name)) => {
+            let low = lower(name.as_slice());
+            match low.as_slice() {
+                b"before" | b"after" | b"first-line" | b"first-letter" => 1,
+                _ => 0,
+            }
+        }
+        Some(Tok::Colon) => match t.get(add(i, 2)) {
+            Some(Tok::Ident(name)) => {
+                let low = lower(name.as_slice());
+                if !webkit(low.as_slice()) {
+                    1
+                } else if webkit_known(low.as_slice()) {
+                    2
+                } else {
+                    3
+                }
+            }
+            _ => 2,
+        },
+        _ => 0,
+    }
+}
+
+/// Whether the pseudo-element at `i` is `::marker`, which `::before` and `::after` have too.
+fn marker_at(t: &[Tok], i: usize) -> bool {
+    match t.get(add(i, 2)) {
+        Some(Tok::Ident(name)) => eq_ignore_case(name.as_slice(), b"marker"),
+        _ => false,
+    }
+}
+
+/// The compound selector at `i`, where it ends, and whether it has a pseudo-element (then no
+/// combinator may follow). Its nested lists go on `jobs`.
+fn compound(t: &[Tok], i: usize, end: usize, how: How, jobs: &mut Vec<Job>, n: &mut Counts, unknown: &mut bool) -> Option<(Compound, usize, bool)> {
+    let end = end.min(t.len());
+    let mut simples = Vec::new();
+    let mut lists: Vec<(Use, usize)> = Vec::new();
+    let mut j = type_selector(t, i, end, &mut simples, n)?;
+    // The pseudo-element it has so far, as `pseudo_element_at` says.
+    let mut element: u8 = 0;
+    for _ in 0..end {
+        if j >= end {
+            break;
+        }
+        if delim(t, j, b'&') {
+            // Outside a nested rule, the scoping root (CSS Nesting 1 §3.2).
+            simples.push(Simple::Pseudo(Pseudo::Scope));
+            j = add(j, 1);
+            continue;
+        }
+        let kind = pseudo_element_at(t, j);
+        if kind > 0 {
+            if (how.nested && !how.of) || (element == 1 && !marker_at(t, j)) {
+                return None;
+            }
+            if kind == 3 {
+                *unknown = true;
+            }
+            element = kind;
+        }
+        let name = if kind > 0 { None } else { function_at(t, j) };
+        if element > 0 && kind == 0 {
+            match t.get(j) {
+                Some(Tok::Colon) => {
+                    // Only `:is()` and `:where()`, which forgive what they hold, may follow the
+                    // plain ones; they match nothing there.
+                    let forgives = match &name {
+                        Some(f) => f.as_slice() == b"is" || f.as_slice() == b"where",
+                        None => false,
+                    };
+                    if forgives {
+                        *unknown = true;
+                        simples.push(Simple::Never);
+                        let (_, close) = argument(t, add(j, 1), end);
+                        j = close;
+                        continue;
+                    }
+                    if element == 1 {
+                        return None;
+                    }
+                }
+                Some(Tok::Hash(_, _)) | Some(Tok::OpenSquare) | Some(Tok::Delim(b'.')) => return None,
+                _ => {}
+            }
+        }
+        if let Some(f) = name {
+            let open = add(j, 1);
+            let (last, close) = argument(t, open, end);
+            let from = add(open, 1);
+            let inner = How { nested: true, of: false, relative: false, in_has: how.in_has, forgiving: false, weighs: true, compounds: false };
+            let read = match f.as_slice() {
+                b"is" => Some((Use::Is, from, How { forgiving: true, ..inner })),
+                b"where" => Some((Use::Is, from, How { forgiving: true, weighs: false, ..inner })),
+                b"-webkit-any" => Some((Use::Is, from, How { compounds: true, ..inner })),
+                b"not" => Some((Use::Not, from, inner)),
+                b"has" => {
+                    if how.in_has {
+                        return None;
+                    }
+                    Some((Use::Has, from, How { relative: true, in_has: true, ..inner }))
+                }
+                b"nth-child" | b"nth-last-child" => match of_at(t, from, last) {
+                    Some(o) => {
+                        let (a, b) = an_b(t, from, o)?;
+                        n.b = add(n.b, 1);
+                        Some((Use::Nth(a, b, f.as_slice() == b"nth-last-child"), add(o, 1), How { of: !how.nested, ..inner }))
+                    }
+                    None => None,
+                },
+                // The other functions are simple selectors.
+                _ => None,
+            };
+            if let Some((kind, from, inner)) = read {
+                lists.push((kind, jobs.len()));
+                jobs.push(Job { from, to: last, how: inner });
+                j = close;
+                continue;
+            }
+        }
+        let k = simple(t, j, end, &mut simples, n)?;
+        if k <= j {
+            break;
+        }
+        j = k;
+    }
+    if how.of && element > 0 {
+        simples.push(Simple::Never);
+    }
+    Some((Compound { simples, lists }, j, element > 0))
+}
+
+fn combinator(t: &[Tok], i: usize) -> Option<Comb> {
+    if delim(t, i, b'>') {
+        Some(Comb::Child)
+    } else if delim(t, i, b'+') {
+        Some(Comb::Next)
+    } else if delim(t, i, b'~') {
+        Some(Comb::Subsequent)
+    } else {
+        None
+    }
+}
+
+/// The complex selector `t[from..to]` is, its nested lists put on `jobs` and its own simple
+/// selectors' specificity added to `n`; None if it isn't one.
+fn sequence(t: &[Tok], from: usize, to: usize, how: How, jobs: &mut Vec<Job>, n: &mut Counts, unknown: &mut bool) -> Option<Complex> {
+    let end = to.min(t.len());
+    let mut i = skip_ws(t, from, end);
+    let mut lead = Comb::Descendant;
+    if how.relative {
+        if let Some(c) = combinator(t, i) {
+            lead = c;
+            i = skip_ws(t, add(i, 1), end);
+        }
+    }
+    let mut parts: Vec<Compound> = Vec::new();
+    let mut combs: Vec<Comb> = Vec::new();
+    for _ in 0..end {
+        if i >= end {
+            return None;
+        }
+        let (c, j, over) = compound(t, i, end, how, jobs, n, unknown)?;
+        if j <= i {
+            return None;
+        }
+        parts.push(c);
+        let k = skip_ws(t, j, end);
+        if k >= end {
+            return Some(Complex { lead, parts, combs });
+        }
+        if over || how.compounds {
+            return None;
+        }
+        let comb = match combinator(t, k) {
+            Some(c) => c,
+            None => {
+                if k == j {
+                    return None;
+                }
+                Comb::Descendant
+            }
+        };
+        combs.push(comb);
+        i = if comb == Comb::Descendant { k } else { skip_ws(t, add(k, 1), end) };
+    }
+    None
+}
+
+/// The alternatives of a list as read, each with its own simple selectors' specificity, and
+/// whether one was invalid.
+#[derive(Drop)]
+struct Draft {
+    alts: Vec<(Complex, usize)>,
+    broken: bool,
+}
+
+/// Puts the settled `lists` into complex selector `c`: a list of one compound is merged into
+/// the compound it is in, and `:not(:is())` and `:not(:not())` lose a level. Its specificity,
+/// `own` with the lists' (`weights`); None if one of them is invalid.
+fn settle(c: &mut Complex, own: usize, lists: &[List], weights: &[Option<usize>]) -> Option<usize> {
+    let mut n = Counts { a: 0, b: 0, c: 0 };
+    add_packed(&mut n, own);
+    for part in c.parts.iter_mut() {
+        if part.lists.len() == 0 {
+            continue;
+        }
+        let mut kept: Vec<(Use, usize)> = Vec::new();
+        let mut more: Vec<Simple> = Vec::new();
+        for &(u, r) in part.lists.as_slice() {
+            let Some(Some(w)) = weights.get(r) else {
+                return None
+            };
+            add_packed(&mut n, *w);
+            let mut merged = false;
+            if let Some(one) = single(lists, r) {
+                if u == Use::Is {
+                    for s in one.simples.as_slice() {
+                        more.push(s.clone());
+                    }
+                    for &l in one.lists.as_slice() {
+                        kept.push(l);
+                    }
+                    merged = true;
+                } else if u == Use::Not && one.simples.len() == 0 && one.lists.len() == 1 {
+                    if let Some(&(inner, q)) = one.lists.first() {
+                        if inner == Use::Is {
+                            kept.push((Use::Not, q));
+                            merged = true;
+                        } else if inner == Use::Not {
+                            kept.push((Use::Is, q));
+                            merged = true;
+                        }
+                    }
+                }
+            }
+            if !merged {
+                kept.push((u, r));
+            }
+        }
+        part.simples.extend(more);
+        part.lists = kept;
+    }
+    Some(pack(n))
+}
+
+/// The compound that is all of list `r`, if one is.
+fn single(lists: &[List], r: usize) -> Option<&Compound> {
+    let l = lists.get(r)?;
+    if l.alts.len() != 1 {
+        return None;
+    }
+    let alt = l.alts.first()?;
+    if alt.parts.len() != 1 {
+        return None;
+    }
+    alt.parts.first()
+}
+
+/// The complex selector in `t[from..to]`.
+fn complex(t: &[Tok], from: usize, to: usize) -> Option<Selector> {
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut n = Counts { a: 0, b: 0, c: 0 };
+    let top = How { nested: false, of: false, relative: false, in_has: false, forgiving: false, weighs: true, compounds: false };
+    let mut forgiven = false;
+    let mut whole = sequence(t, from, to, top, &mut jobs, &mut n, &mut forgiven)?;
+    // A `::before` or `::after` at the very end picks out the pseudo-element.
+    let mut pseudo: u8 = 0;
+    if let Some(last) = whole.parts.last_mut() {
+        if let Some(Simple::Generated(g)) = last.simples.last() {
+            pseudo = *g;
+        }
+        if pseudo > 0 {
+            last.simples.pop();
+        }
+    }
+    let mut specificity = pack(n);
+    if jobs.len() == 0 {
+        return Some(Selector { whole, lists: Vec::new(), deep: false, forgiven, specificity, pseudo });
+    }
+    // Each job is a function token of `t`'s.
+    let mut drafts: Vec<Draft> = Vec::new();
+    for k in 0..t.len() {
+        let Some(&job) = jobs.get(k) else {
+            break
+        };
+        let mut alts: Vec<(Complex, usize)> = Vec::new();
+        let mut broken = false;
+        for &(a, b) in split(t, job.from, job.to).as_slice() {
+            let mut m = Counts { a: 0, b: 0, c: 0 };
+            match sequence(t, a, b, job.how, &mut jobs, &mut m, &mut forgiven) {
+                Some(c) => alts.push((c, pack(m))),
+                None => broken = true,
+            }
+        }
+        drafts.push(Draft { alts, broken });
+    }
+    let mut lists: Vec<List> = Vec::new();
+    let mut weights: Vec<Option<usize>> = Vec::new();
+    for _ in 0..jobs.len() {
+        lists.push(List { alts: Vec::new(), plain: true, relative: false });
+        weights.push(None);
+    }
+    for _ in 0..jobs.len() {
+        let Some(draft) = drafts.pop() else {
+            break
+        };
+        let k = drafts.len();
+        let Some(&job) = jobs.get(k) else {
+            break
+        };
+        let Draft { alts: read, broken } = draft;
+        let mut left_out = broken;
+        let mut plain = true;
+        let mut best: usize = 0;
+        let mut alts: Vec<Complex> = Vec::new();
+        for (c, own) in read {
+            let mut c = c;
+            match settle(&mut c, own, lists.as_slice(), weights.as_slice()) {
+                Some(w) => {
+                    best = best.max(w);
+                    plain = plain && bare(&c);
+                    alts.push(c);
+                }
+                None => left_out = true,
+            }
+        }
+        if left_out && job.how.forgiving {
+            forgiven = true;
+        }
+        if !left_out || job.how.forgiving {
+            if let Some(w) = weights.get_mut(k) {
+                *w = Some(if job.how.weighs { best } else { 0 });
+            }
+        }
+        if let Some(l) = lists.get_mut(k) {
+            *l = List { alts, plain, relative: job.how.relative };
+        }
+    }
+    specificity = settle(&mut whole, specificity, lists.as_slice(), weights.as_slice())?;
+    let mut deep = false;
+    for part in whole.parts.as_slice() {
+        for &(u, r) in part.lists.as_slice() {
+            deep = deep || !light(lists.as_slice(), u, r);
+        }
+    }
+    Some(Selector { whole, lists, deep, forgiven, specificity, pseudo })
+}
+
+/// Whether `c` is one compound of simple selectors.
+fn bare(c: &Complex) -> bool {
+    match c.parts.first() {
+        Some(p) => c.parts.len() == 1 && p.lists.len() == 0,
+        None => false,
+    }
+}
+
+/// Whether list `r`, the argument of `u`, is checked on an element by its simple selectors
+/// alone.
+pub fn light(lists: &[List], u: Use, r: usize) -> bool {
+    match lists.get(r) {
+        Some(l) => l.plain && (u == Use::Is || u == Use::Not),
+        None => true,
+    }
+}
+
+/// Parses a selector list, such as a style rule's prelude. Any invalid selector in it makes the
+/// whole list invalid.
+pub fn parse_list(t: &[Tok]) -> Option<Vec<Selector>> {
+    let mut out = Vec::new();
+    for &(a, b) in split(t, 0, t.len()).as_slice() {
+        out.push(complex(t, a, b)?);
+    }
+    Some(out)
+}
+
+/// Parses a selector list from text.
+pub fn parse_text(text: &[u8]) -> Option<Vec<Selector>> {
+    parse_list(crate::syntax::tokenize(text).as_slice())
+}

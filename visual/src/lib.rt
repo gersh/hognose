@@ -23,6 +23,7 @@ pub mod decor;
 pub mod flow;
 pub mod grid;
 pub mod grid_template;
+pub mod legacy_box;
 pub mod logical;
 pub mod mix;
 pub mod origin;
@@ -65,7 +66,7 @@ pub mod values;
 use css::media::Screen;
 use css::parse::{Decl, lower, style_attribute, stylesheet_on, stylesheet_queried};
 use css::vars::{self, Vars, has_var, is_custom, substitute};
-use css::selector::{Tree, parse_list, select, tree};
+use css::selector::{Tree, matched, parse_list, tree};
 use css::syntax::{Tok, tokenize};
 use html::{Dom, Quirks, Tag};
 pub use decor::Decor;
@@ -321,7 +322,9 @@ const OWN_SCALE_X: usize = 138;
 const OWN_SCALE_Y: usize = 139;
 /// `grid-auto-flow`: `Key(1)` for `column`, plus 2 for `dense`.
 const GRID_FLOW: usize = 140;
-pub const PROPS: usize = 141;
+/// `-webkit-box-pack` and the others (`legacy_box.rt`).
+const LEGACY_BOX: usize = 141;
+pub const PROPS: usize = 146;
 
 pub const INDENT_HANGING: u8 = 1;
 pub const INDENT_EACH_LINE: u8 = 2;
@@ -366,7 +369,8 @@ pub fn families_apart() -> bool
         && SCROLLBAR_GUTTER < OWN_SCALE_X
         && OWN_SCALE_X < OWN_SCALE_Y
         && OWN_SCALE_Y < GRID_FLOW
-        && GRID_FLOW < PROPS
+        && GRID_FLOW < LEGACY_BOX
+        && LEGACY_BOX + legacy_box::COUNT <= PROPS
 }
 
 
@@ -535,6 +539,9 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
     }
     if p == ALIGN_CONTENT {
         return place::align_content(v);
+    }
+    if p >= LEGACY_BOX {
+        return legacy_box::longhand(p - LEGACY_BOX, w, v);
     }
     if p == BOX_ORIENT {
         return match w {
@@ -966,6 +973,9 @@ fn index(name: &[u8]) -> Option<usize> {
         b"align-content" => ALIGN_CONTENT,
         b"vertical-align" => VERTICAL_ALIGN,
         _ => {
+            if let Some(p) = legacy_box::index(name) {
+                return Some(LEGACY_BOX.saturating_add(p));
+            }
             return match flow::index(name) {
                 Some(p) => Some(FLOW.saturating_add(p)),
                 None => Some(GRID.saturating_add(grid::index(name)?)),
@@ -1524,11 +1534,10 @@ fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: 
             continue;
         }
         for sel in selectors.as_slice() {
-            let marked = select(dom, t, sel);
-            for &e in t.order.as_slice() {
+            for &e in matched(dom, t, sel).as_slice() {
                 let held = rule.queries.len() == 0 || container::holds(dom, sizes, rule.queries.as_slice(), e);
                 let reaches = ua || outside || !css::cascade::in_shadow(dom, e);
-                if e < marked.len() && marked[e] && held && reaches {
+                if held && reaches {
                     for &(p, s, important, sided) in sets.as_slice() {
                         c.offer_sided(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s }, sided);
                     }
@@ -1957,8 +1966,8 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             v.flow.mark = n.saturating_add(1);
         }
     }
-    // A vertical `-webkit-box` is laid out as a block that holds its floats, as Chromium does:
-    // with a line clamp, showing that many lines (and computing to `flow-root`).
+    // A vertical `-webkit-box` with a line clamp is laid out as a block that holds its floats
+    // and shows that many lines, as Chromium does (computing to `flow-root`).
     let vertical = match (source(spec(BOX_ORIENT), BOX_ORIENT), spec(BOX_ORIENT)) {
         (From::Own, Spec::Key(k)) => k == 1,
         _ => false,
@@ -1967,7 +1976,19 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         (From::Own, Spec::Number(x)) => x.max(0),
         _ => 0,
     };
-    if v.flow.webkit_box && vertical {
+    let legacy = v.flow.webkit_box;
+    let item = parent.flow.webkit_box;
+    if legacy || item {
+        let mut own: Vec<Spec> = Vec::new();
+        for k in 0..legacy_box::COUNT {
+            own.push(match source(spec(LEGACY_BOX + k), LEGACY_BOX + k) {
+                From::Own => spec(LEGACY_BOX + k),
+                _ => Spec::Initial,
+            });
+        }
+        legacy_box::resolve(&mut v, own.as_slice(), vertical, item);
+    }
+    if legacy && vertical && lines > 0 {
         v.flow.flex = false;
         v.flow.flow_root = true;
         v.line_clamp = lines;

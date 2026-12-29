@@ -1,49 +1,78 @@
-//! `@supports` conditions (CSS Conditional 3 §6): `not`, `and`, `or`, parentheses, a
-//! declaration `(property: value)`, and `selector(...)`. A
-//! selector is supported if this crate's selector parser reads it. Any other function, or
-//! anything that doesn't parse, is false, as unknown conditions are in browsers.
+//! `@supports` conditions (CSS Conditional 3 §6, 4 and 5): `not`, `and`, `or`, parentheses, a
+//! declaration `(property: value)`, `selector(...)`, `font-tech(...)`, `font-format(...)` and
+//! `at-rule(...)`. Anything else in parentheses, or an unknown function, is false but may be
+//! negated; a condition that doesn't parse is false.
 //!
-//! A declaration is supported if its property is one Hognose reads (`property`) and its value
-//! uses no function Hognose doesn't evaluate. Masks are read (to skip the background they cut
-//! out) but not drawn, so they count as unsupported.
+//! Sites choose between two designs with it, so it answers as Chromium does, and the block it
+//! picks is the one a reader sees there. A declaration is supported if Chromium has the property
+//! and the value is made of components it takes (`supports_names.rt`); how many there are, their
+//! order and what is inside a function aren't checked. A `selector()` must be one that parses,
+//! with nothing dropped from a forgiving list.
 //!
 //! The tokens are flat, so the evaluator keeps a stack of open parentheses instead of
 //! recursing.
 
 use crate::syntax::Tok;
 use crate::parse::lower;
-use crate::selector::parse_list;
+use crate::selector::{has_word, parse_list};
+use crate::supports_names::{COLORS, grammar};
 
 /// The deepest nesting of parentheses read.
 const MAX_DEPTH: usize = 32;
 
 /// An open parenthesis (or the whole condition): its value so far, the operator waiting for
-/// the next operand (0 none, 1 `and`, 2 `or`), the first operator used (a list can't mix them
-/// without parentheses), and whether the next operand is negated.
+/// the next operand (0 none, 1 `and`, 2 `or`), the operator the list is of (3 after a `not`,
+/// which takes one operand and no more), whether the next operand is negated, and whether what
+/// is inside doesn't parse.
 #[derive(Clone, Copy, Drop)]
 struct Frame {
     value: Option<bool>,
     op: u8,
     first: u8,
     not: bool,
+    broken: bool,
 }
 
 fn open() -> Frame {
-    Frame { value: None, op: 0, first: 0, not: false }
+    Frame { value: None, op: 0, first: 0, not: false, broken: false }
 }
 
-/// Operand `v` read into frame `f`; false if it can't go there.
-fn operand(f: &mut Frame, v: bool) -> bool {
+/// Operand `v` read into frame `f`.
+fn operand(f: &mut Frame, v: bool) {
     let v = if f.not { !v } else { v };
     f.not = false;
     f.value = match (f.value, f.op) {
         (None, 0) => Some(v),
         (Some(a), 1) => Some(a && v),
         (Some(a), 2) => Some(a || v),
-        _ => return false,
+        _ => {
+            f.broken = true;
+            f.value
+        }
     };
     f.op = 0;
-    true
+}
+
+/// The value of a frame that has ended.
+fn ended(f: Frame) -> bool {
+    !f.broken && f.op == 0 && !f.not && f.value.unwrap_or(false)
+}
+
+/// Whether what starts after the `(` at position `k` can be a condition: another `(`, a function
+/// or `not`.
+fn condition_at(toks: &[Tok], k: usize) -> bool {
+    for (j, t) in toks.iter().enumerate() {
+        if j <= k {
+            continue;
+        }
+        return match t {
+            Tok::Whitespace => continue,
+            Tok::OpenParen | Tok::Function(_) => true,
+            Tok::Ident(w) => lower(w.as_slice()).as_slice() == b"not",
+            _ => false,
+        };
+    }
+    false
 }
 
 /// Whether the tokens after position `k` start a declaration: an identifier, then a colon.
@@ -68,6 +97,9 @@ fn declaration_at(toks: &[Tok], k: usize) -> bool {
 enum Kind {
     Declaration,
     Selector,
+    FontTech,
+    FontFormat,
+    AtRule,
     Other,
 }
 
@@ -107,7 +139,7 @@ fn split(toks: &[Tok]) -> Option<(Vec<u8>, Vec<Tok>)> {
             }
         }
     }
-    let a = first?;
+    let a = first.unwrap_or(value.len());
     let mut out: Vec<Tok> = Vec::new();
     for (k, t) in value.iter().enumerate() {
         if k >= a && k <= last {
@@ -136,182 +168,343 @@ pub fn holds(toks: &[Tok]) -> bool {
                 continue;
             }
             capture = None;
-            let v = match kind {
-                Kind::Declaration => match split(buffer.as_slice()) {
-                    Some((n, v)) => v.len() > 0 && declaration(n.as_slice(), v.as_slice()),
-                    None => false,
-                },
-                Kind::Selector => parse_list(buffer.as_slice()).is_some(),
-                Kind::Other => false,
-            };
+            let v = met(kind, buffer.as_slice());
             buffer = Vec::new();
-            let n = stack.len();
-            if n == 0 {
-                return false;
-            }
-            let Some(f) = stack.get_mut(n - 1) else {
-                return false;
-            };
-            if !operand(f, v) {
-                return false;
+            if let Some(f) = stack.last_mut() {
+                operand(f, v);
             }
             continue;
         }
+        let Some(f) = stack.last_mut() else {
+            return false;
+        };
         match t {
             Tok::Whitespace => {}
-            Tok::Ident(w) => {
-                let n = stack.len();
-                if n == 0 {
-                    return false;
-                }
-                let Some(f) = stack.get_mut(n - 1) else {
-                    return false;
-                };
-                match lower(w.as_slice()).as_slice() {
-                    b"not" => {
-                        if f.value.is_some() && f.op == 0 {
-                            return false;
-                        }
-                        f.not = !f.not;
+            Tok::Ident(w) => match lower(w.as_slice()).as_slice() {
+                b"not" => {
+                    if f.value.is_some() || f.not {
+                        f.broken = true;
                     }
-                    b"and" | b"or" => {
-                        if f.value.is_none() || f.op != 0 {
-                            return false;
-                        }
-                        let op = if lower(w.as_slice()).as_slice() == b"and" { 1 } else { 2 };
-                        if f.first != 0 && f.first != op {
-                            return false;
-                        }
-                        f.first = op;
-                        f.op = op;
-                    }
-                    _ => return false,
+                    f.not = true;
+                    f.first = 3;
                 }
-            }
+                b"and" => operator(f, 1),
+                b"or" => operator(f, 2),
+                _ => f.broken = true,
+            },
             Tok::Function(name) => {
-                let kind = if lower(name.as_slice()).as_slice() == b"selector" { Kind::Selector } else { Kind::Other };
+                let kind = match lower(name.as_slice()).as_slice() {
+                    b"selector" => Kind::Selector,
+                    b"font-tech" => Kind::FontTech,
+                    b"font-format" => Kind::FontFormat,
+                    b"at-rule" => Kind::AtRule,
+                    b"not" | b"and" | b"or" => {
+                        f.broken = true;
+                        Kind::Other
+                    }
+                    _ => Kind::Other,
+                };
                 capture = Some((kind, 1));
             }
             Tok::OpenParen => {
                 if declaration_at(toks, k) {
                     capture = Some((Kind::Declaration, 1));
+                } else if !condition_at(toks, k) {
+                    capture = Some((Kind::Other, 1));
+                } else if stack.len() >= MAX_DEPTH {
+                    return false;
                 } else {
-                    if stack.len() >= MAX_DEPTH {
-                        return false;
-                    }
                     stack.push(open());
                 }
             }
             Tok::CloseParen => {
-                let Some(f) = stack.pop() else {
+                let v = match stack.pop() {
+                    Some(inner) => ended(inner),
+                    None => return false,
+                };
+                let Some(top) = stack.last_mut() else {
                     return false;
                 };
-                let (Some(v), 0, false) = (f.value, f.op, f.not) else {
-                    return false;
-                };
-                let n = stack.len();
-                if n == 0 {
-                    return false;
-                }
-                let Some(top) = stack.get_mut(n - 1) else {
-                    return false;
-                };
-                if !operand(top, v) {
-                    return false;
-                }
+                operand(top, v);
             }
-            _ => return false,
+            _ => f.broken = true,
         }
     }
     if capture.is_some() || stack.len() != 1 {
         return false;
     }
-    match stack.get(0) {
-        Some(f) => f.op == 0 && !f.not && f.value.unwrap_or(false),
+    match stack.pop() {
+        Some(f) => ended(f),
         None => false,
     }
 }
 
-/// Whether Hognose reads property `name` (lowercase) at all.
-fn property(name: &[u8]) -> bool {
+/// `and` (1) or `or` (2) read into frame `f`: a list is of one of them.
+fn operator(f: &mut Frame, op: u8) {
+    if f.value.is_none() || f.op != 0 || (f.first != 0 && f.first != op) {
+        f.broken = true;
+    }
+    f.first = op;
+    f.op = op;
+}
+
+/// Whether what a `(...)` or function of kind `kind` holds, `toks`, is supported.
+fn met(kind: Kind, toks: &[Tok]) -> bool {
+    match kind {
+        Kind::Declaration => match split(toks) {
+            Some((n, v)) => declaration(n.as_slice(), v.as_slice()),
+            None => false,
+        },
+        // One selector, not a list of them.
+        Kind::Selector => match parse_list(toks) {
+            Some(list) => list.len() == 1 && !list.iter().any(|s| s.forgiven),
+            None => false,
+        },
+        Kind::FontTech => match only(toks) {
+            Some(Tok::Ident(w)) => match lower(w.as_slice()).as_slice() {
+                b"color-colrv0" | b"color-colrv1" | b"color-sbix" | b"color-cbdt"
+                | b"features-opentype" | b"features-aat" | b"variations" | b"palettes" => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        Kind::FontFormat => match only(toks) {
+            Some(Tok::Ident(w)) => match lower(w.as_slice()).as_slice() {
+                b"woff" | b"woff2" | b"opentype" | b"truetype" | b"collection" => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        Kind::AtRule => match only(toks) {
+            Some(Tok::AtKeyword(w)) => match lower(w.as_slice()).as_slice() {
+                b"media" | b"container" | b"supports" | b"layer" | b"property" | b"import"
+                | b"font-face" | b"keyframes" | b"-webkit-keyframes" | b"page" | b"scope"
+                | b"starting-style" | b"namespace" | b"counter-style" | b"font-feature-values"
+                | b"font-palette-values" | b"view-transition" | b"position-try" | b"function" => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        Kind::Other => false,
+    }
+}
+
+/// The one token of `toks` that isn't whitespace.
+fn only(toks: &[Tok]) -> Option<&Tok> {
+    let mut found: Option<&Tok> = None;
+    for t in toks {
+        match t {
+            Tok::Whitespace => {}
+            _ => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(t);
+            }
+        }
+    }
+    found
+}
+
+/// The kinds (`supports_names`) of what function `name` (lowercase) gives.
+fn function(name: &[u8]) -> &'static [u8] {
     match name {
-        b"color" | b"background" | b"background-color" | b"font" | b"font-size" | b"font-family"
-        | b"font-weight" | b"font-style" | b"line-height" | b"margin" | b"margin-top"
-        | b"margin-right" | b"margin-bottom" | b"margin-left" | b"padding" | b"padding-top"
-        | b"padding-right" | b"padding-bottom" | b"padding-left" | b"border" | b"border-top"
-        | b"border-right" | b"border-bottom" | b"border-left" | b"border-width"
-        | b"border-style" | b"border-color" | b"border-top-width" | b"border-right-width"
-        | b"border-bottom-width" | b"border-left-width" | b"border-top-style"
-        | b"border-right-style" | b"border-bottom-style" | b"border-left-style"
-        | b"border-top-color" | b"border-right-color" | b"border-bottom-color"
-        | b"border-left-color" | b"width" | b"height" | b"min-width" | b"min-height"
-        | b"max-width" | b"max-height" | b"box-sizing" | b"border-spacing" | b"vertical-align"
-        | b"display" | b"float" | b"clear" | b"flex" | b"flex-flow" | b"flex-direction"
-        | b"flex-wrap" | b"flex-grow" | b"flex-shrink" | b"flex-basis" | b"justify-content"
-        | b"align-items" | b"align-self" | b"gap" | b"grid-gap" | b"column-gap" | b"row-gap"
-        | b"grid-column-gap" | b"grid-row-gap" | b"overflow" | b"overflow-x" | b"overflow-y"
-        | b"position" | b"inset" | b"top" | b"right" | b"bottom" | b"left" | b"z-index"
-        | b"object-fit" | b"visibility" | b"opacity" | b"transform" | b"translate" | b"grid"
-        | b"grid-template" | b"grid-template-columns" | b"grid-template-rows"
-        | b"grid-template-areas" | b"grid-auto-columns" | b"grid-auto-rows" | b"grid-area"
-        | b"grid-row" | b"grid-column" | b"grid-row-start" | b"grid-column-start"
-        | b"grid-row-end" | b"grid-column-end" | b"justify-items" | b"justify-self"
-        | b"text-align" | b"text-decoration" | b"text-decoration-line" | b"text-transform"
-        | b"white-space" | b"list-style" | b"list-style-type" => true,
-        // Logical properties, read as their physical ones (left to right, top to bottom).
-        b"margin-block-start" | b"margin-block-end" | b"margin-inline-start" | b"margin-inline-end"
-        | b"padding-block-start" | b"padding-block-end" | b"padding-inline-start"
-        | b"padding-inline-end" | b"inset-block-start" | b"inset-block-end"
-        | b"inset-inline-start" | b"inset-inline-end" | b"border-block-start"
-        | b"border-block-end" | b"border-inline-start" | b"border-inline-end" | b"block-size"
-        | b"inline-size" | b"min-block-size" | b"min-inline-size" | b"max-block-size"
-        | b"max-inline-size" | b"margin-block" | b"margin-inline" | b"padding-block"
-        | b"padding-inline" | b"inset-block" | b"inset-inline" | b"border-block"
-        | b"border-inline" => true,
-        b"aspect-ratio" | b"letter-spacing" | b"word-spacing" | b"text-indent" | b"order"
-        | b"align-content" | b"place-items" | b"place-content" | b"place-self"
-        | b"text-overflow" | b"text-shadow" | b"box-shadow" | b"border-radius" => true,
+        b"calc" | b"-webkit-calc" | b"min" | b"max" | b"clamp" | b"round" | b"mod" | b"rem"
+        | b"hypot" | b"abs" | b"sin" | b"cos" | b"tan" | b"asin" | b"acos" | b"atan" | b"atan2"
+        | b"sqrt" | b"pow" | b"exp" | b"log" | b"sign" | b"random" | b"progress"
+        | b"sibling-index" | b"sibling-count" => b"LPNTARF",
+        b"anchor" | b"anchor-size" => b"L",
+        b"calc-size" => b"z",
+        b"rgb" | b"rgba" | b"hsl" | b"hsla" | b"hwb" | b"lab" | b"lch" | b"oklab" | b"oklch"
+        | b"color" | b"color-mix" | b"light-dark" | b"contrast-color" | b"alpha" => b"C",
+        b"url" => b"U",
+        b"linear-gradient" | b"radial-gradient" | b"conic-gradient"
+        | b"repeating-linear-gradient" | b"repeating-radial-gradient"
+        | b"repeating-conic-gradient" | b"-webkit-linear-gradient" | b"-webkit-radial-gradient"
+        | b"-webkit-repeating-linear-gradient" | b"-webkit-repeating-radial-gradient"
+        | b"-webkit-gradient" | b"image-set" | b"-webkit-image-set" | b"-webkit-cross-fade"
+        | b"image" => b"G",
+        b"translate" | b"translatex" | b"translatey" | b"translatez" | b"translate3d" | b"scale"
+        | b"scalex" | b"scaley" | b"scalez" | b"scale3d" | b"rotate" | b"rotatex" | b"rotatey"
+        | b"rotatez" | b"rotate3d" | b"skew" | b"skewx" | b"skewy" | b"matrix" | b"matrix3d"
+        | b"perspective" => b"t",
+        b"blur" | b"brightness" | b"contrast" | b"drop-shadow" | b"grayscale" | b"hue-rotate"
+        | b"invert" | b"opacity" | b"saturate" | b"sepia" => b"f",
+        b"circle" | b"ellipse" | b"inset" | b"polygon" | b"path" | b"rect" | b"xywh" | b"shape"
+        | b"ray" => b"s",
+        b"repeat" | b"minmax" | b"fit-content" => b"r",
+        b"cubic-bezier" | b"steps" | b"linear" => b"e",
+        b"view" | b"scroll" => b"v",
+        b"counter" | b"counters" => b"k",
+        b"superellipse" => b"q",
+        b"symbols" => b"y",
+        b"styleset" | b"stylistic" | b"character-variant" | b"swash" | b"ornaments"
+        | b"annotation" => b"E",
+        _ => b"",
+    }
+}
+
+/// The kind of a dimension with unit `unit` (lowercase); 0 for an unknown unit.
+fn unit(unit: &[u8]) -> u8 {
+    match unit {
+        b"px" | b"em" | b"rem" | b"ex" | b"rex" | b"ch" | b"rch" | b"cap" | b"rcap" | b"ic"
+        | b"ric" | b"lh" | b"rlh" | b"vw" | b"vh" | b"vi" | b"vb" | b"vmin" | b"vmax" | b"svw"
+        | b"svh" | b"svi" | b"svb" | b"svmin" | b"svmax" | b"lvw" | b"lvh" | b"lvi" | b"lvb"
+        | b"lvmin" | b"lvmax" | b"dvw" | b"dvh" | b"dvi" | b"dvb" | b"dvmin" | b"dvmax" | b"cqw"
+        | b"cqh" | b"cqi" | b"cqb" | b"cqmin" | b"cqmax" | b"cm" | b"mm" | b"q" | b"in" | b"pt"
+        | b"pc" => b'L',
+        b"s" | b"ms" => b'T',
+        b"deg" | b"grad" | b"rad" | b"turn" => b'A',
+        b"fr" => b'F',
+        b"dppx" | b"dpi" | b"dpcm" | b"x" => b'R',
+        _ => 0,
+    }
+}
+
+fn wide(w: &[u8]) -> bool {
+    w == b"inherit" || w == b"initial" || w == b"unset" || w == b"revert" || w == b"revert-layer"
+}
+
+fn hex(h: &[u8]) -> bool {
+    let n = h.len();
+    (n == 3 || n == 4 || n == 6 || n == 8) && h.iter().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Whether token `t`, the only one of its value if `alone`, is a component of one of `kinds` or
+/// one of the keywords `words`.
+fn component(t: &Tok, kinds: &[u8], words: &[u8], alone: bool) -> bool {
+    let is = |k: u8| kinds.contains(&k);
+    match t {
+        Tok::Ident(w) => {
+            let l = lower(w.as_slice());
+            let l = l.as_slice();
+            if wide(l) {
+                return alone;
+            }
+            is(b'X') || (is(b'D') && l.starts_with(b"--")) || has_word(words, l, false)
+                || (is(b'C') && has_word(COLORS, l, false))
+        }
+        Tok::Str(_) => is(b'S'),
+        Tok::Url(_) => is(b'U'),
+        Tok::Hash(h, _) => is(b'C') && hex(h.as_slice()),
+        Tok::Function(f) => function(lower(f.as_slice()).as_slice()).iter().any(|c| is(*c)),
+        Tok::Number(n) => {
+            if n.starts_with(b"-") {
+                is(b'i')
+            } else {
+                is(b'N') || (crate::calc::number(n.as_slice()) == Some(0) && (is(b'Z') || is(b'L')))
+            }
+        }
+        Tok::Percentage(n) => is(b'P') && (is(b'M') || !n.starts_with(b"-")),
+        Tok::Dimension(n, u) => {
+            let k = unit(lower(u.as_slice()).as_slice());
+            k != 0 && is(k) && (k != b'L' || is(b'M') || !n.starts_with(b"-"))
+        }
+        Tok::OpenSquare => is(b'r'),
         _ => false,
     }
 }
 
-/// Whether Hognose evaluates function `name` (lowercase) in a value.
-fn function(name: &[u8]) -> bool {
-    match name {
-        b"calc" | b"min" | b"max" | b"clamp" | b"var" | b"rgb" | b"rgba" | b"hsl" | b"hsla"
-        | b"repeat" | b"minmax" | b"translate" | b"translatex" | b"translatey" | b"url" => true,
+/// Whether a function's value is only known when the page is styled: any property takes it.
+fn late(t: &Tok) -> bool {
+    match t {
+        Tok::Function(f) => match lower(f.as_slice()).as_slice() {
+            b"var" | b"env" | b"attr" | b"if" => true,
+            _ => false,
+        },
         _ => false,
     }
 }
 
-/// Whether Hognose supports the declaration `name: value` (`name` lowercase, `value` trimmed
-/// and not empty).
+/// `value` without the `!important` at its end.
+fn unmarked(value: &[Tok]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut rest: Vec<Tok> = Vec::new();
+    let mut marked = false;
+    for t in value {
+        match t {
+            Tok::Delim(b'!') if !marked => marked = true,
+            Tok::Whitespace if marked => {}
+            _ => {
+                if marked {
+                    rest.push(t.clone());
+                } else {
+                    out.push(t.clone());
+                }
+            }
+        }
+    }
+    if !marked {
+        return out;
+    }
+    match rest.as_slice() {
+        [Tok::Ident(w)] if lower(w.as_slice()).as_slice() == b"important" => {
+            if let Some(Tok::Whitespace) = out.last() {
+                out.pop();
+            }
+            out
+        }
+        _ => value.to_vec(),
+    }
+}
+
+/// Whether the declaration `name: value` is supported (`name` lowercase unless it is a custom
+/// property's, `value` trimmed).
 pub fn declaration(name: &[u8], value: &[Tok]) -> bool {
     if name.starts_with(b"--") {
         return true;
     }
-    if !property(name) {
+    let v = unmarked(value);
+    let v = v.as_slice();
+    if v.len() == 0 {
         return false;
     }
-    for t in value {
-        if let Tok::Function(f) = t {
-            if !function(lower(f.as_slice()).as_slice()) {
-                return false;
-            }
-        }
-    }
     if name == b"display" {
-        let [Tok::Ident(w)] = value else {
+        return v.iter().any(late) || crate::cascade::display_word(v).is_some()
+            || (v.len() == 1 && component(&v[0], b"", b"", true));
+    }
+    let Some((kinds, words)) = grammar(name) else {
+        return false;
+    };
+    if v.iter().any(late) {
+        return true;
+    }
+    let single = kinds.contains(&b'1');
+    // How many parentheses and square brackets are open, and the components since the last comma.
+    let mut inside: usize = 0;
+    let mut count: usize = 0;
+    for t in v {
+        if inside > 0 {
+            match t {
+                Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => inside = inside.saturating_add(1),
+                Tok::CloseParen | Tok::CloseSquare => inside = inside.saturating_sub(1),
+                _ => {}
+            }
+            continue;
+        }
+        match t {
+            Tok::Whitespace => continue,
+            Tok::Comma => {
+                if !kinds.contains(&b',') {
+                    return false;
+                }
+                count = 0;
+                continue;
+            }
+            Tok::Delim(b'/') => {
+                count = 0;
+                continue;
+            }
+            Tok::Function(_) | Tok::OpenSquare => inside = 1,
+            _ => {}
+        }
+        if single && count > 0 {
             return false;
-        };
-        return match lower(w.as_slice()).as_slice() {
-            b"block" | b"inline" | b"inline-block" | b"none" | b"flex" | b"inline-flex"
-            | b"grid" | b"inline-grid" | b"flow-root" | b"list-item" | b"contents" | b"table"
-            | b"inline-table" | b"table-row" | b"table-cell" | b"table-row-group"
-            | b"table-header-group" | b"table-footer-group" | b"table-caption"
-            | b"table-column" | b"table-column-group" => true,
-            _ => false,
-        };
+        }
+        count = count.saturating_add(1);
+        if !component(t, kinds, words, v.len() == 1) {
+            return false;
+        }
     }
     true
 }

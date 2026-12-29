@@ -1,31 +1,30 @@
-//! Selectors (Selectors Level 4, the part a text browser needs) and matching them against a DOM.
+//! Selectors (Selectors Level 4): what one is, the document's index, and whether an element
+//! matches a simple selector. `selector_parse.rt` reads them and `matching.rt` finds the elements
+//! a whole one matches.
 //!
-//! Supported: type, universal, `#id`, `.class`, attribute selectors with every operator and the
-//! `i`/`s` flags, the four combinators, the structural pseudo-classes `:first-child`,
-//! `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`,
-//! `:nth-child()`, `:nth-last-child()`, `:nth-of-type()` and `:nth-last-of-type()` with `An+B`
-//! (not `of S`), `:root`, `:empty`, the link pseudo-classes, and `:not()`, `:is()`, `:where()`
-//! over compound selectors. The user-action pseudo-classes `:hover`, `:active`, `:focus`,
-//! `:focus-within` and `:focus-visible`, and `:checked`, match by the marks the graphical
-//! browser puts on the document it draws (`state.rt`); without them, none of the user-action
-//! ones matches and `:checked` follows the markup. The other user-action and form-state
-//! pseudo-classes, `:host` (there are no shadow trees), and pseudo-elements other than
-//! `::before` and `::after`, never match. Any other pseudo-class makes the selector invalid,
-//! which drops its rule.
+//! A pseudo-class that takes selectors (`:is()`, `:where()`, `:not()`, `:has()` and
+//! `:nth-child(An+B of S)`), nested to any depth, is a number: its place in the selector's
+//! `lists`. A list's own nested lists come after it, so parsing, specificity and matching are
+//! loops over them, without recursion.
+//!
+//! The user-action pseudo-classes `:hover`, `:active`, `:focus`, `:focus-within` and
+//! `:focus-visible`, and `:checked`, match by the marks the graphical browser puts on the
+//! document it draws (`state.rt`); without them, none of the user-action ones matches and
+//! `:checked` follows the markup. The form-state ones are in `forms.rt`. The others browsers
+//! know, `:host` (there are no shadow trees), and pseudo-elements other than `::before` and
+//! `::after`, never match. A name browsers don't know makes the selector invalid.
 //!
 //! `::before` and `::after` match stand-in elements: an element named `::before` or `::after`
 //! (no parser makes such a name) that `css::generated` adds to a copy of the document, as its
 //! element's first or last child. Nothing else matches them, and they aren't elements to the
 //! other selectors: not siblings, not children for `:empty`.
-//!
-//! Matching is by sets: for a selector `A > B C` it marks every element matching `A`, then every
-//! element matching `B` whose parent is marked, and so on, each step one pass over the document
-//! in tree order. There is no backtracking, and the time is the number of compounds times the
-//! number of nodes (times the siblings, for the `-of-type` pseudo-classes).
 
 use html::{Data, Dom, Element, Ns};
+use crate::forms::{disableable, disabled};
 use crate::parse::lower;
-use crate::syntax::{Tok, add};
+
+pub use crate::matching::{hosts, matched, select};
+pub use crate::selector_parse::{parse_list, parse_text};
 
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub enum Op {
@@ -64,6 +63,10 @@ pub enum Pseudo {
     /// `:checked`: a checkbox or radio button that is checked, or an option that is selected,
     /// as marked or else as the markup says (`state::checked`).
     Checked,
+    /// `:defined`: not a custom element, as no script here has defined any.
+    Defined,
+    /// A form control's or other element's state (`forms.rt`).
+    Form(crate::forms::State),
     /// `:nth-child(An+B)` (kind 0), `:nth-last-child` (1), `:nth-of-type` (2) and
     /// `:nth-last-of-type` (3), with A and B.
     Nth(u8, i64, i64),
@@ -90,34 +93,6 @@ pub enum Simple {
     Dir(bool),
 }
 
-/// A compound selector: simple selectors, plus `:not()`s and `:is()`s, each a list of
-/// alternative compounds (of simple selectors only).
-#[derive(Clone, Drop)]
-pub struct Compound {
-    pub simples: Vec<Simple>,
-    pub not: Vec<Vec<Vec<Simple>>>,
-    pub is: Vec<Vec<Vec<Simple>>>,
-    /// `:nth-child(An+B of S)` (last 0) and `:nth-last-child(An+B of S)` (last 1): A, B, from
-    /// the end, and S's alternatives.
-    pub nth_of: Vec<(i64, i64, bool, Vec<Vec<Simple>>)>,
-    /// `:has()`s, each a list of alternative relative selectors (`has.rt`).
-    pub has: Vec<Vec<crate::has::Relative>>,
-    /// `:not(:has(...))`s: the element matches none of each one's relative selectors.
-    pub not_has: Vec<Vec<crate::has::Relative>>,
-    /// `:is()`s and `:where()`s with a complex selector among their alternatives: the element
-    /// matches one of each one's alternatives (`chain.rt`).
-    pub chains: Vec<Vec<crate::chain::Chain>>,
-}
-
-/// A compound selector without `:has()`, as the relative selectors in `:has()` are.
-#[derive(Clone, Drop)]
-pub struct Plain {
-    pub simples: Vec<Simple>,
-    pub not: Vec<Vec<Vec<Simple>>>,
-    pub is: Vec<Vec<Vec<Simple>>>,
-    pub nth_of: Vec<(i64, i64, bool, Vec<Vec<Simple>>)>,
-}
-
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub enum Comb {
     Descendant,
@@ -126,11 +101,55 @@ pub enum Comb {
     Subsequent,
 }
 
-/// A complex selector: `combs[k]` joins `parts[k]` and `parts[k + 1]`.
+/// What a list of selectors is the argument of.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Use {
+    /// `:is()` and `:where()`.
+    Is,
+    Not,
+    Has,
+    /// `:nth-child(An+B of S)`, or `:nth-last-child()` (true): A and B.
+    Nth(i64, i64, bool),
+}
+
+/// A compound selector: simple selectors, and the pseudo-classes that take selectors, each with
+/// its list's place in the selector's `lists`.
 #[derive(Clone, Drop)]
-pub struct Selector {
+pub struct Compound {
+    pub simples: Vec<Simple>,
+    pub lists: Vec<(Use, usize)>,
+}
+
+/// A complex selector: `combs[k]` joins `parts[k]` and `parts[k + 1]`. In `:has()`, `lead` is
+/// the relation of the first part to the element.
+#[derive(Clone, Drop)]
+pub struct Complex {
+    pub lead: Comb,
     pub parts: Vec<Compound>,
     pub combs: Vec<Comb>,
+}
+
+/// The argument of a pseudo-class that takes selectors: the element matches one of `alts`.
+#[derive(Clone, Drop)]
+pub struct List {
+    pub alts: Vec<Complex>,
+    /// Whether every alternative is one compound without lists.
+    pub plain: bool,
+    /// Whether it is `:has()`'s.
+    pub relative: bool,
+}
+
+/// A selector of a rule.
+#[derive(Clone, Drop)]
+pub struct Selector {
+    pub whole: Complex,
+    /// The nested lists; each one's own nested lists come after it.
+    pub lists: Vec<List>,
+    /// Whether one of `whole`'s lists isn't plain.
+    pub deep: bool,
+    /// Whether a forgiving list left something out, or a pseudo-element is an unknown
+    /// `::-webkit-` one: then `@supports selector()` says no.
+    pub forgiven: bool,
     /// (ids, classes, types) packed as `a * 65536 + b * 256 + c`, each capped at 255.
     pub specificity: usize,
     /// The pseudo-element the selector picks out: 0 none, `BEFORE` or `AFTER`.
@@ -144,7 +163,9 @@ pub const AFTER: u8 = 2;
 pub fn generated(dom: &Dom, n: usize) -> u8 {
     match dom.element(n) {
         Some(el) => {
-            if el.name.as_slice() == b"::before" {
+            if el.name.first() != Some(&b':') {
+                0
+            } else if el.name.as_slice() == b"::before" {
                 BEFORE
             } else if el.name.as_slice() == b"::after" {
                 AFTER
@@ -156,708 +177,20 @@ pub fn generated(dom: &Dom, n: usize) -> u8 {
     }
 }
 
-/// `::before` or `::after` (lowercase, without colons).
-fn generated_name(name: &[u8]) -> u8 {
-    if name == b"before" {
-        BEFORE
-    } else if name == b"after" {
-        AFTER
-    } else {
-        0
-    }
-}
-
-/// Specificity counts.
-#[derive(Clone, Copy, Drop)]
-struct Counts {
-    a: usize,
-    b: usize,
-    c: usize,
-}
-
-fn cap(x: usize) -> usize
-    ensures { result ≤ 255 }
-{
-    if x < 255 { x } else { 255 }
-}
-
-fn pack(n: Counts) -> usize {
-    cap(n.a) * 65536 + cap(n.b) * 256 + cap(n.c)
-}
-
-/// Adds packed specificity `s` to `n`.
-fn add_packed(n: &mut Counts, s: usize) {
-    n.a = add(n.a, s / 65536);
-    n.b = add(n.b, (s / 256) % 256);
-    n.c = add(n.c, s % 256);
-}
-
-fn is_ws(t: &Tok) -> bool {
-    match t {
-        Tok::Whitespace => true,
-        _ => false,
-    }
-}
-
-pub fn skip_ws(t: &[Tok], i: usize, end: usize) -> usize
-    ensures { i ≤ result }
-{
-    let mut j = i;
-    while j < end && j < t.len() && is_ws(&t[j]) {
-        j += 1;
-    }
-    j
-}
-
-pub fn delim(t: &[Tok], i: usize, c: u8) -> bool {
-    if i < t.len() {
-        if let Tok::Delim(d) = &t[i] {
-            return *d == c;
-        }
-    }
-    false
-}
-
-/// The position just after the `)` that closes the function or parenthesis at `i`, or `end`.
-pub fn close_paren(t: &[Tok], i: usize, end: usize) -> usize
-    ensures { i ≤ result }
-{
-    let mut depth: usize = 0;
-    let mut j = i;
-    while j < end && j < t.len() {
-        match &t[j] {
-            Tok::Function(_) | Tok::OpenParen => depth = add(depth, 1),
-            Tok::CloseParen => {
-                if depth <= 1 {
-                    return j + 1;
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    j
-}
-
-/// Parses an attribute selector whose `[` is at `i`, pushing it onto `out`, and returns the
-/// position after its `]`.
-fn attribute(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>) -> Option<usize> {
-    let mut j = skip_ws(t, add(i, 1), end);
-    // `*|` (any namespace) or `|` (none) before the name.
-    if delim(t, j, b'*') && delim(t, add(j, 1), b'|') {
-        j = add(j, 2);
-    } else if delim(t, j, b'|') && !delim(t, add(j, 1), b'=') {
-        j = add(j, 1);
-    }
-    if j >= end || j >= t.len() {
-        return None;
-    }
-    let name = match &t[j] {
-        Tok::Ident(n) => lower(n.as_slice()),
-        _ => return None,
-    };
-    j = skip_ws(t, add(j, 1), end);
-    // A `]` missing at the very end is taken as there.
-    if j >= t.len() {
-        out.push(Simple::Attr(name, Op::Exists, Vec::new(), false));
-        return Some(j);
-    }
-    if j >= end {
-        return None;
-    }
-    if let Tok::CloseSquare = &t[j] {
-        out.push(Simple::Attr(name, Op::Exists, Vec::new(), false));
-        return Some(j + 1);
-    }
-    let op = if delim(t, j, b'=') {
-        j += 1;
-        Op::Equals
-    } else {
-        let op = if delim(t, j, b'~') {
-            Op::Includes
-        } else if delim(t, j, b'|') {
-            Op::DashMatch
-        } else if delim(t, j, b'^') {
-            Op::Prefix
-        } else if delim(t, j, b'$') {
-            Op::Suffix
-        } else if delim(t, j, b'*') {
-            Op::Substring
-        } else {
-            return None;
-        };
-        if !delim(t, add(j, 1), b'=') {
-            return None;
-        }
-        j = add(j, 2);
-        op
-    };
-    j = skip_ws(t, j, end);
-    if j >= end || j >= t.len() {
-        return None;
-    }
-    let value = match &t[j] {
-        Tok::Ident(v) | Tok::Str(v) => v.clone(),
-        _ => return None,
-    };
-    j = skip_ws(t, add(j, 1), end);
-    if j >= t.len() {
-        out.push(Simple::Attr(name, op, value, false));
-        return Some(j);
-    }
-    if j >= end {
-        return None;
-    }
-    let mut insensitive = false;
-    if let Tok::Ident(flag) = &t[j] {
-        let f = lower(flag.as_slice());
-        if f.as_slice() == b"i" {
-            insensitive = true;
-        } else if f.as_slice() != b"s" {
-            return None;
-        }
-        j = skip_ws(t, add(j, 1), end);
-    }
-    if j >= t.len() {
-        out.push(Simple::Attr(name, op, value, insensitive));
-        return Some(j);
-    }
-    if j >= end {
-        return None;
-    }
-    if let Tok::CloseSquare = &t[j] {
-        out.push(Simple::Attr(name, op, value, insensitive));
-        Some(j + 1)
-    } else {
-        None
-    }
-}
-
-/// Whether `name` (lowercase) is a pseudo-element browsers know, other than `::before` and
-/// `::after`. Vendor-prefixed (`-webkit-`) ones are taken as known.
-fn pseudo_element(name: &[u8]) -> bool {
-    match name {
-        b"first-line" | b"first-letter" | b"marker" | b"placeholder" | b"selection" | b"backdrop"
-        | b"file-selector-button" | b"cue" | b"cue-region" | b"grammar-error" | b"spelling-error"
-        | b"target-text" | b"details-content" | b"view-transition" | b"scroll-marker"
-        | b"scroll-marker-group" | b"picker-icon" | b"checkmark" | b"column" => true,
-        _ => name.len() > 8 && &name[..8] == b"-webkit-",
-    }
-}
-
-/// What a pseudo-class name (lowercase, without the colon) stands for: `Some(None)` for one that
-/// never matches, `None` for one this module does not know.
-fn pseudo_class(name: &[u8]) -> Option<Option<Pseudo>> {
-    match name {
-        b"first-child" => Some(Some(Pseudo::FirstChild)),
-        b"last-child" => Some(Some(Pseudo::LastChild)),
-        b"only-child" => Some(Some(Pseudo::OnlyChild)),
-        b"first-of-type" => Some(Some(Pseudo::FirstOfType)),
-        b"last-of-type" => Some(Some(Pseudo::LastOfType)),
-        b"only-of-type" => Some(Some(Pseudo::OnlyOfType)),
-        b"root" => Some(Some(Pseudo::Root)),
-        b"scope" => Some(Some(Pseudo::Scope)),
-        b"empty" => Some(Some(Pseudo::Empty)),
-        b"link" | b"any-link" => Some(Some(Pseudo::Link)),
-        b"enabled" => Some(Some(Pseudo::Enabled)),
-        b"disabled" => Some(Some(Pseudo::Disabled)),
-        b"hover" => Some(Some(Pseudo::Hover)),
-        b"active" => Some(Some(Pseudo::Active)),
-        b"focus" => Some(Some(Pseudo::Focus)),
-        b"focus-within" => Some(Some(Pseudo::FocusWithin)),
-        b"focus-visible" => Some(Some(Pseudo::FocusVisible)),
-        b"checked" => Some(Some(Pseudo::Checked)),
-        b"visited"
-        | b"target" | b"target-within" | b"indeterminate" | b"default" | b"autofill"
-        | b"placeholder-shown" | b"valid" | b"invalid" | b"user-valid" | b"user-invalid"
-        | b"in-range" | b"out-of-range" | b"required" | b"optional" | b"read-only"
-        | b"read-write" | b"fullscreen" | b"modal" | b"popover-open"
-        | b"playing" | b"paused" | b"local-link" | b"open" | b"closed" => Some(None),
-        // A shadow tree's host: there are no shadow trees here.
-        b"host" => Some(None),
-        // The pseudo-elements that may be written with one colon.
-        b"first-line" | b"first-letter" => Some(None),
-        _ => None,
-    }
-}
-
-/// Parses the alternatives of `:is()`, `:where()` or `:not()` in `t[from..to]` (each a compound
-/// of simple selectors) into `out`, adding the largest specificity to `n`. An alternative that
-/// does not parse is dropped if `forgiving`, and fails the whole list otherwise.
-fn alternatives(t: &[Tok], from: usize, to: usize, forgiving: bool, out: &mut Vec<Vec<Simple>>) -> Option<usize> {
-    let end = if to < t.len() { to } else { t.len() };
-    let mut best: usize = 0;
-    let mut i = from;
-    while i < end {
-        // One alternative runs to the next top-level comma.
-        let mut j = i;
-        while j < end {
-            match &t[j] {
-                Tok::Comma => break,
-                Tok::Function(_) | Tok::OpenParen => {
-                    let c = close_paren(t, j, end);
-                    j = if c > j { c } else { j + 1 };
-                }
-                _ => j += 1,
-            }
-        }
-        let stop = if j < end { j } else { end };
-        let start = skip_ws(t, i, stop);
-        let mut simples = Vec::new();
-        let mut n = Counts { a: 0, b: 0, c: 0 };
-        let mut ok = false;
-        if let Some(k) = simple_compound(t, start, stop, &mut simples, &mut n) {
-            if k > start && skip_ws(t, k, stop) >= stop {
-                ok = true;
-            }
-        }
-        if ok {
-            let s = pack(n);
-            if s > best {
-                best = s;
-            }
-            out.push(simples);
-        } else if !forgiving {
-            return None;
-        }
-        if j >= end {
-            break;
-        }
-        i = j + 1;
-    }
-    if out.len() == 0 && !forgiving {
-        return None;
-    }
-    Some(best)
-}
-
-/// Parses a compound of simple selectors (no `:not()`/`:is()`/`:where()`) from `i`.
-fn simple_compound(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
-    let mut j = type_selector(t, i, end, out, n)?;
-    while j < end && j < t.len() {
-        let before = j;
-        j = simple(t, j, end, out, n)?;
-        if j <= before {
-            break;
-        }
-    }
-    Some(j)
-}
-
-/// Parses a compound selector from `i`, for a relative selector of `:has()`: the compound
-/// (with no `:has()` in it, which is invalid there), where it ends, and its packed
-/// specificity.
-pub fn relative_compound(t: &[Tok], i: usize, end: usize) -> Option<(Plain, usize, usize)> {
-    let mut n = Counts { a: 0, b: 0, c: 0 };
-    let mut spans: Vec<(usize, usize, bool)> = Vec::new();
-    let mut chain_spans: Vec<(usize, usize, bool)> = Vec::new();
-    let (c, k) = plain(t, i, end, &mut n, &mut spans, &mut chain_spans)?;
-    if spans.len() > 0 {
-        return None;
-    }
-    let mut is = c.is;
-    // An `:is()` of complex selectors in one matches nothing here (they are left out as
-    // invalid, which `:is()` forgives).
-    for _ in chain_spans.as_slice() {
-        is.push(Vec::new());
-    }
-    Some((Plain { simples: c.simples, not: c.not, is, nth_of: c.nth_of }, k, pack(n)))
-}
-
-/// Parses an optional type or universal selector at `i`.
-fn type_selector(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
-    if i >= end || i >= t.len() {
-        return Some(i);
-    }
-    // A namespace prefix: `*|` for any namespace, `|` for none. (A named prefix needs an
-    // `@namespace` rule, which isn't supported.)
-    let mut k = i;
-    if delim(t, i, b'|') {
-        out.push(Simple::NoNamespace);
-        k = add(i, 1);
-    } else if delim(t, i, b'*') && delim(t, add(i, 1), b'|') {
-        k = add(i, 2);
-    }
-    if k >= end || k >= t.len() {
-        return if k > i { None } else { Some(i) };
-    }
-    let j = match &t[k] {
-        Tok::Ident(name) => {
-            out.push(Simple::Type(lower(name.as_slice())));
-            n.c = add(n.c, 1);
-            k + 1
-        }
-        Tok::Delim(b'*') => k + 1,
-        _ => {
-            if k > i {
-                return None;
-            }
-            k
-        }
-    };
-    if delim(t, j, b'|') {
-        return None;
-    }
-    Some(j)
-}
-
-/// Parses one simple selector (other than a type selector) at `i`, or none: then it returns `i`.
-fn simple(t: &[Tok], i: usize, end: usize, out: &mut Vec<Simple>, n: &mut Counts) -> Option<usize> {
-    if i >= end || i >= t.len() {
-        return Some(i);
-    }
-    match &t[i] {
-        Tok::Hash(v, true) => {
-            out.push(Simple::Id(v.clone()));
-            n.a = add(n.a, 1);
-            Some(i + 1)
-        }
-        Tok::Hash(_, false) => None,
-        Tok::Delim(b'.') => {
-            let j = i + 1;
-            if j < end && j < t.len() {
-                if let Tok::Ident(c) = &t[j] {
-                    out.push(Simple::Class(c.clone()));
-                    n.b = add(n.b, 1);
-                    return Some(j + 1);
-                }
-            }
-            None
-        }
-        Tok::OpenSquare => {
-            n.b = add(n.b, 1);
-            attribute(t, i, end, out)
-        }
-        Tok::Colon => {
-            let j = i + 1;
-            if j >= end || j >= t.len() {
-                return None;
-            }
-            match &t[j] {
-                Tok::Colon => {
-                    // A pseudo-element.
-                    let k = j + 1;
-                    if k >= end || k >= t.len() {
-                        return None;
-                    }
-                    n.c = add(n.c, 1);
-                    match &t[k] {
-                        Tok::Ident(name) => {
-                            let low = lower(name.as_slice());
-                            let g = generated_name(low.as_slice());
-                            if g == 0 && !pseudo_element(low.as_slice()) {
-                                return None;
-                            }
-                            out.push(if g > 0 { Simple::Generated(g) } else { Simple::Never });
-                            Some(k + 1)
-                        }
-                        Tok::Function(name) => {
-                            let low = lower(name.as_slice());
-                            let known = low.as_slice() == b"part" || low.as_slice() == b"slotted"
-                                || low.as_slice() == b"highlight" || low.as_slice() == b"cue"
-                                || pseudo_element(low.as_slice());
-                            if !known {
-                                return None;
-                            }
-                            out.push(Simple::Never);
-                            Some(close_paren(t, k, end))
-                        }
-                        _ => None,
-                    }
-                }
-                Tok::Ident(name) if generated_name(lower(name.as_slice()).as_slice()) > 0 => {
-                    out.push(Simple::Generated(generated_name(lower(name.as_slice()).as_slice())));
-                    n.c = add(n.c, 1);
-                    Some(j + 1)
-                }
-                Tok::Function(name) => {
-                    let close = close_paren(t, j, end);
-                    let kind = match lower(name.as_slice()).as_slice() {
-                        b"host" | b"host-context" => {
-                            // Only in a shadow tree, of which there are none here.
-                            out.push(Simple::Never);
-                            n.b = add(n.b, 1);
-                            return Some(close);
-                        }
-                        b"lang" => {
-                            // One language range, an identifier or a string.
-                            let a = skip_ws(t, j + 1, close);
-                            let tag = match t.get(a) {
-                                Some(Tok::Ident(v)) | Some(Tok::Str(v)) => lower(v.as_slice()),
-                                _ => return None,
-                            };
-                            out.push(Simple::Lang(tag));
-                            n.b = add(n.b, 1);
-                            return Some(close);
-                        }
-                        b"dir" => {
-                            let a = skip_ws(t, j + 1, close);
-                            let rtl = match t.get(a) {
-                                Some(Tok::Ident(v)) => {
-                                    let v = lower(v.as_slice());
-                                    if v.as_slice() == b"rtl" {
-                                        true
-                                    } else if v.as_slice() == b"ltr" {
-                                        false
-                                    } else {
-                                        out.push(Simple::Never);
-                                        n.b = add(n.b, 1);
-                                        return Some(close);
-                                    }
-                                }
-                                _ => return None,
-                            };
-                            out.push(Simple::Dir(rtl));
-                            n.b = add(n.b, 1);
-                            return Some(close);
-                        }
-                        b"nth-child" => 0,
-                        b"nth-last-child" => 1,
-                        b"nth-of-type" => 2,
-                        b"nth-last-of-type" => 3,
-                        _ => return None,
-                    };
-                    let last = if close > j + 1 { close - 1 } else { j + 1 };
-                    let (a, b) = an_b(t, j + 1, last)?;
-                    out.push(Simple::Pseudo(Pseudo::Nth(kind, a, b)));
-                    n.b = add(n.b, 1);
-                    Some(close)
-                }
-                Tok::Ident(name) => match pseudo_class(lower(name.as_slice()).as_slice()) {
-                    Some(Some(p)) => {
-                        out.push(Simple::Pseudo(p));
-                        n.b = add(n.b, 1);
-                        Some(j + 1)
-                    }
-                    Some(None) => {
-                        out.push(Simple::Never);
-                        n.b = add(n.b, 1);
-                        Some(j + 1)
-                    }
-                    None => None,
-                },
-                _ => None,
-            }
-        }
-        _ => Some(i),
-    }
-}
-
-/// Parses a compound selector from `i`, with `:not()`, `:is()`, `:where()` and `:has()`.
-fn compound(t: &[Tok], i: usize, end: usize, n: &mut Counts) -> Option<(Compound, usize)> {
-    let mut spans: Vec<(usize, usize, bool)> = Vec::new();
-    let mut chain_spans: Vec<(usize, usize, bool)> = Vec::new();
-    let (mut c, j) = plain(t, i, end, n, &mut spans, &mut chain_spans)?;
-    let mut at: usize = 0;
-    while at < chain_spans.len() {
-        let Some(&(from, to, weighs)) = chain_spans.get(at) else {
-            break
-        };
-        at += 1;
-        let mut chains = Vec::new();
-        let s = crate::chain::chains(t, from, to, &mut chains);
-        if weighs {
-            add_packed(n, s);
-        }
-        c.chains.push(chains);
-    }
-    for &(from, to, negated) in spans.as_slice() {
-        let mut rel = Vec::new();
-        let s = crate::has::relatives(t, from, to, &mut rel)?;
-        add_packed(n, s);
-        if negated {
-            c.not_has.push(rel);
-        } else {
-            c.has.push(rel);
-        }
-    }
-    Some((c, j))
-}
-
-/// Parses a compound selector from `i`, with `:not()`, `:is()` and `:where()`; a `:has()`'s
-/// argument is left in `spans` (from, to, and whether it is negated), for `compound`, and so is
-/// one that is all of a `:not()`'s or `:is()`'s argument. An `:is()` or `:where()` of complex
-/// selectors is left in `chain_spans` (from, to, and whether it adds to the specificity).
-fn plain(t: &[Tok], i: usize, end: usize, n: &mut Counts, spans: &mut Vec<(usize, usize, bool)>, chain_spans: &mut Vec<(usize, usize, bool)>) -> Option<(Compound, usize)> {
-    let mut c = Compound { simples: Vec::new(), not: Vec::new(), is: Vec::new(), nth_of: Vec::new(), has: Vec::new(), not_has: Vec::new(), chains: Vec::new() };
-    let mut j = type_selector(t, i, end, &mut c.simples, n)?;
-    while j < end && j < t.len() {
-        let before = j;
-        let mut function = false;
-        if let Tok::Colon = &t[j] {
-            let k = j + 1;
-            if k < end && k < t.len() {
-                if let Tok::Function(name) = &t[k] {
-                    function = true;
-                    let name = lower(name.as_slice());
-                    let close = close_paren(t, k, end);
-                    // The arguments are between the function token and its `)`.
-                    let last = if close > k + 1 { close - 1 } else { k + 1 };
-                    let mut alts = Vec::new();
-                    match name.as_slice() {
-                        b"not" if crate::has::only_has(t, k + 1, last).is_some() => {
-                            let (f, l) = crate::has::only_has(t, k + 1, last).unwrap_or((k + 1, last));
-                            spans.push((f, l, true));
-                        }
-                        b"is" | b"matches" | b"-webkit-any" if crate::has::only_has(t, k + 1, last).is_some() => {
-                            let (f, l) = crate::has::only_has(t, k + 1, last).unwrap_or((k + 1, last));
-                            spans.push((f, l, false));
-                        }
-                        b"is" | b"matches" | b"-webkit-any" | b"where" if crate::chain::has_combinator(t, k + 1, last) => {
-                            chain_spans.push((k + 1, last, name.as_slice() != b"where"));
-                        }
-                        b"not" => {
-                            let s = alternatives(t, k + 1, last, false, &mut alts)?;
-                            add_packed(n, s);
-                            c.not.push(alts);
-                        }
-                        b"is" | b"matches" | b"-webkit-any" => {
-                            let s = alternatives(t, k + 1, last, true, &mut alts)?;
-                            add_packed(n, s);
-                            c.is.push(alts);
-                        }
-                        b"where" => {
-                            alternatives(t, k + 1, last, true, &mut alts)?;
-                            c.is.push(alts);
-                        }
-                        b"has" => spans.push((k + 1, last, false)),
-                        b"nth-child" | b"nth-last-child" if of_at(t, k + 1, last).is_some() => {
-                            let o = of_at(t, k + 1, last).unwrap_or(k + 1);
-                            let (a, b) = an_b(t, k + 1, o)?;
-                            let s = alternatives(t, add(o, 1), last, false, &mut alts)?;
-                            // Its specificity is a pseudo-class's and its most specific choice's.
-                            add_packed(n, s);
-                            n.b = add(n.b, 1);
-                            c.nth_of.push((a, b, name.as_slice() == b"nth-last-child", alts));
-                        }
-                        // The other functions are simple selectors.
-                        _ => function = false,
-                    }
-                    if function {
-                        j = close;
-                    }
-                }
-            }
-        }
-        if !function {
-            j = simple(t, j, end, &mut c.simples, n)?;
-        }
-        if j <= before {
-            break;
-        }
-    }
-    Some((c, j))
-}
-
-/// Parses the complex selector in `t[from..to]`.
-pub fn complex(t: &[Tok], from: usize, to: usize) -> Option<Selector> {
-    let end = if to < t.len() { to } else { t.len() };
-    let mut parts = Vec::new();
-    let mut combs = Vec::new();
-    let mut n = Counts { a: 0, b: 0, c: 0 };
-    let mut i = skip_ws(t, from, end);
-    while i < end {
-        let (c, j) = compound(t, i, end, &mut n)?;
-        if j <= i {
-            return None;
-        }
-        parts.push(c);
-        let k = skip_ws(t, j, end);
-        if k >= end {
-            break;
-        }
-        let comb = if delim(t, k, b'>') {
-            Some(Comb::Child)
-        } else if delim(t, k, b'+') {
-            Some(Comb::Next)
-        } else if delim(t, k, b'~') {
-            Some(Comb::Subsequent)
-        } else {
-            None
-        };
-        i = match comb {
-            Some(c) => {
-                combs.push(c);
-                let next = skip_ws(t, add(k, 1), end);
-                if next >= end {
-                    return None;
-                }
-                next
-            }
-            None => {
-                if k == j {
-                    return None;
-                }
-                combs.push(Comb::Descendant);
-                k
-            }
-        };
-    }
-    if parts.len() == 0 {
-        return None;
-    }
-    // A `::before` or `::after` at the very end picks out the pseudo-element; anywhere else it
-    // matches nothing (`matches_simple`).
-    let mut pseudo: u8 = 0;
-    if let Some(last) = parts.last_mut() {
-        if let Some(Simple::Generated(g)) = last.simples.last() {
-            pseudo = *g;
-        }
-        if pseudo > 0 {
-            last.simples.pop();
-        }
-    }
-    Some(Selector { parts, combs, specificity: pack(n), pseudo })
-}
-
-/// Parses a selector list, such as a style rule's prelude. Any invalid selector in it makes the
-/// whole list invalid.
-pub fn parse_list(t: &[Tok]) -> Option<Vec<Selector>> {
-    let mut out = Vec::new();
-    let mut i: usize = 0;
-    while i <= t.len() {
-        let mut j = i;
-        while j < t.len() {
-            match &t[j] {
-                Tok::Comma => break,
-                Tok::Function(_) | Tok::OpenParen => {
-                    let c = close_paren(t, j, t.len());
-                    j = if c > j { c } else { j + 1 };
-                }
-                _ => j += 1,
-            }
-        }
-        if let Some(list) = crate::leading::expand(t, i, j) {
-            out.extend(list);
-        } else {
-            out.push(complex(t, i, j)?);
-        }
-        if j >= t.len() {
-            break;
-        }
-        i = j + 1;
-    }
-    Some(out)
-}
-
-/// Parses a selector list from text, for tests.
-pub fn parse_text(text: &[u8]) -> Option<Vec<Selector>> {
-    parse_list(crate::syntax::tokenize(text).as_slice())
-}
-
 /// The document's nodes in tree order, and each element's neighbouring element siblings.
 #[derive(Drop)]
 pub struct Tree {
     /// The nodes reachable from the root, in tree order.
     pub order: Vec<usize>,
+    /// The elements among them, in tree order.
+    pub elements: Vec<usize>,
     pub prev: Vec<Option<usize>>,
     pub next: Vec<Option<usize>>,
     /// The element a query is run on, for `:scope`.
     pub scope: Option<usize>,
     /// The elements in `order` by class name, id and lowercase type name: a selector that needs
-    /// one no element has matches nothing (`absent`), and a compound that needs one is tried
-    /// only on the elements that have it (`candidates`).
+    /// one no element has matches nothing (`lacking`), and a compound that needs one is tried
+    /// only on the elements that have it (`pool`).
     pub classes: Index,
     pub ids: Index,
     pub types: Index,
@@ -897,7 +230,7 @@ fn index(mut pairs: Vec<(Vec<u8>, usize)>) -> Index {
 }
 
 /// The elements `index` has under `key`, or None when none has it.
-fn posts<'a>(index: &'a Index, key: &[u8]) -> Option<&'a [usize]> {
+pub fn posts<'a>(index: &'a Index, key: &[u8]) -> Option<&'a [usize]> {
     let Ok(k) = index.keys.binary_search_by(|x| x.as_slice().cmp(key)) else {
         return None
     };
@@ -929,50 +262,9 @@ fn names(dom: &Dom, order: &[usize]) -> (Index, Index, Index) {
     (index(classes), index(ids), index(types))
 }
 
-/// Whether some part of `sel` needs a class, id or type that no element in `tree` has, so that
-/// `sel` matches nothing.
-fn absent(tree: &Tree, sel: &Selector) -> bool {
-    for part in &sel.parts {
-        for s in &part.simples {
-            let missing = match s {
-                Simple::Type(name) => posts(&tree.types, name.as_slice()).is_none(),
-                Simple::Id(id) => posts(&tree.ids, id.as_slice()).is_none(),
-                Simple::Class(c) => posts(&tree.classes, c.as_slice()).is_none(),
-                _ => false,
-            };
-            if missing {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// The elements `part` can match: those with the class, id or type it needs that the fewest
-/// have, or every element in `tree` when it needs none.
-fn candidates<'a>(tree: &'a Tree, part: &Compound) -> &'a [usize] {
-    let mut best: &'a [usize] = tree.order.as_slice();
-    // An `:is()` of one complex selector matches only what its last compound does.
-    for alts in part.chains.as_slice() {
-        if alts.len() == 1 {
-            if let Some(last) = alts[0].parts.last() {
-                let p = smallest(tree, last.simples.as_slice());
-                if p.len() < best.len() {
-                    best = p;
-                }
-            }
-        }
-    }
-    let own = smallest(tree, part.simples.as_slice());
-    if own.len() < best.len() {
-        best = own;
-    }
-    best
-}
-
 /// The smallest posting list among `simples`' types, ids and classes (all elements if none).
-fn smallest<'a>(tree: &'a Tree, simples: &[Simple]) -> &'a [usize] {
-    let mut best: &'a [usize] = tree.order.as_slice();
+pub fn smallest<'a>(tree: &'a Tree, simples: &[Simple]) -> &'a [usize] {
+    let mut best: &'a [usize] = tree.elements.as_slice();
     for s in simples {
         let p = match s {
             Simple::Type(name) => posts(&tree.types, name.as_slice()),
@@ -999,21 +291,7 @@ fn nones(n: usize) -> Vec<Option<usize>> {
     v
 }
 
-fn falses(n: usize) -> Vec<bool> {
-    let mut v = Vec::new();
-    let mut i: usize = 0;
-    while i < n {
-        v.push(false);
-        i += 1;
-    }
-    v
-}
-
-fn flag(v: &[bool], i: usize) -> bool {
-    i < v.len() && v[i]
-}
-
-fn get(v: &[Option<usize>], i: usize) -> Option<usize> {
+pub fn get(v: &[Option<usize>], i: usize) -> Option<usize> {
     if i < v.len() { v[i] } else { None }
 }
 
@@ -1062,10 +340,16 @@ pub fn tree(dom: &Dom, root: usize) -> Tree {
         }
     }
     let (classes, ids, types) = names(dom, order.as_slice());
-    Tree { order, prev, next, scope: None, classes, ids, types }
+    let mut elements: Vec<usize> = Vec::new();
+    for &e in order.as_slice() {
+        if is_element(dom, e) {
+            elements.push(e);
+        }
+    }
+    Tree { order, elements, prev, next, scope: None, classes, ids, types }
 }
 
-fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+pub fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1112,7 +396,7 @@ fn space(c: u8) -> bool {
 }
 
 /// Whether the whitespace-separated list `list` has the word `w`.
-fn has_word(list: &[u8], w: &[u8], insensitive: bool) -> bool {
+pub fn has_word(list: &[u8], w: &[u8], insensitive: bool) -> bool {
     if w.len() == 0 {
         return false;
     }
@@ -1135,7 +419,7 @@ fn has_word(list: &[u8], w: &[u8], insensitive: bool) -> bool {
 }
 
 /// The value of the attribute of element `e` named `name` (lowercase), compared ignoring case.
-fn attribute_value<'a>(dom: &'a Dom, e: usize, name: &[u8]) -> Option<&'a [u8]> {
+pub fn attribute_value<'a>(dom: &'a Dom, e: usize, name: &[u8]) -> Option<&'a [u8]> {
     if let Some(el) = dom.element(e) {
         for a in el.attrs.as_slice() {
             if eq_ignore_case(a.name.as_slice(), name) {
@@ -1151,96 +435,6 @@ fn same_type(dom: &Dom, a: usize, b: usize) -> bool {
         (Some(x), Some(y)) => x.ns == y.ns && x.name.as_slice() == y.name.as_slice(),
         _ => false,
     }
-}
-
-/// Whether element `e` has a sibling of its type in the direction `links` points.
-/// The `A` and `B` of an `An+B` in `t[from..to]` (CSS Syntax §6): `odd`, `even`, or an
-/// integer, `n` with a factor, or both, from the tokens' text. Each is kept below 10^9.
-fn an_b(t: &[Tok], from: usize, to: usize) -> Option<(i64, i64)> {
-    let mut text: Vec<u8> = Vec::new();
-    for tok in t.iter().skip(from).take(to.saturating_sub(from)) {
-        match tok {
-            Tok::Whitespace => {}
-            Tok::Ident(x) => text.extend_from_slice(x.as_slice()),
-            Tok::Number(x) => text.extend_from_slice(x.as_slice()),
-            Tok::Dimension(x, u) => {
-                text.extend_from_slice(x.as_slice());
-                text.extend_from_slice(u.as_slice());
-            }
-            Tok::Delim(c) => text.push(*c),
-            _ => return None,
-        }
-    }
-    let text = lower(text.as_slice());
-    let s = text.as_slice();
-    if s == b"odd" {
-        return Some((2, 1));
-    }
-    if s == b"even" {
-        return Some((2, 0));
-    }
-    let mut at_n: Option<usize> = None;
-    let mut k: usize = 0;
-    for &c in s {
-        if c == b'n' && at_n.is_none() {
-            at_n = Some(k);
-        }
-        k = k.saturating_add(1);
-    }
-    match at_n {
-        Some(k) if k < s.len() => {
-            let a = match &s[..k] {
-                b"" | b"+" => 1,
-                b"-" => -1,
-                f => signed(f, true)?,
-            };
-            let b = if k + 1 >= s.len() { 0 } else { signed(&s[k + 1..], false)? };
-            Some((a, b))
-        }
-        _ => Some((0, signed(s, true)?)),
-    }
-}
-
-/// Where the `of` of an `An+B of S` is in `t[from..to]`, if it has one.
-fn of_at(t: &[Tok], from: usize, to: usize) -> Option<usize> {
-    let mut k = from;
-    for tok in t.iter().skip(from).take(to.saturating_sub(from)) {
-        if let Tok::Ident(x) = tok {
-            if eq_ignore_case(x.as_slice(), b"of") {
-                return Some(k);
-            }
-        }
-        k = k.saturating_add(1);
-    }
-    None
-}
-
-/// An integer with a sign (which may be left out where `optional`), below 10^9 in size.
-fn signed(s: &[u8], optional: bool) -> Option<i64> {
-    if s.len() == 0 {
-        return None;
-    }
-    let (neg, digits) = match s[0] {
-        b'+' => (false, &s[1..]),
-        b'-' => (true, &s[1..]),
-        _ => {
-            if !optional {
-                return None;
-            }
-            (false, s)
-        }
-    };
-    if digits.len() == 0 || digits.len() > 9 {
-        return None;
-    }
-    let mut v: i64 = 0;
-    for &c in digits {
-        if c < b'0' || c > b'9' {
-            return None;
-        }
-        v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
-    }
-    Some(if neg { 0i64.saturating_sub(v) } else { v })
 }
 
 /// Element `e`'s place among its siblings, from 1: counting those before it (or after it, by
@@ -1265,7 +459,7 @@ fn place(dom: &Dom, links: &[Option<usize>], e: usize, typed: bool) -> i64 {
 }
 
 /// Whether place `p` (from 1) is `An+B` for some `n` of 0 or more.
-fn nth(a: i64, b: i64, p: i64) -> bool {
+pub fn nth(a: i64, b: i64, p: i64) -> bool {
     let big: i64 = 1 << 40;
     let a = a.max(0 - big).min(big);
     let d = p.max(0 - big).min(big) - b.max(0 - big).min(big);
@@ -1409,68 +603,10 @@ fn matches_pseudo(dom: &Dom, tree: &Tree, p: Pseudo, e: usize) -> bool {
         Pseudo::Focus => crate::state::has(dom, e, crate::state::FOCUS),
         Pseudo::FocusWithin => crate::state::has(dom, e, crate::state::WITHIN),
         Pseudo::FocusVisible => crate::state::has(dom, e, crate::state::VISIBLE),
-        Pseudo::Checked => crate::state::checked(dom, e),
+        Pseudo::Checked => crate::state::checked(dom, e) || crate::forms::shown(dom, e),
+        Pseudo::Defined => crate::forms::defined(dom, e),
+        Pseudo::Form(s) => crate::forms::matches(dom, s, e),
     }
-}
-
-/// Whether `e` is an HTML element named `name`.
-fn html_named(dom: &Dom, e: usize, name: &[u8]) -> bool {
-    match dom.element(e) {
-        Some(el) => el.ns == Ns::Html && el.name.as_slice() == name,
-        None => false,
-    }
-}
-
-/// The elements `:enabled` and `:disabled` are about.
-fn disableable(dom: &Dom, e: usize) -> bool {
-    html_named(dom, e, b"button") || html_named(dom, e, b"input") || html_named(dom, e, b"select")
-        || html_named(dom, e, b"textarea") || html_named(dom, e, b"optgroup") || html_named(dom, e, b"option")
-        || html_named(dom, e, b"fieldset")
-}
-
-/// Whether `c` is the first `legend` child of `f`.
-fn first_legend(dom: &Dom, f: usize, c: usize) -> bool {
-    for &k in dom.children(f) {
-        if html_named(dom, k, b"legend") {
-            return k == c;
-        }
-    }
-    false
-}
-
-/// Whether a disableable element is disabled: by its own `disabled` attribute; an `option` by
-/// its `optgroup` parent's; and the others by a disabled `fieldset` it is in, unless it is in
-/// that fieldset's first `legend` child.
-fn disabled(dom: &Dom, e: usize) -> bool {
-    if attribute_value(dom, e, b"disabled").is_some() {
-        return true;
-    }
-    if html_named(dom, e, b"option") {
-        return match dom.parent(e) {
-            Some(p) => html_named(dom, p, b"optgroup") && attribute_value(dom, p, b"disabled").is_some(),
-            None => false,
-        };
-    }
-    if html_named(dom, e, b"optgroup") {
-        return false;
-    }
-    let mut child = e;
-    let mut k: usize = 0;
-    while k < 4096 {
-        k += 1;
-        match dom.parent(child) {
-            Some(p) => {
-                if html_named(dom, p, b"fieldset") && attribute_value(dom, p, b"disabled").is_some()
-                    && !first_legend(dom, p, child)
-                {
-                    return true;
-                }
-                child = p;
-            }
-            None => return false,
-        }
-    }
-    false
 }
 
 /// The name a type selector compares with: an element in another namespace, named
@@ -1545,151 +681,4 @@ pub fn matches_all(dom: &Dom, tree: &Tree, simples: &[Simple], e: usize) -> bool
         }
     }
     true
-}
-
-fn matches_any(dom: &Dom, tree: &Tree, alts: &[Vec<Simple>], e: usize) -> bool {
-    for a in alts {
-        if matches_all(dom, tree, a.as_slice(), e) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether element `e` matches compound `c`.
-pub fn matches_compound(dom: &Dom, tree: &Tree, c: &Compound, e: usize) -> bool {
-    if !matches_fields(dom, tree, c.simples.as_slice(), c.not.as_slice(), c.is.as_slice(), c.nth_of.as_slice(), e) {
-        return false;
-    }
-    for rel in c.has.as_slice() {
-        if !crate::has::matches(dom, tree, rel.as_slice(), e) {
-            return false;
-        }
-    }
-    for rel in c.not_has.as_slice() {
-        if crate::has::matches(dom, tree, rel.as_slice(), e) {
-            return false;
-        }
-    }
-    for alts in c.chains.as_slice() {
-        if !crate::chain::matches(dom, tree, alts.as_slice(), e) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Whether element `e` matches compound `p`.
-pub fn matches_plain(dom: &Dom, tree: &Tree, p: &Plain, e: usize) -> bool {
-    matches_fields(dom, tree, p.simples.as_slice(), p.not.as_slice(), p.is.as_slice(), p.nth_of.as_slice(), e)
-}
-
-fn matches_fields(dom: &Dom, tree: &Tree, simples: &[Simple], not: &[Vec<Vec<Simple>>], is: &[Vec<Vec<Simple>>], nth_of: &[(i64, i64, bool, Vec<Vec<Simple>>)], e: usize) -> bool {
-    if !is_element(dom, e) || !matches_all(dom, tree, simples, e) {
-        return false;
-    }
-    for alts in not {
-        if matches_any(dom, tree, alts.as_slice(), e) {
-            return false;
-        }
-    }
-    for alts in is {
-        if !matches_any(dom, tree, alts.as_slice(), e) {
-            return false;
-        }
-    }
-    for (a, b, last, alts) in nth_of {
-        let alts = alts.as_slice();
-        if !matches_any(dom, tree, alts, e) {
-            return false;
-        }
-        let links = if *last { tree.next.as_slice() } else { tree.prev.as_slice() };
-        if !nth(*a, *b, place_among(dom, tree, links, alts, e)) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Element `e`'s place, from 1, among its siblings before it (or after it, by `links`) that
-/// match one of `alts`.
-fn place_among(dom: &Dom, tree: &Tree, links: &[Option<usize>], alts: &[Vec<Simple>], e: usize) -> i64 {
-    let mut cur = get(links, e);
-    let mut count: i64 = 1;
-    let mut budget = dom.len();
-    while budget > 0 {
-        budget -= 1;
-        match cur {
-            Some(s) => {
-                if matches_any(dom, tree, alts, s) {
-                    count = count.saturating_add(1);
-                }
-                cur = get(links, s);
-            }
-            None => return count,
-        }
-    }
-    count
-}
-
-/// The elements `sel` matches, as flags indexed by node.
-pub fn select(dom: &Dom, tree: &Tree, sel: &Selector) -> Vec<bool> {
-    let n = dom.len();
-    let order = tree.order.as_slice();
-    let mut cur = falses(n);
-    if sel.parts.len() == 0 || absent(tree, sel) {
-        return cur;
-    }
-    for &e in candidates(tree, &sel.parts[0]) {
-        if matches_compound(dom, tree, &sel.parts[0], e) && e < cur.len() {
-            cur[e] = true;
-        }
-    }
-    let mut k: usize = 1;
-    while k < sel.parts.len() {
-        let part = &sel.parts[k];
-        let comb = if k - 1 < sel.combs.len() { sel.combs[k - 1] } else { Comb::Descendant };
-        // `reach[e]`: whether `e` has the relation `comb` to a marked element. Tree order visits
-        // a node's parent and previous siblings before it, so `reach` of those is already known.
-        let mut reach = falses(n);
-        for &e in order {
-            let link = match comb {
-                Comb::Descendant | Comb::Child => dom.parent(e),
-                Comb::Next | Comb::Subsequent => get(tree.prev.as_slice(), e),
-            };
-            if let Some(l) = link {
-                let marked = flag(cur.as_slice(), l);
-                let r = match comb {
-                    Comb::Child | Comb::Next => marked,
-                    Comb::Descendant | Comb::Subsequent => marked || flag(reach.as_slice(), l),
-                };
-                if r && e < reach.len() {
-                    reach[e] = true;
-                }
-            }
-        }
-        let mut nxt = falses(n);
-        for &e in candidates(tree, part) {
-            if flag(reach.as_slice(), e) && matches_compound(dom, tree, part, e) && e < nxt.len() {
-                nxt[e] = true;
-            }
-        }
-        cur = nxt;
-        k += 1;
-    }
-    if sel.pseudo == 0 {
-        return cur;
-    }
-    // The stand-ins of that kind whose elements match.
-    let mut out = falses(n);
-    for &e in order {
-        if generated(dom, e) == sel.pseudo {
-            if let Some(p) = dom.parent(e) {
-                if flag(cur.as_slice(), p) && e < out.len() {
-                    out[e] = true;
-                }
-            }
-        }
-    }
-    out
 }

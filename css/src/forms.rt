@@ -1,0 +1,615 @@
+//! The pseudo-classes of form controls' and other elements' states (Selectors 4 §13, HTML
+//! §4.16.3), from the markup, or from what the graphical browser says a control holds
+//! (`state::value`), as Chromium answers them.
+//!
+//! `:valid` and `:invalid` know a missing required value, an email address or URL without its
+//! `@` or scheme, and a number out of its range; not `pattern`, `step` and the other constraints.
+
+use html::{Data, Dom, Ns, Tag};
+use crate::parse::lower;
+use crate::selector::attribute_value;
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum State {
+    Required,
+    Optional,
+    ReadOnly,
+    ReadWrite,
+    PlaceholderShown,
+    Indeterminate,
+    Valid,
+    Invalid,
+    /// `:in-range` and `:out-of-range`: numbers with a `min` or a `max`.
+    InRange,
+    OutOfRange,
+    /// `:default`: what is checked or selected in the markup, and a form's first submit button.
+    Default,
+    /// `:open`: a `details` or `dialog` with `open`.
+    Open,
+}
+
+/// What an `input`'s `type` makes of it, for these states.
+#[derive(Clone, Copy, Drop, PartialEq)]
+enum Kind {
+    Text,
+    Email,
+    Url,
+    /// `number`, and the dates and times: typed into, but their value may not be text.
+    Number,
+    Date,
+    Check,
+    Radio,
+    File,
+    /// `range`, `color` and `submit`: never empty.
+    Always,
+    /// `hidden`, `button`, `reset` and `image`: never validated.
+    Barred,
+}
+
+fn kind(dom: &Dom, e: usize) -> Kind {
+    let Some(t) = attribute_value(dom, e, b"type") else {
+        return Kind::Text
+    };
+    let t = lower(t);
+    match t.as_slice() {
+        b"email" => Kind::Email,
+        b"url" => Kind::Url,
+        b"number" => Kind::Number,
+        b"date" | b"month" | b"week" | b"time" | b"datetime-local" => Kind::Date,
+        b"checkbox" => Kind::Check,
+        b"radio" => Kind::Radio,
+        b"file" => Kind::File,
+        b"range" | b"color" | b"submit" => Kind::Always,
+        b"hidden" | b"button" | b"reset" | b"image" => Kind::Barred,
+        _ => Kind::Text,
+    }
+}
+
+fn has(dom: &Dom, e: usize, name: &[u8]) -> bool {
+    attribute_value(dom, e, name).is_some()
+}
+
+/// Whether HTML element `e` is in state `s`.
+pub fn matches(dom: &Dom, s: State, e: usize) -> bool {
+    match dom.element(e) {
+        Some(el) => if el.ns != Ns::Html { return false; },
+        None => return false,
+    }
+    match s {
+        State::Required => required(dom, e),
+        State::Optional => {
+            (dom.is_html(e, Tag::Input) || dom.is_html(e, Tag::Select) || dom.is_html(e, Tag::Textarea)
+                || dom.is_html(e, Tag::Button)) && !required(dom, e)
+        }
+        State::ReadOnly => !writable(dom, e),
+        State::ReadWrite => writable(dom, e),
+        State::PlaceholderShown => {
+            let takes = dom.is_html(e, Tag::Textarea) || (dom.is_html(e, Tag::Input) && match kind(dom, e) {
+                Kind::Text | Kind::Email | Kind::Url | Kind::Number => true,
+                _ => false,
+            });
+            takes && has(dom, e, b"placeholder") && empty(dom, e)
+        }
+        State::Indeterminate => {
+            if dom.is_html(e, Tag::Input) {
+                kind(dom, e) == Kind::Radio && !group(dom, e).1
+            } else {
+                html_named(dom, e, b"progress") && !has(dom, e, b"value")
+            }
+        }
+        State::Valid => validity(dom, e) == Some(true),
+        State::Invalid => validity(dom, e) == Some(false),
+        State::InRange => within(dom, e) == Some(true),
+        State::OutOfRange => within(dom, e) == Some(false),
+        State::Default => {
+            if dom.is_html(e, Tag::Option) {
+                has(dom, e, b"selected")
+            } else if crate::state::checkable(dom, e) {
+                has(dom, e, b"checked")
+            } else {
+                submits(dom, e) && first_button(dom, e)
+            }
+        }
+        State::Open => (dom.is_html(e, Tag::Details) || dom.is_html(e, Tag::Dialog)) && has(dom, e, b"open"),
+    }
+}
+
+/// Whether `required` is set on a control that it applies to.
+fn required(dom: &Dom, e: usize) -> bool {
+    if !has(dom, e, b"required") {
+        return false;
+    }
+    if dom.is_html(e, Tag::Input) {
+        let k = kind(dom, e);
+        return k != Kind::Always && k != Kind::Barred;
+    }
+    dom.is_html(e, Tag::Select) || dom.is_html(e, Tag::Textarea)
+}
+
+/// Whether the user can change `e`'s text (`:read-write`): a text control that is neither
+/// read-only nor disabled, or an element that is edited in place.
+fn writable(dom: &Dom, e: usize) -> bool {
+    let text = dom.is_html(e, Tag::Textarea) || (dom.is_html(e, Tag::Input) && match kind(dom, e) {
+        Kind::Text | Kind::Email | Kind::Url | Kind::Number | Kind::Date => true,
+        _ => false,
+    });
+    if text {
+        return !has(dom, e, b"readonly") && !disabled(dom, e);
+    }
+    if dom.is_html(e, Tag::Input) {
+        return false;
+    }
+    let mut x = e;
+    for _ in 0..4096 {
+        if let Some(v) = attribute_value(dom, x, b"contenteditable") {
+            let v = lower(v);
+            match v.as_slice() {
+                b"" | b"true" | b"plaintext-only" => return true,
+                b"false" => return false,
+                _ => {}
+            }
+        }
+        match dom.parent(x) {
+            Some(p) => x = p,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Whether text control `e` holds no text.
+fn empty(dom: &Dom, e: usize) -> bool {
+    if let Some(v) = crate::state::value(dom, e) {
+        return v.len() == 0;
+    }
+    if dom.is_html(e, Tag::Input) {
+        return match attribute_value(dom, e, b"value") {
+            // A number's value that isn't one is dropped.
+            Some(v) => v.len() == 0 || (kind(dom, e) == Kind::Number && !numeric(v)),
+            None => true,
+        };
+    }
+    for &c in dom.children(e) {
+        if let Some(node) = dom.node(c) {
+            if let Data::Text(s) = &node.data {
+                if s.len() > 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `v` starts as a number does and has nothing a number can't.
+fn numeric(v: &[u8]) -> bool {
+    let mut digit = false;
+    for &c in v {
+        match c {
+            b'0' | b'1' | b'2' | b'3' | b'4' | b'5' | b'6' | b'7' | b'8' | b'9' => digit = true,
+            b'-' | b'+' | b'.' | b'e' | b'E' => {}
+            _ => return false,
+        }
+    }
+    digit
+}
+
+/// Whether radio button `e`'s group (those of its name in its form, or the document) has one
+/// that is required, and one that is checked.
+fn group(dom: &Dom, e: usize) -> (bool, bool) {
+    let alone = (has(dom, e, b"required"), crate::state::checked(dom, e));
+    let name = match attribute_value(dom, e, b"name") {
+        Some(n) if n.len() > 0 => n,
+        _ => return (false, alone.1),
+    };
+    let mut top = e;
+    for _ in 0..4096 {
+        match dom.parent(top) {
+            Some(p) => top = p,
+            None => break,
+        }
+        if dom.is_html(top, Tag::Form) {
+            break;
+        }
+    }
+    let mut found = alone;
+    let mut stack: Vec<usize> = [top].to_vec();
+    for _ in 0..dom.len() {
+        let Some(x) = stack.pop() else {
+            break
+        };
+        if dom.is_html(x, Tag::Input) && kind(dom, x) == Kind::Radio && attribute_value(dom, x, b"name") == Some(name) {
+            found = (found.0 || has(dom, x, b"required"), found.1 || crate::state::checked(dom, x));
+        }
+        for &c in dom.children(x) {
+            stack.push(c);
+        }
+    }
+    found
+}
+
+/// Whether what `e` holds is valid; None for an element that isn't validated. A form or fieldset
+/// is as valid as the controls in it.
+fn validity(dom: &Dom, e: usize) -> Option<bool> {
+    if dom.is_html(e, Tag::Form) || dom.is_html(e, Tag::Fieldset) {
+        let mut stack: Vec<usize> = Vec::new();
+        for &c in dom.children(e) {
+            stack.push(c);
+        }
+        for _ in 0..dom.len() {
+            let Some(x) = stack.pop() else {
+                break
+            };
+            if control(dom, x) == Some(false) {
+                return Some(false);
+            }
+            for &c in dom.children(x) {
+                stack.push(c);
+            }
+        }
+        return Some(true);
+    }
+    control(dom, e)
+}
+
+/// `validity` of one control.
+fn control(dom: &Dom, e: usize) -> Option<bool> {
+    if dom.is_html(e, Tag::Input) {
+        let k = kind(dom, e);
+        if k == Kind::Barred || has(dom, e, b"readonly") || disabled(dom, e) {
+            return None;
+        }
+        let needed = required(dom, e);
+        return Some(match k {
+            Kind::Check => !needed || crate::state::checked(dom, e),
+            Kind::Radio => {
+                let (needed, checked) = group(dom, e);
+                !needed || checked
+            }
+            Kind::Always => true,
+            Kind::File | Kind::Date => !needed || (k == Kind::Date && dated(dom, e)),
+            _ => {
+                if empty(dom, e) {
+                    !needed
+                } else {
+                    let v = crate::state::value(dom, e).or(attribute_value(dom, e, b"value")).unwrap_or(b"");
+                    match k {
+                        Kind::Email => mail(v),
+                        Kind::Url => schemed(v),
+                        Kind::Number => within(dom, e) != Some(false),
+                        _ => true,
+                    }
+                }
+            }
+        });
+    }
+    if dom.is_html(e, Tag::Textarea) {
+        if has(dom, e, b"readonly") || disabled(dom, e) {
+            return None;
+        }
+        return Some(!required(dom, e) || !empty(dom, e));
+    }
+    if dom.is_html(e, Tag::Select) {
+        if disabled(dom, e) {
+            return None;
+        }
+        return Some(!required(dom, e) || chosen(dom, e));
+    }
+    if dom.is_html(e, Tag::Button) {
+        return if submits(dom, e) && !disabled(dom, e) { Some(true) } else { None };
+    }
+    None
+}
+
+/// Whether `e` is a submit button.
+fn submits(dom: &Dom, e: usize) -> bool {
+    let input = dom.is_html(e, Tag::Input);
+    if !input && !dom.is_html(e, Tag::Button) {
+        return false;
+    }
+    match attribute_value(dom, e, b"type") {
+        Some(t) => {
+            let t = lower(t);
+            let t = t.as_slice();
+            if input { t == b"submit" || t == b"image" } else { t != b"button" && t != b"reset" }
+        }
+        None => !input,
+    }
+}
+
+/// Whether submit button `e` is the first in its form.
+fn first_button(dom: &Dom, e: usize) -> bool {
+    let mut top = e;
+    let mut form = false;
+    for _ in 0..4096 {
+        match dom.parent(top) {
+            Some(p) => top = p,
+            None => break,
+        }
+        if dom.is_html(top, Tag::Form) {
+            form = true;
+            break;
+        }
+    }
+    if !form {
+        return false;
+    }
+    let mut stack: Vec<usize> = [top].to_vec();
+    for _ in 0..dom.len() {
+        let Some(x) = stack.pop() else {
+            break
+        };
+        if submits(dom, x) {
+            return x == e;
+        }
+        for &c in dom.children(x).iter().rev() {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+/// Whether number control `e` holds a number no less than its `min` and no more than its `max`;
+/// None without either, or for another element.
+fn within(dom: &Dom, e: usize) -> Option<bool> {
+    if !dom.is_html(e, Tag::Input) || has(dom, e, b"readonly") || disabled(dom, e) {
+        return None;
+    }
+    // A slider's value is always moved into its range.
+    let slider = match attribute_value(dom, e, b"type") {
+        Some(t) => lower(t).as_slice() == b"range",
+        None => false,
+    };
+    if slider {
+        return Some(true);
+    }
+    if kind(dom, e) != Kind::Number {
+        return None;
+    }
+    let min = attribute_value(dom, e, b"min").and_then(crate::calc::number);
+    let max = attribute_value(dom, e, b"max").and_then(crate::calc::number);
+    if min.is_none() && max.is_none() {
+        return None;
+    }
+    let v = crate::state::value(dom, e).or(attribute_value(dom, e, b"value")).unwrap_or(b"");
+    let Some(x) = crate::calc::number(v) else {
+        return Some(true)
+    };
+    let low = match min {
+        Some(m) => x < m,
+        None => false,
+    };
+    let high = match max {
+        Some(m) => x > m,
+        None => false,
+    };
+    Some(!low && !high)
+}
+
+/// Whether option `e` is the one its menu shows because none in it is selected: the first that
+/// isn't disabled.
+pub fn shown(dom: &Dom, e: usize) -> bool {
+    if !dom.is_html(e, Tag::Option) {
+        return false;
+    }
+    let mut menu = e;
+    for _ in 0..8 {
+        match dom.parent(menu) {
+            Some(p) => menu = p,
+            None => return false,
+        }
+        if dom.is_html(menu, Tag::Select) {
+            break;
+        }
+    }
+    if !dom.is_html(menu, Tag::Select) || listed(dom, menu) {
+        return false;
+    }
+    let mut first: Option<usize> = None;
+    let mut stack: Vec<usize> = [menu].to_vec();
+    for _ in 0..dom.len() {
+        let Some(x) = stack.pop() else {
+            break
+        };
+        if dom.is_html(x, Tag::Option) {
+            if crate::state::checked(dom, x) {
+                return false;
+            }
+            if first.is_none() && !disabled(dom, x) {
+                first = Some(x);
+            }
+            continue;
+        }
+        for &c in dom.children(x).iter().rev() {
+            stack.push(c);
+        }
+    }
+    first == Some(e)
+}
+
+/// Whether `select` element `e` is a list box, not a menu.
+fn listed(dom: &Dom, e: usize) -> bool {
+    has(dom, e, b"multiple") || match attribute_value(dom, e, b"size") {
+        Some(v) => v != b"1" && v != b"0" && v != b"",
+        None => false,
+    }
+}
+
+/// Whether a date or time control holds one: its value starts with a digit.
+fn dated(dom: &Dom, e: usize) -> bool {
+    let v = crate::state::value(dom, e).or(attribute_value(dom, e, b"value")).unwrap_or(b"");
+    match v.first() {
+        Some(c) => *c >= b'0' && *c <= b'9',
+        None => false,
+    }
+}
+
+/// Whether `v` has an `@` with something on each side of it.
+fn mail(v: &[u8]) -> bool {
+    let mut before = false;
+    let mut at = false;
+    let mut after = false;
+    for &c in v {
+        if c == b'@' {
+            if at || !before {
+                return false;
+            }
+            at = true;
+        } else if c == b' ' {
+            return false;
+        } else if at {
+            after = true;
+        } else {
+            before = true;
+        }
+    }
+    after
+}
+
+/// Whether `v` starts with a URL's scheme.
+fn schemed(v: &[u8]) -> bool {
+    let mut first = true;
+    for &c in v {
+        let letter = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z');
+        if c == b':' {
+            return !first;
+        }
+        if !letter && (first || !((c >= b'0' && c <= b'9') || c == b'+' || c == b'-' || c == b'.')) {
+            return false;
+        }
+        first = false;
+    }
+    false
+}
+
+/// Whether required `select` element `e` has a choice made: the option selected isn't the
+/// placeholder, its first with no value.
+fn chosen(dom: &Dom, e: usize) -> bool {
+    let list = listed(dom, e);
+    let mut first: Option<usize> = None;
+    let mut stack: Vec<usize> = Vec::new();
+    for &c in dom.children(e).iter().rev() {
+        stack.push(c);
+    }
+    for _ in 0..dom.len() {
+        let Some(x) = stack.pop() else {
+            break
+        };
+        if dom.is_html(x, Tag::Option) {
+            let blank = match attribute_value(dom, x, b"value") {
+                Some(v) => v.len() == 0,
+                None => dom.children(x).len() == 0,
+            };
+            let placeholder = !list && first.is_none() && blank;
+            if crate::state::checked(dom, x) {
+                return !placeholder;
+            }
+            if first.is_none() {
+                first = Some(if placeholder { 0 } else { 1 });
+            }
+            continue;
+        }
+        for &c in dom.children(x).iter().rev() {
+            stack.push(c);
+        }
+    }
+    // A menu shows its first option when none is selected.
+    !list && first == Some(1)
+}
+
+/// `:defined`: every element but a custom one, as none is defined here, unless the graphical
+/// browser marked the scripts' ones (`state::DEFINED`).
+pub fn defined(dom: &Dom, e: usize) -> bool {
+    let Some(el) = dom.element(e) else {
+        return false
+    };
+    if el.ns != Ns::Html {
+        return true;
+    }
+    if !custom_name(el.name.as_slice()) && !has(dom, e, b"is") {
+        return true;
+    }
+    crate::state::has(dom, e, crate::state::DEFINED)
+}
+
+/// Whether `name` is a valid custom element name (HTML §4.13.3): a hyphen in it, a lowercase
+/// letter first, no uppercase one, and not one of SVG's and MathML's.
+pub fn custom_name(name: &[u8]) -> bool {
+    match name {
+        b"annotation-xml" | b"color-profile" | b"font-face" | b"font-face-src" | b"font-face-uri"
+        | b"font-face-format" | b"font-face-name" | b"missing-glyph" => return false,
+        _ => {}
+    }
+    match name.first() {
+        Some(c) if *c >= b'a' && *c <= b'z' => {}
+        _ => return false,
+    }
+    let mut hyphen = false;
+    for &c in name {
+        if c >= b'A' && c <= b'Z' {
+            return false;
+        }
+        hyphen = hyphen || c == b'-';
+    }
+    hyphen
+}
+
+/// Whether `e` is an HTML element named `name`.
+fn html_named(dom: &Dom, e: usize, name: &[u8]) -> bool {
+    match dom.element(e) {
+        Some(el) => el.ns == Ns::Html && el.name.as_slice() == name,
+        None => false,
+    }
+}
+
+/// The elements `:enabled` and `:disabled` are about.
+pub fn disableable(dom: &Dom, e: usize) -> bool {
+    html_named(dom, e, b"button") || html_named(dom, e, b"input") || html_named(dom, e, b"select")
+        || html_named(dom, e, b"textarea") || html_named(dom, e, b"optgroup") || html_named(dom, e, b"option")
+        || html_named(dom, e, b"fieldset")
+}
+
+/// Whether `c` is the first `legend` child of `f`.
+fn first_legend(dom: &Dom, f: usize, c: usize) -> bool {
+    for &k in dom.children(f) {
+        if html_named(dom, k, b"legend") {
+            return k == c;
+        }
+    }
+    false
+}
+
+/// Whether a disableable element is disabled: by its own `disabled` attribute; an `option` by
+/// its `optgroup` parent's; and the others by a disabled `fieldset` it is in, unless it is in
+/// that fieldset's first `legend` child.
+pub fn disabled(dom: &Dom, e: usize) -> bool {
+    if attribute_value(dom, e, b"disabled").is_some() {
+        return true;
+    }
+    if html_named(dom, e, b"option") {
+        return match dom.parent(e) {
+            Some(p) => html_named(dom, p, b"optgroup") && attribute_value(dom, p, b"disabled").is_some(),
+            None => false,
+        };
+    }
+    if html_named(dom, e, b"optgroup") {
+        return false;
+    }
+    let mut child = e;
+    let mut k: usize = 0;
+    while k < 4096 {
+        k += 1;
+        match dom.parent(child) {
+            Some(p) => {
+                if html_named(dom, p, b"fieldset") && attribute_value(dom, p, b"disabled").is_some()
+                    && !first_legend(dom, p, child)
+                {
+                    return true;
+                }
+                child = p;
+            }
+            None => return false,
+        }
+    }
+    false
+}

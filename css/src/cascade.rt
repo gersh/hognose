@@ -11,7 +11,7 @@
 use html::{Dom, Ns, Quirks};
 use crate::media::Screen;
 use crate::parse::{Decl, lower, media_matches, style_attribute, stylesheet_on};
-use crate::selector::{Tree, parse_list, select, tree};
+use crate::selector::{Tree, matched, parse_list, tree};
 use crate::syntax::{Tok, tokenize};
 use crate::deferred::{Deferred, Filed};
 use crate::vars::Vars;
@@ -352,13 +352,78 @@ fn keyword(value: &[Tok]) -> Option<Vec<u8>> {
     if w.len() == 1 { w.pop() } else { None }
 }
 
+/// A `display` value as one of the one-word ones, lowercase, or `None` if it isn't valid. Two
+/// words are an outer and an inner type in either order (CSS Display 3 §2), of which `list-item`
+/// takes three; a `list-item` that isn't a plain block keeps its box and loses its marker.
+pub fn display_word(value: &[Tok]) -> Option<Vec<u8>> {
+    let mut w = words(value)?;
+    if w.len() == 1 {
+        let one = w.pop()?;
+        if one.as_slice() == b"flow" {
+            return Some(b"block".to_vec());
+        }
+        return if display(one.as_slice()).is_some() { Some(one) } else { None };
+    }
+    let mut inline: Option<bool> = None;
+    let mut inner: Option<Vec<u8>> = None;
+    let mut item = false;
+    for x in w {
+        match x.as_slice() {
+            b"block" | b"inline" => {
+                if inline.is_some() {
+                    return None;
+                }
+                inline = Some(x.as_slice() == b"inline");
+            }
+            b"list-item" => {
+                if item {
+                    return None;
+                }
+                item = true;
+            }
+            b"flow" | b"flow-root" | b"flex" | b"grid" | b"table" | b"ruby" | b"math" => {
+                if inner.is_some() {
+                    return None;
+                }
+                inner = Some(x);
+            }
+            _ => return None,
+        }
+    }
+    let inner = inner.unwrap_or(b"flow".to_vec());
+    let inner = inner.as_slice();
+    if item && inner != b"flow" && inner != b"flow-root" {
+        return None;
+    }
+    let out: &[u8] = if inline.unwrap_or(false) {
+        match inner {
+            b"flow" => b"inline",
+            b"flow-root" => b"inline-block",
+            b"flex" => b"inline-flex",
+            b"grid" => b"inline-grid",
+            b"table" => b"inline-table",
+            b"ruby" => b"ruby",
+            _ => b"math",
+        }
+    } else if item {
+        b"list-item"
+    } else {
+        match inner {
+            b"flow" | b"ruby" | b"math" => b"block",
+            _ => inner,
+        }
+    };
+    Some(out.to_vec())
+}
+
 fn display(w: &[u8]) -> Option<Display> {
     match w {
         b"none" => Some(Display::None),
-        b"inline" | b"ruby" | b"ruby-text" => Some(Display::Inline),
-        b"block" | b"flex" | b"grid" | b"flow-root" | b"run-in" => Some(Display::Block),
+        b"inline" | b"ruby" | b"ruby-text" | b"math" => Some(Display::Inline),
+        // The prefixed ones are the Compatibility Standard's (§3.1) and Overflow 4's (§5.4).
+        b"block" | b"flex" | b"grid" | b"flow-root" | b"-webkit-box" | b"-webkit-flex" => Some(Display::Block),
         b"list-item" => Some(Display::ListItem),
-        b"inline-block" | b"inline-flex" | b"inline-grid" => Some(Display::InlineBlock),
+        b"inline-block" | b"inline-flex" | b"inline-grid" | b"-webkit-inline-box" | b"-webkit-inline-flex" => Some(Display::InlineBlock),
         b"table" => Some(Display::Table),
         b"inline-table" => Some(Display::InlineTable),
         b"table-row-group" => Some(Display::TableRowGroup),
@@ -473,7 +538,7 @@ fn settings(d: &Decl, out: &mut Vec<Set>) {
     }
     match name {
         b"display" => {
-            if let Some(k) = keyword(v) {
+            if let Some(k) = display_word(v) {
                 if let Some(x) = display(k.as_slice()) {
                     out.push(Set { prop: Prop::Display, value: Value::Display(x), important });
                 }
@@ -841,9 +906,8 @@ pub fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, screen: Option<Scr
             continue;
         }
         for sel in selectors.as_slice() {
-            let marked = select(dom, t, sel);
-            for &e in t.order.as_slice() {
-                if e < marked.len() && marked[e] && (ua || outside || !in_shadow(dom, e)) {
+            for &e in matched(dom, t, sel).as_slice() {
+                if ua || outside || !in_shadow(dom, e) {
                     apply(e, sets.as_slice(), kept.as_slice(), ua, sel.specificity, pending, later);
                 }
             }
