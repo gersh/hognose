@@ -45,11 +45,14 @@ control with the keyboard.
   own (no kerning across the cut), and beside a broken image's icon the next word is cut to
   the room there, as beside the float Chromium makes of the icon. Not done: combining marks
   are cut from their letters.
-- `-webkit-line-clamp` (`line_clamp.rt`): a vertical `display: -webkit-box` is laid out as a
-  block that holds its floats, and with a clamp of N its content ends at its N-th line's
+- `-webkit-line-clamp` (`line_clamp.rt`): a vertical `display: -webkit-box` with a clamp of N
+  is laid out as a block that holds its floats, and its content ends at its N-th line's
   bottom. Not done: lines in blocks inside it aren't counted, the last line shown gets no
-  ellipsis, and a horizontal `-webkit-box` is laid out as a flex row, where Chromium keeps
-  its items inline (the old flexbox).
+  ellipsis.
+- Any other `-webkit-box` is a flex container that the `-webkit-box-` properties arrange
+  (`visual/src/legacy_box.rt`), as Chromium has it: a run of its children that are inline
+  makes one anonymous item instead of an item each, and an item starts no wider than the box
+  and shrinks, by its `-webkit-box-flex`, below its content's least width.
 - A `<button>`'s content is centred vertically when the button is taller than it (`button.rt`),
   as Chromium's button layout does; an absolutely positioned child isn't moved with it.
 - Soft hyphens (`&shy;`, U+00AD): not drawn nor measured, but a line may break after one, and
@@ -149,7 +152,7 @@ control with the keyboard.
   Chromium's results: a second such block right after one collapses through when the floats
   came out of a first child joined with the parent's top margin, and a last such child keeps its
   bottom margin inside its parent).
-- Flexbox: `display: flex` (and `-webkit-box`), `flex-direction` (row, column, reversed rows),
+- Flexbox: `display: flex`, `flex-direction` (row, column, reversed rows),
   `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
   automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
   center, baseline), `align-content` for the lines of a multi-line row container of a set

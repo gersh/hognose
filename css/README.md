@@ -279,6 +279,7 @@ keeps its first two names, declared or not.
     (`forms.rt`) are the markup's, or for a control the reader changed what the graphical browser
     says it holds (`hognose-value`). Validity knows missing required values, addresses without
     `@`, URLs without a scheme and numbers out of range, not `pattern` or `step`.
+  - `:nth-child(An+B of S)` takes a pseudo-element in `S`, as Chromium does; it matches nothing.
   - The other dynamic pseudo-classes (`:target`, `:visited`, `:autofill`, `:fullscreen`, ...)
     never match. Neither do pseudo-elements other than `::before` and `::after`.
 - **Generated content** (`generated.rt`, for the graphical browser): `generate` adds to a copy
@@ -321,6 +322,8 @@ keeps its first two names, declared or not.
     function, the order of components and most limits on their number aren't checked. It is yes
     for properties Hognose doesn't draw, too.
   - `@layer`, `@container` and other block at-rules are skipped with their contents.
+  - A declaration under one of the `-webkit-` names Chromium keeps for a standard property
+    (`-webkit-flex`, `-webkit-margin-start`, ...) is one of that property (`src/alias.rt`).
   - Nested style rules (CSS nesting) are skipped; the declarations around them still apply.
 - **Quadratic case:** `-of-type` pseudo-classes walk the siblings. 20,000 siblings that all have
   different tag names take 2.5 s.
