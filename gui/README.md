@@ -164,7 +164,7 @@ Not proved: that what is shown is what a browser would show. The tests check tha
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and
 what the site was asked for. After every step, the framebuffer built from incremental updates
 (CopyRect, ZRLE or Raw) must equal a full update of the same moment, which checks the damage and
-the copies. 60 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
+the copies. 61 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
 
 - the first frame; a link, back, forward, reload, Alt+Left; a link without scripts;
 - the wheel (with a CopyRect), Page Down, Home, End, and no update when nothing moved; a
@@ -197,7 +197,10 @@ the copies. 60 cases, all passing (the vncdotool one is skipped without `--vncdo
 - frames in frames (src in src, srcdoc in src, src in srcdoc) drawn; a child the parent's own
   `frame-src` refuses, or whose `frame-ancestors 'self'` or `X-Frame-Options: SAMEORIGIN`
   the page fails, not drawn; three levels and no fourth; a document framing itself ends
-  within 16 fetches; the 16-frame limit shared by every level;
+  within 16 fetches; the 16-frame limit shared by every level; a link in a frame in a frame
+  going in its frame (resolved against its URL), `_parent` sending the frame it is in, `_top`
+  the window, and a new document refused by the outer frame's own `frame-src` (not fetched) or
+  by `X-Frame-Options: SAMEORIGIN` under a page of another origin (not drawn);
 - the wheel over a frame scrolling it, not the page; stopping at its end; then scrolling the
   page; a frame no taller than its box passing the wheel on; the offset kept when the page is
   laid out again and dropped when the frame goes to another document; a click in a scrolled

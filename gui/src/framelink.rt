@@ -2,12 +2,12 @@
 //! which is laid out again as it was drawn (`boxes::frame::arrange`, at the size `frames` drew
 //! it) to find what it hits. A link there goes where its `target` (or the document's first
 //! `<base target>`) says: the frame, for none, `_self` or the frame's own `name`; the window
-//! for any other (`_top`, `_parent`, `_blank` and other names: a frame has no frames of its own
-//! and is in no window but this one). The frame's new document replaces its old one in the
+//! for any other (`_top`, `_blank`, other names, and `_parent` from a frame of the page). The frame's new document replaces its old one in the
 //! page's frames, with the documents of the frames in it, fetched as the first were
 //! (`loader::frames::navigate_frame`); one that refuses the page draws nothing. It is no step
-//! in the history. Only the page's own frames take clicks: one in a frame in a frame is a click
-//! in its parent's document, where its `<iframe>` is no link.
+//! in the history. A click in a frame in a frame is a click in its document, as it is drawn
+//! there, down to `boxes::frame::MAX_DEPTH` levels; `_parent` from one goes to the frame it is
+//! in. (Only the page's own frames scroll.)
 
 use boxes::control::hit;
 use html::{Dom, Tag};
@@ -19,21 +19,25 @@ use crate::page::*;
 #[derive(Drop)]
 pub struct Where {
     pub going: Going,
-    pub frame: Option<usize>,
+    pub frame: Option<Target>,
+}
+
+/// A frame a link loads a document in: its path (`boxes::frame::Page::path`), the URLs of the
+/// documents it is in (the page first) and the policy it loads under (the URL and
+/// `Content-Security-Policy` header of the nearest fetched document it is in; none for the
+/// page's), as `loader::frames::navigate_frame` takes them.
+#[derive(Clone, Drop)]
+pub struct Target {
+    pub path: Vec<usize>,
+    pub ancestors: Vec<web::url::Url>,
+    pub policy: Option<(web::url::Url, Vec<u8>)>,
 }
 
 /// The content box of frame `node`'s box in `a` (1/64 page pixels): its left, top, width and
 /// height.
 #[total]
 pub fn content_box(a: &Arranged, node: usize) -> Option<(i64, i64, i64, i64)> {
-    for bx in a.layout.boxes.as_slice() {
-        if bx.node == node && bx.kind == boxes::Kind::Image {
-            let x = bx.x.saturating_add(bx.content_left());
-            let y = bx.y.saturating_add(bx.content_top());
-            return Some((x, y, bx.content_width(), bx.h.saturating_sub(bx.vertical_extra()).max(0)));
-        }
-    }
-    None
+    content_box_in(&a.layout, node)
 }
 
 /// The frame under window point `(x, y)`, if what is there is one: its node, and the point in
@@ -60,8 +64,12 @@ pub fn frame_at(b: &Browser, x: i64, y: i64) -> Option<(usize, i64, i64)> {
 }
 
 /// Where the link at `(fx, fy)` (1/64 pixels) in frame `node`'s document goes, if there is one
-/// there: resolved against that document's base URL (its `<base href>`, against the URL it came
-/// from, or for a `srcdoc` the page's base URL), for the frame or the window by its target.
+/// there. A point in a frame in that document is a point in its document, a level down, as it
+/// is drawn there (at its top, at its content size), while `boxes::frame::MAX_DEPTH` allows.
+/// The link is resolved against its document's base URL (its `<base href>`, against the URL it
+/// came from, or for a `srcdoc` its parent's base URL), and goes to the frame it is in, for no
+/// target, `_self` or that frame's name; to the frame that frame is in, for `_parent` from a
+/// frame in a frame; else to the window.
 #[partial]
 #[unconfined]
 pub fn link_in_frame(b: &Browser, node: usize, fx: i64, fy: i64) -> Option<Where> {
@@ -69,11 +77,81 @@ pub fn link_in_frame(b: &Browser, node: usize, fx: i64, fy: i64) -> Option<Where
     let here = b.page.url.as_ref()?;
     let (_, _, cw, ch) = content_box(a, node)?;
     let (w, h) = boxes::frame::frame_size(cw, ch);
-    let (page, parts) = boxes::frame::source_of(&a.dom, &[], node, b.page.frames.as_slice())?;
+    let pages = b.page.frames.as_slice();
+    let (page, parts) = boxes::frame::source_of(&a.dom, &[], node, pages)?;
     let fonts = fonts_of(b);
-    let laid = boxes::frame::arrange(page, parts, fonts, w, h)?;
-    let d = boxes::frame::doc_of(&laid, fonts);
-    let mut m = hit(&d, &laid.layout, fx, fy)?;
+    let mut laid = boxes::frame::arrange(page, parts, fonts, w, h)?;
+    let mut parts = parts;
+    // Each frame on the way down: where it is, the documents it is in and the policy it loads
+    // under (its nearest fetched parent's), and its name.
+    let mut path: Vec<usize> = vec![node];
+    let mut targets: Vec<Target> = vec![Target { path: vec![node], ancestors: vec![here.clone()], policy: None }];
+    let mut name: Vec<u8> = match a.dom.attribute(node, b"name") {
+        Some(s) => s.to_vec(),
+        None => Vec::new(),
+    };
+    // The base URL of the document the frame is in.
+    let mut parent_base = loader::base_url(dom_of(&b.page), here);
+    let (mut x, mut y) = (fx, fy);
+    let mut m: usize = 0;
+    for _ in 0..boxes::frame::MAX_DEPTH {
+        m = {
+            let d = boxes::frame::doc_of(&laid, fonts);
+            hit(&d, &laid.layout, x, y)?
+        };
+        if path.len() >= boxes::frame::MAX_DEPTH || !laid.dom.is_html(m, Tag::Iframe) {
+            break;
+        }
+        let Some((cx, cy, cw, ch)) = content_box_in(&laid.layout, m) else {
+            break
+        };
+        let (w, h) = boxes::frame::frame_size(cw, ch);
+        let Some((ix, iy)) = boxes::frame::to_frame(x.saturating_sub(cx), y.saturating_sub(cy), cw, ch, w, h) else {
+            break
+        };
+        // What `boxes::frame::source_of` finds, its parts looked up apart from the document.
+        let mut pt: Option<&boxes::frame::Page> = None;
+        for p in pages {
+            if pt.is_none() && boxes::frame::is_at(p, path.as_slice(), m) {
+                pt = Some(p);
+            }
+        }
+        let arranged = match pt {
+            Some(p) => boxes::frame::arrange(p.html.as_slice(), Some(p), fonts, w, h),
+            None => match laid.dom.attribute(m, b"srcdoc") {
+                Some(src) => boxes::frame::arrange(src, None, fonts, w, h),
+                None => None,
+            },
+        };
+        let Some(l) = arranged else {
+            break
+        };
+        let inner = (l, pt);
+        let from = match parts {
+            Some(p) => p.url.clone()?,
+            None => parent_base.clone(),
+        };
+        parent_base = loader::base_url(&laid.dom, &from);
+        let last = targets.last()?;
+        let mut ancestors = last.ancestors.clone();
+        let mut policy = last.policy.clone();
+        if let Some(p) = parts {
+            if let Some(u) = &p.url {
+                ancestors.push(u.clone());
+                policy = Some((u.clone(), p.csp.clone()));
+            }
+        }
+        name = match laid.dom.attribute(m, b"name") {
+            Some(s) => s.to_vec(),
+            None => Vec::new(),
+        };
+        path.push(m);
+        targets.push(Target { path: path.clone(), ancestors, policy });
+        laid = inner.0;
+        parts = inner.1;
+        x = ix;
+        y = iy;
+    }
     // The link around what is hit (a stand-in for `::before` or `::after` is in its element).
     let dom = &laid.dom;
     let mut href: Option<Vec<u8>> = None;
@@ -98,20 +176,37 @@ pub fn link_in_frame(b: &Browser, node: usize, fx: i64, fy: i64) -> Option<Where
         Some(t) => t,
         None => base_target(dom),
     };
-    // A `srcdoc` document's URL is `about:srcdoc`, and its fallback base URL the page's.
+    // A `srcdoc` document's URL is `about:srcdoc`, and its fallback base URL its parent's.
     let from = match parts {
         Some(p) => p.url.clone()?,
-        None => loader::base_url(dom_of(&b.page), here),
+        None => parent_base,
     };
     let base = loader::base_url(dom, &from);
     let url = web::url::parse(href.as_slice(), Some(&base))?;
-    let name: &[u8] = match a.dom.attribute(node, b"name") {
-        Some(s) => s,
-        None => b"",
+    let k = targets.len();
+    let frame = if chooses_frame(target.as_slice(), name.as_slice()) {
+        targets.pop()
+    } else if k > 1 && is_parent(target.as_slice()) {
+        targets.pop();
+        targets.pop()
+    } else {
+        None
     };
-    let frame = if chooses_frame(target.as_slice(), name) { Some(node) } else { None };
     let origin = net::by_page(&from, frame.is_none());
     Some(Where { going: Going { url, form: None, origin, push: true, view: false }, frame })
+}
+
+/// The content box of frame `node`'s box in `l`, as `content_box` gives it.
+#[total]
+pub fn content_box_in(l: &boxes::Layout, node: usize) -> Option<(i64, i64, i64, i64)> {
+    for bx in l.boxes.as_slice() {
+        if bx.node == node && bx.kind == boxes::Kind::Image {
+            let x = bx.x.saturating_add(bx.content_left());
+            let y = bx.y.saturating_add(bx.content_top());
+            return Some((x, y, bx.content_width(), bx.h.saturating_sub(bx.vertical_extra()).max(0)));
+        }
+    }
+    None
 }
 
 /// The `target` of the document's first `<base>` that has one, or nothing.
@@ -149,6 +244,21 @@ fn is_self(t: &[u8]) -> bool
     true
 }
 
+/// Whether `t` is `_parent`, in any case.
+#[total]
+fn is_parent(t: &[u8]) -> bool {
+    if t.len() != 7 {
+        return false;
+    }
+    let k: &[u8] = b"_parent";
+    for i in 0..7usize {
+        if lower(t[i]) != k[i] {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether a link with target `target`, in a frame named `name`, goes in the frame: for no
 /// target, `_self` (in any case) or the frame's own name (exactly). Other keywords (`_top`,
 /// `_parent`, `_blank`) and other names go to the window, as does a name that begins with `_`.
@@ -176,22 +286,20 @@ pub fn chooses_frame(target: &[u8], name: &[u8]) -> bool
 #[unconfined]
 pub fn follow(b: &mut Browser, w: Where) {
     let Where { going, frame } = w;
-    let Some(node) = frame else {
+    let Some(t) = frame else {
         go(b, going.url, going.form, &going.origin, going.push);
         return
     };
     if is_loading(b) {
         return;
     }
-    let Some(here) = b.page.url.clone() else {
-        return
-    };
-    let docs = loader::frames::navigate_frame(node, &going.url, &here, &mut b.f);
-    // The frame's old document and those of the frames in it (paths that start at it) give
-    // way to the new ones, the frame's own first.
+    let Target { path, ancestors, policy } = t;
+    let docs = loader::frames::navigate_frame(path.clone(), &going.url, ancestors, policy, &mut b.f);
+    // The frame's old document and those of the frames in it (paths that start with its)
+    // give way to the new ones, the frame's own first.
     let old = core::mem::replace(&mut b.page.frames, Vec::new());
     for p in old {
-        if p.path.first() != Some(&node) {
+        if !p.path.starts_with(path.as_slice()) {
             b.page.frames.push(p);
         }
     }
@@ -200,7 +308,13 @@ pub fn follow(b: &mut Browser, w: Where) {
             b.page.frames.push(p);
         }
     }
-    b.page.frame_scroll = crate::frame_scroll::without(b.page.frame_scroll.as_slice(), node);
+    // A frame of the page shows its new document from the top; one in a frame is drawn at its
+    // top already.
+    if path.len() == 1 {
+        if let Some(&node) = path.first() {
+            b.page.frame_scroll = crate::frame_scroll::without(b.page.frame_scroll.as_slice(), node);
+        }
+    }
     arrange(b);
     crate::keep_cookies(&b.f);
 }

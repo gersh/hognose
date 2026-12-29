@@ -241,7 +241,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(None)
                 return
             body, headers = NEST[name]
-            body = body.encode()
+            body = body.replace('PORT', str(self.server.server_address[1])).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
             for k, v in headers.items():
@@ -1783,6 +1783,107 @@ def frame_click(base, args, k, x=LINK_X):
     c.click(x, row(k))
     update(c, f'frame-{k}')
     return g, c, pages
+
+# Links in frames in frames. Each page frame (link_frame: 400 × 50 at x 100) shows a blue
+# document with a frame 300 px wide at its x 100 (window x 200 to 500), whose document, from
+# /nest/in/, has a red link right of its x 100 (window x 300 to 500) as `link_doc` lays it out,
+# and no background of its own: the blue shows through it, and through one not drawn.
+def outer_doc(src):
+    return ("<body style='margin:0; background:#0000ff'><iframe src=" + src
+            + " style='display:block; border:0; margin-left:100px; width:300px; height:50px'></iframe>")
+
+NEST.update({
+    'o-self.html': (outer_doc('in/self.html'), {}),
+    'o-parent.html': (outer_doc('in/parent.html'), {}),
+    'o-top.html': (outer_doc('in/top.html'), {}),
+    # Its own policy lets frames in it load only from its origin: the link's document is of
+    # another (localhost), which the page's policy (none) would let in.
+    'o-policy.html': (outer_doc('in/policy.html'), {'Content-Security-Policy': "frame-src 'self'"}),
+    # Served from localhost, as is the link's document, which is SAMEORIGIN: the page isn't.
+    'o-same.html': (outer_doc('in/same.html'), {}),
+    # Against the inner frame's URL, next.html is /nest/in/next.html (green); against the outer
+    # frame's, /nest/next.html (not found: white).
+    'in/self.html': (link_doc('next.html'), {}),
+    'in/parent.html': (link_doc('/nest/in/next.html', '_parent'), {}),
+    'in/top.html': (link_doc('/blue.html', '_top'), {}),
+    'in/policy.html': (link_doc('http://localhost:PORT/nest/in/next.html'), {}),
+    'in/same.html': (link_doc('sameorigin.html'), {}),
+    'in/sameorigin.html': (LEAF, {'X-Frame-Options': 'SAMEORIGIN'}),
+    'in/next.html': (LEAF, {}),
+})
+SITE['/nestlinks.html'] = (STYLE + block('#ffff00', 20) + link_frame('/nest/o-self.html')
+    + link_frame('/nest/o-parent.html') + link_frame('/nest/o-top.html') + link_frame('/nest/o-policy.html')
+    + link_frame('http://localhost:PORT/nest/o-same.html'))
+
+def nested_click(base, args, k):
+    """A gui on /nestlinks.html with its frames and theirs drawn, after a click on the link in
+    the frame in frame k."""
+    g = Gui(base + '/nestlinks.html', args)
+    c = g.connect()
+    want = [((50, BAR + 10), YELLOW)] + [((LINK_X, row(j)), RED) for j in range(5)] \
+        + [((150, row(j)), BLUE) for j in range(5)] + [((250, row(0)), BLUE)]
+    for _ in range(100):
+        c.request(False)
+        c.message()
+        if all(near(at(c, x, y), w) for (x, y), w in want):
+            break
+        time.sleep(0.1)
+    else:
+        g.close()
+        raise AssertionError(f'{args}: the frames in frames were not drawn: {[hex(at(c, x, y)) for (x, y), _ in want]}')
+    try:
+        c.click(LINK_X, row(k))
+        update(c, f'nested-{k}')
+    except BaseException:
+        g.close()
+        raise
+    return g, c
+
+def case_nested_frame_links(base):
+    """A link in a frame in a frame: with no target it goes in that frame, resolved against its
+    URL, and the frame it is in and the page stay; `_parent` sends the frame it is in; `_top`
+    the window; a document the outer frame's own policy refuses (frame-src 'self') isn't
+    fetched, and one that is SAMEORIGIN, under a page of another origin, isn't drawn. With
+    scripts and without."""
+    for args in (['--no-js'], ['--engine', ENGINE]):
+        Handler.log.clear()
+        g, c = nested_click(base, args, 0)
+        try:
+            assert requested('/nest/in/next.html'), f"{args}: the link wasn't resolved against its frame's URL"
+            expect(c, LINK_X, row(0), GREEN, f'{args}: the inner frame after its link')
+            expect(c, 250, row(0), GREEN, f'{args}: the whole inner frame after its link')
+            expect(c, 150, row(0), BLUE, f'{args}: the outer frame after a link in its frame')
+            expect(c, 50, BAR + 10, YELLOW, f'{args}: the page after a link in a frame in a frame')
+            expect(c, LINK_X, row(1), RED, f'{args}: the next frame after a link in the first')
+        finally:
+            g.close()
+        g, c = nested_click(base, args, 1)
+        try:
+            expect(c, 150, row(1), GREEN, f'{args}: the outer frame after a link with _parent')
+            expect(c, LINK_X, row(1), GREEN, f'{args}: the whole outer frame after _parent')
+            expect(c, 50, BAR + 10, YELLOW, f'{args}: the page after _parent from a frame in a frame')
+        finally:
+            g.close()
+        g, c = nested_click(base, args, 2)
+        try:
+            expect(c, 50, BAR + 10, BLUE, f'{args}: the window after _top from a frame in a frame')
+        finally:
+            g.close()
+        Handler.log.clear()
+        g, c = nested_click(base, args, 3)
+        try:
+            assert not requested('/nest/in/next.html'), f"{args}: a document the outer frame's policy refuses was fetched"
+            expect(c, LINK_X, row(3), BLUE, f"{args}: a frame whose new document its parent's policy refuses")
+            expect(c, 150, row(3), BLUE, f'{args}: the outer frame after a refused link')
+        finally:
+            g.close()
+        Handler.log.clear()
+        g, c = nested_click(base, args, 4)
+        try:
+            assert requested('/nest/in/sameorigin.html'), f'{args}: the SAMEORIGIN document was not fetched'
+            expect(c, LINK_X, row(4), BLUE, f'{args}: a SAMEORIGIN document under a page of another origin')
+        finally:
+            g.close()
 
 def case_frame_links(base):
     """A link in a frame: with no target, it goes in the frame, resolved against the frame's URL,

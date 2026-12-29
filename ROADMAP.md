@@ -111,8 +111,9 @@ shows (the README's site table lists what the suite's sites miss):
   images, web fonts and their own frames, three levels deep (fetched as their own policy
   allows, and only where every document above them may frame them): their own scripts
   aren't loaded, a click in one follows only its links (by their target or `<base target>`:
-  the frame itself, or the window), the wheel scrolls one (and the page once it can't go
-  further), a frame in a frame takes neither clicks nor the wheel, and the text browser doesn't show them.
+  the frame itself, the frame it is in for `_parent`, or the window), the wheel scrolls one
+  (and the page once it can't go further), a frame in a frame takes clicks but not the wheel,
+  and the text browser doesn't show them.
 
 **JavaScript is slow.** The interpreter takes about 1.8 ns per WebAssembly instruction. That
 makes QuickJS 50–90× slower than native, and a JIT browser is faster again. Menus and content
