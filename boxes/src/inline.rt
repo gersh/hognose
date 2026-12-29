@@ -38,7 +38,10 @@ pub fn extent(v: &Visual, ascent: i64, descent: i64, gap: i64) -> (i64, i64) {
 
 fn frag_extent(d: &Doc, f: &Frag) -> (i64, i64) {
     let v = visual_of(d, f.node);
-    let (a, ds, gap) = metrics(d.fonts, f.face, f.size);
+    // Synthesized small capitals are drawn smaller, but the line is laid out with the
+    // element's own font, as Chromium does.
+    let size = if v.small_caps && f.kind == FragKind::Word { v.font_size } else { f.size };
+    let (a, ds, gap) = metrics(d.fonts, f.face, size);
     let (mut up, mut down) = extent(&v, a, ds, gap);
     // With `line-height: normal`, a word partly in a fallback font reaches as far as that
     // font's own line does too: its ascent, descent and line gap.
@@ -57,6 +60,43 @@ fn frag_extent(d: &Doc, f: &Frag) -> (i64, i64) {
         }
     }
     (sub(up, f.shift), add(down, f.shift))
+}
+
+/// For a line from `ls` to `le` too wide for `width`, whose first word (at `w`) is drawn in
+/// pieces a line may not break between: the last piece that fits (the first, where `force`),
+/// after which the line may break, if the word's style lets a word with no room break
+/// (`overflow-wrap: break-word` or `anywhere`).
+fn piece_break(d: &Doc, frags: &[Frag], ls: usize, w: usize, le: usize, width: i64, force: bool) -> Option<usize> {
+    let first = frags.get(w)?;
+    let breaks = visual_of(d, first.node).breaks;
+    if breaks != visual::BREAK_OVERFLOW && breaks != visual::BREAK_ANYWHERE {
+        return None;
+    }
+    if !css::cascade::wraps(crate::style_of(d, first.node).white_space) {
+        return None;
+    }
+    let mut last: Option<usize> = None;
+    for j in w..le.min(frags.len()) {
+        let Some(f) = frags.get(j) else {
+            break
+        };
+        if f.kind != FragKind::Word || f.wrap {
+            break;
+        }
+        if measure(d, frags, ls, j.saturating_add(1)) > width {
+            if last.is_none() && force && j.saturating_add(1) < le {
+                last = Some(j);
+            }
+            break;
+        }
+        last = Some(j);
+    }
+    let k = last?;
+    // Not at the line's end, where it already may break.
+    if k.saturating_add(1) >= le {
+        return None;
+    }
+    Some(k)
 }
 
 /// Whether pieces `from..to` hold text (a word or a space that shows, or a line break) directly
@@ -333,6 +373,13 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
                     let at = w.saturating_add(1).min(frags.len());
                     frags.insert(at, rest);
                     placed.insert(at.min(placed.len()), false);
+                    continue;
+                }
+                // A word drawn in pieces (spaced letters, small capitals) breaks between them.
+                if let Some(j) = piece_break(d, frags.as_slice(), ls, w, le, width, !floats) {
+                    if let Some(f) = frags.get_mut(j) {
+                        f.wrap = true;
+                    }
                     continue;
                 }
             }

@@ -74,8 +74,11 @@ control with the keyboard.
 - `letter-spacing` after every character and `word-spacing` on every space and no-break space
   (lengths, negative ones too), and `font-variant: small-caps` synthesized as Chromium
   synthesizes it for fonts without small capitals: runs of lowercase letters drawn as capitals
-  at 0.7 of the size (`spacing.rt`). Spaced text is measured and drawn a character at a time,
-  kerned across them.
+  at 0.7 of the size (`spacing.rt`), the line still as tall as the element's own font makes it.
+  Spaced text is measured and drawn a character at a time, kerned across them; a spaced word
+  with no room breaks between its characters where `overflow-wrap` lets it. Both spacings may
+  be percentages of the font size. Small capitals and `text-transform` change the letters of
+  Latin-1 and basic Cyrillic as well as ASCII's (`case.rt`).
 - Text measured with the fonts' advances and `kern` pairs, summed unrounded as browsers sum
   them, each text node's run snapped up to 1/64 px once at its end as Blink snaps a text item
   (each piece's width is how much the snapped total grows), and line heights from the fonts'
@@ -109,13 +112,19 @@ control with the keyboard.
   `vertical-align` in cells (a `baseline` cell, and one with a value that acts as it there, is
   moved down to the lowest first-line baseline in its row, or its content box's bottom where
   it has no line, and the row grows to hold it; not done: a cell spanning rows stays at its
-  top), nested tables, `border` and `cellpadding` attributes. An absolutely positioned
+  top), nested tables, `border` and `cellpadding` attributes. Columns no cell starts in (past
+  the last cell of every row, under a `colspan`) are dropped, taking neither width nor spacing,
+  as Chromium drops them (`table_absent.rt`). A table's `height` or `min-height` past its rows
+  is dealt out to them by their heights, evenly if they are all empty, and a table is never
+  shorter than its rows and captions (`table_fill.rt`). An absolutely positioned
   caption takes no room, shrinks to fit and starts at the table's content box's top (not
   done: Chromium puts it below a `<thead>`).
-  `border-collapse: collapse`: no spacing, and the table and its cells each own half of the
+  `border-collapse: collapse`: no spacing (on any table box), and a `<table>` and its cells each own half of the
   borders they share, the table's side taking the widest of its own and its cells' (with its
   color). Where unequal widths meet inside the table, each cell still keeps half its own, where
-  CSS 2 §17.6.2 gives the wider border to both.
+  CSS 2 §17.6.2 gives the wider border to both, and a cell on the table's edge with no border
+  of its own takes none of the table's, where Chromium gives it half. A `display: table` box
+  that isn't a `<table>` keeps its whole border (its cells are mostly anonymous, and borderless).
 - Floats (CSS 2.1 §9.5): `float: left|right`, and `align` on images and tables; lines get
   shorter beside them, a float in the middle of a line goes on it if it fits and below it if not,
   floats stack along their side and drop below when there's no room, `clear` and
@@ -143,7 +152,9 @@ control with the keyboard.
   across its line has a definite height: a row container stretched so lays its own lines out
   in it again, and stretches its items (and theirs) too; a flex container stretched to its grid
   area does the same, a column one growing its items into the height; any other item's children
-  take their percentage heights of it, and what follows them moves down (`stretch_pct.rt`).
+  take their percentage heights of it, and what follows them moves down (`stretch_pct.rt`); a
+  flex container among them that grows so lays its lines out again, and in a row container
+  stretched so, its items' own percentage heights are of it too.
   `order` (`order.rt`) puts a flex or
   grid container's children in order-modified document order once the tree is built, so lines,
   `row-reverse` and grid auto-placement all follow it. A column container too short for its
@@ -387,6 +398,12 @@ control with the keyboard.
   `raster` draws the tiles pixel by pixel, so a 1×1 pattern costs what the area does. Only the
   first layer of a list is drawn; `background-attachment`, `-origin` and `-clip` keep their
   initial values. The hand page: 99.9% of pixels as Chromium paints them.
+- Percentage `min-height` and `max-height` are of the containing block's height where it is
+  definite (a length, or a percentage of one), and count as `auto` and `none` where it isn't.
+- `display: contents`: the element has no box, nor margins, borders, padding or background;
+  its content is laid out where it is (as an inline's would be).
+- A line may break before or after an image or inline block only where the inline element it is
+  in wraps: not inside a `white-space: nowrap` span in a block that wraps.
 - Images that fail to load: with alt text, that text after room for Chromium's 16-pixel
   broken-image icon, which is floated (the text starts below it when it doesn't fit beside);
   an inline one is an inline block that ignores its `width` and `height` (attributes and
@@ -518,7 +535,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,365,527 points agree. The points that
+hand-written pages without images and 40 random documents: 98.8% of 1,431,120 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -689,7 +706,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 390/390 page layouts, 12,090/12,090 elements;
+    800 and 360 px wide: 412/412 page layouts, 12,574/12,574 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

@@ -5,6 +5,17 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Wikipedia and more top sites lay out as Chromium does.** Fixed: a `white-space: nowrap` span
+  let lines break around its images; percentage heights inside stretched flex items, and flex
+  containers that grow so; synthesized small capitals making lines taller; `border-collapse`
+  spacing on `display: table` boxes; small capitals and `text-transform` of accented and Cyrillic
+  letters; table columns no cell starts in; rows growing to a table's `height` or
+  `min-height`; percentage `min-height` and `max-height`; percentage `letter-spacing`;
+  `display: contents` boxes; letter-spaced words breaking where they overflow; `@supports` of
+  logical properties. The German, Spanish and Portuguese Wikipedias now pass, as do
+  LinkedIn, VK, Netvibes, Indiatimes and Issuu.
+- **The top-100 snapshots force DejaVu Sans where pages can't undo it**: the rule now goes
+  right after the doctype too, where an unclosed `<style>` of the page's can't swallow it.
 - **More of the top sites lay out as Chromium does.** A nested `<svg>` is a viewport with its own
   `viewBox` (Blogger's logo); `scrollbar-gutter: stable` on the root keeps 15 px for the scrollbar
   (x.com, w3.org); `dvh`, `svh`, `lvh` and their kin are viewport units; `env()` gives the

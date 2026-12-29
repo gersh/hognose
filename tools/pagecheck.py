@@ -131,15 +131,15 @@ def prepare(html, keep_scripts, keep_fonts):
         html = re.sub(r'<noscript\b.*?</noscript\s*>', '', html, flags=re.S | re.I)
     if not keep_fonts:
         force = "<style>*{font-family:'DejaVu Sans' !important}</style>"
-        if force in html:
-            return html
-        if re.search(r'</head\s*>', html, re.I):
-            html = re.sub(r'</head\s*>', force + '</head>', html, count=1, flags=re.I)
-        else:
-            # After the doctype, which must stay first (or the page would be in quirks mode).
-            m = re.match(r'\s*<!doctype[^>]*>', html, re.I)
-            at = m.end() if m else 0
+        # After the doctype, which must stay first (or the page would be in quirks mode), where
+        # nothing of the page's can swallow it (an unclosed <style> above </head> would).
+        m = re.match(r'\s*<!doctype[^>]*>', html, re.I)
+        at = m.end() if m else 0
+        if not html[at:].startswith(force):
             html = html[:at] + force + html[at:]
+        # And before </head> too, after the page's own style sheets.
+        if html.count(force) < 2 and re.search(r'</head\s*>', html, re.I):
+            html = re.sub(r'</head\s*>', force + '</head>', html, count=1, flags=re.I)
     return html
 
 

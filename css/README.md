@@ -289,7 +289,8 @@ keeps its first two names, declared or not.
   - `@supports` (`src/supports.rt`) applies its block when the condition holds: `not`, `and`,
     `or`, parentheses, `selector(...)` (true if the selector parses here), and declarations. A
     declaration is supported if Hognose reads its property and its value calls no function
-    Hognose doesn't evaluate; `display` also needs a value Hognose lays out. Masks are read only
+    Hognose doesn't evaluate; `display` also needs a value Hognose lays out. The logical
+    properties (`inset-inline-start`, `margin-block`, ...) count, being read as physical ones. Masks are read only
     to skip the background they cut out, so `mask-image` counts as unsupported. Chromium
     supports properties Hognose doesn't, so some blocks Chromium applies are skipped here.
   - `@layer`, `@container` and other block at-rules are skipped with their contents.
