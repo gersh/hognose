@@ -82,6 +82,10 @@ pub mod svg_arc;
 pub mod svg_clip;
 pub mod svg_css;
 pub mod turned;
+pub mod lifted;
+pub mod relative;
+pub mod split;
+pub mod table_tree;
 pub mod svg_file;
 pub mod svg_grad;
 pub mod svg_image;
@@ -115,6 +119,9 @@ pub enum Kind {
     Row,
     Cell,
 }
+
+/// The element of a box that has none: past every element, so its styles are the initial ones.
+pub const NOBODY: usize = usize::MAX;
 
 /// A box. Its rectangle is its border box: relative to its parent's border box until layout
 /// finishes, then on the page.
@@ -165,6 +172,16 @@ pub struct Box {
     pub row_span: usize,
     /// A list item's marker.
     pub marker: Option<Vec<u8>>,
+    /// For an anonymous table, the element it is in: its own `node` is `NOBODY`.
+    pub anon: Option<usize>,
+    /// The outermost inline element around the box, inside its parent box's element, that is
+    /// positioned or partly transparent, so the box is drawn as a positioned one is.
+    pub layer: Option<usize>,
+    /// Which of the layout's `lifted` are on its lines: the first, and the end.
+    pub lifted: (usize, usize),
+    /// For an absolutely positioned box whose containing block is an inline element: that
+    /// block's left, top, width and height, from the border box of the block it is in.
+    pub held: Option<(i64, i64, i64, i64)>,
     /// A row's row group (`tbody`, `thead`, `tfoot`), which has no box of its own.
     pub group: Option<usize>,
     /// Whether the box floats, and to which side.
@@ -228,6 +245,10 @@ pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
         span: 1,
         row_span: 1,
         marker: None,
+        anon: None,
+        layer: None,
+        lifted: (0, 0),
+        held: None,
         group: None,
         float: visual::Float::None,
         flex: false,
@@ -303,6 +324,9 @@ pub struct Frag {
     /// The width of the hyphen shown at the end of the piece, which ends in a soft hyphen where
     /// its line breaks (in `width` too); 0 for none.
     pub hyphen: i64,
+    /// For an inline element's edge: whether a block interrupts it there, so it has no margin,
+    /// border or padding.
+    pub cut: bool,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -336,6 +360,8 @@ pub struct Span {
     /// right borders.
     pub first: bool,
     pub last: bool,
+    /// The box whose lines it is on, or `NOBODY`.
+    pub owner: usize,
 }
 
 /// The intrinsic size of an image, by element.
@@ -355,6 +381,13 @@ pub struct Layout {
     pub boxes: Vec<Box>,
     pub ifcs: Vec<Ifc>,
     pub spans: Vec<Span>,
+    /// The parts of inline elements that the blocks in them take, each as wide as the block the
+    /// element is in. They count toward the element's rectangle and draw nothing.
+    pub wraps: Vec<Span>,
+    /// The inline elements drawn apart from their lines, by box.
+    pub lifted: Vec<lifted::Lifted>,
+    /// Each node's place in tree order, if any element is drawn apart.
+    pub ranks: Vec<usize>,
     /// The page's width and height, in 1/64 pixels.
     pub width: i64,
     pub height: i64,
@@ -488,14 +521,14 @@ fn groups(boxes: &[Box], spans: &mut Vec<Span>) {
                 let y0 = s.y.min(b.y);
                 let x1 = block::add(s.x, s.w).max(block::add(b.x, b.w));
                 let y1 = block::add(s.y, s.h).max(block::add(b.y, b.h));
-                out[k] = Span { node: g, x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), first: true, last: true };
+                out[k] = Span { node: g, x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), first: true, last: true, owner: NOBODY };
                 found = true;
                 break;
             }
             k += 1;
         }
         if !found {
-            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true });
+            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true, owner: NOBODY });
         }
     }
     spans.extend_from_slice(out.as_slice());
@@ -583,9 +616,15 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
     block::intrinsic(d, &mut boxes, &ifcs);
     block::widths(d, &mut boxes, &ifcs);
     block::heights(d, &mut boxes, &mut ifcs);
+    relative::settle(d, &mut boxes, &mut ifcs);
+    let wraps = relative::wraps(d, boxes.as_slice());
     block::place(&mut boxes);
     position::place(d, &mut boxes);
     let mut spans = inline::spans(d, &boxes, &ifcs);
+    let wraps = relative::placed(d, boxes.as_slice(), spans.as_slice(), wraps);
+    relative::move_lines(d, boxes.as_slice(), &mut ifcs);
+    let lifted = lifted::find(d, &mut boxes, ifcs.as_slice());
+    let ranks = if lifted.len() > 0 { control::tree_rank(d) } else { Vec::new() };
     let culled = inline::culled_spans(d, spans.as_slice());
     spans.extend_from_slice(culled.as_slice());
     let scales = turned::scales(d, boxes.as_slice());
@@ -621,5 +660,5 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
         }
     }
     let turns = turned::turns(d, boxes.as_slice());
-    Layout { boxes, ifcs, spans, width, height, canvas, shapes, turns, scales, mirrors }
+    Layout { boxes, ifcs, spans, wraps, lifted, ranks, width, height, canvas, shapes, turns, scales, mirrors }
 }

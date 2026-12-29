@@ -222,9 +222,13 @@ control with the keyboard.
   `visible`, so then the body is not one.
 - `scrollbar-gutter: stable` on the root narrows the page by a scrollbar's 15 px, as Chromium
   keeps room for one whether or not the page scrolls.
-- An inline element that holds a block is laid out as a block; when nothing in it has height,
-  `boxdump` measures it as `getBoundingClientRect` does, by its first, empty line box (zero
-  wide). Its text beside an empty block still measures the block's full width.
+- An inline element that holds a block is taken apart around it (`split.rt`, CSS 2.1 §9.2.1.1;
+  `block-in-inline.html`): what comes before and after the block is on lines with what is
+  beside the element, its margins, borders and padding are at its first piece's start and its
+  last one's end (the other way round in right-to-left text), its vertical margins do nothing,
+  and percentage heights in it are of the block that holds the element. Its rectangle is that
+  of its pieces and of the room its blocks take (`Layout::wraps`, `relative::parts`), as
+  `getBoundingClientRect` reports it.
 - `<svg>` as a replaced box sized by CSS, its `width`/`height`, or its `viewBox`'s proportions
   (filling the containing block's width when that is all it has). Its shapes (`svg.rt`,
   `svg_paint.rt`): `path` (all commands; arcs are made cubics in `svg_arc.rt`, from SVG 2's
@@ -329,6 +333,12 @@ control with the keyboard.
   and the static place, inline or block, when there are none); a shrink-to-fit width. A flex
   or grid container stretched taller by its offsets lays its content out again in that height
   (`refit.rt`). `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
+- Positioned inline elements (`relative.rt`, `inline-relative.html`,
+  `inline-containing-block.html`): the offsets move an element's text, the boxes on its lines
+  and the blocks in it, and it is the containing block of the absolute boxes in it, from its
+  first piece's start to its last one's end. A `transform` on an inline element does nothing,
+  as in CSS. A box that is relatively positioned only by such an element is drawn at that
+  element's level.
 - `transform` and `translate` as a translation (`translate`, `translate3d`, `translateX`/`Y`,
   `matrix`'s), percentages of the box's own size, scaled by the scalings before it.
 - `transform`'s scalings (`scale`, `scale3d`, `scaleX`/`Y`) and the `scale` property: the box
@@ -365,8 +375,11 @@ control with the keyboard.
   partial opacity is drawn as a positioned one with `z-index: 0` is, after the flow, and with
   everything in it (its positioned boxes too) as one group at that opacity: the canvas is kept
   before it and mixed back in after (`raster::Canvas::fade`). Groups nest up to 8 deep (deeper
-  ones are opaque); an inline element's own opacity isn't applied. Hit testing follows the
-  same order and clips.
+  ones are opaque). An inline element that is positioned or partly transparent is drawn after
+  the flow in the same order (`lifted.rt`, `inline-stacking.html`: 99.8% of pixels), its text at
+  its opacity; with one such element in another, the inner one is drawn with the outer one's
+  text, without a level or an opacity of its own, and the boxes in a partly transparent one
+  fade each on its own. Hit testing follows the same order and clips.
 - `object-fit` (fill, contain, cover, none, scale-down) for images, clipped to the content box.
 - Background gradients (`gradient.rt`): a `linear-gradient` over the padding box (rounded
   when the box is), between the background color and the borders. The direction comes from the
@@ -478,7 +491,12 @@ control with the keyboard.
   the group's `height`) and in a row (each run of what isn't a cell an anonymous cell, CSS 2.1
   §17.2.1; `anonymous-cells.html`: every box within 1 px, 100.0% of pixels). White space right in a
   table, a row group or a row shows nothing, as in Chromium, even between inline children that
-  share an anonymous cell. Captions go above or
+  share an anonymous cell. Table parts outside a table (cells, rows, row groups, captions or
+  columns in a row, with only white space between them) go in an anonymous table, a block's
+  among blocks and an inline one's on a line or in an inline element (`table_tree.rt`,
+  `anonymous-tables.html`). The widths and rectangles of columns (`<col>`, `table-column`) aren't
+  supported. Percentage columns widen a table only where it isn't in a cell or a flex
+  container (`percent-columns-nested.html`). Captions go above or
   below (`caption-side`), and the table is at least as wide as their narrowest. An
   `inline-table` sits on its line as an inline-block does, shrunk to fit with its margins as
   given, on its first row's baseline: that of the cells on the row's baseline, or with none

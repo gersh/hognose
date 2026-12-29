@@ -28,7 +28,8 @@ fn rows(boxes: &[Box], t: usize) -> Vec<usize> {
 
 fn spacing(d: &Doc, boxes: &[Box], t: usize) -> i64 {
     match get(boxes, t) {
-        Some(b) => clamp(visual_of(d, b.node).spacing.max(0)),
+        // An anonymous table inherits it.
+        Some(b) => clamp(visual_of(d, b.anon.unwrap_or(b.node)).spacing.max(0)),
         None => 0,
     }
 }
@@ -322,6 +323,9 @@ fn percent_width(min: &[i64], max: &[i64], pct: &[i64]) -> i64 {
     }
     if sum > 0 && sum < HUNDRED {
         need = need.max(clamp(rest.saturating_mul(HUNDRED) / sub(HUNDRED, sum).max(1)));
+    } else if sum >= HUNDRED && rest > 0 {
+        // The percentages leave the others nothing: no width is enough.
+        need = need.max(1_000_000 * 64);
     }
     need
 }
@@ -340,13 +344,55 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> (i64, i64) {
     let pct = percents(d, boxes.as_slice(), t, min.len());
     let n = min.len().min(MAX_COLUMNS) as i64;
     let gaps = if n > 0 { clamp(spacing(d, boxes.as_slice(), t).saturating_mul(n + 1)) } else { 0 };
-    let widest = total(max.as_slice()).max(percent_width(min.as_slice(), max.as_slice(), pct.as_slice()));
+    let mut widest = total(max.as_slice());
+    if !within(boxes.as_slice(), t) {
+        widest = widest.max(percent_width(min.as_slice(), max.as_slice(), pct.as_slice()));
+    }
     let least = clamp(total(min.as_slice()).saturating_add(gaps));
     let most = clamp(widest.saturating_add(gaps));
     // The table is at least as wide as its captions' narrowest (they are as wide as its border
     // box).
     let caption = sub(captions_min(d, boxes.as_slice(), t), table_extra(d, boxes.as_slice(), t)).max(0);
     (least.max(caption), most.max(caption))
+}
+
+/// Whether table `t` is in a table cell or a flex container, whose sizes its percentage columns
+/// don't make wider (as in Chromium).
+fn within(boxes: &[Box], t: usize) -> bool {
+    let mut i = t;
+    for _ in 0..MAX_DEPTH {
+        let Some(b) = get(boxes, i) else {
+            return false
+        };
+        if i != t && (b.kind == Kind::Row || (b.flex && !b.grid)) {
+            return true;
+        }
+        if b.parent >= i {
+            return false;
+        }
+        i = b.parent;
+    }
+    false
+}
+
+/// How far up `within` looks.
+const MAX_DEPTH: usize = 512;
+
+/// The widest content width table `t` takes where there is room, its percentage columns counted
+/// wherever it is.
+pub fn widest(d: &Doc, boxes: &mut Vec<Box>, t: usize) -> i64 {
+    let most = match get(boxes.as_slice(), t) {
+        Some(b) => b.max_content,
+        None => 0,
+    };
+    if !within(boxes.as_slice(), t) {
+        return most;
+    }
+    let (min, max) = column_widths(d, boxes, t);
+    let pct = percents(d, boxes.as_slice(), t, min.len());
+    let n = min.len().min(MAX_COLUMNS) as i64;
+    let gaps = if n > 0 { clamp(spacing(d, boxes.as_slice(), t).saturating_mul(n + 1)) } else { 0 };
+    most.max(clamp(percent_width(min.as_slice(), max.as_slice(), pct.as_slice()).saturating_add(gaps)))
 }
 
 /// The narrowest of table `t`'s captions, borders and padding included.
@@ -451,7 +497,7 @@ pub fn columns(d: &Doc, boxes: &mut Vec<Box>, t: usize) {
         x = clamp(x.saturating_add(c).saturating_add(sp));
     }
     let rtl = match get(boxes.as_slice(), t) {
-        Some(b) => crate::style_of(d, b.node).rtl,
+        Some(b) => crate::style_of(d, b.anon.unwrap_or(b.node)).rtl,
         None => false,
     };
     for &r in rows(boxes.as_slice(), t).as_slice() {

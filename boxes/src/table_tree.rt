@@ -1,0 +1,195 @@
+//! The boxes of a table's parts, with the rows and cells CSS 2.1 §17.2.1 adds where they are
+//! missing. A `display: contents` part has no box: its children are parts in its place.
+
+use crate::Kind;
+use crate::build::{Builder, Work, blank, cell, out_of_flow, push_box, replaced};
+use crate::split::{children, flat_children};
+use crate::style_of;
+use css::cascade::Display;
+
+/// Whether an element with display `s` is a part of a table that goes right in it.
+fn proper(s: Display) -> bool {
+    match s {
+        Display::TableCaption | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+        | Display::TableRow | Display::TableColumn | Display::TableColumnGroup => true,
+        _ => false,
+    }
+}
+
+/// The table box in box `parent` of element `t`, whose children are `kids`; or, with `anon`, an
+/// anonymous table around the table parts `kids` in element `anon`, with no element (`t`) of
+/// its own.
+pub fn table(st: &mut Builder, parent: usize, t: usize, kids: &[usize], anon: Option<usize>) {
+    let tb = push_box(&mut st.boxes, Kind::Table, t, parent);
+    if tb < st.boxes.len() {
+        st.boxes[tb].anon = anon;
+    }
+    let d = st.d;
+    // The element the content of anonymous cells is in.
+    let host = anon.unwrap_or(t);
+    let n = kids.len();
+    // The parts, each a child or a run of children that aren't parts of a table, which go in an
+    // anonymous row (CSS 2.1 §17.2.1).
+    let mut parts: Vec<(usize, usize, Display)> = Vec::new();
+    let mut run: Option<usize> = None;
+    for i in 0..n {
+        let c = kids[i];
+        if d.dom.element(c).is_none() {
+            if run.is_none() && !blank(d, c) {
+                run = Some(i);
+            }
+            continue;
+        }
+        let s = style_of(d, c).display;
+        if s == Display::None {
+            continue;
+        }
+        if !proper(s) {
+            if run.is_none() {
+                run = Some(i);
+            }
+            continue;
+        }
+        if let Some(from) = run {
+            parts.push((from, i, Display::Inline));
+            run = None;
+        }
+        parts.push((i, i.saturating_add(1), s));
+    }
+    if let Some(from) = run {
+        parts.push((from, n, Display::Inline));
+    }
+    // The first header group's rows come before the others, and the first footer group's after
+    // them (CSS 2.1 §17.2).
+    let head = parts.iter().position(|p| p.2 == Display::TableHeaderGroup);
+    let foot = parts.iter().position(|p| p.2 == Display::TableFooterGroup);
+    let mut order: Vec<usize> = Vec::new();
+    if let Some(h) = head {
+        order.push(h);
+    }
+    for k in 0..parts.len() {
+        if Some(k) != head && Some(k) != foot {
+            order.push(k);
+        }
+    }
+    if let Some(f) = foot {
+        order.push(f);
+    }
+    for &k in order.as_slice() {
+        let Some(&(from, to, s)) = parts.get(k) else {
+            continue
+        };
+        if s == Display::Inline {
+            if from <= to && to <= kids.len() {
+                let _ = anonymous_row(st, tb, t, host, &kids[from..to]);
+            }
+            continue;
+        }
+        let Some(&c) = kids.get(from) else {
+            continue
+        };
+        match s {
+            Display::TableCaption => {
+                let b = push_box(&mut st.boxes, Kind::Block, c, tb);
+                // An absolutely positioned caption is a block out of flow.
+                if b < st.boxes.len() {
+                    st.boxes[b].out = out_of_flow(d, c);
+                }
+                st.work.push(Work { b, node: c, from: 0, to: d.dom.children(c).len(), list: None });
+            }
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => group_rows(st, tb, c),
+            Display::TableRow => row(st, tb, c, None),
+            _ => {}
+        }
+    }
+}
+
+/// The rows of row group `g` in table box `tb`: each row among its children, and an anonymous
+/// row for each run of other content between them (CSS 2.1 §17.2.1).
+fn group_rows(st: &mut Builder, tb: usize, g: usize) {
+    let d = st.d;
+    let kids = flat_children(d, g);
+    let n = kids.len();
+    let mut run: Option<usize> = None;
+    for i in 0..n {
+        let c = kids[i];
+        let shown = d.dom.element(c).is_none() || style_of(d, c).display != Display::None;
+        let is_row = d.dom.element(c).is_some() && style_of(d, c).display == Display::TableRow;
+        if is_row {
+            if let Some(s) = run {
+                group_run(st, tb, g, kids.as_slice(), s, i);
+                run = None;
+            }
+            row(st, tb, c, Some(g));
+        } else if run.is_none() && shown && !(d.dom.element(c).is_none() && blank(d, c)) {
+            run = Some(i);
+        }
+    }
+    if let Some(s) = run {
+        group_run(st, tb, g, kids.as_slice(), s, n);
+    }
+}
+
+/// The anonymous row of row group `g`'s children `kids[from..to]`.
+fn group_run(st: &mut Builder, tb: usize, g: usize, kids: &[usize], from: usize, to: usize) {
+    if from <= to && to <= kids.len() {
+        let a = anonymous_row(st, tb, g, g, &kids[from..to]);
+        if a < st.boxes.len() {
+            st.boxes[a].group = Some(g);
+        }
+    }
+}
+
+/// An anonymous row, numbered as element `t`'s, around `kids` in element `host`: each cell among
+/// them, and an anonymous cell for each run of other content between them.
+fn anonymous_row(st: &mut Builder, table: usize, t: usize, host: usize, kids: &[usize]) -> usize {
+    let rb = push_box(&mut st.boxes, Kind::Row, t, table);
+    row_cells(st, rb, host, kids);
+    rb
+}
+
+fn anonymous_cell(st: &mut Builder, rb: usize, host: usize, kids: &[usize]) {
+    let a = push_box(&mut st.boxes, Kind::Anonymous, host, rb);
+    let list = st.lists.len();
+    st.lists.push(children(kids));
+    st.work.push(Work { b: a, node: host, from: 0, to: 0, list: Some(list) });
+}
+
+fn row(st: &mut Builder, table: usize, r: usize, group: Option<usize>) {
+    let rb = push_box(&mut st.boxes, Kind::Row, r, table);
+    if rb < st.boxes.len() {
+        st.boxes[rb].group = group;
+    }
+    let kids = flat_children(st.d, r);
+    row_cells(st, rb, r, kids.as_slice());
+}
+
+/// The cells of row box `rb` from `kids`, in element `host`: each cell among them, and an
+/// anonymous cell for each run of other content between them (CSS 2.1 §17.2.1).
+fn row_cells(st: &mut Builder, rb: usize, host: usize, kids: &[usize]) {
+    let d = st.d;
+    let mut run: Option<usize> = None;
+    for i in 0..kids.len() {
+        let c = kids[i];
+        let shown = d.dom.element(c).is_none() || style_of(d, c).display != Display::None;
+        // A replaced element isn't a cell, whatever its `display`: Chromium puts it in an
+        // anonymous cell, as other content, and lays it out as a block-level box.
+        let is_cell = d.dom.element(c).is_some() && style_of(d, c).display == Display::TableCell && !replaced(d, c);
+        if is_cell {
+            if let Some(s) = run {
+                if s <= i {
+                    anonymous_cell(st, rb, host, &kids[s..i]);
+                }
+                run = None;
+            }
+            cell(st, rb, c);
+        } else if run.is_none() && shown && !(d.dom.element(c).is_none() && blank(d, c)) {
+            run = Some(i);
+        }
+    }
+    if let Some(s) = run {
+        if s <= kids.len() {
+            anonymous_cell(st, rb, host, &kids[s..]);
+        }
+    }
+}

@@ -435,12 +435,14 @@ fn span_image(d: &Doc, out: &mut Vec<Item>, s: &crate::Span, v: &visual::Visual,
 }
 
 /// What a box's inline content draws: its inline elements' backgrounds and borders, its words
-/// and their decorations, and a list item's marker.
-pub fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut Advances) {
+/// and their decorations, and a list item's marker. With `part`, only what is in that element
+/// drawn apart, or with none, what isn't in one (`lifted`).
+pub fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &mut Advances, part: Option<Option<usize>>) {
     let Some(b) = get(l.boxes.as_slice(), i) else {
         return
     };
-    if let Some(m) = &b.marker {
+    let apart = part != None && part != Some(None);
+    if let (Some(m), false) = (&b.marker, apart) {
         let v = visual_of(d, b.node);
         let f = face_of(d, b.node);
         let w = width(d.fonts, adv, f, v.font_size, m.as_slice());
@@ -464,14 +466,24 @@ pub fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &
         return;
     }
     let ifc = &l.ifcs[k];
+    let holders = if part.is_some() && b.lifted.0 < b.lifted.1 { crate::lifted::holders(d, ifc.frags.as_slice()) } else { Vec::new() };
+    let left_out = |k: usize| match part {
+        Some(p) => holders.get(k).copied().unwrap_or(None) != p,
+        None => false,
+    };
     for s in l.spans.as_slice() {
-        // The spans of this context are the ones whose element is in its pieces.
+        // The spans of this context are the ones on its lines whose element is in its pieces.
+        if s.owner != i {
+            continue;
+        }
         let mut mine = false;
+        let mut at: usize = 0;
         for f in ifc.frags.as_slice() {
             if f.kind == FragKind::Open && f.node == s.node {
-                mine = true;
+                mine = !left_out(at);
                 break;
             }
+            at = at.saturating_add(1);
         }
         if !mine {
             continue;
@@ -548,7 +560,7 @@ pub fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &
             Some(g) => g,
             None => f0,
         };
-        if !f.shown || !(f.kind == FragKind::Word || f.kind == FragKind::Space) {
+        if !f.shown || !(f.kind == FragKind::Word || f.kind == FragKind::Space) || left_out(k) {
             continue;
         }
         if !visual_of(d, f.node).flow.visible || done.contains(&f.baseline) {
@@ -702,12 +714,43 @@ pub fn cut_by_corners(d: &Doc, boxes: &[Box], i: usize, x: i64, y: i64) -> bool 
 }
 
 /// Box `b`'s padding box, which its `overflow` clips to.
-fn padding_area(b: &Box) -> (i64, i64, i64, i64) {
+pub fn padding_area(b: &Box) -> (i64, i64, i64, i64) {
     (add(b.x, b.border[3]), add(b.y, b.border[0]), sub(b.w, add(b.border[1], b.border[3])).max(0), sub(b.h, add(b.border[0], b.border[2])).max(0))
 }
 
 /// Whether box `b` is positioned, so it is drawn after the boxes in flow.
-fn positioned(d: &Doc, b: &Box) -> bool {
+pub fn positioned(d: &Doc, b: &Box) -> bool {
+    in_positioned(d, b) || placed(d, b)
+}
+
+/// Whether box `b` is in a positioned inline element, in its parent box.
+fn in_positioned(d: &Doc, b: &Box) -> bool {
+    match b.layer {
+        Some(n) => visual_of(d, n).flow.position != visual::Position::Static,
+        None => false,
+    }
+}
+
+/// Box `b`'s `z-index`: that of the stacking context the inline element it is in makes, if it
+/// does, or its own.
+pub fn level_of(d: &Doc, b: &Box) -> i64 {
+    match b.layer {
+        Some(n) if !visual_of(d, n).flow.z_auto => visual_of(d, n).flow.z,
+        _ => visual_of(d, b.node).flow.z,
+    }
+}
+
+/// Whether nothing in box `b` is drawn: it, or the inline element it is in, has `opacity: 0`.
+fn faded(d: &Doc, b: &Box) -> bool {
+    let around = match b.layer {
+        Some(n) => visual_of(d, n).flow.faded,
+        None => false,
+    };
+    around || (b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.faded)
+}
+
+/// Whether box `b`'s own element is positioned.
+fn placed(d: &Doc, b: &Box) -> bool {
     b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.position != visual::Position::Static
 }
 
@@ -723,7 +766,11 @@ fn grouped(d: &Doc, b: &Box) -> bool {
 
 /// A box's `opacity`, out of 255.
 fn alpha_of(d: &Doc, b: &Box) -> u8 {
-    if b.kind != Kind::Root && b.kind != Kind::Anonymous { visual_of(d, b.node).flow.alpha } else { 255 }
+    let own = if b.kind != Kind::Root && b.kind != Kind::Anonymous { visual_of(d, b.node).flow.alpha } else { 255 };
+    match b.layer {
+        Some(n) => ((own as u32) * (visual_of(d, n).flow.alpha as u32) / 255).min(255) as u8,
+        None => own,
+    }
 }
 
 /// What clips box `i` from around it: the padding boxes of its ancestors whose `overflow`
@@ -845,7 +892,7 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
         }
     }
     if text {
-        inline_content(d, l, out, i, adv);
+        inline_content(d, l, out, i, adv, Some(None));
     }
     clipped
 }
@@ -870,7 +917,7 @@ fn draw_later(d: &Doc, l: &Layout, out: &mut Vec<Item>, later: &[Later], adv: &m
                 opened = opened.saturating_add(1);
             }
         }
-        inline_content(d, l, out, t.i, adv);
+        inline_content(d, l, out, t.i, adv, Some(None));
         for _ in 0..opened {
             out.push(Item::Unclip);
         }
@@ -922,7 +969,7 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
         let Some(b) = get(l.boxes.as_slice(), i) else {
             continue
         };
-        if b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.faded {
+        if faded(d, b) {
             // `opacity: 0`: nothing in it is drawn.
             continue;
         }
@@ -1047,7 +1094,12 @@ fn flat(d: &Doc, l: &Layout, i: usize) -> bool {
         return false;
     }
     let f = visual_of(d, b.node).flow;
-    f.position != visual::Position::Static && f.position != visual::Position::Fixed && f.z_auto && f.alpha == 255 && visual_of(d, b.node).turn == 0
+    let around = match b.layer {
+        Some(n) => visual_of(d, n).flow.z_auto,
+        None => true,
+    };
+    positioned(d, b) && f.position != visual::Position::Fixed && (f.z_auto || !placed(d, b)) && around && alpha_of(d, b) == 255
+        && visual_of(d, b.node).turn == 0
 }
 
 /// The positioned (or partly transparent) boxes in box `start`, outside one another, in tree
@@ -1065,13 +1117,14 @@ fn deferred(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
         let Some(b) = get(l.boxes.as_slice(), i) else {
             continue
         };
-        if b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.faded {
+        if faded(d, b) {
             continue;
         }
         if i != start && (positioned(d, b) || grouped(d, b)) {
             found.push(i);
             continue;
         }
+        crate::lifted::push(l, b, &mut found);
         let mut k = b.children.len();
         while k > 0 {
             k -= 1;
@@ -1080,7 +1133,7 @@ fn deferred(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
             }
         }
     }
-    found
+    crate::lifted::in_order(d, l, found)
 }
 
 /// The boxes drawn in the stacking context of box `start`, after it, in tree order: the
@@ -1088,7 +1141,7 @@ fn deferred(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
 fn members(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
     let mut all = deferred(d, l, start);
     let mut k: usize = 0;
-    let mut budget = l.boxes.len();
+    let mut budget = l.boxes.len().saturating_add(l.lifted.len());
     while k < all.len() && budget > 0 {
         budget -= 1;
         let i = all[k];
@@ -1121,8 +1174,11 @@ fn members(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
 /// among equals.
 fn stacked(d: &Doc, l: &Layout, defer: &[usize]) -> Vec<usize> {
     let z = |i: usize| match get(l.boxes.as_slice(), i) {
-        Some(b) => visual_of(d, b.node).flow.z,
-        None => 0,
+        Some(b) => level_of(d, b),
+        None => match crate::lifted::entry(l, i) {
+            Some(e) => crate::lifted::level(d, e.node),
+            None => 0,
+        },
     };
     let mut order: Vec<usize> = Vec::new();
     for &i in defer {
@@ -1182,7 +1238,7 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
     let mut adv = Advances::new();
     let mut work: Vec<Layer> = Vec::new();
     work.push(Layer::Box(0));
-    let mut budget = l.boxes.len().saturating_mul(3).saturating_add(3);
+    let mut budget = l.boxes.len().saturating_add(l.lifted.len()).saturating_mul(3).saturating_add(3);
     while budget > 0 {
         budget -= 1;
         let Some(layer) = work.pop() else {
@@ -1203,6 +1259,10 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
             }
             Layer::Box(i) => i,
         };
+        if let Some(e) = crate::lifted::entry(l, i) {
+            crate::lifted::draw(d, l, &mut out, e, &mut adv);
+            continue;
+        }
         if i != 0 {
             if let Some((x, y, w, h)) = clip_around(d, l.boxes.as_slice(), i) {
                 out.push(Item::Clip { x, y, w, h });
@@ -1213,7 +1273,7 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
         // Partial opacity: the box, what is in it, and the positioned boxes in it, as a group.
         if let Some(b) = get(l.boxes.as_slice(), i) {
             let alpha = alpha_of(d, b);
-            if alpha < 255 && !visual_of(d, b.node).flow.faded {
+            if alpha < 255 && !faded(d, b) {
                 out.push(Item::Fade { alpha: alpha as u32 });
                 work.push(Layer::Unfade);
             }

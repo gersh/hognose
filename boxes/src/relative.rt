@@ -1,0 +1,437 @@
+//! Positioned inline elements (CSS 2.1 §9.4.3, §10.1).
+//!
+//! A relatively positioned inline element moves by its offsets with all that is in it: its text,
+//! the boxes on its lines, and the blocks it holds. A positioned one is the containing block of
+//! the absolutely positioned boxes in it: from the start of its first piece to the end of its
+//! last. A box knows its parent box, not the inline elements between the two, which are found
+//! by going up the document from the box's element to its parent box's.
+
+use crate::block::{add, definite_height, get, resolve, sub};
+use crate::{Box, Doc, FragKind, Ifc, Kind, Span, style_of, visual_of};
+use css::cascade::Display;
+use visual::{Len, Position};
+
+/// How far up the document the elements around a box are looked for.
+const DEEPEST: usize = 512;
+
+/// The inline elements from `from` up to, not including, element `stop`, innermost first.
+fn chain(d: &Doc, from: Option<usize>, stop: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut at = from;
+    for _ in 0..DEEPEST {
+        let Some(n) = at else {
+            break
+        };
+        if n == stop {
+            break;
+        }
+        if style_of(d, n).display == Display::Inline {
+            out.push(n);
+        }
+        at = d.dom.parent(n);
+    }
+    out
+}
+
+/// The inline elements between box `i` and its parent box, innermost first.
+pub fn around(d: &Doc, boxes: &[Box], i: usize) -> Vec<usize> {
+    let Some(b) = get(boxes, i) else {
+        return Vec::new()
+    };
+    let Some(p) = get(boxes, b.parent) else {
+        return Vec::new()
+    };
+    if b.kind == Kind::Anonymous || b.kind == Kind::Root || b.parent == 0 || p.kind == Kind::Table || p.kind == Kind::Row {
+        return Vec::new();
+    }
+    let from = match b.anon {
+        Some(n) => Some(n),
+        None => d.dom.parent(b.node),
+    };
+    chain(d, from, p.node)
+}
+
+/// What the offsets of what is in box `p` are percentages of: its content width, and its height
+/// if it is known before its content's; and whether it is right to left.
+#[derive(Clone, Copy, Drop)]
+pub struct Base {
+    pub w: i64,
+    pub h: Option<i64>,
+    pub rtl: bool,
+}
+
+pub fn base(d: &Doc, boxes: &[Box], p: usize) -> Base {
+    match get(boxes, p) {
+        Some(b) => {
+            // The height of a flex item, a cell or a box out of flow may be known only once it
+            // is laid out.
+            let late = b.item || b.out || b.in_grid || b.kind == Kind::Cell || b.kind == Kind::Root;
+            let h = match definite_height(d, boxes, p) {
+                Some(h) => Some(h),
+                None => if late { Some(sub(b.h, b.vertical_extra()).max(0)) } else { None },
+            };
+            Base { w: b.content_width(), h, rtl: style_of(d, b.node).rtl }
+        }
+        None => Base { w: 0, h: None, rtl: false },
+    }
+}
+
+/// How far element `n` is moved by `position: relative` in `of`. Of `left` and `right`, both
+/// set, the one at the start wins; a percentage of a height that isn't known is `auto`.
+pub fn offsets(d: &Doc, n: usize, of: Base) -> (i64, i64) {
+    let f = visual_of(d, n).flow;
+    if f.position != Position::Relative {
+        return (0, 0);
+    }
+    let down = |l: Len| -> Option<i64> {
+        match (l, of.h) {
+            (Len::Px(v), _) => Some(v),
+            (_, Some(h)) => resolve(l, h),
+            _ => None,
+        }
+    };
+    let pick = |near: Option<i64>, far: Option<i64>, last: bool| -> i64 {
+        match (near, far) {
+            (Some(a), Some(b)) => if last { sub(0, b) } else { add(a, 0) },
+            (Some(a), None) => add(a, 0),
+            (None, Some(b)) => sub(0, b),
+            (None, None) => 0,
+        }
+    };
+    (pick(resolve(f.inset[3], of.w), resolve(f.inset[1], of.w), of.rtl), pick(down(f.inset[0]), down(f.inset[2]), false))
+}
+
+/// How far the elements `els`, one inside another, are moved in all.
+fn total(d: &Doc, boxes: &[Box], els: &[usize], p: usize) -> (i64, i64) {
+    let mut sum: (i64, i64) = (0, 0);
+    if els.len() == 0 {
+        return sum;
+    }
+    let of = base(d, boxes, p);
+    for &n in els {
+        let (x, y) = offsets(d, n, of);
+        sum = (add(sum.0, x), add(sum.1, y));
+    }
+    sum
+}
+
+/// How far the inline elements around box `i`, in its parent box, move it.
+pub fn moved(d: &Doc, boxes: &[Box], i: usize) -> (i64, i64) {
+    let els = around(d, boxes, i);
+    match get(boxes, i) {
+        Some(b) => total(d, boxes, els.as_slice(), b.parent),
+        None => (0, 0),
+    }
+}
+
+/// How far inline element `n` (or a line break) on the lines of box `p` is moved, by its own
+/// offsets and those of the inline elements around it.
+pub fn shifted(d: &Doc, boxes: &[Box], n: usize, p: usize) -> (i64, i64) {
+    match get(boxes, p) {
+        Some(b) => {
+            let els = chain(d, Some(n), b.node);
+            total(d, boxes, els.as_slice(), p)
+        }
+        None => (0, 0),
+    }
+}
+
+/// Moves the pieces of every line by the offsets of the inline elements they are in.
+pub fn move_lines(d: &Doc, boxes: &[Box], ifcs: &mut Vec<Ifc>) {
+    for k in 0..ifcs.len() {
+        let Some(ifc) = ifcs.get_mut(k) else {
+            continue
+        };
+        let mut any = false;
+        for f in ifc.frags.as_slice() {
+            if f.kind == FragKind::Open && visual_of(d, f.node).flow.position == Position::Relative {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            continue;
+        }
+        let of = base(d, boxes, ifc.owner);
+        let mut open: Vec<(i64, i64)> = Vec::new();
+        for j in 0..ifc.frags.len() {
+            let Some(f) = ifc.frags.get_mut(j) else {
+                continue
+            };
+            let mut at = open.last().copied().unwrap_or((0, 0));
+            if f.kind == FragKind::Open {
+                let (x, y) = offsets(d, f.node, of);
+                at = (add(at.0, x), add(at.1, y));
+                open.push(at);
+            } else if f.kind == FragKind::Close {
+                let _ = open.pop();
+            }
+            f.x = add(f.x, at.0);
+            f.baseline = add(f.baseline, at.1);
+        }
+    }
+}
+
+/// Finds the outermost inline element around each box that is drawn apart from what is around
+/// it: positioned, or partly transparent.
+pub fn layers(d: &Doc, boxes: &mut Vec<Box>) {
+    for i in 0..boxes.len() {
+        let mut layer: Option<usize> = None;
+        for n in around(d, boxes.as_slice(), i) {
+            let f = visual_of(d, n).flow;
+            if f.position != Position::Static || f.alpha < 255 || f.faded {
+                layer = Some(n);
+            }
+        }
+        if let Some(b) = boxes.get_mut(i) {
+            b.layer = layer;
+        }
+    }
+}
+
+/// The containing block of absolutely positioned box `i`: the box of its nearest positioned
+/// ancestor, or the box that holds it and the inline element it is.
+pub fn container(d: &Doc, boxes: &[Box], i: usize) -> (usize, Option<usize>) {
+    let mut j = i;
+    for _ in 0..boxes.len() {
+        for n in around(d, boxes, j) {
+            if visual_of(d, n).flow.position != Position::Static {
+                let p = match get(boxes, j) {
+                    Some(b) => b.parent,
+                    None => 0,
+                };
+                return (p, Some(n));
+            }
+        }
+        let Some(b) = get(boxes, j) else {
+            break
+        };
+        let p = b.parent;
+        if p == 0 {
+            break;
+        }
+        match get(boxes, p) {
+            Some(x) => if crate::position::positioned(d, x) {
+                return (p, None);
+            },
+            None => break,
+        }
+        j = p;
+    }
+    (0, None)
+}
+
+/// The block that inline elements on the lines of box `p` are in: `p`, or for an anonymous box
+/// among blocks its parent.
+fn home(boxes: &[Box], p: usize) -> usize {
+    if crate::block::among_blocks(boxes, p) {
+        match get(boxes, p) {
+            Some(b) => b.parent,
+            None => p,
+        }
+    } else {
+        p
+    }
+}
+
+/// The part of the inline elements around block box `i` that it takes, from the border box of
+/// its parent, box `p`.
+fn wrap(d: &Doc, boxes: &[Box], i: usize, n: usize) -> Option<Span> {
+    let b = get(boxes, i)?;
+    if b.atom || b.out || b.item || b.float != visual::Float::None {
+        return None;
+    }
+    let p = get(boxes, b.parent)?;
+    // In a multi-column container, its column.
+    let (x, w) = match crate::multicol::columns(d, p) {
+        Some((_, w, _)) => (sub(b.x, b.margin[3]), w),
+        None => (p.content_left(), p.content_width()),
+    };
+    Some(Span { node: n, x, y: b.y, w, h: b.h, first: false, last: false, owner: crate::NOBODY })
+}
+
+/// The parts of inline elements that the blocks in them take, before the boxes are placed on
+/// the page: each with its parent box.
+pub fn wraps(d: &Doc, boxes: &[Box]) -> Vec<(usize, Span)> {
+    let mut out: Vec<(usize, Span)> = Vec::new();
+    for i in 1..boxes.len() {
+        for n in around(d, boxes, i) {
+            if let (Some(s), Some(b)) = (wrap(d, boxes, i, n), get(boxes, i)) {
+                out.push((b.parent, s));
+            }
+        }
+    }
+    out
+}
+
+/// `wraps` on the page. An element with nothing on a line after its last block has an empty
+/// part there, which is its rectangle when its other parts are empty, as Chromium has it.
+pub fn placed(d: &Doc, boxes: &[Box], spans: &[Span], wraps: Vec<(usize, Span)>) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    if wraps.len() == 0 {
+        return out;
+    }
+    let mut done: Vec<bool> = Vec::new();
+    for _ in 0..d.dom.len() {
+        done.push(false);
+    }
+    for s in spans {
+        if s.last && s.node < done.len() {
+            done[s.node] = true;
+        }
+    }
+    for (p, s) in wraps.as_slice() {
+        if let Some(b) = get(boxes, *p) {
+            let (x, y) = shifted(d, boxes, s.node, *p);
+            out.push(Span { x: add(add(b.x, s.x), x), y: add(add(b.y, s.y), y), ..*s });
+        }
+    }
+    let count = out.len();
+    for j in 0..count {
+        let Some(&s) = out.get(count.saturating_sub(j).saturating_sub(1)) else {
+            continue
+        };
+        if s.node < done.len() && !done[s.node] {
+            done[s.node] = true;
+            out.push(Span { y: add(s.y, s.h), w: 0, h: 0, ..s });
+        }
+    }
+    out
+}
+
+/// All the parts of the inline elements, each element's in order: those before a block it
+/// holds, the blocks', and the rest.
+pub fn parts(l: &crate::Layout) -> Vec<Span> {
+    if l.wraps.len() == 0 {
+        return l.spans.clone();
+    }
+    let mut most: usize = 0;
+    for s in l.wraps.as_slice() {
+        most = most.max(s.node);
+    }
+    let mut divided: Vec<bool> = Vec::new();
+    for _ in 0..most.saturating_add(1) {
+        divided.push(false);
+    }
+    for s in l.wraps.as_slice() {
+        if s.node < divided.len() {
+            divided[s.node] = true;
+        }
+    }
+    let early = |s: &Span| !s.last && divided.get(s.node) == Some(&true);
+    let mut out: Vec<Span> = Vec::new();
+    for s in l.spans.as_slice() {
+        if early(s) {
+            out.push(*s);
+        }
+    }
+    out.extend_from_slice(l.wraps.as_slice());
+    for s in l.spans.as_slice() {
+        if !early(s) {
+            out.push(*s);
+        }
+    }
+    out
+}
+
+/// The containing block that inline element `n`, on the lines of box `p`, makes, from the
+/// border box of the block it is in (`home`).
+fn area(d: &Doc, boxes: &[Box], ifcs: &[Ifc], p: usize, n: usize) -> Option<(i64, i64, i64, i64)> {
+    let h = home(boxes, p);
+    let b = get(boxes, h)?;
+    // Its pieces in order, and whether each is a line's.
+    let mut pieces: Vec<(Span, bool)> = Vec::new();
+    let mut lines: Vec<Span> = Vec::new();
+    if let Some(ifc) = b.ifc.and_then(|k| ifcs.get(k)) {
+        crate::inline::spans_of(d, boxes, ifc, 0, 0, &mut lines);
+    } else {
+        for &c in b.children.as_slice() {
+            let Some(x) = get(boxes, c) else {
+                continue
+            };
+            if x.kind == Kind::Anonymous {
+                if let Some(ifc) = x.ifc.and_then(|k| ifcs.get(k)) {
+                    crate::inline::spans_of(d, boxes, ifc, x.x, x.y, &mut lines);
+                }
+            } else if around(d, boxes, c).contains(&n) {
+                if let Some(s) = wrap(d, boxes, c, n) {
+                    for l in lines.as_slice() {
+                        if l.node == n {
+                            pieces.push((*l, true));
+                        }
+                    }
+                    lines.clear();
+                    pieces.push((s, false));
+                }
+            }
+        }
+    }
+    for l in lines.as_slice() {
+        if l.node == n {
+            pieces.push((*l, true));
+        }
+    }
+    let mut first: Option<(Span, bool)> = None;
+    let mut last: Option<(Span, bool)> = None;
+    for &(s, line) in pieces.as_slice() {
+        // A line with nothing on it counts only if there is no other piece.
+        let empty = line && s.h <= 0;
+        let none = match last {
+            Some((l, was)) => was && l.h <= 0,
+            None => true,
+        };
+        if empty && !none {
+            continue;
+        }
+        if first.is_none() || (none && !empty) {
+            first = Some((s, line));
+        }
+        last = Some((s, line));
+    }
+    let (s, sl) = first?;
+    let (e, el) = last?;
+    let v = visual_of(d, n);
+    let left = |s: &Span, line: bool| -> i64 { if line && s.first { add(s.x, v.border_left.width) } else { s.x } };
+    let right = |s: &Span, line: bool| -> i64 {
+        let x = add(s.x, s.w);
+        if line && s.last { sub(x, v.border_right.width) } else { x }
+    };
+    let (x0, x1) = if style_of(d, n).rtl { (left(&e, el), right(&s, sl)) } else { (left(&s, sl), right(&e, el)) };
+    let y0 = if sl && s.h > 0 { add(s.y, v.border_top.width) } else { s.y };
+    let y1 = add(e.y, if el && e.h > 0 { sub(e.h, v.border_bottom.width) } else { e.h });
+    Some((x0, y0, sub(x1, x0).max(0), sub(y1, y0).max(0)))
+}
+
+/// Lays out again the absolutely positioned boxes whose containing block is an inline element,
+/// whose size is known only once its lines are set.
+pub fn settle(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
+    for i in 1..boxes.len() {
+        let Some(b) = boxes.get(i) else {
+            continue
+        };
+        if !b.out || visual_of(d, b.node).flow.position == Position::Fixed {
+            continue;
+        }
+        let (p, Some(n)) = container(d, boxes.as_slice(), i) else {
+            continue
+        };
+        let held = area(d, boxes.as_slice(), ifcs.as_slice(), p, n);
+        if let Some(b) = boxes.get_mut(i) {
+            b.held = held;
+        }
+        if held.is_some() {
+            crate::block::again(d, boxes, ifcs, i);
+        }
+    }
+}
+
+/// The containing block of absolutely positioned box `i` on the page, if it is an inline
+/// element: its left, top, width and height.
+pub fn page_area(d: &Doc, boxes: &[Box], i: usize) -> Option<(i64, i64, i64, i64)> {
+    let (x, y, w, h) = get(boxes, i)?.held?;
+    let (p, n) = container(d, boxes, i);
+    let hp = home(boxes, p);
+    let b = get(boxes, hp)?;
+    let (dx, dy) = shifted(d, boxes, n?, hp);
+    Some((add(add(b.x, x), dx), add(add(b.y, y), dy), w, h))
+}
