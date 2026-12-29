@@ -1,15 +1,15 @@
-//! Images that didn't load, as Chromium draws them. A sized one keeps its box. Without
-//! alternative text (or in quirks mode), it is framed by a 1-pixel silver line with the
-//! broken-image icon in its top left corner, unless the box is under 18 pixels either way; any
-//! alternative text follows the icon, wrapped and clipped to the box. With alternative text in
-//! standards mode, there is no frame: the icon and the text run from the box's top left. One
-//! shown by its alternative text inline has the icon before the text. The icon is Chromium's (its
+//! Images that didn't load (HTML §15.4.2), image buttons' too, as Chromium lays them out and draws them: each is a box
+//! of its own holding the broken-image icon and its alternative text on lines, or just the icon
+//! with no `alt`, or nothing with an empty one. One without alternative text (or in quirks mode)
+//! whose size is known is an empty frame instead: a 1-pixel silver line with the icon in its top
+//! left corner, unless it is under 18 pixels either way. The icon is Chromium's (its
 //! `IDR_BROKENIMAGE` resource, BSD licence), as Chromium draws it at 1×.
 
 use crate::block::{add, sub};
 use crate::paint::Item;
 use crate::text::{Advances, metrics, width};
-use crate::{Doc, face_of, style_of, visual_of};
+use crate::{Doc, face_of, visual_of};
+use visual::Len;
 
 /// The icon's side, in pixels.
 pub const SIDE: usize = 16;
@@ -55,33 +55,133 @@ pub fn framed(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64) {
     out.push(Item::Unclip);
 }
 
-/// The least width and height, in 1/64 pixels, a broken image's box has its frame and icon at.
+/// An unframed icon's width and height, a framed one's (with the frame and a pixel of padding
+/// around it), and the least width and height of an image shown framed.
+pub const ICON_SIDE: i64 = 16 * 64;
+const FRAMED: i64 = 20 * 64;
 const ROOMY: i64 = 18 * 64;
 
-/// A broken image `node` whose content box is `(x, y, w, h)`: its frame and icon if the box
-/// has room for them, else the icon alone in a box just its size without alternative text; and
-/// its alternative text.
+/// Whether node `n` is an `<img>` or an image button without a picture (not loaded, or failed).
+pub fn failed(d: &Doc, n: usize) -> bool {
+    visual::hints::image(d.dom, n) && !crate::replaced::picture_of(d, n)
+}
+
+/// The alternative text an `<img>` without a picture shows instead, if it has some.
+pub fn alt_text<'a>(d: &Doc<'a>, n: usize) -> Option<&'a [u8]> {
+    if !failed(d, n) {
+        return None;
+    }
+    let alt = alternative(d.dom, n)?;
+    if alt.len() == 0 { None } else { Some(alt) }
+}
+
+/// The alternative text of `n`: its `alt`, or for an image button without one its `title`,
+/// `value` or the word submit buttons show (HTML §4.10.5.1.19).
+fn alternative<'a>(dom: &'a html::dom::Dom, n: usize) -> Option<&'a [u8]> {
+    let alt = dom.attribute(n, b"alt");
+    if alt.is_some() || dom.is_html(n, html::Tag::Img) {
+        return alt;
+    }
+    dom.attribute(n, b"title").or(dom.attribute(n, b"value")).or(Some(b"Submit".as_slice()))
+}
+
+/// Whether failed image `n` shows the broken-image icon at the start of a line: it isn't framed
+/// and its `alt` isn't empty.
+pub fn icon(d: &Doc, n: usize) -> bool {
+    if !failed(d, n) || framed_box(d.dom, n, &visual_of(d, n)) {
+        return false;
+    }
+    match alternative(d.dom, n) {
+        Some(a) => a.len() > 0,
+        None => true,
+    }
+}
+
+/// Whether failed image `n`, styled `v`, is treated as a replaced element (HTML §15.4.2 and
+/// Chromium): one without an `alt` or with an empty one (or any in quirks mode) whose size is
+/// known, by both its sides or by one and its proportions, is an empty frame of that size.
+fn framed_box(dom: &html::dom::Dom, n: usize, v: &visual::Visual) -> bool {
+    let w = v.width != Len::Auto || v.fit != 0;
+    let h = v.height != Len::Auto || v.fit_height;
+    if !((w && h) || ((w || h) && v.flow.ratio > 0)) {
+        return false;
+    }
+    dom.quirks == html::Quirks::Quirks || match dom.attribute(n, b"alt") {
+        Some(a) => a.len() == 0,
+        None => true,
+    }
+}
+
+/// Whether the frame of an image styled `v` has room for its border and icon.
+fn roomy(v: &visual::Visual) -> bool {
+    let small = |l: Len| match l {
+        Len::Px(x) => x < ROOMY,
+        _ => false,
+    };
+    !small(v.width) && !small(v.height)
+}
+
+/// The size of the frame in failed image `n`'s content box, if it is shown framed: its own
+/// `width` and `height` where they are lengths, else what holds the icon.
+pub fn frame(d: &Doc, n: usize) -> Option<(i64, i64)> {
+    if !failed(d, n) {
+        return None;
+    }
+    let v = visual_of(d, n);
+    if !framed_box(d.dom, n, &v) {
+        return None;
+    }
+    let auto = if roomy(&v) { FRAMED } else { 0 };
+    let side = |l: Len| match l {
+        Len::Px(x) => x.max(0),
+        _ => auto,
+    };
+    Some((side(v.width), side(v.height)))
+}
+
+/// Failed image box `b`'s baseline, once its height is known: the bottom of its frame.
+pub fn settle(d: &Doc, b: &mut crate::Box) {
+    if b.kind != crate::Kind::Block && b.kind != crate::Kind::InlineBlock {
+        return;
+    }
+    let Some((_, h)) = frame(d, b.node) else {
+        return
+    };
+    if b.item {
+        // A flex or grid item's is its border edge, wherever the layout around it puts that.
+        b.first_baseline = None;
+        b.last_baseline = None;
+        return;
+    }
+    let h = match visual_of(d, b.node).height {
+        Len::Pct(p, off) if b.fixed_height.is_some() => {
+            // A percentage of its own height, at least the frame's edges.
+            crate::block::resolve(Len::Pct(p, off), sub(b.h, b.vertical_extra())).unwrap_or(h).max(if h > 0 { FRAMED - ICON_SIDE } else { 0 })
+        }
+        _ => match visual_of(d, b.node).max_height {
+            Len::Px(m) => h.min(m.max(0)),
+            _ => h,
+        },
+    };
+    b.first_baseline = Some(add(b.content_top(), h));
+    b.last_baseline = b.first_baseline;
+}
+
+/// The frame of failed image `node` over `area`, with the icon if it has room for it, and (in
+/// quirks mode) its alternative text.
 pub fn shown(out: &mut Vec<Item>, d: &Doc, adv: &mut Advances, node: usize, area: (i64, i64, i64, i64)) {
     let (x, y, w, h) = area;
     if w <= 0 || h <= 0 {
         return;
     }
-    let alt = crate::block::alt_text(d, node);
-    let replaced = alt.is_none() || d.dom.quirks == html::Quirks::Quirks;
-    let roomy = replaced && w >= ROOMY && h >= ROOMY;
+    let v = visual_of(d, node);
+    let roomy = roomy(&v);
     if roomy {
         framed(out, x, y, w, h);
-    } else if alt.is_none() && d.dom.attribute(node, b"width").is_none() && d.dom.attribute(node, b"height").is_none()
-        && w == crate::block::ICON && h == crate::block::ICON {
-        // Unsized: the box is the icon's.
-        out.push(Item::Icon { x, y });
     }
-    let Some(alt) = alt else {
+    let Some(alt) = alt_text(d, node) else {
         return
     };
-    // The icon before the text, unframed.
-    let inline = !replaced;
-    let v = visual_of(d, node);
     let face = face_of(d, node);
     let size = v.font_size;
     let italic = crate::slanted(d, node, face);
@@ -89,13 +189,10 @@ pub fn shown(out: &mut Vec<Item>, d: &Doc, adv: &mut Advances, node: usize, area
     let line = add(a, ds).max(64);
     // Inside the frame, the first line after the icon and standing level with its bottom.
     let inset: i64 = if roomy { 128 } else { 0 };
-    let mut pen = if roomy || inline { add(inset, crate::block::ICON) } else { 0 };
-    let mut base = if roomy || inline { add(inset, a.max(crate::block::ICON)) } else { a };
+    let mut pen = if roomy { add(inset, ICON_SIDE) } else { 0 };
+    let mut base = if roomy { add(inset, a.max(ICON_SIDE)) } else { a };
     let room = sub(w, inset);
     out.push(Item::Clip { x, y, w, h });
-    if inline {
-        out.push(Item::Icon { x, y: sub(add(y, base), crate::block::ICON) });
-    }
     let mut words: Vec<Vec<u8>> = Vec::new();
     let mut word: Vec<u8> = Vec::new();
     for k in 0..alt.len() {
@@ -140,50 +237,75 @@ pub fn shown(out: &mut Vec<Item>, d: &Doc, adv: &mut Advances, node: usize, area
     out.push(Item::Unclip);
 }
 
-/// Chromium's fallback for an image that shows its alternative text, or only the broken-image
-/// icon (with no picture, in standards mode): an inline one is laid out as that text or icon,
-/// so its `width` and `height` (from its attributes or its style) are `auto` (an icon keeps
-/// them when both are set); one that is blockified (a block, an inline block,
-/// floated, absolutely positioned, or a flex or grid item) keeps them, a box with the text in
-/// it. Applies that to `visuals`, the visual styles of `dom`'s nodes as `styles` displays them.
-pub fn inline_alt(dom: &html::dom::Dom, pictures: &[crate::Picture], styles: &[css::cascade::Style], visuals: &mut Vec<visual::Visual>) {
-    if dom.quirks == html::Quirks::Quirks {
-        return;
+/// How many `display: contents` elements in a row `blockified` looks through.
+const MAX_CONTENTS: usize = 64;
+
+/// Whether the display of node `n` is made a block's: it floats, is absolutely positioned, or
+/// is a flex or grid item (CSS Display 3 §2.7).
+fn blockified(dom: &html::dom::Dom, styles: &[css::cascade::Style], visuals: &[visual::Visual], n: usize) -> bool {
+    if let Some(v) = visuals.get(n) {
+        if v.flow.float != visual::Float::None || v.flow.position == visual::Position::Absolute || v.flow.position == visual::Position::Fixed {
+            return true;
+        }
     }
+    let mut p = dom.parent(n);
+    for _ in 0..MAX_CONTENTS {
+        let Some(q) = p else {
+            return false
+        };
+        match styles.get(q) {
+            Some(s) if s.display == css::cascade::Display::Contents => p = dom.parent(q),
+            _ => {
+                return match visuals.get(q) {
+                    Some(v) => v.flow.flex || v.flow.grid,
+                    None => false,
+                };
+            }
+        }
+    }
+    false
+}
+
+/// Gives the images without a picture among `dom`'s nodes, displayed as `styles` has it, the
+/// styles Chromium lays its fallback out with, in `visuals`. Each is a box holding its icon and
+/// alternative text (never a flex or grid container of them). An inline one that isn't treated
+/// as a replaced element is as big as those: its `width`, `height` and `aspect-ratio` (from its
+/// attributes or its style) don't apply.
+pub fn inline_alt(dom: &html::dom::Dom, pictures: &[crate::Picture], styles: &[css::cascade::Style], visuals: &mut Vec<visual::Visual>) {
     for n in 0..dom.len().min(styles.len()).min(visuals.len()) {
-        if !dom.is_html(n, html::Tag::Img) || crate::block::pictured(pictures, n) {
+        if !visual::hints::image(dom, n) || pictured(pictures, n) {
             continue;
         }
-        // Shown by its alternative text, or (with no `alt`, and not both a `width` and a
-        // `height` attribute) by the broken-image icon alone.
-        let icon = match dom.attribute(n, b"alt") {
-            Some(a) if a.len() > 0 => false,
-            None if !(dom.attribute(n, b"width").is_some() && dom.attribute(n, b"height").is_some()) => true,
-            _ => continue,
-        };
-        if styles[n].display != css::cascade::Display::Inline {
-            continue;
-        }
-        let parent = match dom.parent(n) {
-            Some(p) => match visuals.get(p) {
-                Some(v) => v.flow.flex || v.flow.grid,
-                None => false,
-            },
-            None => false,
-        };
+        let inline = styles[n].display == css::cascade::Display::Inline && !blockified(dom, styles, visuals.as_slice(), n);
         let Some(v) = visuals.get_mut(n) else {
             continue
         };
-        if parent || v.flow.float != visual::Float::None || v.flow.position == visual::Position::Absolute
-            || v.flow.position == visual::Position::Fixed
-        {
-            continue;
+        v.flow.flex = false;
+        v.flow.grid = false;
+        v.flow.contain = true;
+        // In quirks mode, with one side set the other is the same.
+        if dom.quirks == html::Quirks::Quirks && v.fit == 0 && !v.fit_height {
+            if v.width == Len::Auto {
+                v.width = v.height;
+            } else if v.height == Len::Auto {
+                v.height = v.width;
+            }
         }
-        // An icon with both its sides set is an inline block of that size, as in Chromium.
-        if icon && v.width != visual::Len::Auto && v.height != visual::Len::Auto {
-            continue;
+        if inline && !framed_box(dom, n, v) {
+            v.width = Len::Auto;
+            v.height = Len::Auto;
+            v.fit = 0;
+            v.fit_height = false;
+            v.flow.ratio = 0;
         }
-        v.width = visual::Len::Auto;
-        v.height = visual::Len::Auto;
     }
+}
+
+fn pictured(pictures: &[crate::Picture], n: usize) -> bool {
+    for p in pictures {
+        if p.node == n {
+            return true;
+        }
+    }
+    false
 }

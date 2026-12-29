@@ -1,0 +1,449 @@
+//! Replaced elements' sizes: what an image, `<svg>`, video, canvas, frame, audio player or form
+//! control is by itself (its natural width, height and proportions, CSS Images 3 §4.1), and the
+//! width and height its styles make of that (CSS 2.1 §10.3.2, §10.4 and §10.6.2, with
+//! `aspect-ratio` and `box-sizing` as CSS Sizing 4 §5 has them). An `<img>` whose picture isn't
+//! there is not one of these: `broken` says how it is laid out.
+
+use crate::block::{add, clamp, or_zero, resolve, sub};
+use crate::build::px;
+use crate::{Box, Doc, Kind, visual_of};
+use visual::{Len, Place, Visual};
+
+/// CSS's default object size (CSS Images 3 §4.3): 300 by 150 pixels.
+const DEFAULT_W: i64 = 300 * 64;
+const DEFAULT_H: i64 = 150 * 64;
+
+/// What a replaced element is by itself: a width and height, if it has them, and proportions
+/// (width to height), if it has those (else zeros).
+#[derive(Clone, Copy, Drop)]
+pub struct Natural {
+    pub w: Option<i64>,
+    pub h: Option<i64>,
+    pub ratio: (i64, i64),
+}
+
+/// A natural size with its proportions.
+fn whole(w: i64, h: i64) -> Natural {
+    Natural { w: Some(w), h: Some(h), ratio: if w > 0 && h > 0 { (w, h) } else { (0, 0) } }
+}
+
+/// What replaced element `node` is by itself.
+fn natural(d: &Doc, node: usize) -> Natural {
+    for p in d.pictures {
+        if p.node == node {
+            let (w, h) = (clamp(p.width.max(0).saturating_mul(64)), clamp(p.height.max(0).saturating_mul(64)));
+            if p.loose {
+                // An SVG file without proportions: a side it doesn't give came as the default.
+                return Natural {
+                    w: if w == DEFAULT_W { None } else { Some(w) },
+                    h: if h == DEFAULT_H { None } else { Some(h) },
+                    ratio: (0, 0),
+                };
+            }
+            if !p.sized {
+                return Natural { w: None, h: None, ratio: (w, h) };
+            }
+            return whole(w, h);
+        }
+    }
+    if is_svg(d, node) {
+        return svg_natural(d, node);
+    }
+    if d.dom.is_html(node, html::Tag::Canvas) {
+        let side = |name: &[u8], none: i64| match d.dom.attribute(node, name) {
+            Some(v) if v.len() > 0 && v[0] >= b'0' && v[0] <= b'9' => clamp((crate::build::small_number(v).min(1_000_000) as i64).saturating_mul(64)),
+            _ => none,
+        };
+        return whole(side(b"width", DEFAULT_W), side(b"height", DEFAULT_H));
+    }
+    if d.dom.is_html(node, html::Tag::Audio) {
+        // (The style sheet sizes Chromium's player.)
+        return Natural { w: Some(0), h: Some(0), ratio: (0, 0) };
+    }
+    if media(d, node) {
+        return Natural { w: None, h: None, ratio: (0, 0) };
+    }
+    match crate::control::content_size(d, node) {
+        Some((w, h)) => Natural { w: Some(w), h: Some(h), ratio: (0, 0) },
+        None => Natural { w: Some(0), h: Some(0), ratio: (0, 0) },
+    }
+}
+
+/// Whether `node` is a video, canvas, frame or audio player: a box of its own size whether or
+/// not its content (a video's frames, a canvas's drawing, a frame's page) is shown.
+/// (`<embed>` and `<object>` aren't sized this way.)
+pub fn media(d: &Doc, node: usize) -> bool {
+    match d.dom.element(node) {
+        Some(e) => {
+            e.ns == html::Ns::Html
+                && (e.tag == html::Tag::Video || e.tag == html::Tag::Canvas || e.tag == html::Tag::Iframe || e.tag == html::Tag::Audio)
+        }
+        None => false,
+    }
+}
+
+/// Whether `node` has a picture.
+pub fn picture_of(d: &Doc, node: usize) -> bool {
+    for p in d.pictures {
+        if p.node == node {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether node `n` is an `<svg>` element: laid out as an image whose content isn't drawn.
+pub fn is_svg(d: &Doc, n: usize) -> bool {
+    match d.dom.element(n) {
+        Some(e) => e.ns == html::Ns::Svg && e.tag == html::Tag::Svg,
+        None => false,
+    }
+}
+
+/// A length attribute of an `<svg>` (a number, perhaps in `px`), in 64ths of a pixel.
+fn svg_length(v: &[u8]) -> Option<i64> {
+    let n = if v.len() >= 2 && v[v.len() - 2] == b'p' && v[v.len() - 1] == b'x' { &v[0..v.len() - 2] } else { v };
+    match visual::values::number(n) {
+        Some(x) if x >= 0 => Some(clamp(x.min(1 << 40).saturating_mul(64) / 1_000_000)),
+        _ => None,
+    }
+}
+
+/// The last two numbers of a `viewBox`, its width and height, if both are above zero.
+fn view_box(v: &[u8]) -> Option<(i64, i64)> {
+    let mut nums: Vec<i64> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= v.len() {
+        let end = i == v.len() || v[i] == b' ' || v[i] == b',' || v[i] == b'\t' || v[i] == b'\n';
+        if end {
+            if start < i && i <= v.len() {
+                match visual::values::number(&v[start..i]) {
+                    Some(x) => nums.push(x),
+                    None => return None,
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if nums.len() != 4 || nums[2] <= 0 || nums[3] <= 0 {
+        return None;
+    }
+    Some((nums[2].min(1 << 40), nums[3].min(1 << 40)))
+}
+
+/// An `<svg>`'s natural size (SVG 2 §8.2): its `width` and `height`, with the proportions of
+/// both or, with a `viewBox`, of that.
+fn svg_natural(d: &Doc, n: usize) -> Natural {
+    let length = |name: &[u8]| match d.dom.attribute(n, name) {
+        Some(v) => svg_length(v),
+        None => None,
+    };
+    let (w, h) = (length(b"width"), length(b"height"));
+    let ratio = match (w, h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+        _ => match d.dom.attribute(n, b"viewBox") {
+            Some(v) => view_box(v).unwrap_or((0, 0)),
+            None => (0, 0),
+        },
+    };
+    Natural { w, h, ratio }
+}
+
+/// `x * num / den`, with bounded sides.
+fn scaled(x: i64, num: i64, den: i64) -> i64 {
+    let big: i64 = 1 << 30;
+    // A side past the bound shrinks both, keeping their proportion.
+    let (num, den) = if num > big || den > big { (num.min(1 << 60) >> 20, den.min(1 << 60) >> 20) } else { (num, den) };
+    x.max(0).min(big).saturating_mul(num.max(0).min(big)) / den.max(1).min(big)
+}
+
+/// The proportions a box keeps, of its border box (whose borders and padding are `ew` across and
+/// `eh` down) or, with those 0, of its content box.
+#[derive(Clone, Copy, Drop)]
+struct Shape {
+    w: i64,
+    h: i64,
+    ew: i64,
+    eh: i64,
+}
+
+impl Shape {
+    /// The content height that goes with content width `w`.
+    fn height(&self, w: i64) -> i64 {
+        sub(scaled(add(w, self.ew), self.h, self.w), self.eh).max(0)
+    }
+
+    /// The content width that goes with content height `h`.
+    fn width(&self, h: i64) -> i64 {
+        sub(scaled(add(h, self.eh), self.w, self.h), self.ew).max(0)
+    }
+}
+
+/// Where a replaced element is sized: its containing block's width and (if it is known) height,
+/// which percentages are of; the room across that one with proportions and no size fills; and
+/// the content width and height its container gives it (a flex item's, or a stretched one's).
+#[derive(Clone, Copy, Drop)]
+pub struct Room {
+    pub cw: i64,
+    pub ch: Option<i64>,
+    pub avail: Option<i64>,
+    pub w: Option<i64>,
+    pub h: Option<i64>,
+}
+
+/// A replaced element's content width and height, in a containing block `cw` wide and, if it is
+/// known, `ch` high (which a percentage height needs).
+pub fn size_in(d: &Doc, node: usize, cw: i64, ch: Option<i64>) -> (i64, i64) {
+    size(d, node, &visual_of(d, node), Room { cw, ch, avail: None, w: None, h: None })
+}
+
+/// A replaced element's content width where its containing block's isn't known yet, as for its
+/// intrinsic widths: percentages of that width are `auto` (`none` for `max-width`).
+pub fn intrinsic(d: &Doc, node: usize) -> i64 {
+    let mut v = visual_of(d, node);
+    // One with proportions and no size wants no width, but one whose width is a percentage
+    // wants the default one.
+    let mut avail = 0;
+    if let Len::Pct(_, _) = v.width {
+        v.width = Len::Auto;
+        avail = add(DEFAULT_W, add(add(v.border_left.width, v.border_right.width), add(or_zero(v.padding.left, 0), or_zero(v.padding.right, 0))));
+    }
+    if let Len::Pct(_, _) = v.min_width {
+        v.min_width = Len::Auto;
+    }
+    if let Len::Pct(_, _) = v.max_width {
+        v.max_width = Len::Unlimited;
+    }
+    // A percentage height is of the parent's height where that is a length (CSS 2.1 §10.5).
+    let ch = match d.dom.parent(node) {
+        Some(p) if p < d.visuals.len() => {
+            let pv = visual_of(d, p);
+            match pv.height {
+                Len::Px(h) => {
+                    let edges = add(add(pv.border_top.width, pv.border_bottom.width), add(px(pv.padding.top), px(pv.padding.bottom)));
+                    Some(if pv.border_box { sub(h, edges).max(0) } else { h.max(0) })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    size(d, node, &v, Room { cw: 0, ch, avail: Some(avail), w: None, h: None }).0
+}
+
+/// The content width and height of replaced element `node`, styled `v`, in `room`.
+pub fn size(d: &Doc, node: usize, v: &Visual, room: Room) -> (i64, i64) {
+    let nat = natural(d, node);
+    let cw = room.cw;
+    let ew = add(add(v.border_left.width, v.border_right.width), add(or_zero(v.padding.left, cw).max(0), or_zero(v.padding.right, cw).max(0)));
+    let eh = add(add(v.border_top.width, v.border_bottom.width), add(or_zero(v.padding.top, cw).max(0), or_zero(v.padding.bottom, cw).max(0)));
+    // `aspect-ratio` takes the place of the natural proportions, unless it says `auto` too and
+    // there are some. It is of the box that `box-sizing` names, but with `auto` always of the
+    // content box.
+    let has = nat.ratio.0 > 0 && nat.ratio.1 > 0;
+    // (A check box or radio button has a theme's size, whatever its ratio, with neither side set.)
+    let themed = nat.w == nat.h && v.width == Len::Auto && v.height == Len::Auto && crate::control::ticks(d, node);
+    let shape = if themed {
+        None
+    } else if v.flow.ratio > 0 && !(v.flow.ratio_auto && has) {
+        let of_border = v.border_box && !v.flow.ratio_auto;
+        Some(Shape { w: v.flow.ratio, h: 1_000_000, ew: if of_border { ew } else { 0 }, eh: if of_border { eh } else { 0 } })
+    } else if has {
+        Some(Shape { w: nat.ratio.0, h: nat.ratio.1, ew: 0, eh: 0 })
+    } else {
+        None
+    };
+    // Lengths are of the border box with `box-sizing: border-box`.
+    let less = |x: i64, extra: i64| if v.border_box { sub(x, extra).max(0) } else { x.max(0) };
+    let down = |l: Len| match (l, room.ch) {
+        (Len::Px(x), _) => Some(less(x, eh)),
+        (Len::Pct(_, _), Some(c)) => resolve(l, c).map(|x| less(x, eh)),
+        _ => None,
+    };
+    let w = room.w.or(resolve(v.width, cw).map(|x| less(x, ew)));
+    let h = room.h.or(down(v.height));
+    let max_w = resolve(v.max_width, cw).map(|x| less(x, ew));
+    let max_h = down(v.max_height);
+    let min_w = less(or_zero(v.min_width, cw), ew);
+    // A control's height is its content's at least when it comes of `aspect-ratio` (CSS Sizing
+    // 4 §5.1: it isn't a replaced element).
+    let least = if v.min_height == Len::Auto && h.is_none() && v.flow.ratio > 0 && crate::control::laid(d, node).is_some() && !clips(d, node) { nat.h.unwrap_or(0) } else { 0 };
+    let min_h = down(v.min_height).unwrap_or(least);
+    let (w, h) = match (w, h, shape) {
+        (Some(w), Some(h), _) => (clamp_size(w, min_w, max_w), clamp_size(h, min_h, max_h)),
+        // The side that is set is limited first, and the other follows it.
+        (Some(w), None, _) => {
+            let w = clamp_size(w, min_w, max_w);
+            let h = match shape {
+                Some(s) => s.height(w),
+                None => nat.h.unwrap_or(DEFAULT_H),
+            };
+            (w, clamp_size(h, min_h, max_h))
+        }
+        (None, Some(h), _) => {
+            let h = clamp_size(h, min_h, max_h);
+            let w = match shape {
+                Some(s) => s.width(h),
+                None => nat.w.unwrap_or(DEFAULT_W),
+            };
+            (clamp_size(w, min_w, max_w), h)
+        }
+        (None, None, None) => {
+            (clamp_size(nat.w.unwrap_or(DEFAULT_W), min_w, max_w), clamp_size(nat.h.unwrap_or(DEFAULT_H), min_h, max_h))
+        }
+        (None, None, Some(s)) if crate::control::laid(d, node).is_some() => {
+            // A control is as wide as its content, within the limits on its height too, which
+            // its proportions take across.
+            let w = clamp_size(nat.w.unwrap_or(0), down(v.min_height).map(|m| s.width(m)).unwrap_or(0), max_h.map(|m| s.width(m)));
+            let w = clamp_size(w, min_w, max_w);
+            (w, clamp_size(s.height(w), min_h, max_h))
+        }
+        (None, None, Some(s)) => {
+            let own = match (nat.w, nat.h) {
+                (Some(w), _) => Some((w, s.height(w))),
+                (None, Some(h)) => Some((s.width(h), h)),
+                _ => None,
+            };
+            match own {
+                Some((w, h)) => {
+                    // The border box at its proportions, which may be too small for its edges.
+                    let (w, h) = if nat.w.is_some() { (add(w, s.ew), scaled(add(w, s.ew), s.h, s.w)) } else { (scaled(add(h, s.eh), s.w, s.h), add(h, s.eh)) };
+                    let (a, b) = limited(
+                        w,
+                        h,
+                        add(min_w, s.ew),
+                        max_w.map(|m| add(m, s.ew)),
+                        add(min_h, s.eh),
+                        max_h.map(|m| add(m, s.eh)),
+                    );
+                    (sub(a, s.ew), sub(b, s.eh))
+                }
+                None => {
+                    // Proportions without a size: as wide as there is room, within the limits
+                    // on its height taken across.
+                    let margins = add(or_zero(v.margin.left, cw), or_zero(v.margin.right, cw));
+                    let w = sub(room.avail.unwrap_or(sub(cw, margins)), ew).max(0);
+                    let w = clamp_size(w, s.width(min_h), max_h.map(|m| s.width(m)));
+                    let w = clamp_size(w, min_w, max_w);
+                    (w, clamp_size(s.height(w), min_h, max_h))
+                }
+            }
+        }
+    };
+    (w.max(0), h.max(0))
+}
+
+/// The used size of an image `w` by `h` (both above zero) whose `width` and `height` are both
+/// `auto`, within its limits and keeping its proportions where they allow: the table of CSS
+/// 2.1 §10.4.
+fn limited(w: i64, h: i64, min_w: i64, max_w: Option<i64>, min_h: i64, max_h: Option<i64>) -> (i64, i64) {
+    let big: i64 = 1 << 30;
+    let (w, h) = (w.max(1).min(big), h.max(1).min(big));
+    let min_w = min_w.max(0).min(big);
+    let min_h = min_h.max(0).min(big);
+    let max_w = max_w.unwrap_or(big).max(min_w).min(big);
+    let max_h = max_h.unwrap_or(big).max(min_h).min(big);
+    let wide = w > max_w;
+    let narrow = w < min_w;
+    let tall = h > max_h;
+    let short = h < min_h;
+    if wide && tall {
+        if max_w.saturating_mul(h) <= max_h.saturating_mul(w) {
+            (max_w, (max_w.saturating_mul(h) / w).max(min_h))
+        } else {
+            ((max_h.saturating_mul(w) / h).max(min_w), max_h)
+        }
+    } else if narrow && short {
+        if min_w.saturating_mul(h) <= min_h.saturating_mul(w) {
+            ((min_h.saturating_mul(w) / h).min(max_w), min_h)
+        } else {
+            (min_w, (min_w.saturating_mul(h) / w).min(max_h))
+        }
+    } else if narrow && tall {
+        (min_w, max_h)
+    } else if wide && short {
+        (max_w, min_h)
+    } else if wide {
+        (max_w, (max_w.saturating_mul(h) / w).max(min_h))
+    } else if narrow {
+        (min_w, (min_w.saturating_mul(h) / w).min(max_h))
+    } else if tall {
+        ((max_h.saturating_mul(w) / h).max(min_w), max_h)
+    } else if short {
+        ((min_h.saturating_mul(w) / h).min(max_w), min_h)
+    } else {
+        (w, h)
+    }
+}
+
+pub fn clamp_size(v: i64, min: i64, max: Option<i64>) -> i64 {
+    let v = match max {
+        Some(m) => v.min(m),
+        None => v,
+    };
+    v.max(min)
+}
+
+/// Whether replaced box `node` clips what is in it, and so may be narrower than that as a flex
+/// item: an `<svg>`, or a control that scrolls.
+pub fn clips(d: &Doc, node: usize) -> bool {
+    is_svg(d, node) || d.dom.is_html(node, html::Tag::Textarea)
+}
+
+/// The width of a flex item's content as its automatic minimum has it (CSS Flexbox 1 §4.5):
+/// what replaced element `node`, styled `v`, would be without its `width`, in `room`.
+pub fn suggested(d: &Doc, node: usize, v: &Visual, room: Room) -> i64 {
+    let mut v = *v;
+    v.width = Len::Auto;
+    size(d, node, &v, room).0
+}
+
+/// `v` for a flex item's own limits: a replaced element's size already has its height's limits
+/// taken across.
+pub fn across(v: &Visual, k: Kind) -> Visual {
+    let mut v = *v;
+    if k == Kind::Image {
+        v.flow.ratio = 0;
+    }
+    v
+}
+
+/// The content height that box `i`, an item of a one-line row flex container of content height
+/// `ch`, is stretched to (CSS Flexbox 1 §9.8: a definite one); none if it isn't stretched.
+pub fn stretched_height(container: &Visual, v: &Visual, b: &Box, ch: Option<i64>) -> Option<i64> {
+    let ch = ch?;
+    let f = &container.flow;
+    if b.kind == Kind::Anonymous || f.grid || f.column || f.wrap || v.height != Len::Auto || v.fit_height
+        || v.margin.top == Len::Auto || v.margin.bottom == Len::Auto
+    {
+        return None;
+    }
+    let a = if v.flow.align_self == Place::Auto { f.align_items } else { v.flow.align_self };
+    if a != Place::Stretch {
+        return None;
+    }
+    Some(sub(ch, add(add(b.margin[0], b.margin[2]), b.vertical_extra())).max(0))
+}
+
+/// The content width and height of replaced box `b`, a flex or grid item `w` wide (its content)
+/// in a container (or area) `cw` wide and `ch` high, whose own style is `container`: its height
+/// follows the width its container gave it.
+pub fn item_size(d: &Doc, container: &Visual, b: &Box, w: i64, cw: i64, ch: Option<i64>) -> (i64, i64) {
+    let v = visual_of(d, b.node);
+    let h = if b.in_grid {
+        // Its own `align-self: stretch` stretches one (`normal` doesn't).
+        match (ch, v.flow.align_self, v.height) {
+            (Some(a), Place::Stretch, Len::Auto) => Some(sub(a, add(add(b.margin[0], b.margin[2]), b.vertical_extra())).max(0)),
+            _ => None,
+        }
+    } else {
+        stretched_height(container, &v, b, ch)
+    };
+    let mut v = v;
+    // The width is settled.
+    v.min_width = Len::Auto;
+    v.max_width = Len::Unlimited;
+    (w, size(d, b.node, &v, Room { cw, ch, avail: None, w: Some(w), h }).1)
+}

@@ -389,7 +389,9 @@ control with the keyboard.
   JPEG: parsed as an `<svg>` element and drawn with the same shapes at the file's size (its
   `width` and `height`, or one of them and the viewBox's proportions). A file with only a viewBox
   has proportions and no size: as an `<img>` it fills its containing block's width, like an
-  inline `<svg>`, and as a background it is contained in the area. Drawn over black and over
+  inline `<svg>`, and as a background it is contained in the area. One with neither, or with
+  `preserveAspectRatio="none"` and a side missing, has no proportions and is 300 by 150; a
+  `viewBox` with an empty side draws nothing (`svg-image-no-viewbox.html`). Drawn over black and over
   white, which gives each pixel's coverage, so edges and `opacity` stay transparent.
 - SVG paint from CSS (`svg_css.rt`): `fill`, `stroke` and their widths, caps and opacities
   from the `<style>` elements inside an `<svg>` (matched by its selectors, the higher
@@ -416,7 +418,13 @@ control with the keyboard.
   float or inline-block, and in its container's intrinsic widths (it grows to its content's
   narrowest while `min-width` is `auto` and it doesn't clip). An `<img>` with `width` and
   `height` attributes has `aspect-ratio: auto w / h` (HTML's presentational hint), except one
-  showing its alternative text inline, which has no ratio. Not yet in flex and grid sizing.
+  showing its alternative text inline, which has no ratio. Replaced elements of every kind
+  take it (`replaced.rt`), with their limits carried over by it, as flex and grid items too
+  (`replaced-aspect-ratio.html`, `replaced-aspect-ratio-items.html`). Not yet: absolutely
+  positioned form controls with a ratio and a set or limited height.
+- A percentage `max-width` lets a replaced element that loaded shrink to nothing in its
+  container's intrinsic widths, down to a `min-width` in pixels
+  (`replaced-max-width-percent.html`).
 - Absolutely positioned boxes with both offsets on an axis and `auto` margins are centred in the
   room their size leaves, whether the size is given or comes from a limit, an image or a ratio.
 - Mask images (`backdrop.rt`): a box with a `mask-image` shows its background color through
@@ -449,21 +457,18 @@ control with the keyboard.
   content.
 - A line may break before or after an image or inline block only where the inline element it is
   in wraps: not inside a `white-space: nowrap` span in a block that wraps.
-- Images that fail to load: with alt text, that text after room for Chromium's 16-pixel
-  broken-image icon, which is floated (the text starts below it when it doesn't fit beside);
-  an inline one is an inline block that ignores its `width` and `height` (attributes and
-  style), and a blockified one (a flex or grid item, a block, an inline block, a float or an
-  absolutely positioned one) keeps them, with the text inside (`broken::inline_alt`). A
-  box whose height comes from `aspect-ratio` grows to its content while `min-height` is `auto`
-  and it doesn't clip. The box holds its floated icon, so it is at least 16 pixels tall
-  (`alt-icon-height.html`). Without alt text, and without both a `width` and a `height` attribute,
-  it is a box holding the icon, with no proportions (`block::icon_only`): an inline one is the
-  16-pixel icon, whatever its `width` or `height` (unless both are set, when it is an inline
-  block of that size); a block in flow is as wide as a block, and one that shrinks to fit (a
-  float, a flex item, an absolutely positioned one) as wide as the icon, both 16 pixels tall,
-  unless their `width` and `height` say otherwise (`broken-icon-only.html`). With an
-  `aspect-ratio` the icon's size stays its natural one. Not yet: `zoom`, which Chromium
-  applies to the icon too.
+- Images that fail to load (`broken.rt`), as HTML §15.4.2 has them and Chromium lays them out:
+  one without `alt` or with an empty one (or any in quirks mode) whose size is known, by both
+  its sides or by one and its proportions, is an empty frame of that size. Any other is an
+  inline block with Chromium's 16-pixel broken-image icon, which is floated, and the
+  alternative text after it (`broken::inline_alt`): an inline one ignores its `width` and
+  `height`, and a blockified one (a flex or grid item, a float, an absolutely positioned one,
+  also through `display: contents` parents) or one of another `display` keeps them. In quirks
+  mode one with only a width or a height is square. `<input type=image>` is such an image too,
+  its text from `alt`, `title`, `value` or "Submit" (`broken-image-inline.html`,
+  `broken-image-block.html`, `broken-image-items.html`, `broken-image-quirks.html`,
+  `image-button.html`). Not yet: `zoom`, which Chromium applies to the icon too, and the line
+  of a list item's marker beside one.
 - `<picture>` (`picture_src.rt`): the layout takes the first `<source>` before the `<img>`
   whose `type` is a format it decodes (or none) and whose `media` matches the viewport, by
   its first `srcset` candidate, else the image's `src` (`picture-source.html`). Not yet: the
@@ -582,7 +587,13 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
 - baselines where Chromium puts them (a text field's in its middle, a checkbox's at its bottom);
 - stretched in grid areas and flex lines as blocks are, though laid out as atoms: a text field,
   select, textarea or checkbox fills its area (an image button doesn't), and a checkbox bigger
-  than 13×13 is drawn as a square of its shorter side (`control-stretch.html`).
+  than 13×13 is drawn as a square of its shorter side (`control-stretch.html`). An explicit
+  `stretch` also stretches images and other replaced elements in a grid area, as `normal`
+  doesn't (`grid-stretch-images.html`). Author padding and borders on a checkbox or radio
+  button are laid out, though Chromium ignores them;
+- as flex and grid items their baselines are Chromium's (`control-baselines.html`), and an
+  inline block whose last child is a flex, grid or table container sits on that one's
+  (`inline-block-last-child.html`).
 
 They are painted with their values: the text (a password as bullets, a placeholder in gray), a
 caret in the focused field, checked boxes and radio buttons, a select's option and arrow, a

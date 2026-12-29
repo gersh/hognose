@@ -88,14 +88,15 @@ fn line_at(input: &[u8], at: usize) -> (Vec<u8>, usize) {
     (line, i.saturating_add(1))
 }
 
-/// An image file's pixels (PNG, GIF, JPEG or SVG) and whether it has a size of its own.
+/// An image file's pixels (PNG, GIF, JPEG or SVG), whether it has a size of its own, and whether it
+/// has no proportions.
 #[total]
-fn decoded(data: &[u8]) -> Option<(image::Image, bool)> {
+fn decoded(data: &[u8]) -> Option<(image::Image, bool, bool)> {
     if let Ok(img) = image::decode(data) {
-        return Some((img, true));
+        return Some((img, true, false));
     }
     let s = boxes::svg_file::decode(data)?;
-    Some((image::Image { width: s.width, height: s.height, rgba: s.rgba }, s.sized))
+    Some((image::Image { width: s.width, height: s.height, rgba: s.rgba }, s.sized, s.loose))
 }
 
 #[total]
@@ -191,7 +192,7 @@ fn run(input: &[u8]) -> Vec<u8> {
     // Web fonts (`webfont LEN STYLE FAMILY`: STYLE 1 for bold, 2 for italic, 3 for both; `_`
     // for a space in the family), put after the browser's fonts.
     let mut web: Vec<(u32, u8, Font)> = Vec::new();
-    let mut images: Vec<(Vec<u8>, image::Image, bool)> = Vec::new();
+    let mut images: Vec<(Vec<u8>, image::Image, bool, bool)> = Vec::new();
     let mut page: Vec<u8> = Vec::new();
     let mut query: Vec<u8> = Vec::new();
     let mut budget: usize = 64;
@@ -212,8 +213,8 @@ fn run(input: &[u8]) -> Vec<u8> {
                 web.push((web_family(w[3].as_slice()), number(n.as_slice(), 2).max(0).min(3) as u8, f));
             }
         } else if name == b"image" && w.len() > 2 {
-            if let Some((img, sized)) = decoded(data) {
-                images.push((w[2].clone(), img, sized));
+            if let Some((img, sized, loose)) = decoded(data) {
+                images.push((w[2].clone(), img, sized, loose));
             }
         } else if name == b"html" {
             page = data.to_vec();
@@ -247,6 +248,8 @@ fn run(input: &[u8]) -> Vec<u8> {
         // An image's picture, or a video's poster.
         let named = if dom.is_html(n, Tag::Img) {
             boxes::picture_src::chosen(&dom, n, Some(css::media::Screen { width, height }))
+        } else if visual::hints::image(&dom, n) {
+            dom.attribute(n, b"src")
         } else if dom.is_html(n, Tag::Video) {
             dom.attribute(n, b"poster")
         } else {
@@ -254,15 +257,15 @@ fn run(input: &[u8]) -> Vec<u8> {
         };
         if let Some(data) = named.and_then(boxes::data_url::bytes) {
             // A data: URL holds its image.
-            if let Some((img, sized)) = decoded(data.as_slice()) {
-                pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized });
+            if let Some((img, sized, loose)) = decoded(data.as_slice()) {
+                pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized, loose });
                 bitmaps.push(Bitmap { node: n, width: img.width, height: img.height, rgba: img.rgba });
             }
         } else {
             if let Some(src) = named {
-                for (s, img, sized) in images.as_slice() {
+                for (s, img, sized, loose) in images.as_slice() {
                     if s.as_slice() == src {
-                        pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized: *sized });
+                        pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized: *sized, loose: *loose });
                         bitmaps.push(Bitmap { node: n, width: img.width, height: img.height, rgba: img.rgba.clone() });
                         break;
                     }
@@ -307,8 +310,8 @@ fn run(input: &[u8]) -> Vec<u8> {
         // A data: URL holds its image.
         if let Some(data) = boxes::data_url::bytes(grids.urls[u].as_slice()) {
             let key = boxes::backdrop::KEY.saturating_add(u);
-            if let Some((img, sized)) = decoded(data.as_slice()) {
-                pictures.push(Picture { node: key, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized });
+            if let Some((img, sized, loose)) = decoded(data.as_slice()) {
+                pictures.push(Picture { node: key, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized, loose });
                 bitmaps.push(Bitmap { node: key, width: img.width, height: img.height, rgba: img.rgba });
             }
             u += 1;
@@ -316,10 +319,10 @@ fn run(input: &[u8]) -> Vec<u8> {
         }
         let mut j: usize = 0;
         while j < images.len() {
-            let (s, img, sized) = &images[j];
+            let (s, img, sized, loose) = &images[j];
             if s.as_slice() == grids.urls[u].as_slice() {
                 let key = boxes::backdrop::KEY.saturating_add(u);
-                pictures.push(Picture { node: key, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized: *sized });
+                pictures.push(Picture { node: key, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized: *sized, loose: *loose });
                 bitmaps.push(Bitmap { node: key, width: img.width, height: img.height, rgba: img.rgba.clone() });
                 break;
             }
@@ -515,7 +518,7 @@ fn dump(dom: &Dom, l: &Layout, styles: &[css::cascade::Style]) -> Vec<u8> {
         if b.kind != Kind::Root && b.kind != Kind::Anonymous && b.node < rects.len() && rects[b.node].is_none() {
             // An inline element that holds a block is laid out as a block; when nothing in it
             // has height, getBoundingClientRect has only its first, empty line box, where it starts.
-            let inline = b.kind == Kind::Block && b.node < styles.len() && styles[b.node].display == css::cascade::Display::Inline;
+            let inline = b.kind == Kind::Block && !b.out && !b.item && b.float == visual::Float::None && b.node < styles.len() && styles[b.node].display == css::cascade::Display::Inline;
             rects[b.node] = Some((b.x, b.y, if inline && b.h <= 0 { 0 } else { b.w }, b.h));
         }
     }
