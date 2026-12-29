@@ -26,6 +26,12 @@ new; the README has what is verified and how it is tested.
   ends of inline elements, so it went below the float; a block with `align-content` set (not
   `normal`) is a new formatting context. fr.wikipedia goes from 65% to 96.5% of boxes within
   1 px, and abril.com.br to 100%.
+- **Google Play passes** (61.7% to 99.9% of boxes). Fixed: viewport units were rounded to
+  1/64 pixel per `1vw` before being multiplied, so `16.6667vw` came out short and rows of such
+  cards drifted; an image shown by its alt text is at least as tall as its floated icon; a
+  `height` of `min-content`, `max-content` or `fit-content` was dropped (an earlier `height`
+  won), and such a flex or grid item was stretched; a grid sized under a min-content
+  constraint counted a clipped item's text, where its minimum contribution is 0.
 - **More of Apple, nicsell and nodejs.org as Chromium lays them out.** The children of
   `display: contents` elements in a flex container are its items; an absolutely positioned
   box that shrinks to fit leaves out its `left` or `right` offset from its room; a percentage
