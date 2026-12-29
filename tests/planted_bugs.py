@@ -1625,7 +1625,7 @@ def main():
             continue
         file.write_text(text.replace(old, new, 1))
         try:
-            proc = subprocess.run([bazel, "build", target], capture_output=True, text=True)
+            proc = subprocess.run([bazel, "build", "-c", "opt", target], capture_output=True, text=True)
         finally:
             file.write_text(text)
         # An unproved goal, or a hand proof that no longer follows (where a goal has one): omega
