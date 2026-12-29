@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Column flex items grow as the spec says.** A column container's spare height went to its
+  growing items on top of their laid-out heights; now they grow from their flex base sizes, with
+  `min-height` and `max-height` freezing them (§9.7). Google's sign-in pages (docs, drive,
+  accounts, sites) went from 8% to 89% of boxes within 1 px of Chromium's.
+- **`tools/top100.py`** saves Moz's top 100 sites and scores each against Chromium: boxes within
+  1 px and pixels of the first screen.
 - **The math under TLS is proved.** P-256's and P-384's field primes and group orders, and
   2^255 − 19, are proved prime inside the proofs (Pocklington certificates checked by
   computation, over Fermat's little theorem and Pocklington's criterion proved from scratch,

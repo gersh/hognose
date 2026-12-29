@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Moz's top 100 sites, from snapshots: how close hognose comes to Chromium on each.
+
+    python3 tools/top100.py [--refresh] [-k DOMAIN] [--report FILE]
+
+The sites are tests/top100.json (Moz's Top 500, the first 100 root domains). Each is fetched
+once from https://DOMAIN/ as tests/run_site_tests.py does it (the page as served, its style
+sheets put inline, its images fetched, scripts out, every font DejaVu Sans) and kept in
+tests/sites/cache/top100/ (not in git). Each snapshot is laid out by `boxdump` and by Chromium
+(Playwright's) at 1280 x 800, and scored:
+
+- boxes: the share of laid-out elements whose border box is within 1 px of Chromium's (0 if
+  the two trees differ);
+- pixels: the share of the first screen's pixels whose colour is within PIXEL (of 255, in each
+  channel) of Chromium's.
+
+A site passes at 95% of boxes and 97% of pixels. The report (TOP100.md by default) has every
+site's scores, and says which snapshots could not be taken.
+"""
+import argparse, json, os, shutil, subprocess, sys, tempfile, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'tests'))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import run_box_tests as T
+import pagecheck
+
+LIST = os.path.join(ROOT, 'tests/top100.json')
+CACHE = os.path.join(ROOT, 'tests/sites/cache/top100')
+W, H = 1280, 800
+PIXEL = 16
+BOXES_NEEDED, PIXELS_NEEDED = 0.95, 0.97
+
+
+def snapshot(domain, refresh):
+    """(html, images) for the site, or None with why if it couldn't be fetched."""
+    folder = os.path.join(CACHE, domain)
+    page = os.path.join(folder, 'page.html')
+    failed = os.path.join(folder, 'failed.txt')
+    if refresh and os.path.isdir(folder):
+        shutil.rmtree(folder)
+    if os.path.exists(failed):
+        return None, open(failed).read()
+    if not os.path.exists(page):
+        os.makedirs(folder, exist_ok=True)
+        try:
+            html, _, images = pagecheck.load(f'https://{domain}/')
+        except Exception as e:
+            open(failed, 'w').write(f'{type(e).__name__}: {e}'[:300])
+            return None, open(failed).read()
+        open(page, 'w', encoding='utf-8').write(html)
+        json.dump([src for src, _ in images], open(os.path.join(folder, 'images.json'), 'w'))
+        for k, (src, data) in enumerate(images):
+            open(os.path.join(folder, f'image{k}'), 'wb').write(data)
+    html = pagecheck.prepare(open(page, encoding='utf-8').read(), False, False)
+    srcs = json.load(open(os.path.join(folder, 'images.json')))
+    images = [(src, open(os.path.join(folder, f'image{k}'), 'rb').read()) for k, src in enumerate(srcs)]
+    return (html, images), None
+
+
+def pixels(a, b):
+    """The share of pixels of the first screen within PIXEL in each channel."""
+    from PIL import Image, ImageChops
+    w, h = min(a.width, b.width, W), min(a.height, b.height, H)
+    if w == 0 or h == 0:
+        return 0.0
+    d = ImageChops.difference(a.crop((0, 0, w, h)), b.crop((0, 0, w, h)))
+    r, g, bl = d.split()
+    ok = [max(x, y, z) <= PIXEL for x, y, z in zip(r.getdata(), g.getdata(), bl.getdata())]
+    return sum(ok) / len(ok)
+
+
+def scores(html, images):
+    """(boxes, pixels, elements, seconds) of our layout and paint against Chromium's."""
+    from PIL import Image
+    t = time.time()
+    ours = T.ours(html, W, H, images, with_parents=True)
+    tmp = tempfile.mkdtemp()
+    try:
+        r = subprocess.run([T.BOXDUMP], input=T.boxdump_input(html, f'paint {W} {H} 0', images),
+                           capture_output=True, timeout=600)
+        took = time.time() - t
+        if ours is None or r.returncode != 0:
+            return 0.0, 0.0, 0, took
+        _, rects, _ = ours
+        shot = os.path.join(tmp, 'chromium.png')
+        theirs = T.chromium([('page', html, W, H, images, shot)])[0]['rects']
+        laid = good = 0
+        for (tag, rr), c in zip(rects, theirs):
+            cb = c[1:] if c[1] is not None else None
+            if rr is None and cb is None:
+                continue
+            laid += 1
+            if (rr is None) == (cb is None) and (rr is None or all(abs(x - y) <= 1 for x, y in zip(rr, cb))):
+                good += 1
+        boxes = good / laid if laid and len(rects) == len(theirs) else 0.0
+        ppm = os.path.join(tmp, 'ours.ppm')
+        open(ppm, 'wb').write(r.stdout)
+        a = Image.open(ppm).convert('RGB')
+        b = Image.open(shot).convert('RGB')
+        return boxes, pixels(a, b), laid, took
+    finally:
+        shutil.rmtree(tmp)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--refresh', action='store_true')
+    ap.add_argument('-k')
+    ap.add_argument('--report', default=os.path.join(ROOT, 'TOP100.md'))
+    a = ap.parse_args()
+    rows = []
+    for site in json.load(open(LIST)):
+        d = site['domain']
+        if a.k and a.k not in d:
+            continue
+        snap, why = snapshot(d, a.refresh)
+        if snap is None:
+            rows.append((site['rank'], d, None, None, 0, 0.0, why))
+            print(f"{site['rank']:3} {d:28} no snapshot: {why[:60]}", flush=True)
+            continue
+        try:
+            b, p, n, took = scores(*snap)
+            note = ''
+        except Exception as e:
+            b, p, n, took, note = 0.0, 0.0, 0, 0.0, f'{type(e).__name__}: {e}'[:120]
+        rows.append((site['rank'], d, b, p, n, took, note))
+        ok = b >= BOXES_NEEDED and p >= PIXELS_NEEDED
+        print(f"{site['rank']:3} {d:28} boxes {b:6.1%}  pixels {p:6.1%}  {n:5} elements  {took:5.1f}s  {'pass' if ok else 'FAIL'} {note}", flush=True)
+    passed = sum(1 for r in rows if r[2] is not None and r[2] >= BOXES_NEEDED and r[3] >= PIXELS_NEEDED)
+    with open(a.report, 'w') as f:
+        f.write('# Moz top 100: hognose against Chromium\n\n')
+        f.write(f'From snapshots (`tools/top100.py`): each site\'s page as served, scripts out, at {W} x {H}. '
+                f'Boxes: elements whose border box is within 1 px of Chromium\'s. Pixels: the first screen\'s '
+                f'pixels within {PIXEL}/255 of Chromium\'s in each channel. A site passes at '
+                f'{BOXES_NEEDED:.0%} of boxes and {PIXELS_NEEDED:.0%} of pixels.\n\n')
+        f.write(f'**{passed} of {len(rows)} pass.**\n\n')
+        f.write('| Rank | Site | Boxes | Pixels | Elements | Layout and paint | Pass | Note |\n|---|---|---|---|---|---|---|---|\n')
+        for rank, d, b, p, n, took, note in rows:
+            if b is None:
+                f.write(f'| {rank} | {d} | | | | | no | no snapshot: {note} |\n')
+            else:
+                ok = b >= BOXES_NEEDED and p >= PIXELS_NEEDED
+                f.write(f'| {rank} | {d} | {b:.1%} | {p:.1%} | {n} | {took:.1f} s | {"yes" if ok else "no"} | {note} |\n')
+    print(f'{passed} of {len(rows)} pass; report in {a.report}')
+
+
+if __name__ == '__main__':
+    main()
