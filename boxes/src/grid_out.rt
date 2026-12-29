@@ -1,0 +1,105 @@
+//! Absolutely positioned boxes and grid containers (CSS Grid 1 §9): the containing block a grid
+//! makes for one is the grid area its lines give (an `auto` line is the padding edge), and one
+//! that is a grid's child has the static position it would have as the only item in an area
+//! that is the content box.
+
+use crate::block::{add, clamp, get, sub};
+use crate::grid::{align, item_visual, plan};
+use crate::place::axis_out;
+use crate::{Box, Doc, Kind, style_of, visual_of};
+use visual::{Line, Place};
+
+/// Where box `i`'s grid area is in grid container `c`, its containing block, on one axis:
+/// from the padding box's left or top edge, and how long, for a padding box `room` long. None if
+/// it is all of the padding box, or `c` isn't a grid whose tracks are sized.
+pub fn area(d: &Doc, boxes: &[Box], c: usize, i: usize, rows: bool, room: i64) -> Option<(i64, i64)> {
+    let grid = get(boxes, c)?;
+    let b = get(boxes, i)?;
+    if !grid.grid || b.kind == Kind::Anonymous {
+        return None;
+    }
+    let l = item_visual(d, b).grid.lines;
+    let (start, end) = if rows { (l[0], l[2]) } else { (l[1], l[3]) };
+    if start == Line::Auto && end == Line::Auto {
+        return None;
+    }
+    let p = plan(d, boxes, c, Some(grid.content_width()), grid.fixed_height);
+    // Before the items are laid out, the rows as the container's own height makes them.
+    let early = if rows && grid.row_edges.len() == 0 { crate::grid::empty_rows(d, grid, &p) } else { Vec::new() };
+    let edges = if early.len() > 0 {
+        early.as_slice()
+    } else if rows {
+        grid.row_edges.as_slice()
+    } else {
+        grid.col_edges.as_slice()
+    };
+    if edges.len() == 0 {
+        return None;
+    }
+    let (names, explicit, before) = if rows { (p.row_names, p.explicit_rows, p.before_rows) } else { (p.col_names, p.explicit_cols, p.before_cols) };
+    let (from, to) = axis_out(start, end, explicit, names.as_slice(), before, edges.len());
+    let rtl = !rows && style_of(d, grid.node).rtl;
+    let pad = if rows { grid.padding[0] } else if rtl { grid.padding[1] } else { grid.padding[3] };
+    // An area starts where its first track does, and ends where its last one does.
+    let from = match from {
+        Some(k) => match edges.get(k) {
+            Some(&(s, _)) => add(pad, s),
+            None => add(pad, edges[edges.len() - 1].1),
+        },
+        None => 0,
+    };
+    let to = match to {
+        Some(k) => if k == 0 || k > edges.len() { add(pad, edges[0].0) } else { add(pad, edges[k - 1].1) },
+        None => room,
+    };
+    let len = sub(to, from).max(0);
+    Some((if rtl { sub(room, add(from, len)) } else { from }, len))
+}
+
+/// The static positions of grid container `i`'s absolutely positioned children, its content
+/// `ch` high.
+pub fn place_out(d: &Doc, boxes: &mut Vec<Box>, i: usize, ch: i64) {
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return
+    };
+    let (cl, ct, cw) = (b.content_left(), b.content_top(), b.content_width());
+    let (bl, bt) = (sub(cl, b.padding[3]), sub(ct, b.padding[0]));
+    let (pw, ph) = (add(cw, add(b.padding[1], b.padding[3])), add(ch, add(b.padding[0], b.padding[2])));
+    let v = visual_of(d, b.node);
+    let rtl = style_of(d, b.node).rtl;
+    let kids = b.children.clone();
+    for &c in kids.as_slice() {
+        if c >= boxes.len() || !boxes[c].out || boxes[c].kind == Kind::Anonymous {
+            continue;
+        }
+        let iv = visual_of(d, boxes[c].node);
+        let m = boxes[c].margin;
+        // Where the grid is its containing block too, its area there, which `auto` lines take to
+        // the padding edges.
+        let own = crate::position::containing(d, boxes.as_slice(), c) == i;
+        let across = if own { area(d, boxes.as_slice(), i, c, false, pw) } else { None };
+        let down = if own { area(d, boxes.as_slice(), i, c, true, ph) } else { None };
+        let (x0, w) = match across {
+            Some((s, n)) => (add(bl, s), n),
+            None => if own { (bl, pw) } else { (cl, cw) },
+        };
+        let (y0, h) = match down {
+            Some((s, n)) => (add(bt, s), n),
+            None => if own { (bt, ph) } else { (ct, ch) },
+        };
+        let room_x = sub(w, clamp(m[3].saturating_add(boxes[c].w).saturating_add(m[1])));
+        let room_y = sub(h, clamp(m[0].saturating_add(boxes[c].h).saturating_add(m[2])));
+        let dx = match align(iv.grid.justify_self, v.grid.justify_items) {
+            Place::Center => room_x / 2,
+            Place::End => if rtl { 0 } else { room_x },
+            _ => if rtl { room_x } else { 0 },
+        };
+        let dy = match align(iv.flow.align_self, v.flow.align_items) {
+            Place::Center => room_y / 2,
+            Place::End => room_y,
+            _ => 0,
+        };
+        boxes[c].x = clamp(x0.saturating_add(dx).saturating_add(m[3]));
+        boxes[c].y = clamp(y0.saturating_add(dy).saturating_add(m[0]));
+    }
+}

@@ -5,9 +5,16 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Grid placement, the whole of the spec's section.** Placing grid items is now CSS Grid 1 §8
+  from end to end: named lines counted from either end and in spans, their names kept wherever
+  they are given; auto-placement sparse and `dense`, adding columns where a row is full;
+  absolutely positioned items in their grid areas; the `grid` shorthand's `auto-flow` forms, and
+  its resetting of the implicit grid. With it, `align-content` on grids, empty `auto-fit` rows
+  collapsing, automatic repetitions that fill a `max-` or `min-` size, stretched items as short
+  as their row, and text on both sides of a `display: contents` element of text in one item.
 - **`grid-auto-flow: column`; vimeo.com passes.** Grid items without a definite position are
   placed column by column when `grid-auto-flow` says `column`, adding columns instead of rows
-  (`dense` is read, but placement stays sparse). vimeo.com goes from 76.0% to 96.9% of boxes.
+  (`dense` came after). vimeo.com goes from 76.0% to 96.9% of boxes.
 - **Grid percentages and max-content, replaced cells, hits in tree order.** A grid item's
   percentage height is of its grid area when the rows it spans have fixed sizes, and counts as
   `auto` while other rows are sized, the item then filling its area. At a grid's max-content

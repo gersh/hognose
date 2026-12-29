@@ -1,0 +1,296 @@
+//! The grid shorthands (CSS Grid 1 §7.4, §7.8, §8.4): `grid-template`, `grid` (with its
+//! `auto-flow` forms, and resetting the implicit grid's properties), `grid-area`, `grid-row` and
+//! `grid-column`; and `grid-auto-flow` (§7.7), which `visual` numbers apart from the others.
+
+use crate::grid::{AUTO_COLUMNS, AUTO_ROWS, Areas, Line, Raw, RawSize, RawTrack, TEMPLATE_AREAS, TEMPLATE_COLUMNS, TEMPLATE_ROWS, COLUMN_END, COLUMN_START, ROW_END, ROW_START};
+use crate::grid::{areas_of, bracket_names, line, names, parts, plain_list, row_names, table_push, track, track_list, trim};
+use crate::values::{Spec, components, ident};
+use css::syntax::Tok;
+
+/// Splits a value at its top-level slashes.
+fn slashes(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => depth = depth.saturating_add(1),
+            Tok::CloseParen | Tok::CloseSquare => depth = depth.saturating_sub(1),
+            Tok::Delim(b'/') => {
+                if depth == 0 {
+                    out.push(trim(cur.as_slice()));
+                    cur = Vec::new();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    out.push(trim(cur.as_slice()));
+    out
+}
+
+/// The other end of a line given alone: the same name if it is a name alone, else `auto`.
+fn other_end(l: Line) -> Line {
+    match l {
+        Line::Ident(h) => Line::Ident(h),
+        _ => Line::Auto,
+    }
+}
+
+fn no_tracks() -> Raw {
+    Raw::Tracks(Vec::new(), 0, 0, false, Vec::new(), Vec::new())
+}
+
+/// `grid-template`'s value (`grid`'s too): `none`, `ROWS / COLUMNS`, or rows of area strings,
+/// each with its line names before and after and an optional size, then `/ COLUMNS` (a list of
+/// sizes and names, without `repeat()`).
+fn template(v: &[Tok], base: usize, table: &mut Vec<Raw>, out: &mut Vec<(usize, Spec)>) -> Option<()> {
+    let s = slashes(v);
+    if s.len() > 2 {
+        return None;
+    }
+    let first = s.get(0)?.as_slice();
+    let mut strings = false;
+    for t in first {
+        if let Tok::Str(_) = t {
+            strings = true;
+        }
+    }
+    if !strings {
+        if s.len() == 1 {
+            // `none` alone; anything else needs both lists.
+            let w = ident(first)?;
+            if w.as_slice() != b"none" {
+                return None;
+            }
+        }
+        let rows = track_list(first)?;
+        let cols = match s.get(1) {
+            Some(c) => track_list(c.as_slice())?,
+            None => no_tracks(),
+        };
+        let none = Raw::Areas(Areas { list: Vec::new(), rows: 0, cols: 0 });
+        out.push((base.saturating_add(TEMPLATE_ROWS), table_push(table, rows)));
+        out.push((base.saturating_add(TEMPLATE_COLUMNS), table_push(table, cols)));
+        out.push((base.saturating_add(TEMPLATE_AREAS), table_push(table, none)));
+        return Some(());
+    }
+    // `[names]? "string" size? [names]?` for each row: where a row is (0 before one, 1 after
+    // its names before, 2 after its string, 3 after its size, 4 after its names after); the
+    // names after a row and those before the next are on the same line.
+    let mut rows: Vec<Vec<u64>> = Vec::new();
+    let mut sizes: Vec<RawTrack> = Vec::new();
+    let mut named: Vec<(u64, usize)> = Vec::new();
+    let mut state: u8 = 0;
+    for part in parts(first).as_slice() {
+        let p = part.as_slice();
+        if names(p) {
+            if state == 1 {
+                return None;
+            }
+            bracket_names(p, rows.len(), &mut named)?;
+            state = if state == 2 || state == 3 { 4 } else { 1 };
+            continue;
+        }
+        if let [Tok::Str(x)] = p {
+            if rows.len() > sizes.len() {
+                sizes.push(RawTrack { min: RawSize::Auto, max: RawSize::Auto });
+            }
+            rows.push(row_names(x.as_slice())?);
+            state = 2;
+            continue;
+        }
+        if state != 2 {
+            return None;
+        }
+        sizes.push(track(p)?);
+        state = 3;
+    }
+    if state == 0 || state == 1 {
+        return None;
+    }
+    if rows.len() > sizes.len() {
+        sizes.push(RawTrack { min: RawSize::Auto, max: RawSize::Auto });
+    }
+    let areas = areas_of(rows.as_slice())?;
+    let cols = match s.get(1) {
+        Some(c) => {
+            let mut list: Vec<RawTrack> = Vec::new();
+            let mut cnamed: Vec<(u64, usize)> = Vec::new();
+            plain_list(c.as_slice(), &mut list, &mut cnamed)?;
+            if list.len() == 0 {
+                return None;
+            }
+            Raw::Tracks(list, 0, 0, false, cnamed, Vec::new())
+        }
+        None => no_tracks(),
+    };
+    out.push((base.saturating_add(TEMPLATE_ROWS), table_push(table, Raw::Tracks(sizes, 0, 0, false, named, Vec::new()))));
+    out.push((base.saturating_add(TEMPLATE_COLUMNS), table_push(table, cols)));
+    out.push((base.saturating_add(TEMPLATE_AREAS), table_push(table, Raw::Areas(areas))));
+    Some(())
+}
+
+/// One side of `grid`'s value if it is `[auto-flow && dense?] SIZES?`: whether it is dense, and
+/// the sizes; None inside if the side has no `auto-flow`, and None if it is invalid.
+fn flow_side(v: &[Tok]) -> Option<Option<(bool, Vec<RawTrack>)>> {
+    let mut flow = false;
+    let mut dense = false;
+    let mut sizes: Vec<RawTrack> = Vec::new();
+    for part in parts(v).as_slice() {
+        let p = part.as_slice();
+        if sizes.len() == 0 {
+            if let Some(w) = ident(p) {
+                if w.as_slice() == b"auto-flow" && !flow {
+                    flow = true;
+                    continue;
+                }
+                if w.as_slice() == b"dense" && !dense {
+                    dense = true;
+                    continue;
+                }
+            }
+        }
+        if !flow {
+            return Some(None);
+        }
+        sizes.push(track(p)?);
+    }
+    if !flow {
+        return Some(None);
+    }
+    Some(Some((dense, sizes)))
+}
+
+/// `grid-auto-flow`'s value: `row` or `column`, and `dense`, in either order: `Key(1)` for
+/// `column`, plus 2 for `dense`.
+pub fn auto_flow(v: &[Tok]) -> Option<Spec> {
+    let mut column = false;
+    let mut axis = false;
+    let mut dense = false;
+    for part in components(v) {
+        let w = ident(part.as_slice())?;
+        match w.as_slice() {
+            b"row" if !axis => axis = true,
+            b"column" if !axis => {
+                axis = true;
+                column = true;
+            }
+            b"dense" if !dense => dense = true,
+            _ => return None,
+        }
+    }
+    if !axis && !dense {
+        return None;
+    }
+    Some(Spec::Key(flow_key(column, dense)))
+}
+
+fn flow_key(column: bool, dense: bool) -> u8 {
+    (if column { 1 } else { 0 }) + (if dense { 2 } else { 0 })
+}
+
+/// `grid`: a template (which resets the implicit grid's properties), or `ROWS / auto-flow
+/// [dense] SIZES?` (items placed by column, the column sizes those of the implicit columns),
+/// or `auto-flow [dense] SIZES? / COLUMNS` (by row).
+fn grid(v: &[Tok], base: usize, flow: usize, table: &mut Vec<Raw>, out: &mut Vec<(usize, Spec)>) -> Option<()> {
+    let s = slashes(v);
+    if s.len() == 2 {
+        let (a, b) = (flow_side(s[0].as_slice())?, flow_side(s[1].as_slice())?);
+        let none = Raw::Areas(Areas { list: Vec::new(), rows: 0, cols: 0 });
+        let sized = |sizes: Vec<RawTrack>, table: &mut Vec<Raw>| -> Spec {
+            if sizes.len() == 0 { Spec::Initial } else { table_push(table, Raw::Tracks(sizes, 0, 0, false, Vec::new(), Vec::new())) }
+        };
+        match (a, b) {
+            (Some(_), Some(_)) => return None,
+            (Some((dense, sizes)), None) => {
+                let cols = track_list(s[1].as_slice())?;
+                out.push((base.saturating_add(TEMPLATE_ROWS), table_push(table, no_tracks())));
+                out.push((base.saturating_add(TEMPLATE_COLUMNS), table_push(table, cols)));
+                out.push((base.saturating_add(TEMPLATE_AREAS), table_push(table, none)));
+                let r = sized(sizes, table);
+                out.push((base.saturating_add(AUTO_ROWS), r));
+                out.push((base.saturating_add(AUTO_COLUMNS), Spec::Initial));
+                out.push((flow, Spec::Key(flow_key(false, dense))));
+                return Some(());
+            }
+            (None, Some((dense, sizes))) => {
+                let rows = track_list(s[0].as_slice())?;
+                out.push((base.saturating_add(TEMPLATE_ROWS), table_push(table, rows)));
+                out.push((base.saturating_add(TEMPLATE_COLUMNS), table_push(table, no_tracks())));
+                out.push((base.saturating_add(TEMPLATE_AREAS), table_push(table, none)));
+                let c = sized(sizes, table);
+                out.push((base.saturating_add(AUTO_COLUMNS), c));
+                out.push((base.saturating_add(AUTO_ROWS), Spec::Initial));
+                out.push((flow, Spec::Key(flow_key(true, dense))));
+                return Some(());
+            }
+            (None, None) => {}
+        }
+    }
+    template(v, base, table, out)?;
+    out.push((base.saturating_add(AUTO_ROWS), Spec::Initial));
+    out.push((base.saturating_add(AUTO_COLUMNS), Spec::Initial));
+    out.push((flow, Spec::Initial));
+    Some(())
+}
+
+/// The longhands of a grid shorthand, numbered from `base` (`grid-auto-flow` is `flow`); false
+/// if `name` isn't one. An invalid value sets none.
+pub fn shorthand(name: &[u8], v: &[Tok], base: usize, flow: usize, table: &mut Vec<Raw>, out: &mut Vec<(usize, Spec)>) -> bool {
+    match name {
+        b"grid-template" | b"grid" => {
+            let mut sets: Vec<(usize, Spec)> = Vec::new();
+            let ok = if name == b"grid" { grid(v, base, flow, table, &mut sets) } else { template(v, base, table, &mut sets) };
+            if ok.is_some() {
+                for &s in sets.as_slice() {
+                    out.push(s);
+                }
+            }
+            true
+        }
+        b"grid-area" | b"grid-row" | b"grid-column" => {
+            let s = slashes(v);
+            let mut ls: Vec<Line> = Vec::new();
+            for part in s.as_slice() {
+                match line(part.as_slice()) {
+                    Some(l) => ls.push(l),
+                    None => return true,
+                }
+            }
+            let ps: Vec<usize> = match name {
+                b"grid-area" => [ROW_START, COLUMN_START, ROW_END, COLUMN_END].to_vec(),
+                b"grid-row" => [ROW_START, ROW_END].to_vec(),
+                _ => [COLUMN_START, COLUMN_END].to_vec(),
+            };
+            if ls.len() > ps.len() || ls.len() == 0 {
+                return true;
+            }
+            // A missing end is the start's name if it has one (`grid-area: a` is `a / a / a /
+            // a`), else auto; for `grid-area`, a missing column end copies the column start.
+            let mut all: Vec<Line> = Vec::new();
+            for (k, _) in ps.iter().enumerate() {
+                let l = if k < ls.len() {
+                    ls[k]
+                } else if ps.len() == 4 && k >= 1 {
+                    let from = if k == 1 { 0 } else { k.saturating_sub(2) };
+                    if from < all.len() { other_end(all[from]) } else { Line::Auto }
+                } else if k >= 1 && k.saturating_sub(1) < all.len() {
+                    other_end(all[k.saturating_sub(1)])
+                } else {
+                    Line::Auto
+                };
+                all.push(l);
+            }
+            for (k, &p) in ps.iter().enumerate() {
+                if k < all.len() {
+                    out.push((base.saturating_add(p), Spec::Line(all[k])));
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}

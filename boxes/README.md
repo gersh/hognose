@@ -188,15 +188,20 @@ control with the keyboard.
   `fit-content()` and `repeat()` (a count, `auto-fill` and `auto-fit`, whose empty tracks
   collapse, and whose tracks count as 1px at least when finding how often they repeat, so
   `repeat(auto-fit, minmax(0, 1fr))` shares the row among the items, `grid-auto-fit-zero.html`); `grid-template-areas`; `grid-auto-columns`/`-rows`; the `grid-template`, `grid`,
-  `grid-area`, `grid-row` and `grid-column` shorthands; items placed by line numbers (negative
-  ones too), spans, area names (and their `-start`/`-end` lines) and the line names of the
-  track list (`[icon] 40px [text] auto [end]`; a name no line has is the first implicit line,
-  `grid-line-names.html`; names after an automatic repetition aren't kept), and the rest auto-placed row
-  by row; implicit tracks before and after the explicit grid. Track sizing is §12's: base sizes
+  `grid-area`, `grid-row` and `grid-column` shorthands; items placed (`place.rt`, §8) by
+  line numbers (negative ones too), spans, line names (`foo`, which is `foo-start` or
+  `foo-end` where there is one; `2 foo`, `-1 foo`, `span 2 foo`; a line past those named is an
+  implicit one), wherever the names are given: areas, brackets, inside `repeat()` and after an
+  automatic one, between a template's strings (`grid-placement-lines.html`); the rest
+  auto-placed by the whole of §8.5, by rows or columns, sparse or `dense`, adding tracks as it
+  needs (`grid-placement-auto.html`), in at most 4,000 each way; absolutely positioned items in
+  the areas their lines give (`grid_out.rt`, §9, `grid-positioned.html`); `align-content`;
+  automatic repetitions counted from `max-` and `min-` sizes too (`grid-repeat-limits.html`);
+  implicit tracks before and after the explicit grid. Track sizing is §12's: base sizes
   and growth limits from single-span items, then from spanning ones, maximizing, `fr` with a
   definite and an indefinite size, and stretching `auto` tracks under `justify-content:
   normal`, the columns placed by its other values (`end`, `center`, the `space-*` ones; `start`
-  is taken for `normal`; `align-content` isn't done); a scroll container's minimum
+  is taken for `normal`); a scroll container's minimum
   contribution to an `auto` column is only its edges (§6.6), also when the grid's own
   intrinsic widths are found, as Chromium does (`grid-clipped-min.html`); a percentage `width`
   counts as `auto` there, and a set `min-width` is then the item's minimum contribution. A replaced flex item's percentage height is of its container's definite height, and its width
@@ -592,13 +597,13 @@ boxes are over the rest by `z-index`, then by the tree order of the outermost po
 each is in, as Chromium paints them (`positioned-hit-order.html`: an absolutely positioned box
 inside a static block is under a later one). Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,675,603 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,723,307 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
 
-Not done: in grid, `grid-auto-flow: dense` (placement is sparse), named lines in brackets,
-`align-content` on a grid, column subgrids and baselines shared across a row; opacity on inline elements, anti-aliased turned edges, a `matrix`'s rotation, skewing, glyphs stretched by a scaling that differs across and down, a negative
+Not done: in grid, column subgrids, baselines shared across a row, `calc()` as a line
+number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, anti-aliased turned edges, a `matrix`'s rotation, skewing, glyphs stretched by a scaling that differs across and down, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
@@ -760,7 +765,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 496/496 page layouts, 14,544/14,544 elements;
+    800 and 360 px wide: 510/510 page layouts, 15,022/15,022 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly

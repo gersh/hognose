@@ -1,0 +1,461 @@
+//! Placing grid items (CSS Grid 1 §8): their lines resolved (§8.3: numbers, names counted
+//! from either end with implicit lines taking any name past the explicit grid, spans of a
+//! number or of named lines, a named area's edges by its `-start` and `-end` names, and the
+//! conflicts of §8.3.1), then the placement algorithm (§8.5) for the rest: the items with both
+//! positions, those locked to a row, then the others, by rows or (`grid-auto-flow: column`) by
+//! columns, `sparse` or `dense`. The grid is at most `LIMIT` tracks each way; an area past it is
+//! moved into its last track (§8.6, limiting large grids).
+
+use crate::block::{add, sub};
+use visual::grid::hash_more;
+use visual::{Area, Line};
+
+/// The most tracks of a placed grid on an axis, and the most implicit ones before line 1.
+pub const LIMIT: usize = 4000;
+pub const BEFORE: usize = 1000;
+
+/// An item's area: rows and columns from 0, ends one past the last.
+#[derive(Clone, Copy, Drop)]
+pub struct Cell {
+    pub item: usize,
+    pub r0: usize,
+    pub r1: usize,
+    pub c0: usize,
+    pub c1: usize,
+}
+
+/// An item to place: its box, and on each axis its lines from line 1 (negative before it) if
+/// they are definite, else its span.
+#[derive(Clone, Copy, Drop)]
+pub struct Item {
+    pub item: usize,
+    pub rows: Option<(i64, i64)>,
+    pub row_span: i64,
+    pub cols: Option<(i64, i64)>,
+    pub col_span: i64,
+}
+
+/// The placed items, and how many implicit rows and columns are before the explicit grid.
+#[derive(Clone, Drop)]
+pub struct Placed {
+    pub cells: Vec<Cell>,
+    pub before_rows: usize,
+    pub before_cols: usize,
+}
+
+/// The names of an axis's lines: those of its track list and of the areas' edges (`NAME-start`
+/// and `NAME-end`), by hash, each with its line from 0.
+pub fn axis_names(list: &[(u64, usize)], areas: &[Area], rows: bool) -> Vec<(u64, i64)> {
+    let mut out: Vec<(u64, i64)> = Vec::new();
+    for &(h, at) in list {
+        out.push((h, int(at)));
+    }
+    for a in areas {
+        let (s, e) = if rows { (a.row0, a.row1) } else { (a.col0, a.col1) };
+        out.push((hash_more(a.name, b"-start"), int(s as usize)));
+        out.push((hash_more(a.name, b"-end"), int(e as usize)));
+    }
+    out
+}
+
+/// `u` as a signed number (it is at most `LIMIT` where this is used).
+fn int(u: usize) -> i64 {
+    u.min(LIMIT) as i64
+}
+
+fn has(names: &[(u64, i64)], h: u64, l: i64) -> bool {
+    for &(n, at) in names {
+        if n == h && at == l {
+            return true;
+        }
+    }
+    false
+}
+
+fn named(names: &[(u64, i64)], h: u64) -> bool {
+    for &(n, _) in names {
+        if n == h {
+            return true;
+        }
+    }
+    false
+}
+
+fn lines(explicit: usize) -> usize {
+    explicit.min(LIMIT).saturating_add(1)
+}
+
+/// The `n`th line named `h` (from the end of the explicit grid if `n` is negative): past the
+/// lines that have it, every implicit line counts as having it.
+fn nth(names: &[(u64, i64)], h: u64, n: i64, explicit: usize) -> i64 {
+    let last = int(explicit);
+    let mut count: i64 = 0;
+    if !named(names, h) {
+        return if n > 0 { add(last, n) } else { n };
+    }
+    if n > 0 {
+        for l in 0..lines(explicit) {
+            if has(names, h, int(l)) {
+                count = add(count, 1);
+                if count == n {
+                    return int(l);
+                }
+            }
+        }
+        add(last, sub(n, count))
+    } else {
+        let m = sub(0, n);
+        for k in 0..lines(explicit) {
+            let l = sub(last, int(k));
+            if has(names, h, l) {
+                count = add(count, 1);
+                if count == m {
+                    return l;
+                }
+            }
+        }
+        sub(0, sub(m, count))
+    }
+}
+
+/// The first line named `h`, if one has the name.
+fn first(names: &[(u64, i64)], h: u64, explicit: usize) -> Option<i64> {
+    if !named(names, h) {
+        return None;
+    }
+    for l in 0..lines(explicit) {
+        if has(names, h, int(l)) {
+            return Some(int(l));
+        }
+    }
+    None
+}
+
+/// The `n`th line named `h` after line `a` (or before it, if `!after`), the implicit lines on
+/// that side of the explicit grid all having the name.
+fn span_named(names: &[(u64, i64)], h: u64, n: i64, a: i64, after: bool, explicit: usize) -> i64 {
+    let last = int(explicit);
+    let mut count: i64 = 0;
+    if named(names, h) {
+        for k in 0..lines(explicit) {
+            let l = if after { int(k) } else { sub(last, int(k)) };
+            if (after && l > a) || (!after && l < a) {
+                if has(names, h, l) {
+                    count = add(count, 1);
+                    if count == n {
+                        return l;
+                    }
+                }
+            }
+        }
+    }
+    if after { add(a.max(last), sub(n, count)) } else { sub(a.min(0), sub(n, count)) }
+}
+
+/// Where a definite line is, from 0 (negative before the explicit grid); `start` says which
+/// side of the item it is on.
+fn definite(l: Line, start: bool, explicit: usize, names: &[(u64, i64)]) -> Option<i64> {
+    let last = int(explicit);
+    match l {
+        Line::At(n) => {
+            let n = n as i64;
+            Some(if n > 0 { sub(n, 1) } else { add(add(last, 1), n) })
+        }
+        Line::Ident(h) => {
+            let edge = hash_more(h, if start { b"-start" } else { b"-end" });
+            match first(names, edge, explicit) {
+                Some(l) => Some(l),
+                None => Some(nth(names, h, 1, explicit)),
+            }
+        }
+        Line::Name(h, n) => Some(nth(names, h, n as i64, explicit)),
+        _ => None,
+    }
+}
+
+/// A span's count, if `l` is a span; a span of named lines counts 1 where there is no line to
+/// count from (§8.3.1).
+fn span_count(l: Line) -> Option<i64> {
+    match l {
+        Line::Span(n) => Some((n as i64).max(1)),
+        Line::SpanName(_, _) => Some(1),
+        _ => None,
+    }
+}
+
+/// An item's lines on an axis: its start and end if they are definite, else its span.
+pub fn axis(start: Line, end: Line, explicit: usize, names: &[(u64, i64)]) -> (Option<(i64, i64)>, i64) {
+    let s = definite(start, true, explicit, names);
+    let e = definite(end, false, explicit, names);
+    match (s, e) {
+        (Some(a), Some(b)) => {
+            if a == b {
+                (Some((a, add(a, 1))), 1)
+            } else {
+                (Some((a.min(b), a.max(b))), sub(a.max(b), a.min(b)))
+            }
+        }
+        (Some(a), None) => {
+            let b = match end {
+                Line::Span(n) => add(a, (n as i64).max(1)),
+                Line::SpanName(h, n) => span_named(names, h, (n as i64).max(1), a, true, explicit),
+                _ => add(a, 1),
+            };
+            (Some((a, b)), sub(b, a))
+        }
+        (None, Some(b)) => {
+            let a = match start {
+                Line::Span(n) => sub(b, (n as i64).max(1)),
+                Line::SpanName(h, n) => span_named(names, h, (n as i64).max(1), b, false, explicit),
+                _ => sub(b, 1),
+            };
+            (Some((a, b)), sub(b, a))
+        }
+        // Two spans: the end's is dropped.
+        (None, None) => (None, span_count(start).or(span_count(end)).unwrap_or(1)),
+    }
+}
+
+/// An absolutely positioned item's lines on an axis of a grid of `tracks` tracks, `before` of
+/// them implicit ones before line 1 (CSS Grid 1 §9.1): each counted from the grid's first line,
+/// or None for the padding edge, which `auto` and a line the grid doesn't have stand for.
+pub fn axis_out(start: Line, end: Line, explicit: usize, names: &[(u64, i64)], before: usize, tracks: usize) -> (Option<usize>, Option<usize>) {
+    let s = definite(start, true, explicit, names);
+    let e = definite(end, false, explicit, names);
+    let ((a, b), _) = match axis(start, end, explicit, names) {
+        (Some(p), n) => (p, n),
+        (None, _) => return (None, None),
+    };
+    let known = |l: i64| -> Option<usize> {
+        let l = add(l, int(before));
+        if l < 0 || l > int(tracks) { None } else { Some(clip(l)) }
+    };
+    let (from, to) = match (s, e) {
+        // Of two equal lines the end is dropped.
+        (Some(x), Some(y)) => (true, x != y),
+        (Some(_), None) => (true, span_count(end).is_some()),
+        _ => (span_count(start).is_some(), true),
+    };
+    (if from { known(a) } else { None }, if to { known(b) } else { None })
+}
+
+fn overlaps(cells: &[Cell], r0: usize, r1: usize, c0: usize, c1: usize) -> bool {
+    for c in cells {
+        if c.r0 < r1 && r0 < c.r1 && c.c0 < c1 && c0 < c.c1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn clip(v: i64) -> usize {
+    v.max(0).min(LIMIT as i64) as usize
+}
+
+fn shift(p: Option<(i64, i64)>, by: usize) -> Option<(usize, usize)> {
+    match p {
+        Some((a, e)) => {
+            let a = clip(add(a, int(by)));
+            Some((a, clip(add(e, int(by))).max(a.saturating_add(1))))
+        }
+        None => None,
+    }
+}
+
+/// A span, at least 1 and at most the grid's limit.
+fn span(n: i64) -> usize {
+    clip(n).max(1)
+}
+
+/// One past the last row any cell is in.
+fn bottom(cells: &[Cell]) -> usize {
+    let mut b: usize = 0;
+    for c in cells {
+        b = b.max(c.r1);
+    }
+    b
+}
+
+/// The first row from `from` where rows `r..r + rows` of columns `c0..c1` are free: past the
+/// last occupied row all are.
+fn free_row(cells: &[Cell], from: usize, rows: usize, c0: usize, c1: usize) -> usize {
+    let tries = bottom(cells).saturating_sub(from).saturating_add(1);
+    let mut r = from;
+    for _ in 0..tries {
+        if !overlaps(cells, r, r.saturating_add(rows), c0, c1) {
+            return r;
+        }
+        r = r.saturating_add(1);
+    }
+    r
+}
+
+/// The first column from `from` where columns `c..c + cols` of rows `r0..r1` are free, adding
+/// columns past the grid as needed (§8.5 step 2).
+fn free_column(cells: &[Cell], from: usize, cols: usize, r0: usize, r1: usize) -> usize {
+    let mut c = from;
+    for _ in 0..LIMIT {
+        if !overlaps(cells, r0, r1, c, c.saturating_add(cols)) {
+            return c;
+        }
+        c = c.saturating_add(1);
+    }
+    c
+}
+
+/// `items` placed in a grid of `explicit_rows` × `explicit_cols` (CSS Grid 1 §8.5), by columns
+/// if `by_columns`, densely if `dense`.
+pub fn place(items: &[Item], explicit_rows: usize, explicit_cols: usize, by_columns: bool, dense: bool) -> Placed {
+    // Lines before the explicit grid add implicit tracks before it.
+    let mut lowest_r: i64 = 0;
+    let mut lowest_c: i64 = 0;
+    for x in items {
+        if let Some((a, _)) = x.rows {
+            lowest_r = lowest_r.min(a);
+        }
+        if let Some((a, _)) = x.cols {
+            lowest_c = lowest_c.min(a);
+        }
+    }
+    let lr = (sub(0, lowest_r).max(0) as usize).min(BEFORE);
+    let lc = (sub(0, lowest_c).max(0) as usize).min(BEFORE);
+    // Placing by columns is placing by rows with the axes swapped.
+    let mut its: Vec<Item> = Vec::new();
+    for &x in items {
+        if by_columns {
+            its.push(Item { item: x.item, rows: x.cols, row_span: x.col_span, cols: x.rows, col_span: x.row_span });
+        } else {
+            its.push(x);
+        }
+    }
+    let (br, bc) = if by_columns { (lc, lr) } else { (lr, lc) };
+    let ecols = if by_columns { explicit_rows } else { explicit_cols };
+    let mut cells: Vec<Cell> = Vec::new();
+    let mut placed: Vec<bool> = Vec::new();
+    // 1. The items with both positions.
+    for x in its.as_slice() {
+        match (shift(x.rows, br), shift(x.cols, bc)) {
+            (Some((r0, r1)), Some((c0, c1))) => {
+                cells.push(Cell { item: x.item, r0, r1, c0, c1 });
+                placed.push(true);
+            }
+            _ => placed.push(false),
+        }
+    }
+    // 2. Those with a row: past the items this step put in their rows (sparse), or in the
+    // first gap (dense).
+    let mut ends: Vec<usize> = Vec::new();
+    for (n, x) in its.iter().enumerate() {
+        if n >= placed.len() || placed[n] || x.cols.is_some() {
+            continue;
+        }
+        if let Some((r0, r1)) = shift(x.rows, br) {
+            let w = span(x.col_span);
+            let mut from: usize = 0;
+            if !dense {
+                for r in r0..r1 {
+                    if r < ends.len() {
+                        from = from.max(ends[r]);
+                    }
+                }
+            }
+            let c0 = free_column(cells.as_slice(), from, w, r0, r1).min(LIMIT.saturating_sub(w));
+            cells.push(Cell { item: x.item, r0, r1, c0, c1: c0.saturating_add(w) });
+            placed[n] = true;
+            for r in r0..r1 {
+                for _ in ends.len()..r.saturating_add(1).min(LIMIT) {
+                    ends.push(0);
+                }
+                if r < ends.len() {
+                    ends[r] = ends[r].max(c0.saturating_add(w));
+                }
+            }
+        }
+    }
+    // 3. The implicit grid's columns: the explicit ones, those the placed items are in, and
+    // as many as the widest item left spans.
+    let mut ncols = ecols.min(LIMIT).saturating_add(bc);
+    for c in cells.as_slice() {
+        ncols = ncols.max(c.c1);
+    }
+    for (n, x) in its.iter().enumerate() {
+        if n < placed.len() && !placed[n] {
+            match shift(x.cols, bc) {
+                Some((_, c1)) => ncols = ncols.max(c1),
+                None => ncols = ncols.max(span(x.col_span)),
+            }
+        }
+    }
+    let ncols = ncols.max(1).min(LIMIT);
+    // 4. The rest, from a cursor that moves on through the grid (sparse) or starts over at its
+    // start for each item (dense).
+    let mut cur_r: usize = 0;
+    let mut cur_c: usize = 0;
+    for (n, x) in its.iter().enumerate() {
+        if n >= placed.len() || placed[n] {
+            continue;
+        }
+        let h = span(x.row_span);
+        match shift(x.cols, bc) {
+            Some((c0, c1)) => {
+                if dense {
+                    cur_r = 0;
+                } else if c0 < cur_c {
+                    cur_r = cur_r.saturating_add(1);
+                }
+                cur_c = c0;
+                cur_r = free_row(cells.as_slice(), cur_r, h, c0, c1);
+                cells.push(Cell { item: x.item, r0: cur_r, r1: cur_r.saturating_add(h), c0, c1 });
+            }
+            None => {
+                let w = span(x.col_span).min(ncols);
+                if dense {
+                    cur_r = 0;
+                    cur_c = 0;
+                }
+                let tries = bottom(cells.as_slice()).saturating_sub(cur_r).saturating_add(1);
+                let mut found = false;
+                for _ in 0..tries {
+                    for c in cur_c..ncols {
+                        if c.saturating_add(w) > ncols {
+                            break;
+                        }
+                        if !overlaps(cells.as_slice(), cur_r, cur_r.saturating_add(h), c, c.saturating_add(w)) {
+                            cur_c = c;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                    cur_r = cur_r.saturating_add(1);
+                    cur_c = 0;
+                }
+                cells.push(Cell { item: x.item, r0: cur_r, r1: cur_r.saturating_add(h), c0: cur_c, c1: cur_c.saturating_add(w) });
+                cur_c = cur_c.saturating_add(w);
+            }
+        }
+    }
+    // Areas past the limit go in its last track; then the axes are swapped back.
+    let mut out: Vec<Cell> = Vec::new();
+    for c in cells.as_slice() {
+        let (r0, r1) = into_limit(c.r0, c.r1);
+        let (c0, c1) = into_limit(c.c0, c.c1);
+        if by_columns {
+            out.push(Cell { item: c.item, r0: c0, r1: c1, c0: r0, c1: r1 });
+        } else {
+            out.push(Cell { item: c.item, r0, r1, c0, c1 });
+        }
+    }
+    Placed { cells: out, before_rows: lr, before_cols: lc }
+}
+
+/// Lines `a..b` within the limited grid: cut at its end, or its last track if all past it.
+fn into_limit(a: usize, b: usize) -> (usize, usize) {
+    if a >= LIMIT {
+        (LIMIT.saturating_sub(1), LIMIT)
+    } else {
+        (a, b.min(LIMIT).max(a.saturating_add(1)))
+    }
+}
