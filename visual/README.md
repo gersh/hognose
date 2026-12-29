@@ -103,7 +103,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `box-sizing`) takes the parent's computed value, so the common reset `html { box-sizing:
   border-box } *, ::before, ::after { box-sizing: inherit }` works; percentages stay
   percentages, of the element's own containing block.
-- Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax`, `pt`, `pc`,
+- Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax` (and their `d`, `s` and `l` forms, the same on a desktop), `pt`, `pc`,
   `in`, `cm`, `mm`, `q`, and the container units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
   `transparent`, `currentcolor`) and `color-mix()` (`mix.rt`: premultiplied, in sRGB whatever
   space is named, so exact only when one color is transparent or both are the same); `inherit`, `initial`, `unset`; `!important`; quirks-mode

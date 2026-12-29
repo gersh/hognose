@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **More of the top sites lay out as Chromium does.** A nested `<svg>` is a viewport with its own
+  `viewBox` (Blogger's logo); `scrollbar-gutter: stable` on the root keeps 15 px for the scrollbar
+  (x.com, w3.org); `dvh`, `svh`, `lvh` and their kin are viewport units; `env()` gives the
+  safe-area insets as 0. x.com goes from 17% to 99% of boxes within 1 px, Blogger from 95% to
+  100%.
 - **Column flex items grow as the spec says.** A column container's spare height went to its
   growing items on top of their laid-out heights; now they grow from their flex base sizes, with
   `min-height` and `max-height` freezing them (§9.7). Google's sign-in pages (docs, drive,

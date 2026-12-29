@@ -85,7 +85,8 @@ against the others. `substitute` replaces each `var(--name, fallback)` with the 
 tokens, or the fallback when it has no valid value; with neither the value is invalid at
 computed-value time, and the declaration acts as `unset` (§3.1). One `var()` is replaced a pass,
 at most 64 of them, and a value may grow to 4,096 tokens, so a cycle (`--a: var(--b); --b:
-var(--a)`) runs out and is invalid, as in browsers. `visual` computes custom properties for the
+var(--a)`) runs out and is invalid, as in browsers. `env()` is replaced the same way: the
+safe-area insets are `0px`, and any other name takes its fallback. `visual` computes custom properties for the
 graphical browser, and this crate's own cascade for its properties (`display`, `font-weight`
 and the rest), keeping each element's declarations with a `var()` aside (`deferred`) and
 substituting them going down the tree, each still ranked in its place in cascade order.

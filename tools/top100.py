@@ -10,7 +10,8 @@ tests/sites/cache/top100/ (not in git). Each snapshot is laid out by `boxdump` a
 (Playwright's) at 1280 x 800, and scored:
 
 - boxes: the share of laid-out elements whose border box is within 1 px of Chromium's (0 if
-  the two trees differ);
+  the two trees differ). As in tests/run_box_tests.py, an element with no box here matches one
+  whose box in Chromium is empty (0 x 0), as an empty inline element's is;
 - pixels: the share of the first screen's pixels whose colour is within PIXEL (of 255, in each
   channel) of Chromium's.
 
@@ -88,7 +89,11 @@ def scores(html, images):
         laid = good = 0
         for (tag, rr), c in zip(rects, theirs):
             cb = c[1:] if c[1] is not None else None
-            if rr is None and cb is None:
+            # As tests/run_box_tests.py counts it: no box here and none, or an empty one, there.
+            if rr is None and (cb is None or (cb[2] == 0 and cb[3] == 0)):
+                if cb is not None:
+                    laid += 1
+                    good += 1
                 continue
             laid += 1
             if (rr is None) == (cb is None) and (rr is None or all(abs(x - y) <= 1 for x, y in zip(rr, cb))):
