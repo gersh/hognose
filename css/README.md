@@ -31,8 +31,10 @@ below check that. There are no assumptions: nothing is `assume`d, admitted or tr
 | `align` | `text-align` |
 | `block_align` | `text-align`: only `-webkit-center` and `-webkit-right` (from `<center>` and the `align` attribute) also move blocks |
 
-The CSS-wide keywords work: `inherit`, `initial`, and `unset` (also `revert`, which is treated as
-`unset`). The sources are applied in this order:
+The CSS-wide keywords work: `inherit`, `initial`, and `unset`. `revert` and `revert-layer` of
+`display` take the user agent's value (cascade layers are not told apart, so `revert-layer` in
+an author layer goes back to the user agent's too); of any other property they are treated as
+`unset` (`display-revert.html`). The sources are applied in this order:
 
 1. the UA sheet (`src/ua.rt`);
 2. author sheets in document order: `style_elements` collects the `<style>` elements whose `media`

@@ -26,6 +26,10 @@ new; the README has what is verified and how it is tested.
   ends of inline elements, so it went below the float; a block with `align-content` set (not
   `normal`) is a new formatting context. fr.wikipedia goes from 65% to 96.5% of boxes within
   1 px, and abril.com.br to 100%.
+- **`display: revert`, and replaced flex items sized by a percentage height.** `revert` and
+  `revert-layer` of `display` roll back to the browser's value (a WordPress figure was laid out
+  inline). An image or SVG flex item with `height: 100%` in a container of definite height
+  takes its width from its ratio, and so does the container's own content width.
 - **Google Play passes** (61.7% to 99.9% of boxes). Fixed: viewport units were rounded to
   1/64 pixel per `1vw` before being multiplied, so `16.6667vw` came out short and rows of such
   cards drifted; an image shown by its alt text is at least as tall as its floated icon; a

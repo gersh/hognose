@@ -188,7 +188,8 @@ control with the keyboard.
   is taken for `normal`; `align-content` isn't done); a scroll container's minimum
   contribution to an `auto` column is only its edges (§6.6), also when the grid's own
   intrinsic widths are found, as Chromium does (`grid-clipped-min.html`); a percentage `width`
-  counts as `auto` there, and a set `min-width` is then the item's minimum contribution. An item
+  counts as `auto` there, and a set `min-width` is then the item's minimum contribution. A replaced flex item's percentage height is of its container's definite height, and its width
+  follows through its ratio (`flex-replaced-pct-height.html`). An item
   whose `height` is `min-content`, `max-content` or `fit-content` isn't stretched, in a grid or
   a flex line (`stretch-fit-height.html`). `justify-items`/`-self` and
   `align-items`/`-self` (stretch, start, end, center, baseline as start), auto margins,
@@ -565,7 +566,7 @@ textarea's lines, and Chromium's flat 1 px borders.
 painted that overlaps the pixel's square, with table cells taking half the border spacing
 around them and list items their marker; then the deepest inline element there. Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.6% of 1,544,417 points agree. The points that
+hand-written pages without images and 40 random documents: 98.7% of 1,550,380 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -734,7 +735,7 @@ border box, or paints the page as a PPM (its header comment has the format).
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 448/448 page layouts, 13,506/13,506 elements;
+    800 and 360 px wide: 452/452 page layouts, 13,568/13,568 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly
