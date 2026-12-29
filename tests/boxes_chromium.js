@@ -17,7 +17,10 @@ const fs = require('fs');
   await page.route('http://boxes.test/**', route => {
     const path = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
     // Lazy images start loading (and so fail) as the others do: Hognose loads every image.
-    if (path === 'page.html') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: current.html.replace(/\sloading=("lazy"|'lazy'|lazy\b)/gi, '') });
+    // No script runs, inline handlers included, as none does in boxdump: an `onerror` that loads
+    // another image, which fails too, would go round for ever and the page never finish loading.
+    // (A policy rather than scripting turned off, which would show what is in `<noscript>`.)
+    if (path === 'page.html') return route.fulfill({ headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "script-src 'none'" }, body: current.html.replace(/\sloading=("lazy"|'lazy'|lazy\b)/gi, '') });
     const data = (current.images || {})[path];
     if (data === undefined) return route.fulfill({ status: 404, body: '' });
     // SVG is drawn only when served as SVG.
