@@ -153,7 +153,7 @@ control with the keyboard.
   `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
   automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
   center, baseline), `align-content` for the lines of a multi-line row container of a set
-  height, the `place-content`/`-items`/`-self` shorthands (their `justify-` halves dropped),
+  height, the `place-content`/`-items`/`-self` shorthands,
   auto margins, `gap`; a flex container's intrinsic widths; absolutely
   positioned children start where its only item would (§4.1). Text of white space only between
   a flex or grid container's children makes no item, whatever `white-space` says. An item stretched
@@ -495,7 +495,8 @@ control with the keyboard.
   percentages against the border box. Each border side is the ring between the border box and
   the box less that side's width, so where two colors meet at a corner the later side covers
   the earlier (browsers split the corner along a diagonal). A box whose `overflow` clips cuts
-  its content at its rounded padding box too: a `Corners` item after its clip keeps a copy of
+  its content at its rounded padding box too (one that clips on one axis, `overflow: clip visible`,
+  only at that axis's sides, square): a `Corners` item after its clip keeps a copy of
   the canvas and, at the clip's end, puts back what was drawn outside the corners, mixed on
   their edge by coverage (`raster::Canvas::unround`); positioned boxes inside get the rounded
   clips around them as well (`overflow-rounded.html`: every box within 1 px, 100.0% of

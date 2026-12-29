@@ -104,6 +104,9 @@ pub enum Spec {
     /// A `calc()` (or `min()`, ...) of lengths in more than one unit, and whether it must not
     /// be negative.
     Calc(Sum, bool),
+    /// A length that needs its percentages' base to be found: its program's number (`math`),
+    /// whether it must not be negative, and what it is when they are of nothing, in 1/64 pixels.
+    Math(u32, bool, i64),
     /// A declaration whose value has a `var()`, by its number in the cascade's table of them:
     /// what it sets depends on the element's custom properties.
     Pending(u32),
@@ -126,8 +129,8 @@ fn with_unit(v: i64, unit: &[u8]) -> Option<Spec> {
         b"rem" => Some(Spec::Length(v, Unit::Rem)),
         b"ex" => Some(Spec::Length(v, Unit::Ex)),
         b"ch" => Some(Spec::Length(v, Unit::Ch)),
-        b"vw" | b"dvw" | b"svw" | b"lvw" => Some(Spec::Length(v, Unit::Vw)),
-        b"vh" | b"dvh" | b"svh" | b"lvh" => Some(Spec::Length(v, Unit::Vh)),
+        b"vw" | b"dvw" | b"svw" | b"lvw" | b"vi" | b"dvi" | b"svi" | b"lvi" => Some(Spec::Length(v, Unit::Vw)),
+        b"vh" | b"dvh" | b"svh" | b"lvh" | b"vb" | b"dvb" | b"svb" | b"lvb" => Some(Spec::Length(v, Unit::Vh)),
         b"vmin" | b"dvmin" | b"svmin" | b"lvmin" => Some(Spec::Length(v, Unit::Vmin)),
         b"vmax" | b"dvmax" | b"svmax" | b"lvmax" => Some(Spec::Length(v, Unit::Vmax)),
         b"cqw" | b"cqi" => Some(Spec::Length(v, Unit::Cqw)),
@@ -142,10 +145,19 @@ fn with_unit(v: i64, unit: &[u8]) -> Option<Spec> {
 /// length in pixels.
 pub fn length(t: &Tok, quirks: bool) -> Option<Spec> {
     match t {
-        Tok::Dimension(n, u) => with_unit(number(n.as_slice())?, lower(u.as_slice()).as_slice()),
+        Tok::Dimension(n, u) => {
+            if let Some((k, zero)) = crate::math::program(n.as_slice(), u.as_slice()) {
+                return Some(Spec::Math(k, false, zero));
+            }
+            with_unit(number(n.as_slice())?, lower(u.as_slice()).as_slice())
+        }
         Tok::Percentage(n) => Some(Spec::Percent(number(n.as_slice())?)),
         Tok::Number(n) => {
             let v = number(n.as_slice())?;
+            // A `calc(0)` (`math`) is no length.
+            if n.ends_with(b"e0") {
+                return None;
+            }
             if v == 0 || quirks { Some(Spec::Length(v, Unit::Px)) } else { None }
         }
         _ => None,
@@ -172,11 +184,12 @@ pub fn length_in(v: &[Tok], quirks: bool) -> Option<Spec> {
             found = Some(k);
         }
     }
-    if several {
-        return Some(Spec::Calc(c, false));
-    }
     let k = found.unwrap_or(css::calc::PX);
     let x = if k < 12 { c.v[k] } else { 0 };
+    // A negative one stays a sum too: where a length can't be negative it is 0, not refused.
+    if several || x < 0 {
+        return Some(Spec::Calc(c, false));
+    }
     Some(match unit_of(k) {
         Some(u) => Spec::Length(x, u),
         None => Spec::Percent(x),
@@ -201,6 +214,40 @@ fn unit_of(k: usize) -> Option<Unit> {
     }
 }
 
+/// The terms of a length, percentage or sum, by unit; none for one that isn't such a sum.
+fn terms(s: Spec) -> Option<Sum> {
+    let (x, unit) = match s {
+        Spec::Length(x, u) => (x, Some(u)),
+        Spec::Percent(x) => (x, None),
+        Spec::Calc(c, _) => return Some(c),
+        _ => return None,
+    };
+    let mut v = [0i64; 12];
+    let mut found = false;
+    for (k, slot) in v.iter_mut().enumerate() {
+        if unit_of(k) == unit && (unit.is_some() || k == css::calc::PCT) {
+            *slot = x;
+            found = true;
+        }
+    }
+    if found { Some(Sum { length: true, num: 0, v }) } else { None }
+}
+
+/// `a + b`; `b` alone if they can't be added before their units are known.
+pub fn joined(a: Option<Spec>, b: Option<Spec>) -> Option<Spec> {
+    let (Some(x), Some(y)) = (a, b) else {
+        return if b.is_some() { b } else { a };
+    };
+    let (Some(s), Some(t)) = (terms(x), terms(y)) else {
+        return b;
+    };
+    let mut v = s.v;
+    for (slot, &w) in v.iter_mut().zip(t.v.iter()) {
+        *slot = slot.saturating_add(w).max(-LIMIT).min(LIMIT);
+    }
+    Some(Spec::Calc(Sum { length: true, num: 0, v }, false))
+}
+
 /// A `calc` sum's terms other than the percentage, in 1/64 pixels.
 pub fn calc_px(c: Sum, b: &Basis) -> i64 {
     let mut px: i64 = 0;
@@ -212,8 +259,28 @@ pub fn calc_px(c: Sum, b: &Basis) -> i64 {
     px.max(-MAX_LENGTH).min(MAX_LENGTH)
 }
 
-/// The value's tokens split at top-level whitespace and commas: its components. A function's
-/// tokens stay together with it.
+/// Whether `t` ends a component value (CSS Syntax 3 §5.4.7), so that another may follow it with
+/// no white space between them: `calc(3px)4px`, `var(--a)var(--b)` once substituted.
+fn ends_value(t: &Tok) -> bool {
+    match t {
+        Tok::CloseParen | Tok::Ident(_) | Tok::Hash(_, _) | Tok::Str(_) | Tok::Url(_) | Tok::Number(_) | Tok::Percentage(_)
+        | Tok::Dimension(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether `t` starts a component value.
+fn starts_value(t: &Tok) -> bool {
+    match t {
+        Tok::Function(_) | Tok::OpenParen => true,
+        Tok::CloseParen => false,
+        _ => ends_value(t),
+    }
+}
+
+/// The value's components: split at top-level whitespace, and between two values that touch
+/// (`)solid`). A function's tokens stay together with it; so do values with a `/` or a comma
+/// between them and no white space.
 pub fn components(v: &[Tok]) -> Vec<Vec<Tok>> {
     let mut out: Vec<Vec<Tok>> = Vec::new();
     let mut cur: Vec<Tok> = Vec::new();
@@ -232,6 +299,18 @@ pub fn components(v: &[Tok]) -> Vec<Vec<Tok>> {
             Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
             Tok::CloseParen => depth = depth.saturating_sub(1),
             _ => {}
+        }
+        let touching = match cur.last() {
+            Some(l) => ends_value(l),
+            None => false,
+        };
+        let top = match t {
+            Tok::Function(_) | Tok::OpenParen => depth == 1,
+            _ => depth == 0,
+        };
+        if top && touching && starts_value(t) {
+            out.push(cur);
+            cur = Vec::new();
         }
         cur.push(t.clone());
     }
@@ -529,6 +608,11 @@ pub fn valign(w: &[u8]) -> Option<VAlign> {
 pub const MAX_FONT: i64 = 1 << 20;
 pub const MAX_LENGTH: i64 = 1 << 36;
 
+/// `Len::Math`'s first field: the program's number, and the bit that says that a negative value
+/// is 0.
+pub const MATH_NUMBER: u32 = (1 << 31) - 1;
+pub const MATH_FLOOR: u32 = 1 << 31;
+
 /// What relative lengths are resolved against, in 1/64 pixels.
 #[derive(Clone, Copy, Drop)]
 pub struct Basis {
@@ -540,6 +624,10 @@ pub struct Basis {
     /// The nearest container's content width and height, or the viewport's.
     pub cqw: i64,
     pub cqh: i64,
+    /// The line height, the root's, and the parent's (which `line-height` itself takes `lh` of).
+    pub lh: i64,
+    pub rlh: i64,
+    pub parent_lh: i64,
 }
 
 /// `v` millionths of `unit`, in 1/64 pixels.
@@ -550,7 +638,7 @@ pub fn to_px(v: i64, unit: Unit, b: &Basis) -> i64 {
         Unit::Px => (64, false),
         Unit::Em => (b.em, false),
         Unit::Rem => (b.rem, false),
-        Unit::Ex => (b.em / 2, false),
+        Unit::Ex => (b.em.max(0).min(MAX_FONT) * 547 / 1000, false),
         Unit::Ch => (b.ch, false),
         Unit::Vw => (b.vw, true),
         Unit::Vh => (b.vh, true),
@@ -578,6 +666,10 @@ pub fn len_of(s: Spec, b: &Basis, init: Len) -> Len {
             let p = c.v[css::calc::PCT].max(-1_000_000_000_000).min(1_000_000_000_000);
             if p == 0 { Len::Px(if floor { px.max(0) } else { px }) } else { Len::Pct(p, px) }
         }
+        Spec::Math(k, floor, zero) => {
+            let k = k.min(MATH_NUMBER);
+            if floor { Len::Math(k + MATH_FLOOR, zero.max(0)) } else { Len::Math(k, zero) }
+        }
         Spec::Auto => Len::Auto,
         Spec::NoneValue => Len::Unlimited,
         _ => init,
@@ -587,102 +679,5 @@ pub fn len_of(s: Spec, b: &Basis, init: Len) -> Len {
 /// A basis for checking that a value is valid once its relative units are pixels: 16px fonts
 /// and an 800 by 600 viewport.
 pub fn nominal() -> Basis {
-    Basis { em: 16 * 64, rem: 16 * 64, vw: 800 * 64, vh: 600 * 64, ch: 8 * 64, cqw: 800 * 64, cqh: 600 * 64 }
-}
-
-/// `x` 1/64 pixels as a CSS number of pixels, to six decimals.
-fn px_text(x: i64) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    if x < 0 {
-        out.push(b'-');
-    }
-    // Millionths of a pixel.
-    let m = x.saturating_abs().min(1 << 40) as u64;
-    let u = m.saturating_mul(15_625);
-    let mut digits: Vec<u8> = Vec::new();
-    let mut w = u / 1_000_000;
-    let mut guard: usize = 0;
-    while guard < 20 {
-        digits.push(b'0' + (w % 10) as u8);
-        w /= 10;
-        guard += 1;
-        if w == 0 {
-            break;
-        }
-    }
-    let mut k = digits.len();
-    while k > 0 {
-        k -= 1;
-        if let Some(&c) = digits.get(k) {
-            out.push(c);
-        }
-    }
-    out.push(b'.');
-    let mut f = u % 1_000_000;
-    let mut n: usize = 0;
-    while n < 6 {
-        f = f.saturating_mul(10);
-        out.push(b'0' + ((f / 1_000_000) % 10) as u8);
-        f %= 1_000_000;
-        n += 1;
-    }
-    out
-}
-
-/// `v` with each length in a font- or viewport-relative unit (`em`, `rem`, `ex`, `ch`, `vw`,
-/// `vh`, `vmin`, `vmax`) made pixels by `b`: so that `min()`, `max()` and `clamp()` of lengths
-/// in those units and pixels can be evaluated where the element is known.
-pub fn absolute(v: &[Tok], b: &Basis) -> Vec<Tok> {
-    let mut out: Vec<Tok> = Vec::new();
-    for t in v {
-        if let Tok::Dimension(n, u) = t {
-            let unit = match lower(u.as_slice()).as_slice() {
-                b"em" => Some(Unit::Em),
-                b"rem" => Some(Unit::Rem),
-                b"ex" => Some(Unit::Ex),
-                b"ch" => Some(Unit::Ch),
-                b"vw" | b"dvw" | b"svw" | b"lvw" => Some(Unit::Vw),
-                b"vh" | b"dvh" | b"svh" | b"lvh" => Some(Unit::Vh),
-                b"vmin" | b"dvmin" | b"svmin" | b"lvmin" => Some(Unit::Vmin),
-                b"vmax" | b"dvmax" | b"svmax" | b"lvmax" => Some(Unit::Vmax),
-                b"cqw" | b"cqi" => Some(Unit::Cqw),
-                b"cqh" | b"cqb" => Some(Unit::Cqh),
-                b"cqmin" => Some(Unit::Cqmin),
-                b"cqmax" => Some(Unit::Cqmax),
-                _ => None,
-            };
-            if let (Some(unit), Some(x)) = (unit, number(n.as_slice())) {
-                out.push(Tok::Dimension(px_text(to_px(x, unit, b)), b"px".to_vec()));
-                continue;
-            }
-        }
-        out.push(t.clone());
-    }
-    out
-}
-
-/// Whether `v` has a math function (`calc()`, `min()`, `max()` or `clamp()`) in it.
-pub fn has_math(v: &[Tok]) -> bool {
-    for t in v {
-        if let Tok::Function(f) = t {
-            let f = lower(f.as_slice());
-            if f.as_slice() == b"calc" || f.as_slice() == b"min" || f.as_slice() == b"max" || f.as_slice() == b"clamp" {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Whether `v` has a length in a unit relative to the element's font (`em`, `ex`, `ch`).
-pub fn font_relative(v: &[Tok]) -> bool {
-    for t in v {
-        if let Tok::Dimension(_, u) = t {
-            let u = lower(u.as_slice());
-            if u.as_slice() == b"em" || u.as_slice() == b"ex" || u.as_slice() == b"ch" {
-                return true;
-            }
-        }
-    }
-    false
+    Basis { em: 16 * 64, rem: 16 * 64, vw: 800 * 64, vh: 600 * 64, ch: 8 * 64, cqw: 800 * 64, cqh: 600 * 64, lh: 20 * 64, rlh: 20 * 64, parent_lh: 20 * 64 }
 }

@@ -14,7 +14,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `border-spacing`, `vertical-align`, `letter-spacing`, `word-spacing` (lengths, rounded to the nearest 1/64 pixel, or percentages of the font size; one inherited takes the length), `text-indent` (a length or percentage, with `hanging` and `each-line`, inherited), `font-variant`/`font-variant-caps` (`small-caps`, also from the `font` shorthand), and `overflow-wrap` (`word-wrap`) and `word-break` (`break-word`, `anywhere`, `break-all`; all inherited), `-webkit-line-clamp` and `-webkit-box-orient` (a vertical `-webkit-box` computes to a block that holds its floats); and for floats and flexbox (`flow.rt`): `float`, `clear`,
   `display: flex`/`-webkit-box`/`flow-root`, `flex-direction`, `flex-wrap`, `flex-grow`,
   `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`, `column-count`, `column-width`, `columns`,
-  `row-gap`, `order` (an integer, for flex and grid items), and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):
+  `row-gap`, `order` (an integer, for flex and grid items), `overflow-x` and `overflow-y` (one of them that scrolls makes the other's `visible` `auto`), and whether they make a box hold its floats; and for grid (`grid.rt`):
   `display: grid`/`inline-grid`, `grid-template-columns`/`-rows`/`-areas`,
   `grid-auto-columns`/`-rows`, `grid-auto-flow` (`row` or `column`, and `dense`), `grid-row-start`/`-end`, `grid-column-start`/`-end`,
   `justify-items`, `justify-self` (a track list may be `subgrid`, its own line names dropped); the shorthands are in `grid_template.rt`, `grid: auto-flow / ...` among them. Track lists and area maps don't fit in a `Visual` (it is
@@ -52,22 +52,34 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   shorthand's box keywords (one for both, or the origin then the clip). With
   `background-clip: text` the background is kept; `boxes` draws it through the text.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (its color,
-  a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
+  a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `overflow`, `place-content`, `place-items`, `place-self`, `grid-template`, `grid`, `grid-area`,
   `grid-row`, `grid-column`, `border-radius` (with `/` for elliptical corners, and
   `-webkit-border-radius`).
 - `@media` is evaluated on the viewport (see `css/README.md`).
-- `calc()`, `min()`, `max()` and `clamp()` (`css::calc`) for lengths: margins, padding,
-  borders, sizes and their limits, `font-size`, `line-height`, flex bases, gaps, offsets and
-  grid tracks; for `line-height`, also of numbers alone (`calc(1.25 / .875)`), which give a
-  number. Border widths take one in a single unit. One in a single unit becomes a plain length; one that mixes them is kept as
-  `Spec::Calc` and computed to pixels plus a percentage (`Len::Pct` has a pixel offset for it).
-  A negative result is clamped to 0 where the property can't be negative. A `min()`, `max()` or
-  `clamp()` whose arguments are in different units (`max(1em, 10px)`) can't be summed without
-  the element, so, if it would be valid with nominal pixels for its relative units, it is
-  pending like a `var()` (below): each element makes its `em`, `rem`, `ex`, `ch` and viewport
-  lengths pixels (`values::absolute`; in `font-size` by the parent's font, elsewhere by the
-  element's own, which may take a second pass) and parses it. Not done: percentages mixed with
-  lengths in them, which need the containing block.
+- The math functions of CSS Values 4 (`css::calc` and `css::math`): `calc()`, `min()`, `max()`,
+  `clamp()` (with `none`), `round()` with its strategies, `mod()`, `rem()`, `abs()`, `sign()`,
+  `pow()`, `sqrt()`, `hypot()`, `exp()`, `log()`, the trigonometric functions, `progress()`,
+  and `e`, `pi`, `infinity` and `NaN`, nested in any way, wherever a length, percentage,
+  number, integer or angle is taken, inside other functions too (`minmax()`, `translate()`).
+  A sum in a single unit becomes a plain length; one that mixes them is kept as `Spec::Calc`
+  and computed to pixels plus a percentage (`Len::Pct` has a pixel offset for it). `math.rt`
+  replaces every other one by its value. One whose percentages must be known first
+  (`min(100%, 300px)`) is a program in `Grids::math` that `Spec::Math` and `Len::Math` number:
+  `boxes` runs it when it knows what the percentages are of, and where a percentage would be
+  `auto`, so is it. A negative result is 0 where the property can't be negative, and an
+  integer is rounded.
+- One with relative units that can't be summed without the element (`max(1em, 10px)`), and a
+  length in `lh`, `rlh`, `cap`, `rcap`, `ic`, `ric`, `rex` or `rch`, is pending like a `var()`
+  (below) if it is valid with nominal pixels for them: each element makes them pixels (in
+  `font-size` by the parent's font, elsewhere by the element's own, which may take a second
+  pass). `lh` is the line height, the parent's in `line-height` and `font-size`. The `ex`,
+  `cap`, `ic` and `ch` are DejaVu Sans's shares of the font size (`ch` is DejaVu Sans Mono's in
+  it), whatever the font.
+- A shorthand's values may touch where the syntax lets them (`calc(3px)4px`,
+  `1px solid rgb(0,0,0)`).
+- `appearance: none` (and `-webkit-appearance`), which leaves a checkbox or radio button a plain
+  empty box; without it they have no borders or padding, as in Chromium.
+- The `translate()`s of a `transform` add up, scaled by the `scale()`s before them.
 - Custom properties (`css::vars`). The cascade keeps each element's custom declarations, and a
   declaration whose value has a `var()` wins its longhands as `Spec::Pending`. Going down the
   tree, an element gets its custom properties (an element that declares none shares its

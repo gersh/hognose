@@ -1,24 +1,126 @@
 //! `align-content` (CSS Box Alignment 3 §5.4) and the `place-` shorthands (§6): `place-content`
 //! sets `align-content` and `justify-content`, `place-items` sets `align-items` and
-//! `place-self` sets `align-self` (the `justify-` halves, of grid and block layout, are taken
-//! and dropped).
+//! `justify-items`, and `place-self` sets `align-self` and `justify-self`: the second half is the
+//! first's value again when it is left out.
 
 use css::syntax::Tok;
-use crate::flow::{self, Justify};
+use crate::flow::{self, Justify, place};
+use crate::grid;
 use crate::values::{Spec, components, ident};
 
+/// A value's one keyword, after a `safe` or `unsafe` that a position may have before it (it is
+/// aligned the same either way here), and with `first baseline` as `baseline` and `last
+/// baseline` as `last`.
+fn keyword(v: &[Tok]) -> Option<Vec<u8>> {
+    let c = components(v);
+    let a = ident(c.get(0)?.as_slice())?;
+    if c.len() == 1 {
+        return match a.as_slice() {
+            b"first" | b"last" | b"safe" | b"unsafe" => None,
+            _ => Some(a),
+        };
+    }
+    if c.len() != 2 {
+        return None;
+    }
+    let b = ident(c.get(1)?.as_slice())?;
+    if a.as_slice() == b"safe" || a.as_slice() == b"unsafe" {
+        return match b.as_slice() {
+            b"center" | b"start" | b"end" | b"self-start" | b"self-end" | b"flex-start" | b"flex-end" | b"left" | b"right" => Some(b),
+            _ => None,
+        };
+    }
+    if b.as_slice() != b"baseline" {
+        return None;
+    }
+    match a.as_slice() {
+        b"first" => Some(b),
+        b"last" => Some(a),
+        _ => None,
+    }
+}
+
 /// `align-content`'s keywords, as numbers: 0 `normal` (and `stretch`), then as `Justify` goes.
+/// Baselines fall back to the start.
 pub fn align_content(v: &[Tok]) -> Option<Spec> {
-    let w = ident(v)?;
+    let w = keyword(v)?;
     let k: u8 = match w.as_slice() {
         b"normal" | b"stretch" => 0,
-        b"flex-start" | b"start" => 1,
+        b"flex-start" | b"start" | b"baseline" => 1,
         b"flex-end" | b"end" => 2,
         b"center" => 3,
         b"space-between" => 4,
         b"space-around" => 5,
         b"space-evenly" => 6,
         _ => return None,
+    };
+    Some(Spec::Key(k))
+}
+
+/// `justify-content`'s keywords, as `flow` numbers them.
+pub fn justify_content(v: &[Tok]) -> Option<Spec> {
+    let w = keyword(v)?;
+    let k: u8 = match w.as_slice() {
+        b"normal" | b"flex-start" | b"start" | b"left" | b"stretch" => 0,
+        b"flex-end" | b"end" | b"right" => 1,
+        b"center" => 2,
+        b"space-between" => 3,
+        b"space-around" => 4,
+        b"space-evenly" => 5,
+        _ => return None,
+    };
+    Some(Spec::Key(k))
+}
+
+/// The two halves of a `place-` shorthand's value, the second `None` when it is left out: a word
+/// that goes with the next (`first`, `safe`, ...) stays with it.
+fn halves(v: &[Tok]) -> Option<(Vec<Tok>, Option<Vec<Tok>>)> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut held: Vec<Tok> = Vec::new();
+    for c in components(v).as_slice() {
+        let w = ident(c.as_slice())?;
+        if held.len() > 0 {
+            held.push(Tok::Whitespace);
+        }
+        held.extend_from_slice(c.as_slice());
+        let joins = match w.as_slice() {
+            b"first" | b"last" | b"safe" | b"unsafe" => true,
+            _ => false,
+        };
+        if !joins {
+            out.push(held);
+            held = Vec::new();
+        }
+    }
+    if held.len() > 0 || out.len() == 0 || out.len() > 2 {
+        return None;
+    }
+    Some((out.get(0)?.clone(), out.get(1).cloned()))
+}
+
+/// An `align-items`, `align-self`, `justify-items` or `justify-self` value: `auto` only if
+/// `own`, and `left` and `right` only if `across`, as `legacy` is for `justify-items`.
+pub fn item(v: &[Tok], own: bool, across: bool) -> Option<Spec> {
+    if across && !own {
+        // `legacy`, alone or with a side before or after it.
+        let mut side: Option<Vec<u8>> = None;
+        let mut legacy = false;
+        for c in components(v).as_slice() {
+            match ident(c.as_slice()) {
+                Some(w) if w.as_slice() == b"legacy" => legacy = true,
+                w => side = w,
+            }
+        }
+        if legacy {
+            let w = side.unwrap_or(b"normal".to_vec());
+            return Some(Spec::Key(place(w.as_slice(), false)?));
+        }
+    }
+    let w = keyword(v)?;
+    let k = match w.as_slice() {
+        b"left" | b"right" if !across => return None,
+        b"last" => 3,
+        w => place(w, own)?,
     };
     Some(Spec::Key(k))
 }
@@ -37,17 +139,18 @@ pub fn computed(k: u8) -> Option<Justify> {
 }
 
 /// Expands `place-content`, `place-items` or `place-self` (`name`) into `out`, with the flow
-/// properties numbered from `flow_base` and `align-content` numbered `content`: false when
-/// `name` is none of them. A value that is not one sets nothing.
-pub fn expand(name: &[u8], v: &[Tok], quirks: bool, flow_base: usize, content: usize, out: &mut Vec<(usize, Spec)>) -> bool {
-    let c = components(v);
-    let second = if c.len() > 1 { 1 } else { 0 };
-    let ok = c.len() == 1 || c.len() == 2;
+/// properties numbered from `flow_base`, the grid ones from `grid_base` and `align-content`
+/// numbered `content`: false when `name` is none of them. A value that is not one sets nothing.
+pub fn expand(name: &[u8], v: &[Tok], flow_base: usize, content: usize, grid_base: usize, out: &mut Vec<(usize, Spec)>) -> bool {
     match name {
         b"place-content" => {
-            if ok {
-                let a = align_content(c[0].as_slice());
-                let j = flow::longhand(flow::JUSTIFY, c[second].as_slice(), quirks);
+            if let Some((first, second)) = halves(v) {
+                let a = align_content(first.as_slice());
+                // A baseline's other half is the start.
+                let j = match second {
+                    Some(x) => justify_content(x.as_slice()),
+                    None => justify_content(first.as_slice()).or(Some(Spec::Key(0))),
+                };
                 if let (Some(a), Some(j)) = (a, j) {
                     out.push((content, a));
                     out.push((flow_base.saturating_add(flow::JUSTIFY), j));
@@ -56,10 +159,14 @@ pub fn expand(name: &[u8], v: &[Tok], quirks: bool, flow_base: usize, content: u
             true
         }
         b"place-items" | b"place-self" => {
-            let p = if name == b"place-items" { flow::ALIGN_ITEMS } else { flow::ALIGN_SELF };
-            if ok {
-                if let Some(a) = flow::longhand(p, c[0].as_slice(), quirks) {
+            let own = name == b"place-self";
+            let (p, q) = if own { (flow::ALIGN_SELF, grid::JUSTIFY_SELF) } else { (flow::ALIGN_ITEMS, grid::JUSTIFY_ITEMS) };
+            if let Some((first, second)) = halves(v) {
+                let a = item(first.as_slice(), own, false);
+                let j = item(second.unwrap_or(first).as_slice(), own, true);
+                if let (Some(a), Some(j)) = (a, j) {
                     out.push((flow_base.saturating_add(p), a));
+                    out.push((grid_base.saturating_add(q), j));
                 }
             }
             true

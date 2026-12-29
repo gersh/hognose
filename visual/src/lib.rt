@@ -24,6 +24,7 @@ pub mod flow;
 pub mod grid;
 pub mod grid_template;
 pub mod logical;
+pub mod math;
 pub mod mix;
 pub mod origin;
 pub mod place;
@@ -81,6 +82,11 @@ pub enum Len {
     Auto,
     Px(i64),
     Pct(i64, i64),
+    /// A length found from what its percentages are of by a program in `Grids::math`
+    /// (`min(100%, 300px)`): its number, plus `values::MATH_FLOOR` if a negative one is 0; and
+    /// what it is, in 1/64 pixels, when they are of nothing. Where a percentage is `auto`, so is
+    /// it.
+    Math(u32, i64),
     /// `none`, for the `max-` properties.
     Unlimited,
 }
@@ -321,7 +327,11 @@ const OWN_SCALE_X: usize = 138;
 const OWN_SCALE_Y: usize = 139;
 /// `grid-auto-flow`: `Key(1)` for `column`, plus 2 for `dense`.
 const GRID_FLOW: usize = 140;
-pub const PROPS: usize = 141;
+/// `overflow-y` (`overflow-x` is with the flow properties).
+const OVERFLOW_Y: usize = 141;
+/// `appearance`: `Key(1)` for `none`.
+const APPEARANCE: usize = 142;
+pub const PROPS: usize = 143;
 
 pub const INDENT_HANGING: u8 = 1;
 pub const INDENT_EACH_LINE: u8 = 2;
@@ -366,7 +376,9 @@ pub fn families_apart() -> bool
         && SCROLLBAR_GUTTER < OWN_SCALE_X
         && OWN_SCALE_X < OWN_SCALE_Y
         && OWN_SCALE_Y < GRID_FLOW
-        && GRID_FLOW < PROPS
+        && GRID_FLOW < OVERFLOW_Y
+        && OVERFLOW_Y < APPEARANCE
+        && APPEARANCE < PROPS
 }
 
 
@@ -442,6 +454,7 @@ fn non_negative(s: Spec) -> Option<Spec> {
         }
         // A `calc()` is clamped when it is used, not refused.
         Spec::Calc(c, _) => Some(Spec::Calc(c, true)),
+        Spec::Math(k, _, zero) => Some(Spec::Math(k, true, zero)),
         _ => None,
     }
 }
@@ -574,6 +587,16 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
             b"auto" => Some(Spec::Key(0)),
             b"stable" => Some(Spec::Key(1)),
             _ => None,
+        };
+    }
+    if p == OVERFLOW_Y {
+        return flow::overflow_word(w).map(|k| Spec::Key(k));
+    }
+    if p == APPEARANCE {
+        return match w {
+            b"none" => Some(Spec::Key(1)),
+            b"" => None,
+            _ => Some(Spec::Key(0)),
         };
     }
     if p == SKIP_INK {
@@ -954,6 +977,8 @@ fn index(name: &[u8]) -> Option<usize> {
         b"text-anchor" => TEXT_ANCHOR,
         b"text-decoration-skip-ink" => SKIP_INK,
         b"scrollbar-gutter" => SCROLLBAR_GUTTER,
+        b"overflow-y" | b"overflow-block" => OVERFLOW_Y,
+        b"appearance" | b"-webkit-appearance" => APPEARANCE,
         b"grid-auto-flow" => GRID_FLOW,
         b"order" => ORDER,
         b"overflow-wrap" | b"word-wrap" => OVERFLOW_WRAP,
@@ -1028,8 +1053,9 @@ fn longhands_one(name: &[u8]) -> Vec<usize> {
         b"transform-origin" | b"-webkit-transform-origin" => [ORIGIN_X, ORIGIN_Y].to_vec(),
         b"text-indent" => [TEXT_INDENT, TEXT_INDENT_KEYS].to_vec(),
         b"place-content" => [ALIGN_CONTENT, FLOW + flow::JUSTIFY].to_vec(),
-        b"place-items" => [FLOW + flow::ALIGN_ITEMS].to_vec(),
-        b"place-self" => [FLOW + flow::ALIGN_SELF].to_vec(),
+        b"place-items" => [FLOW + flow::ALIGN_ITEMS, GRID + grid::JUSTIFY_ITEMS].to_vec(),
+        b"place-self" => [FLOW + flow::ALIGN_SELF, GRID + grid::JUSTIFY_SELF].to_vec(),
+        b"overflow" => [FLOW + flow::OVERFLOW, OVERFLOW_Y].to_vec(),
         b"scale" => [OWN_SCALE_X, OWN_SCALE_Y].to_vec(),
         _ if textline::longhands(name).is_some() => {
             let mut out: Vec<usize> = Vec::new();
@@ -1114,7 +1140,14 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
             return;
         }
     }
-    if place::expand(name, v, quirks, FLOW, ALIGN_CONTENT, out) {
+    if place::expand(name, v, FLOW, ALIGN_CONTENT, GRID, out) {
+        return;
+    }
+    if name == b"overflow" {
+        if let Some((x, y)) = flow::overflow(v) {
+            out.push((FLOW + flow::OVERFLOW, x));
+            out.push((OVERFLOW_Y, y));
+        }
         return;
     }
     if name == b"cursor" {
@@ -1274,6 +1307,8 @@ struct Cascade {
     declared: Vec<u32>,
     /// The declarations whose values have a `var()`, which `Spec::Pending` numbers.
     pending: Vec<Decl>,
+    /// The lengths found by programs, which `Spec::Math` numbers (`Grids::math` in the end).
+    math: Vec<css::math::Math>,
     /// The custom property declarations (name and tokens), in cascade order.
     customs: Vec<(Vec<u8>, Vec<Tok>)>,
     /// Per element, the custom declarations that apply to it: rank and number in `customs`.
@@ -1356,7 +1391,7 @@ impl Cascade {
 
 /// What declarations set: longhand values (with `!important`), and the custom properties they
 /// declare (their numbers in `c.customs`, with `!important`). A value with a `var()`, or with
-/// a math function that mixes relative units with others (`max(1em, 10px)`), sets its
+/// a math function that mixes relative units with others (`max(1em, 10px)`) or an `lh`, sets its
 /// longhands to `Spec::Pending`: each element settles it.
 /// The presentation attributes the cascade here takes from SVG elements.
 const PRESENTATION: [&[u8]; 5] = [b"font-size", b"font-family", b"letter-spacing", b"word-spacing", b"text-anchor"];
@@ -1393,11 +1428,22 @@ fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec,
             continue;
         }
         let mut sets = Vec::new();
-        expand(d.name.as_slice(), d.value.as_slice(), quirks, &mut c.table, &mut sets);
-        if sets.len() == 0 && values::has_math(d.value.as_slice()) {
+        let has_math = math::has(d.value.as_slice());
+        if has_math {
+            match math::reduce(d.name.as_slice(), d.value.as_slice(), None, &mut c.math) {
+                math::Reduced::Tokens(v) => expand(d.name.as_slice(), v.as_slice(), quirks, &mut c.table, &mut sets),
+                math::Reduced::Unsettled => {}
+                math::Reduced::Invalid => continue,
+            }
+        } else {
+            expand(d.name.as_slice(), d.value.as_slice(), quirks, &mut c.table, &mut sets);
+        }
+        if sets.len() == 0 && has_math {
             let mut nominal = Vec::new();
-            let v = values::absolute(d.value.as_slice(), &values::nominal());
-            expand(d.name.as_slice(), v.as_slice(), quirks, &mut c.table, &mut nominal);
+            let mut spare = Vec::new();
+            if let math::Reduced::Tokens(v) = math::reduce(d.name.as_slice(), d.value.as_slice(), Some(&values::nominal()), &mut spare) {
+                expand(d.name.as_slice(), v.as_slice(), quirks, &mut c.table, &mut nominal);
+            }
             if nominal.len() > 0 {
                 let k = c.pending.len().min(u32::MAX as usize) as u32;
                 c.pending.push(d.clone());
@@ -1462,15 +1508,23 @@ impl Cascade {
             };
             let d = d.clone();
             let mut spec = Spec::Unset;
-            if let Some(v) = substitute(d.value.as_slice(), vars) {
-                let v = if values::has_math(v.as_slice()) {
-                    if !font && values::font_relative(v.as_slice()) {
+            let settled = match substitute(d.value.as_slice(), vars) {
+                Some(v) if math::has(v.as_slice()) => {
+                    if !font && math::of_font(d.name.as_slice(), v.as_slice()) {
                         relative = true;
                     }
-                    values::absolute(v.as_slice(), b)
-                } else {
-                    v
-                };
+                    let mut own = *b;
+                    if p == LINE_HEIGHT {
+                        own.lh = b.parent_lh;
+                    }
+                    match math::reduce(d.name.as_slice(), v.as_slice(), Some(&own), &mut self.math) {
+                        math::Reduced::Tokens(v) => Some(v),
+                        _ => None,
+                    }
+                }
+                other => other,
+            };
+            if let Some(v) = settled {
                 let mut sets = Vec::new();
                 expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
                 // A right-to-left element's inline sides were offered mirrored.
@@ -1561,6 +1615,29 @@ fn source(s: Spec, p: usize) -> From {
     }
 }
 
+/// Whether input `e` is a checkbox or a radio button.
+fn ticked(dom: &Dom, e: usize) -> bool {
+    match dom.attribute(e, b"type") {
+        Some(t) => {
+            let t = t.to_ascii_lowercase();
+            t.as_slice() == b"checkbox" || t.as_slice() == b"radio"
+        }
+        None => false,
+    }
+}
+
+/// The line height of an element with `v`, which its `lh` is: `normal` as DejaVu's, whose ascent
+/// and descent are rounded to whole pixels.
+fn line_height(v: &Visual) -> i64 {
+    let size = v.font_size.max(0).min(MAX_FONT);
+    match v.line_height {
+        LineHeight::Normal => (size * 928 / 64_000 + if size * 928 % 64_000 >= 32_000 { 1 } else { 0 }) * 64
+            + (size * 236 / 64_000 + if size * 236 % 64_000 >= 32_000 { 1 } else { 0 }) * 64,
+        LineHeight::Number(m) => size.saturating_mul(m.max(0).min(1 << 30)) / MICRO,
+        LineHeight::Px(p) => p.max(0).min(MAX_LENGTH),
+    }
+}
+
 /// What the `cq` units of an element whose parent is `parent` are of: the nearest container's
 /// content size, or the viewport's (`vw` × `vh`).
 fn container_size(parent: &Visual, vw: i64, vh: i64) -> (i64, i64) {
@@ -1595,7 +1672,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         (medium.saturating_mul(keyword.max(0).min(1 << 30)) / MICRO).min(MAX_FONT)
     };
     let (cqw, cqh) = container_size(parent, vw, vh);
-    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh };
+    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh, lh: 0, rlh: 0, parent_lh: 0 };
     let size = spec(FONT_SIZE);
     match source(size, FONT_SIZE) {
         From::Parent => {
@@ -1695,6 +1772,10 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         ch: v.font_size.saturating_mul(if v.family == Family::Mono { 602 } else { 636 }) / 1000,
         cqw,
         cqh,
+        // Lengths in these are pixels by now (`math`).
+        lh: 0,
+        rlh: 0,
+        parent_lh: 0,
     };
     // Color, which `currentcolor` means everywhere else.
     let cs = spec(COLOR);
@@ -1949,6 +2030,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     for k in 0..flow::COUNT {
         fs.push(spec(FLOW + k));
     }
+    fs.push(spec(OVERFLOW_Y));
     v.flow = flow::resolve(fs.as_slice(), &parent.flow);
     let to = spec(FLOW + flow::TEXT_OVERFLOW);
     if let (From::Own, Spec::Grid(_)) = (source(to, FLOW + flow::TEXT_OVERFLOW), to) {
@@ -1976,7 +2058,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         let s = if k < fs.len() { fs[k] } else { Spec::Initial };
         match s {
             Spec::Inherit => inherited,
-            Spec::Percent(_) | Spec::Length(_, _) | Spec::Calc(_, _) | Spec::Auto => len_of(s, &b, init),
+            Spec::Percent(_) | Spec::Length(_, _) | Spec::Calc(_, _) | Spec::Math(_, _, _) | Spec::Auto => len_of(s, &b, init),
             _ => init,
         }
     };
@@ -1999,7 +2081,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         let s = spec(p);
         match s {
             Spec::Inherit => inherited,
-            Spec::Percent(_) | Spec::Length(_, _) | Spec::Calc(_, _) => len_of(s, &b, Len::Pct(50_000_000, 0)),
+            Spec::Percent(_) | Spec::Length(_, _) | Spec::Calc(_, _) | Spec::Math(_, _, _) => len_of(s, &b, Len::Pct(50_000_000, 0)),
             _ => Len::Pct(50_000_000, 0),
         }
     };
@@ -2078,6 +2160,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     let (column_flow, dense) = auto_flow(source(spec(GRID_FLOW), GRID_FLOW), spec(GRID_FLOW), (parent.grid.column_flow, parent.grid.dense));
     v.grid.column_flow = column_flow;
     v.grid.dense = dense;
+    v.flow.bare = own(APPEARANCE) == Spec::Key(1);
     v.flow.gutter = match (source(spec(SCROLLBAR_GUTTER), SCROLLBAR_GUTTER), spec(SCROLLBAR_GUTTER)) {
         (From::Own, Spec::Key(k)) => k == 1,
         _ => false,
@@ -2144,7 +2227,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), customs: Vec::new(), matched: Vec::new(), rtl: directions(styles) };
+    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), rtl: directions(styles) };
     let mut grids = grid::no_grids();
     // Which elements are tables (`display: table` or `inline-table`, whatever their tag).
     let tables = table_boxes(styles);
@@ -2187,6 +2270,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
     let vw64 = vw.max(0).min(1 << 20) * 64;
     let vh64 = vh.max(0).min(1 << 20) * 64;
     let mut root_size = MEDIUM;
+    let mut root_lh = line_height(&initial());
     let mut first = true;
     // Each element's custom properties, by number in `maps`: an element that declares none
     // shares its parent's.
@@ -2217,7 +2301,8 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                     // `font-size` by the parent's font size; then the rest, by the element's
                     // own once it is known if a math function needs it.
                     let (cqw, cqh) = container_size(&parent, vw64, vh64);
-                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh };
+                    let plh = line_height(&parent);
+                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh, lh: plh, rlh: root_lh, parent_lh: plh };
                     c.settle(e, vars, quirks, &pb, true);
                     let base = e.min(1 << 30).saturating_mul(PROPS);
                     let mut kept: Vec<Option<Win>> = Vec::new();
@@ -2233,7 +2318,9 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                         }
                         let ch = own.font_size.saturating_mul(if own.family == Family::Mono { 602 } else { 636 }) / 1000;
                         let rem = if first { own.font_size } else { root_size };
-                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch, cqw, cqh };
+                        let lh = line_height(&own);
+                        let rlh = if first { lh } else { root_lh };
+                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch, cqw, cqh, lh, rlh, parent_lh: plh };
                         c.settle(e, vars, quirks, &ob, false);
                     }
                 }
@@ -2263,6 +2350,15 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             if v.collapse && !dom.is_html(e, Tag::Table) && tables.get(e).copied().unwrap_or(false) {
                 v.spacing = 0;
             }
+            // A native checkbox or radio button has no borders or padding, as in Chromium.
+            if !v.flow.bare && dom.is_html(e, Tag::Input) && ticked(dom, e) {
+                let i = initial();
+                v.padding = i.padding;
+                v.border_top = i.border_top;
+                v.border_right = i.border_right;
+                v.border_bottom = i.border_bottom;
+                v.border_left = i.border_left;
+            }
             // `display: contents`: the element has no box of its own (CSS Display 3 §2.5), so
             // no margins, borders, padding or background either.
             if contents.get(e).copied().unwrap_or(false) {
@@ -2286,6 +2382,8 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                     if dom.is_html(p, Tag::Html) && root {
                         let out = v.flow.position == Position::Absolute || v.flow.position == Position::Fixed;
                         v.flow.clips = false;
+                        v.flow.clip_x = false;
+                        v.flow.clip_y = false;
                         v.flow.scrolls = false;
                         v.flow.contain = v.flow.flow_root || out;
                     }
@@ -2293,6 +2391,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             }
             if first {
                 root_size = v.font_size;
+                root_lh = line_height(&v);
                 first = false;
             }
             v
@@ -2340,6 +2439,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             collapse_table(dom, e, &mut styles);
         }
     }
+    grids.math = core::mem::take(&mut c.math);
     (styles, grids)
 }
 

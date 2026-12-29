@@ -1,0 +1,326 @@
+//! The math functions in a declaration's value (`css::math`), made the plain tokens the
+//! properties' parsers read: a number, an angle, a length, a percentage, or `calc()` of a
+//! percentage and a length. A length that needs its percentage's base to be found
+//! (`min(100%, 300px)`, `round(down, 33%, 1px)`) goes in a table as a program, and its token
+//! is the program's number there: a dimension without a unit, which no style sheet can write.
+
+use css::calc;
+use css::math::{self, ANGLE, LENGTH, Math, NUMBER, TIME};
+use css::parse::lower;
+use css::syntax::Tok;
+use crate::values::Basis;
+
+/// What `reduce` makes of a value.
+pub enum Reduced {
+    Tokens(Vec<Tok>),
+    /// It has a length in the element's units that can't be summed without the element.
+    Unsettled,
+    Invalid,
+}
+
+/// The most programs a document keeps.
+const MAX_MATH: usize = 1 << 24;
+/// How many of the last programs a new one is looked for among.
+const RECENT: usize = 16;
+
+fn ends(name: &[u8], with: &[u8]) -> bool {
+    name.ends_with(with)
+}
+
+/// Whether property `name`'s lengths can't be negative: a math function's is 0 then.
+fn floored(name: &[u8]) -> bool {
+    ends(name, b"width") || ends(name, b"height") || ends(name, b"size") || ends(name, b"gap") || ends(name, b"radius")
+        || ends(name, b"columns") || ends(name, b"rows") || ends(name, b"template")
+        || name.starts_with(b"padding") || name.starts_with(b"border") || name.starts_with(b"flex") || name == b"grid" || name == b"font"
+}
+
+/// Whether property `name` takes integers.
+fn integers(name: &[u8]) -> bool {
+    name == b"order" || name == b"z-index" || name.starts_with(b"column") || name.starts_with(b"grid") || ends(name, b"line-clamp")
+}
+
+/// The token of number `x` for property `name`: a whole one where it takes an integer, and in its
+/// range. Any other has an exponent, by which `values::length` knows that it isn't a plain 0.
+fn number_for(name: &[u8], x: f64) -> Tok {
+    if integers(name) {
+        // Halves go up.
+        let least = if name.starts_with(b"column") || ends(name, b"line-clamp") { 1 } else { i64::MIN };
+        let n = (math::micro(math::plus(x, 0.5).floor()) / 1_000_000).max(least);
+        return Tok::Number(digits(n));
+    }
+    let floor = name.starts_with(b"flex") || name == b"line-height" || name == b"font" || name == b"aspect-ratio";
+    let mut n = text(math::micro(if floor { x.max(0.0) } else { x }));
+    n.extend_from_slice(b"e0");
+    Tok::Number(n)
+}
+
+/// The pixels of one of each relative unit (`css::math`'s order). The `ex`, `ch` and `cap` of the
+/// root are DejaVu Sans's.
+fn units(b: &Basis) -> [f64; 20] {
+    let px = |x: i64| math::pixels(x);
+    let hundredth = |x: i64| math::over(math::pixels(x), 100.0);
+    let of = |x: i64, share: f64| math::times(math::pixels(x), share);
+    [
+        px(b.em),
+        px(b.rem),
+        of(b.em, 0.547),
+        px(b.ch),
+        hundredth(b.vw),
+        hundredth(b.vh),
+        hundredth(b.vw.min(b.vh)),
+        hundredth(b.vw.max(b.vh)),
+        hundredth(b.cqw),
+        hundredth(b.cqh),
+        hundredth(b.cqw.min(b.cqh)),
+        hundredth(b.cqw.max(b.cqh)),
+        px(b.lh),
+        px(b.rlh),
+        of(b.em, 0.7295),
+        of(b.rem, 0.7295),
+        px(b.em),
+        px(b.rem),
+        of(b.rem, 0.547),
+        of(b.rem, 0.636),
+    ]
+}
+
+/// What the percentages of property `name` are of when the element itself says: its font size,
+/// or its parent's for `font-size` (`b` is the parent's then), or its line height.
+fn percent_base(name: &[u8], b: &Basis) -> Option<i64> {
+    match name {
+        b"font-size" | b"font" | b"line-height" | b"letter-spacing" | b"word-spacing" => Some(b.em),
+        b"vertical-align" => Some(b.lh),
+        _ => None,
+    }
+}
+
+/// `x` as a number's text.
+fn digits(x: i64) -> Vec<u8> {
+    let mut out = text(x.max(-(1 << 40)).min(1 << 40).saturating_mul(1_000_000));
+    // Without the `.000000`.
+    out.truncate(out.len().saturating_sub(7));
+    out
+}
+
+/// `x` millionths as a number's text.
+fn text(x: i64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if x < 0 {
+        out.push(b'-');
+    }
+    let m = x.unsigned_abs();
+    let mut digits: Vec<u8> = Vec::new();
+    let mut left = m;
+    for k in 0..20usize {
+        if left == 0 && k >= 7 {
+            break;
+        }
+        if k == 6 {
+            digits.push(b'.');
+        }
+        digits.push(b'0' + (left % 10) as u8);
+        left = left / 10;
+    }
+    for &c in digits.iter().rev() {
+        out.push(c);
+    }
+    out
+}
+
+/// The number of a unit that only `lh` and the like need the element for: one `values::length`
+/// doesn't read.
+fn font_unit(u: &[u8]) -> Option<usize> {
+    let k = math::unit(lower(u).as_slice())?;
+    if k >= math::LH { Some(k) } else { None }
+}
+
+/// Whether `v` has something for `reduce`: a math function, or a length in `lh` or another of
+/// the units of the font's metrics.
+pub fn has(v: &[Tok]) -> bool {
+    for t in v {
+        match t {
+            Tok::Function(_) => {
+                if math::starts(t) {
+                    return true;
+                }
+            }
+            Tok::Dimension(_, u) => {
+                if font_unit(u.as_slice()).is_some() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether property `name`'s value `v`, which has a math function, depends on the element's own
+/// font.
+pub fn of_font(name: &[u8], v: &[Tok]) -> bool {
+    for t in v {
+        match t {
+            Tok::Dimension(_, u) => match math::unit(lower(u.as_slice()).as_slice()) {
+                Some(math::EM) | Some(math::EX) | Some(math::CH) | Some(math::LH) | Some(math::CAP) | Some(math::IC) => return true,
+                _ => {}
+            },
+            Tok::Percentage(_) => match name {
+                b"line-height" | b"letter-spacing" | b"word-spacing" | b"vertical-align" => return true,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The token that stands for program `k`, which comes to `zero` 1/64 pixels when its
+/// percentages are of nothing.
+fn token(k: usize, zero: i64) -> Tok {
+    let mut n = text(k.min(MAX_MATH) as i64);
+    n.push(b'/');
+    n.extend_from_slice(text(zero.max(-(1 << 40)).min(1 << 40)).as_slice());
+    Tok::Dimension(n, Vec::new())
+}
+
+/// The program number and the value at nothing of a token `token` made.
+pub fn program(number: &[u8], unit: &[u8]) -> Option<(u32, i64)> {
+    if unit.len() > 0 {
+        return None;
+    }
+    let mut slash: Option<usize> = None;
+    for (i, &c) in number.iter().enumerate() {
+        if c == b'/' {
+            slash = Some(i);
+        }
+    }
+    let at = slash?;
+    let k = calc::number(number.get(..at)?)?;
+    let zero = calc::number(number.get(at.saturating_add(1)..)?)?;
+    Some((k.max(0).min(MAX_MATH as i64) as u32, zero))
+}
+
+/// `m`'s number in `table`: that of the same program if it is among the last ones.
+fn keep(m: Math, table: &mut Vec<Math>) -> Option<usize> {
+    let n = table.len();
+    for k in n.saturating_sub(RECENT)..n {
+        if let Some(old) = table.get(k) {
+            if old.same(&m) {
+                return Some(k);
+            }
+        }
+    }
+    if n >= MAX_MATH {
+        return None;
+    }
+    table.push(m);
+    Some(n)
+}
+
+/// `m`'s value for property `name` as tokens on `out`, its relative units settled; percentages are
+/// of `base` pixels if the element itself says what they are of.
+fn write(name: &[u8], m: Math, base: Option<f64>, table: &mut Vec<Math>, out: &mut Vec<Tok>) -> Option<()> {
+    let r = m.run(base);
+    if m.kind == LENGTH {
+        let Some((px, pct)) = r else {
+            let (zero, _) = m.run(Some(0.0))?;
+            let k = keep(m, table)?;
+            out.push(token(k, math::layout(zero)));
+            return Some(());
+        };
+        let (px, pct) = (math::micro(px), math::micro(pct));
+        // A sum of nothing but percentages stays one.
+        let only = m.percent && px == 0 && base.is_none();
+        if only || pct == 0 {
+            let x = if only { pct } else { px };
+            let x = if floored(name) { x.max(0) } else { x };
+            out.push(if only { Tok::Percentage(text(x)) } else { Tok::Dimension(text(x), b"px".to_vec()) });
+            return Some(());
+        }
+        out.push(Tok::Function(b"calc".to_vec()));
+        out.push(Tok::Percentage(text(pct)));
+        out.push(Tok::Whitespace);
+        out.push(Tok::Delim(b'+'));
+        out.push(Tok::Whitespace);
+        out.push(Tok::Dimension(text(px), b"px".to_vec()));
+        out.push(Tok::CloseParen);
+        return Some(());
+    }
+    let (x, pct) = r?;
+    if pct != 0.0 {
+        return None;
+    }
+    if m.kind == NUMBER {
+        out.push(number_for(name, x));
+    } else if m.kind == ANGLE {
+        out.push(Tok::Dimension(text(math::micro(x)), b"deg".to_vec()));
+    } else if m.kind == TIME {
+        out.push(Tok::Dimension(text(math::micro(x)), b"s".to_vec()));
+    } else {
+        return None;
+    }
+    Some(())
+}
+
+/// Property `name`'s value `v` with its math functions reduced: by the element's units if `b`
+/// is known; else a sum in them is left as it is, for `values::length_in`.
+pub fn reduce(name: &[u8], v: &[Tok], b: Option<&Basis>, table: &mut Vec<Math>) -> Reduced {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut unsettled = false;
+    let mut until: usize = 0;
+    let of = match b {
+        Some(b) => units(b),
+        None => [0.0; 20],
+    };
+    let of_element = percent_base(name, &crate::values::nominal()).is_some();
+    let base = match b {
+        Some(b) => percent_base(name, b).map(|x| math::pixels(x)),
+        None => None,
+    };
+    for (i, t) in v.iter().enumerate() {
+        if i < until {
+            continue;
+        }
+        if !math::starts(t) {
+            if let Tok::Dimension(n, u) = t {
+                if let Some(k) = font_unit(u.as_slice()) {
+                    match (b, calc::number(n.as_slice())) {
+                        (Some(_), Some(x)) => {
+                            let one = if k < 20 { of[k] } else { 0.0 };
+                            let px = math::over(math::times(f64::rounded_from(x), one), 1000000.0);
+                            out.push(Tok::Dimension(text(math::micro(px)), b"px".to_vec()));
+                        }
+                        _ => unsettled = true,
+                    }
+                    continue;
+                }
+            }
+            out.push(t.clone());
+            continue;
+        }
+        let rest = match v.get(i..) {
+            Some(r) => r,
+            None => &[],
+        };
+        let Some((m, n)) = math::parse(rest) else {
+            return Reduced::Invalid;
+        };
+        until = i.saturating_add(n);
+        if b.is_none() && (m.relative || (of_element && m.percent)) {
+            if calc::eval(rest).is_some() {
+                for (j, u) in v.iter().enumerate() {
+                    if j >= i && j < until {
+                        out.push(u.clone());
+                    }
+                }
+            } else {
+                unsettled = true;
+            }
+            continue;
+        }
+        if write(name, m.settled(&of), base, table, &mut out).is_none() {
+            return Reduced::Invalid;
+        }
+    }
+    if unsettled { Reduced::Unsettled } else { Reduced::Tokens(out) }
+}

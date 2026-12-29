@@ -2,7 +2,7 @@
 //! a new block formatting context (`overflow`, `display: flow-root`).
 
 use crate::Len;
-use crate::values::{Spec, components, ident, length, length_in, number};
+use crate::values::{Spec, components, ident, joined, length_in, number};
 use css::syntax::Tok;
 
 #[derive(Clone, Copy, Drop, PartialEq)]
@@ -31,7 +31,7 @@ pub enum Justify {
     Evenly,
 }
 
-/// `align-items` and `align-self`; `Auto` only for `align-self`.
+/// `align-items`, `justify-items` and the `-self` ones; `Auto` only for those.
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub enum Place {
     Auto,
@@ -40,6 +40,9 @@ pub enum Place {
     End,
     Center,
     Baseline,
+    /// The sides whatever the direction, for `justify-items` and `justify-self` only.
+    Left,
+    Right,
 }
 
 /// `position`.
@@ -102,8 +105,13 @@ pub struct Flow {
     /// `scrollbar-gutter: stable` (or `both-edges`): room kept for a scrollbar. Set by `lib`;
     /// read on the root element only.
     pub gutter: bool,
-    /// `overflow` other than `visible`: what overflows the padding box isn't drawn.
+    /// `appearance: none`: a control drawn as a plain box. Set by `lib`.
+    pub bare: bool,
+    /// `overflow` other than `visible` on either axis: what overflows the padding box isn't
+    /// drawn, across if `clip_x` and down if `clip_y`.
     pub clips: bool,
+    pub clip_x: bool,
+    pub clip_y: bool,
     /// `overflow` other than `visible` or `clip`: a scroll container (CSS Overflow 3 §3.1),
     /// which is a new formatting context and has no automatic minimum size as a flex item.
     pub scrolls: bool,
@@ -175,7 +183,10 @@ pub fn initial() -> Flow {
         row_gap: Len::Px(0),
         contain: false,
         gutter: false,
+        bare: false,
         clips: false,
+        clip_x: false,
+        clip_y: false,
         scrolls: false,
         position: Position::Static,
         inset: [Len::Auto, Len::Auto, Len::Auto, Len::Auto],
@@ -213,6 +224,7 @@ pub const SHRINK: usize = 9;
 pub const BASIS: usize = 10;
 pub const COLUMN_GAP: usize = 11;
 pub const ROW_GAP: usize = 12;
+/// `overflow-x`; `overflow-y` comes after the last of these (`resolve`).
 pub const OVERFLOW: usize = 13;
 pub const POSITION: usize = 14;
 pub const TOP: usize = 15;
@@ -257,7 +269,7 @@ pub fn index(name: &[u8]) -> Option<usize> {
         b"flex-basis" => BASIS,
         b"column-gap" | b"grid-column-gap" => COLUMN_GAP,
         b"row-gap" | b"grid-row-gap" => ROW_GAP,
-        b"overflow" | b"overflow-x" | b"overflow-y" => OVERFLOW,
+        b"overflow-x" | b"overflow-inline" => OVERFLOW,
         b"position" => POSITION,
         b"top" => TOP,
         b"right" => RIGHT,
@@ -299,12 +311,38 @@ pub fn place(w: &[u8], auto: bool) -> Option<u8> {
     match w {
         b"auto" => if auto { Some(0) } else { None },
         b"normal" | b"stretch" => Some(1),
-        b"flex-start" | b"start" | b"self-start" | b"left" => Some(2),
-        b"flex-end" | b"end" | b"self-end" | b"right" => Some(3),
+        b"flex-start" | b"start" | b"self-start" => Some(2),
+        b"flex-end" | b"end" | b"self-end" => Some(3),
         b"center" => Some(4),
-        b"baseline" | b"first" | b"last" => Some(5),
+        b"baseline" => Some(5),
+        b"left" => Some(6),
+        b"right" => Some(7),
         _ => None,
     }
+}
+
+/// An `overflow-x` or `overflow-y` keyword: 0 `visible`, 1 one that scrolls, 2 `clip`.
+pub fn overflow_word(w: &[u8]) -> Option<u8> {
+    match w {
+        b"visible" => Some(0),
+        b"hidden" | b"auto" | b"scroll" | b"overlay" => Some(1),
+        b"clip" => Some(2),
+        _ => None,
+    }
+}
+
+/// `overflow`: `overflow-x`'s value and `overflow-y`'s, the same if there is one.
+pub fn overflow(v: &[Tok]) -> Option<(Spec, Spec)> {
+    let c = components(v);
+    if c.len() == 0 || c.len() > 2 {
+        return None;
+    }
+    let x = overflow_word(ident(c.get(0)?.as_slice())?.as_slice())?;
+    let y = match c.get(1) {
+        Some(b) => overflow_word(ident(b.as_slice())?.as_slice())?,
+        None => x,
+    };
+    Some((Spec::Key(x), Spec::Key(y)))
 }
 
 /// Property `p`'s value from its tokens, or None if they are invalid.
@@ -353,17 +391,9 @@ pub fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
             b"wrap" | b"wrap-reverse" => key(1),
             _ => None,
         },
-        JUSTIFY => match w {
-            b"normal" | b"flex-start" | b"start" | b"left" | b"stretch" => key(0),
-            b"flex-end" | b"end" | b"right" => key(1),
-            b"center" => key(2),
-            b"space-between" => key(3),
-            b"space-around" => key(4),
-            b"space-evenly" => key(5),
-            _ => None,
-        },
-        ALIGN_ITEMS => key(place(w, false)?),
-        ALIGN_SELF => key(place(w, true)?),
+        JUSTIFY => crate::place::justify_content(v),
+        ALIGN_ITEMS => crate::place::item(v, false, false),
+        ALIGN_SELF => crate::place::item(v, true, false),
         GROW | SHRINK => factor(v),
         BASIS => {
             if w == b"auto" || w == b"content" {
@@ -406,15 +436,11 @@ pub fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
             match length_in(v, quirks)? {
                 Spec::Length(x, u) => if x > 0 { Some(Spec::Length(x, u)) } else { None },
                 Spec::Calc(c, _) => Some(Spec::Calc(c, true)),
+                Spec::Math(k, _, zero) => Some(Spec::Math(k, true, zero)),
                 _ => None,
             }
         }
-        OVERFLOW => match w {
-            b"visible" => key(0),
-            b"hidden" | b"auto" | b"scroll" | b"overlay" => key(1),
-            b"clip" => key(2),
-            _ => None,
-        },
+        OVERFLOW => key(overflow_word(w)?),
         POSITION => match w {
             b"static" => key(0),
             b"relative" => key(1),
@@ -602,6 +628,7 @@ fn non_negative(s: Spec) -> Option<Spec> {
         Spec::Length(x, _) => if x >= 0 { Some(s) } else { None },
         Spec::Percent(x) => if x >= 0 { Some(s) } else { None },
         Spec::Calc(c, _) => Some(Spec::Calc(c, true)),
+        Spec::Math(k, _, zero) => Some(Spec::Math(k, true, zero)),
         _ => None,
     }
 }
@@ -643,14 +670,25 @@ pub fn shorthand(name: &[u8], v: &[Tok], quirks: bool, base: usize, out: &mut Ve
             // Up to two numbers (grow, shrink) and a basis, which defaults to 0%.
             let mut nums: Vec<Spec> = Vec::new();
             let mut basis: Option<Spec> = None;
+            let mut between = false;
             for part in c.as_slice() {
                 if let Some(n) = factor(part.as_slice()) {
-                    if nums.len() >= 2 {
+                    if nums.len() < 2 {
+                        // The factors come together.
+                        if nums.len() == 1 && between {
+                            return true;
+                        }
+                        nums.push(n);
+                        between = false;
+                        continue;
+                    }
+                    // After two factors, a 0 is the basis (CSS Flexbox 1 §7.1.1); any other
+                    // number is no value (in quirks mode too).
+                    if n != Spec::Number(0) {
                         return true;
                     }
-                    nums.push(n);
-                    continue;
                 }
+                between = true;
                 if basis.is_some() {
                     return true;
                 }
@@ -814,22 +852,15 @@ pub fn shorthand(name: &[u8], v: &[Tok], quirks: bool, base: usize, out: &mut Ve
     }
 }
 
-/// The lengths among a function's arguments (its tokens after its name).
+/// The lengths among a function's arguments (`part` is its tokens from its name on); a bare
+/// number is one of pixels, as in `matrix()`.
 fn arguments(part: &[Tok]) -> Vec<Option<Spec>> {
     let mut out: Vec<Option<Spec>> = Vec::new();
-    let mut name = true;
-    for t in part {
-        if name {
-            name = false;
-            continue;
-        }
-        match t {
-            Tok::Whitespace | Tok::Comma | Tok::CloseParen => {}
-            Tok::Number(n) => out.push(match number(n.as_slice()) {
-                Some(x) => Some(Spec::Length(x, crate::values::Unit::Px)),
-                None => None,
-            }),
-            _ => out.push(length(t, false)),
+    for one in crate::grid::arguments(part).as_slice() {
+        if let [Tok::Number(n)] = one.as_slice() {
+            out.push(number(n.as_slice()).map(|x| Spec::Length(x, crate::values::Unit::Px)));
+        } else {
+            out.push(length_in(one.as_slice(), false));
         }
     }
     out
@@ -860,14 +891,14 @@ fn transform(c: &[Vec<Tok>]) -> (Option<Spec>, Option<Spec>) {
         let (fx, fy) = scaling(&c[..at.min(c.len())]);
         match name.as_slice() {
             b"translate" | b"translate3d" => {
-                tx = scaled(arg(a.as_slice(), 0), fx);
-                ty = scaled(arg(a.as_slice(), 1), fy);
+                tx = joined(tx, scaled(arg(a.as_slice(), 0), fx));
+                ty = joined(ty, scaled(arg(a.as_slice(), 1), fy));
             }
-            b"translatex" => tx = scaled(arg(a.as_slice(), 0), fx),
-            b"translatey" => ty = scaled(arg(a.as_slice(), 0), fy),
+            b"translatex" => tx = joined(tx, scaled(arg(a.as_slice(), 0), fx)),
+            b"translatey" => ty = joined(ty, scaled(arg(a.as_slice(), 0), fy)),
             b"matrix" => {
-                tx = scaled(arg(a.as_slice(), 4), fx);
-                ty = scaled(arg(a.as_slice(), 5), fy);
+                tx = joined(tx, scaled(arg(a.as_slice(), 4), fx));
+                ty = joined(ty, scaled(arg(a.as_slice(), 5), fy));
             }
             _ => {}
         }
@@ -939,6 +970,13 @@ fn scaled(s: Option<Spec>, f: i64) -> Option<Spec> {
     match s {
         Some(Spec::Length(x, u)) => Some(Spec::Length(times_signed(x, f), u)),
         Some(Spec::Percent(x)) => Some(Spec::Percent(times_signed(x, f))),
+        Some(Spec::Calc(c, floor)) if f != 1_000_000 => {
+            let mut c = c;
+            for x in c.v.iter_mut() {
+                *x = times_signed(*x, f);
+            }
+            Some(Spec::Calc(c, floor))
+        }
         other => other,
     }
 }
@@ -955,7 +993,10 @@ fn times(a: i64, b: i64) -> i64 {
 /// The `translate` property: one or two lengths.
 fn translate_property(c: &[Vec<Tok>]) -> (Option<Spec>, Option<Spec>) {
     let one = |i: usize| -> Option<Spec> {
-        if i < c.len() && c[i].len() == 1 { length(&c[i][0], false) } else { None }
+        match c.get(i) {
+            Some(x) => length_in(x.as_slice(), false),
+            None => None,
+        }
     };
     (one(0), one(1))
 }
@@ -974,6 +1015,8 @@ pub fn place_of(k: u8) -> Place {
         2 => Place::Start,
         3 => Place::End,
         4 => Place::Center,
+        6 => Place::Left,
+        7 => Place::Right,
         _ => Place::Baseline,
     }
 }
@@ -997,8 +1040,16 @@ pub fn resolve(specs: &[Spec], parent: &Flow) -> Flow {
     f.flex = if inherit(DISPLAY) { parent.flex } else { own(DISPLAY) == Some(1) || own(DISPLAY) == Some(4) };
     f.webkit_box = if inherit(DISPLAY) { parent.webkit_box } else { own(DISPLAY) == Some(4) };
     f.grid = if inherit(DISPLAY) { parent.grid } else { own(DISPLAY) == Some(3) };
-    f.clips = own(OVERFLOW) == Some(1) || own(OVERFLOW) == Some(2) || (inherit(OVERFLOW) && parent.clips);
-    f.scrolls = own(OVERFLOW) == Some(1) || (inherit(OVERFLOW) && parent.scrolls);
+    // `visible` and `clip` on one axis become `auto` and `hidden` when the other scrolls (CSS
+    // Overflow 3 §3.1), so a box scrolls on both axes or on neither.
+    let axis = |p: usize, clips: bool| -> u8 {
+        if inherit(p) { if parent.scrolls { 1 } else if clips { 2 } else { 0 } } else { own(p).unwrap_or(0) }
+    };
+    let (ox, oy) = (axis(OVERFLOW, parent.clip_x), axis(COUNT, parent.clip_y));
+    f.scrolls = ox == 1 || oy == 1;
+    f.clip_x = f.scrolls || ox == 2;
+    f.clip_y = f.scrolls || oy == 2;
+    f.clips = f.clip_x || f.clip_y;
     f.position = if inherit(POSITION) {
         parent.position
     } else {
@@ -1027,7 +1078,7 @@ pub fn resolve(specs: &[Spec], parent: &Flow) -> Flow {
     f.multicol = f.column_count > 0 || width_set;
     f.gap_normal = match get(COLUMN_GAP) {
         Spec::Inherit => parent.gap_normal,
-        Spec::Length(_, _) | Spec::Percent(_) | Spec::Calc(_, _) => false,
+        Spec::Length(_, _) | Spec::Percent(_) | Spec::Calc(_, _) | Spec::Math(_, _, _) => false,
         _ => true,
     };
     // So is a container, which has layout containment (CSS Containment 3 §2).
