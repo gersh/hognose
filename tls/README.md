@@ -47,11 +47,25 @@ X25519 specs use is the inverse modulo each (`p256-p-finv` and the others, `x255
 `tools/prime_certs.py check` checks the certificates again in Python, and `emit` writes the
 file from `tools/prime_certs.json`.
 
+## From the server's bytes to the page
+
+`src/stream.rt` is the connection's client side as a machine over bytes, with no I/O. Its
+`Records` cuts the server's bytes into records, and is proved to (`next`: the record and what is
+left are, in order, what was held). Its `Client` sends the ClientHello and runs the handshake;
+its `Open`, which only a `Client` whose handshake gave a `Session` can become, reads the rest.
+`Open::read` is proved to pass on, as application data, only what the next record cut off the
+front of the server's bytes opens to, as application data, under the session's server keys and
+its next sequence number (`record::Opens`); and a `Session` holds only keys that
+`handshake::accept` gave, whose contract is the protocol theorem. So each byte of the page is
+one the server sent, under the keys of a handshake that `Accepted` holds for, in its order.
+
 ## What is not proved
 
-- **`net::https`**: reading records off the socket, finding where the flight ends, sending the
-  client's Finished and the request, and when to stop reading. It is `never_panics`, not total.
-  It trusts nothing it reads: every check is `tls`'s.
+- **The socket loop in `net::https`**: it writes what `stream::Client::output` gives, feeds
+  `Client::feed` what it reads, and stops reading when `web::http::message_end` says the response
+  is whole. That is all it does; cutting the bytes into records, the handshake, the Finished and
+  opening each record are `stream.rt`'s, which is total. Rattle's `std::net::TcpStream` has no
+  contract (it is `#[unconfined]`), so no proof covers a byte between the kernel and `feed`.
 - **That the private key and the random come from `getrandom`**: `net::https` takes them from
   it, and that is read, not proved.
 - **Side channels**: nothing here is constant time (see `crypto/README.md`).

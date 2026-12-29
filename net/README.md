@@ -66,11 +66,13 @@ since a socket can block or a peer can send forever. The bounds above are what s
 ## `https:`
 
 `https.rt` runs TLS 1.3 over the TCP connection, with the proved [`tls`](../tls) crate, the roots
-compiled into [`x509`](../x509) (Mozilla's) and the clock. It sends the ClientHello, reads the
-ServerHello and the encrypted flight, and gives them to `tls::client::establish`, which gives a
+compiled into [`x509`](../x509) (Mozilla's) and the clock. It only moves bytes: it writes what a
+`tls::stream::Client` has to send and feeds it what the server sends. The `Client`, which is
+total and proved, frames the records, sends the ClientHello and runs the handshake, which gives a
 `Session` only if the protocol theorem holds: the server's chain is valid for the host, its leaf
 signed the transcript, and its Finished is right (`handshake`). Then `request` sends a request in
-records, and reads the response, every record of which `Session::open` authenticates; a kept
+records, and reads the response, every record of which `Open::read` is proved to have opened
+under that session's keys; a kept
 connection sends the next request under the same session. Each failure is a
 `Failure::Tls` and says which step failed.
 

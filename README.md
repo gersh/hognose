@@ -62,7 +62,7 @@ whose build fails unless the proofs check.
 | Layout for a terminal: blocks, inline wrapping, lists, tables (`colspan`, `rowspan`, CSS tables, captions), `white-space`, `display`, alignment, numbered links, `#fragment` anchors | `layout` | total | 37 render cases; property tests on 2,000 random documents |
 | URLs (WHATWG URL Standard) with IDNA (UTS #46, NFC, bidi, Punycode) | `web` | total | WPT: 987/987 URL cases, 2,782/2,782 IDNA cases |
 | HTTP/1.1 responses (chunked, redirects), encodings (BOM, `charset`, `<meta>` prescan; all 227 labels; UTF-8, UTF-16 and the 27 single-byte decoders) | `web` | total | 12,000 fuzzed responses against a Python model; 1,159/1,159 encoding checks against Chromium |
-| Networking: `http:`, `file:`, and `https:` over TLS 1.3 in Rattle (`net::https` moves records; every check is `tls`'s), with kept connections | `net` | never panics | 48 loopback cases |
+| Networking: `http:`, `file:`, and `https:` over TLS 1.3 in Rattle (`net::https` moves bytes; records, the handshake and every check are `tls`'s), with kept connections | `net` | never panics | 48 loopback cases |
 | An HTTP cache (RFC 9111): freshness, `ETag` and `Last-Modified` revalidation, kept between runs with `--cache FILE` | `cache`, `net` | total; a stored response is reused unasked only for its own URL while fresh, and a 304 only refreshes the URL's entry; a cache file, whatever it holds, loads within the cache's bounds | 19 sessions against a logging server; 4 cases across runs with a cache file, damaged ones too |
 | Content codings: `gzip` (RFC 1952: header fields, CRC-32, length) and `deflate` (zlib or raw) over the verified inflate | `gzip` | total; the decoding is the spec's, and the CRC-32 is the polynomial's | 52 cases and 2,000 fuzzed bodies against Python's zlib |
 | Brotli decompression (RFC 7932), for `Content-Encoding: br` and WOFF2: prefix codes, context maps, block switches, the static dictionary and its transforms | `brotli` | total; what it decodes is tested, not proved | 1,067 cases and 2,000 fuzzed streams against the reference decoder |
@@ -95,14 +95,14 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 297 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 300 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
 
-What's not proved: spec conformance (that's what the tests are for), what `net::https` does
-with the socket (it reads records and passes them to the proved `tls`, which makes every
-check), and Rattle's own trusted base (see [Assumptions](#assumptions)). For cookies, the policy is proved but these parts
+What's not proved: spec conformance (that's what the tests are for), the loop in `net::https`
+that moves bytes between the socket and the proved `tls::stream` (which frames the records, runs
+the handshake and opens each record), Rattle's socket calls, which have no contract, and Rattle's own trusted base (see [Assumptions](#assumptions)). For cookies, the policy is proved but these parts
 are only tested: the public suffix rule and IP hosts, the cookie file (read without the storage
 checks, as the user's own), and which page a request comes from (decided in `browse`). The
 suffix list's data is under MPL-2.0. [cookie/README.md](cookie/README.md) has the details.

@@ -1,12 +1,13 @@
-//! `https:` over TLS 1.3, with the proved `tls` crate: this module only moves records between
-//! the socket and `tls`. What the client accepts (the server's certificates, signature and
-//! Finished) and the keys it uses are `tls::handshake::accept`'s, whose contract is the protocol
-//! theorem, and each application record is opened by a `tls::client::Session`, which only such
-//! keys can make.
+//! `https:` over TLS 1.3, with the proved `tls` crate: this module only moves bytes between the
+//! socket and a `tls::stream::Client`, which does the rest (it cuts the server's bytes into
+//! records, runs the handshake and opens each record). What the client accepts (the server's
+//! certificates, signature and Finished) and the keys it uses are `tls::handshake::accept`'s,
+//! whose contract is the protocol theorem; each piece of the response is what `Open::read` is
+//! proved to give: what the next record cut off the front of the server's bytes opened to.
 
 use std::io::{Read, Write};
 
-use tls::client::{client_hello, establish, handshake_keys, public_key, Keys, Session};
+use tls::stream::{self, Client, Open};
 use web::http::message_end;
 
 /// Why a TLS connection failed.
@@ -30,9 +31,6 @@ pub enum TlsFailure {
     KeyUpdate,
 }
 
-/// The most bytes of handshake messages, from the server, that the client takes.
-const MAX_HANDSHAKE: usize = 1 << 20;
-
 /// The most bytes of response.
 const MAX_RESPONSE: usize = 64 << 20;
 
@@ -49,6 +47,23 @@ pub fn describe(f: TlsFailure) -> &'static [u8] {
     }
 }
 
+/// The failure that a `tls::stream` code names.
+fn failure(code: u8) -> TlsFailure {
+    if code == stream::ALERT {
+        TlsFailure::Alert
+    } else if code == stream::HELLO {
+        TlsFailure::Hello
+    } else if code == stream::DECRYPT {
+        TlsFailure::Decrypt
+    } else if code == stream::AUTHENTICATE {
+        TlsFailure::Authenticate
+    } else if code == stream::KEY_UPDATE {
+        TlsFailure::KeyUpdate
+    } else {
+        TlsFailure::Unexpected
+    }
+}
+
 /// 64 random bytes from the system.
 #[unconfined]
 fn random() -> Option<[u8; 64]> {
@@ -57,90 +72,19 @@ fn random() -> Option<[u8; 64]> {
     if n == 64 { Some(b) } else { None }
 }
 
-/// The 24-bit number at p, or 0 past the end.
-fn u24(b: &[u8], p: usize) -> usize
-    ensures { result < 16777216 }
-{
-    if p < b.len() && p + 1 < b.len() && p + 2 < b.len() {
-        (b[p] as usize) * 65536 + (b[p + 1] as usize) * 256 + (b[p + 2] as usize)
-    } else {
-        0
-    }
-}
-
-/// Whether the handshake messages f end with a whole Finished.
-fn flight_done(f: &[u8]) -> bool {
-    let mut p: usize = 0;
-    while p < MAX_HANDSHAKE && p + 4 <= f.len() {
-        let n = u24(f, p + 1);
-        if p + 4 + n > f.len() {
-            return false;
-        }
-        if p < f.len() && f[p] == 20 {
-            return true;
-        }
-        p = p + 4 + n;
-    }
-    false
-}
-
-/// The next record from the stream, after what `inbuf` holds, or `None` if the stream ended
-/// cleanly before one began.
-#[partial]
+/// Some bytes from the stream: none when it ended cleanly.
 #[unconfined]
-fn next_record<S: Read>(s: &mut S, inbuf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, TlsFailure> {
-    loop {
-        if inbuf.len() >= 5 {
-            let n = (inbuf[3] as usize) * 256 + (inbuf[4] as usize);
-            if n > 16384 + 256 {
-                return Err(TlsFailure::Unexpected);
-            }
-            if inbuf.len() >= 5 + n {
-                let r = inbuf[..5 + n].to_vec();
-                let rest = inbuf[5 + n..].to_vec();
-                *inbuf = rest;
-                return Ok(Some(r));
-            }
-        }
-        let mut buffer = [0u8; 16384];
-        match s.read(&mut buffer) {
-            Ok(0) => {
-                if inbuf.len() == 0 {
-                    return Ok(None);
-                }
-                return Err(TlsFailure::Closed);
-            }
-            Ok(n) => {
-                if n <= buffer.len() {
-                    inbuf.extend_from_slice(&buffer[..n]);
-                }
-            }
-            Err(_) => return Err(TlsFailure::Closed),
-        }
+fn read_some<S: Read>(s: &mut S, buffer: &mut [u8; 16384]) -> Result<usize, TlsFailure> {
+    match s.read(buffer) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(TlsFailure::Closed),
     }
 }
 
-/// The next record, which has to be there.
-#[partial]
-#[unconfined]
-fn record<S: Read>(s: &mut S, inbuf: &mut Vec<u8>) -> Result<Vec<u8>, TlsFailure> {
-    match next_record(s, inbuf)? {
-        Some(r) => {
-            if r.len() < 5 {
-                return Err(TlsFailure::Unexpected);
-            }
-            Ok(r)
-        }
-        None => Err(TlsFailure::Closed),
-    }
-}
-
-/// A TLS 1.3 connection that a handshake made: the session's keys, and what has been read past
-/// the last record.
+/// A TLS 1.3 connection that a handshake made.
 #[derive(Drop)]
 pub struct Connection {
-    session: Session,
-    inbuf: Vec<u8>,
+    open: Open,
 }
 
 /// Makes a TLS 1.3 connection to host over the stream s, trusting roots at the time now: the
@@ -151,85 +95,32 @@ pub fn handshake<S: Read + Write>(s: &mut S, host: &[u8], roots: &[Vec<u8>], now
     let Some(seed) = random() else {
         return Err(TlsFailure::Random)
     };
-    let Some((nonce, rest)) = seed.split_first_chunk::<32>() else {
-        return Err(TlsFailure::Random)
-    };
-    let Some((priv_key, _)) = rest.split_first_chunk::<32>() else {
-        return Err(TlsFailure::Random)
-    };
-    let ch = client_hello(nonce, &public_key(priv_key), host);
-    let mut out = vec![22, 3, 1, (ch.len() / 256 % 256) as u8, (ch.len() % 256) as u8];
-    out.extend_from_slice(&ch);
-    if s.write_all(&out).is_err() {
+    let mut c = Client::new(&seed, host, now);
+    if s.write_all(&c.output()).is_err() {
         return Err(TlsFailure::Closed);
     }
-
-    // ServerHello, in plaintext.
-    let mut inbuf = Vec::new();
-    let mut hs = Vec::new();
-    let sh = loop {
-        let r = record(s, &mut inbuf)?;
-        if r.len() < 5 || r[0] == 21 {
-            return Err(TlsFailure::Alert);
-        }
-        if r[0] != 22 || hs.len() > MAX_HANDSHAKE {
-            return Err(TlsFailure::Unexpected);
-        }
-        hs.extend_from_slice(&r[5..]);
-        let n = 4 + u24(&hs, 1);
-        if hs.len() >= 4 && hs.len() >= n {
-            if hs.len() != n {
-                return Err(TlsFailure::Unexpected);
-            }
-            break hs;
-        }
-    };
-    let Some((suite, ck, ci, sk, si)) = handshake_keys(&ch, priv_key, &sh) else {
-        return Err(TlsFailure::Hello)
-    };
-    let mut keys = Keys { suite, write_key: ck, write_iv: ci, read_key: sk, read_iv: si, write_seq: 0, read_seq: 0 };
-
-    // The server's encrypted flight, up to its Finished.
-    let mut f = Vec::new();
+    let mut buffer = [0u8; 16384];
     loop {
-        let r = record(s, &mut inbuf)?;
-        if r.len() < 5 {
-            return Err(TlsFailure::Unexpected);
-        }
-        if r[0] == 20 {
-            continue;
-        }
-        if r[0] == 21 {
-            return Err(TlsFailure::Alert);
-        }
-        if r[0] != 23 {
-            return Err(TlsFailure::Unexpected);
-        }
-        let Some((ty, c)) = keys.open(&r) else {
-            return Err(TlsFailure::Decrypt)
-        };
-        if ty == 21 {
-            return Err(TlsFailure::Alert);
-        }
-        if ty != 22 || f.len() > MAX_HANDSHAKE {
-            return Err(TlsFailure::Unexpected);
-        }
-        f.extend_from_slice(&c);
-        if flight_done(&f) {
-            break;
+        match c.handshake(roots) {
+            Err(code) => return Err(failure(code)),
+            Ok(2) => break,
+            Ok(1) => continue,
+            Ok(_) => {
+                let n = read_some(s, &mut buffer)?;
+                if n == 0 || n > buffer.len() {
+                    return Err(TlsFailure::Closed);
+                }
+                c.feed(&buffer[..n]);
+            }
         }
     }
-    let Some((session, fin)) = establish(&ch, priv_key, &sh, &f, host, now, roots) else {
-        return Err(TlsFailure::Authenticate)
-    };
-
-    // The client's Finished.
-    let mut m = vec![20, 0, 0, 32];
-    m.extend_from_slice(&fin);
-    if s.write_all(&keys.seal(22, &m)).is_err() {
+    if s.write_all(&c.output()).is_err() {
         return Err(TlsFailure::Closed);
     }
-    Ok(Connection { session, inbuf })
+    match c.open() {
+        Some(open) => Ok(Connection { open }),
+        None => Err(TlsFailure::Unexpected),
+    }
 }
 
 /// Sends request over the connection, and reads the response: until `message_end` says it is
@@ -238,49 +129,41 @@ pub fn handshake<S: Read + Write>(s: &mut S, host: &[u8], roots: &[Vec<u8>], now
 #[partial]
 #[unconfined]
 pub fn request<S: Read + Write>(s: &mut S, c: &mut Connection, request: &[u8], head: bool) -> Result<(Vec<u8>, bool), TlsFailure> {
-    let mut out = Vec::new();
-    let mut p: usize = 0;
-    while p < request.len() {
-        let e = if request.len() - p > 16384 { p + 16384 } else { request.len() };
-        out.extend_from_slice(&c.session.seal(23, &request[p..e]));
-        p = e;
-    }
-    if s.write_all(&out).is_err() {
+    c.open.send(request);
+    if s.write_all(&c.open.output()).is_err() {
         return Err(TlsFailure::Closed);
     }
     let mut response = Vec::new();
+    let mut buffer = [0u8; 16384];
     loop {
-        let Some(r) = next_record(s, &mut c.inbuf)? else {
-            return Ok((response, false));
-        };
-        if r.len() < 5 || r[0] != 23 {
-            return Err(TlsFailure::Unexpected);
-        }
-        let Some((ty, d)) = c.session.open(&r) else {
-            return Err(TlsFailure::Decrypt)
-        };
-        if ty == 23 {
-            response.extend_from_slice(&d);
-            if response.len() > MAX_RESPONSE {
-                return Err(TlsFailure::Unexpected);
+        match c.open.read() {
+            Err(code) => return Err(failure(code)),
+            Ok((stream::DATA, _, d)) => {
+                response.extend_from_slice(&d);
+                if response.len() > MAX_RESPONSE {
+                    return Err(TlsFailure::Unexpected);
+                }
+                if let Some((n, keep)) = message_end(&response, head) {
+                    // Anything past the response would be a reply to no request.
+                    let whole = n == response.len();
+                    return Ok((response, keep && whole));
+                }
             }
-            if let Some((n, keep)) = message_end(&response, head) {
-                // Anything past the response would be a reply to no request.
-                let whole = n == response.len();
-                return Ok((response, keep && whole));
+            Ok((stream::CLOSED, _, _)) => return Ok((response, false)),
+            Ok((stream::PASSED, _, _)) => {}
+            Ok(_) => {
+                let n = read_some(s, &mut buffer)?;
+                if n == 0 {
+                    if c.open.is_drained() {
+                        return Ok((response, false));
+                    }
+                    return Err(TlsFailure::Closed);
+                }
+                if n > buffer.len() {
+                    return Err(TlsFailure::Closed);
+                }
+                c.open.feed(&buffer[..n]);
             }
-        } else if ty == 21 {
-            if d.len() == 2 && d[1] == 0 {
-                return Ok((response, false));
-            }
-            return Err(TlsFailure::Alert);
-        } else if ty == 22 {
-            // NewSessionTicket is ignored; KeyUpdate is refused.
-            if d.len() > 0 && d[0] == 24 {
-                return Err(TlsFailure::KeyUpdate);
-            }
-        } else {
-            return Err(TlsFailure::Unexpected);
         }
     }
 }

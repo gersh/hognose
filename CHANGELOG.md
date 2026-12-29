@@ -11,6 +11,10 @@ new; the README has what is verified and how it is tested.
   with no axiom), so the inverses the ECDSA and X25519 specs use are proved to be inverses.
   The ClientHello is proved byte for byte against a spec of what it offers, and the handshake
   keys for the server's flight against RFC 8446's key schedule.
+- **TLS from the server's bytes on is proved.** `tls::stream` frames the records, runs the
+  handshake and opens each record, as a total machine over bytes; `Open::read` is proved to pass
+  on only what the next record of the server's opened to under the handshake's keys. `net::https`
+  is now only a loop that moves bytes between the socket and it.
 - **Devanagari is shaped.** A new crate, `shaping`, applies a font's own `GSUB` to
   Devanagari as OpenType's Indic model has it (syllables, the reph, half and below-base forms,
   conjuncts, the pre-base matra moved before its cluster), proved total whatever the font's

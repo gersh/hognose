@@ -1,0 +1,391 @@
+//! A connection's client side as a machine over bytes, with no I/O: the bytes it sends, and
+//! what it makes of the bytes the server sends, in the order they came. `net::https` only moves
+//! bytes between a socket and a `Client`: it feeds in what it reads (`feed`), sends what the
+//! client has to send (`output`), and takes the response (`response`).
+//!
+//! Every byte of the response is application data that the next whole record of the server's
+//! bytes opened to, under the keys of the client's `Session` (`read`'s contract, by
+//! `record::Opens`), and a `Session` holds only keys that `handshake::accept` gave, whose contract
+//! is the protocol theorem. So the response is, byte for byte, what the server sent under keys
+//! of a handshake that `Accepted` holds for, in the order it sent it.
+
+use crate::client::{client_hello, establish, handshake_keys, public_key, Keys, Session};
+use crate::handshake::u16_at;
+
+ghost { use Rattle.tls.specs.Record as rec };
+ghost { use Rattle.tls.specs.Hello as hello_spec };
+ghost { from native.List use length, take, drop };
+
+/// The most bytes of handshake messages, from the server, that the client takes.
+pub const MAX_HANDSHAKE: usize = 1 << 20;
+
+/// The most bytes of a record's body (RFC 8446, section 5.2).
+pub const MAX_BODY: usize = 16384 + 256;
+
+/// Why a connection failed: the server sent an alert; a record or message the client did not
+/// expect, or a record too large; a ServerHello the client doesn't take; a record that did not
+/// open; certificates, CertificateVerify or Finished that did not check out; a KeyUpdate.
+pub const ALERT: u8 = 1;
+pub const UNEXPECTED: u8 = 2;
+pub const HELLO: u8 = 3;
+pub const DECRYPT: u8 = 4;
+pub const AUTHENTICATE: u8 = 5;
+pub const KEY_UPDATE: u8 = 6;
+
+/// What `read` did: no whole record yet; a record of application data, added to the response;
+/// a handshake message after the handshake (NewSessionTicket), passed over; close_notify.
+pub const MORE: u8 = 0;
+pub const DATA: u8 = 23;
+pub const PASSED: u8 = 22;
+pub const CLOSED: u8 = 21;
+
+/// The 24-bit number at p, or 0 past the end.
+fn u24(b: &[u8], p: usize) -> usize
+    requires { p < 2 ^ 39 }
+    ensures { result < 16777216 }
+{
+    let hi = if p < b.len() { b[p] as usize } else { 0 };
+    hi * 65536 + u16_at(b, p + 1)
+}
+
+/// Whether the handshake messages f end with a whole Finished.
+fn flight_done(f: &[u8]) -> bool {
+    let mut p: usize = 0;
+    for _ in 0..f.len() {
+        if p >= MAX_HANDSHAKE || p + 4 > f.len() {
+            return false;
+        }
+        let n = u24(f, p + 1);
+        if p + 4 + n > f.len() {
+            return false;
+        }
+        if p < f.len() && f[p] == 20 {
+            return true;
+        }
+        p = p + 4 + n;
+    }
+    false
+}
+
+/// The server's bytes that are not yet cut into records.
+#[derive(Drop)]
+pub struct Records {
+    pub(crate) inbuf: Vec<u8>,
+}
+
+impl Records {
+    pub fn new() -> Records
+        ensures { result.inbuf ≡ [] }
+    {
+        Records { inbuf: Vec::new() }
+    }
+
+    /// The next whole record, cut off the front: its 5-byte header and as many bytes as the
+    /// header's length says. None while there are fewer.
+    pub fn next(&mut self) -> Option<Vec<u8>>
+        ensures { (r : List ℕ) → result ≡ Some r → self.old.inbuf ≡ r ++ self.new.inbuf }
+        ensures { (r : List ℕ) → result ≡ Some r → 5 ≤ length r }
+        ensures { result ≡ None → self.new.inbuf ≡ self.old.inbuf }
+    {
+        let n = self.inbuf.len();
+        if n < 5 {
+            return None;
+        }
+        let l = u16_at(&self.inbuf, 3);
+        if n < 5 + l {
+            return None;
+        }
+        let rest = self.inbuf.split_off(5 + l);
+        Some(core::mem::replace(&mut self.inbuf, rest))
+    }
+
+    /// Puts b after the bytes held.
+    pub fn push(&mut self, b: &[u8])
+        ensures { self.new.inbuf ≡ self.old.inbuf ++ b.now }
+    {
+        self.inbuf.extend_from_slice(b);
+    }
+
+    /// Whether the next record's header says it is longer than any record can be.
+    pub fn too_long(&self) -> bool {
+        self.inbuf.len() >= 5 && u16_at(&self.inbuf, 3) > MAX_BODY
+    }
+}
+
+/// A connection's client side: the ClientHello it sent and its key, the host and time it
+/// checks the server's certificates for, the handshake so far (the ServerHello's bytes, then
+/// the handshake keys and the flight's), then the session; the server's bytes not yet read and
+/// the bytes to send.
+#[derive(Drop)]
+pub struct Client {
+    ch: Vec<u8>,
+    priv_key: [u8; 32],
+    host: Vec<u8>,
+    now: u64,
+    hs: Vec<u8>,
+    keys: Option<Keys>,
+    f: Vec<u8>,
+    pub(crate) session: Option<Session>,
+    pub(crate) records: Records,
+    out: Vec<u8>,
+    failed: bool,
+}
+
+impl Client {
+    /// A client for host at now (seconds since 1970), from 64 random bytes: the ClientHello's
+    /// random, then the X25519 private key. Its first output is the ClientHello in a record.
+    pub fn new(seed: &[u8; 64], host: &[u8], now: u64) -> Client
+        ensures { result.session ≡ None }
+    {
+        let mut nonce = [0u8; 32];
+        let mut priv_key = [0u8; 32];
+        for i in 0..32 {
+            nonce[i] = seed[i];
+            priv_key[i] = seed[i + 32];
+        }
+        let ch = client_hello(&nonce, &public_key(&priv_key), host);
+        let mut out = vec![22, 3, 1, (ch.len() / 256 % 256) as u8, (ch.len() % 256) as u8];
+        out.extend_from_slice(&ch);
+        Client {
+            ch,
+            priv_key,
+            host: host.to_vec(),
+            now,
+            hs: Vec::new(),
+            keys: None,
+            f: Vec::new(),
+            session: None,
+            records: Records::new(),
+            out,
+            failed: false,
+        }
+    }
+
+    /// Takes bytes the server sent, after those it sent before.
+    pub fn feed(&mut self, b: &[u8])
+        ensures { self.new.records.inbuf ≡ self.old.records.inbuf ++ b.now }
+        ensures { self.new.session ≡ self.old.session }
+    {
+        self.records.push(b);
+    }
+
+    /// The bytes to send now, which the client no longer holds.
+    pub fn output(&mut self) -> Vec<u8>
+        ensures { self.new.records ≡ self.old.records }
+        ensures { self.new.session ≡ self.old.session }
+    {
+        core::mem::replace(&mut self.out, Vec::new())
+    }
+
+    /// Whether the handshake is done, so that requests can be sent.
+    pub fn is_open(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// The handshake's next step over the next whole record of the server's, trusting roots:
+    /// 0 for none yet, 1 for a record taken, 2 when the handshake is done (the client's
+    /// Finished is then in the output); an error code for a connection that failed.
+    pub fn handshake(&mut self, roots: &[Vec<u8>]) -> Result<u8, u8>
+    {
+        if self.failed || self.session.is_some() {
+            return Err(UNEXPECTED);
+        }
+        if self.records.too_long() {
+            self.failed = true;
+            return Err(UNEXPECTED);
+        }
+        let Some(r) = self.records.next() else {
+            return Ok(0)
+        };
+        if r.len() < 5 {
+            self.failed = true;
+            return Err(UNEXPECTED);
+        }
+        let ty = r[0];
+        if ty == 21 {
+            self.failed = true;
+            return Err(ALERT);
+        }
+        if self.keys.is_none() {
+            // The ServerHello, in plaintext, in one record or more.
+            if ty != 22 || self.hs.len() > MAX_HANDSHAKE {
+                self.failed = true;
+                return Err(UNEXPECTED);
+            }
+            self.hs.extend_from_slice(&r[5..]);
+            let n = 4 + u24(&self.hs, 1);
+            if self.hs.len() < 4 || self.hs.len() < n {
+                return Ok(1);
+            }
+            if self.hs.len() != n {
+                self.failed = true;
+                return Err(UNEXPECTED);
+            }
+            let Some((suite, ck, ci, sk, si)) = handshake_keys(&self.ch, &self.priv_key, &self.hs) else {
+                self.failed = true;
+                return Err(HELLO)
+            };
+            self.keys = Some(Keys { suite, write_key: ck, write_iv: ci, read_key: sk, read_iv: si, write_seq: 0, read_seq: 0 });
+            return Ok(1);
+        }
+        // The server's encrypted flight, up to its Finished; a ChangeCipherSpec is passed over.
+        if ty == 20 {
+            return Ok(1);
+        }
+        if ty != 23 {
+            self.failed = true;
+            return Err(UNEXPECTED);
+        }
+        let Some(keys) = self.keys.as_mut() else {
+            self.failed = true;
+            return Err(UNEXPECTED)
+        };
+        let Some((inner, c)) = keys.open(&r) else {
+            self.failed = true;
+            return Err(DECRYPT)
+        };
+        if inner == 21 {
+            self.failed = true;
+            return Err(ALERT);
+        }
+        if inner != 22 || self.f.len() > MAX_HANDSHAKE {
+            self.failed = true;
+            return Err(UNEXPECTED);
+        }
+        self.f.extend_from_slice(&c);
+        if !flight_done(&self.f) {
+            return Ok(1);
+        }
+        let Some((session, fin)) = establish(&self.ch, &self.priv_key, &self.hs, &self.f, &self.host, self.now, roots) else {
+            self.failed = true;
+            return Err(AUTHENTICATE)
+        };
+        // The client's Finished, under its handshake key.
+        let mut m = vec![20, 0, 0, 32];
+        m.extend_from_slice(&fin);
+        let Some(keys) = self.keys.as_mut() else {
+            self.failed = true;
+            return Err(UNEXPECTED)
+        };
+        let sealed = keys.seal(22, &m);
+        self.out.extend_from_slice(&sealed);
+        self.session = Some(session);
+        Ok(2)
+    }
+
+    /// The connection after its handshake, with the client's output and what was read past
+    /// the handshake; none before it is done.
+    pub fn open(self) -> Option<Open>
+    {
+        let Client { ch: _, priv_key: _, host: _, now: _, hs: _, keys: _, f: _, session, records, out, failed } = self;
+        if failed {
+            return None;
+        }
+        let Some(session) = session else {
+            return None
+        };
+        Some(Open { session, records, out, failed: false })
+    }
+}
+
+/// A connection whose handshake is done: its session, the server's bytes not yet read, the
+/// bytes to send, and the response read.
+#[derive(Drop)]
+pub struct Open {
+    pub(crate) session: Session,
+    pub(crate) records: Records,
+    out: Vec<u8>,
+    failed: bool,
+}
+
+impl Open {
+    /// Takes bytes the server sent, after those it sent before.
+    pub fn feed(&mut self, b: &[u8])
+        ensures { self.new.records.inbuf ≡ self.old.records.inbuf ++ b.now }
+    {
+        self.records.push(b);
+    }
+
+    /// The bytes to send now, which the connection no longer holds.
+    pub fn output(&mut self) -> Vec<u8>
+        ensures { self.new.records ≡ self.old.records }
+    {
+        core::mem::replace(&mut self.out, Vec::new())
+    }
+
+    /// Whether nothing of the server's is left unread.
+    pub fn is_drained(&self) -> bool {
+        self.records.inbuf.len() == 0
+    }
+
+    /// Puts data in records of application data, in the output, after the handshake.
+    pub fn send(&mut self, data: &[u8])
+        ensures { self.new.records ≡ self.old.records }
+    {
+        let session = &mut self.session;
+        let mut p: usize = 0;
+        for _ in 0..data.len() {
+            if p >= data.len() {
+                break;
+            }
+            let e = if data.len() - p > 16384 { p + 16384 } else { data.len() };
+            let sealed = session.seal(23, &data[p..e]);
+            self.out.extend_from_slice(&sealed);
+            p = e;
+        }
+    }
+
+    /// Reads the next whole record of the server's, after the handshake, and says what it was, with
+    /// the record itself for application data: `MORE` for none yet;
+    /// `DATA` for application data, which goes on the response; `PASSED` for a handshake message
+    /// passed over (NewSessionTicket); `CLOSED` for close_notify. An error code for any other
+    /// record, one that does not open, or KeyUpdate.
+    ///
+    /// The theorem of the response: what `DATA` adds to it is what the record cut off the front
+    /// of the server's bytes opens to, as application data, under the session's server keys and
+    /// as its next sequence number; nothing else adds to it.
+    pub fn read(&mut self) -> Result<(u8, Vec<u8>, Vec<u8>), u8>
+        ensures {
+            (r d : List ℕ) → result ≡ Ok (23, r, d) → (self.old.records.inbuf ≡ r ++ self.new.records.inbuf)
+            × rec.Opens self.old.session.suite self.old.session.read_key self.old.session.read_iv self.old.session.read_seq r 23 d
+        }
+    {
+        if self.failed {
+            return Err(UNEXPECTED);
+        }
+        if self.records.too_long() {
+            self.failed = true;
+            return Err(UNEXPECTED);
+        }
+        let Some(r) = self.records.next() else {
+            return Ok((MORE, Vec::new(), Vec::new()))
+        };
+        if r.len() < 5 || r[0] != 23 {
+            self.failed = true;
+            return Err(UNEXPECTED);
+        }
+        let Some((ty, d)) = self.session.open(&r) else {
+            self.failed = true;
+            return Err(DECRYPT)
+        };
+        if ty == 23 {
+            return Ok((DATA, r, d));
+        }
+        if ty == 21 {
+            if d.len() == 2 && d[1] == 0 {
+                return Ok((CLOSED, Vec::new(), Vec::new()));
+            }
+            self.failed = true;
+            return Err(ALERT);
+        }
+        if ty == 22 {
+            if d.len() > 0 && d[0] == 24 {
+                self.failed = true;
+                return Err(KEY_UPDATE);
+            }
+            return Ok((PASSED, Vec::new(), Vec::new()));
+        }
+        self.failed = true;
+        Err(UNEXPECTED)
+    }
+}
