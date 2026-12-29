@@ -16,7 +16,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`, `column-count`, `column-width`, `columns`,
   `row-gap`, `order` (an integer, for flex and grid items), and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):
   `display: grid`/`inline-grid`, `grid-template-columns`/`-rows`/`-areas`,
-  `grid-auto-columns`/`-rows`, `grid-row-start`/`-end`, `grid-column-start`/`-end`,
+  `grid-auto-columns`/`-rows`, `grid-auto-flow` (`row` or `column`; `dense` is read but placement is sparse), `grid-row-start`/`-end`, `grid-column-start`/`-end`,
   `justify-items`, `justify-self` (a track list may be `subgrid`, its line names dropped). Track lists and area maps don't fit in a `Visual` (it is
   `Copy`), so `compute_grids` returns them in a side table that `Visual.grid` points into.
   And for decorations (`decor.rt`): `border-top-left-radius` and the other three corners, each
