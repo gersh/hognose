@@ -322,7 +322,9 @@ control with the keyboard.
   opacity, a `use` of
   another file, and
   the CSS `fill` and `stroke` properties.
-- Positioning (`position.rt`): `relative` (offsets, percentages of the parent's content box),
+- An inline element's percentage margins and padding are of its block's width; in the block's
+  intrinsic widths they count as nothing (`inline-percent-sides.html`).
+- Positioning (`position.rt`): `relative` (offsets, percentages of the parent's content box, `auto` down where its height is),
   `absolute` and `fixed` (taken out of flow; the containing block is the nearest positioned
   ancestor's padding box, or the viewport; `left`/`right`/`top`/`bottom` and `inset`,
   stretching between two offsets, percentage heights, `auto` margins centring between offsets,

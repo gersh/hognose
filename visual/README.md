@@ -66,7 +66,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   replaces every other one by its value. One whose percentages must be known first
   (`min(100%, 300px)`) is a program in `Grids::math` that `Spec::Math` and `Len::Math` number:
   `boxes` runs it when it knows what the percentages are of, and where a percentage would be
-  `auto`, so is it. A negative result is 0 where the property can't be negative, and an
+  `auto`, so is it. Not done: such a program as the distance from the right or bottom edge in a
+  four-value `background-position`, which counts as 0. A negative result is 0 where the property can't be negative, and an
   integer is rounded.
 - One with relative units that can't be summed without the element (`max(1em, 10px)`), and a
   length in `lh`, `rlh`, `cap`, `rcap`, `ic`, `ric`, `rex` or `rch`, is pending like a `var()`

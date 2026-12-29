@@ -7,7 +7,7 @@ use crate::text::metrics;
 use crate::float::Excl;
 use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, Line, Span, face_of, style_of, visual_of};
 use css::cascade::{Align, Display, WhiteSpace};
-use visual::{LineHeight, VAlign, Visual};
+use visual::{Len, LineHeight, VAlign, Visual};
 
 /// `v` rounded down to whole pixels.
 fn floor_px(v: i64) -> i64 {
@@ -276,6 +276,29 @@ fn margin_box(b: &Box) -> (i64, i64) {
     )
 }
 
+/// Whether `l` is a share of the containing block's width.
+fn shares(l: Len) -> bool {
+    match l {
+        Len::Pct(_, _) | Len::Math(_, _) => true,
+        _ => false,
+    }
+}
+
+/// The margin, border and padding at the left (or else the right) of inline element `n` in a
+/// block `avail` wide, if one of them is a share of that width.
+fn side_width(d: &Doc, n: usize, left: bool, avail: i64) -> Option<i64> {
+    let v = visual_of(d, n);
+    let (m, b, p) = if left {
+        (v.margin.left, v.border_left.width, v.padding.left)
+    } else {
+        (v.margin.right, v.border_right.width, v.padding.right)
+    };
+    if !shares(m) && !shares(p) {
+        return None;
+    }
+    Some(clamp(or_zero(d, m, avail).saturating_add(b).saturating_add(or_zero(d, p, avail).max(0))))
+}
+
 /// Sets the lines of box `owner`'s inline formatting context, and places its floats, beside the
 /// floats `outer` from around it (in its border box's coordinates); returns the lines' height.
 pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, outer: &[Excl]) -> i64 {
@@ -314,6 +337,11 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
     while j < frags.len() {
         if frags[j].kind == FragKind::Atom && frags[j].node < boxes.len() {
             frags[j].width = margin_box(&boxes[frags[j].node]).0;
+        }
+        if frags[j].kind == FragKind::Open || frags[j].kind == FragKind::Close {
+            if let Some(w) = side_width(d, frags[j].node, frags[j].kind == FragKind::Open, avail) {
+                frags[j].width = w;
+            }
         }
         // Laid out again (beside floats), the white space hidden at the ends of the lines
         // before is back where the new lines don't end, and the hyphens shown there are gone.
@@ -813,11 +841,12 @@ fn atom_baseline(d: &Doc, b: &Box) -> Option<i64> {
     b.last_baseline
 }
 
-fn span(d: &Doc, node: usize, face: usize, size: i64, baseline: i64, start: i64, end: i64, ends: (bool, bool)) -> Span {
+/// The box of inline element `node` on a line of a block `cw` wide.
+fn span(d: &Doc, node: usize, cw: i64, face: usize, size: i64, baseline: i64, start: i64, end: i64, ends: (bool, bool)) -> Span {
     let v = visual_of(d, node);
     let (a, ds, _) = metrics(d.fonts, face, size);
-    let top = clamp(a.saturating_add(px(v.padding.top)).saturating_add(v.border_top.width));
-    let bottom = clamp(ds.saturating_add(px(v.padding.bottom)).saturating_add(v.border_bottom.width));
+    let top = clamp(a.saturating_add(or_zero(d, v.padding.top, cw).max(0)).saturating_add(v.border_top.width));
+    let bottom = clamp(ds.saturating_add(or_zero(d, v.padding.bottom, cw).max(0)).saturating_add(v.border_bottom.width));
     Span { node, x: start, y: sub(baseline, top), w: sub(end, start).max(0), h: add(top, bottom), first: ends.0, last: ends.1 }
 }
 
@@ -829,6 +858,7 @@ pub fn spans(d: &Doc, boxes: &[Box], ifcs: &[Ifc]) -> Vec<Span> {
             continue
         };
         let (ox, oy) = (o.x, o.y);
+        let cw = o.content_width();
         // Elements open: the element, where its box starts on this line, its face and size,
         // its baseline shift, and whether it started on this line.
         let mut open: Vec<(usize, i64, usize, i64, i64, bool)> = Vec::new();
@@ -870,7 +900,7 @@ pub fn spans(d: &Doc, boxes: &[Box], ifcs: &[Ifc]) -> Vec<Span> {
                     shown_start = shown_start.min(f.x);
                 }
                 if f.kind == FragKind::Open {
-                    let ml = or_zero(d, visual_of(d, f.node).margin.left, 0);
+                    let ml = or_zero(d, visual_of(d, f.node).margin.left, cw);
                     open.push((f.node, clamp(f.x.saturating_add(ml)), f.face, f.size, f.shift, true));
                 } else if f.kind == FragKind::Break && d.dom.element(f.node).is_some() {
                     // A <br> gets an empty box where the line ends, as browsers report it.
@@ -884,15 +914,15 @@ pub fn spans(d: &Doc, boxes: &[Box], ifcs: &[Ifc]) -> Vec<Span> {
                     };
                     let x = add(ox, at);
                     if l.height > 0 {
-                        out.push(span(d, f.node, f.face, f.size, base, x, x, (true, true)));
+                        out.push(span(d, f.node, cw, f.face, f.size, base, x, x, (true, true)));
                     }
                 } else if f.kind == FragKind::Close {
                     if let Some((n, start, face, size, shift, first)) = open.pop() {
-                        let mr = or_zero(d, visual_of(d, n).margin.right, 0);
+                        let mr = or_zero(d, visual_of(d, n).margin.right, cw);
                         let right = sub(add(f.x, f.width), mr);
                         let base = clamp(oy.saturating_add(l.baseline).saturating_add(shift));
                         if l.height > 0 {
-                            out.push(span(d, n, face, size, base, add(ox, start), add(ox, right), (first, true)));
+                            out.push(span(d, n, cw, face, size, base, add(ox, start), add(ox, right), (first, true)));
                         } else if first {
                             // An empty element on a line of no height (only empty elements and
                             // collapsed spaces): Chromium's box for it is empty, where the line
@@ -907,7 +937,7 @@ pub fn spans(d: &Doc, boxes: &[Box], ifcs: &[Ifc]) -> Vec<Span> {
                 for &(n, start, face, size, shift, first) in open.as_slice() {
                     let base = clamp(oy.saturating_add(l.baseline).saturating_add(shift));
                     let (x0, x1) = (clamp(ox.saturating_add(start)), clamp(ox.saturating_add(line_end)));
-                    out.push(span(d, n, face, size, base, x0, x1, (first, false)));
+                    out.push(span(d, n, cw, face, size, base, x0, x1, (first, false)));
                 }
             }
         }
@@ -915,13 +945,22 @@ pub fn spans(d: &Doc, boxes: &[Box], ifcs: &[Ifc]) -> Vec<Span> {
     out
 }
 
+/// Whether padding `l` may take room.
+fn pads(l: Len) -> bool {
+    match l {
+        Len::Pct(p, x) => p != 0 || x != 0,
+        Len::Math(_, _) => true,
+        _ => px(l) != 0,
+    }
+}
+
 /// Whether inline element `n` is one Chromium culls, drawing no box of its own: it has no
 /// border, padding, background or shadow, and isn't positioned.
 fn culled(d: &Doc, n: usize) -> bool {
     let v = visual_of(d, n);
     let sides = v.border_top.width == 0 && v.border_right.width == 0 && v.border_bottom.width == 0
-        && v.border_left.width == 0 && px(v.padding.top) == 0 && px(v.padding.right) == 0
-        && px(v.padding.bottom) == 0 && px(v.padding.left) == 0;
+        && v.border_left.width == 0 && !pads(v.padding.top) && !pads(v.padding.right)
+        && !pads(v.padding.bottom) && !pads(v.padding.left);
     sides && v.background >> 24 == 0 && v.decor.gradient.is_none() && v.decor.count == 0
         && v.flow.position == visual::Position::Static
 }
