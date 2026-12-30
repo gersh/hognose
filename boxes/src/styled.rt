@@ -5,12 +5,13 @@
 //! the containers' sizes, which come from layout, which depends on the styles. So the document
 //! is laid out and styled in turn until the sizes stay the same, at most `PASSES` times: a
 //! container's size doesn't depend on what is in it, so each pass settles at least one more
-//! level of containers. The answers to `style()` queries, which are of the elements around too,
-//! are found the same way.
+//! level of containers. Sizes that differ without a rule holding for other elements, or a length
+//! in `cq` units changing, are the same styles, and the layout made with them the last. The
+//! answers to `style()` queries, which are of the elements around too, are found the same way.
 
 use crate::control::Control;
 use crate::{Doc, Layout, Picture, WebFace, container_sizes, layout};
-use css::container::{Container, alike};
+use css::container::{Container, alike, same_units};
 use css::media::Screen;
 use css::rules::Sheets;
 use font::Font;
@@ -57,6 +58,19 @@ fn same(a: &[Container], b: &[Container]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.w == y.w && x.h == y.h && x.name == y.name && x.kind == y.kind && x.styles == y.styles)
 }
 
+/// Whether documents `a` and `b`, the same up to node `from`, have the same stand-ins after it:
+/// of the same elements, in the same order, with the same text.
+fn same_stand_ins(a: &Dom, b: &Dom, from: usize) -> bool {
+    a.len() == b.len() && (from..a.len()).all(|n| {
+        let same = match (a.node(n).map(|x| &x.data), b.node(n).map(|x| &x.data)) {
+            (Some(html::Data::Element(x)), Some(html::Data::Element(y))) => x.name == y.name,
+            (Some(html::Data::Text(x)), Some(html::Data::Text(y))) => x == y,
+            _ => false,
+        };
+        same && a.parent(n) == b.parent(n)
+    })
+}
+
 fn styled(dom: &Dom, root: usize, s: &Setting, sheets: &Sheets, mut styles: Vec<css::cascade::Style>, sizes: &[Container]) -> Styled {
     let made = visual::compute_timed(dom, root, sheets, s.width, s.height, sizes, styles.as_slice(), s.clock);
     let mut computed: Vec<(usize, css::cascade::Display)> = Vec::new();
@@ -71,12 +85,14 @@ fn styled(dom: &Dom, root: usize, s: &Setting, sheets: &Sheets, mut styles: Vec<
     Styled { styles, visuals, grids, layout: None, computed, past: made.past }
 }
 
-/// `styled`, with the first letters its `::first-letter` rules pick out, as elements of `dom`.
-fn lettered(dom: &mut Dom, root: usize, s: &Setting, sheets: &mut Sheets, styles: Vec<css::cascade::Style>, sizes: &[Container]) -> Styled {
+/// `styled`, with the first letters its `::first-letter` rules pick out, as elements of `dom`
+/// (`split`, if there are any).
+fn lettered(dom: &mut Dom, root: usize, s: &Setting, sheets: &mut Sheets, styles: Vec<css::cascade::Style>, sizes: &[Container], split: &mut bool) -> Styled {
     let out = styled(dom, root, s, sheets, styles, sizes);
     if !sheets.letters || !crate::first_letter::place(dom, root, sheets, sizes, &out) {
         return out;
     }
+    *split = true;
     sheets.look(dom, root);
     let again = css::cascade::compute_sized(dom, root, sheets, sizes);
     styled(dom, root, s, sheets, again, sizes)
@@ -96,7 +112,8 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
     css::generated::generate_sized(dom, root, &sheets, &[]);
     sheets.look(dom, root);
     let first = css::cascade::compute_sized(dom, root, &sheets, &[]);
-    let mut out = lettered(dom, root, s, &mut sheets, first, &[]);
+    let mut split = false;
+    let mut out = lettered(dom, root, s, &mut sheets, first, &[], &mut split);
     if sheets.asked.len() == 0 && !visual::has_containers(out.visuals.as_slice()) {
         return out;
     }
@@ -132,15 +149,25 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
             }
             css::asked::answer(dom, root, &sheets, last.as_slice(), names.as_slice(), &mut sizes);
         }
-        if same(sizes.as_slice(), last.as_slice()) || (!measured && alike(&sheets, last.as_slice(), sizes.as_slice())) {
+        if same(sizes.as_slice(), last.as_slice())
+            || ((!measured || same_units(last.as_slice(), sizes.as_slice())) && alike(dom, root, &sheets, last.as_slice(), sizes.as_slice(), false))
+        {
             out.layout = laid;
             break;
         }
+        // The stand-ins stay as they are if the rules that make them do.
+        let kept = !split && alike(dom, root, &sheets, last.as_slice(), sizes.as_slice(), true);
         last = sizes;
-        if let Some(c) = &clean {
-            *dom = c.copy();
-            css::generated::generate_sized(dom, root, &sheets, last.as_slice());
-            sheets.look(dom, root);
+        if let (Some(c), false) = (&clean, kept) {
+            let mut next = c.copy();
+            css::generated::generate_sized(&mut next, root, &sheets, last.as_slice());
+            // The same ones again have the same matches.
+            let again = !split && same_stand_ins(dom, &next, nodes);
+            *dom = next;
+            split = false;
+            if !again {
+                sheets.look(dom, root);
+            }
         }
         let styles = if sheets.queried {
             css::cascade::compute_sized(dom, root, &sheets, last.as_slice())
@@ -153,7 +180,7 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
             }
             styles
         };
-        out = lettered(dom, root, s, &mut sheets, styles, last.as_slice());
+        out = lettered(dom, root, s, &mut sheets, styles, last.as_slice(), &mut split);
     }
     out
 }

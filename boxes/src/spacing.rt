@@ -1,8 +1,10 @@
 //! `letter-spacing`, `word-spacing` and synthesized small capitals: how a word is cut into the
 //! pieces that are measured and drawn apart.
 //!
-//! Chromium adds `letter-spacing` after every character and `word-spacing` to every space and
-//! no-break space. A font without small capitals (all of this browser's) has them synthesized:
+//! Chromium adds `letter-spacing` after every character (with the marks on it) and
+//! `word-spacing` to every space and no-break space. The letters of a cursive script (Arabic,
+//! Syriac, Mongolian, N'Ko...) are joined and get none, nor does what is beside them in a word
+//! (CSS Text 4 §9.2.1). A font without small capitals (all of this browser's) has them synthesized:
 //! each run of lowercase letters is drawn as capitals at 0.7 of the size, in whole pixels.
 
 /// Synthesized small capitals' size for text whose size is `fine` (in 1/65536 pixels), in
@@ -31,11 +33,14 @@ pub fn chunks(word: &[u8], caps: bool, size: i64, small: i64, each: bool) -> Vec
         // A lowercase letter, drawn as a small capital.
         let capital = if caps && i < next { crate::case::upper(&word[i..next]) } else { None };
         let lower = capital.is_some();
-        if current.len() > 0 && (each || lower != lowered) {
+        let on = attached(raster::text::next_char(word, i).0);
+        if current.len() > 0 && !on && (each || lower != lowered) {
             out.push((current, if lowered { small } else { size }));
             current = Vec::new();
         }
-        lowered = lower;
+        if !on {
+            lowered = lower;
+        }
         if let Some(c) = capital {
             current.extend_from_slice(c.as_slice());
         } else if i < next {
@@ -49,23 +54,66 @@ pub fn chunks(word: &[u8], caps: bool, size: i64, small: i64, each: bool) -> Vec
     out
 }
 
+/// Whether `c` is a letter of a cursive script: Arabic, Syriac, N'Ko, Mandaic, Mongolian,
+/// Phags-pa or Hanifi Rohingya.
+fn cursive(c: u32) -> bool {
+    (c >= 0x600 && c < 0x780) || (c >= 0x7c0 && c < 0x800) || (c >= 0x840 && c < 0x900) || (c >= 0x1820 && c < 0x18b0)
+        || (c >= 0xa840 && c < 0xa880) || (c >= 0xfb50 && c < 0xfe00) || (c >= 0xfe70 && c < 0xff00)
+        || (c >= 0x10d00 && c < 0x10d40)
+}
+
+/// Whether `letter-spacing` goes after `c` by itself.
+pub fn takes(c: u32) -> bool {
+    !cursive(c) && !attached(c)
+}
+
+/// Whether bytes `from..to` of `word` get no `letter-spacing`: they are in a cursive script, or
+/// have no letters and are in a word that has some of one.
+pub fn joined(word: &[u8], from: usize, to: usize) -> bool {
+    let (mut script, mut other, mut near) = (false, false, false);
+    let mut i: usize = 0;
+    for _ in 0..word.len() {
+        if i >= word.len() {
+            break;
+        }
+        let (c, next) = raster::text::next_char(word, i);
+        if cursive(c) {
+            near = true;
+            script = script || (i >= from && i < to);
+        } else if i >= from && i < to && ((c >= 0x41 && c < 0x5b) || (c >= 0x61 && c < 0x7b) || c >= 0xc0) {
+            other = other || !(c >= 0x2000 && c < 0x2c00);
+        }
+        i = next.max(i.saturating_add(1));
+    }
+    script || (near && !other)
+}
+
+/// Whether `c` is drawn on the character before it and spaced with it: a combining mark or a
+/// joiner.
+pub fn attached(c: u32) -> bool {
+    c >= 0x300 && (web::idna::bidi_class(c as usize) == 9 || c == 0x200d || c == 0x200c)
+}
+
 /// What `letter-spacing` `letter` and `word-spacing` `word` (in 1/64 pixels) add to `s`, in
-/// the same 1/64 pixels: `letter` for each character, `word` for each no-break space.
+/// the same 1/64 pixels: `letter` for each character but a mark, `word` for each no-break space.
 pub fn extra(s: &[u8], letter: i64, word: i64) -> i64 {
     let letter = letter.max(-(1 << 26)).min(1 << 26);
     let word = word.max(-(1 << 26)).min(1 << 26);
     let mut total: i64 = 0;
-    let mut previous: u8 = 0;
-    for &b in s {
-        // A character starts at each byte but a continuation byte; none that starts with F3 is
-        // drawn (`features`).
-        if b & 0xc0 != 0x80 && b != 0xf3 {
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (c, next) = raster::text::next_char(s, i);
+        // (A ligature's letters aren't drawn themselves: `features`.)
+        if !(c >= raster::text::LETTERS && c < raster::text::LETTERS_END) && !attached(c) {
             total = total.saturating_add(letter);
         }
-        if previous == 0xc2 && b == 0xa0 {
+        if c == 0xa0 {
             total = total.saturating_add(word);
         }
-        previous = b;
+        i = next.max(i.saturating_add(1));
     }
     total.max(-(1 << 50)).min(1 << 50)
 }

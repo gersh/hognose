@@ -7,10 +7,11 @@ use css::parse::{Decl, style_attribute};
 use css::rules::Rule;
 use css::selector::{Tree, parse_list};
 use css::syntax::Tok;
-use css::vars::{Vars, has_var, is_custom, substitute};
+use css::vars::{Custom, Vars, has_var, is_custom, substitute};
 use html::Dom;
 use crate::*;
 use crate::declared::longhands;
+use crate::wins::Wins;
 
 /// The value with the highest rank so far.
 #[derive(Clone, Copy, Drop)]
@@ -19,10 +20,15 @@ pub(crate) struct Win {
     pub(crate) spec: Spec,
 }
 
+/// Whether a value waits for the element to say what it is.
+pub(crate) fn waits(s: Spec) -> bool {
+    matches!(s, Spec::Pending(_) | Spec::Mixed(_) | Spec::Revert | Spec::RevertLayer)
+}
+
 /// The cascade's state: a winner per element and property.
 #[derive(Drop)]
 pub(crate) struct Cascade {
-    pub(crate) wins: Vec<Option<Win>>,
+    pub(crate) wins: Wins,
     /// The track lists and areas the declarations give, which `Spec::Grid` numbers.
     pub(crate) table: Vec<grid::Raw>,
     /// The families the sheets' `@font-face` rules declare, hashed (`css::faces::declared`).
@@ -33,8 +39,8 @@ pub(crate) struct Cascade {
     pub(crate) mixed: Vec<(Spec, Spec, f64)>,
     /// The lengths found by programs, which `Spec::Math` numbers (`Grids::math` in the end).
     pub(crate) math: Vec<css::math::Math>,
-    /// The custom property declarations (name and tokens), in cascade order.
-    pub(crate) customs: Vec<(Vec<u8>, Vec<Tok>)>,
+    /// The custom property declarations in cascade order.
+    pub(crate) customs: Vec<Custom>,
     /// Per element, the custom declarations that apply to it: rank and number in `customs`.
     pub(crate) matched: Vec<Vec<(usize, usize)>>,
     /// Per element, every declaration offered, if the page may roll one back
@@ -92,19 +98,15 @@ impl Cascade {
         if p >= SHAPED && self.shaped.len() < MAX_SHAPED {
             self.shaped.push((e, p.saturating_sub(SHAPED), w));
         }
-        if p >= PROPS || e > 1 << 30 {
+        if p >= PROPS {
             return;
         }
-        let i = e * PROPS + p;
-        if i >= self.wins.len() {
-            return;
-        }
-        let keep = match self.wins[i] {
+        let keep = match self.wins.get(e, p) {
             Some(old) => old.rank > w.rank,
             None => false,
         };
         if !keep {
-            self.wins[i] = Some(w);
+            self.wins.set(e, p, w);
         }
         if let Some(l) = self.log.get_mut(e) {
             l.push((p, w));
@@ -182,24 +184,16 @@ impl Cascade {
 
     /// What element `e`'s own declarations set property `p` to, rolled back.
     pub(crate) fn own(&self, e: usize, p: usize) -> Spec {
-        match e.checked_mul(PROPS).and_then(|i| self.wins.get(i.saturating_add(p))) {
-            Some(Some(w)) => self.rolled(e, p, *w),
-            _ => Spec::Unset,
+        match self.wins.get(e, p) {
+            Some(w) => self.rolled(e, p, w),
+            None => Spec::Unset,
         }
     }
 
     pub(crate) fn get(&self, e: usize, p: usize) -> Spec {
-        if p >= PROPS || e > 1 << 30 {
-            return Spec::Unset;
-        }
-        let i = e * PROPS + p;
-        if i < self.wins.len() {
-            match self.wins[i] {
-                Some(w) => w.spec,
-                None => Spec::Unset,
-            }
-        } else {
-            Spec::Unset
+        match self.wins.get(e, p) {
+            Some(w) => w.spec,
+            None => Spec::Unset,
         }
     }
 }
@@ -262,7 +256,7 @@ pub(crate) fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(u
     for d in decls {
         if is_custom(d.name.as_slice()) {
             customs.push((c.customs.len(), d.important));
-            c.customs.push((d.name.clone(), d.value.clone()));
+            c.customs.push(Custom::new(d.name.as_slice(), d.value.as_slice()));
             continue;
         }
         let word = values::ident(d.value.as_slice());
@@ -380,15 +374,11 @@ impl Cascade {
             None => 1,
         };
         for p in 0..PROPS {
-            if e > 1 << 30 {
-                return relative;
-            }
             if (p == FONT_SIZE) != font {
                 continue;
             }
-            let i = e * PROPS + p;
-            let mut won = match self.wins.get(i) {
-                Some(Some(w)) if matches!(w.spec, Spec::Pending(_) | Spec::Mixed(_) | Spec::Revert | Spec::RevertLayer) => Some(*w),
+            let mut won = match self.wins.get(e, p) {
+                Some(w) if waits(w.spec) => Some(w),
                 _ => continue,
             };
             // A value rolls back to one with a `var()`, whose value may roll back in turn.
@@ -423,9 +413,7 @@ impl Cascade {
                 };
                 won = Some(Win { rank: w.rank, spec });
             }
-            if let Some(slot) = self.wins.get_mut(i) {
-                *slot = won;
-            }
+            self.wins.set(e, p, won.unwrap_or(Win { rank: 0, spec: Spec::Unset }));
         }
         relative
     }
@@ -453,6 +441,15 @@ pub(crate) fn apply_rules(dom: &Dom, t: &Tree, rules: &[Rule], ua: bool, shadow:
 /// Applies one of `apply_rules`' rules.
 fn apply_rule(dom: &Dom, t: &Tree, rule: &Rule, ua: bool, shadow: bool, quirks: bool, sizes: &[container::Container], c: &mut Cascade) {
     if rule.selectors.len() == 0 {
+        return;
+    }
+    if rule.idle() {
+        // Its custom properties are declared all the same (`registered::used`).
+        for d in rule.decls.as_slice() {
+            if is_custom(d.name.as_slice()) {
+                c.customs.push(Custom::new(d.name.as_slice(), d.value.as_slice()));
+            }
+        }
         return;
     }
     let (sets, customs) = settings(rule.decls.as_slice(), quirks, c);

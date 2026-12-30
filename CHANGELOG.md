@@ -16,23 +16,51 @@ new; the README has what is verified and how it is tested.
   `hidden` there keeps the page from being scrolled. A page's height is that of what can be seen:
   what a clip cuts away adds nothing, whatever is between it and the clip.
 - **Clips and stacking.** An absolutely positioned box is cut by its containing blocks' clips
-  only, not those of the boxes in between. A box with a negative `z-index` is drawn over
-  its stacking context's background and under its content, not over the content.
+  only, not those of the boxes in between.
 - **`SameSite` in frames.** A request from a page in a frame is same-site only if every page the
   frame is in is of its site too; a frame's own address likewise. Such a request took `Strict`
   and `Lax` cookies when only the page that made it was same-site.
-- **Smaller layout fixes.** `auto` margins of a box too wide for its room are 0; `z-index: auto`
-  written out makes no stacking context; `font: 0 …` has a size of 0 and not a weight; an
-  absolutely positioned block at the start of a line is at the line's top, not below it; a box
-  that `min-height` makes taller keeps its last child's bottom margin inside; a float with no
-  width stays beside one that is wider than their block, and none goes above an earlier one
-  that reaches out of a short box; one with no width takes no room from lines, and
-  blocks nested more than three deep keep clear of floats too. A visible
-  shape in a hidden `<svg>` is drawn.
+- **Smaller layout fixes.** `auto` margins of a box too wide for its room are 0; `font: 0 …` has a
+  size of 0 and not a weight; a box that `min-height` makes taller keeps its last child's bottom
+  margin inside; a float with no width stays beside one that is wider than their block, and none
+  goes above an earlier one that reaches out of a short box; one with no width takes no room from
+  lines, and blocks nested more than three deep keep clear of floats too. A visible shape in a
+  hidden `<svg>` is drawn.
 - **Icons' colors.** `currentColor` in what a `<use>` draws is the color where the `<use>` is, so
   icon sprites have the text's color and are no longer black; it is inherited as the word, and the
-  `color` attribute of SVG elements counts. A registered length's initial value of 0 is `0px`,
-  which Tailwind's ring shadows add in `calc()`.
+  `color` attribute of SVG elements counts.
+- **The top sites that still failed pass.** shopify.com, files.wordpress.com, slideshare.net and
+  uol.com.br. For them and the others: WebP pictures (a new crate, lossy and lossless, with alpha);
+  numeric font weights with `bolder` and `lighter`, faces chosen by the spec's order; `@property`'s
+  syntaxes checked and its lengths computed, in keyframes too (a 0 is `0px`, which Tailwind's ring
+  shadows add in `calc()`); grid items with an `aspect-ratio` stretched or not as the spec says; no
+  `letter-spacing` in cursive scripts or before marks; right-to-left labels in menus; a broken
+  image's `title`; `padding-inline-start` in the browser's own sheet, so lists follow the CSS
+  `direction`.
+- **Baselines.** `align-items: baseline` across a grid's rows, and `last baseline` in grids and
+  flex containers.
+- **Quirks mode.** Percentage heights in boxes of an automatic height, the browser's margins
+  dropped at the top of the body and in table cells, tables' own text style. A `srcdoc`
+  document never has quirks.
+- **Negative `z-index`.** Boxes with one are drawn over their stacking context's own background
+  (for the page, the root element's) and under everything else in it, as the spec has it; they were
+  drawn over the text.
+- **Rows with negative margins beside floats** go below a float that fills the line.
+  `<b>` and `<strong>` are `bolder` than what is around them, not always bold.
+- **`z-index: auto`** said outright makes no stacking context (it did, as 0). In a block with no
+  width, lines stay beside its floats, as in Chromium.
+- **List markers.** Strings, inside and outside, and `decimal-leading-zero`; a line may break
+  after or in a marker inside its item.
+- **Blocks positioned absolutely among text**, without `top`, are on the line they are in if
+  nothing is before them there (they were on the next), where it was before floats moved it down.
+- **Text drawn by Skia's edges.** Glyphs' curves are cut where Chromium cuts them, so that text
+  is within a few levels of its on nearly every pixel.
+- **Faster layout.** Custom properties are shared and hashed, cascade winners kept sparsely,
+  selectors looked up by attribute, the document's tree and its rules' matches found once a
+  styling pass, and groups' canvases kept only where they draw. A page with containers is styled
+  again only if that changes a rule or a length, its pseudo-elements made again only if their
+  rules say otherwise, and SVG shapes are rasterized only where they are seen. The slowest of the
+  top sites, cnn.com and files.wordpress.com, are laid out and painted in about half the time.
 - **Fixes where features meet.** Multi-column boxes and buttons have their columns' baselines
   and room for the first box's margin; percentages in cloned decorations and in inline boxes in
   columns are of the right width; SVG lengths in font units are zoomed once; an absolutely

@@ -56,6 +56,9 @@ pub enum Item {
     /// A gradient through a coverage mask, as `Mask` places it: an SVG shape's fill or stroke
     /// whose paint is a gradient.
     Shaded { x: i64, y: i64, w: usize, h: usize, cov: Vec<u8>, shade: raster::shade::Shading },
+    /// An SVG shape's fill or stroke in the box `(x, y, w, h)`, its mask not made yet; `aside`
+    /// is how far it was moved left.
+    Form { x: i64, y: i64, w: i64, h: i64, aside: i64, form: std::sync::Arc<crate::svg_form::Form> },
     /// Picture `node` drawn as tiles `w × h`, one at `(x, y)`, repeated across and down as
     /// `repeat` says, inside `area`: a background image; or, with a `tint`, that color drawn
     /// through the picture's alpha: a mask image over a background color.
@@ -717,10 +720,16 @@ fn in_positioned(d: &Doc, b: &Box) -> bool {
 /// Box `b`'s `z-index`: that of the stacking context the inline element it is in makes, if it
 /// does, or its own.
 pub fn level_of(d: &Doc, b: &Box) -> i64 {
-    match b.layer {
-        Some(n) if !visual_of(d, n).flow.z_auto => visual_of(d, n).flow.z,
-        _ => visual_of(d, b.node).flow.z,
-    }
+    // (Read in place: this orders every box of a page, and a `Visual` is large.)
+    let z = |n: usize| match d.visuals.get(n) {
+        Some(v) if !v.flow.z_auto => Some(v.flow.z),
+        _ => None,
+    };
+    let around = match b.layer {
+        Some(n) => z(n),
+        None => None,
+    };
+    around.unwrap_or(z(b.node).unwrap_or(0))
 }
 
 /// Whether nothing in box `b` is drawn: it, or the inline element it is in, has `opacity: 0`.
@@ -738,8 +747,10 @@ fn placed(d: &Doc, b: &Box) -> bool {
     if b.kind == Kind::Root || b.kind == Kind::Anonymous {
         return false;
     }
-    let f = visual_of(d, b.node).flow;
-    f.position != visual::Position::Static || (b.item && !f.z_auto)
+    match d.visuals.get(b.node) {
+        Some(v) => v.flow.position != visual::Position::Static || (b.item && !v.flow.z_auto),
+        None => false,
+    }
 }
 
 /// Whether an element with `v` makes a stacking context for its transform, or one its children
@@ -952,8 +963,9 @@ fn media_controls(d: &Doc, b: &crate::Box, out: &mut Vec<Item>) {
 }
 
 /// The items of box `start` and the boxes in it, in tree order; with `deferring`, the
-/// positioned boxes in it are left out and added to `defer`, to be drawn after.
-fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, adv: &mut Advances, defer: &mut Vec<usize>, deferring: bool, floats: &mut Vec<Later>, later: &mut Vec<Later>, base: &[usize]) {
+/// positioned boxes in it are left out and added to `defer`, to be drawn after; without the own
+/// items of box `drawn`, drawn already (but what is in it inside its clip).
+fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, adv: &mut Advances, defer: &mut Vec<usize>, deferring: bool, floats: &mut Vec<Later>, later: &mut Vec<Later>, base: &[usize], drawn: Option<usize>) {
     // Boxes to visit, and (as `true`) where a box's clip ends.
     let mut stack: Vec<(usize, bool)> = Vec::new();
     // The boxes whose clips are open (`base` around `start`).
@@ -995,7 +1007,18 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
             continue;
         }
         // Its inline content is drawn after the floats, inside the same clips.
-        if own_items(d, l, out, i, root, adv, false) {
+        let opened = if drawn == Some(i) {
+            // (Its clip is all its own items leave open.)
+            let mut again: Vec<Item> = Vec::new();
+            let opened = own_items(d, l, &mut again, i, root, adv, false);
+            if opened {
+                crate::stack::reopen(out, again);
+            }
+            opened
+        } else {
+            own_items(d, l, out, i, root, adv, false)
+        };
+        if opened {
             stack.push((i, true));
             clips.push(i);
         }
@@ -1013,11 +1036,11 @@ fn subtree(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
 /// `subtree`, then the floats in it in tree order, each with what is in it and then the floats
 /// in it, then the inline content of the boxes in flow (CSS 2.1 §E.2: floats in step 5, inline
 /// content in step 7, so text is drawn over a float that covers it). A float is drawn whole:
-/// its boxes, its floats, then its own inline content.
-fn floated(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, adv: &mut Advances, defer: &mut Vec<usize>) {
+/// its boxes, its floats, then its own inline content. (`drawn` as for `subtree`.)
+fn floated(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, adv: &mut Advances, defer: &mut Vec<usize>, drawn: Option<usize>) {
     let mut first: Vec<Later> = Vec::new();
     let mut texts: Vec<Later> = Vec::new();
-    subtree(d, l, out, start, root, adv, defer, true, &mut first, &mut texts, &[]);
+    subtree(d, l, out, start, root, adv, defer, true, &mut first, &mut texts, &[], drawn);
     // The inline content set aside, a group for each box drawn; and what is left to draw, the
     // next last: a float (with the clips open around it), or a group of inline content (by its
     // number, and how much of it is drawn).
@@ -1056,7 +1079,7 @@ fn floated(d: &Doc, l: &Layout, out: &mut Vec<Item>, start: usize, root: usize, 
         }
         let mut inner: Vec<Later> = Vec::new();
         let mut own: Vec<Later> = Vec::new();
-        subtree(d, l, out, f.i, root, adv, defer, true, &mut inner, &mut own, f.clips.as_slice());
+        subtree(d, l, out, f.i, root, adv, defer, true, &mut inner, &mut own, f.clips.as_slice(), None);
         for _ in 0..opened {
             out.push(Item::Unclip);
         }
@@ -1163,67 +1186,15 @@ fn members(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
     all
 }
 
-/// The `z-index` box `i` is drawn at, or that of what was lifted out if `i` is its number.
-fn level(d: &Doc, l: &Layout, i: usize) -> i64 {
-    match get(l.boxes.as_slice(), i) {
-        Some(b) => level_of(d, b),
-        None => match crate::lifted::entry(l, i) {
-            Some(e) => crate::lifted::level(d, e.node),
-            None => 0,
-        },
+/// The box whose background and borders are drawn first in the stacking context of box `i`, under
+/// the boxes of a negative `z-index` in it (CSS 2.1 §E.2, steps 1 and 2): itself, or for the page
+/// the root element's.
+fn bottom(d: &Doc, l: &Layout, i: usize, root: usize) -> usize {
+    if i != 0 {
+        return i;
     }
-}
-
-/// How many of the items of box `i`, a stacking context, are drawn before the boxes in it with a
-/// negative `z-index`: its background and borders (CSS 2.1 §E.2, steps 1 to 3). For the page, the
-/// root element's.
-fn behind(d: &Doc, l: &Layout, i: usize, root: usize, adv: &mut Advances) -> usize {
-    let mut at = i;
-    if i == 0 {
-        for &c in get(l.boxes.as_slice(), 0).map(|b| b.children.as_slice()).unwrap_or(&[]) {
-            if get(l.boxes.as_slice(), c).is_some_and(|b| b.node == root && !positioned(d, b) && !grouped(d, b)) {
-                at = c;
-            }
-        }
-    }
-    let mut own: Vec<Item> = Vec::new();
-    own_items(d, l, &mut own, at, root, adv, false);
-    // Up to the clip it leaves open.
-    let mut open: Vec<usize> = Vec::new();
-    for (k, item) in own.iter().enumerate() {
-        match item {
-            Item::Clip { .. } => open.push(k),
-            Item::Unclip => {
-                open.pop();
-            }
-            _ => {}
-        }
-    }
-    open.first().copied().unwrap_or(own.len())
-}
-
-/// The positioned boxes `defer` in the order they are drawn: by `z-index`, and in tree order
-/// among equals.
-fn stacked(d: &Doc, l: &Layout, defer: &[usize]) -> Vec<usize> {
-    let z = |i: usize| level(d, l, i);
-    let mut order: Vec<usize> = Vec::new();
-    for &i in defer {
-        let zi = z(i);
-        let mut next: Vec<usize> = Vec::new();
-        let mut done = false;
-        for &j in order.as_slice() {
-            if !done && z(j) > zi {
-                next.push(i);
-                done = true;
-            }
-            next.push(j);
-        }
-        if !done {
-            next.push(i);
-        }
-        order = next;
-    }
-    order
+    let children = get(l.boxes.as_slice(), 0).map(|b| b.children.as_slice()).unwrap_or(&[]);
+    children.iter().copied().find(|&c| get(l.boxes.as_slice(), c).is_some_and(|b| b.node == root && b.float == visual::Float::None && !positioned(d, b) && !grouped(d, b))).unwrap_or(0)
 }
 
 /// Work left in drawing the boxes: a positioned box with what is in it, or the end of a clip
@@ -1231,26 +1202,17 @@ fn stacked(d: &Doc, l: &Layout, defer: &[usize]) -> Vec<usize> {
 #[derive(Clone, Copy, Drop)]
 enum Layer {
     Box(usize),
+    /// What is in a stacking context, once the boxes of a negative `z-index` in it are drawn.
+    Rest(usize),
     Unclip,
     Unfade,
     Unturn,
-    /// What a stacking context draws after the boxes behind its content, by its number in a list.
-    Rest(usize),
-}
-
-/// Adds `boxes` to the work left, so that the first is taken first.
-fn next_last(work: &mut Vec<Layer>, boxes: &[usize]) {
-    for k in 0..boxes.len() {
-        if let Some(&j) = boxes.get(boxes.len() - 1 - k) {
-            work.push(Layer::Box(j));
-        }
-    }
 }
 
 /// The display list: each box's background and borders, then its content, in tree order. A
 /// positioned box, or one with partial opacity, is drawn after the boxes in flow around it,
 /// with the boxes in it, among the other positioned boxes of its stacking context by
-/// `z-index`; one with partial opacity as a group. A positioned box with `z-index: auto` makes
+/// `z-index` (one with a negative `z-index`, before them); one with partial opacity as a group. A positioned box with `z-index: auto` makes
 /// no stacking context: the positioned boxes in it are among those of the one around it.
 pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
@@ -1274,7 +1236,6 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
     }
     let mut adv = Advances::new();
     let mut work: Vec<Layer> = Vec::new();
-    let mut rests: Vec<Vec<Item>> = Vec::new();
     work.push(Layer::Box(0));
     let mut budget = l.boxes.len().saturating_add(l.lifted.len()).saturating_mul(4).saturating_add(4);
     while budget > 0 {
@@ -1295,10 +1256,8 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
                 out.push(Item::Unturn);
                 continue;
             }
-            Layer::Rest(k) => {
-                if let Some(items) = rests.get(k) {
-                    out.extend_from_slice(items.as_slice());
-                }
+            Layer::Rest(i) => {
+                floated(d, l, &mut out, i, root, &mut adv, &mut Vec::new(), Some(bottom(d, l, i, root)));
                 continue;
             }
             Layer::Box(i) => i,
@@ -1327,27 +1286,25 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
                 work.push(Layer::Unturn);
             }
         }
-        let mut defer: Vec<usize> = Vec::new();
-        let mut items: Vec<Item> = Vec::new();
-        floated(d, l, &mut items, i, root, &mut adv, &mut defer);
         if i != 0 && flat(d, l, i) {
             // Its positioned boxes are drawn in the stacking context around it.
-            out.extend(items);
+            floated(d, l, &mut out, i, root, &mut adv, &mut Vec::new(), None);
             continue;
         }
-        let order = stacked(d, l, members(d, l, i).as_slice());
-        // Those with a negative `z-index` go between its background and its content.
-        let low = order.iter().position(|&j| level(d, l, j) >= 0).unwrap_or(order.len());
-        next_last(&mut work, order.get(low..).unwrap_or(&[]));
-        if low == 0 {
-            out.extend(items);
+        let order = crate::stack::stacked(d, l, members(d, l, i).as_slice());
+        work.extend(order.iter().rev().filter(|o| o.0 >= 0).map(|o| Layer::Box(o.2)));
+        if !order.iter().any(|o| o.0 < 0) {
+            floated(d, l, &mut out, i, root, &mut adv, &mut Vec::new(), None);
             continue;
         }
-        let first = behind(d, l, i, root, &mut adv).min(items.len());
-        work.push(Layer::Rest(rests.len()));
-        rests.push(items.get(first..).unwrap_or(&[]).to_vec());
-        out.extend_from_slice(items.get(..first).unwrap_or(&[]));
-        next_last(&mut work, order.get(..low).unwrap_or(&[]));
+        // Those of a negative `z-index` over its own background and borders, under all else in it
+        // (CSS 2.1 §E.2, steps 2 and 3).
+        let own = bottom(d, l, i, root);
+        if !get(l.boxes.as_slice(), own).is_some_and(|b| faded(d, b)) && own_items(d, l, &mut out, own, root, &mut adv, false) {
+            out.push(Item::Unclip);
+        }
+        work.push(Layer::Rest(i));
+        work.extend(order.iter().rev().filter(|o| o.0 < 0).map(|o| Layer::Box(o.2)));
     }
     out
 }
