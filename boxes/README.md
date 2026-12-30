@@ -472,6 +472,10 @@ control with the keyboard.
   children are the container's items, however deep the `contents` elements nest
   (`flex-contents-items.html`), and a percentage height inside it is of its nearest ancestor
   with a box (`contents-pct-height.html`).
+- An inline element around a block is laid out as a block with no size of its own: `width`,
+  `height`, their limits, `aspect-ratio` and size containment don't apply to it, and a
+  percentage height in it, or in an anonymous box, is of its containing block's
+  (`around-block.html`). Not yet: where that height comes from stretching or a grid area.
 - An absolutely positioned box with `height: auto` and both `top` and `bottom` has the height
   between them while it is laid out, when its containing block's height is known by then, so
   percentage heights inside it resolve; and a replaced box's percentage `max-height` limits it

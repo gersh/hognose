@@ -1,0 +1,939 @@
+//! Declarations as longhands: the properties a declaration's name stands for, and its value as
+//! each one's, the shorthands (`margin`, `border`, `font`, `background` and the rest) taken apart.
+
+use css::parse::lower;
+use css::syntax::Tok;
+use crate::*;
+
+/// The value of a non-negative length or percentage.
+pub(crate) fn non_negative(s: Spec) -> Option<Spec> {
+    match s {
+        Spec::Length(v, u) => {
+            if v >= 0 { Some(Spec::Length(v, u)) } else { None }
+        }
+        Spec::Percent(v) => {
+            if v >= 0 { Some(Spec::Percent(v)) } else { None }
+        }
+        // A `calc()` is clamped when it is used, not refused.
+        Spec::Calc(c, _) => Some(Spec::Calc(c, true)),
+        Spec::Math(k, _, zero) => Some(Spec::Math(k, true, zero)),
+        _ => None,
+    }
+}
+
+fn font_keyword(w: &[u8]) -> Option<Spec> {
+    let px = match w {
+        b"xx-small" => 9 * MICRO,
+        b"x-small" => 10 * MICRO,
+        b"small" => 13 * MICRO,
+        b"medium" => 16 * MICRO,
+        b"large" => 18 * MICRO,
+        b"x-large" => 24 * MICRO,
+        b"xx-large" => 32 * MICRO,
+        b"xxx-large" => 48 * MICRO,
+        b"larger" => return Some(Spec::Larger),
+        b"smaller" => return Some(Spec::Smaller),
+        _ => return None,
+    };
+    // A keyword size: its ratio to medium, as a number.
+    Some(Spec::Number(px / 16))
+}
+
+/// Property `p`'s value, from one component.
+pub const MIN_CONTENT: u8 = 1;
+pub const MAX_CONTENT: u8 = 2;
+pub const FIT_CONTENT: u8 = 3;
+
+/// The intrinsic sizing keywords `width` takes (CSS Sizing 3 §3.2), with their prefixed forms.
+fn fit_keyword(w: &[u8]) -> u8 {
+    match w {
+        b"min-content" | b"-webkit-min-content" | b"-moz-min-content" => MIN_CONTENT,
+        b"max-content" | b"-webkit-max-content" | b"-moz-max-content" => MAX_CONTENT,
+        b"fit-content" | b"-webkit-fit-content" | b"-moz-fit-content" => FIT_CONTENT,
+        _ => 0,
+    }
+}
+
+/// The computed `grid-auto-flow` (not inherited): whether items go column by column, and
+/// densely; `parent` is the parent's.
+pub(crate) fn auto_flow(from: From, s: Spec, parent: (bool, bool)) -> (bool, bool) {
+    match (from, s) {
+        (From::Own, Spec::Key(k)) => (k & 1 == 1, k & 2 == 2),
+        (From::Parent, _) => parent,
+        _ => (false, false),
+    }
+}
+
+
+fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
+    if v.len() == 0 {
+        return None;
+    }
+    let word = ident(v);
+    let w = match &word {
+        Some(x) => x.as_slice(),
+        None => b"",
+    };
+    if p == BORDER_COLLAPSE {
+        return match w {
+            b"separate" => Some(Spec::Key(0)),
+            b"collapse" => Some(Spec::Key(1)),
+            _ => None,
+        };
+    }
+    if p == TEXT_INDENT {
+        return length_in(v, quirks);
+    }
+    if p == LETTER_SPACING || p == WORD_SPACING {
+        if w == b"normal" {
+            return Some(Spec::Length(0, Unit::Px));
+        }
+        return match length_in(v, quirks)? {
+            Spec::Length(x, u) => Some(Spec::Length(x, u)),
+            // A percentage of the font size (CSS Text 4 §8.1, §8.2).
+            Spec::Percent(x) => Some(Spec::Percent(x)),
+            _ => None,
+        };
+    }
+    if p == LINE_CLAMP {
+        // `none`, or a positive integer.
+        if w == b"none" {
+            return Some(Spec::Number(0));
+        }
+        if let [Tok::Number(n)] = v {
+            let x = number(n.as_slice())?;
+            if x % MICRO == 0 && x > 0 {
+                return Some(Spec::Number((x / MICRO).min(1 << 20)));
+            }
+        }
+        return None;
+    }
+    if p == ALIGN_CONTENT {
+        return place::align_content(v);
+    }
+    if p >= LEGACY_BOX {
+        return legacy_box::longhand(p - LEGACY_BOX, w, v);
+    }
+    if p == BOX_ORIENT {
+        return match w {
+            b"horizontal" | b"inline-axis" => Some(Spec::Key(0)),
+            b"vertical" | b"block-axis" => Some(Spec::Key(1)),
+            _ => None,
+        };
+    }
+    if p == ORDER {
+        // An integer.
+        if let [Tok::Number(n)] = v {
+            let x = number(n.as_slice())?;
+            if x % MICRO == 0 {
+                return Some(Spec::Number(x / MICRO));
+            }
+        }
+        return None;
+    }
+    if p == STROKE_WIDTH {
+        // A number is in user units, as a length in pixels is.
+        if let [Tok::Number(n)] = v {
+            return Some(Spec::Length(number(n.as_slice())?.max(0), Unit::Px));
+        }
+        return match length_in(v, quirks)? {
+            Spec::Length(x, Unit::Px) => Some(Spec::Length(x.max(0), Unit::Px)),
+            _ => None,
+        };
+    }
+    if p == STOP_COLOR {
+        return color(v);
+    }
+    if p == GRID_FLOW {
+        return grid_template::auto_flow(v);
+    }
+    if p == SCROLLBAR_GUTTER {
+        return match w {
+            b"auto" => Some(Spec::Key(0)),
+            b"stable" => Some(Spec::Key(1)),
+            _ => match v {
+                [Tok::Ident(a), Tok::Whitespace, Tok::Ident(b)] | [Tok::Ident(a), Tok::Ident(b)] => {
+                    let (a, b) = (lower(a.as_slice()), lower(b.as_slice()));
+                    let (a, b) = (a.as_slice(), b.as_slice());
+                    if (a == b"stable" && b == b"both-edges") || (a == b"both-edges" && b == b"stable") { Some(Spec::Key(2)) } else { None }
+                }
+                _ => None,
+            },
+        };
+    }
+    if p == SCROLLBAR_WIDTH {
+        return match w {
+            b"auto" => Some(Spec::Key(0)),
+            b"thin" => Some(Spec::Key(1)),
+            b"none" => Some(Spec::Key(2)),
+            _ => None,
+        };
+    }
+    if p == ZOOM {
+        return zoom::parse(v);
+    }
+    if p == WILL_CHANGE {
+        return contain::will(v);
+    }
+    if p == ACCENT {
+        return if w == b"auto" { Some(Spec::Auto) } else { values::color(v) };
+    }
+    if p == SCROLLBAR_COLOR {
+        return scrollbar::colored(v);
+    }
+    if p == BAR_WIDTH || p == BAR_MIN {
+        return if w == b"auto" { Some(Spec::Auto) } else { non_negative(length_in(v, false)?) };
+    }
+    if p == BAR_MAX {
+        return if w == b"none" { Some(Spec::NoneValue) } else { non_negative(length_in(v, false)?) };
+    }
+    if p == BAR_SHOWN || p == BAR_RULED {
+        return Some(Spec::Key(if w == b"none" { 0 } else { 1 }));
+    }
+    if p == FILTERED || p == BACK_FILTER {
+        return contain::filters(v);
+    }
+    if p == CONTAIN {
+        return contain::parse(v);
+    }
+    if p == CONTENT_VISIBILITY {
+        return contain::visibility(w);
+    }
+    if p == INTRINSIC_W || p == INTRINSIC_H {
+        return contain::size(v);
+    }
+    if p == OVERFLOW_Y {
+        return flow::overflow_word(w).map(|k| Spec::Key(k));
+    }
+    if p == APPEARANCE {
+        return match w {
+            b"none" => Some(Spec::Key(1)),
+            b"" => None,
+            _ => Some(Spec::Key(0)),
+        };
+    }
+    if p == SKIP_INK {
+        return match w {
+            b"none" => Some(Spec::Key(0)),
+            b"auto" | b"all" => Some(Spec::Key(1)),
+            _ => None,
+        };
+    }
+    if p == TEXT_ANCHOR {
+        return match w {
+            b"start" => Some(Spec::Key(0)),
+            b"middle" => Some(Spec::Key(1)),
+            b"end" => Some(Spec::Key(2)),
+            _ => None,
+        };
+    }
+    if p == FILL_RULE || p == CLIP_RULE {
+        return match w {
+            b"nonzero" => Some(Spec::Key(0)),
+            b"evenodd" => Some(Spec::Key(1)),
+            _ => None,
+        };
+    }
+    if p == FILL || p == STROKE {
+        if w == b"none" {
+            return Some(Spec::Key(0));
+        }
+        let c = color(v);
+        if c.is_none() {
+            if let Some(Tok::Url(_)) | Some(Tok::Function(_)) = v.first() {
+                return Some(Spec::Key(0));
+            }
+        }
+        return c;
+    }
+    if p == OVERFLOW_WRAP {
+        return match w {
+            b"normal" => Some(Spec::Key(0)),
+            b"break-word" => Some(Spec::Key(1)),
+            b"anywhere" => Some(Spec::Key(2)),
+            _ => None,
+        };
+    }
+    if p == WORD_BREAK {
+        return match w {
+            b"normal" | b"keep-all" | b"auto-phrase" => Some(Spec::Key(0)),
+            b"break-word" => Some(Spec::Key(2)),
+            b"break-all" => Some(Spec::Key(3)),
+            _ => None,
+        };
+    }
+    if p == SMALL_CAPS {
+        return match w {
+            b"normal" => Some(Spec::Key(0)),
+            b"small-caps" => Some(Spec::Key(1)),
+            _ => None,
+        };
+    }
+    if p == CAPTION_SIDE {
+        return match w {
+            b"top" | b"block-start" => Some(Spec::Key(0)),
+            b"bottom" | b"block-end" => Some(Spec::Key(1)),
+            _ => None,
+        };
+    }
+    if p >= FLOW {
+        return flow::longhand(p - FLOW, v, quirks);
+    }
+    let one = if v.len() == 1 { Some(&v[0]) } else { None };
+    if p == COLOR || p == BACKGROUND || (p >= BORDER_COLOR && p < BORDER_COLOR + 4) {
+        return color(v);
+    }
+    if p == FONT_SIZE {
+        if let Some(k) = font_keyword(w) {
+            return Some(k);
+        }
+        return non_negative(length_in(v, quirks)?);
+    }
+    if p == FONT_FAMILY {
+        return family(v);
+    }
+    if p == LINE_HEIGHT {
+        if w == b"normal" {
+            return Some(Spec::Normal);
+        }
+        if let Some(Tok::Number(n)) = one {
+            let x = number(n.as_slice())?;
+            return if x >= 0 { Some(Spec::Number(x)) } else { None };
+        }
+        // A math function of numbers, as Tailwind writes `calc(1.25 / .875)`.
+        if let Some(c) = css::calc::whole(v) {
+            if !c.length {
+                return if c.num >= 0 { Some(Spec::Number(c.num)) } else { None };
+            }
+        }
+        return non_negative(length_in(v, false)?);
+    }
+    if p >= MARGIN && p < MARGIN + 4 {
+        if w == b"auto" {
+            return Some(Spec::Auto);
+        }
+        return length_in(v, quirks);
+    }
+    if p >= PADDING && p < PADDING + 4 {
+        return non_negative(length_in(v, quirks)?);
+    }
+    if p >= BORDER_WIDTH && p < BORDER_WIDTH + 4 {
+        return border_width(v, quirks);
+    }
+    if p >= BORDER_STYLE && p < BORDER_STYLE + 4 {
+        return Some(Spec::Border(border_style(w)?));
+    }
+    if p == WIDTH || p == HEIGHT || p == MIN_WIDTH || p == MIN_HEIGHT {
+        if w == b"auto" {
+            return Some(Spec::Auto);
+        }
+        if p == WIDTH || p == HEIGHT {
+            let k = fit_keyword(w);
+            if k > 0 {
+                return Some(Spec::Key(k));
+            }
+        }
+        return non_negative(length_in(v, quirks)?);
+    }
+    if p == MAX_WIDTH || p == MAX_HEIGHT {
+        if w == b"none" {
+            return Some(Spec::NoneValue);
+        }
+        return non_negative(length_in(v, quirks)?);
+    }
+    if p == BOX_SIZING {
+        return match w {
+            b"border-box" => Some(Spec::BorderBox(true)),
+            b"content-box" => Some(Spec::BorderBox(false)),
+            _ => None,
+        };
+    }
+    if p == SPACING {
+        return non_negative(length_in(v, quirks)?);
+    }
+
+    if p == VERTICAL_ALIGN {
+        if let Some(a) = valign(w) {
+            return Some(Spec::VAlign(a));
+        }
+        return match length_in(v, quirks)? {
+            Spec::Length(x, u) => Some(Spec::Length(x, u)),
+            Spec::Percent(x) => Some(Spec::Percent(x)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// The four sides from one to four components, in the order top, right, bottom, left.
+fn four(base: usize, v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
+    let c = components(v);
+    let base = base.min(PROPS);
+    // Which component each side takes.
+    let pick: [usize; 4] = match c.len() {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 1],
+        3 => [0, 1, 2, 1],
+        4 => [0, 1, 2, 3],
+        _ => return,
+    };
+    let mut got: Vec<(usize, Spec)> = Vec::new();
+    let mut k: usize = 0;
+    for &i in pick.as_slice() {
+        if i >= c.len() {
+            return;
+        }
+        match longhand(base + k.min(3), c[i].as_slice(), quirks) {
+            Some(s) => got.push((base + k.min(3), s)),
+            None => return,
+        }
+        k = k.saturating_add(1);
+    }
+    out.extend_from_slice(got.as_slice());
+}
+
+/// A `border` side shorthand: a width, a style and a color in any order, each at most once;
+/// the ones left out are reset.
+fn border_side(sides: &[usize], v: &[Tok], quirks: bool, out: &mut Vec<(usize, Spec)>) {
+    let mut width: Option<Spec> = None;
+    let mut style: Option<Spec> = None;
+    let mut col: Option<Spec> = None;
+    for c in components(v).as_slice() {
+        let c = c.as_slice();
+        if width.is_none() {
+            if let Some(s) = border_width(c, quirks) {
+                width = Some(s);
+                continue;
+            }
+        }
+        if style.is_none() {
+            if let Some(w) = ident(c) {
+                if let Some(b) = border_style(w.as_slice()) {
+                    style = Some(Spec::Border(b));
+                    continue;
+                }
+            }
+        }
+        if col.is_none() {
+            if let Some(s) = color(c) {
+                col = Some(s);
+                continue;
+            }
+        }
+        return;
+    }
+    for &k in sides {
+        let k = k.min(3);
+        out.push((BORDER_WIDTH + k, width.unwrap_or(Spec::Length(3 * MICRO, Unit::Px))));
+        out.push((BORDER_STYLE + k, style.unwrap_or(Spec::Border(BorderStyle::None))));
+        out.push((BORDER_COLOR + k, col.unwrap_or(Spec::CurrentColor)));
+    }
+}
+
+/// Whether a component of `font` before the size is one this browser skips: a style, a
+/// variant or a weight.
+fn font_prefix(c: &[Tok]) -> bool {
+    match ident(c) {
+        Some(x) => {
+            let x = x.as_slice();
+            x == b"normal" || x == b"italic" || x == b"oblique" || x == b"bold" || x == b"bolder"
+                || x == b"lighter" || x == b"small-caps"
+        }
+        None => match c {
+            [Tok::Number(_)] => true,
+            _ => false,
+        },
+    }
+}
+
+/// The tokens of `c` before and after its first `/`, and whether it has one.
+fn split_slash(c: &[Tok]) -> (Vec<Tok>, Vec<Tok>, bool) {
+    let mut before: Vec<Tok> = Vec::new();
+    let mut after: Vec<Tok> = Vec::new();
+    let mut seen = false;
+    for t in c {
+        if !seen {
+            if let Tok::Delim(b'/') = t {
+                seen = true;
+                continue;
+            }
+            before.push(t.clone());
+        } else {
+            after.push(t.clone());
+        }
+    }
+    (before, after, seen)
+}
+
+/// The `font` shorthand: styles and weights, a size, an optional `/ line-height`, then the
+/// families.
+fn font(v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, out: &mut Vec<(usize, Spec)>) {
+    // 0: before the size; 1: after a `/`, at the line height; 2: at the families; 3: after the
+    // size, where a `/` may come.
+    let mut state: u32 = 0;
+    let mut size: Option<Spec> = None;
+    let mut line = Spec::Normal;
+    let mut rest: Vec<Tok> = Vec::new();
+    let mut caps = false;
+    for comp in components(v).as_slice() {
+        let comp = comp.as_slice();
+        if state == 0 && font_prefix(comp) {
+            if let Some(x) = ident(comp) {
+                caps = caps || x.as_slice() == b"small-caps";
+            }
+            continue;
+        }
+        if state == 2 {
+            rest.extend_from_slice(comp);
+            rest.push(Tok::Whitespace);
+            continue;
+        }
+        if state == 1 {
+            match longhand(LINE_HEIGHT, comp, quirks) {
+                Some(s) => line = s,
+                None => return,
+            }
+            state = 2;
+            continue;
+        }
+        let (before, after, slash) = split_slash(comp);
+        if state == 3 {
+            if !slash || before.len() > 0 {
+                rest.extend_from_slice(comp);
+                rest.push(Tok::Whitespace);
+                state = 2;
+                continue;
+            }
+        } else {
+            match longhand(FONT_SIZE, before.as_slice(), quirks) {
+                Some(s) => size = Some(s),
+                None => return,
+            }
+        }
+        if !slash {
+            state = 3;
+        } else if after.len() == 0 {
+            state = 1;
+        } else {
+            match longhand(LINE_HEIGHT, after.as_slice(), quirks) {
+                Some(s) => line = s,
+                None => return,
+            }
+            state = 2;
+        }
+    }
+    let Some(size) = size else {
+        return
+    };
+    if state == 1 {
+        return;
+    }
+    let Some(fam) = family(rest.as_slice()) else {
+        return
+    };
+    out.push((FONT_SIZE, size));
+    out.push((LINE_HEIGHT, line));
+    out.push((FONT_FAMILY, fam));
+    // The whole list, kept: which of its names the page has fonts for is known once its
+    // sheets are.
+    out.push((FONT_WEB, grid::table_push(table, grid::Raw::Tokens(rest))));
+    out.push((SMALL_CAPS, Spec::Key(if caps { 1 } else { 0 })));
+}
+
+fn index(name: &[u8]) -> Option<usize> {
+    let p = match name {
+        b"color" => COLOR,
+        b"background-color" => BACKGROUND,
+        b"font-size" => FONT_SIZE,
+        b"font-family" => FONT_FAMILY,
+        b"line-height" => LINE_HEIGHT,
+        b"margin-top" => MARGIN,
+        b"margin-right" => MARGIN + 1,
+        b"margin-bottom" => MARGIN + 2,
+        b"margin-left" => MARGIN + 3,
+        b"padding-top" => PADDING,
+        b"padding-right" => PADDING + 1,
+        b"padding-bottom" => PADDING + 2,
+        b"padding-left" => PADDING + 3,
+        b"border-top-width" => BORDER_WIDTH,
+        b"border-right-width" => BORDER_WIDTH + 1,
+        b"border-bottom-width" => BORDER_WIDTH + 2,
+        b"border-left-width" => BORDER_WIDTH + 3,
+        b"border-top-style" => BORDER_STYLE,
+        b"border-right-style" => BORDER_STYLE + 1,
+        b"border-bottom-style" => BORDER_STYLE + 2,
+        b"border-left-style" => BORDER_STYLE + 3,
+        b"border-top-color" => BORDER_COLOR,
+        b"border-right-color" => BORDER_COLOR + 1,
+        b"border-bottom-color" => BORDER_COLOR + 2,
+        b"border-left-color" => BORDER_COLOR + 3,
+        b"width" => WIDTH,
+        b"height" => HEIGHT,
+        b"min-width" => MIN_WIDTH,
+        b"min-height" => MIN_HEIGHT,
+        b"max-width" => MAX_WIDTH,
+        b"max-height" => MAX_HEIGHT,
+        b"box-sizing" => BOX_SIZING,
+        b"caption-side" => CAPTION_SIDE,
+        b"border-collapse" => BORDER_COLLAPSE,
+        b"border-spacing" => SPACING,
+        b"letter-spacing" => LETTER_SPACING,
+        b"word-spacing" => WORD_SPACING,
+        b"text-indent" => TEXT_INDENT,
+        b"font-variant" | b"font-variant-caps" => SMALL_CAPS,
+        b"fill" => FILL,
+        b"stroke" => STROKE,
+        b"stroke-width" => STROKE_WIDTH,
+        b"stop-color" => STOP_COLOR,
+        b"fill-rule" => FILL_RULE,
+        b"clip-rule" => CLIP_RULE,
+        b"text-anchor" => TEXT_ANCHOR,
+        b"text-decoration-skip-ink" => SKIP_INK,
+        b"scrollbar-gutter" => SCROLLBAR_GUTTER,
+        b"scrollbar-width" => SCROLLBAR_WIDTH,
+        b"zoom" => ZOOM,
+        b"contain" => CONTAIN,
+        b"will-change" => WILL_CHANGE,
+        b"scrollbar-color" => SCROLLBAR_COLOR,
+        b"accent-color" => ACCENT,
+        scrollbar::WIDTH => BAR_WIDTH,
+        scrollbar::MIN => BAR_MIN,
+        scrollbar::MAX => BAR_MAX,
+        scrollbar::SHOWN => BAR_SHOWN,
+        scrollbar::RULED => BAR_RULED,
+        b"backdrop-filter" | b"-webkit-backdrop-filter" => BACK_FILTER,
+        b"content-visibility" => CONTENT_VISIBILITY,
+        b"contain-intrinsic-width" | b"contain-intrinsic-inline-size" => INTRINSIC_W,
+        b"contain-intrinsic-height" | b"contain-intrinsic-block-size" => INTRINSIC_H,
+        b"overflow-y" | b"overflow-block" => OVERFLOW_Y,
+        b"appearance" | b"-webkit-appearance" => APPEARANCE,
+        b"grid-auto-flow" => GRID_FLOW,
+        b"order" => ORDER,
+        b"overflow-wrap" | b"word-wrap" => OVERFLOW_WRAP,
+        b"word-break" => WORD_BREAK,
+        b"-webkit-line-clamp" | b"line-clamp" => LINE_CLAMP,
+        b"-webkit-box-orient" | b"box-orient" => BOX_ORIENT,
+        b"transform-origin" | b"-webkit-transform-origin" => ORIGIN_X,
+        b"perspective-origin" | b"-webkit-perspective-origin" => EYE_X,
+        b"transform" | b"-webkit-transform" => TRANSFORM,
+        b"translate" => TRANSLATE,
+        b"rotate" => ROTATE,
+        b"scale" => SCALE,
+        b"cursor" => CURSOR,
+        b"align-content" => ALIGN_CONTENT,
+        b"vertical-align" => VERTICAL_ALIGN,
+        _ => {
+            if let Some(p) = legacy_box::index(name) {
+                return Some(LEGACY_BOX.saturating_add(p));
+            }
+            return match flow::index(name) {
+                Some(p) => Some(FLOW.saturating_add(p)),
+                None => Some(GRID.saturating_add(grid::index(name)?)),
+            };
+        }
+    };
+    Some(p)
+}
+
+/// `text-indent`: a length or percentage, with `hanging` and `each-line` in any order, each at
+/// most once; the length and the keywords as `INDENT_*` bits.
+fn indent_of(v: &[Tok], quirks: bool) -> Option<(Spec, u8)> {
+    let mut keys: u8 = 0;
+    let mut len: Option<Spec> = None;
+    for c in components(v).as_slice() {
+        let bit = match ident(c.as_slice()) {
+            Some(w) if w.as_slice() == b"hanging" => INDENT_HANGING,
+            Some(w) if w.as_slice() == b"each-line" => INDENT_EACH_LINE,
+            _ => 0,
+        };
+        if bit != 0 {
+            if keys & bit != 0 {
+                return None;
+            }
+            keys = keys | bit;
+        } else if len.is_none() {
+            len = Some(length_in(c.as_slice(), quirks)?);
+        } else {
+            return None;
+        }
+    }
+    Some((len?, keys))
+}
+
+/// The longhands a shorthand sets, for the CSS-wide keywords: a logical property's are its
+/// physical ones' (`logical`).
+pub(crate) fn longhands(name: &[u8]) -> Vec<usize> {
+    if let Some((a, b)) = logical::pair(name).or(logical::both(name)) {
+        let mut out = longhands_one(a);
+        out.extend_from_slice(longhands_one(b).as_slice());
+        return out;
+    }
+    longhands_one(logical::physical(name).unwrap_or(name))
+}
+
+fn longhands_one(name: &[u8]) -> Vec<usize> {
+    match name {
+        b"margin" => [5, 6, 7, 8].to_vec(),
+        b"padding" => [9, 10, 11, 12].to_vec(),
+        b"border-width" => [13, 14, 15, 16].to_vec(),
+        b"border-style" => [17, 18, 19, 20].to_vec(),
+        b"border-color" => [21, 22, 23, 24].to_vec(),
+        b"border" => [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24].to_vec(),
+        b"border-top" => [13, 17, 21].to_vec(),
+        b"border-right" => [14, 18, 22].to_vec(),
+        b"border-bottom" => [15, 19, 23].to_vec(),
+        b"border-left" => [16, 20, 24].to_vec(),
+        b"background" => [BACKGROUND, DECOR + decor::IMAGE, DECOR + decor::REPEAT, DECOR + decor::POSITION, DECOR + decor::SIZE, DECOR + decor::CLIP, DECOR + decor::ORIGIN].to_vec(),
+        b"font" => [FONT_SIZE, LINE_HEIGHT, FONT_FAMILY].to_vec(),
+        b"transform-origin" | b"-webkit-transform-origin" => [ORIGIN_X, ORIGIN_Y, FLOW + flow::ORIGIN_Z].to_vec(),
+        b"perspective-origin" | b"-webkit-perspective-origin" => [EYE_X, EYE_Y].to_vec(),
+        b"text-indent" => [TEXT_INDENT, TEXT_INDENT_KEYS].to_vec(),
+        b"filter" | b"-webkit-filter" => [FLOW + flow::BLUR, FILTERED].to_vec(),
+        b"contain-intrinsic-size" => [INTRINSIC_W, INTRINSIC_H].to_vec(),
+        b"place-content" => [ALIGN_CONTENT, FLOW + flow::JUSTIFY].to_vec(),
+        b"place-items" => [FLOW + flow::ALIGN_ITEMS, GRID + grid::JUSTIFY_ITEMS].to_vec(),
+        b"place-self" => [FLOW + flow::ALIGN_SELF, GRID + grid::JUSTIFY_SELF].to_vec(),
+        b"overflow" => [FLOW + flow::OVERFLOW, OVERFLOW_Y].to_vec(),
+        _ if textline::longhands(name).is_some() => {
+            let mut out: Vec<usize> = Vec::new();
+            for &p in textline::longhands(name).unwrap_or(Vec::new()).as_slice() {
+                out.push(TEXT_LINE.saturating_add(p));
+            }
+            out
+        }
+        _ if decor::longhands(name).is_some() => {
+            let mut out: Vec<usize> = Vec::new();
+            for &p in decor::longhands(name).unwrap_or(Vec::new()).as_slice() {
+                out.push(DECOR.saturating_add(p));
+            }
+            out
+        }
+        _ => match flow::longhands(name) {
+            Some(ps) => {
+                let mut out: Vec<usize> = Vec::new();
+                for &p in ps.as_slice() {
+                    out.push(FLOW.saturating_add(p));
+                }
+                return out;
+            }
+            None if grid::longhands(name).is_some() => {
+                let mut out: Vec<usize> = Vec::new();
+                for &p in grid::longhands(name).unwrap_or(Vec::new()).as_slice() {
+                    out.push(GRID.saturating_add(p));
+                }
+                if name == b"grid" {
+                    out.push(GRID_FLOW);
+                }
+                return out;
+            }
+            None => match index(name) {
+                Some(p) => [p].to_vec(),
+                None => Vec::new(),
+            },
+        },
+    }
+}
+
+/// The longhand values a declaration sets: none if it is invalid. Track lists and areas go in
+/// `table`. A logical property sets its physical ones (`logical`).
+pub fn expand(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, out: &mut Vec<(usize, Spec)>) {
+    if let Some((a, b)) = logical::both(name) {
+        expand_one(a, v, quirks, table, out);
+        expand_one(b, v, quirks, table, out);
+        return;
+    }
+    if let Some((a, b)) = logical::pair(name) {
+        // One value for both sides, or the start's and the end's; both must be valid.
+        let c = components(v);
+        let (first, second) = match c.len() {
+            1 => (c[0].clone(), c[0].clone()),
+            2 => (c[0].clone(), c[1].clone()),
+            _ => return,
+        };
+        let mut got = Vec::new();
+        expand_one(a, first.as_slice(), quirks, table, &mut got);
+        let n = got.len();
+        expand_one(b, second.as_slice(), quirks, table, &mut got);
+        if n > 0 && got.len() > n {
+            out.extend_from_slice(got.as_slice());
+        }
+        return;
+    }
+    expand_one(logical::physical(name).unwrap_or(name), v, quirks, table, out);
+}
+
+fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, out: &mut Vec<(usize, Spec)>) {
+    if let Some(w) = ident(v) {
+        let wide = match w.as_slice() {
+            b"inherit" => Some(Spec::Inherit),
+            b"initial" => Some(Spec::Initial),
+            b"unset" => Some(Spec::Unset),
+            b"revert" => Some(Spec::Revert),
+            b"revert-layer" => Some(Spec::RevertLayer),
+            _ => None,
+        };
+        if let Some(s) = wide {
+            if name == b"all" {
+                for p in 0..PROPS {
+                    // Its scrollbar's rules are its scrollbar's.
+                    if p < BAR_WIDTH || p > BAR_RULED {
+                        out.push((p, s));
+                    }
+                }
+            }
+            for &p in longhands(name).as_slice() {
+                out.push((p, s));
+            }
+            return;
+        }
+    }
+    if place::expand(name, v, FLOW, ALIGN_CONTENT, GRID, out) {
+        return;
+    }
+    if name == b"overflow" {
+        if let Some((x, y)) = flow::overflow(v) {
+            out.push((FLOW + flow::OVERFLOW, x));
+            out.push((OVERFLOW_Y, y));
+        }
+        return;
+    }
+    if name == b"cursor" {
+        if let Some(k) = cursor_of(v) {
+            out.push((CURSOR, Spec::Number(k)));
+        }
+        return;
+    }
+    if let Some(p) = transform::property(name) {
+        // Checked now, made steps of when the element's lengths are known.
+        if transform::steps(p, v, &values::nominal()).is_some() {
+            out.push((transform_property(p), backdrop::keep(v.to_vec(), table)));
+        }
+        return;
+    }
+    if name == b"transform-origin" || name == b"-webkit-transform-origin" {
+        if let Some((x, y, z)) = origin::parse(v, quirks) {
+            out.push((ORIGIN_X, x));
+            out.push((ORIGIN_Y, y));
+            out.push((FLOW + flow::ORIGIN_Z, z));
+        }
+        return;
+    }
+    if name == b"perspective-origin" || name == b"-webkit-perspective-origin" {
+        if let Some((x, y, _)) = origin::parse(v, quirks) {
+            out.push((EYE_X, x));
+            out.push((EYE_Y, y));
+        }
+        return;
+    }
+    if name == b"filter" || name == b"-webkit-filter" {
+        if let (Some(a), Some(b)) = (longhand(FLOW + flow::BLUR, v, quirks), contain::filters(v)) {
+            out.push((FLOW + flow::BLUR, a));
+            out.push((FILTERED, b));
+        }
+        return;
+    }
+    if name == b"contain-intrinsic-size" {
+        if let Some((w, h)) = contain::sizes(v) {
+            out.push((INTRINSIC_W, w));
+            out.push((INTRINSIC_H, h));
+        }
+        return;
+    }
+    if name == b"fill" || name == b"stroke" || name == b"clip-path" {
+        // A `url()` is kept as tokens, numbered when the element's values are found.
+        if backdrop::url_in(v).is_some() {
+            let p = if name == b"fill" { FILL } else if name == b"stroke" { STROKE } else { CLIP_PATH };
+            out.push((p, backdrop::keep(v.to_vec(), table)));
+            return;
+        }
+        if name == b"clip-path" {
+            return;
+        }
+    }
+    if name == b"text-indent" {
+        if let Some((len, keys)) = indent_of(v, quirks) {
+            out.push((TEXT_INDENT, len));
+            out.push((TEXT_INDENT_KEYS, Spec::Key(keys)));
+        }
+        return;
+    }
+    if flow::shorthand(name, v, quirks, FLOW, out) {
+        return;
+    }
+    if grid_template::shorthand(name, v, GRID, GRID_FLOW, table, out) {
+        return;
+    }
+    if let Some(k) = textline::part(name) {
+        out.push((TEXT_LINE.saturating_add(k), backdrop::keep(v.to_vec(), table)));
+        return;
+    }
+    if name == b"text-decoration" || name == b"-webkit-text-decoration" {
+        if let Some([line, style, color, thickness]) = textline::split(v) {
+            out.push((TEXT_LINE + textline::LINE, backdrop::keep(line, table)));
+            out.push((TEXT_LINE + textline::STYLE, backdrop::keep(style, table)));
+            out.push((TEXT_LINE + textline::COLOR, backdrop::keep(color, table)));
+            out.push((TEXT_LINE + textline::THICKNESS, backdrop::keep(thickness, table)));
+        }
+        return;
+    }
+    if decor::shorthand(name, v, DECOR, table, out) {
+        // A mask image also marks the box masked: one that isn't drawn (a gradient) hides its
+        // background.
+        if flow::index(name) == Some(flow::MASK) {
+            if let Some(s) = flow::longhand(flow::MASK, v, quirks) {
+                out.push((FLOW + flow::MASK, s));
+            }
+        }
+        return;
+    }
+    match name {
+        b"margin" => four(MARGIN, v, quirks, out),
+        b"padding" => four(PADDING, v, quirks, out),
+        b"border-width" => four(BORDER_WIDTH, v, quirks, out),
+        b"border-style" => four(BORDER_STYLE, v, quirks, out),
+        b"border-color" => four(BORDER_COLOR, v, quirks, out),
+        b"border" => border_side(&[0, 1, 2, 3], v, quirks, out),
+        b"border-top" => border_side(&[0], v, quirks, out),
+        b"border-right" => border_side(&[1], v, quirks, out),
+        b"border-bottom" => border_side(&[2], v, quirks, out),
+        b"border-left" => border_side(&[3], v, quirks, out),
+        b"background" => {
+            // The color, and a gradient image; the other parts (url() images, positions) are
+            // skipped.
+            let mut found = Spec::Color(0);
+            for c in components(v).as_slice() {
+                if let Some(s) = color(c.as_slice()) {
+                    found = s;
+                }
+            }
+            out.push((BACKGROUND, found));
+            out.push((DECOR + decor::IMAGE, decor::image(v, table)));
+            let (repeat, place, size) = backdrop::split(v);
+            out.push((DECOR + decor::REPEAT, backdrop::keep(repeat, table)));
+            out.push((DECOR + decor::POSITION, backdrop::keep(place, table)));
+            out.push((DECOR + decor::SIZE, backdrop::keep(size, table)));
+            let (origin, clip) = backdrop::boxes(v);
+            out.push((DECOR + decor::CLIP, backdrop::keep(clip, table)));
+            out.push((DECOR + decor::ORIGIN, backdrop::keep(origin, table)));
+        }
+        b"font" => font(v, quirks, table, out),
+        _ => {
+            if name == b"font-family" && family(v).is_some() {
+                out.push((FONT_WEB, grid::table_push(table, grid::Raw::Tokens(v.to_vec()))));
+            }
+            if let (Some(p), [Tok::Str(_)]) = (index(name), trimmed(v)) {
+                if p == FLOW + flow::TEXT_OVERFLOW {
+                    // `text-overflow` with a string: kept, for its text.
+                    out.push((p, grid::table_push(table, grid::Raw::Tokens(trimmed(v).to_vec()))));
+                    return;
+                }
+            }
+            if let Some(p) = index(name) {
+                let s = if p >= GRID && p < CAPTION_SIDE { grid::longhand(p - GRID, v, table) } else { longhand(p, v, quirks) };
+                if let Some(s) = s {
+                    out.push((p, s));
+                }
+            }
+        }
+    }
+}

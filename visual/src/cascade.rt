@@ -1,0 +1,405 @@
+//! The cascade of the box properties: the winner per element and property, the declarations that
+//! wait for the element (`var()`, relative units, keyframes, `revert`), and the rules applied.
+
+use css::container;
+use css::layers;
+use css::parse::{Decl, style_attribute};
+use css::rules::Rule;
+use css::selector::{Tree, parse_list};
+use css::syntax::Tok;
+use css::vars::{Vars, has_var, is_custom, substitute};
+use html::Dom;
+use crate::*;
+use crate::declared::longhands;
+
+/// The value with the highest rank so far.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Win {
+    pub(crate) rank: usize,
+    pub(crate) spec: Spec,
+}
+
+/// The cascade's state: a winner per element and property.
+#[derive(Drop)]
+pub(crate) struct Cascade {
+    pub(crate) wins: Vec<Option<Win>>,
+    /// The track lists and areas the declarations give, which `Spec::Grid` numbers.
+    pub(crate) table: Vec<grid::Raw>,
+    /// The families the sheets' `@font-face` rules declare, hashed (`css::faces::declared`).
+    pub(crate) declared: Vec<u32>,
+    /// The declarations whose values have a `var()`, which `Spec::Pending` numbers.
+    pub(crate) pending: Vec<Decl>,
+    /// The values between two keyframes', which `Spec::Mixed` numbers, and how far between.
+    pub(crate) mixed: Vec<(Spec, Spec, f64)>,
+    /// The lengths found by programs, which `Spec::Math` numbers (`Grids::math` in the end).
+    pub(crate) math: Vec<css::math::Math>,
+    /// The custom property declarations (name and tokens), in cascade order.
+    pub(crate) customs: Vec<(Vec<u8>, Vec<Tok>)>,
+    /// Per element, the custom declarations that apply to it: rank and number in `customs`.
+    pub(crate) matched: Vec<Vec<(usize, usize)>>,
+    /// Per element, every declaration offered, if the page may roll one back
+    /// (`css::layers::reverts`); else none.
+    pub(crate) log: Vec<Vec<(usize, Win)>>,
+    /// Per element, whether its `direction` is `rtl`: its inline sides are swapped.
+    pub(crate) rtl: Vec<bool>,
+}
+
+/// A longhand on the left or right and its value, as the other side's (`float` and `clear`
+/// keep theirs but swap `inline-start` and `inline-end`, which come as the left and the right):
+/// what an inline side sets in a right-to-left element.
+pub(crate) fn mirror(p: usize, s: Spec) -> (usize, Spec) {
+    let swapped = if p == FLOW + flow::FLOAT || p == FLOW + flow::CLEAR {
+        match s {
+            Spec::Key(5) => Spec::Key(6),
+            Spec::Key(6) => Spec::Key(5),
+            other => other,
+        }
+    } else {
+        s
+    };
+    let q = if p == MARGIN + 1 || p == PADDING + 1 || p == BORDER_WIDTH + 1 || p == BORDER_STYLE + 1 || p == BORDER_COLOR + 1 {
+        p + 2
+    } else if p == MARGIN + 3 || p == PADDING + 3 || p == BORDER_WIDTH + 3 || p == BORDER_STYLE + 3 || p == BORDER_COLOR + 3 {
+        p - 2
+    } else if p == FLOW + flow::RIGHT {
+        FLOW + flow::LEFT
+    } else if p == FLOW + flow::LEFT {
+        FLOW + flow::RIGHT
+    } else {
+        p
+    };
+    (q, swapped)
+}
+
+impl Cascade {
+    /// `offer`, mirrored if the declaration sets an inline side and `e` is right to left.
+    pub(crate) fn offer_sided(&mut self, e: usize, p: usize, w: Win, sided: bool) {
+        let flip = sided && self.rtl.get(e).copied().unwrap_or(false);
+        if flip {
+            let (q, s) = mirror(p, w.spec);
+            self.offer(e, q, Win { rank: w.rank, spec: s });
+        } else {
+            self.offer(e, p, w);
+        }
+    }
+
+    pub(crate) fn offer(&mut self, e: usize, p: usize, w: Win) {
+        if p >= PROPS || e > 1 << 30 {
+            return;
+        }
+        let i = e * PROPS + p;
+        if i >= self.wins.len() {
+            return;
+        }
+        let keep = match self.wins[i] {
+            Some(old) => old.rank > w.rank,
+            None => false,
+        };
+        if !keep {
+            self.wins[i] = Some(w);
+        }
+        if let Some(l) = self.log.get_mut(e) {
+            l.push((p, w));
+        }
+    }
+
+    /// What element `e`'s declaration `w` of property `p`, `revert` or (for `layer`)
+    /// `revert-layer`, rolls back to (CSS Cascading 5 §7.3).
+    pub(crate) fn before(&self, e: usize, p: usize, w: Win, layer: bool) -> Option<Win> {
+        let mut best: Option<Win> = None;
+        for &(q, x) in self.log.get(e)?.as_slice() {
+            let first = match best {
+                Some(b) => x.rank >= b.rank,
+                None => true,
+            };
+            if q == p && first && layers::below(x.rank, w.rank, layer) {
+                best = Some(x);
+            }
+        }
+        best
+    }
+
+    /// What declaration `w` of property `p` of element `e` sets, rolled back while it says
+    /// `revert` or `revert-layer`.
+    pub(crate) fn rolled(&self, e: usize, p: usize, w: Win) -> Spec {
+        let mut won = w;
+        let rounds = match self.log.get(e) {
+            Some(l) => l.len(),
+            None => 0,
+        };
+        for _ in 0..rounds {
+            let layer = match won.spec {
+                Spec::Revert => false,
+                Spec::RevertLayer => true,
+                _ => break,
+            };
+            match self.before(e, p, won, layer) {
+                Some(b) => won = b,
+                None => return Spec::Unset,
+            }
+        }
+        won.spec
+    }
+
+    /// What element `e`'s own declarations set property `p` to, rolled back.
+    pub(crate) fn own(&self, e: usize, p: usize) -> Spec {
+        match e.checked_mul(PROPS).and_then(|i| self.wins.get(i.saturating_add(p))) {
+            Some(Some(w)) => self.rolled(e, p, *w),
+            _ => Spec::Unset,
+        }
+    }
+
+    pub(crate) fn get(&self, e: usize, p: usize) -> Spec {
+        if p >= PROPS || e > 1 << 30 {
+            return Spec::Unset;
+        }
+        let i = e * PROPS + p;
+        if i < self.wins.len() {
+            match self.wins[i] {
+                Some(w) => w.spec,
+                None => Spec::Unset,
+            }
+        } else {
+            Spec::Unset
+        }
+    }
+}
+
+/// The presentation attributes the cascade here takes from SVG elements.
+const PRESENTATION: [&[u8]; 6] = [b"display", b"font-size", b"font-family", b"letter-spacing", b"word-spacing", b"text-anchor"];
+
+/// Offers SVG element `e`'s presentation attributes as author declarations below every rule.
+pub(crate) fn presentation(dom: &Dom, e: usize, quirks: bool, c: &mut Cascade) {
+    let css = css::cascade::presentation(dom, e, &PRESENTATION);
+    if css.len() == 0 {
+        return;
+    }
+    let (sets, _) = settings(style_attribute(css.as_slice()).as_slice(), quirks, c);
+    for &(p, s, _, sided) in sets.as_slice() {
+        c.offer_sided(e, p, Win { rank: layers::hint(), spec: s }, sided);
+    }
+}
+
+/// What declarations set: longhand values (with `!important`), and the custom properties they
+/// declare (their numbers in `c.customs`, with `!important`). A value with a `var()`, or with
+/// a math function that mixes relative units with others (`max(1em, 10px)`) or an `lh`, sets its
+/// longhands to `Spec::Pending`: each element settles it.
+pub(crate) fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec, bool, bool)>, Vec<(usize, bool)>) {
+    let mut out = Vec::new();
+    let mut customs = Vec::new();
+    for d in decls {
+        if is_custom(d.name.as_slice()) {
+            customs.push((c.customs.len(), d.important));
+            c.customs.push((d.name.clone(), d.value.clone()));
+            continue;
+        }
+        let word = values::ident(d.value.as_slice());
+        let sided = logical::sided(d.name.as_slice(), word.as_ref().map(|w| w.as_slice()));
+        if has_var(d.value.as_slice()) {
+            let k = c.pending.len().min(u32::MAX as usize) as u32;
+            c.pending.push(d.clone());
+            for &p in longhands(d.name.as_slice()).as_slice() {
+                out.push((p, Spec::Pending(k), d.important, sided));
+            }
+            continue;
+        }
+        let mut sets = Vec::new();
+        let has_math = math::has(d.value.as_slice());
+        if has_math {
+            match math::reduce(d.name.as_slice(), d.value.as_slice(), None, &mut c.math) {
+                math::Reduced::Tokens(v) => expand(d.name.as_slice(), v.as_slice(), quirks, &mut c.table, &mut sets),
+                math::Reduced::Unsettled => {}
+                math::Reduced::Invalid => continue,
+            }
+        } else {
+            expand(d.name.as_slice(), d.value.as_slice(), quirks, &mut c.table, &mut sets);
+        }
+        if sets.len() == 0 && has_math {
+            let mut nominal = Vec::new();
+            let mut spare = Vec::new();
+            if let math::Reduced::Tokens(v) = math::reduce(d.name.as_slice(), d.value.as_slice(), Some(&values::nominal()), &mut spare) {
+                expand(d.name.as_slice(), v.as_slice(), quirks, &mut c.table, &mut nominal);
+            }
+            if nominal.len() > 0 {
+                let k = c.pending.len().min(u32::MAX as usize) as u32;
+                c.pending.push(d.clone());
+                for &p in longhands(d.name.as_slice()).as_slice() {
+                    out.push((p, Spec::Pending(k), d.important, sided));
+                }
+            }
+            continue;
+        }
+        for &(p, s) in sets.as_slice() {
+            out.push((p, s, d.important, sided));
+        }
+    }
+    (out, customs)
+}
+
+impl Cascade {
+    /// Custom declarations `customs` (numbers in `self.customs`, with `!important`) apply to
+    /// element `e`, with rank `ranks.0`, or `ranks.1` if `!important`.
+    pub(crate) fn offer_customs(&mut self, e: usize, customs: &[(usize, bool)], ranks: (usize, usize)) {
+        if let Some(m) = self.matched.get_mut(e) {
+            for &(k, important) in customs {
+                m.push((if important { ranks.1 } else { ranks.0 }, k));
+            }
+        }
+    }
+
+    /// Element `e`'s custom properties, from its parent's `parent`.
+    pub(crate) fn custom_properties(&self, e: usize, parent: &Vars) -> Option<Vars> {
+        let m = self.matched.get(e)?;
+        if m.len() == 0 {
+            return None;
+        }
+        vars::declared(parent, m.as_slice(), self.customs.as_slice())
+    }
+
+    /// What pending declaration `k` sets property `p` of element `e` to, as `settle` says.
+    pub(crate) fn settled(&mut self, e: usize, p: usize, k: u32, vars: &Vars, quirks: bool, b: &Basis, relative: &mut bool) -> Spec {
+        let Some(d) = self.pending.get(k as usize) else {
+            return Spec::Unset
+        };
+        let d = d.clone();
+        let mut spec = Spec::Unset;
+        let settled = match substitute(d.value.as_slice(), vars) {
+            Some(v) if math::has(v.as_slice()) => {
+                if p != FONT_SIZE && math::of_font(d.name.as_slice(), v.as_slice()) {
+                    *relative = true;
+                }
+                let mut own = *b;
+                if p == LINE_HEIGHT {
+                    own.lh = b.parent_lh;
+                }
+                match math::reduce(d.name.as_slice(), v.as_slice(), Some(&own), &mut self.math) {
+                    math::Reduced::Tokens(v) => Some(v),
+                    _ => None,
+                }
+            }
+            other => other,
+        };
+        if let Some(v) = settled {
+            let mut sets = Vec::new();
+            expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
+            // A right-to-left element's inline sides were offered mirrored.
+            let word = values::ident(v.as_slice());
+            let flip = self.rtl.get(e).copied().unwrap_or(false)
+                && logical::sided(d.name.as_slice(), word.as_ref().map(|w| w.as_slice()));
+            for &(q, s) in sets.as_slice() {
+                let (q, s) = if flip { mirror(q, s) } else { (q, s) };
+                if q == p {
+                    spec = s;
+                }
+            }
+        }
+        spec
+    }
+
+    /// Element `e`'s pending values substituted from `vars` and parsed: what they set, or
+    /// `unset` if a `var()` is invalid or the value it makes is (CSS Variables §3.1). Only
+    /// `font-size` if `font`, else all but it. In a value with a math function, lengths in
+    /// relative units are made pixels by `b` first. Whether one was, other than in
+    /// `font-size` and in viewport units.
+    pub(crate) fn settle(&mut self, e: usize, vars: &Vars, quirks: bool, b: &Basis, font: bool) -> bool {
+        let mut relative = false;
+        let rounds = match self.log.get(e) {
+            Some(l) => l.len().saturating_mul(2).saturating_add(1),
+            None => 1,
+        };
+        for p in 0..PROPS {
+            if e > 1 << 30 {
+                return relative;
+            }
+            if (p == FONT_SIZE) != font {
+                continue;
+            }
+            let i = e * PROPS + p;
+            let mut won = match self.wins.get(i) {
+                Some(Some(w)) if matches!(w.spec, Spec::Pending(_) | Spec::Mixed(_) | Spec::Revert | Spec::RevertLayer) => Some(*w),
+                _ => continue,
+            };
+            // A value rolls back to one with a `var()`, whose value may roll back in turn.
+            for _ in 0..rounds {
+                let Some(w) = won else {
+                    break
+                };
+                let spec = match w.spec {
+                    Spec::Revert => {
+                        won = self.before(e, p, w, false);
+                        continue;
+                    }
+                    Spec::RevertLayer => {
+                        won = self.before(e, p, w, true);
+                        continue;
+                    }
+                    Spec::Pending(k) => self.settled(e, p, k, vars, quirks, b, &mut relative),
+                    Spec::Mixed(k) => {
+                        let Some(&(from, to, part)) = self.mixed.get(k as usize) else {
+                            break
+                        };
+                        let mut ends = [from, to];
+                        for end in ends.iter_mut() {
+                            *end = self.rolled(e, p, Win { rank: w.rank, spec: *end });
+                            if let Spec::Pending(k) = *end {
+                                *end = self.settled(e, p, k, vars, quirks, b, &mut relative);
+                            }
+                        }
+                        between::blended(p, ends[0], ends[1], part, &mut self.table)
+                    }
+                    _ => break,
+                };
+                won = Some(Win { rank: w.rank, spec });
+            }
+            if let Some(slot) = self.wins.get_mut(i) {
+                *slot = won;
+            }
+        }
+        relative
+    }
+}
+
+/// Applies `rules`, those of a style sheet of the user agent's (`ua`) or the author's, or of a
+/// shadow tree's (`shadow`); `sizes` are the containers', for those in `@container` blocks.
+pub(crate) fn apply_rules(dom: &Dom, t: &Tree, rules: &[Rule], ua: bool, shadow: bool, quirks: bool, sizes: &[container::Container], c: &mut Cascade) {
+    for rule in rules {
+        if rule.queries.len() > 0 && sizes.len() == 0 {
+            continue;
+        }
+        apply_rule(dom, t, rule, ua, shadow, quirks, sizes, c);
+        // A `::-webkit-scrollbar` rule says how the scrollbars of the elements it is of are.
+        let bars = scrollbar::owners(rule.prelude.as_slice());
+        if bars.len() > 0 {
+            let selectors = parse_list(bars.as_slice()).unwrap_or(Vec::new());
+            let decls = scrollbar::renamed(rule.decls.as_slice());
+            let of = Rule { prelude: bars, selectors, decls, queries: rule.queries.clone(), layer: rule.layer, found: None };
+            apply_rule(dom, t, &of, ua, shadow, quirks, sizes, c);
+        }
+    }
+}
+
+/// Applies one of `apply_rules`' rules.
+fn apply_rule(dom: &Dom, t: &Tree, rule: &Rule, ua: bool, shadow: bool, quirks: bool, sizes: &[container::Container], c: &mut Cascade) {
+    if rule.selectors.len() == 0 {
+        return;
+    }
+    let (sets, customs) = settings(rule.decls.as_slice(), quirks, c);
+    if sets.len() == 0 && customs.len() == 0 {
+        return;
+    }
+    for (k, sel) in rule.selectors.iter().enumerate() {
+        let mut fresh: Vec<usize> = Vec::new();
+        let ranks = (layers::rank(ua, false, rule.layer, sel.specificity), layers::rank(ua, true, rule.layer, sel.specificity));
+        for &e in rule.hits(k, dom, t, &mut fresh) {
+            let held = rule.queries.len() == 0 || container::holds(dom, sizes, rule.queries.as_slice(), dom.parent(e));
+            // A shadow tree's sheet reaches only its own tree; the document's, none of them.
+            let reaches = ua || shadow || !css::cascade::in_shadow(dom, e);
+            if held && reaches {
+                for &(p, s, important, sided) in sets.as_slice() {
+                    c.offer_sided(e, p, Win { rank: if important { ranks.1 } else { ranks.0 }, spec: s }, sided);
+                }
+                c.offer_customs(e, customs.as_slice(), ranks);
+            }
+        }
+    }
+}
