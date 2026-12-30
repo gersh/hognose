@@ -17,9 +17,11 @@
 
 pub mod animate;
 pub mod backdrop;
+mod between;
 pub mod colors;
 pub mod container;
 pub mod decor;
+mod ease;
 pub mod flow;
 pub mod grid;
 pub mod grid_template;
@@ -30,6 +32,7 @@ pub mod origin;
 pub mod place;
 pub mod outline;
 pub mod textline;
+pub mod transform;
 pub mod turn;
 
 /// The pointer shapes `cursor` names: `auto`; `default` and the other arrows; `pointer`; and
@@ -206,11 +209,13 @@ pub struct Visual {
     /// `-webkit-line-clamp` on a `display: -webkit-box` with `-webkit-box-orient: vertical`
     /// (laid out as a block then): how many lines it shows, 0 for all.
     pub line_clamp: i64,
-    /// `transform-origin`: the point (of the border box) it is scaled and turned about.
+    /// `transform-origin`: the point (of the border box) it is transformed about.
     pub origin: [Len; 2],
-    /// How far it is turned about its origin, clockwise, in millidegrees from 0 to 360,000
-    /// (`turn`): drawn so, laid out unturned.
-    pub turn: i64,
+    /// Its transform: one more than its number in `Grids::moves`, 0 for none. Boxes are laid
+    /// out without it.
+    pub moves: u32,
+    /// `perspective-origin`: where on the border box the viewer of its children is.
+    pub eye: [Len; 2],
     /// `cursor`: the pointer's shape over it, one of `CURSOR_*` (`auto`, the initial value,
     /// leaves it to what is under the pointer).
     pub cursor: u8,
@@ -298,9 +303,9 @@ const ORIGIN_Y: usize = 118;
 const ALIGN_CONTENT: usize = 119;
 /// The `text-decoration` properties, numbered from here (`textline::COUNT` of them).
 const TEXT_LINE: usize = 120;
-/// The turn `transform`'s `rotate()` functions make, and the `rotate` property's (`turn`).
-const ROTATE: usize = 125;
-const TURN: usize = 126;
+/// `transform` and the `rotate` property, their tokens kept (`transform`).
+pub(crate) const TRANSFORM: usize = 125;
+pub(crate) const ROTATE: usize = 126;
 /// `cursor`, as `CURSOR_*`.
 const CURSOR: usize = 127;
 /// `font-family`'s first two names, hashed (`css::faces::named`), for web fonts.
@@ -321,17 +326,19 @@ const TEXT_ANCHOR: usize = 135;
 const SKIP_INK: usize = 136;
 /// `scrollbar-gutter`.
 const SCROLLBAR_GUTTER: usize = 137;
-/// The `scale` property, apart from `transform`'s scaling (which is with the flow properties):
-/// the two multiply.
-const OWN_SCALE_X: usize = 138;
-const OWN_SCALE_Y: usize = 139;
+/// The `scale` and `translate` properties, as `TRANSFORM`.
+pub(crate) const SCALE: usize = 138;
+pub(crate) const TRANSLATE: usize = 139;
 /// `grid-auto-flow`: `Key(1)` for `column`, plus 2 for `dense`.
 const GRID_FLOW: usize = 140;
 /// `overflow-y` (`overflow-x` is with the flow properties).
 const OVERFLOW_Y: usize = 141;
 /// `appearance`: `Key(1)` for `none`.
 const APPEARANCE: usize = 142;
-pub const PROPS: usize = 143;
+/// `perspective-origin`.
+const EYE_X: usize = 143;
+const EYE_Y: usize = 144;
+pub const PROPS: usize = 145;
 
 pub const INDENT_HANGING: u8 = 1;
 pub const INDENT_EACH_LINE: u8 = 2;
@@ -360,9 +367,9 @@ pub fn families_apart() -> bool
         && ORIGIN_X < ORIGIN_Y
         && ORIGIN_Y < ALIGN_CONTENT
         && ALIGN_CONTENT < TEXT_LINE
-        && TEXT_LINE + textline::COUNT <= ROTATE
-        && ROTATE < TURN
-        && TURN < CURSOR
+        && TEXT_LINE + textline::COUNT <= TRANSFORM
+        && TRANSFORM < ROTATE
+        && ROTATE < CURSOR
         && CURSOR < FONT_WEB
         && FONT_WEB < TEXT_INDENT
         && TEXT_INDENT < TEXT_INDENT_KEYS
@@ -373,12 +380,14 @@ pub fn families_apart() -> bool
         && CLIP_RULE < TEXT_ANCHOR
         && TEXT_ANCHOR < SKIP_INK
         && SKIP_INK < SCROLLBAR_GUTTER
-        && SCROLLBAR_GUTTER < OWN_SCALE_X
-        && OWN_SCALE_X < OWN_SCALE_Y
-        && OWN_SCALE_Y < GRID_FLOW
+        && SCROLLBAR_GUTTER < SCALE
+        && SCALE < TRANSLATE
+        && TRANSLATE < GRID_FLOW
         && GRID_FLOW < OVERFLOW_Y
         && OVERFLOW_Y < APPEARANCE
-        && APPEARANCE < PROPS
+        && APPEARANCE < EYE_X
+        && EYE_X < EYE_Y
+        && EYE_Y < PROPS
 }
 
 
@@ -429,7 +438,8 @@ pub fn initial() -> Visual {
         breaks: BREAK_NORMAL,
         line_clamp: 0,
         origin: [Len::Pct(50_000_000, 0), Len::Pct(50_000_000, 0)],
-        turn: 0,
+        moves: 0,
+        eye: [Len::Pct(50_000_000, 0), Len::Pct(50_000_000, 0)],
         cursor: CURSOR_AUTO,
         web: 0,
         align_content: None,
@@ -986,7 +996,11 @@ fn index(name: &[u8]) -> Option<usize> {
         b"-webkit-line-clamp" | b"line-clamp" => LINE_CLAMP,
         b"-webkit-box-orient" | b"box-orient" => BOX_ORIENT,
         b"transform-origin" | b"-webkit-transform-origin" => ORIGIN_X,
-        b"rotate" => TURN,
+        b"perspective-origin" | b"-webkit-perspective-origin" => EYE_X,
+        b"transform" | b"-webkit-transform" => TRANSFORM,
+        b"translate" => TRANSLATE,
+        b"rotate" => ROTATE,
+        b"scale" => SCALE,
         b"cursor" => CURSOR,
         b"align-content" => ALIGN_CONTENT,
         b"vertical-align" => VERTICAL_ALIGN,
@@ -1050,13 +1064,13 @@ fn longhands_one(name: &[u8]) -> Vec<usize> {
         b"border-left" => [16, 20, 24].to_vec(),
         b"background" => [BACKGROUND, DECOR + decor::IMAGE, DECOR + decor::REPEAT, DECOR + decor::POSITION, DECOR + decor::SIZE, DECOR + decor::CLIP, DECOR + decor::ORIGIN].to_vec(),
         b"font" => [FONT_SIZE, LINE_HEIGHT, FONT_FAMILY].to_vec(),
-        b"transform-origin" | b"-webkit-transform-origin" => [ORIGIN_X, ORIGIN_Y].to_vec(),
+        b"transform-origin" | b"-webkit-transform-origin" => [ORIGIN_X, ORIGIN_Y, FLOW + flow::ORIGIN_Z].to_vec(),
+        b"perspective-origin" | b"-webkit-perspective-origin" => [EYE_X, EYE_Y].to_vec(),
         b"text-indent" => [TEXT_INDENT, TEXT_INDENT_KEYS].to_vec(),
         b"place-content" => [ALIGN_CONTENT, FLOW + flow::JUSTIFY].to_vec(),
         b"place-items" => [FLOW + flow::ALIGN_ITEMS, GRID + grid::JUSTIFY_ITEMS].to_vec(),
         b"place-self" => [FLOW + flow::ALIGN_SELF, GRID + grid::JUSTIFY_SELF].to_vec(),
         b"overflow" => [FLOW + flow::OVERFLOW, OVERFLOW_Y].to_vec(),
-        b"scale" => [OWN_SCALE_X, OWN_SCALE_Y].to_vec(),
         _ if textline::longhands(name).is_some() => {
             let mut out: Vec<usize> = Vec::new();
             for &p in textline::longhands(name).unwrap_or(Vec::new()).as_slice() {
@@ -1156,26 +1170,25 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
         }
         return;
     }
-    if name == b"rotate" {
-        if let Some(a) = turn::property(v) {
-            out.push((TURN, Spec::Number(a)));
+    if let Some(p) = transform::property(name) {
+        // Checked now, made steps of when the element's lengths are known.
+        if transform::steps(p, v, &values::nominal()).is_some() {
+            out.push((transform_property(p), backdrop::keep(v.to_vec(), table)));
         }
         return;
     }
-    if name == b"scale" {
-        let (x, y) = flow::scale_property(v);
-        out.push((OWN_SCALE_X, Spec::Number(x)));
-        out.push((OWN_SCALE_Y, Spec::Number(y)));
-        return;
-    }
-    if name == b"transform" || name == b"-webkit-transform" {
-        // Its turn here; its translation and scaling with the flow properties.
-        out.push((ROTATE, Spec::Number(turn::of_transform(v))));
-    }
     if name == b"transform-origin" || name == b"-webkit-transform-origin" {
-        if let Some((x, y)) = origin::parse(v, quirks) {
+        if let Some((x, y, z)) = origin::parse(v, quirks) {
             out.push((ORIGIN_X, x));
             out.push((ORIGIN_Y, y));
+            out.push((FLOW + flow::ORIGIN_Z, z));
+        }
+        return;
+    }
+    if name == b"perspective-origin" || name == b"-webkit-perspective-origin" {
+        if let Some((x, y, _)) = origin::parse(v, quirks) {
+            out.push((EYE_X, x));
+            out.push((EYE_Y, y));
         }
         return;
     }
@@ -1278,6 +1291,16 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
     }
 }
 
+/// The property that is number `p` in `transform`.
+fn transform_property(p: usize) -> usize {
+    match p {
+        transform::TRANSLATE => TRANSLATE,
+        transform::ROTATE => ROTATE,
+        transform::SCALE => SCALE,
+        _ => TRANSFORM,
+    }
+}
+
 /// The value with the highest rank so far.
 #[derive(Clone, Copy, Drop)]
 struct Win {
@@ -1307,6 +1330,8 @@ struct Cascade {
     declared: Vec<u32>,
     /// The declarations whose values have a `var()`, which `Spec::Pending` numbers.
     pending: Vec<Decl>,
+    /// The values between two keyframes', which `Spec::Mixed` numbers, and how far between.
+    mixed: Vec<(Spec, Spec, f64)>,
     /// The lengths found by programs, which `Spec::Math` numbers (`Grids::math` in the end).
     math: Vec<css::math::Math>,
     /// The custom property declarations (name and tokens), in cascade order.
@@ -1481,6 +1506,46 @@ impl Cascade {
         Some(vars::cascade(parent, own.as_slice()))
     }
 
+    /// What pending declaration `k` sets property `p` of element `e` to, as `settle` says.
+    fn settled(&mut self, e: usize, p: usize, k: u32, vars: &Vars, quirks: bool, b: &Basis, relative: &mut bool) -> Spec {
+        let Some(d) = self.pending.get(k as usize) else {
+            return Spec::Unset
+        };
+        let d = d.clone();
+        let mut spec = Spec::Unset;
+        let settled = match substitute(d.value.as_slice(), vars) {
+            Some(v) if math::has(v.as_slice()) => {
+                if p != FONT_SIZE && math::of_font(d.name.as_slice(), v.as_slice()) {
+                    *relative = true;
+                }
+                let mut own = *b;
+                if p == LINE_HEIGHT {
+                    own.lh = b.parent_lh;
+                }
+                match math::reduce(d.name.as_slice(), v.as_slice(), Some(&own), &mut self.math) {
+                    math::Reduced::Tokens(v) => Some(v),
+                    _ => None,
+                }
+            }
+            other => other,
+        };
+        if let Some(v) = settled {
+            let mut sets = Vec::new();
+            expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
+            // A right-to-left element's inline sides were offered mirrored.
+            let word = values::ident(v.as_slice());
+            let flip = self.rtl.get(e).copied().unwrap_or(false)
+                && logical::sided(d.name.as_slice(), word.as_ref().map(|w| w.as_slice()));
+            for &(q, s) in sets.as_slice() {
+                let (q, s) = if flip { mirror(q, s) } else { (q, s) };
+                if q == p {
+                    spec = s;
+                }
+            }
+        }
+        spec
+    }
+
     /// Element `e`'s pending values substituted from `vars` and parsed: what they set, or
     /// `unset` if a `var()` is invalid or the value it makes is (CSS Variables §3.1). Only
     /// `font-size` if `font`, else all but it. In a value with a math function, lengths in
@@ -1500,67 +1565,27 @@ impl Cascade {
                 continue
             };
             let w = *w;
-            let Spec::Pending(k) = w.spec else {
-                continue
-            };
-            let Some(d) = self.pending.get(k as usize) else {
-                continue
-            };
-            let d = d.clone();
-            let mut spec = Spec::Unset;
-            let settled = match substitute(d.value.as_slice(), vars) {
-                Some(v) if math::has(v.as_slice()) => {
-                    if !font && math::of_font(d.name.as_slice(), v.as_slice()) {
-                        relative = true;
+            let spec = match w.spec {
+                Spec::Pending(k) => self.settled(e, p, k, vars, quirks, b, &mut relative),
+                Spec::Mixed(k) => {
+                    let Some(&(from, to, part)) = self.mixed.get(k as usize) else {
+                        continue
+                    };
+                    let mut ends = [from, to];
+                    for end in ends.iter_mut() {
+                        if let Spec::Pending(k) = *end {
+                            *end = self.settled(e, p, k, vars, quirks, b, &mut relative);
+                        }
                     }
-                    let mut own = *b;
-                    if p == LINE_HEIGHT {
-                        own.lh = b.parent_lh;
-                    }
-                    match math::reduce(d.name.as_slice(), v.as_slice(), Some(&own), &mut self.math) {
-                        math::Reduced::Tokens(v) => Some(v),
-                        _ => None,
-                    }
+                    between::blended(p, ends[0], ends[1], part, &mut self.table)
                 }
-                other => other,
+                _ => continue,
             };
-            if let Some(v) = settled {
-                let mut sets = Vec::new();
-                expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
-                // A right-to-left element's inline sides were offered mirrored.
-                let word = values::ident(v.as_slice());
-                let flip = self.rtl.get(e).copied().unwrap_or(false)
-                    && logical::sided(d.name.as_slice(), word.as_ref().map(|w| w.as_slice()));
-                for &(q, s) in sets.as_slice() {
-                    let (q, s) = if flip { mirror(q, s) } else { (q, s) };
-                    if q == p {
-                        spec = s;
-                    }
-                }
-            }
             if let Some(slot) = self.wins.get_mut(i) {
                 *slot = Some(Win { rank: w.rank, spec });
             }
         }
         relative
-    }
-}
-
-/// Animations, at the frame they are at when the page has loaded (`animate.rt`): over the
-/// elements' own declarations (offered last, at the style attribute's rank), under their
-/// `!important` ones.
-fn apply_frames(dom: &Dom, t: &Tree, sheets: &[Vec<u8>], screen: Screen, quirks: bool, c: &mut Cascade) {
-    let frames = css::keyframes::table(sheets);
-    for &(e, k, last) in animate::playing(dom, t, sheets, screen, frames.as_slice()).as_slice() {
-        let Some(f) = frames.get(k) else {
-            continue
-        };
-        let decls = if last { f.last.as_slice() } else { f.first.as_slice() };
-        let (sets, customs) = settings(decls, quirks, c);
-        for &(p, s, _, sided) in sets.as_slice() {
-            c.offer_sided(e, p, Win { rank: rank(false, false, STYLE_ATTRIBUTE), spec: s }, sided);
-        }
-        c.offer_customs(e, customs.as_slice(), false, STYLE_ATTRIBUTE);
     }
 }
 
@@ -2086,14 +2111,26 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         }
     };
     v.origin = [origin_len(ORIGIN_X, parent.origin[0]), origin_len(ORIGIN_Y, parent.origin[1])];
-    let turned = |p: usize, inherited: i64| -> i64 {
-        match spec(p) {
-            Spec::Number(x) => turn::normal(x),
-            Spec::Inherit => inherited,
+    v.eye = [origin_len(EYE_X, parent.eye[0]), origin_len(EYE_Y, parent.eye[1])];
+    let depth = |k: usize, inherited: i64| -> i64 {
+        match flow_len(k, Len::Px(0), Len::Px(inherited)) {
+            Len::Px(x) => x.max(-MAX_LENGTH).min(MAX_LENGTH),
             _ => 0,
         }
     };
-    v.turn = turn::normal(turned(ROTATE, parent.turn).saturating_add(turned(TURN, 0)));
+    v.flow.origin_z = depth(flow::ORIGIN_Z, parent.flow.origin_z);
+    // Nearer than a pixel counts as a pixel.
+    v.flow.perspective = match fs.get(flow::PERSPECTIVE) {
+        Some(Spec::Length(_, _)) | Some(Spec::Calc(_, _)) => depth(flow::PERSPECTIVE, 0).max(64),
+        Some(Spec::Inherit) => parent.flow.perspective,
+        _ => 0,
+    };
+    v.moves = if (0..4usize).any(|p| !matches!(spec(transform_property(p)), Spec::Unset | Spec::Initial)) {
+        let each = |p: usize| spec(transform_property(p));
+        transform::resolve([each(0), each(1), each(2), each(3)], parent.moves, c.table.as_slice(), &b, &mut out.moves)
+    } else {
+        0
+    };
     // The web font names inherit with the family.
     v.web = match spec(FONT_WEB) {
         Spec::Number(k) => k,
@@ -2120,21 +2157,6 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     if v.align_content.is_some() {
         v.flow.contain = true;
     }
-    v.flow.translate = [
-        flow_len(flow::TRANSLATE_X, Len::Px(0), parent.flow.translate[0]),
-        flow_len(flow::TRANSLATE_Y, Len::Px(0), parent.flow.translate[1]),
-    ];
-    // The `scale` property scales on top of `transform`'s scaling.
-    let own_scale = |p: usize| -> i64 {
-        match spec(p) {
-            Spec::Number(x) => x.max(-1_000_000_000).min(1_000_000_000),
-            _ => 1_000_000,
-        }
-    };
-    v.flow.scale = [
-        (v.flow.scale[0].max(-1_000_000_000).min(1_000_000_000).saturating_mul(own_scale(OWN_SCALE_X)) / 1_000_000).max(-1_000_000_000).min(1_000_000_000),
-        (v.flow.scale[1].max(-1_000_000_000).min(1_000_000_000).saturating_mul(own_scale(OWN_SCALE_Y)) / 1_000_000).max(-1_000_000_000).min(1_000_000_000),
-    ];
     let mut gs: Vec<Spec> = Vec::new();
     for k in 0..grid::COUNT {
         gs.push(spec(GRID + k));
@@ -2227,24 +2249,20 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), rtl: directions(styles) };
+    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), mixed: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), rtl: directions(styles) };
     let mut grids = grid::no_grids();
     // Which elements are tables (`display: table` or `inline-table`, whatever their tag).
     let tables = table_boxes(styles);
     let contents = contents_boxes(styles);
     let mut styles: Vec<Visual> = Vec::new();
     let mut map_of: Vec<usize> = Vec::new();
-    let mut i: usize = 0;
-    while i < n {
-        let mut k: usize = 0;
-        while k < PROPS {
+    for _ in 0..n {
+        for _ in 0..PROPS {
             c.wins.push(None);
-            k += 1;
         }
         styles.push(initial());
         c.matched.push(Vec::new());
         map_of.push(0);
-        i += 1;
     }
     let screen = Screen { width: vw, height: vh };
     apply_sheet(dom, &t, ua::UA, true, false, screen, &[], &mut c);
@@ -2266,7 +2284,12 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             c.offer_customs(e, customs.as_slice(), false, STYLE_ATTRIBUTE);
         }
     }
-    apply_frames(dom, &t, sheets, screen, quirks, &mut c);
+    let frames = css::keyframes::table(sheets);
+    let said = animate::gather(dom, &t, sheets, screen, frames.as_slice());
+    let mut ready: Vec<Option<between::Ready>> = Vec::new();
+    for _ in frames.as_slice() {
+        ready.push(None);
+    }
     let vw64 = vw.max(0).min(1 << 20) * 64;
     let vh64 = vh.max(0).min(1 << 20) * 64;
     let mut root_size = MEDIUM;
@@ -2296,7 +2319,36 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                 maps.push(v);
                 mine = maps.len() - 1;
             }
-            if c.pending.len() > 0 {
+            if said.any(e) {
+                let plays = match maps.get(mine) {
+                    Some(vars) => animate::plays(&said, e, vars, frames.as_slice()),
+                    None => Vec::new(),
+                };
+                let mut customs = false;
+                for play in plays.as_slice() {
+                    let (Some(slot), Some(f)) = (ready.get_mut(play.frames), frames.get(play.frames)) else {
+                        continue
+                    };
+                    if slot.is_none() {
+                        *slot = Some(between::ready(f, quirks, &mut c));
+                    }
+                    if let Some(r) = slot {
+                        customs = between::apply(r, play, e, &mut c) || customs;
+                    }
+                }
+                // Keyframes may set custom properties too.
+                if customs {
+                    let own = match maps.get(inherited) {
+                        Some(pv) => c.custom_properties(e, pv),
+                        None => None,
+                    };
+                    if let Some(v) = own {
+                        maps.push(v);
+                        mine = maps.len() - 1;
+                    }
+                }
+            }
+            if c.pending.len() > 0 || c.mixed.len() > 0 {
                 if let Some(vars) = maps.get(mine) {
                     // `font-size` by the parent's font size; then the rest, by the element's
                     // own once it is known if a math function needs it.

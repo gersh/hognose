@@ -1,0 +1,284 @@
+//! What an animation sets on an element (CSS Animations 1 §4, Web Animations §5): each property
+//! its keyframes name, at the value between those of the frames around where the animation is.
+//! A first or last frame that leaves a property out has the element's own value. Values are
+//! blended by what they are (CSS Values 4 §3): lengths, percentages, numbers, colors and
+//! transforms part way, others half way flipped.
+
+use css::keyframes::Keyframes;
+use css::math::{nearest, over, plus, times};
+use css::syntax::Tok;
+use crate::*;
+use crate::ease::Ease;
+
+/// One frame as the cascade takes it.
+#[derive(Drop)]
+struct Frame {
+    at: f64,
+    sets: Vec<(usize, Spec, bool, bool)>,
+    customs: Vec<(usize, bool)>,
+    /// The easing from it to the next, if it says.
+    ease: Option<Ease>,
+}
+
+/// A keyframes rule's frames, in order.
+#[derive(Drop)]
+pub struct Ready {
+    frames: Vec<Frame>,
+    /// The properties they set, each once, and whether it is set as an inline side.
+    props: Vec<(usize, bool)>,
+}
+
+pub fn ready(k: &Keyframes, quirks: bool, c: &mut Cascade) -> Ready {
+    let mut out = Ready { frames: Vec::new(), props: Vec::new() };
+    for f in k.frames.as_slice() {
+        let mut ease: Option<Ease> = None;
+        // An `!important` declaration in a keyframe is ignored.
+        let mut decls: Vec<Decl> = Vec::new();
+        for d in f.decls.as_slice() {
+            if d.important {
+                continue;
+            }
+            let n = lower(d.name.as_slice());
+            if n.as_slice() == b"animation-timing-function" || n.as_slice() == b"-webkit-animation-timing-function" {
+                ease = match components(d.value.as_slice()).as_slice() {
+                    [one] => crate::ease::parse(one.as_slice()),
+                    _ => None,
+                };
+            } else {
+                decls.push(d.clone());
+            }
+        }
+        let (sets, customs) = settings(decls.as_slice(), quirks, c);
+        for &(p, _, _, sided) in sets.as_slice() {
+            if !out.props.iter().any(|q| q.0 == p && q.1 == sided) {
+                out.props.push((p, sided));
+            }
+        }
+        out.frames.push(Frame { at: over(f64::rounded_from(f.at), 1000000.0), sets, customs, ease });
+    }
+    out
+}
+
+impl Frame {
+    fn value(&self, p: usize, sided: bool) -> Option<Spec> {
+        let mut found: Option<Spec> = None;
+        for &(q, s, _, side) in self.sets.as_slice() {
+            if q == p && side == sided {
+                found = Some(s);
+            }
+        }
+        found
+    }
+}
+
+/// Applies `play` of `r` to element `e`, over its own declarations (at the style attribute's
+/// rank) and under its `!important` ones. Whether it sets custom properties.
+pub fn apply(r: &Ready, play: &crate::animate::Play, e: usize, c: &mut Cascade) -> bool {
+    let rank = rank(false, false, STYLE_ATTRIBUTE);
+    let at = play.at;
+    let flipped = c.rtl.get(e).copied().unwrap_or(false);
+    for &(p, sided) in r.props.as_slice() {
+        let own = c.get(e, if sided && flipped { mirror(p, Spec::Unset).0 } else { p });
+        let mut from: (f64, Spec, &Ease) = (0.0, own, &play.ease);
+        let mut to: Option<(f64, Spec)> = None;
+        let mut said = false;
+        for f in r.frames.as_slice() {
+            let Some(s) = f.value(p, sided) else {
+                continue
+            };
+            if f.at <= at {
+                from = (f.at, s, f.ease.as_ref().unwrap_or(&play.ease));
+                said = true;
+            } else if to.is_none() {
+                to = Some((f.at, s));
+                said = true;
+            }
+        }
+        if !said {
+            continue;
+        }
+        let (end, next) = to.unwrap_or((1.0, own));
+        let spec = if from.0 >= at {
+            from.1
+        } else {
+            let part = from.2.at(over(plus(at, times(from.0, -1.0)), plus(end, times(from.0, -1.0))));
+            let pending = |s: Spec| matches!(s, Spec::Pending(_));
+            if part == 0.0 {
+                from.1
+            } else if part == 1.0 {
+                next
+            } else if pending(from.1) || pending(next) {
+                let k = c.mixed.len().min(u32::MAX as usize) as u32;
+                c.mixed.push((from.1, next, part));
+                Spec::Mixed(k)
+            } else {
+                blended(p, from.1, next, part, &mut c.table)
+            }
+        };
+        c.offer_sided(e, p, Win { rank, spec }, sided);
+    }
+    // Custom properties don't blend: each flips half way from one frame that sets it to the next
+    // (to the element's own value beside the first and the last).
+    let mut done: Vec<Vec<u8>> = Vec::new();
+    let mut any = false;
+    for (n, f) in r.frames.iter().enumerate() {
+        for &(d, _) in f.customs.as_slice() {
+            let Some((name, _)) = c.customs.get(d) else {
+                continue
+            };
+            let name = name.clone();
+            if done.iter().any(|x| x.as_slice() == name.as_slice()) {
+                continue;
+            }
+            // Its declaration in the frame before, and after.
+            let mut from: (f64, Option<usize>, &Ease) = (0.0, None, &play.ease);
+            let mut to: (f64, Option<usize>) = (1.0, None);
+            for g in r.frames.as_slice().get(n..).unwrap_or(&[]) {
+                let mut own: Option<usize> = None;
+                for &(q, _) in g.customs.as_slice() {
+                    if c.customs.get(q).is_some_and(|x| x.0.as_slice() == name.as_slice()) {
+                        own = Some(q);
+                    }
+                }
+                if own.is_none() {
+                    continue;
+                }
+                if g.at <= at {
+                    from = (g.at, own, g.ease.as_ref().unwrap_or(&play.ease));
+                } else if to.1.is_none() {
+                    to = (g.at, own);
+                }
+            }
+            let part = if from.0 >= at { 0.0 } else { from.2.at(over(plus(at, times(from.0, -1.0)), plus(to.0, times(from.0, -1.0)))) };
+            if let Some(q) = if part < 0.5 { from.1 } else { to.1 } {
+                c.offer_customs(e, &[(q, false)], false, STYLE_ATTRIBUTE);
+            }
+            any = true;
+            done.push(name);
+        }
+    }
+    any
+}
+
+/// Property `p`'s initial value, where one that isn't set can be blended from it.
+fn start(p: usize) -> Option<Spec> {
+    if (p >= MARGIN && p < PADDING + 4) || p == FLOW + flow::ORIGIN_Z {
+        Some(Spec::Length(0, Unit::Px))
+    } else if p == FLOW + flow::OPACITY || p == FLOW + flow::SHRINK {
+        Some(Spec::Number(1_000_000))
+    } else if p == FLOW + flow::GROW || p == FLOW + flow::BLUR || p == ORDER {
+        Some(Spec::Number(0))
+    } else if p == BACKGROUND {
+        Some(Spec::Color(0))
+    } else if p == ORIGIN_X || p == ORIGIN_Y || p == EYE_X || p == EYE_Y {
+        Some(Spec::Percent(50_000_000))
+    } else {
+        None
+    }
+}
+
+/// `s` as a sum of terms, if it is a length or a percentage.
+fn sum(s: Spec) -> Option<css::calc::Sum> {
+    let mut t = css::calc::Sum { length: true, num: 0, v: [0; 12] };
+    let (k, x) = match s {
+        Spec::Calc(c, _) => return Some(c),
+        Spec::Percent(x) => (css::calc::PCT, x),
+        Spec::Length(x, u) => (match u {
+            Unit::Px => css::calc::PX,
+            Unit::Em => css::calc::EM,
+            Unit::Rem => css::calc::REM,
+            Unit::Ex => css::calc::EX,
+            Unit::Ch => css::calc::CH,
+            Unit::Vw => css::calc::VW,
+            Unit::Vh => css::calc::VH,
+            Unit::Vmin => css::calc::VMIN,
+            Unit::Vmax => css::calc::VMAX,
+            Unit::Cqw => css::calc::CQW,
+            Unit::Cqh => css::calc::CQH,
+            _ => return None,
+        }, x),
+        _ => return None,
+    };
+    if let Some(slot) = t.v.get_mut(k) {
+        *slot = x;
+    }
+    Some(t)
+}
+
+/// Whether property `p` may be negative.
+fn signed(p: usize) -> bool {
+    (p >= MARGIN && p < PADDING) || (p >= FLOW + flow::TOP && p <= FLOW + flow::LEFT) || p == LETTER_SPACING || p == WORD_SPACING
+        || p == TEXT_INDENT || p == ORIGIN_X || p == ORIGIN_Y || p == EYE_X || p == EYE_Y || p == FLOW + flow::ORIGIN_Z || p == VERTICAL_ALIGN
+}
+
+/// `x` and `y` blended, premultiplied (CSS Color 4 §12.3).
+fn color_between(x: u32, y: u32, t: f64) -> u32 {
+    let part = |c: u32, shift: u32| -> f64 { f64::rounded_from((c >> shift.min(24) & 255) as i64) };
+    let (ax, ay) = (part(x, 24), part(y, 24));
+    let mix = |a: f64, b: f64| plus(times(a, plus(1.0, times(t, -1.0))), times(b, t));
+    let byte = |v: f64| -> u32 { nearest(v).max(0).min(255) as u32 };
+    let a = mix(ax, ay);
+    if !(a > 0.0) {
+        return 0;
+    }
+    let one = |shift: u32| -> u32 { byte(over(mix(times(part(x, shift), ax), times(part(y, shift), ay)), a)) };
+    byte(a) << 24 | one(16) << 16 | one(8) << 8 | one(0)
+}
+
+/// The tokens of a transform property's value, none if it isn't set.
+fn tokens(s: Spec, table: &[grid::Raw]) -> Option<Vec<Tok>> {
+    match s {
+        Spec::Unset | Spec::Initial => Some(Vec::new()),
+        Spec::Grid(k) => match table.get(k as usize) {
+            Some(grid::Raw::Tokens(v)) => Some(v.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Property `p` between `a` and `b`, `t` of the way (easing may put it outside them).
+pub fn blended(p: usize, a: Spec, b: Spec, t: f64, table: &mut Vec<grid::Raw>) -> Spec {
+    let nearer = if t < 0.5 { a } else { b };
+    if p == TRANSFORM || p == ROTATE || p == SCALE || p == TRANSLATE {
+        return match (tokens(a, table.as_slice()), tokens(b, table.as_slice())) {
+            (Some(v), Some(w)) => grid::table_push(table, grid::Raw::Between(v, w, nearest(times(t, 1000000.0)))),
+            _ => nearer,
+        };
+    }
+    if p == FLOW + flow::VISIBILITY {
+        // Visible all the way between hidden and visible.
+        return if a == Spec::Key(0) || b == Spec::Key(0) { Spec::Key(0) } else { nearer };
+    }
+    let whole = |s: Spec| match s {
+        Spec::Unset | Spec::Initial => start(p).unwrap_or(s),
+        // A keyword font size is of 16 pixels.
+        Spec::Number(x) if p == FONT_SIZE => Spec::Length(x.max(0).min(1 << 40).saturating_mul(16), Unit::Px),
+        _ => s,
+    };
+    let (a, b) = (whole(a), whole(b));
+    match (a, b) {
+        (Spec::Color(x), Spec::Color(y)) => Spec::Color(color_between(x, y, t)),
+        (Spec::Number(x), Spec::Number(y)) => {
+            let z = transform::blend(x, y, t);
+            if p == FLOW + flow::Z_INDEX {
+                Spec::Number(z.saturating_add(500_000).div_euclid(1_000_000).saturating_mul(1_000_000))
+            } else if p == LINE_HEIGHT || p == FLOW + flow::GROW || p == FLOW + flow::SHRINK || p == FLOW + flow::BLUR {
+                Spec::Number(z.max(0))
+            } else if p == FLOW + flow::OPACITY || p == ORDER {
+                Spec::Number(z)
+            } else {
+                nearer
+            }
+        }
+        _ => match (sum(a), sum(b)) {
+            (Some(mut x), Some(y)) => {
+                for (slot, &w) in x.v.iter_mut().zip(y.v.iter()) {
+                    *slot = transform::blend(*slot, w, t);
+                }
+                Spec::Calc(x, !signed(p))
+            }
+            _ => nearer,
+        },
+    }
+}

@@ -81,7 +81,9 @@ pub mod svg;
 pub mod svg_arc;
 pub mod svg_clip;
 pub mod svg_css;
+mod matrix;
 pub mod turned;
+mod window;
 pub mod svg_file;
 pub mod svg_grad;
 pub mod svg_image;
@@ -336,6 +338,8 @@ pub struct Span {
     /// right borders.
     pub first: bool,
     pub last: bool,
+    /// The box whose lines it is on, or that it is in.
+    pub owner: usize,
 }
 
 /// The intrinsic size of an image, by element.
@@ -362,12 +366,10 @@ pub struct Layout {
     pub canvas: u32,
     /// The boxes of the shapes and groups inside `<svg>` elements.
     pub shapes: Vec<Span>,
-    /// The turned boxes (`rotate`), drawn turned and laid out as if not.
-    pub turns: Vec<turned::Turned>,
-    /// Each box's scale (`turned::scales`), by box; empty when nothing is scaled.
+    /// What transforms leave to do when the boxes are drawn: turns, skews and the like.
+    pub maps: turned::Maps,
+    /// Each box's scale in millionths, across and down, by box; empty when nothing is scaled.
     pub scales: Vec<(i64, i64)>,
-    /// Whether each box is mirrored across and down (`turned::mirrors`), by box.
-    pub mirrors: Vec<(bool, bool)>,
 }
 
 /// Everything layout reads.
@@ -472,48 +474,53 @@ pub fn face_of(d: &Doc, n: usize) -> usize {
     family + if s.bold { 1 } else { 0 }
 }
 
-/// The row groups' boxes: each the union of its rows.
-fn groups(boxes: &[Box], spans: &mut Vec<Span>) {
+/// The row groups' boxes as laid out: each the union of its rows, from its table's corner.
+fn groups(boxes: &[Box]) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
-    for b in boxes {
+    for (i, b) in boxes.iter().enumerate() {
         let Some(g) = b.group else {
             continue
         };
         let mut found = false;
-        let mut k: usize = 0;
-        while k < out.len() {
-            if out[k].node == g {
-                let s = out[k];
+        for s in out.iter_mut() {
+            if s.node == g {
                 let x0 = s.x.min(b.x);
                 let y0 = s.y.min(b.y);
                 let x1 = block::add(s.x, s.w).max(block::add(b.x, b.w));
                 let y1 = block::add(s.y, s.h).max(block::add(b.y, b.h));
-                out[k] = Span { node: g, x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), first: true, last: true };
+                *s = Span { node: g, x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), first: true, last: true, owner: s.owner };
                 found = true;
                 break;
             }
-            k += 1;
         }
         if !found {
-            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true });
+            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true, owner: b.parent });
         }
     }
-    spans.extend_from_slice(out.as_slice());
+    for s in out.iter_mut() {
+        if let Some(b) = boxes.get(s.owner) {
+            s.x = block::sub(s.x, b.x);
+            s.y = block::sub(s.y, b.y);
+        }
+    }
+    out
 }
 
 /// How far down the page's content reaches, which the page scrolls to: the bottom of every box,
 /// cut to what clips it, leaving out boxes that are fixed to the viewport. A root that is only
 /// as tall as the viewport (`html { height: 100% }`) still scrolls to what overflows it.
-pub fn overflow_bottom(d: &Doc, boxes: &[Box]) -> i64 {
+pub fn overflow_bottom(d: &Doc, boxes: &[Box], maps: &turned::Maps) -> i64 {
     let mut bottom: i64 = 0;
     let mut i: usize = 1;
     while i < boxes.len() {
         let b = &boxes[i];
         if b.w > 0 && b.h > 0 && !fixed(d, boxes, i) {
-            let mut end = b.y.saturating_add(b.h);
-            if let Some(c) = paint::clip_around(d, boxes, i) {
-                end = end.min(c.1.saturating_add(c.3));
+            let mut r = (b.x, b.y, b.w, b.h);
+            if let Some(c) = paint::clip_around(d, boxes, maps, i) {
+                r.3 = r.3.min(block::sub(c.1.saturating_add(c.3), b.y)).max(0);
             }
+            let r = maps.rect(i, r);
+            let end = r.1.saturating_add(r.3);
             bottom = bottom.max(end);
         }
         i += 1;
@@ -585,41 +592,34 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
     block::heights(d, &mut boxes, &mut ifcs);
     block::place(&mut boxes);
     position::place(d, &mut boxes);
+    let groups = groups(&boxes);
+    let (maps, scales) = turned::transform(d, &mut boxes);
     let mut spans = inline::spans(d, &boxes, &ifcs);
     let culled = inline::culled_spans(d, spans.as_slice());
     spans.extend_from_slice(culled.as_slice());
-    let scales = turned::scales(d, boxes.as_slice());
-    turned::scale_spans(boxes.as_slice(), ifcs.as_slice(), scales.as_slice(), &mut spans);
-    groups(&boxes, &mut spans);
+    for s in groups.as_slice() {
+        if let Some(b) = boxes.get(s.owner) {
+            spans.push(Span { x: block::add(b.x, s.x), y: block::add(b.y, s.y), ..*s });
+        }
+    }
+    turned::scale_spans(boxes.as_slice(), scales.as_slice(), &mut spans);
     let width = full.max(0).min(1 << 20) * 64;
     let mut height = d.height.max(0).min(1 << 20) * 64;
     if boxes.len() > 0 {
-        height = height.max(boxes[0].h).max(overflow_bottom(d, &boxes));
+        height = height.max(boxes[0].h).max(overflow_bottom(d, &boxes, &maps));
     }
     let canvas = paint::canvas_color(d, root);
     let mut shapes: Vec<Span> = Vec::new();
-    let mirrors = turned::mirrors(d, boxes.as_slice());
     for i in 0..boxes.len() {
         let Some(b) = boxes.get(i) else {
             continue
         };
         if b.kind == Kind::Image && block::is_svg(d, b.node) {
             let area = (block::add(b.x, b.content_left()), block::add(b.y, b.content_top()), b.content_width(), block::sub(b.h, b.vertical_extra()).max(0));
-            // In a mirrored box, the shapes are mirrored within the drawing's area.
-            let (mx, my) = mirrors.get(i).copied().unwrap_or((false, false));
-            let (ax, ay, aw, ah) = area;
             for s in svg::boxes(d, b.node, area).as_slice() {
-                let mut t = s.clone();
-                if mx {
-                    t.x = block::sub(block::add(ax, block::sub(aw, block::sub(s.x, ax))), s.w);
-                }
-                if my {
-                    t.y = block::sub(block::add(ay, block::sub(ah, block::sub(s.y, ay))), s.h);
-                }
-                shapes.push(t);
+                shapes.push(Span { owner: i, ..*s });
             }
         }
     }
-    let turns = turned::turns(d, boxes.as_slice());
-    Layout { boxes, ifcs, spans, width, height, canvas, shapes, turns, scales, mirrors }
+    Layout { boxes, ifcs, spans, width, height, canvas, shapes, maps, scales }
 }

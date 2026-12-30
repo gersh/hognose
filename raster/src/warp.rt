@@ -1,0 +1,229 @@
+//! Moving what was drawn (CSS Transforms 1 §6 and 2 §7): the pixels a group changed since a
+//! snapshot are drawn again where a 3 × 3 matrix puts them, which may turn, mirror, skew and
+//! foreshorten. Each place inside the clip blends the four changed pixels around the point its
+//! center comes from; an unchanged one lets what is under it show.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use crate::{Canvas, MAX_SIDE, within};
+
+/// A matrix, row by row, of points `(x, y, 1)` in 1/64 pixels: the point it makes of one is the
+/// first two results over the third.
+#[derive(Clone, Copy, Drop)]
+pub struct Warp {
+    pub m: [f64; 9],
+}
+
+pub const STILL: Warp = Warp { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] };
+
+fn plain(x: MaybeNan<f64>) -> f64 {
+    f64::from_bits(x.to_bits())
+}
+
+fn plus(a: f64, b: f64) -> f64 {
+    plain(MaybeNan::new(a) + MaybeNan::new(b))
+}
+
+fn less(a: f64, b: f64) -> f64 {
+    plain(MaybeNan::new(a) - MaybeNan::new(b))
+}
+
+fn times(a: f64, b: f64) -> f64 {
+    plain(MaybeNan::new(a) * MaybeNan::new(b))
+}
+
+fn over(a: f64, b: f64) -> f64 {
+    plain(MaybeNan::new(a) / MaybeNan::new(b))
+}
+
+impl Warp {
+    fn at(&self, i: usize) -> f64 {
+        self.m.get(i).copied().unwrap_or(0.0)
+    }
+
+    /// `self` after `first`.
+    pub fn after(&self, first: &Warp) -> Warp {
+        let mut m = [0.0; 9];
+        for r in 0..3usize {
+            for c in 0..3usize {
+                let mut s = 0.0;
+                for k in 0..3usize {
+                    s = plus(s, times(self.at(r * 3 + k), first.at(k * 3 + c)));
+                }
+                if let Some(slot) = m.get_mut(r * 3 + c) {
+                    *slot = s;
+                }
+            }
+        }
+        Warp { m }
+    }
+
+    /// Where the point goes: `None` behind the viewer (or on the edge of sight).
+    pub fn apply(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let w = plus(plus(times(self.at(6), x), times(self.at(7), y)), self.at(8));
+        if !(w > 0.000001) {
+            return None;
+        }
+        let px = plus(plus(times(self.at(0), x), times(self.at(1), y)), self.at(2));
+        let py = plus(plus(times(self.at(3), x), times(self.at(4), y)), self.at(5));
+        Some((over(px, w), over(py, w)))
+    }
+
+    /// The matrix that undoes this one, if one does.
+    pub fn inverse(&self) -> Option<Warp> {
+        // The minor of the rows and columns named.
+        let cross = |a: usize, b: usize, c: usize, d: usize| -> f64 { less(times(self.at(a), self.at(d)), times(self.at(b), self.at(c))) };
+        let (c0, c1, c2) = (cross(4, 5, 7, 8), cross(5, 3, 8, 6), cross(3, 4, 6, 7));
+        let det = plus(plus(times(self.at(0), c0), times(self.at(1), c1)), times(self.at(2), c2));
+        if !(det.abs() > 0.000000000001) {
+            return None;
+        }
+        let by = |x: f64| over(x, det);
+        Some(Warp {
+            m: [
+                by(c0), by(cross(2, 1, 8, 7)), by(cross(1, 2, 4, 5)),
+                by(c1), by(cross(0, 2, 6, 8)), by(cross(2, 0, 5, 3)),
+                by(c2), by(cross(1, 0, 7, 6)), by(cross(0, 1, 3, 4)),
+            ],
+        })
+    }
+
+    /// The same with points counted from `from` and what it makes of them from `onto`.
+    pub fn seen(&self, from: (i64, i64), onto: (i64, i64)) -> Warp {
+        let (x, y) = (f64::rounded_from(from.0), f64::rounded_from(from.1));
+        let there = Warp { m: [1.0, 0.0, x, 0.0, 1.0, y, 0.0, 0.0, 1.0] };
+        let (x, y) = (f64::rounded_from(onto.0), f64::rounded_from(onto.1));
+        let back = Warp { m: [1.0, 0.0, less(0.0, x), 0.0, 1.0, less(0.0, y), 0.0, 0.0, 1.0] };
+        back.after(self).after(&there)
+    }
+
+    /// The same on a page drawn at `percent`.
+    pub fn zoomed(&self, percent: i64) -> Warp {
+        let z = over(f64::rounded_from(percent.max(1)), 100.0);
+        let up = Warp { m: [z, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 1.0] };
+        let down = Warp { m: [over(1.0, z), 0.0, 0.0, 0.0, over(1.0, z), 0.0, 0.0, 0.0, 1.0] };
+        up.after(self).after(&down)
+    }
+}
+
+/// `x` (1/64 pixels) as the pixel before it by centers, and how far past its center it is, out
+/// of 256.
+fn between(x: f64) -> (i64, u32) {
+    let at = less(over(x, 64.0), 0.5);
+    let low = at.floor();
+    let part: i64 = FloatCast::cast(times(less(at, low), 256.0).round());
+    let low: i64 = FloatCast::cast(low);
+    (low, part.max(0).min(256) as u32)
+}
+
+/// The pixel at `(x, y)`, if it is on a canvas `w` wide and is among the changed ones.
+fn changed(now: &[u32], was: &[u32], w: usize, x: i64, y: i64) -> Option<u32> {
+    if x < 0 || y < 0 || x >= MAX_SIDE as i64 || y >= MAX_SIDE as i64 || x as usize >= w {
+        return None;
+    }
+    let k = (y as usize).saturating_mul(w).saturating_add(x as usize);
+    let a = *now.get(k)?;
+    if a == *was.get(k)? { None } else { Some(a) }
+}
+
+/// The part of `w` out of 65536 of each channel of `c`, added to `sum`.
+fn weigh(sum: [u32; 3], c: u32, w: u32) -> [u32; 3] {
+    let w = w.min(65536);
+    [
+        sum[0].saturating_add((c >> 16 & 255) * w),
+        sum[1].saturating_add((c >> 8 & 255) * w),
+        sum[2].saturating_add((c & 255) * w),
+    ]
+}
+
+impl Canvas {
+    /// What was drawn since `before` (a `snapshot`) put where `to` maps it; `back` undoes `to`.
+    /// Those pixels are first put back as they were.
+    pub fn warp(&mut self, before: &[u32], to: &Warp, back: &Warp) {
+        let w = self.width;
+        let n = self.pixels.len().min(before.len());
+        if w == 0 || n == 0 {
+            return;
+        }
+        // Where the changes are.
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for (i, (a, b)) in self.pixels.iter().zip(before.iter()).enumerate() {
+            if a != b {
+                let (x, y) = (i % w, i / w);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x.saturating_add(1));
+                y1 = y1.max(y.saturating_add(1));
+            }
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let after = self.pixels.clone();
+        for (px, &was) in self.pixels.iter_mut().zip(before.iter()) {
+            *px = was;
+        }
+        // Where they go: the bounds of their box's corners, or anywhere if one is out of sight.
+        let edge = |v: usize| -> f64 { f64::rounded_from(v.min(MAX_SIDE) as i64 * 64) };
+        let mut reach: Option<(f64, f64, f64, f64)> = None;
+        let mut seen = true;
+        for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            match to.apply(edge(x), edge(y)) {
+                Some((px, py)) => {
+                    reach = Some(match reach {
+                        Some(r) => (r.0.min(px), r.1.min(py), r.2.max(px), r.3.max(py)),
+                        None => (px, py, px, py),
+                    });
+                }
+                None => seen = false,
+            }
+        }
+        let (mut left, mut top, mut right, mut bottom) = (self.cx0, self.cy0, self.cx1, self.cy1);
+        if let (true, Some(r)) = (seen, reach) {
+            let whole = |v: f64| -> i64 {
+                let k: i64 = FloatCast::cast(over(v, 64.0));
+                k.max(-(1 << 40)).min(1 << 40)
+            };
+            left = within(whole(r.0) - 2, self.cx0, self.cx1);
+            top = within(whole(r.1) - 2, self.cy0, self.cy1);
+            right = within(whole(r.2) + 2, left, self.cx1);
+            bottom = within(whole(r.3) + 2, top, self.cy1);
+        }
+        for y in top..bottom {
+            for x in left..right {
+                let cx = plus(edge(x), 32.0);
+                let cy = plus(edge(y), 32.0);
+                let Some((u, v)) = back.apply(cx, cy) else {
+                    continue
+                };
+                let (sx, fx) = between(u);
+                let (sy, fy) = between(v);
+                let (fx, fy) = (fx.min(256), fy.min(256));
+                let k = y.saturating_mul(w).saturating_add(x);
+                let Some(&under) = before.get(k) else {
+                    continue
+                };
+                let mut sum = [32768u32; 3];
+                let mut any = false;
+                for (dx, dy, part) in [(0i64, 0i64, (256 - fx).saturating_mul(256 - fy)), (1, 0, fx.saturating_mul(256 - fy)), (0, 1, (256 - fx).saturating_mul(fy)), (1, 1, fx.saturating_mul(fy))] {
+                    if part == 0 {
+                        continue;
+                    }
+                    let c = match changed(after.as_slice(), before, w, sx.saturating_add(dx), sy.saturating_add(dy)) {
+                        Some(c) => {
+                            any = true;
+                            c
+                        }
+                        None => under,
+                    };
+                    sum = weigh(sum, c, part);
+                }
+                if any {
+                    if let Some(px) = self.pixels.get_mut(k) {
+                        *px = (sum[0] >> 16).min(255) << 16 | (sum[1] >> 16).min(255) << 8 | (sum[2] >> 16).min(255);
+                    }
+                }
+            }
+        }
+    }
+}

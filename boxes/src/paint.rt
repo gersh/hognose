@@ -8,7 +8,9 @@ use font::{Cache, Font};
 use html::Tag;
 use raster::text::text_in;
 use raster::{Canvas, Rect, Shape};
+use raster::warp::Warp;
 use visual::{Border, BorderStyle};
+use crate::turned::Maps;
 
 /// Something to draw, in 1/64 pixels on the page.
 #[derive(Clone, Drop)]
@@ -60,9 +62,9 @@ pub enum Item {
     /// of 255).
     Fade { alpha: u32 },
     Unfade,
-    /// What follows, up to the matching `Unturn`, is drawn turned `turn` millidegrees clockwise
-    /// about `(x, y)`.
-    Turn { turn: i64, x: i64, y: i64 },
+    /// What follows, up to the matching `Unturn`, is drawn where `to` maps it, which `back`
+    /// undoes; nothing of it is shown if there is no map. `area` (x, y, w, h) is its box.
+    Turn { map: Option<(raster::warp::Warp, raster::warp::Warp)>, area: (i64, i64, i64, i64) },
     Unturn,
     /// A background drawn through text (`through.rt`): what follows up to `Stencil` is the
     /// background, what follows up to `Unknock` its mask, in white.
@@ -664,15 +666,16 @@ fn corners_of(d: &Doc, b: &Box) -> Option<Shape> {
 
 /// The rounded padding boxes of what clips box `i` from around it (`clip_around`'s boxes
 /// that have rounded corners), as `Corners` items.
-fn corners_around(d: &Doc, boxes: &[Box], i: usize, out: &mut Vec<Item>) {
+fn corners_around(d: &Doc, boxes: &[Box], maps: &Maps, i: usize, out: &mut Vec<Item>) {
     let Some(b) = get(boxes, i) else {
         return
     };
     let cb = if b.out { crate::position::containing(d, boxes, i) } else { usize::MAX };
     let mut active = !b.out;
     let mut p = b.parent;
+    let frame = maps.number(p);
     for _ in 0..boxes.len() {
-        if p == 0 || p >= boxes.len() {
+        if p == 0 || p >= boxes.len() || maps.number(p) != frame {
             break;
         }
         if p == cb {
@@ -693,9 +696,9 @@ fn corners_around(d: &Doc, boxes: &[Box], i: usize, out: &mut Vec<Item>) {
 
 /// Whether the rounded corners of what clips box `i` from around it cut the pixel whose top left
 /// is `(x, y)` away (its center outside one of them).
-pub fn cut_by_corners(d: &Doc, boxes: &[Box], i: usize, x: i64, y: i64) -> bool {
+pub fn cut_by_corners(d: &Doc, l: &Layout, i: usize, x: i64, y: i64) -> bool {
     let mut items: Vec<Item> = Vec::new();
-    corners_around(d, boxes, i, &mut items);
+    corners_around(d, l.boxes.as_slice(), &l.maps, i, &mut items);
     for item in items.as_slice() {
         if let Item::Corners { shape } = item {
             if !crate::round::contains(*shape, add(x, 32), add(y, 32)) {
@@ -730,14 +733,15 @@ fn positioned(d: &Doc, b: &Box) -> bool {
     b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.position != visual::Position::Static
 }
 
-/// How far a box is turned (`rotate`), in millidegrees.
-fn turn_of(d: &Doc, b: &Box) -> i64 {
-    if b.kind != Kind::Root && b.kind != Kind::Anonymous { visual_of(d, b.node).turn } else { 0 }
+/// Whether an element with `v` makes a stacking context for its transform, or one its children
+/// are seen by (CSS Transforms 1 §3, 2 §7).
+fn transforms(v: &visual::Visual) -> bool {
+    v.moves != 0 || v.flow.perspective > 0 || v.flow.solid
 }
 
-/// Whether a box is drawn as a group of its own: partly transparent, or turned.
+/// Whether a box is drawn as a group of its own: partly transparent, or transformed.
 fn grouped(d: &Doc, b: &Box) -> bool {
-    alpha_of(d, b) < 255 || turn_of(d, b) != 0
+    alpha_of(d, b) < 255 || (b.kind != Kind::Root && b.kind != Kind::Anonymous && transforms(&visual_of(d, b.node)))
 }
 
 /// A box's `opacity`, out of 255.
@@ -747,15 +751,17 @@ fn alpha_of(d: &Doc, b: &Box) -> u8 {
 
 /// What clips box `i` from around it: the padding boxes of its ancestors whose `overflow`
 /// clips, where an absolutely positioned box is clipped only by its containing block and the
-/// boxes around that. None if nothing does.
-pub fn clip_around(d: &Doc, boxes: &[Box], i: usize) -> Option<(i64, i64, i64, i64)> {
+/// boxes around that. Only those under the same map are looked at: a map's group is clipped by
+/// what is around it once it is mapped. None if nothing does.
+pub fn clip_around(d: &Doc, boxes: &[Box], maps: &Maps, i: usize) -> Option<(i64, i64, i64, i64)> {
     let b = get(boxes, i)?;
     let cb = if b.out { crate::position::containing(d, boxes, i) } else { usize::MAX };
     let mut active = !b.out;
     let mut clip: Option<(i64, i64, i64, i64)> = None;
     let mut p = b.parent;
+    let frame = maps.number(p);
     let mut steps: usize = 0;
-    while p > 0 && p < boxes.len() && steps < boxes.len() {
+    while p > 0 && p < boxes.len() && steps < boxes.len() && maps.number(p) == frame {
         if p == cb {
             active = true;
         }
@@ -835,8 +841,7 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
         let x0 = round_px(area.0).saturating_mul(64);
         let y0 = round_px(area.1).saturating_mul(64);
         let snapped = (x0, y0, sub(round_px(add(area.0, area.2)).saturating_mul(64), x0), sub(round_px(add(area.1, area.3)).saturating_mul(64), y0));
-        let flip = l.mirrors.get(i).copied().unwrap_or((false, false));
-        crate::svg_paint::items_flipped(d, b.node, snapped, flip, out);
+        crate::svg_paint::items(d, b.node, snapped, out);
         out.push(Item::Unclip);
     } else if b.kind == Kind::Image {
         let area = (add(b.x, b.content_left()), add(b.y, b.content_top()), b.content_width(), sub(b.h, b.vertical_extra()).max(0));
@@ -1066,7 +1071,7 @@ fn flat(d: &Doc, l: &Layout, i: usize) -> bool {
         return false;
     }
     let f = visual_of(d, b.node).flow;
-    f.position != visual::Position::Static && f.position != visual::Position::Fixed && f.z_auto && f.alpha == 255 && visual_of(d, b.node).turn == 0
+    f.position != visual::Position::Static && f.position != visual::Position::Fixed && f.z_auto && f.alpha == 255 && !transforms(&visual_of(d, b.node))
 }
 
 /// The positioned (or partly transparent) boxes in box `start`, outside one another, in tree
@@ -1223,9 +1228,9 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
             Layer::Box(i) => i,
         };
         if i != 0 {
-            if let Some((x, y, w, h)) = clip_around(d, l.boxes.as_slice(), i) {
+            if let Some((x, y, w, h)) = clip_around(d, l.boxes.as_slice(), &l.maps, i) {
                 out.push(Item::Clip { x, y, w, h });
-                corners_around(d, l.boxes.as_slice(), i, &mut out);
+                corners_around(d, l.boxes.as_slice(), &l.maps, i, &mut out);
                 work.push(Layer::Unclip);
             }
         }
@@ -1236,12 +1241,9 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
                 out.push(Item::Fade { alpha: alpha as u32 });
                 work.push(Layer::Unfade);
             }
-            // Turned: the box and what is in it, as a group turned about its origin.
-            let turn = turn_of(d, b);
-            if turn != 0 {
-                let v = visual_of(d, b.node);
-                let at = |l: visual::Len, size: i64| -> i64 { crate::block::resolve(d, l, size).unwrap_or(size / 2) };
-                out.push(Item::Turn { turn, x: add(b.x, at(v.origin[0], b.w)), y: add(b.y, at(v.origin[1], b.h)) });
+            // Turned: the box and what is in it, as a group.
+            if let Some(m) = l.maps.begun(i) {
+                out.push(Item::Turn { map: m.own, area: (b.x, b.y, b.w, b.h) });
                 work.push(Layer::Unturn);
             }
         }
@@ -1351,7 +1353,9 @@ fn unround(c: &mut Canvas, rounds: &mut Vec<(usize, Shape, Vec<u32>)>, depth: us
 const MAX_FADES: usize = 8;
 
 pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Cache>, images: &[Bitmap], scroll: i64) {
-    let dy = clamp(scroll).saturating_mul(64);
+    // Where the canvas is on the page.
+    let mut dx: i64 = 0;
+    let mut dy = clamp(scroll).saturating_mul(64);
     // A cache for each font, web fonts too.
     let want = fonts.len().max(FONTS).min(64);
     while caches.len() < want {
@@ -1364,11 +1368,19 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
     let mut rounds: Vec<(usize, Shape, Vec<u32>)> = Vec::new();
     // The open opacity groups: each one's opacity and the canvas before it.
     let mut fades: Vec<(u32, Vec<u32>)> = Vec::new();
-    // The open turned groups: each one's turn, origin and the canvas before it.
-    let mut turns: Vec<(i64, i64, i64, Vec<u32>)> = Vec::new();
+    // The open turned groups: each one's map and what undoes it, the canvas before it, and
+    // where the canvas was.
+    let mut turns: Vec<(Option<(Warp, Warp)>, Vec<u32>, (i64, i64))> = Vec::new();
     // The open backgrounds drawn through text: the canvas before each, and with it.
     let mut knocks: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
     for item in items {
+        let moved;
+        let item = if dx == 0 {
+            item
+        } else {
+            moved = crate::window::aside(item, dx);
+            &moved
+        };
         match item {
             Item::Clip { x, y, w, h } => {
                 let top = if clips.len() > 0 { clips[clips.len() - 1] } else { base };
@@ -1393,11 +1405,20 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                     fades.push((255, Vec::new()));
                 }
             }
-            Item::Turn { turn, x, y } => {
-                if turns.len() < MAX_FADES {
-                    turns.push((*turn, *x, sub(*y, dy), c.snapshot()));
-                } else {
-                    turns.push((0, 0, 0, Vec::new()));
+            Item::Turn { map, area } => {
+                // What is around the group clips it once it is mapped.
+                clips.push(if map.is_some() { base } else { Rect { x: 0, y: 0, w: 0, h: 0 } });
+                c.clip(clips[clips.len() - 1]);
+                match map {
+                    Some((to, back)) if turns.len() < MAX_FADES => {
+                        let around = (dx, dy);
+                        let (left, top) = (clamp(base.x).saturating_mul(64), clamp(base.y).saturating_mul(64));
+                        let size = (clamp(base.w).saturating_mul(64), clamp(base.h).saturating_mul(64));
+                        let o = crate::window::origin(to, back, *area, (add(dx, left), add(dy, top)), size);
+                        (dx, dy) = (sub(o.0, left), sub(o.1, top));
+                        turns.push((Some((to.seen((dx, dy), around), back.seen(around, (dx, dy)))), c.snapshot(), around));
+                    }
+                    _ => turns.push((None, Vec::new(), (dx, dy))),
                 }
             }
             Item::Knock => {
@@ -1419,10 +1440,14 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                 }
             }
             Item::Unturn => {
-                if let Some((turn, x, y, before)) = turns.pop() {
-                    if turn != 0 {
-                        c.turn(before.as_slice(), turn, x, y);
+                unround(c, &mut rounds, clips.len());
+                clips.pop();
+                c.clip(if clips.len() > 0 { clips[clips.len() - 1] } else { base });
+                if let Some((map, before, around)) = turns.pop() {
+                    if let Some((to, back)) = map {
+                        c.warp(before.as_slice(), &to, &back);
                     }
+                    (dx, dy) = around;
                 }
             }
             Item::Unfade => {

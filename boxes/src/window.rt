@@ -1,0 +1,92 @@
+//! Where on the canvas a mapped group is drawn before `raster::warp` puts it in its place: the
+//! part of it that will be seen may lie off the canvas until then, so the group is moved, by
+//! whole pixels, to have that part on it.
+
+use crate::block::{add, sub};
+use crate::paint::Item;
+use raster::shape::Shape;
+use raster::warp::Warp;
+
+const PX: i64 = 64;
+
+/// The bounds of `r` (x0, y0, x1, y1 in 1/64 px) mapped by `m`; none if a corner is out of sight.
+fn bounds(m: &Warp, r: (i64, i64, i64, i64)) -> Option<(i64, i64, i64, i64)> {
+    let mut found: Option<(i64, i64, i64, i64)> = None;
+    for (x, y) in [(r.0, r.1), (r.2, r.1), (r.0, r.3), (r.2, r.3)] {
+        let (px, py) = m.apply(f64::rounded_from(x), f64::rounded_from(y))?;
+        let (px, py) = (crate::block::clamp(css::math::nearest(px)), crate::block::clamp(css::math::nearest(py)));
+        found = Some(match found {
+            Some(f) => (f.0.min(px), f.1.min(py), f.2.max(px), f.3.max(py)),
+            None => (px, py, px, py),
+        });
+    }
+    found
+}
+
+/// How far from the page's origin (1/64 px) the canvas, `size` large, is put to draw the group
+/// that `to` maps and `back` undoes. `around` is where it is for what is around the group;
+/// `area` (x, y, w, h) is the group's box.
+pub fn origin(to: &Warp, back: &Warp, area: (i64, i64, i64, i64), around: (i64, i64), size: (i64, i64)) -> (i64, i64) {
+    let whole = (area.0, area.1, add(area.0, area.2), add(area.1, area.3));
+    let there = (around.0, around.1, add(around.0, size.0), add(around.1, size.1));
+    // The part of the box that is seen.
+    let seen = match (bounds(to, whole), bounds(back, there)) {
+        (Some(b), Some(s)) if b.0 < there.2 && b.2 > there.0 && b.1 < there.3 && b.3 > there.1 => {
+            (s.0.max(whole.0), s.1.max(whole.1), s.2.min(whole.2), s.3.min(whole.3))
+        }
+        _ => return around,
+    };
+    let one = |low: i64, high: i64, from: i64, long: i64| -> i64 {
+        if high <= low || (low >= from && high <= add(from, long)) {
+            return from;
+        }
+        // In the middle of the canvas.
+        let off = sub(sub(add(low, high) / 2, long / 2), from);
+        add(from, off.div_euclid(PX).saturating_mul(PX))
+    };
+    (one(seen.0, seen.2, around.0, size.0), one(seen.1, seen.3, around.1, size.1))
+}
+
+/// `it` moved left by `dx`.
+pub fn aside(it: &Item, dx: i64) -> Item {
+    let mut out = it.clone();
+    let left = |s: &mut Shape| s.x = sub(s.x, dx);
+    match &mut out {
+        Item::Fill { x, .. }
+        | Item::Text { x, .. }
+        | Item::Shadowed { x, .. }
+        | Item::Picture { x, .. }
+        | Item::Icon { x, .. }
+        | Item::Clip { x, .. }
+        | Item::Mask { x, .. } => *x = sub(*x, dx),
+        Item::Corners { shape } | Item::Gradient { shape, .. } => left(shape),
+        Item::Radial { shape, cx, .. } | Item::Conic { shape, cx, .. } => {
+            left(shape);
+            *cx = sub(*cx, dx);
+        }
+        Item::Round { shape, inner, .. } => {
+            left(shape);
+            if let Some(i) = inner {
+                left(i);
+            }
+        }
+        Item::Shadow { shape, hole, .. } => {
+            left(shape);
+            left(hole);
+        }
+        Item::Framed { x, clip, .. } => {
+            *x = sub(*x, dx);
+            left(clip);
+        }
+        Item::Tiles { x, area, .. } => {
+            *x = sub(*x, dx);
+            left(area);
+        }
+        Item::Shaded { x, shade, .. } => {
+            *x = sub(*x, dx);
+            shade.e = sub(shade.e, dx);
+        }
+        Item::Unclip | Item::Fade { .. } | Item::Unfade | Item::Turn { .. } | Item::Unturn | Item::Knock | Item::Stencil | Item::Unknock => {}
+    }
+    out
+}

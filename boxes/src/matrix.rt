@@ -1,0 +1,239 @@
+//! Matrices of points in space (CSS Transforms 2 §4): what an element's transform makes of the
+//! points of its box, in 1/64 pixels.
+
+use css::math::{over, plus, times};
+use raster::warp::Warp;
+use visual::transform::{Part, Step};
+use crate::{Doc, block::resolve};
+
+/// Row by row, of points `(x, y, z, 1)`.
+#[derive(Clone, Copy, Drop)]
+pub struct Matrix {
+    pub m: [f64; 16],
+}
+
+pub const STILL: Matrix = Matrix { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] };
+
+fn less(a: f64, b: f64) -> f64 {
+    plus(a, times(b, -1.0))
+}
+
+/// The sine and cosine of `degrees`, exact at quarter turns.
+fn turn(degrees: f64) -> (f64, f64) {
+    let r = less(degrees, times(360.0, over(degrees, 360.0).floor()));
+    if r == 0.0 {
+        (0.0, 1.0)
+    } else if r == 90.0 {
+        (1.0, 0.0)
+    } else if r == 180.0 {
+        (0.0, -1.0)
+    } else if r == 270.0 {
+        (-1.0, 0.0)
+    } else {
+        let a = times(r, 0.017453292519943295);
+        (a.sin(), a.cos())
+    }
+}
+
+/// The matrix of a turn about axis `v` by `degrees`.
+fn turned(v: [f64; 3], degrees: f64) -> Matrix {
+    let long = v[0].hypot(v[1]).hypot(v[2]);
+    if !(long > 0.0) {
+        return STILL;
+    }
+    let (x, y, z) = (over(v[0], long), over(v[1], long), over(v[2], long));
+    let (s, c) = turn(degrees);
+    let k = less(1.0, c);
+    let pair = |a: f64, b: f64, side: f64| plus(times(times(a, b), k), times(side, s));
+    let on = |a: f64| plus(times(times(a, a), k), c);
+    Matrix {
+        m: [
+            on(x), pair(x, y, times(z, -1.0)), pair(x, z, y), 0.0,
+            pair(x, y, z), on(y), pair(y, z, times(x, -1.0)), 0.0,
+            pair(x, z, times(y, -1.0)), pair(y, z, x), on(z), 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn moved(x: f64, y: f64, z: f64) -> Matrix {
+    Matrix { m: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z, 0.0, 0.0, 0.0, 1.0] }
+}
+
+/// What a viewer `d` (1/64 pixels) away sees; everything as it is if `d` is 0.
+pub fn seen_from(d: i64) -> Matrix {
+    let mut out = STILL;
+    if d > 0 {
+        out.m[14] = over(-1.0, f64::rounded_from(d));
+    }
+    out
+}
+
+impl Matrix {
+    fn at(&self, i: usize) -> f64 {
+        self.m.get(i).copied().unwrap_or(0.0)
+    }
+
+    /// `self` after `first`.
+    pub fn after(&self, first: &Matrix) -> Matrix {
+        let mut m = [0.0; 16];
+        for r in 0..4usize {
+            for c in 0..4usize {
+                let mut s = 0.0;
+                for k in 0..4usize {
+                    s = plus(s, times(self.at(r * 4 + k), first.at(k * 4 + c)));
+                }
+                if let Some(slot) = m.get_mut(r * 4 + c) {
+                    *slot = s;
+                }
+            }
+        }
+        Matrix { m }
+    }
+
+    /// The same about the point `(x, y, z)`.
+    pub fn about(&self, x: f64, y: f64, z: f64) -> Matrix {
+        moved(x, y, z).after(self).after(&moved(times(x, -1.0), times(y, -1.0), times(z, -1.0)))
+    }
+
+    /// What it makes of the plane the box is on, seen flat.
+    pub fn flat(&self) -> Warp {
+        let m = &self.m;
+        Warp { m: [m[0], m[1], m[3], m[4], m[5], m[7], m[12], m[13], m[15]] }
+    }
+
+    /// The determinant.
+    fn det(&self) -> f64 {
+        let mut out = 0.0;
+        for c in 0..4usize {
+            // The minor of the first row and column `c`.
+            let mut n = [0.0; 9];
+            let mut k: usize = 0;
+            for i in 4..16usize {
+                if i % 4 != c {
+                    if let Some(slot) = n.get_mut(k) {
+                        *slot = self.at(i);
+                    }
+                    k = k.saturating_add(1);
+                }
+            }
+            let part = times(self.at(c), det3(&n));
+            out = if c % 2 == 0 { plus(out, part) } else { less(out, part) };
+        }
+        out
+    }
+
+    /// Whether the back of the plane is seen.
+    pub fn backwards(&self) -> bool {
+        times(det3(&self.flat().m), self.det()) < 0.0
+    }
+
+    fn is_flat(&self) -> bool {
+        let m = &self.m;
+        m[2] == 0.0 && m[6] == 0.0 && m[8] == 0.0 && m[9] == 0.0 && m[10] == 1.0 && m[11] == 0.0 && m[12] == 0.0 && m[13] == 0.0 && m[14] == 0.0 && m[15] == 1.0
+    }
+}
+
+fn det3(n: &[f64; 9]) -> f64 {
+    let cross = |a: usize, b: usize, c: usize, d: usize| -> f64 {
+        let at = |i: usize| n.get(i).copied().unwrap_or(0.0);
+        less(times(at(a), at(d)), times(at(b), at(c)))
+    };
+    plus(less(times(n[0], cross(4, 5, 7, 8)), times(n[1], cross(3, 5, 6, 8))), times(n[2], cross(3, 4, 6, 7)))
+}
+
+/// The matrix of one step on a border box `w` by `h`.
+fn one(d: &Doc, s: Step, w: i64, h: i64) -> Matrix {
+    match s {
+        Step::Move(x, y, z) => moved(
+            f64::rounded_from(resolve(d, x, w).unwrap_or(0)),
+            f64::rounded_from(resolve(d, y, h).unwrap_or(0)),
+            f64::rounded_from(z),
+        ),
+        Step::Scale(x, y, z) => Matrix { m: [x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0] },
+        Step::Turn(axis, degrees) => turned(axis, degrees),
+        Step::Skew(x, y) => {
+            let tan = |a: f64| -> f64 {
+                let (s, c) = turn(a);
+                if c == 0.0 { 0.0 } else { over(s, c) }
+            };
+            let mut out = STILL;
+            out.m[1] = tan(x);
+            out.m[4] = tan(y);
+            out
+        }
+        Step::Matrix(n) => {
+            // A column at a time, its lengths in pixels.
+            let mut out = STILL;
+            for (i, &x) in n.iter().enumerate() {
+                let (c, r) = (i / 4, i % 4);
+                let x = if c == 3 && r < 3 { times(x, 64.0) } else if c < 3 && r == 3 { over(x, 64.0) } else { x };
+                if let Some(slot) = out.m.get_mut(r * 4 + c) {
+                    *slot = x;
+                }
+            }
+            out
+        }
+        Step::Far(far) => seen_from(far),
+    }
+}
+
+/// The matrix of `steps`, the last applied first.
+pub fn of_steps(d: &Doc, steps: &[Step], w: i64, h: i64) -> Matrix {
+    let mut out = STILL;
+    for &s in steps {
+        out = out.after(&one(d, s, w, h));
+    }
+    out
+}
+
+/// The matrix of one property's steps.
+pub fn of_part(d: &Doc, p: &Part, w: i64, h: i64) -> Matrix {
+    let steps = of_steps(d, p.steps.as_slice(), w, h);
+    if p.from.len() == 0 && p.to.len() == 0 {
+        return steps;
+    }
+    steps.after(&between(&of_steps(d, p.from.as_slice(), w, h), &of_steps(d, p.to.as_slice(), w, h), p.part))
+}
+
+/// A flat matrix taken apart (Transforms 1 §11.1): its translation, scale, turn (radians) and
+/// skew.
+fn apart(a: &Matrix) -> Option<([f64; 2], [f64; 2], f64, f64)> {
+    let (x0, x1, y0, y1) = (a.m[0], a.m[4], a.m[1], a.m[5]);
+    let det = less(times(x0, y1), times(x1, y0));
+    if det == 0.0 {
+        return None;
+    }
+    let sx = x0.hypot(x1);
+    let (ux, uy) = (over(x0, sx), over(x1, sx));
+    let skew = plus(times(ux, y0), times(uy, y1));
+    let (vx, vy) = (less(y0, times(ux, skew)), less(y1, times(uy, skew)));
+    let mut sy = vx.hypot(vy);
+    if det < 0.0 {
+        sy = times(sy, -1.0);
+    }
+    Some(([a.m[3], a.m[7]], [sx, sy], uy.atan2(ux), over(skew, sy)))
+}
+
+/// `a` and `b` blended as matrices, `t` of the way; the nearer if either isn't flat or can't be
+/// undone.
+fn between(a: &Matrix, b: &Matrix, t: f64) -> Matrix {
+    let nearer = if t < 0.5 { *a } else { *b };
+    if !a.is_flat() || !b.is_flat() {
+        return nearer;
+    }
+    let (Some((p, s, r, k)), Some((q, u, v, l))) = (apart(a), apart(b)) else {
+        return nearer
+    };
+    let mix = |x: f64, y: f64| plus(times(x, less(1.0, t)), times(y, t));
+    // The short way round.
+    let half = 3.141592653589793;
+    let v = if less(v, r) > half { less(v, times(2.0, half)) } else if less(r, v) > half { plus(v, times(2.0, half)) } else { v };
+    let mut out = moved(mix(p[0], q[0]), mix(p[1], q[1]), 0.0);
+    out = out.after(&turned([0.0, 0.0, 1.0], over(times(mix(r, v), 180.0), half)));
+    let mut skew = STILL;
+    skew.m[1] = mix(k, l);
+    out = out.after(&skew);
+    let (x, y) = (mix(s[0], u[0]), mix(s[1], u[1]));
+    out.after(&Matrix { m: [x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] })
+}

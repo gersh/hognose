@@ -80,7 +80,12 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `1px solid rgb(0,0,0)`).
 - `appearance: none` (and `-webkit-appearance`), which leaves a checkbox or radio button a plain
   empty box; without it they have no borders or padding, as in Chromium.
-- The `translate()`s of a `transform` add up, scaled by the `scale()`s before them.
+- Transforms (`transform.rt`): the functions of `transform` in order, 2D and 3D, with `calc()`,
+  math functions and percentages in their arguments, and the `translate`, `rotate` and `scale`
+  properties, kept apart from it. Each element's are steps in `Grids::moves`, which boxes makes
+  a matrix of; percentages wait for its box. `transform-origin` (three values), `perspective`,
+  `perspective-origin`, `transform-style` and `backface-visibility` too. `transform-box` isn't
+  read.
 - Custom properties (`css::vars`). The cascade keeps each element's custom declarations, and a
   declaration whose value has a `var()` wins its longhands as `Spec::Pending`. Going down the
   tree, an element gets its custom properties (an element that declares none shares its
@@ -105,11 +110,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   query's `width`, `height`, `aspect-ratio` and `orientation` read on the container's content
   box; nested in `@media` too. An `inline-size` container's height is taken as zero, where
   Chromium takes a condition on it as unknown. `style()` queries are false.
-- the `scale` property, which multiplies `transform`'s scaling rather than replacing it
-  (`scale-with-transform.html`); negative scales mirror the boxes inside and SVG drawings (painted
-  and hit mirrored too); text in a mirrored box is drawn unmirrored (`scale-negative.html`);
-- `transform`'s `rotate()` and the `rotate` property, as a turn in millidegrees (`turn.rt`); and
-  `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
+- `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
 - Cascade layers and registered custom properties (in `css`): rules in `@layer` blocks count
   in source order, without ranking the layers; `@property`'s `initial-value` is declared on every
   element (or on the root, if the property inherits) below every author rule.
@@ -125,11 +126,15 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   space is named, so exact only when one color is transparent or both are the same); `inherit`, `initial`, `unset`; `!important`; quirks-mode
   unitless lengths.
 - Animations (`animate.rt`, with `@keyframes` read by `css/src/keyframes.rt`), as the page is
-  a moment after it loads: an animation that ends is over, and applies its end keyframe only
-  if it fills forwards; an endless one is at its start, its first keyframe (its last in
-  reverse) applied if it has started or fills backwards. The keyframe's declarations win over
-  the element's own, not over its `!important` ones. Only the first of a list of animations is
-  taken, and a negative delay as none. The Chromium side of the tests settles its animations
+  a moment after it loads: every animation of the list, the later over the earlier. One that
+  ends is over, and applies the values it ends with only if it fills forwards; an endless one is
+  where a negative delay puts it, else at its start, applied if it has started or fills
+  backwards. Between two keyframes (`between.rt`) lengths, percentages, numbers, colors and
+  transforms are blended along the easing (`ease.rt`: `cubic-bezier()`, `steps()`, `linear()`),
+  other values flip half way, custom properties too. The declarations win over the element's
+  own, not over its `!important` ones. Two transform lists that don't match are blended as 2D
+  matrices; 3D ones flip. A shadow, a gradient or a track list isn't blended. The Chromium side
+  of the tests settles its animations
   the same way (`tests/boxes_chromium.js`: `finish()`, or for an endless one `pause()` at time
   0), so that what it measures doesn't depend on how long the page took.
 - The user-agent sheet (`ua.rt`), as Chromium's for these properties.

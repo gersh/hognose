@@ -1,83 +1,133 @@
 //! CSS animations as a page is drawn a moment after it has loaded (CSS Animations 1): which
-//! keyframes apply to each element then. An element's `animation-name`, `-duration`, `-delay`,
-//! `-iteration-count`, `-direction` and `-fill-mode` (and the `animation` shorthand) are
-//! cascaded here on their own; of a list of animations only the first is taken.
+//! animations run on each element then, and how far each is. The `animation` properties are
+//! cascaded here on their own, each a list that is repeated to be as long as
+//! `animation-name`'s; a `var()` in one is the element's.
 //!
-//! An animation that ends is over: it applies its end frame only if it fills forwards (the
-//! last keyframe, or the first where it runs in reverse or alternates back to its start). An
-//! endless one is drawn at its start: at its first frame (its last in reverse) if it has started
-//! (no delay; a negative one is taken as none) or fills backwards. The frame's declarations
-//! override the element's own (not their `!important` ones).
+//! An animation that ends is over: it applies the values it ends with only if it fills forwards.
+//! An endless one is drawn as it is when it starts: at its beginning, or as far in as a negative
+//! delay puts it; before a delay is over, only if it fills backwards.
 
 use css::keyframes::Keyframes;
+use css::math::{over, plus, times};
 use css::media::Screen;
 use css::parse::{Decl, lower, style_attribute, stylesheet_on};
 use css::selector::{Tree, parse_list, select};
 use css::syntax::Tok;
+use css::vars::{Vars, has_var, substitute};
 use html::Dom;
+use crate::ease::{Ease, initial};
 
-/// One element's animation properties, each with the rank and order of the declaration it
-/// came from.
-#[derive(Clone, Drop)]
-struct Props {
-    name: Option<(usize, usize, Vec<u8>)>,
-    /// In milliseconds.
-    duration: Option<(usize, usize, i64)>,
-    delay: Option<(usize, usize, i64)>,
-    /// 0 `normal`, 1 `reverse`, 2 `alternate`, 3 `alternate-reverse`.
-    direction: Option<(usize, usize, u8)>,
-    /// How many times it runs: None for `infinite`.
-    count: Option<(usize, usize, Option<i64>)>,
-    /// Whether it fills backwards, and forwards.
-    fill: Option<(usize, usize, (bool, bool))>,
-}
+const NAME: usize = 0;
+const DURATION: usize = 1;
+const DELAY: usize = 2;
+const DIRECTION: usize = 3;
+const COUNT: usize = 4;
+const FILL: usize = 5;
+const EASING: usize = 6;
+/// `animation-play-state`: a paused animation is drawn as a running one, so it isn't kept.
+const STATE: usize = 7;
+const LONGHANDS: usize = 8;
 
-/// What one declaration sets (each of the five, or not).
+/// One animation of a list. A longhand's list sets only its own part.
 #[derive(Clone, Drop)]
-struct Sets {
+struct One {
+    /// None for `none`.
     name: Option<Vec<u8>>,
-    duration: Option<i64>,
-    delay: Option<i64>,
-    direction: Option<u8>,
-    count: Option<Option<i64>>,
-    fill: Option<(bool, bool)>,
+    /// In milliseconds.
+    duration: f64,
+    delay: f64,
+    /// 0 `normal`, 1 `reverse`, 2 `alternate`, 3 `alternate-reverse`.
+    direction: u8,
+    /// How many times it runs: None for `infinite`.
+    count: Option<f64>,
+    /// Whether it fills backwards, and forwards.
+    fill: (bool, bool),
+    ease: Ease,
 }
 
-fn nothing() -> Sets {
-    Sets { name: None, duration: None, delay: None, direction: None, count: None, fill: None }
+fn plain() -> One {
+    One { name: None, duration: 0.0, delay: 0.0, direction: 0, count: Some(1.0), fill: (false, false), ease: initial() }
 }
 
-/// The tokens of a value up to its first top-level comma, without whitespace.
-fn first_item(value: &[Tok]) -> Vec<Tok> {
-    let mut out: Vec<Tok> = Vec::new();
+/// The animation declarations that apply to each element.
+#[derive(Drop)]
+pub struct Said {
+    decls: Vec<Decl>,
+    /// By element: one more than its number in `wins`, 0 for none.
+    of: Vec<u32>,
+    /// The winner for each longhand: its rank, its order and its number in `decls`.
+    wins: Vec<[Option<(usize, usize, usize)>; LONGHANDS]>,
+}
+
+/// An animation that applies to an element: its keyframes rule, how far into it it is (from 0
+/// to 1) and its easing between keyframes.
+#[derive(Clone, Drop)]
+pub struct Play {
+    pub frames: usize,
+    pub at: f64,
+    pub ease: Ease,
+}
+
+/// The longhand `name` (lowercase, without a prefix) is, or all for the shorthand.
+fn longhand(name: &[u8]) -> Option<Option<usize>> {
+    Some(match name {
+        b"animation" => None,
+        b"animation-name" => Some(NAME),
+        b"animation-duration" => Some(DURATION),
+        b"animation-delay" => Some(DELAY),
+        b"animation-direction" => Some(DIRECTION),
+        b"animation-iteration-count" => Some(COUNT),
+        b"animation-fill-mode" => Some(FILL),
+        b"animation-timing-function" => Some(EASING),
+        b"animation-play-state" => Some(STATE),
+        _ => return None,
+    })
+}
+
+/// A declaration's property, without its `-webkit-`.
+fn unprefixed(name: &[u8]) -> Vec<u8> {
+    let n = lower(name);
+    match n.as_slice().strip_prefix(b"-webkit-") {
+        Some(rest) => rest.to_vec(),
+        None => n,
+    }
+}
+
+fn animated(name: &[u8]) -> bool {
+    longhand(unprefixed(name).as_slice()).is_some()
+}
+
+/// A value's items, between its top-level commas.
+fn items(value: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
     let mut depth: usize = 0;
     for t in value {
         match t {
-            Tok::Comma if depth == 0 => break,
-            Tok::Whitespace => continue,
+            Tok::Comma if depth == 0 => {
+                out.push(cur);
+                cur = Vec::new();
+                continue;
+            }
             Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
             Tok::CloseParen => depth = depth.saturating_sub(1),
             _ => {}
         }
-        if depth == 0 {
-            out.push(t.clone());
-        } else if let Tok::Function(_) = t {
-            // A timing function: only that there is one matters.
-            out.push(Tok::Delim(b'f'));
-        }
+        cur.push(t.clone());
     }
+    out.push(cur);
     out
 }
 
 /// A time in milliseconds.
-fn time(t: &Tok) -> Option<i64> {
-    let Tok::Dimension(n, unit) = t else {
-        return if let Tok::Number(n) = t { if css::calc::number(n.as_slice()) == Some(0) { Some(0) } else { None } } else { None }
+fn time(v: &[Tok]) -> Option<f64> {
+    let [Tok::Dimension(n, unit)] = v else {
+        return None
     };
-    let micro = css::calc::number(n.as_slice())?;
+    let x = f64::rounded_from(css::calc::number(n.as_slice())?);
     match lower(unit.as_slice()).as_slice() {
-        b"s" => Some(micro / 1000),
-        b"ms" => Some(micro / 1_000_000),
+        b"s" => Some(over(x, 1000.0)),
+        b"ms" => Some(over(x, 1000000.0)),
         _ => None,
     }
 }
@@ -92,13 +142,13 @@ fn direction(w: &[u8]) -> Option<u8> {
     }
 }
 
-/// An iteration count, rounded: None for `infinite`.
-fn count(t: &Tok) -> Option<Option<i64>> {
-    match t {
-        Tok::Ident(w) if lower(w.as_slice()).as_slice() == b"infinite" => Some(None),
-        Tok::Number(n) => {
+/// An iteration count: None for `infinite`.
+fn count(v: &[Tok]) -> Option<Option<f64>> {
+    match v {
+        [Tok::Ident(w)] if lower(w.as_slice()).as_slice() == b"infinite" => Some(None),
+        [Tok::Number(n)] => {
             let micro = css::calc::number(n.as_slice())?;
-            if micro < 0 { None } else { Some(Some(micro.saturating_add(500_000) / 1_000_000)) }
+            if micro < 0 { None } else { Some(Some(over(f64::rounded_from(micro), 1000000.0))) }
         }
         _ => None,
     }
@@ -114,125 +164,171 @@ fn fill(w: &[u8]) -> Option<(bool, bool)> {
     }
 }
 
-fn is_other_keyword(w: &[u8]) -> bool {
-    match w {
-        b"ease" | b"linear" | b"ease-in" | b"ease-out" | b"ease-in-out" | b"step-start" | b"step-end" | b"running" | b"paused" => true,
-        _ => false,
+/// `v` as longhand `p`'s value in `a`, if it is one.
+fn read(p: usize, v: &[Tok], a: &mut One) -> Option<()> {
+    let word = match v {
+        [Tok::Ident(w)] => lower(w.as_slice()),
+        _ => Vec::new(),
+    };
+    match p {
+        NAME => {
+            a.name = match v {
+                [Tok::Ident(_)] if word.as_slice() == b"none" => None,
+                [Tok::Ident(w)] | [Tok::Str(w)] => Some(w.clone()),
+                _ => return None,
+            }
+        }
+        DURATION => {
+            let t = time(v)?;
+            if t < 0.0 {
+                return None;
+            }
+            a.duration = t;
+        }
+        DELAY => a.delay = time(v)?,
+        DIRECTION => a.direction = direction(word.as_slice())?,
+        COUNT => a.count = count(v)?,
+        FILL => a.fill = fill(word.as_slice())?,
+        EASING => a.ease = crate::ease::parse(v)?,
+        STATE if matches!(word.as_slice(), b"running" | b"paused") => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+/// A declaration's list, if it is valid. A CSS-wide keyword is taken as `initial`, which they
+/// all are but `inherit`.
+fn list(d: &Decl, value: &[Tok]) -> Option<Vec<One>> {
+    let which = longhand(unprefixed(d.name.as_slice()).as_slice())?;
+    if let Some(w) = crate::values::ident(value) {
+        if matches!(w.as_slice(), b"initial" | b"inherit" | b"unset" | b"revert" | b"revert-layer") {
+            return Some([plain()].to_vec());
+        }
+    }
+    let mut out: Vec<One> = Vec::new();
+    for item in items(value).as_slice() {
+        let mut a = plain();
+        let c = crate::values::components(item.as_slice());
+        if let Some(p) = which {
+            let [only] = c.as_slice() else {
+                return None
+            };
+            read(p, only.as_slice(), &mut a)?;
+        } else {
+            // Each part is the first longhand's it can be that is still to come (§3.10).
+            let mut seen = [false; LONGHANDS];
+            for part in c.as_slice() {
+                // `auto` is the timeline's.
+                let mut taken = matches!(part.as_slice(), [Tok::Ident(w)] if lower(w.as_slice()).as_slice() == b"auto");
+                for p in [DURATION, DELAY, EASING, COUNT, DIRECTION, FILL, STATE, NAME] {
+                    if let (false, Some(slot)) = (taken, seen.get_mut(p)) {
+                        if !*slot && read(p, part.as_slice(), &mut a).is_some() {
+                            *slot = true;
+                            taken = true;
+                        }
+                    }
+                }
+                if !taken {
+                    return None;
+                }
+            }
+        }
+        out.push(a);
+    }
+    Some(out)
+}
+
+impl Said {
+    fn offer(&mut self, e: usize, d: usize, which: Option<usize>, rank: usize, seq: usize) {
+        let Some(k) = self.of.get(e).copied() else {
+            return
+        };
+        let mut k = k as usize;
+        if k == 0 {
+            self.wins.push([None; LONGHANDS]);
+            k = self.wins.len();
+            if let Some(slot) = self.of.get_mut(e) {
+                *slot = k.min(u32::MAX as usize) as u32;
+            }
+        }
+        if let Some(w) = self.wins.get_mut(k.wrapping_sub(1)) {
+            for (p, slot) in w.iter_mut().enumerate() {
+                let wins = match slot {
+                    Some((r, q, _)) => rank > *r || (rank == *r && seq >= *q),
+                    None => true,
+                };
+                if wins && (which.is_none() || which == Some(p)) {
+                    *slot = Some((rank, seq, d));
+                }
+            }
+        }
+    }
+
+    /// Keeps `decls`' animation declarations: each one's number, longhand and `!important`.
+    fn keep(&mut self, decls: &[Decl]) -> Vec<(usize, Option<usize>, bool)> {
+        let mut out: Vec<(usize, Option<usize>, bool)> = Vec::new();
+        for d in decls {
+            let Some(which) = longhand(unprefixed(d.name.as_slice()).as_slice()) else {
+                continue
+            };
+            if has_var(d.value.as_slice()) || list(d, d.value.as_slice()).is_some() {
+                out.push((self.decls.len(), which, d.important));
+                self.decls.push(d.clone());
+            }
+        }
+        out
+    }
+
+    pub fn any(&self, e: usize) -> bool {
+        self.of.get(e).copied().unwrap_or(0) != 0
     }
 }
 
-/// What declaration `d` sets.
-fn sets(d: &Decl) -> Sets {
-    let mut s = nothing();
-    let name = lower(d.name.as_slice());
-    let item = first_item(d.value.as_slice());
-    let word = match item.first() {
-        Some(Tok::Ident(w)) if item.len() == 1 => Some(lower(w.as_slice())),
-        _ => None,
-    };
-    match name.as_slice() {
-        b"animation-name" | b"-webkit-animation-name" => {
-            s.name = match item.first() {
-                Some(Tok::Ident(w)) if item.len() == 1 => Some(w.clone()),
-                Some(Tok::Str(w)) if item.len() == 1 => Some(w.clone()),
-                _ => None,
+/// The declarations of `sheets` and `style` attributes that apply, if the page has keyframes.
+pub fn gather(dom: &Dom, t: &Tree, sheets: &[Vec<u8>], screen: Screen, frames: &[Keyframes]) -> Said {
+    let mut said = Said { decls: Vec::new(), of: Vec::new(), wins: Vec::new() };
+    if frames.len() == 0 {
+        return said;
+    }
+    for _ in 0..dom.len() {
+        said.of.push(0);
+    }
+    let mut seq: usize = 0;
+    for css in sheets {
+        let outside = css::cascade::shadow_sheet(css.as_slice());
+        for rule in stylesheet_on(css.as_slice(), Some(screen)) {
+            if !rule.decls.iter().any(|d| animated(d.name.as_slice())) {
+                continue;
+            }
+            let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
+                continue
             };
-        }
-        b"animation-duration" | b"-webkit-animation-duration" => s.duration = item.first().and_then(time),
-        b"animation-delay" | b"-webkit-animation-delay" => s.delay = item.first().and_then(time),
-        b"animation-direction" | b"-webkit-animation-direction" => s.direction = word.and_then(|w| direction(w.as_slice())),
-        b"animation-iteration-count" | b"-webkit-animation-iteration-count" => s.count = item.first().and_then(count),
-        b"animation-fill-mode" | b"-webkit-animation-fill-mode" => s.fill = word.and_then(|w| fill(w.as_slice())),
-        b"animation" | b"-webkit-animation" => {
-            // Every longhand is set, to its initial value where the item leaves it out.
-            let mut name: Option<Vec<u8>> = None;
-            let mut times: Vec<i64> = Vec::new();
-            let mut dir: u8 = 0;
-            let mut runs: Option<i64> = Some(1);
-            let mut fills = (false, false);
-            for t in item.as_slice() {
-                match t {
-                    Tok::Ident(w) => {
-                        let l = lower(w.as_slice());
-                        let l = l.as_slice();
-                        if let Some(r) = direction(l) {
-                            dir = r;
-                        } else if l == b"infinite" {
-                            runs = None;
-                        } else if l != b"none" && fill(l).is_some() {
-                            fills = fill(l).unwrap_or((false, false));
-                        } else if is_other_keyword(l) {
-                        } else if name.is_none() {
-                            name = Some(w.clone());
-                        }
-                    }
-                    Tok::Str(w) => {
-                        if name.is_none() {
-                            name = Some(w.clone());
-                        }
-                    }
-                    Tok::Number(_) => {
-                        if let Some(Some(n)) = count(t) {
-                            runs = Some(n);
-                        }
-                    }
-                    _ => {
-                        if let Some(ms) = time(t) {
-                            times.push(ms);
+            let kept = said.keep(rule.decls.as_slice());
+            for sel in selectors.as_slice() {
+                let marked = select(dom, t, sel);
+                for &e in t.order.as_slice() {
+                    if marked.get(e).copied().unwrap_or(false) && (outside || !css::cascade::in_shadow(dom, e)) {
+                        for (n, &(d, which, important)) in kept.as_slice().iter().enumerate() {
+                            said.offer(e, d, which, crate::rank(false, important, sel.specificity), seq.saturating_add(n));
                         }
                     }
                 }
             }
-            s.name = Some(name.unwrap_or(b"none".to_vec()));
-            s.duration = Some(times.first().copied().unwrap_or(0));
-            s.delay = Some(times.get(1).copied().unwrap_or(0));
-            s.direction = Some(dir);
-            s.count = Some(runs);
-            s.fill = Some(fills);
-        }
-        _ => {}
-    }
-    s
-}
-
-fn wins<T: Clone>(slot: &Option<(usize, usize, T)>, rank: usize, seq: usize) -> bool {
-    match slot {
-        Some((r, q, _)) => rank > *r || (rank == *r && seq >= *q),
-        None => true,
-    }
-}
-
-fn offer(p: &mut Props, s: &Sets, rank: usize, seq: usize) {
-    if let Some(v) = &s.name {
-        if wins(&p.name, rank, seq) {
-            p.name = Some((rank, seq, v.clone()));
+            seq = seq.saturating_add(kept.len());
         }
     }
-    if let Some(v) = s.duration {
-        if wins(&p.duration, rank, seq) {
-            p.duration = Some((rank, seq, v));
+    for &e in t.order.as_slice() {
+        if let Some(css) = dom.style_attribute(e) {
+            let decls = style_attribute(css);
+            if decls.iter().any(|d| animated(d.name.as_slice())) {
+                for &(d, which, important) in said.keep(decls.as_slice()).as_slice() {
+                    seq = seq.saturating_add(1);
+                    said.offer(e, d, which, crate::rank(false, important, crate::STYLE_ATTRIBUTE), seq);
+                }
+            }
         }
     }
-    if let Some(v) = s.delay {
-        if wins(&p.delay, rank, seq) {
-            p.delay = Some((rank, seq, v));
-        }
-    }
-    if let Some(v) = s.direction {
-        if wins(&p.direction, rank, seq) {
-            p.direction = Some((rank, seq, v));
-        }
-    }
-    if let Some(v) = s.count {
-        if wins(&p.count, rank, seq) {
-            p.count = Some((rank, seq, v));
-        }
-    }
-    if let Some(v) = s.fill {
-        if wins(&p.fill, rank, seq) {
-            p.fill = Some((rank, seq, v));
-        }
-    }
+    said
 }
 
 /// The number of the keyframes rule of `name` in `frames`.
@@ -245,100 +341,97 @@ fn position(frames: &[Keyframes], name: &[u8]) -> Option<usize> {
     None
 }
 
-fn animated(name: &[u8]) -> bool {
-    let n = lower(name);
-    n.as_slice().starts_with(b"animation") || n.as_slice().starts_with(b"-webkit-animation")
+/// How far into its keyframes `a` is when the page has loaded, if it applies then.
+fn progress(a: &One) -> Option<f64> {
+    let (backwards, forwards) = a.fill;
+    let endless = a.count.is_none() && a.duration > 0.0;
+    // How many runs are done, and whether that is the end.
+    let (runs, ended) = if endless {
+        if a.delay > 0.0 {
+            if !backwards {
+                return None;
+            }
+            (0.0, false)
+        } else {
+            (over(times(a.delay, -1.0), a.duration), false)
+        }
+    } else {
+        if !forwards {
+            return None;
+        }
+        (a.count.unwrap_or(1.0), true)
+    };
+    let mut run = runs.floor();
+    let mut part = plus(runs, times(run, -1.0));
+    if ended && part == 0.0 && runs > 0.0 {
+        // The end of a run, not the start of the next.
+        part = 1.0;
+        run = plus(run, -1.0);
+    }
+    let odd = plus(run, times(over(run, 2.0).floor(), -2.0)) == 1.0;
+    let back = match a.direction {
+        0 => false,
+        1 => true,
+        2 => odd,
+        _ => !odd,
+    };
+    Some(if back { plus(1.0, times(part, -1.0)) } else { part })
 }
 
-/// The elements an animation applies a frame to when the page has loaded: each, the number of
-/// its keyframes rule in `frames`, and whether the frame is the last (else the first).
-pub fn playing(dom: &Dom, t: &Tree, sheets: &[Vec<u8>], screen: Screen, frames: &[Keyframes]) -> Vec<(usize, usize, bool)> {
-    let mut out: Vec<(usize, usize, bool)> = Vec::new();
-    if frames.len() == 0 {
-        return out;
+/// The animations that apply to element `e`, whose custom properties are `vars`: the later ones
+/// over the earlier.
+pub fn plays(said: &Said, e: usize, vars: &Vars, frames: &[Keyframes]) -> Vec<Play> {
+    let mut out: Vec<Play> = Vec::new();
+    let k = said.of.get(e).copied().unwrap_or(0) as usize;
+    let Some(wins) = said.wins.get(k.wrapping_sub(1)) else {
+        return out
+    };
+    let mut lists: Vec<Vec<One>> = Vec::new();
+    for w in wins.iter() {
+        let found = match w {
+            Some((_, _, d)) => match said.decls.get(*d) {
+                Some(d) if has_var(d.value.as_slice()) => match substitute(d.value.as_slice(), vars) {
+                    Some(v) => list(d, v.as_slice()),
+                    None => None,
+                },
+                Some(d) => list(d, d.value.as_slice()),
+                None => None,
+            },
+            None => None,
+        };
+        lists.push(found.unwrap_or([plain()].to_vec()));
     }
-    let n = dom.len();
-    let mut props: Vec<Props> = Vec::new();
-    for _ in 0..n {
-        props.push(Props { name: None, duration: None, delay: None, direction: None, count: None, fill: None });
-    }
-    let mut seq: usize = 0;
-    for css in sheets {
-        for rule in stylesheet_on(css.as_slice(), Some(screen)) {
-            let mut any = false;
-            for d in rule.decls.as_slice() {
-                any = any || animated(d.name.as_slice());
-            }
-            if !any {
-                continue;
-            }
-            let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
-                continue
-            };
-            for sel in selectors.as_slice() {
-                let marked = select(dom, t, sel);
-                for d in rule.decls.as_slice() {
-                    if !animated(d.name.as_slice()) {
-                        continue;
-                    }
-                    let s = sets(d);
-                    let r = crate::rank(false, d.important, sel.specificity);
-                    seq = seq.saturating_add(1);
-                    for &e in t.order.as_slice() {
-                        if marked.get(e).copied().unwrap_or(false) {
-                            if let Some(p) = props.get_mut(e) {
-                                offer(p, &s, r, seq);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for &e in t.order.as_slice() {
-        if let Some(css) = dom.style_attribute(e) {
-            for d in style_attribute(css).as_slice() {
-                if animated(d.name.as_slice()) {
-                    seq = seq.saturating_add(1);
-                    if let Some(p) = props.get_mut(e) {
-                        offer(p, &sets(d), crate::rank(false, d.important, crate::STYLE_ATTRIBUTE), seq);
-                    }
-                }
-            }
-        }
-    }
-    for &e in t.order.as_slice() {
-        let Some(p) = props.get(e) else {
+    let n = match lists.first() {
+        Some(names) => names.len(),
+        None => 0,
+    };
+    for i in 0..n {
+        let part = |p: usize| -> Option<&One> {
+            let l = lists.get(p)?;
+            if l.len() == 0 { None } else { l.get(i % l.len()) }
+        };
+        let (Some(name), Some(duration), Some(delay), Some(direction), Some(count), Some(fill), Some(ease)) =
+            (part(NAME), part(DURATION), part(DELAY), part(DIRECTION), part(COUNT), part(FILL), part(EASING))
+        else {
             continue
         };
-        let Some((_, _, name)) = &p.name else {
+        let Some(called) = &name.name else {
             continue
         };
-        let Some(k) = position(frames, name.as_slice()) else {
+        let Some(frames) = position(frames, called.as_slice()) else {
             continue
         };
-        let duration = p.duration.as_ref().map(|x| x.2).unwrap_or(0);
-        let delay = p.delay.as_ref().map(|x| x.2).unwrap_or(0);
-        let dir = p.direction.as_ref().map(|x| x.2).unwrap_or(0);
-        let runs = p.count.as_ref().map(|x| x.2).unwrap_or(Some(1));
-        let (backwards, forwards) = p.fill.as_ref().map(|x| x.2).unwrap_or((false, false));
-        // Whether it starts at its last keyframe.
-        let reversed = dir == 1 || dir == 3;
-        match runs {
-            Some(n) => {
-                // Over: at the end of its last run, which alternates back on even ones.
-                let back = (dir == 2 || dir == 3) && n % 2 == 0;
-                if forwards && n > 0 {
-                    out.push((e, k, reversed == back));
-                } else if forwards && n == 0 && backwards {
-                    out.push((e, k, reversed));
-                }
-            }
-            None => {
-                if duration > 0 && (delay <= 0 || backwards) {
-                    out.push((e, k, reversed));
-                }
-            }
+        let a = One {
+            name: None,
+            duration: duration.duration,
+            delay: delay.delay,
+            direction: direction.direction,
+            count: count.count,
+            fill: fill.fill,
+            ease: ease.ease.clone(),
+        };
+        if let Some(at) = progress(&a) {
+            out.push(Play { frames, at, ease: a.ease });
         }
     }
     out

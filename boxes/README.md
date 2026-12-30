@@ -331,24 +331,21 @@ control with the keyboard.
   and the static place, inline or block, when there are none); a shrink-to-fit width. A flex
   or grid container stretched taller by its offsets lays its content out again in that height
   (`refit.rt`). `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
-- `transform` and `translate` as a translation (`translate`, `translate3d`, `translateX`/`Y`,
-  `matrix`'s), percentages of the box's own size, scaled by the scalings before it.
-- `transform`'s scalings (`scale`, `scale3d`, `scaleX`/`Y`) and the `scale` property: the box
-  and the boxes in it, about its `transform-origin` (keywords in either order, lengths,
-  percentages; the center when it has none), after layout. The text on their lines is drawn at
-  the scale (by the scale down, so a scaling that differs across and down keeps glyphs' shape),
-  and the pieces of inline elements on those lines are scaled with it (`turned::scales`,
-  `turned::scale_spans`): the hand page `scale-text.html` is 100.0% of Chromium's pixels, every
-  box within 1 px.
-- Rotation: `transform`'s `rotate()` and `rotateZ()` (added up, in `deg`, `rad`, `grad` and
-  `turn`) and the `rotate` property. The box and what is in it are drawn as a group (a stacking
-  context, as with partial opacity), then turned clockwise about its `transform-origin`
-  (`raster::turn`): each pixel takes the one its center turns back onto, not blended. Layout is as
-  if it were not turned. Hit testing turns the point back into each box's frame
-  (`turned::frames`), so a click lands on what is drawn there (97.8% of `rotate.html`'s points
-  agree with Chromium, from 90.7% unturned); the rectangles `boxdump` reports and the inspector
-  shows are the turned ones' bounds, as `getBoundingClientRect` gives them (`turned::rect`). The hand page `rotate.html` is 99.7% of Chromium's
-  pixels; the rest is anti-aliasing at the turned edges, which Chromium blends.
+- Transforms (`turned.rt`, `matrix.rt`): boxes are laid out without them, then each one's
+  `translate`, `rotate`, `scale` and `transform` make a 4 × 4 matrix about its
+  `transform-origin`, seen from its parent's `perspective`; `preserve-3d` keeps the space of the
+  boxes in it. What only moves and scales is done to the boxes themselves, with the text on their
+  lines drawn at the scale down (`turned::scale_spans` for the pieces of inline elements), so
+  it stays sharp. What turns, mirrors, skews or foreshortens is a map that a box and those in it
+  share (`turned::Maps`): they are drawn as a group (a stacking context), upright, near the
+  size they are seen at, and `raster::warp` puts the pixels in place. The part that will be
+  seen is drawn on the canvas (`window.rt`), so of a group whose seen part is larger than the canvas before it is
+  turned, the edges are missing. Hit testing takes the point back into each box's frame
+  (`turned::frames`); the rectangles `boxdump` and the inspector give are the bounds of the
+  mapped corners, as `getBoundingClientRect`'s. The `transform-` pages are within 1 px in every
+  box, and 99.5% to 99.9% of their pixels match Chromium's; the rest is anti-aliased edges, and
+  glyphs under a scale that differs across and down, which keep their shape. Boxes in one 3D
+  space are painted in their order, not by depth.
 - Painting order: the boxes in flow (backgrounds, borders, replaced content), then the floats
   around them, each drawn whole (its boxes, its floats, then its text), then the inline
   content of the boxes in flow, so text a float covers is drawn over it, as Chromium draws it
@@ -606,7 +603,7 @@ markers' (a disc, circle or square where Chromium sizes its symbol's box, the re
 text) and table cells'.
 
 Not done: in grid, column subgrids, baselines shared across a row, `calc()` as a line
-number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, anti-aliased turned edges, a `matrix`'s rotation, skewing, glyphs stretched by a scaling that differs across and down, a negative
+number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, 3D boxes sorted by depth, glyphs stretched by a scaling that differs across and down, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
