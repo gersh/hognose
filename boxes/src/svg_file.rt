@@ -21,6 +21,8 @@ pub struct Drawn {
     pub rgba: Vec<u8>,
     /// Whether the file gives a width or a height, or has proportions only (a viewBox).
     pub sized: bool,
+    /// Whether it is an SVG file without proportions: no viewBox, nor both a width and a height.
+    pub loose: bool,
 }
 
 /// Whether `bytes` look like an SVG file: an `<svg` among the first 4096 bytes.
@@ -47,19 +49,13 @@ pub fn looks_like(bytes: &[u8]) -> bool {
     false
 }
 
-/// A length attribute of the root in whole pixels: a number, or one in `px`; not a percentage.
+/// A length attribute of the root in whole pixels: a number or a length, its fonts' units of
+/// the initial size; not a percentage.
 fn pixels(dom: &Dom, n: usize, name: &[u8]) -> Option<i64> {
-    let a = dom.attribute(n, name)?;
-    let (v, at) = number(a, 0)?;
-    let rest = match a.get(at..) {
-        Some(r) => r,
-        None => &[],
-    };
-    if rest.len() > 0 && rest != b"px" {
-        return None;
-    }
-    let px = (v.saturating_add(ONE / 2) / ONE).max(0);
-    if px > 0 { Some(px) } else { None }
+    let toks = css::syntax::tokenize(dom.attribute(n, name)?.trim_ascii());
+    let v = visual::motion::length(toks.as_slice(), &visual::values::nominal(), true)?;
+    let px = (v.px.saturating_add(ONE / 2) / ONE).max(0);
+    if px > 0 && v.pct == 0 { Some(px) } else { None }
 }
 
 /// The viewBox's width and height in whole pixels.
@@ -97,12 +93,22 @@ fn root_svg(dom: &Dom) -> Option<usize> {
     None
 }
 
+/// The viewBox's proportions, unless `preserveAspectRatio` is `none`: the file has none then.
+fn proportions(dom: &Dom, n: usize) -> Option<(i64, i64)> {
+    if let Some(p) = dom.attribute(n, b"preserveAspectRatio") {
+        if p.trim_ascii() == b"none" {
+            return None;
+        }
+    }
+    view_box(dom, n)
+}
+
 /// The size the file is drawn at (CSS Images §4.1, SVG 2 §8.2): its `width` and `height`, a
 /// missing one from the viewBox's proportions; with neither, the viewBox's proportions at
 /// `RATIO_SIDE` along the longer side (drawn large, as it is laid out at its container's
 /// width), else 300 by 150.
 fn size_of(dom: &Dom, svg: usize) -> (i64, i64) {
-    let vb = view_box(dom, svg);
+    let vb = proportions(dom, svg);
     let (w, h) = (pixels(dom, svg, b"width"), pixels(dom, svg, b"height"));
     let (w, h) = match (w, h, vb) {
         (Some(w), Some(h), _) => (w, h),
@@ -115,6 +121,8 @@ fn size_of(dom: &Dom, svg: usize) -> (i64, i64) {
                 (RATIO_SIDE.saturating_mul(vw) / vh.max(1), RATIO_SIDE)
             }
         }
+        // (With a viewBox that has no proportions, Chromium ignores a single side.)
+        (_, _, None) if view_box(dom, svg).is_some() => (300, 150),
         (Some(w), None, None) => (w, 150),
         (None, Some(h), None) => (300, h),
         (None, None, None) => (300, 150),
@@ -132,12 +140,23 @@ pub fn decode(bytes: &[u8]) -> Option<Drawn> {
     let dom = html::parse(page.as_slice()).dom;
     let svg = root_svg(&dom)?;
     let (w, h) = size_of(&dom, svg);
-    let sized = pixels(&dom, svg, b"width").is_some() || pixels(&dom, svg, b"height").is_some() || view_box(&dom, svg).is_none();
-    let grids = visual::grid::no_grids();
+    let sized = pixels(&dom, svg, b"width").is_some() || pixels(&dom, svg, b"height").is_some() || proportions(&dom, svg).is_none();
+    // Its styles, if it has any (most files have only attributes, and are drawn sooner without).
+    let has = |w: &[u8]| crate::svg::has(bytes, w);
+    let (styles, visuals, grids) = match (has(b"style") || has(b"display") || has(b"transform-"), crate::frame::root_of(&dom)) {
+        (true, Some(root)) => {
+            let sheets = css::cascade::style_elements(&dom, root);
+            let screen = Some(css::media::Screen { width: w, height: h });
+            let styles = css::cascade::compute_on(&dom, root, sheets.as_slice(), screen);
+            let (visuals, grids) = visual::compute_grids(&dom, root, sheets.as_slice(), w, h, styles.as_slice());
+            (styles, visuals, grids)
+        }
+        _ => (Vec::new(), Vec::new(), visual::grid::no_grids()),
+    };
     let d = Doc {
         dom: &dom,
-        styles: &[],
-        visuals: &[],
+        styles: styles.as_slice(),
+        visuals: visuals.as_slice(),
         grids: &grids,
         fonts: &[],
         faces: &[],
@@ -171,5 +190,6 @@ pub fn decode(bytes: &[u8]) -> Option<Drawn> {
         rgba.push(un(p));
         rgba.push(a.min(255) as u8);
     }
-    Some(Drawn { width: wu, height: hu, rgba, sized })
+    let loose = proportions(&dom, svg).is_none() && !(pixels(&dom, svg, b"width").is_some() && pixels(&dom, svg, b"height").is_some());
+    Some(Drawn { width: wu, height: hu, rgba, sized, loose })
 }

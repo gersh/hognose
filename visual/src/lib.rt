@@ -31,7 +31,9 @@ pub mod legacy_box;
 pub mod logical;
 pub mod math;
 pub mod mix;
+pub mod motion;
 pub mod origin;
+pub mod picture_src;
 pub mod place;
 pub mod outline;
 pub mod scroll_snap;
@@ -68,7 +70,7 @@ fn cursor_of(v: &[Tok]) -> Option<i64> {
     }
     last
 }
-mod hints;
+pub mod hints;
 pub mod zoom;
 pub mod ua;
 pub mod values;
@@ -227,6 +229,13 @@ pub struct Visual {
     /// Its transform: one more than its number in `Grids::moves`, 0 for none. Boxes are laid
     /// out without it.
     pub moves: u32,
+    /// Whether CSS sets `transform`, even to `none`: an SVG element's attribute doesn't apply then.
+    pub moved: bool,
+    /// `transform-box`, for SVG elements (`motion::VIEW_BOX` and the like).
+    pub transform_box: u8,
+    /// The image an element's `content` replaces it with: 1 more than its URL's number in
+    /// `Grids::urls`, 0 for none.
+    pub content: u32,
     /// `perspective-origin`: where on the border box the viewer of its children is.
     pub eye: [Len; 2],
     /// `cursor`: the pointer's shape over it, one of `CURSOR_*` (`auto`, the initial value,
@@ -406,7 +415,14 @@ const ACCENT: usize = 160;
 const LEGACY_BOX: usize = 161;
 /// Scroll snapping's properties (`scroll_snap`).
 const SNAP: usize = 166;
-pub const PROPS: usize = 176;
+/// `transform-box`.
+const TRANSFORM_BOX: usize = 176;
+/// `content`, when it is an image.
+const CONTENT: usize = 177;
+pub const PROPS: usize = 178;
+/// SVG's geometry properties (`motion::geometry`) come after them: so few elements have one that
+/// they are kept in a list of their own.
+pub(crate) const SHAPED: usize = PROPS;
 
 pub const INDENT_HANGING: u8 = 1;
 pub const INDENT_EACH_LINE: u8 = 2;
@@ -473,9 +489,10 @@ pub fn families_apart() -> bool
         && BAR_RULED < ACCENT
         && ACCENT < LEGACY_BOX
         && LEGACY_BOX + legacy_box::COUNT <= SNAP
-        && SNAP + scroll_snap::COUNT <= PROPS
+        && SNAP + scroll_snap::COUNT <= TRANSFORM_BOX
+        && TRANSFORM_BOX < CONTENT
+        && CONTENT < PROPS
 }
-
 
 const MEDIUM: i64 = 16 * 64;
 
@@ -525,6 +542,9 @@ pub fn initial() -> Visual {
         line_clamp: 0,
         origin: [Len::Pct(50_000_000, 0), Len::Pct(50_000_000, 0)],
         moves: 0,
+        moved: false,
+        transform_box: motion::VIEW_BOX,
+        content: 0,
         eye: [Len::Pct(50_000_000, 0), Len::Pct(50_000_000, 0)],
         zoom: zoom::ONE,
         own_zoom: zoom::ONE,
@@ -610,20 +630,9 @@ fn source(s: Spec, p: usize) -> From {
     }
 }
 
-/// Whether input `e` is a checkbox or a radio button.
-fn ticked(dom: &Dom, e: usize) -> bool {
-    match dom.attribute(e, b"type") {
-        Some(t) => {
-            let t = t.to_ascii_lowercase();
-            t.as_slice() == b"checkbox" || t.as_slice() == b"radio"
-        }
-        None => false,
-    }
-}
-
 /// The line height of an element with `v`, which its `lh` is: `normal` as DejaVu's, whose ascent
 /// and descent are rounded to whole pixels.
-fn line_height(v: &Visual) -> i64 {
+pub fn line_height(v: &Visual) -> i64 {
     let size = v.font_size.max(0).min(MAX_FONT);
     match v.line_height {
         LineHeight::Normal => (size * 928 / 64_000 + if size * 928 % 64_000 >= 32_000 { 1 } else { 0 }) * 64
@@ -673,7 +682,8 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         (medium.saturating_mul(keyword.max(0).min(1 << 30)) / MICRO).min(MAX_FONT)
     };
     let (cqw, cqh) = container_size(parent, vw, vh);
-    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh, lh: 0, rlh: 0, parent_lh: 0 };
+    let (ch, ex) = values::ch_ex(parent.font_size, parent.family);
+    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch, ex, cqw, cqh, lh: 0, rlh: 0, parent_lh: 0 };
     let size = spec(FONT_SIZE);
     match source(size, FONT_SIZE) {
         From::Parent => {
@@ -765,12 +775,14 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     };
     // Kept only where it agrees with `font_size`, which the other properties use.
     v.fine = if fine.max(0) / 1024 == v.font_size { fine.max(0) } else { v.font_size.saturating_mul(1024) };
+    let (ch, ex) = values::ch_ex(v.font_size, v.family);
     let b = Basis {
         em: v.font_size,
         rem: root_size,
         vw,
         vh,
-        ch: v.font_size.saturating_mul(if v.family == Family::Mono { 602 } else { 636 }) / 1000,
+        ch,
+        ex,
         cqw,
         cqh,
         // Lengths in these are pixels by now (`math`).
@@ -1136,6 +1148,23 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     } else {
         0
     };
+    v.moved = match spec(TRANSFORM) {
+        Spec::Inherit => parent.moved,
+        Spec::Grid(_) => true,
+        _ => false,
+    };
+    v.transform_box = match spec(TRANSFORM_BOX) {
+        Spec::Key(k) => k,
+        Spec::Inherit => parent.transform_box,
+        _ => motion::VIEW_BOX,
+    };
+    if let Spec::Grid(_) = spec(CONTENT) {
+        v.content = match backdrop::url_number(spec(CONTENT), c.table.as_slice(), &mut out.urls) {
+            Some(k) => k.saturating_add(1),
+            None => 0,
+        };
+    }
+    c.shaped_as(e, &b, out);
     // The web font names inherit with the family.
     v.web = match spec(FONT_WEB) {
         Spec::Number(k) => k,
@@ -1194,7 +1223,10 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     let (column_flow, dense) = auto_flow(source(spec(GRID_FLOW), GRID_FLOW), spec(GRID_FLOW), (parent.grid.column_flow, parent.grid.dense));
     v.grid.column_flow = column_flow;
     v.grid.dense = dense;
-    v.flow.bare = own(APPEARANCE) == Spec::Key(1);
+    v.flow.bare = match own(APPEARANCE) {
+        Spec::Key(k) => k == 1,
+        _ => from_parent(APPEARANCE) && parent.flow.bare,
+    };
     v.flow.gutter = match (source(spec(SCROLLBAR_GUTTER), SCROLLBAR_GUTTER), spec(SCROLLBAR_GUTTER)) {
         (From::Own, Spec::Key(k)) => k,
         (From::Parent, _) => parent.flow.gutter,
@@ -1294,7 +1326,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: sheets.families.clone(), pending: Vec::new(), mixed: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), log: Vec::new(), rtl: directions(styles) };
+    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: sheets.families.clone(), pending: Vec::new(), mixed: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), log: Vec::new(), rtl: directions(styles), shaped: Vec::new() };
     let reverts = sheets.reverts || layers::attribute_reverts(dom);
     let mut grids = grid::no_grids();
     // Which elements are tables (`display: table` or `inline-table`, whatever their tag).
@@ -1316,7 +1348,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
     let screen = Screen { width: vw, height: vh };
     apply_rules(dom, &t, stylesheet_on(ua::UA, Some(screen)).as_slice(), true, false, false, &[], &mut c);
     for &e in t.order.as_slice() {
-        for &(p, s) in hints::hints(dom, e).as_slice() {
+        for &(p, s) in hints::hints(dom, e, screen).as_slice() {
             c.offer(e, p, Win { rank: layers::hint(), spec: s });
         }
         presentation(dom, e, quirks, &mut c);
@@ -1403,7 +1435,8 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                     // own once it is known if a math function needs it.
                     let (cqw, cqh) = container_size(&parent, vw64, vh64);
                     let plh = line_height(&parent);
-                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh, lh: plh, rlh: root_lh, parent_lh: plh };
+                    let (ch, ex) = values::ch_ex(parent.font_size, parent.family);
+                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch, ex, cqw, cqh, lh: plh, rlh: root_lh, parent_lh: plh };
                     c.settle(e, vars, quirks, &pb, true);
                     let base = e.min(1 << 30).saturating_mul(PROPS);
                     let mut kept: Vec<Option<Win>> = Vec::new();
@@ -1417,11 +1450,11 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                                 *slot = *w;
                             }
                         }
-                        let ch = own.font_size.saturating_mul(if own.family == Family::Mono { 602 } else { 636 }) / 1000;
+                        let (ch, ex) = values::ch_ex(own.font_size, own.family);
                         let rem = if first { own.font_size } else { root_size };
                         let lh = line_height(&own);
                         let rlh = if first { lh } else { root_lh };
-                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch, cqw, cqh, lh, rlh, parent_lh: plh };
+                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch, ex, cqw, cqh, lh, rlh, parent_lh: plh };
                         c.settle(e, vars, quirks, &ob, false);
                     }
                 }
@@ -1432,6 +1465,10 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
         }
         let v = if dom.element(e).is_some() {
             let mut v = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
+            // (A pseudo-element's image is in it, beside its text: not shown.)
+            if matches!(dom.element(e), Some(x) if x.name.starts_with(b"::")) {
+                v.content = 0;
+            }
             // Collapsed borders: a table and its cells each own half of the borders they share,
             // and the table has no spacing. (Each takes half its own border: the collapsed
             // border where neighbours' widths are equal, as they usually are.)
@@ -1452,7 +1489,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                 v.spacing = 0;
             }
             // A native checkbox or radio button has no borders or padding, as in Chromium.
-            if !v.flow.bare && dom.is_html(e, Tag::Input) && ticked(dom, e) {
+            if !v.flow.bare && hints::ticks(dom, e) {
                 let i = initial();
                 v.padding = i.padding;
                 v.border_top = i.border_top;

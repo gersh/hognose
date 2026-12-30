@@ -38,8 +38,12 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   inherits them down the SVG tree; a `url()` fill or stroke is a number in `Grids::urls`), a
   gradient stop's `stop-color`, `clip-path: url()`, `fill-rule`, `clip-rule` and `text-anchor`.
   SVG elements' presentation attributes `display`, `font-size`, `font-family`, `letter-spacing`,
-  `word-spacing` and `text-anchor` (and in `css`, `font-weight`, `font-style` and `display`) are author
-  declarations below every rule, as SVG 2 §6.6 has them; a bare number is in pixels.
+  `word-spacing`, `text-anchor`, `visibility` and `transform-origin` (and in `css`, `font-weight`,
+  `font-style` and `display`) are author declarations below every rule, as SVG 2 §6.6 has them; a
+  bare number is in pixels. So are an outer `<svg>`'s `width`, `height` and `transform`. The
+  geometry properties `x`, `y`, `cx`, `cy`, `r`, `rx` and `ry` of the elements inside an `<svg>`
+  are in a list of their own (`Grids::shaped`), and `transform-box` is `Visual::transform_box`.
+  `content` with an image is `Visual::content`.
   `text-overflow` (`clip`, `ellipsis` or a string, the string kept in `Grids::urls` and
   numbered in `Flow::mark`) among the flow properties.
   And `outline` (`outline.rt`): its width, style and color in any order, and `outline-offset`.
@@ -51,6 +55,10 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `background-clip` (and `-webkit-`) and `background-origin`, also from the `background`
   shorthand's box keywords (one for both, or the origin then the clip). With
   `background-clip: text` the background is kept; `boxes` draws it through the text.
+- The image an `<img>` shows (`picture_src.rt`, HTML §4.8.4.3): the `<source>`s of its `<picture>`,
+  its `srcset` (`x` and `w` descriptors, with `sizes`) and its `src`, chosen as Chromium does at one
+  device pixel a CSS pixel; the density divides its natural size, and the chosen `<source>`'s
+  `width` and `height` stand for the `<img>`'s. `sizes="auto"` is passed over.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (its color,
   a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `overflow`, `place-content`, `place-items`, `place-self`, `grid-template`, `grid`, `grid-area`,
   `grid-row`, `grid-column`, `border-radius` (with `/` for elliptical corners, and

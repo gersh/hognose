@@ -73,8 +73,7 @@ fn empty_element(d: &Doc, n: usize) -> bool {
                         || e.tag == Tag::Video
                         || e.tag == Tag::Audio
                         || e.tag == Tag::Canvas
-                        || e.tag == Tag::Object
-                        || e.tag == Tag::Embed))
+                        || crate::object::boxed(d, n)))
         }
         None => false,
     }
@@ -110,28 +109,35 @@ fn level_shown(d: &Doc, blocky: &[bool], n: usize) -> Level {
         return if is_text(d, n) && !in_table_part(d, n) { Level::Text } else { Level::Hidden }
     };
     let s = style_of(d, n);
-    if s.display == Display::None {
+    if s.display == Display::None || crate::object::absent(d.dom, n) {
         return Level::Hidden;
     }
     if e.ns == Ns::Html && e.tag == Tag::Br {
         return Level::Break;
     }
+    // A replaced element has no content to show in its place (CSS Display 3, appendix B).
+    if s.display == Display::Contents && (replaced(d, n) || empty_element(d, n)) {
+        return Level::Hidden;
+    }
     if floated(d, n) {
         return Level::Float;
     }
-    if e.ns == Ns::Html && e.tag == Tag::Img {
-        if block_display(s.display) {
-            // One shown by its alternative text is a block of that text.
-            return if crate::replaced::alt_text(d, n).is_some() { Level::Block } else { Level::BlockImage };
-        }
-        // An image that isn't there, with alternative text, shows that text (HTML's rendering
-        // rules: it "represents text"), which Chromium lays out as an inline block.
-        return if crate::replaced::alt_text(d, n).is_some() { Level::Atom } else { Level::Image };
-    }
-    if crate::control::widget(d, n).is_some() {
+    if crate::content_image::is(d, n) {
         return if block_display(s.display) { Level::BlockImage } else { Level::Image };
     }
-    if crate::replaced::is_svg(d, n) || crate::replaced::media_size(d, n).is_some() {
+    if visual::hints::image(d.dom, n) {
+        // An image that isn't there is a box of its icon and text (`broken`), which Chromium
+        // lays out as a block or an inline block.
+        let failed = crate::broken::failed(d, n);
+        if block_display(s.display) {
+            return if failed { Level::Block } else { Level::BlockImage };
+        }
+        return if failed { Level::Atom } else { Level::Image };
+    }
+    if crate::control::laid(d, n).is_some() {
+        return if block_display(s.display) { Level::BlockImage } else { Level::Image };
+    }
+    if crate::replaced::is_svg(d, n) || crate::replaced::media(d, n) {
         return if block_display(s.display) { Level::BlockImage } else { Level::Image };
     }
     if empty_element(d, n) {
@@ -166,14 +172,17 @@ fn blockified(d: &Doc, n: usize) -> Level {
     let Some(e) = d.dom.element(n) else {
         return Level::Hidden
     };
-    if style_of(d, n).display == Display::None {
+    if style_of(d, n).display == Display::None || crate::object::absent(d.dom, n) {
         return Level::Hidden;
     }
-    if e.ns == Ns::Html && e.tag == Tag::Img && crate::replaced::alt_text(d, n).is_some() {
+    if crate::content_image::is(d, n) {
+        return Level::BlockImage;
+    }
+    if visual::hints::image(d.dom, n) && crate::broken::failed(d, n) {
         return Level::Block;
     }
-    if (e.ns == Ns::Html && e.tag == Tag::Img) || crate::control::widget(d, n).is_some()
-        || crate::replaced::is_svg(d, n) || crate::replaced::media_size(d, n).is_some()
+    if visual::hints::image(d.dom, n) || crate::control::laid(d, n).is_some()
+        || crate::replaced::is_svg(d, n) || crate::replaced::media(d, n)
     {
         return Level::BlockImage;
     }
@@ -814,7 +823,7 @@ fn row_cells(st: &mut Builder, rb: usize, r: usize, from: usize, to: usize) {
 /// Whether element `n` is a replaced element: an image, a form control drawn as a widget, an
 /// `<svg>`, or media with a size.
 fn replaced(d: &Doc, n: usize) -> bool {
-    d.dom.is_html(n, Tag::Img) || crate::control::widget(d, n).is_some() || crate::replaced::is_svg(d, n) || crate::replaced::media_size(d, n).is_some()
+    visual::hints::image(d.dom, n) || crate::control::laid(d, n).is_some() || crate::replaced::is_svg(d, n) || crate::replaced::media(d, n) || crate::content_image::is(d, n)
 }
 
 fn cell(st: &mut Builder, rb: usize, c: usize) {
@@ -1019,15 +1028,19 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from
     let d = st.d;
     let mut p = Pieces { frags: Vec::new(), shift: 0, space: true, controls: Vec::new() };
     let owner_wraps = wraps(style_of(d, node).white_space);
-    if let Some(alt) = crate::replaced::alt_text(d, node) {
-        // The broken-image icon Chromium draws, then the text.
-        let v = visual_of(d, node);
-        let mut icon = piece(FragKind::Word, node, Vec::new(), crate::replaced::ICON, face_of(d, node), v.font_size, v.color);
-        // Chromium floats the icon left: text that doesn't fit beside it goes below.
-        icon.wrap = true;
-        p.frags.push(icon);
-        p.space = false;
-        pieces_of(d, adv, &mut p, node, alt);
+    if crate::broken::failed(d, node) {
+        // The broken-image icon Chromium draws, then the alternative text.
+        if crate::broken::icon(d, node) {
+            let v = visual_of(d, node);
+            let mut icon = piece(FragKind::Word, node, Vec::new(), crate::broken::ICON_SIDE, face_of(d, node), v.font_size, v.color);
+            // Text that doesn't fit beside it goes below, if it wraps.
+            icon.wrap = wraps(style_of(d, node).white_space);
+            p.frags.push(icon);
+            p.space = false;
+            if let Some(alt) = crate::broken::alt_text(d, node) {
+                pieces_of(d, adv, &mut p, node, alt);
+            }
+        }
         return Ifc { owner, frags: p.frags, lines: Vec::new() };
     }
     if let Some(m) = take_inside(st, owner) {

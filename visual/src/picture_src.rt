@@ -1,0 +1,296 @@
+//! The image an `<img>` shows (HTML §4.8.4.3, "select an image source"): from the first
+//! `<source>` before it in its `<picture>` that gives one and whose `media` and `type` suit, else
+//! from its own `srcset` and `src`; of those candidates, the one of the least density of at least
+//! 1, else of the greatest, as at one device pixel a CSS pixel.
+
+use css::media::Screen;
+use css::syntax::{Tok, tokenize};
+use html::Tag;
+use html::dom::Dom;
+use crate::motion::length;
+use crate::values::{Basis, MICRO};
+
+/// An image chosen: its URL, and its pixels to a CSS pixel in millionths (more than one makes its
+/// natural size smaller).
+#[derive(Clone, Copy, Drop)]
+pub struct Chosen<'a> {
+    pub url: &'a [u8],
+    pub density: i64,
+}
+
+/// The most candidates looked at in one `srcset`.
+const MAX_CANDIDATES: usize = 256;
+/// The least and greatest densities kept.
+const LEAST: i64 = 100;
+const MOST: i64 = 1 << 50;
+
+/// Whether a `<source>`'s `type` names an image type that is decoded here.
+fn known_type(t: &[u8]) -> bool {
+    t.eq_ignore_ascii_case(b"image/png") || t.eq_ignore_ascii_case(b"image/jpeg")
+        || t.eq_ignore_ascii_case(b"image/gif") || t.eq_ignore_ascii_case(b"image/svg+xml") || t.len() == 0
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 12
+}
+
+/// `s` from `a` to `b`.
+fn part(s: &[u8], a: usize, b: usize) -> &[u8] {
+    s.get(a..b.max(a)).unwrap_or(&[])
+}
+
+/// How much `d`, a candidate's descriptors, says the image is reduced by, for a place `size` wide
+/// (1/64 pixels); `None` if they aren't valid, which drops the candidate.
+fn density_of(d: &[u8], size: i64) -> Option<i64> {
+    let mut density: Option<i64> = None;
+    let mut width: Option<i64> = None;
+    let mut height = false;
+    let mut from: usize = 0;
+    for k in 0..d.len().saturating_add(1) {
+        if !(k >= d.len() || space(d.get(k).copied().unwrap_or(b' '))) {
+            continue;
+        }
+        let word = part(d, from, k);
+        from = k.saturating_add(1);
+        let Some((&unit, digits)) = word.split_last() else {
+            continue
+        };
+        let whole = digits.len() > 0 && digits.iter().all(|c| c.is_ascii_digit());
+        // (Numbers here are HTML's, without a `+`.)
+        let n = match digits.first() {
+            Some(&b'+') => return None,
+            _ => crate::values::number(digits)?,
+        };
+        if unit == b'x' {
+            if density.is_some() || width.is_some() || height || n < 0 {
+                return None;
+            }
+            density = Some(n);
+        } else if unit == b'w' {
+            if density.is_some() || width.is_some() || !whole || n <= 0 {
+                return None;
+            }
+            width = Some(n);
+        } else if unit == b'h' {
+            // For a later HTML: only beside a width.
+            if density.is_some() || height || !whole || n <= 0 {
+                return None;
+            }
+            height = true;
+        } else {
+            return None;
+        }
+    }
+    match (width, density) {
+        (Some(w), _) => Some((w.max(0).min(1 << 50).saturating_mul(64) / size.max(1)).max(LEAST).min(MOST)),
+        (None, _) if height => None,
+        (None, Some(x)) => Some(x.max(LEAST).min(MOST)),
+        (None, None) => Some(MICRO),
+    }
+}
+
+/// The candidates of `srcset` value `s` (HTML §4.8.4.3.10), for an image `size` wide (1/64
+/// pixels), and whether one is given by its width.
+fn candidates(s: &[u8], size: i64) -> (Vec<Chosen>, bool) {
+    let mut out: Vec<Chosen> = Vec::new();
+    let mut wide = false;
+    // Past the end of the last candidate.
+    let mut at: usize = 0;
+    for _ in 0..MAX_CANDIDATES {
+        let mut a = s.len();
+        for k in at..s.len() {
+            if !space(s[k]) && s[k] != b',' {
+                a = k;
+                break;
+            }
+        }
+        if a >= s.len() {
+            break;
+        }
+        let mut b = s.len();
+        for k in a..s.len() {
+            if space(s[k]) {
+                b = k;
+                break;
+            }
+        }
+        // Commas right after the URL end the candidate, without descriptors.
+        let mut e = b;
+        for _ in a..b {
+            if e > a && e <= s.len() && s[e - 1] == b',' {
+                e -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut end = b;
+        let mut words: &[u8] = &[];
+        if e == b {
+            // Its descriptors, to the next comma outside parentheses.
+            end = s.len();
+            let mut inside = false;
+            for k in b..s.len() {
+                if s[k] == b'(' {
+                    inside = true;
+                } else if s[k] == b')' {
+                    inside = false;
+                } else if s[k] == b',' && !inside {
+                    end = k;
+                    break;
+                }
+            }
+            words = part(s, b, end);
+        }
+        if let Some(density) = density_of(words, size) {
+            wide = wide || words.trim_ascii().last() == Some(&b'w') || words.contains(&b'w');
+            out.push(Chosen { url: part(s, a, e), density });
+        }
+        at = end.saturating_add(if e == b { 1 } else { 0 });
+    }
+    (out, wide)
+}
+
+/// The width an image is shown at by its `sizes` (HTML §4.8.4.3.11): the first length whose
+/// condition holds, else the viewport's width; in 1/64 pixels.
+fn width_of(sizes: Option<&[u8]>, screen: Screen) -> i64 {
+    let side = |v: i64| v.max(0).min(1 << 20) * 64;
+    let (vw, vh) = (side(screen.width), side(screen.height));
+    let Some(sizes) = sizes else {
+        return vw
+    };
+    // Fonts are of the initial size here.
+    let b = Basis { vw, vh, cqw: vw, cqh: vh, ..crate::values::nominal() };
+    let toks = tokenize(sizes);
+    let mut from: usize = 0;
+    let mut depth: usize = 0;
+    // Where the entry's last component value starts.
+    let mut last: usize = 0;
+    for k in 0..toks.len().saturating_add(1) {
+        let t = toks.get(k);
+        let ends = match t {
+            None => true,
+            Some(Tok::Comma) => depth == 0,
+            _ => false,
+        };
+        if ends {
+            let condition = toks.get(from..last.max(from)).unwrap_or(&[]);
+            let size = toks.get(last.max(from)..k.max(last).max(from)).unwrap_or(&[]);
+            from = k.saturating_add(1);
+            last = from;
+            depth = 0;
+            let Some(l) = length(size, &b, false) else {
+                continue
+            };
+            if l.pct == 0 && l.px >= 0 && holds(condition, screen) {
+                return l.px / 1024;
+            }
+            continue;
+        }
+        match t {
+            Some(Tok::Function(_)) | Some(Tok::OpenParen) => {
+                if depth == 0 {
+                    last = k;
+                }
+                depth = depth.saturating_add(1);
+            }
+            Some(Tok::CloseParen) => depth = depth.saturating_sub(1),
+            Some(Tok::Whitespace) | None => {}
+            _ => {
+                if depth == 0 {
+                    last = k;
+                }
+            }
+        }
+    }
+    vw
+}
+
+/// Whether the media condition before a length in `sizes` holds: none does, and one that starts
+/// with a media type isn't a condition.
+fn holds(condition: &[Tok], screen: Screen) -> bool {
+    for t in condition {
+        match t {
+            Tok::Whitespace => {}
+            Tok::OpenParen | Tok::Function(_) => return css::media::matches(condition, Some(screen)),
+            Tok::Ident(w) if w.eq_ignore_ascii_case(b"not") => return css::media::matches(condition, Some(screen)),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The candidate of `list` shown: the least density of at least 1, else the greatest; the first
+/// of equals.
+fn best<'a>(list: &[Chosen<'a>]) -> Option<Chosen<'a>> {
+    let mut best: Option<Chosen<'a>> = None;
+    for c in list {
+        let better = match best {
+            None => true,
+            Some(b) => {
+                if b.density < MICRO { c.density > b.density } else { c.density >= MICRO && c.density < b.density }
+            }
+        };
+        if better {
+            best = Some(*c);
+        }
+    }
+    best
+}
+
+/// The `<source>` that `<img>` `n` takes its image from in viewport `screen`, if one before it in
+/// its `<picture>` gives one.
+pub fn source(dom: &Dom, n: usize, screen: Screen) -> Option<usize> {
+    let p = dom.parent(n)?;
+    if !dom.is_html(p, Tag::Picture) {
+        return None;
+    }
+    for &c in dom.children(p) {
+        if c == n {
+            return None;
+        }
+        if !dom.is_html(c, Tag::Source) {
+            continue;
+        }
+        let Some(set) = dom.attribute(c, b"srcset") else {
+            continue
+        };
+        if matches!(dom.attribute(c, b"type"), Some(t) if !known_type(t.trim_ascii())) {
+            continue;
+        }
+        if let Some(m) = dom.attribute(c, b"media") {
+            if !css::media::matches(tokenize(m).as_slice(), Some(screen)) {
+                continue;
+            }
+        }
+        if candidates(set, 64).0.len() > 0 {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// The image `<img>` `n` shows in a viewport `screen`. With no viewport, its `src`.
+pub fn chosen<'a>(dom: &'a Dom, n: usize, screen: Option<Screen>) -> Option<Chosen<'a>> {
+    let src = match dom.attribute(n, b"src") {
+        Some(url) => Some(Chosen { url, density: MICRO }),
+        None => None,
+    };
+    let Some(size) = screen else {
+        return src
+    };
+    if let Some(c) = source(dom, n, size) {
+        let (list, _) = candidates(dom.attribute(c, b"srcset")?, width_of(dom.attribute(c, b"sizes"), size));
+        return best(list.as_slice());
+    }
+    let Some(set) = dom.attribute(n, b"srcset") else {
+        return src
+    };
+    let (mut list, wide) = candidates(set, width_of(dom.attribute(n, b"sizes"), size));
+    // `src` is one more, of density 1, unless the others are given by width.
+    if let (Some(s), false) = (src, wide) {
+        if s.url.trim_ascii().len() > 0 || list.len() == 0 {
+            list.push(s);
+        }
+    }
+    if list.len() == 0 { src } else { best(list.as_slice()) }
+}

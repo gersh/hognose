@@ -9,13 +9,14 @@ const fs = require('fs');
   const cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
-  // Pages are served from a made-up origin, with their images from the JSON.
+  // Pages are served from a made-up origin, with their images from the JSON, each page from a
+  // folder of its own: `srcset` may choose an image an earlier page left in memory.
   let current = null;
   // Anything from elsewhere fails at once, as it does for Hognose here: otherwise an image from
   // a host the test machine can't reach is still loading, or has failed, by chance.
   await page.route('**/*', route => route.abort());
   await page.route('http://boxes.test/**', route => {
-    const path = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
+    const path = decodeURIComponent(route.request().url().replace(/^http:\/\/[^/]*\/\d*\/?/, ''));
     // Lazy images start loading (and so fail) as the others do: Hognose loads every image.
     // No script runs, inline handlers included, as none does in boxdump: an `onerror` that loads
     // another image, which fails too, would go round for ever and the page never finish loading.
@@ -28,10 +29,10 @@ const fs = require('fs');
     return route.fulfill({ ...svg, body: Buffer.from(data, 'base64') });
   });
   const out = [];
-  for (const c of cases) {
+  for (const [k, c] of cases.entries()) {
     current = c;
     await page.setViewportSize({ width: c.width, height: c.height });
-    await page.goto('http://boxes.test/page.html', { waitUntil: 'load' });
+    await page.goto(`http://boxes.test/${k}/page.html`, { waitUntil: 'load' });
     // Web fonts load as the page is laid out: measured once they are in.
     await page.evaluate(() => document.fonts.ready);
     // Animations that end are measured at their end, as a reader sees the page a moment after

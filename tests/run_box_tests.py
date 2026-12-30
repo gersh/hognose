@@ -85,10 +85,13 @@ def ours(html, w, h, images=(), with_parents=False):
 def page_images(html, folder):
     """The images a test page names that are in `folder`, as (src, bytes)."""
     out = []
-    names = re.findall(r'(?:src|poster)="([^"]+)"', html)
+    names = re.findall(r'(?:src|poster|data)="([^"]+)"', html)
     names += re.findall(r'url\(\s*["\']?([^"\')\s]+)', html)
+    for candidates in re.findall(r'srcset="([^"]+)"', html):
+        names += [c.split()[0].rstrip(',') for c in candidates.split(',') if c.split()]
     for src in sorted(set(names)):
-        path = os.path.join(folder, src)
+        # (`?2` after a name makes it another image to `srcset`, which reuses one already loaded.)
+        path = os.path.join(folder, src.split('?')[0])
         if os.path.isfile(path):
             out.append((src, open(path, 'rb').read()))
     return out

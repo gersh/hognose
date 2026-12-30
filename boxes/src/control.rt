@@ -3,7 +3,7 @@
 //! An `input` (but a hidden one), `select` or `textarea` is a replaced element: a box with a size
 //! of its own, measured as Chromium measures it (a text field is wide enough for its `size`
 //! characters of the font's average width; a button for its label; a text area for `cols` × `rows`
-//! of monospace), and drawn by this module with the value it holds: the value a page's scripts
+//! of monospace; the rest have a fixed size), and drawn by this module with the value it holds: the value a page's scripts
 //! left it with (`Doc::controls`), else its markup's. The focused control draws a caret.
 //!
 //! `hit` finds the element at a point of the page: the deepest box or inline element there.
@@ -35,6 +35,10 @@ pub enum Widget {
     Button,
     Area,
     Select,
+    Range,
+    Color,
+    /// `<progress>` or `<meter>`.
+    Gauge,
 }
 
 pub const PX: i64 = 64;
@@ -70,12 +74,15 @@ pub fn widget(d: &Doc, n: usize) -> Option<Widget> {
     match e.tag {
         Tag::Select => Some(Widget::Select),
         Tag::Textarea => Some(Widget::Area),
+        Tag::Progress | Tag::Meter => Some(Widget::Gauge),
         Tag::Input => {
             let t = input_type(d, n);
             match t.as_slice() {
                 b"hidden" => None,
                 b"checkbox" => Some(Widget::Check),
                 b"radio" => Some(Widget::Radio),
+                b"range" => Some(Widget::Range),
+                b"color" => Some(Widget::Color),
                 b"password" => Some(Widget::Password),
                 b"submit" | b"button" | b"reset" | b"image" => Some(Widget::Button),
                 _ => Some(Widget::Field),
@@ -88,18 +95,25 @@ pub fn widget(d: &Doc, n: usize) -> Option<Widget> {
 /// Whether text field `n` is as wide as its `size` says: not a number's or a date's.
 pub fn sized(d: &Doc, n: usize) -> bool {
     match input_type(d, n).as_slice() {
-        b"number" | b"date" | b"time" | b"month" | b"week" | b"datetime-local" | b"range" | b"color" => false,
+        b"number" | b"date" | b"time" | b"month" | b"week" | b"datetime-local" => false,
         _ => true,
     }
 }
 
+/// The control `n` is laid out and drawn as: an image button is an image instead (HTML §15.5.4).
+pub fn laid(d: &Doc, n: usize) -> Option<Widget> {
+    if visual::hints::image(d.dom, n) { None } else { widget(d, n) }
+}
+
 /// Whether box node `n` is a form control that grid and flex layout stretch as they do a block,
-/// though it is laid out as a replaced box: all but an image button (as Chromium does).
+/// though it is laid out as a replaced box.
 pub fn stretches(d: &Doc, n: usize) -> bool {
-    match widget(d, n) {
-        Some(_) => !(d.dom.is_html(n, Tag::Input) && input_type(d, n).as_slice() == b"image"),
-        None => false,
-    }
+    laid(d, n).is_some()
+}
+
+/// Whether `n` is a check box or a radio button with its own look.
+pub fn ticks(d: &Doc, n: usize) -> bool {
+    visual::hints::ticks(d.dom, n) && !visual_of(d, n).flow.bare
 }
 
 /// The text of the nodes under `n`.
@@ -209,6 +223,8 @@ pub fn state(d: &Doc, n: usize) -> (Vec<u8>, bool) {
                 v
             } else if input_type(d, n).as_slice() == b"reset" {
                 b"Reset".to_vec()
+            } else if input_type(d, n).as_slice() == b"button" {
+                Vec::new()
             } else {
                 b"Submit".to_vec()
             }
@@ -242,20 +258,43 @@ pub fn count(d: &Doc, n: usize, name: &[u8], default: i64) -> i64 {
 /// Where control `n`'s baseline is, from the top of its border box `b` (whose borders and
 /// padding are set), for content `h` high: its text's, or the bottom of its border box.
 pub fn baseline(d: &Doc, n: usize, b: &Box, h: i64) -> Option<i64> {
-    let w = widget(d, n)?;
+    let w = laid(d, n)?;
     let top = b.content_top();
     let bottom = add(add(top, h), add(b.padding[2], b.border[2]));
     match w {
-        Widget::Check | Widget::Radio | Widget::Area => Some(bottom),
+        // The bottom of its margin box.
+        Widget::Area | Widget::Gauge => None,
+        Widget::Check | Widget::Radio if visual_of(d, n).flow.bare => None,
+        Widget::Check | Widget::Radio | Widget::Range => Some(bottom),
         Widget::Select if rows(d, n).is_some() => Some(bottom),
-        Widget::Field if input_type(d, n).as_slice() == b"range" => Some(bottom),
-        // Its swatch's bottom.
-        Widget::Field if input_type(d, n).as_slice() == b"color" => Some(sub(add(top, h), 4 * PX)),
+        // Its swatch, 2 pixels high at least, has 4 pixels over and under it.
+        Widget::Color => {
+            let z = visual_of(d, n).zoom;
+            Some(add(top, sub(h, visual::zoom::times(4 * PX, z)).max(visual::zoom::times(6 * PX, z))))
+        }
         _ => {
             let (a, ds, _) = metrics(d.fonts, face_of(d, n), size(d, n));
-            Some(add(top, add(sub(h, add(a, ds)) / 2, a)))
+            let above = sub(h, add(a, ds)) / 2;
+            // A label starts at the top of a box too low for it, a list's option a pixel down.
+            let above = match w {
+                Widget::Button => above.max(0),
+                Widget::Select if !visual_of(d, n).flow.bare => above.max(PX),
+                Widget::Select => above.max(0),
+                _ => above,
+            };
+            Some(add(top, add(above, a)))
         }
     }
+}
+
+/// Where control `n`'s first baseline is, as `baseline` has its last: a text area's is its first
+/// line's.
+pub fn first_baseline(d: &Doc, n: usize, b: &Box, h: i64) -> Option<i64> {
+    if laid(d, n) == Some(Widget::Area) {
+        let (a, _, _) = metrics(d.fonts, face_of(d, n), size(d, n));
+        return Some(add(b.content_top(), a));
+    }
+    baseline(d, n, b, h)
 }
 
 fn fill(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32) {
@@ -433,6 +472,8 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
                 disc(out, cx, cy, DOT.as_slice(), on);
             }
         }
+        // (`gauge` draws these.)
+        Widget::Range | Widget::Color | Widget::Gauge => {}
         Widget::Select => {
             if let Some(shown) = rows(d, n) {
                 listed(d, n, (x, y, cw, ch), shown, a, color, out);

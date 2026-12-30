@@ -5,8 +5,10 @@
 //!
 //! Not done: baselines, column subgrids (rows are in `subgrid`).
 
-use crate::block::{add, clamp, edges, get, limits, or_zero, own_height, resolve, specified_width, styled, sub};
+use crate::block::{add, clamp, edges, get, intrinsic_width, or_zero, own_height, resolve, styled, sub};
 use crate::place::{self, Cell};
+use crate::replaced::{Room, across, size};
+use crate::sizes::{limits, ratio_width, specified_width};
 use crate::tracks::{fixed, sizes};
 use crate::want::{Want, down, widths_wanted};
 use crate::{Box, Doc, Kind, visual_of};
@@ -437,11 +439,31 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         let avail = sub(area, add(add(ml, mr), extra)).max(0);
         let a = align_across(iv.grid.justify_self, v.grid.justify_items, rtl);
         let auto_margins = iv.margin.left == Len::Auto || iv.margin.right == Len::Auto;
+        let area_h = fixed_rows(d, p.rows.as_slice(), c.r0, c.r1, b_h, rg);
+        let control = kind == Kind::Image && crate::control::stretches(d, boxes[k].node);
+        // Laid out at its own size: a replaced item, or a control with a width of its own by a
+        // keyword or by its height.
+        let kept = kind == Kind::Image && (!control || iv.fit != 0 || (iv.flow.ratio > 0 && iv.height != Len::Auto));
         let w = match specified_width(d, &iv, area, extra) {
             Some(w) => w,
             None => {
-                if kind == Kind::Image && !crate::control::stretches(d, boxes[k].node) {
-                    crate::replaced::image_in(d, boxes[k].node, area, None).0
+                if kept {
+                    // A replaced item isn't stretched unless it asks to be.
+                    let wide = iv.fit == 0 && !auto_margins && !control
+                        && (iv.grid.justify_self == Place::Stretch || (iv.grid.justify_self == Place::Auto && v.grid.stretch_items));
+                    let asked = iv.flow.align_self == Place::Stretch || (iv.flow.align_self == Place::Auto && v.flow.stretch_items);
+                    let tall = match (area_h, asked && !control, iv.height) {
+                        (Some(h), true, Len::Auto) if iv.margin.top != Len::Auto && iv.margin.bottom != Len::Auto => {
+                            Some(sub(h, add(add(boxes[k].margin[0], boxes[k].margin[2]), boxes[k].vertical_extra())).max(0))
+                        }
+                        _ => None,
+                    };
+                    let room = Room { cw: area, ch: area_h, avail: Some(sub(area, add(ml, mr))), w: if wide { Some(avail) } else { None }, h: tall };
+                    size(d, boxes[k].node, &iv, room).0
+                } else if let (Some(w), true) = (ratio_width(d, &iv, area_h, extra), kind == Kind::Block) {
+                    if iv.min_width == Len::Auto && !iv.flow.scrolls { w.max(boxes[k].content_min) } else { w }
+                } else if let (Some(w), true) = (intrinsic_width(&iv, &boxes[k], avail), kind == Kind::Block) {
+                    w
                 } else if a == Place::Stretch && !auto_margins {
                     avail
                 } else {
@@ -449,7 +471,7 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                 }
             }
         };
-        let (min, max) = limits(d, &iv, area, extra);
+        let (min, max) = limits(d, &if kept { across(&iv, kind) } else { iv }, area, extra);
         let w = match max {
             Some(m) => w.min(m),
             None => w,
@@ -474,7 +496,7 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         };
         boxes[k].w = box_w;
         boxes[k].in_grid = true;
-        boxes[k].area_h = fixed_rows(d, p.rows.as_slice(), c.r0, c.r1, b_h, rg);
+        boxes[k].area_h = area_h;
         boxes[k].margin[3] = add(ml, shift);
         boxes[k].margin[1] = sub(area, add(box_w, add(ml, shift)));
         boxes[k].x = clamp(cl.saturating_add(left).saturating_add(ml).saturating_add(shift));
@@ -564,7 +586,7 @@ pub(crate) fn arrange(d: &Doc, boxes: &mut Vec<Box>, i: usize, fixed_h: Option<i
         let area = span_size(at.as_slice(), s.as_slice(), c.r0, c.r1);
         let top = if c.r0 < at.len() { at[c.r0] } else { 0 };
         percent_in_area(d, boxes, k, area);
-        let off = fit(d, boxes, k, area, v.flow.align_items);
+        let off = fit(d, boxes, k, area, v.flow.align_items, v.flow.stretch_items);
         if k >= boxes.len() {
             continue;
         }
@@ -663,7 +685,7 @@ fn percent_in_area(d: &Doc, boxes: &mut Vec<Box>, k: usize, area: i64) {
     if b.kind == Kind::Image {
         // Its width follows through its ratio, if it isn't set. (Its margins fill its area.)
         let cw = add(b.w, add(b.margin[1], b.margin[3]));
-        let (w, h) = crate::replaced::image_in(d, b.node, cw, Some(area));
+        let (w, h) = size(d, b.node, &iv, Room { cw, ch: Some(area), avail: None, w: None, h: None });
         let (hextra, vextra) = (b.horizontal_extra(), b.vertical_extra());
         if let Some(x) = boxes.get_mut(k) {
             if iv.width == Len::Auto {
@@ -689,26 +711,29 @@ fn percent_in_area(d: &Doc, boxes: &mut Vec<Box>, k: usize, area: i64) {
 /// The content heights `min-height` and `max-height` give an item in an area `area` high.
 fn area_limits(d: &Doc, iv: &Visual, area: i64, vextra: i64) -> (i64, Option<i64>) {
     let inner = |m: i64| -> i64 { if iv.border_box { sub(m, vextra).max(0) } else { m.max(0) } };
-    let most = match crate::block::limit(d, iv.max_height, Some(area)) {
+    let most = match crate::sizes::limit(d, iv.max_height, Some(area)) {
         Some(m) => Some(inner(m)),
         None => None,
     };
-    (inner(crate::block::limit(d, iv.min_height, Some(area)).unwrap_or(0)), most)
+    (inner(crate::sizes::limit(d, iv.min_height, Some(area)).unwrap_or(0)), most)
 }
 
 /// Whether an item with visual `iv` is stretched to the height of its area, in a container whose
-/// `align-items` is `items`. (A `height` of `min-content`, `max-content` or `fit-content` isn't
-/// stretched, nor is an image.)
-pub(crate) fn stretched_down(d: &Doc, b: &Box, iv: &Visual, items: Place) -> bool {
+/// `align-items` is `items` (`asked` is whether that came of the word `stretch`, not `normal`).
+/// (A `height` of `min-content`, `max-content` or `fit-content` isn't stretched, nor is a
+/// replaced item, or one with a ratio, unless it is asked to be.)
+pub(crate) fn stretched_down(d: &Doc, b: &Box, iv: &Visual, items: Place, asked: bool) -> bool {
+    let asked = iv.flow.align_self == Place::Stretch || (iv.flow.align_self == Place::Auto && asked);
     align(iv.flow.align_self, items) == Place::Stretch && iv.height == Len::Auto && !iv.fit_height
         && iv.margin.top != Len::Auto && iv.margin.bottom != Len::Auto
-        && (b.kind != Kind::Image || crate::control::stretches(d, b.node))
+        && (asked || !((b.kind == Kind::Image && !crate::control::stretches(d, b.node)) || iv.flow.ratio > 0))
 }
 
 /// Item `k` in an area `area` high, of a container whose `align-items` is `items`: stretched to
-/// it if it stretches (to no more than its `max-height`); and
+/// it if it stretches (to no more than its `max-height`; `asked` is whether `items` came of the
+/// word `stretch`, not `normal`); and
 /// how far down the area its margin box goes.
-pub fn fit(d: &Doc, boxes: &mut Vec<Box>, k: usize, area: i64, items: Place) -> i64 {
+pub fn fit(d: &Doc, boxes: &mut Vec<Box>, k: usize, area: i64, items: Place, asked: bool) -> i64 {
     let Some(b) = get(boxes.as_slice(), k) else {
         return 0
     };
@@ -720,7 +745,7 @@ pub fn fit(d: &Doc, boxes: &mut Vec<Box>, k: usize, area: i64, items: Place) -> 
     let a = align(iv.flow.align_self, items);
     let vextra = b.vertical_extra();
     let (least, most) = area_limits(d, &iv, area, vextra);
-    if stretched_down(d, b, &iv, items) {
+    if stretched_down(d, b, &iv, items, asked) {
         // Its area's height, though its content may be taller; a table is never shorter than
         // its rows.
         let least = if kind == Kind::Table { least.max(b.content_h) } else { least };

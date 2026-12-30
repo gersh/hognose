@@ -42,7 +42,12 @@ pub(crate) struct Cascade {
     pub(crate) log: Vec<Vec<(usize, Win)>>,
     /// Per element, whether its `direction` is `rtl`: its inline sides are swapped.
     pub(crate) rtl: Vec<bool>,
+    /// The geometry properties declared: element, property (`motion::geometry`) and value.
+    pub(crate) shaped: Vec<(usize, usize, Win)>,
 }
+
+/// The most geometry declarations kept.
+const MAX_SHAPED: usize = 4096;
 
 /// A longhand on the left or right and its value, as the other side's (`float` and `clear`
 /// keep theirs but swap `inline-start` and `inline-end`, which come as the left and the right):
@@ -84,6 +89,9 @@ impl Cascade {
     }
 
     pub(crate) fn offer(&mut self, e: usize, p: usize, w: Win) {
+        if p >= SHAPED && self.shaped.len() < MAX_SHAPED {
+            self.shaped.push((e, p.saturating_sub(SHAPED), w));
+        }
         if p >= PROPS || e > 1 << 30 {
             return;
         }
@@ -100,6 +108,37 @@ impl Cascade {
         }
         if let Some(l) = self.log.get_mut(e) {
             l.push((p, w));
+        }
+    }
+
+    /// Puts the geometry properties declared for element `e` in `out`, each the winner's.
+    pub(crate) fn shaped_as(&self, e: usize, b: &Basis, out: &mut Grids) {
+        if self.shaped.len() == 0 {
+            return;
+        }
+        let mut best: [Option<Win>; motion::GEOMETRY] = [None; motion::GEOMETRY];
+        for (n, p, w) in self.shaped.as_slice() {
+            if *n == e {
+                if let Some(slot) = best.get_mut(*p) {
+                    if !matches!(*slot, Some(x) if x.rank > w.rank) {
+                        *slot = Some(*w);
+                    }
+                }
+            }
+        }
+        for property in 0..motion::GEOMETRY {
+            let Some(w) = best[property] else {
+                continue
+            };
+            let value = match w.spec {
+                Spec::Auto => motion::Shape::Auto,
+                Spec::Math(_, _, _) => motion::Shape::Program(values::len_of(w.spec, b, Len::Auto)),
+                s => match motion::span(s, b) {
+                    Some(v) => motion::Shape::Of(v),
+                    None => continue,
+                },
+            };
+            out.shaped.push(motion::Shaped { node: e, property, value });
         }
     }
 
@@ -166,10 +205,13 @@ impl Cascade {
 }
 
 /// The presentation attributes the cascade here takes from SVG elements.
-const PRESENTATION: [&[u8]; 6] = [b"display", b"font-size", b"font-family", b"letter-spacing", b"word-spacing", b"text-anchor"];
+const PRESENTATION: [&[u8]; 8] = [b"display", b"font-size", b"font-family", b"letter-spacing", b"word-spacing", b"text-anchor", b"visibility", b"transform-origin"];
 
 /// Offers SVG element `e`'s presentation attributes as author declarations below every rule.
 pub(crate) fn presentation(dom: &Dom, e: usize, quirks: bool, c: &mut Cascade) {
+    if hints::outer_svg(dom, e) {
+        outer(dom, e, c);
+    }
     let css = css::cascade::presentation(dom, e, &PRESENTATION);
     if css.len() == 0 {
         return;
@@ -177,6 +219,36 @@ pub(crate) fn presentation(dom: &Dom, e: usize, quirks: bool, c: &mut Cascade) {
     let (sets, _) = settings(style_attribute(css.as_slice()).as_slice(), quirks, c);
     for &(p, s, _, sided) in sets.as_slice() {
         c.offer_sided(e, p, Win { rank: layers::hint(), spec: s }, sided);
+    }
+}
+
+/// Offers outer `<svg>` `e`'s `width`, `height` and `transform` attributes, which take what the
+/// properties do and SVG's bare numbers.
+fn outer(dom: &Dom, e: usize, c: &mut Cascade) {
+    let mut decls: Vec<Decl> = Vec::new();
+    for name in [b"width".as_slice(), b"height", b"transform"] {
+        let Some(v) = dom.attribute(e, name) else {
+            continue
+        };
+        let t = css::syntax::tokenize(v.trim_ascii());
+        let value = if name == b"transform" {
+            motion::from_attribute(t.as_slice())
+        } else if has_var(t.as_slice()) || motion::spec(t.as_slice(), &values::nominal(), true).is_some() {
+            t
+        } else {
+            // One that isn't a length is the initial 100%, as in Chromium.
+            [Tok::Percentage(b"100".to_vec())].to_vec()
+        };
+        if value.len() > 0 {
+            decls.push(Decl { name: name.to_vec(), value, important: false });
+        }
+    }
+    if decls.len() == 0 {
+        return;
+    }
+    let (sets, _) = settings(decls.as_slice(), true, c);
+    for &(p, s, _, _) in sets.as_slice() {
+        c.offer(e, p, Win { rank: layers::hint(), spec: s });
     }
 }
 

@@ -2,8 +2,10 @@
 //! margins, and the boxes' places on the page.
 
 use crate::build::px;
+use crate::control::Widget;
 use crate::float::Excl;
-use crate::replaced::{ICON, alt_text, broken, broken_sized, icon_sized, image_across, image_in, image_intrinsic};
+use crate::replaced::{Room, clamp_size};
+use crate::sizes::{aligned, block_width, limit, limits, ratio_height, ratio_width, specified_width};
 use crate::{Box, Doc, FragKind, Ifc, Kind, style_of, visual_of};
 use css::cascade::Align;
 use visual::{Len, Visual};
@@ -87,7 +89,7 @@ pub fn horizontal_px(v: &Visual, k: Kind) -> i64 {
 
 /// The content width a `width` of `min-content`, `max-content` or `fit-content` gives box `b`,
 /// with `avail` of room (CSS Sizing 3 §3.2); none for any other `width`.
-fn intrinsic_width(v: &visual::Visual, b: &Box, avail: i64) -> Option<i64> {
+pub fn intrinsic_width(v: &visual::Visual, b: &Box, avail: i64) -> Option<i64> {
     match v.fit {
         visual::MIN_CONTENT => Some(b.min_content),
         visual::MAX_CONTENT => Some(b.max_content),
@@ -96,14 +98,10 @@ fn intrinsic_width(v: &visual::Visual, b: &Box, avail: i64) -> Option<i64> {
     }
 }
 
-/// Element `n`'s visual properties for sizing its box: an `<img>` shown inline by its
-/// alternative text is that text, laid out without the ratio its `width` and `height` give, and
-/// an inline element around a block has no size of its own (CSS 2.1 §10.2, §10.5).
+/// Box `b`'s visual properties for sizing it: an inline element around a block has no size of its
+/// own (CSS 2.1 §10.2, §10.5).
 fn sized_visual(d: &Doc, b: &Box) -> Visual {
     let mut v = visual_of(d, b.node);
-    if alt_text(d, b.node).is_some() && style_of(d, b.node).display == css::Display::Inline {
-        v.flow.ratio = 0;
-    }
     if around_block(d, b) {
         v.width = Len::Auto;
         v.height = Len::Auto;
@@ -123,14 +121,6 @@ fn sized_visual(d: &Doc, b: &Box) -> Visual {
 pub(crate) fn around_block(d: &Doc, b: &Box) -> bool {
     b.kind == Kind::Block && !b.item && !b.in_grid && !b.out && b.float == visual::Float::None
         && style_of(d, b.node).display == css::Display::Inline
-}
-
-pub fn clamp_size(v: i64, min: i64, max: Option<i64>) -> i64 {
-    let v = match max {
-        Some(m) => v.min(m),
-        None => v,
-    };
-    v.max(min)
 }
 
 /// The narrowest and widest a line's content can be set: the widest word, and the widest line
@@ -258,12 +248,24 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
             // Percentages of a width not yet known don't count, but a percentage width makes
             // it compressible, needing no room at least (CSS Sizing 3 §5.2.2), except in the
             // table cells Chromium sizes.
-            let w = image_intrinsic(d, node);
+            let w = crate::replaced::intrinsic(d, node);
             let pct = match v.width {
                 Len::Pct(_, _) | Len::Math(_, _) => true,
                 _ => false,
             };
-            (if pct && !in_cell(boxes.as_slice(), i) { 0 } else { w }, w)
+            // So does a percentage `max-width`, but for form controls.
+            let limited = match v.max_width {
+                Len::Pct(_, _) | Len::Math(_, _) => crate::control::laid(d, node).is_none(),
+                _ => false,
+            };
+            let floor = match v.min_width {
+                Len::Px(m) if v.border_box => sub(m, sub(horizontal_px(&v, k), add(px(v.margin.left), px(v.margin.right)))).max(0),
+                Len::Px(m) => m.max(0),
+                _ => 0,
+            };
+            (if limited || (pct && !in_cell(boxes.as_slice(), i)) { floor.min(w) } else { w }, w)
+        } else if let (Some((w, _)), true) = (crate::broken::frame(d, node), k != Kind::Anonymous) {
+            (w, w)
         } else if k == Kind::Table {
             crate::table::intrinsic(d, boxes, i)
         } else if boxes[i].grid {
@@ -316,20 +318,31 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
                     min = w;
                     max = w;
                 }
-            } else if k != Kind::Cell && (v.fit == visual::MAX_CONTENT || v.fit == visual::MIN_CONTENT) {
-                // A `width` of `max-content` (`min-content`) is that wide however much room
-                // there is: both its contributions are that width (CSS Sizing 3 §5.2).
-                let w = if v.fit == visual::MAX_CONTENT { max } else { min };
-                min = w;
-                max = w;
             } else if k != Kind::Cell {
                 // An `aspect-ratio` makes the width from a height that is a length, at least the
-                // content's narrowest while `min-width` is `auto` (CSS Sizing 4 §5.1).
+                // content's narrowest while `min-width` is `auto` (CSS Sizing 4 §5.1). (A
+                // percentage width counts as `auto` here.)
                 let sides = sub(horizontal_px(&v, k), add(px(v.margin.left), px(v.margin.right)));
-                if let Some(w) = ratio_width(d, &v, None, sides) {
+                let mut auto = v;
+                auto.width = Len::Auto;
+                if let Some(w) = ratio_width(d, &auto, None, sides) {
                     let w = if v.min_width == Len::Auto && !v.flow.scrolls { w.max(min) } else { w };
                     min = w;
                     max = w;
+                } else if v.fit == visual::MAX_CONTENT || v.fit == visual::MIN_CONTENT {
+                    // A `width` of `max-content` (`min-content`) is that wide however much room
+                    // there is: both its contributions are that width (CSS Sizing 3 §5.2).
+                    let w = if v.fit == visual::MAX_CONTENT { max } else { min };
+                    min = w;
+                    max = w;
+                } else if v.flow.ratio > 0 {
+                    // Limits on the height are limits on the width too.
+                    auto.min_width = Len::Auto;
+                    auto.max_width = Len::Unlimited;
+                    let (least, most) = limits(d, &auto, 0, sides);
+                    let most = most.unwrap_or(FAR);
+                    min = min.min(most).max(least);
+                    max = max.min(most).max(least);
                 }
             }
             if let Len::Px(m) = v.max_width {
@@ -353,71 +366,6 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
             boxes[i].max_content = clamp(max.max(min));
         }
     }
-}
-
-/// A block's used width and margins in a containing block `cw` wide (CSS 2.1 §10.3.3): its
-/// content width, left margin and right margin.
-fn block_width(d: &Doc, v: &Visual, cw: i64, extra: i64, width: Option<i64>) -> (i64, i64, i64) {
-    let ml = resolve(d, v.margin.left, cw);
-    let mr = resolve(d, v.margin.right, cw);
-    match width {
-        None => {
-            let l = ml.unwrap_or(0);
-            let r = mr.unwrap_or(0);
-            (sub(sub(cw, l), add(r, extra)).max(0), l, r)
-        }
-        Some(w) => {
-            let rest = sub(cw, add(w, extra));
-            match (ml, mr) {
-                (None, None) => {
-                    let l = (rest / 2).max(0);
-                    (w, l, sub(rest, l))
-                }
-                (None, Some(r)) => (w, sub(rest, r), r),
-                (Some(l), _) => (w, l, sub(rest, l)),
-            }
-        }
-    }
-}
-
-/// A block's margins in a parent with `text-align: -webkit-center` or `-webkit-right` (as in a
-/// `<center>`): if neither margin is `auto`, its margin box is centered or set to the right, as
-/// Chromium does.
-fn aligned(d: &Doc, a: Align, v: &Visual, cw: i64, extra: i64, used: (i64, i64, i64)) -> (i64, i64, i64) {
-    let (w, l, r) = used;
-    let (Some(ml), Some(mr)) = (resolve(d, v.margin.left, cw), resolve(d, v.margin.right, cw)) else {
-        return used;
-    };
-    let box_w = add(w, extra);
-    match a {
-        Align::Left => (w, l, r),
-        Align::Center => {
-            let start = (sub(sub(cw, box_w), add(ml, mr)) / 2).max(0);
-            let left = add(start, ml);
-            (w, left, sub(cw, add(box_w, left)))
-        }
-        Align::Right => {
-            let left = sub(cw, add(box_w, mr));
-            (w, left, mr)
-        }
-    }
-}
-
-/// `width`, as a content width.
-pub fn specified_width(d: &Doc, v: &Visual, cw: i64, extra: i64) -> Option<i64> {
-    let w = resolve(d, v.width, cw)?;
-    // A scrollbar's room comes out of the content's width.
-    Some(sub(w, if v.border_box { extra } else { gutters(v) }).max(0))
-}
-
-pub fn limits(d: &Doc, v: &Visual, cw: i64, extra: i64) -> (i64, Option<i64>) {
-    let min = or_zero(d, v.min_width, cw);
-    let min = sub(min, if v.border_box { extra } else { gutters(v) }).max(0);
-    let max = match resolve(d, v.max_width, cw) {
-        Some(x) => Some(sub(x, if v.border_box { extra } else { gutters(v) }).max(0)),
-        None => None,
-    };
-    (min, max)
 }
 
 /// Sets a styled box's borders, padding (with its scrollbars' room) and vertical margins for a containing block `cw` wide.
@@ -473,7 +421,12 @@ pub(crate) fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             Some(b) => (b.content_width(), b.content_left(), definite_height(d, boxes.as_slice(), p)),
             None => (0, 0, None),
         };
-        // A grid item's percentage heights are of its grid area, when its rows' sizes are fixed.
+        // A grid item's containing block is its area, which its width and margins fill.
+        let cw = match get(boxes.as_slice(), i) {
+            Some(b) if b.in_grid && !b.out => add(b.w, add(b.margin[1], b.margin[3])),
+            _ => cw,
+        };
+        // Its percentage heights are of its area, when its rows' sizes are fixed.
         let parent_height = if boxes[i].in_grid && !boxes[i].out { boxes[i].area_h } else { parent_height };
         // In a multi-column container, a box's containing block is its column.
         let cw = match get(boxes.as_slice(), p) {
@@ -496,22 +449,24 @@ pub(crate) fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         let kept = (boxes[i].x, boxes[i].w, boxes[i].margin[1], boxes[i].margin[3]);
         let floats = boxes[i].float != visual::Float::None || boxes[i].out;
         if k == Kind::Image {
-            let (w, h) = if boxes[i].item && !boxes[i].in_grid {
-                image_across(d, node, cw, parent_height, sub(boxes[i].w, extra).max(0))
+            let (w, h) = if boxes[i].item {
+                let container = get(boxes.as_slice(), p).map(|b| visual_of(d, b.node)).unwrap_or(visual::initial());
+                crate::replaced::item_size(d, &container, &boxes[i], sub(kept.1, extra).max(0), cw, parent_height)
             } else {
-                image_in(d, node, cw, parent_height)
+                let inset = if boxes[i].out { add(or_zero(d, v.flow.inset[1], cw), or_zero(d, v.flow.inset[3], cw)) } else { 0 };
+                let avail = sub(sub(cw, inset), add(or_zero(d, v.margin.left, cw), or_zero(d, v.margin.right, cw)));
+                let given = Room { cw, ch: parent_height, avail: Some(avail), w: None, h: None };
+                let mut room = crate::control_ratio::room(d, node, &v, boxes[i].out, extra, boxes[i].vertical_extra(), given);
+                // A `<progress>` or `<meter>` that is a block is as wide as one.
+                if crate::control::laid(d, node) == Some(Widget::Gauge) && !floats && !boxes[i].atom && v.width == Len::Auto && v.fit == 0 {
+                    room.w = Some(sub(avail, extra).max(0));
+                }
+                crate::replaced::size(d, node, &v, room)
             };
             boxes[i].w = clamp(w.saturating_add(extra));
             boxes[i].fixed_height = Some(h);
             boxes[i].last_baseline = crate::control::baseline(d, node, &boxes[i], h);
-            if boxes[i].last_baseline.is_none() && v.height == Len::Auto && broken_sized(d, node) {
-                let (a, _, _) = crate::text::metrics(d.fonts, crate::face_of(d, node), v.font_size);
-                boxes[i].last_baseline = Some(add(boxes[i].content_top(), a.max(0).min(h.max(0))));
-            } else if boxes[i].last_baseline.is_none() && broken(d, node) && icon_sized(d, node) {
-                // A broken image's sized box sits on the bottom of its content box, not of its
-                // margins.
-                boxes[i].last_baseline = Some(add(boxes[i].content_top(), h.max(0)));
-            }
+            boxes[i].first_baseline = crate::control::first_baseline(d, node, &boxes[i], h);
             if boxes[i].atom || floats {
                 boxes[i].margin[3] = or_zero(d, v.margin.left, cw);
                 boxes[i].margin[1] = or_zero(d, v.margin.right, cw);
@@ -537,16 +492,26 @@ pub(crate) fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             let avail = sub(sub(cw, inset), add(add(ml, mr), extra)).max(0);
             let b = &boxes[i];
             let least = b.content_min;
-            let by_ratio = ratio_width(d, &v, parent_height, extra)
+            // Between offsets from the top and the bottom only, one with proportions is as high as
+            // they leave it and its width follows.
+            let mut tall = v;
+            let fills = v.flow.align_self == visual::Place::Auto || v.flow.align_self == visual::Place::Stretch;
+            if fills && v.flow.ratio > 0 && !v.fit_height && (v.flow.inset[1] == Len::Auto || v.flow.inset[3] == Len::Auto) {
+                if let Some(h) = between_offsets(d, boxes.as_slice(), i, &v) {
+                    tall.height = Len::Px(if v.border_box { add(h, boxes[i].vertical_extra()) } else { h });
+                }
+            }
+            let by_ratio = ratio_width(d, &tall, parent_height, extra)
                 .map(|w| if v.min_width == Len::Auto && !v.flow.scrolls { w.max(least) } else { w });
-            let w = match intrinsic_width(&v, b, avail).or(specified_width(d, &v, cw, extra)).or(by_ratio) {
+            let w = match by_ratio.or(intrinsic_width(&v, b, avail)).or(specified_width(d, &v, cw, extra)) {
                 Some(w) => w,
                 None => match crate::position::stretched(d, &v, b.out, cw, add(add(ml, mr), extra)) {
                     Some(w) => w,
                     None => avail.max(b.min_content).min(b.max_content),
                 },
             };
-            let (min, max) = limits(d, &v, cw, extra);
+            // (The height's limits are in a width that came of it already.)
+            let (min, max) = limits(d, &if by_ratio.is_some() { crate::replaced::across(&v, Kind::Image) } else { v }, cw, extra);
             let w = clamp_size(w, min, max);
             boxes[i].margin[3] = ml;
             boxes[i].margin[1] = mr;
@@ -567,7 +532,13 @@ pub(crate) fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                 let ml = or_zero(d, v.margin.left, cw);
                 let mr = or_zero(d, v.margin.right, cw);
                 let avail = sub(cw, add(add(ml, mr), extra)).max(0);
-                width = intrinsic_width(&v, &boxes[i], avail);
+                // A button that is a block is as wide as its content, as every form control is.
+                width = match intrinsic_width(&v, &boxes[i], avail) {
+                    None if v.width == Len::Auto && d.dom.is_html(node, html::Tag::Button) => {
+                        Some(avail.max(boxes[i].min_content).min(boxes[i].max_content))
+                    }
+                    w => w,
+                };
             }
             if k == Kind::Table {
                 let b = &boxes[i];
@@ -686,39 +657,6 @@ fn between_offsets(d: &Doc, boxes: &[Box], i: usize, v: &Visual) -> Option<i64> 
 
 /// How many boxes in a row a percentage height looks through.
 pub(crate) const MAX_CONTENTS: usize = 64;
-
-/// The content width an `aspect-ratio` gives a box whose `width` is `auto` and whose height
-/// resolves (its border box's with `box-sizing: border-box`, `hextra` being its sides' borders
-/// and padding): CSS Sizing 4 §5.1, the ratio taking the width from the height, past its
-/// containing block's if need be, as Chromium does.
-pub fn ratio_width(d: &Doc, v: &Visual, parent_height: Option<i64>, hextra: i64) -> Option<i64> {
-    let r = v.flow.ratio;
-    if r <= 0 || v.width != Len::Auto {
-        return None;
-    }
-    let h = match v.height {
-        Len::Px(h) => h,
-        Len::Pct(_, _) | Len::Math(_, _) => resolve(d, v.height, parent_height?)?,
-        _ => return None,
-    };
-    let w = clamp(h.max(0).min(1 << 40).saturating_mul(r.min(1 << 40)) / 1_000_000);
-    Some(if v.border_box { sub(w, hextra).max(0) } else { w })
-}
-
-/// The content height an `aspect-ratio` gives a box of border box width `w` (content width
-/// `cw`) and vertical borders and padding `vextra`: the ratio applies to the box `box-sizing`
-/// names. None without a ratio.
-pub fn ratio_height(v: &Visual, w: i64, cw: i64, vextra: i64) -> Option<i64> {
-    let r = v.flow.ratio;
-    if r <= 0 {
-        return None;
-    }
-    if v.border_box {
-        Some(sub(clamp(w.max(0)).saturating_mul(1_000_000) / r, vextra).max(0))
-    } else {
-        Some((clamp(cw.max(0)).saturating_mul(1_000_000) / r).max(0))
-    }
-}
 
 /// What follows from box `i`'s width: its table's columns, or its flex items' widths.
 fn width_after(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
@@ -948,9 +886,20 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
             let x = &boxes[c];
             // A block-level image shown by its alternative text is still a replaced box to
             // Chromium when it is in a table cell: its text lines give the cell no baseline.
-            let replaced = x.kind == Kind::Block && alt_text(d, x.node).is_some() && cell_box;
-            if replaced {
+            let replaced = x.kind == Kind::Block && cell_box && crate::broken::failed(d, x.node);
+            let shut = styled(x.kind) && visual_of(d, x.node).contain & visual::contain::LAYOUT != 0;
+            if replaced || shut {
                 (x.h, x.top, x.bottom, x.through, None, None)
+            } else if x.flex || x.grid {
+                // A flex or grid container has one baseline for the blocks around it, its
+                // first, and a table none for a last line.
+                (x.h, x.top, x.bottom, x.through, x.first_baseline, x.first_baseline)
+            } else if x.kind == Kind::Table {
+                (x.h, x.top, x.bottom, x.through, x.first_baseline, None)
+            } else if scrolls(d, x) {
+                // The last baseline of one that scrolls is the bottom of its margin box (CSS
+                // Align 3 §9.1).
+                (x.h, x.top, x.bottom, x.through, x.first_baseline, Some(add(x.h, x.margin[2])))
             } else {
                 (x.h, x.top, x.bottom, x.through, x.first_baseline, x.last_baseline)
             }
@@ -1096,6 +1045,21 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
     height
 }
 
+/// Whether box `b` is a scroll container of its own lines: a block with an `overflow` other than
+/// `visible`, or a text area, but not a `<button>` or a failed image, whose lines show. One with
+/// layout containment shows its lines to nothing outside either (CSS Containment 2 §3.2).
+pub fn scrolls(d: &Doc, b: &Box) -> bool {
+    match b.kind {
+        Kind::Image => d.dom.is_html(b.node, html::Tag::Textarea),
+        Kind::Block | Kind::InlineBlock => {
+            let v = visual_of(d, b.node);
+            v.contain & visual::contain::LAYOUT != 0
+                || (v.flow.scrolls && !d.dom.is_html(b.node, html::Tag::Button) && !crate::broken::failed(d, b.node))
+        }
+        _ => false,
+    }
+}
+
 /// Box `i`'s lines, beside the floats `outer`; returns their height, with its own floats if it
 /// holds them.
 fn ifc_height(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, outer: &[Excl]) -> i64 {
@@ -1108,28 +1072,18 @@ fn ifc_height(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, oute
     }
     h = crate::line_clamp::clamped(d, boxes.as_slice(), ifcs.as_slice(), i, h);
     let k = boxes[i].kind;
+    let failed = crate::broken::failed(d, boxes[i].node);
     let b = &mut boxes[i];
     b.top = pair(b.margin[0]);
     b.bottom = pair(b.margin[2]);
     // One with no height or a zero one (CSS 2.1 § 8.3.1).
-    b.through = (k == Kind::Block || k == Kind::Anonymous) && h == 0 && b.vertical_extra() == 0
+    b.through = !failed && (k == Kind::Block || k == Kind::Anonymous) && h == 0 && b.vertical_extra() == 0
         && b.fixed_height.unwrap_or(0) == 0;
     if b.through {
         b.top = combine(b.top, b.bottom);
         b.bottom = b.top;
     }
     h
-}
-
-/// A `min-height` or `max-height` in pixels: a length, or a percentage of a definite height
-/// `of`. None for one that doesn't resolve (`auto`, `none`, or a percentage of an `auto`
-/// height, which counts as `auto`).
-pub(crate) fn limit(d: &Doc, l: Len, of: Option<i64>) -> Option<i64> {
-    match l {
-        Len::Px(m) => Some(m),
-        Len::Pct(_, _) | Len::Math(_, _) => resolve(d, l, of?),
-        _ => None,
-    }
 }
 
 /// The least and most content heights `min-height` and `max-height` give box `i`, percentages
@@ -1220,6 +1174,7 @@ pub(crate) fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
         b.bottom = pair(b.margin[2]);
     }
     b.h = clamp(h.max(0).saturating_add(vextra));
+    crate::broken::settle(d, b);
 }
 
 /// Heights, from the bottom up: each box's lines or blocks, then its own height.
@@ -1313,11 +1268,14 @@ pub(crate) fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: u
     } else if boxes[i].ifc.is_some() {
         let h = ifc_height(d, boxes, ifcs, i, none.as_slice());
         // An image shown by its alternative text holds its floated broken-image icon.
-        let alt = match boxes.get(i) {
-            Some(b) => alt_text(d, b.node).is_some(),
-            None => false,
+        let node = match boxes.get(i) {
+            Some(b) if b.kind != Kind::Anonymous => b.node,
+            _ => usize::MAX,
         };
-        if alt { h.max(ICON) } else { h }
+        match crate::broken::frame(d, node) {
+            Some((_, frame)) => frame,
+            None => if crate::broken::icon(d, node) { h.max(crate::broken::ICON_SIDE) } else { h },
+        }
     } else if fuel > 0 {
         let c = stack(d, boxes, ifcs, i, fuel - 1, none.as_slice());
         crate::multicol::balance(d, boxes, i, c)

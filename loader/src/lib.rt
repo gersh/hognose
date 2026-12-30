@@ -292,15 +292,16 @@ pub const SEEN_PIXELS: usize = 2;
 /// (the picture a video shows before it plays), and that URL made absolute, in tree order.
 /// Those whose `width` or `height` is under `min` CSS pixels are left out: the text browser
 /// leaves icons to their `alt` text (`layout::picture::MIN_PIXELS`), and the window leaves out
-/// only images too small to see (`SEEN_PIXELS`), such as counters one pixel square.
+/// only images too small to see (`SEEN_PIXELS`), such as counters one pixel square. An `<img>`'s
+/// is chosen for the viewport `screen` (`visual::picture_src`).
 #[partial]
 #[unconfined]
-pub fn image_sources(dom: &Dom, root: usize, base: &Url, min: usize) -> Vec<(usize, Vec<u8>)> {
+pub fn image_sources(dom: &Dom, root: usize, base: &Url, min: usize, screen: Option<css::media::Screen>) -> Vec<(usize, Vec<u8>)> {
     let mut out = Vec::new();
     for &n in css::selector::tree(dom, root).order.as_slice() {
         let video = dom.is_html(n, Tag::Video);
-        if let Some(src) = boxes::svg_image::href(dom, n) {
-            // An SVG `<image>`.
+        if let Some(src) = boxes::object::image(dom, n).or(boxes::svg_image::href(dom, n)) {
+            // An `<object>` or an SVG `<image>`.
             if boxes::data_url::is_data(src) {
                 out.push((n, src.to_vec()));
             } else if let Some(u) = web::url::parse(src, Some(base)) {
@@ -308,7 +309,7 @@ pub fn image_sources(dom: &Dom, root: usize, base: &Url, min: usize) -> Vec<(usi
             }
             continue;
         }
-        if !dom.is_html(n, Tag::Img) && !video {
+        if !visual::hints::image(dom, n) && !video {
             continue;
         }
         let small = |name: &[u8]| match layout::engine::pixels(dom, n, name) {
@@ -318,7 +319,15 @@ pub fn image_sources(dom: &Dom, root: usize, base: &Url, min: usize) -> Vec<(usi
         if small(b"width") || small(b"height") {
             continue;
         }
-        let Some(src) = dom.attribute(n, if video { b"poster".as_slice() } else { b"src".as_slice() }) else {
+        let named = if dom.is_html(n, Tag::Img) {
+            match visual::picture_src::chosen(dom, n, screen) {
+                Some(c) => Some(c.url),
+                None => None,
+            }
+        } else {
+            dom.attribute(n, if video { b"poster".as_slice() } else { b"src".as_slice() })
+        };
+        let Some(src) = named else {
             continue
         };
         if boxes::data_url::is_data(src) {
@@ -367,7 +376,7 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
         if cache.contains(url.as_slice()) {
             continue;
         }
-        let mut picture = layout::Picture { width: 0, height: 0, rgba: Vec::new(), sized: true };
+        let mut picture = layout::Picture { width: 0, height: 0, rgba: Vec::new(), sized: true, loose: false };
         let allowed = match web::url::parse(url.as_slice(), None) {
             Some(u) => policy::permitted(f, csp::IMG, &u, base),
             None => false,
@@ -377,16 +386,16 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
         } else if let Some(data) = boxes::data_url::bytes(url.as_slice()) {
             // A data: URL holds its image.
             if let Ok(im) = image::decode(data.as_slice()) {
-                picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true };
+                picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true, loose: false };
             } else if let Some(s) = boxes::svg_file::decode(data.as_slice()) {
-                picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized };
+                picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized, loose: s.loose };
             }
         } else if let Some(k) = bodies.iter().position(|(key, _)| key == url) {
             if let Some((_, Some(body))) = bodies.get(k) {
                 if let Ok(im) = image::decode(body.as_slice()) {
-                    picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true };
+                    picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true, loose: false };
                 } else if let Some(s) = boxes::svg_file::decode(body.as_slice()) {
-                    picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized };
+                    picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized, loose: s.loose };
                 }
             }
         }
@@ -618,11 +627,13 @@ pub struct Fetcher {
     pub fonts: Option<std::sync::Arc<Vec<font::Font>>>,
     /// How many sets of web fonts were made, to number them (`gui`'s `font_set`).
     pub font_sets: u64,
+    /// The viewport pages' images are chosen for (`srcset`); with none, their `src`.
+    pub screen: Option<css::media::Screen>,
 }
 
 /// A fetcher with no cookies or storage kept from before, and no files.
 pub fn new_fetcher(jar: cookie::Jar, cookie_file: Option<Vec<u8>>) -> Fetcher {
-    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none(), snapshot: Vec::new(), cache_file: None, fonts: None, font_sets: 0 }
+    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none(), snapshot: Vec::new(), cache_file: None, fonts: None, font_sets: 0, screen: None }
 }
 
 /// Reads the storage file into the fetcher's store, if there is one (a missing file is an
@@ -1037,7 +1048,7 @@ pub fn open(fetched: &Fetched, parsed: Parsed, f: &mut Fetcher, engine: &[u8], i
     let base = base_url(jsdom::view(&doc.session.page), &fetched.url);
     doc.sheets = sheets_with(jsdom::view(&doc.session.page), root, &base, f, &mut doc.fetched_sheets);
     if images {
-        let sources = image_sources(jsdom::view(&doc.session.page), root, &base, layout::picture::MIN_PIXELS);
+        let sources = image_sources(jsdom::view(&doc.session.page), root, &base, layout::picture::MIN_PIXELS, None);
         fetch_pictures(sources.as_slice(), &base, f, &mut doc.pictures);
     }
     doc.session.page.changed = false;

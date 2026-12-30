@@ -1,0 +1,155 @@
+//! What a box's sizing properties come to (CSS 2.1 §10.3.3, CSS Sizing 4 §5.1): its width and
+//! margins in its containing block, its limits, and what its `aspect-ratio` gives it.
+
+use crate::Doc;
+use crate::block::{FAR, add, clamp, gutters, or_zero, resolve, sub};
+use crate::build::px;
+use css::cascade::Align;
+use visual::{Len, Visual};
+
+/// A block's used width and margins in a containing block `cw` wide (CSS 2.1 §10.3.3): its
+/// content width, left margin and right margin.
+pub fn block_width(d: &Doc, v: &Visual, cw: i64, extra: i64, width: Option<i64>) -> (i64, i64, i64) {
+    let ml = resolve(d, v.margin.left, cw);
+    let mr = resolve(d, v.margin.right, cw);
+    match width {
+        None => {
+            let l = ml.unwrap_or(0);
+            let r = mr.unwrap_or(0);
+            (sub(sub(cw, l), add(r, extra)).max(0), l, r)
+        }
+        Some(w) => {
+            let rest = sub(cw, add(w, extra));
+            match (ml, mr) {
+                (None, None) => {
+                    let l = (rest / 2).max(0);
+                    (w, l, sub(rest, l))
+                }
+                (None, Some(r)) => (w, sub(rest, r), r),
+                (Some(l), _) => (w, l, sub(rest, l)),
+            }
+        }
+    }
+}
+
+/// A block's margins in a parent with `text-align: -webkit-center` or `-webkit-right` (as in a
+/// `<center>`): if neither margin is `auto`, its margin box is centered or set to the right, as
+/// Chromium does.
+pub fn aligned(d: &Doc, a: Align, v: &Visual, cw: i64, extra: i64, used: (i64, i64, i64)) -> (i64, i64, i64) {
+    let (w, l, r) = used;
+    let (Some(ml), Some(mr)) = (resolve(d, v.margin.left, cw), resolve(d, v.margin.right, cw)) else {
+        return used;
+    };
+    let box_w = add(w, extra);
+    match a {
+        Align::Left => (w, l, r),
+        Align::Center => {
+            let start = (sub(sub(cw, box_w), add(ml, mr)) / 2).max(0);
+            let left = add(start, ml);
+            (w, left, sub(cw, add(box_w, left)))
+        }
+        Align::Right => {
+            let left = sub(cw, add(box_w, mr));
+            (w, left, mr)
+        }
+    }
+}
+
+/// `width`, as a content width.
+pub fn specified_width(d: &Doc, v: &Visual, cw: i64, extra: i64) -> Option<i64> {
+    let w = resolve(d, v.width, cw)?;
+    // A scrollbar's room comes out of the content's width.
+    Some(sub(w, if v.border_box { extra } else { gutters(v) }).max(0))
+}
+
+/// The least and most content widths `min-width` and `max-width` give a box styled `v`, those of
+/// its height taken across by its ratio among them.
+pub fn limits(d: &Doc, v: &Visual, cw: i64, extra: i64) -> (i64, Option<i64>) {
+    let min = or_zero(d, v.min_width, cw);
+    let min = sub(min, if v.border_box { extra } else { gutters(v) }).max(0);
+    let max = match resolve(d, v.max_width, cw) {
+        Some(x) => Some(sub(x, if v.border_box { extra } else { gutters(v) }).max(0)),
+        None => None,
+    };
+    // With a ratio and no size, the limits on the height are limits on the width too, taken
+    // across by it, within the width's own (CSS Sizing 4 §5.1.2).
+    if v.flow.ratio > 0 && v.width == Len::Auto && v.fit == 0 && v.height == Len::Auto {
+        let over = |h: i64| {
+            let h = if v.border_box && v.flow.ratio_auto { sub(h, vertical_edges(v)) } else { h };
+            let w = clamp(h.max(0).min(1 << 40).saturating_mul(v.flow.ratio.min(1 << 40)) / 1_000_000);
+            if of_border(v) { sub(w, extra).max(0) } else { w }
+        };
+        let least = match v.min_height {
+            Len::Px(h) if h > 0 => over(h).min(max.unwrap_or(FAR)),
+            _ => 0,
+        };
+        // The border box is as tall as its borders and padding at least.
+        let least = if of_border(v) { least.max(over(vertical_edges(v)).min(max.unwrap_or(FAR))) } else { least };
+        let most = match v.max_height {
+            Len::Px(h) => Some(over(h).max(min).min(max.unwrap_or(FAR))),
+            _ => max,
+        };
+        return (min.max(least), most);
+    }
+    (min, max)
+}
+
+/// Whether an `aspect-ratio` is of the border box: with `box-sizing: border-box`, unless it says
+/// `auto` too (CSS Sizing 4 §5.1).
+fn of_border(v: &Visual) -> bool {
+    v.border_box && !v.flow.ratio_auto
+}
+
+/// The vertical borders and padding of a box styled `v`, percentages of a width not known here
+/// being of none.
+fn vertical_edges(v: &Visual) -> i64 {
+    add(add(v.border_top.width, v.border_bottom.width), add(px(v.padding.top), px(v.padding.bottom)))
+}
+
+/// The content width an `aspect-ratio` gives a box whose `width` is `auto` and whose height
+/// resolves (its border box's with `box-sizing: border-box`, `hextra` being its sides' borders
+/// and padding): CSS Sizing 4 §5.1, the ratio taking the width from the height, past its
+/// containing block's if need be, as Chromium does.
+pub fn ratio_width(d: &Doc, v: &Visual, parent_height: Option<i64>, hextra: i64) -> Option<i64> {
+    let r = v.flow.ratio;
+    if r <= 0 || v.width != Len::Auto {
+        return None;
+    }
+    let h = match v.height {
+        Len::Px(h) => h,
+        Len::Pct(_, _) | Len::Math(_, _) => resolve(d, v.height, parent_height?)?,
+        _ => return None,
+    };
+    // The height is limited before the width follows it.
+    let h = h.min(limit(d, v.max_height, parent_height).unwrap_or(FAR)).max(limit(d, v.min_height, parent_height).unwrap_or(0));
+    // The box `height` names, as the one the ratio is of.
+    let h = if v.border_box && v.flow.ratio_auto { sub(h, vertical_edges(v)).max(0) } else { h };
+    let w = clamp(h.max(0).min(1 << 40).saturating_mul(r.min(1 << 40)) / 1_000_000);
+    Some(if of_border(v) { sub(w, hextra).max(0) } else { w })
+}
+
+/// The content height an `aspect-ratio` gives a box of border box width `w` (content width
+/// `cw`) and vertical borders and padding `vextra`: the ratio applies to the box `box-sizing`
+/// names. None without a ratio.
+pub fn ratio_height(v: &Visual, w: i64, cw: i64, vextra: i64) -> Option<i64> {
+    let r = v.flow.ratio;
+    if r <= 0 {
+        return None;
+    }
+    if of_border(v) {
+        Some(sub(clamp(w.max(0)).saturating_mul(1_000_000) / r, vextra).max(0))
+    } else {
+        Some((clamp(cw.max(0)).saturating_mul(1_000_000) / r).max(0))
+    }
+}
+
+/// A `min-height` or `max-height` in pixels: a length, or a percentage of a definite height
+/// `of`. None for one that doesn't resolve (`auto`, `none`, or a percentage of an `auto`
+/// height, which counts as `auto`).
+pub fn limit(d: &Doc, l: Len, of: Option<i64>) -> Option<i64> {
+    match l {
+        Len::Px(m) => Some(m),
+        Len::Pct(_, _) | Len::Math(_, _) => resolve(d, l, of?),
+        _ => None,
+    }
+}

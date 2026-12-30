@@ -7,7 +7,9 @@
 //! `end` apart from `flex-start` and `flex-end`, which `wrap-reverse` and the reversed directions
 //! turn round, and baselines in a column.
 
-use crate::block::{add, clamp, edges, get, height_limits, horizontal_px, limits, or_zero, own_height, resolve, specified_width, styled, sub};
+use crate::block::{add, clamp, edges, get, height_limits, horizontal_px, or_zero, own_height, resolve, styled, sub};
+use crate::replaced::{Room, across, clips, size, stretched_height, suggested};
+use crate::sizes::{limits, ratio_width, specified_width};
 use crate::{Box, Doc, Kind, visual_of};
 use visual::{Flow, Justify, Len, Place, Visual};
 
@@ -233,7 +235,8 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
     // The container's height, where it is definite: a replaced item's percentage height is of
     // it, and its width follows through its ratio.
     let ch = b.fixed_height;
-    let f = visual_of(d, b.node).flow;
+    let cv = visual_of(d, b.node);
+    let f = cv.flow;
     // In a right-to-left container the main axis of a row, and the cross axis of a column,
     // start on the right.
     let rtl = crate::style_of(d, b.node).rtl;
@@ -257,19 +260,29 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         let k = boxes[c].kind;
         let v = if k == Kind::Anonymous { visual::initial() } else { visual_of(d, boxes[c].node) };
         let extra = boxes[c].horizontal_extra();
+        // A definite height, or that of a line it is stretched across, makes the width of one
+        // with proportions.
+        let high = stretched_height(&cv, &v, &boxes[c], ch);
+        let mut least = boxes[c].content_min;
+        // (Its height's limits are in such a width already.)
+        let mut by_height = k == Kind::Image;
         let content = if k == Kind::Image {
-            // One stretched across the line of a container of a definite height has that height,
-            // and its width follows through its ratio (§9.2 step 3B).
-            match ch {
-                Some(h) if !f.wrap && v.width == Len::Auto && stretched_down(&f, &v) => {
-                    let (low, high) = limits_down(d, &v, h, boxes[c].vertical_extra());
-                    let mine = sub(h, add(add(boxes[c].margin[0], boxes[c].margin[2]), boxes[c].vertical_extra())).max(0);
-                    crate::replaced::image_down(d, boxes[c].node, cw, mine.min(high.unwrap_or(i64::MAX)).max(low))
-                }
-                _ => crate::replaced::image_in(d, boxes[c].node, cw, ch).0,
-            }
+            let room = Room { cw, ch, avail: None, w: None, h: high };
+            least = suggested(d, boxes[c].node, &v, room);
+            size(d, boxes[c].node, &v, room).0
         } else {
-            boxes[c].max_content
+            let mut tall = v;
+            if let Some(h) = high {
+                tall.height = Len::Px(if v.border_box { add(h, boxes[c].vertical_extra()) } else { h });
+            }
+            match ratio_width(d, &tall, ch, extra) {
+                Some(w) if k == Kind::Block => {
+                    by_height = true;
+                    least = if v.min_width == Len::Auto && !v.flow.scrolls { w.max(least) } else { w };
+                    least
+                }
+                _ => boxes[c].max_content,
+            }
         };
         let width = specified_width(d, &v, cw, extra);
         let base = match v.flow.basis {
@@ -279,7 +292,6 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             }
             _ => {
                 // `flex-basis: min-content` and the like: that size of the content.
-                let least = if k == Kind::Image { content } else { boxes[c].content_min };
                 match v.flow.basis_fit {
                     visual::MIN_CONTENT => least,
                     visual::MAX_CONTENT => content,
@@ -289,18 +301,14 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                 }
             }
         };
-        let (min_w, max_w) = limits(d, &v, cw, extra);
+        let (min_w, max_w) = limits(d, &across(&v, if by_height { Kind::Image } else { k }), cw, extra);
         // The automatic minimum: no smaller than its content, or its width if that is smaller.
         let min = match v.min_width {
             Len::Auto => {
-                if v.flow.scrolls || v.flow.container > 0 || f.webkit_box {
+                if v.flow.scrolls || v.flow.container > 0 || f.webkit_box || (k == Kind::Image && clips(d, boxes[c].node)) {
                     0
                 } else {
-                    let m = if k != Kind::Image {
-                        boxes[c].content_min
-                    } else {
-                        crate::replaced::image_least(d, boxes[c].node, cw, ch)
-                    };
+                    let m = least;
                     match width {
                         Some(w) => m.min(w),
                         None => m,
@@ -409,16 +417,6 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
 pub(crate) fn stretched_down(f: &Flow, v: &Visual) -> bool {
     alignment(f, v) == Place::Stretch && v.height == Len::Auto && !v.fit_height
         && v.margin.top != Len::Auto && v.margin.bottom != Len::Auto
-}
-
-/// The content heights `min-height` and `max-height` give an item of a container `h` high.
-fn limits_down(d: &Doc, v: &Visual, h: i64, extra: i64) -> (i64, Option<i64>) {
-    let inner = |m: i64| -> i64 { if v.border_box { sub(m, extra).max(0) } else { m.max(0) } };
-    let high = match crate::block::limit(d, v.max_height, Some(h)) {
-        Some(m) => Some(inner(m)),
-        None => None,
-    };
-    (inner(crate::block::limit(d, v.min_height, Some(h)).unwrap_or(0)), high)
 }
 
 /// Lays out container `i`'s items across, once their heights are known: returns its content

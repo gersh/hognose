@@ -1,6 +1,9 @@
 //! SVG stroke lengths: `stroke-width`, `stroke-dasharray` and `stroke-dashoffset` values, with
-//! units and percentages (of the viewport's normalized diagonal).
+//! units and percentages (of the viewport's normalized diagonal), and the lengths of geometry
+//! attributes and properties, with every CSS unit and `calc()` (SVG 2 §8).
 
+use crate::{Doc, visual_of};
+use visual::motion::Shape;
 use crate::svg::{DASHES, ONE, isqrt, mul, number, skip};
 
 const LIMIT: i64 = 1 << 40;
@@ -103,4 +106,164 @@ pub fn dash_list(v: &[u8], of: Basis) -> ([i64; DASHES], usize) {
         }
     }
     (out, n)
+}
+
+/// What the units of a length in element `n`'s attributes are of.
+pub fn basis(d: &Doc, n: usize) -> visual::values::Basis {
+    let v = visual_of(d, n);
+    // (User units aren't zoomed.)
+    let size = |v: &visual::Visual| visual::zoom::undone(v.font_size, v.zoom);
+    let em = size(&v);
+    let line = |v: &visual::Visual| visual::zoom::undone(visual::line_height(v), v.zoom);
+    let lh = line(&v);
+    let parent_lh = match d.dom.parent(n) {
+        Some(p) if d.dom.element(p).is_some() => line(&visual_of(d, p)),
+        _ => lh,
+    };
+    let mut rem = em;
+    let mut rlh = lh;
+    for &c in d.dom.children(0) {
+        if d.dom.element(c).is_some() {
+            rem = size(&visual_of(d, c));
+            rlh = line(&visual_of(d, c));
+            break;
+        }
+    }
+    let (vw, vh) = (d.width.max(0).min(1 << 20) * 64, d.height.max(0).min(1 << 20) * 64);
+    let (ch, ex) = visual::values::ch_ex(em, v.family);
+    visual::values::Basis {
+        em,
+        rem,
+        vw,
+        vh,
+        ch,
+        ex,
+        cqw: if v.cq[0] >= 0 { v.cq[0] } else { vw },
+        cqh: if v.cq[1] >= 0 { v.cq[1] } else { vh },
+        lh,
+        rlh,
+        parent_lh,
+    }
+}
+
+/// Length-percentage `s` in user units, its percentage of `of`.
+pub fn resolved(s: visual::motion::Span, of: i64) -> i64 {
+    let of = of.max(0).min(LIMIT);
+    let pct = s.pct.max(-1_000_000_000_000).min(1_000_000_000_000);
+    let whole = (of / ONE).saturating_mul(pct).saturating_mul(ONE) / 100_000_000;
+    let rest = (of % ONE).saturating_mul(pct) / 100_000_000;
+    s.px.saturating_add(whole).saturating_add(rest).max(-LIMIT).min(LIMIT)
+}
+
+/// Attribute value `v` of element `n` as a length in user units: a number, or any CSS length,
+/// percentage (of `of`) or `calc()`; `None` if it isn't one.
+pub fn value(d: &Doc, n: usize, v: &[u8], of: i64) -> Option<i64> {
+    let v = v.trim_ascii();
+    if let Some((x, j)) = number(v, 0) {
+        if j >= v.len() {
+            return Some(x.max(-LIMIT).min(LIMIT));
+        }
+    }
+    let toks = css::syntax::tokenize(v);
+    let b = basis(d, n);
+    if let Some(s) = visual::motion::length(toks.as_slice(), &b, true) {
+        return Some(resolved(s, of));
+    }
+    // `min()`, `max()` and `clamp()` of percentages and lengths: with the percentages in pixels.
+    let mut known: Vec<css::syntax::Tok> = Vec::new();
+    for t in toks.as_slice() {
+        known.push(match t {
+            css::syntax::Tok::Percentage(p) => {
+                let x = visual::values::number(p.as_slice())?;
+                css::syntax::Tok::Dimension(visual::motion::pixels(resolved(visual::motion::Span { px: 0, pct: x }, of)), b"px".to_vec())
+            }
+            _ => t.clone(),
+        });
+    }
+    Some(resolved(visual::motion::length(known.as_slice(), &b, true)?, of))
+}
+
+/// Attribute value `v` of `<svg>` `n` as a natural size in 1/64 pixels, a negative one 0;
+/// `None` for a percentage or anything else. A percentage in a `calc()` is of 0, as in Chromium.
+pub fn fixed_size(d: &Doc, n: usize, v: &[u8]) -> Option<i64> {
+    let toks = css::syntax::tokenize(v.trim_ascii());
+    match toks.as_slice() {
+        [css::syntax::Tok::Percentage(_)] => None,
+        _ => Some(value(d, n, v, 0)?.max(0).saturating_add(512) / 1024),
+    }
+}
+
+/// Layout's length `l` in user units, its percentages of `of`.
+pub fn laid(d: &Doc, l: visual::Len, of: i64) -> Option<i64> {
+    if let visual::Len::Pct(p, more) = l {
+        return Some(resolved(visual::motion::Span { px: more.max(-(1 << 30)).min(1 << 30) * 1024, pct: p }, of));
+    }
+    Some(crate::block::resolve(d, l, of / 1024)?.max(-(1 << 30)).min(1 << 30) * 1024)
+}
+
+/// Geometry property `name` (`x`, `width`, `r` and the like) of SVG element `n`, in user units,
+/// a percentage of `of`: the page's CSS's, else its attribute's (0 for one that isn't a
+/// length); `None` for neither, or `auto`.
+pub fn geometry(d: &Doc, n: usize, name: &[u8], of: i64) -> Option<i64> {
+    if d.grids.shaped.len() > 0 {
+        if let Some(p) = visual::motion::geometry(name) {
+            for s in d.grids.shaped.as_slice() {
+                if s.node == n && s.property == p {
+                    return match s.value {
+                        Shape::Of(x) => Some(resolved(x, of)),
+                        Shape::Program(l) => laid(d, l, of),
+                        Shape::Auto => None,
+                    };
+                }
+            }
+        }
+    }
+    let side = if name == b"width" { visual_of(d, n).width } else if name == b"height" { visual_of(d, n).height } else { visual::Len::Auto };
+    match side {
+        visual::Len::Px(_) | visual::Len::Pct(_, _) | visual::Len::Math(_, _) => return laid(d, side, of),
+        _ => {}
+    }
+    let v = d.dom.attribute(n, name)?;
+    if v == b"auto" && (name == b"width" || name == b"height") {
+        return None;
+    }
+    Some(value(d, n, v, of).unwrap_or(0))
+}
+
+/// `geometry`, 0 when it isn't given.
+pub fn or_zero(d: &Doc, n: usize, name: &[u8], of: i64) -> i64 {
+    geometry(d, n, name, of).unwrap_or(0)
+}
+
+/// The lengths of a list attribute (`x`, `dy` and the like of text), its percentages of `of`.
+pub fn list(d: &Doc, n: usize, name: &[u8], of: i64, most: usize) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let Some(v) = d.dom.attribute(n, name) else {
+        return out
+    };
+    let mut from: usize = 0;
+    let mut depth: usize = 0;
+    for k in 0..v.len().saturating_add(1) {
+        let c = v.get(k).copied().unwrap_or(b' ');
+        if c == b'(' {
+            depth = depth.saturating_add(1);
+        } else if c == b')' {
+            depth = depth.saturating_sub(1);
+        }
+        if k >= v.len() || (depth == 0 && (c == b',' || c.is_ascii_whitespace())) {
+            let item = v.get(from..k).unwrap_or(&[]);
+            from = k.saturating_add(1);
+            if item.len() == 0 {
+                continue;
+            }
+            let Some(x) = value(d, n, item, of) else {
+                break
+            };
+            if out.len() >= most {
+                break;
+            }
+            out.push(x);
+        }
+    }
+    out
 }

@@ -36,7 +36,7 @@ const fs = require('fs');
   const page = await browser.newPage({ viewport: { width: %d, height: %d } });
   let current = null;
   await page.route('http://boxes.test/**', route => {
-    const path = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
+    const path = decodeURIComponent(route.request().url().replace(/^http:\/\/[^/]*\/\d*\/?/, ''));
     if (path === 'page.html') return route.fulfill({ contentType: 'text/html', body: current.html });
     const data = current.images[path];
     if (data === undefined) return route.fulfill({ status: 404, body: '' });
@@ -44,9 +44,9 @@ const fs = require('fs');
     const svg = /\.svg$/i.test(path) ? { contentType: 'image/svg+xml' } : {};
     return route.fulfill({ ...svg, body: Buffer.from(data, 'base64') });
   });
-  for (const c of cases) {
+  for (const [k, c] of cases.entries()) {
     current = c;
-    await page.goto('http://boxes.test/page.html', { waitUntil: 'load' });
+    await page.goto(`http://boxes.test/${k}/page.html`, { waitUntil: 'load' });
     // Animations as tests/boxes_chromium.js settles them: those that end at their end, endless
     // ones at their start.
     await page.evaluate(() => {

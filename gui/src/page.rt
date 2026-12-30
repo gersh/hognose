@@ -332,6 +332,7 @@ pub fn go_view(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Orig
 #[partial]
 #[unconfined]
 fn start(b: &mut Browser, going: Going) {
+    b.f.screen = Some(css::media::Screen { width: boxes::zoom::unscale(b.width.min(4096) as i64, b.zoom).max(1), height: boxes::zoom::unscale(view_height(b), b.zoom).max(1) });
     let mut f = core::mem::replace(&mut b.f, stand_in());
     let engine = b.engine.clone();
     let slot: Arc<Mutex<Option<Loaded>>> = Arc::new(Mutex::new(None));
@@ -647,7 +648,7 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
             // Then the page as its scripts leave it; its pictures come after it is shown.
             let doc = loader::open(&fetched, parsed, f, e.as_slice(), false, fetched_sheets);
             let base = loader::base_url(jsdom::view(&doc.session.page), &doc.url);
-            let sources = loader::image_sources(jsdom::view(&doc.session.page), root, &base, loader::SEEN_PIXELS);
+            let sources = loader::image_sources(jsdom::view(&doc.session.page), root, &base, loader::SEEN_PIXELS, f.screen);
             // Scripts run, so `<noscript>` shows nothing (the parser, scripting off, made
             // elements of its content). A `<noscript>` in `<head>` is not covered: there the
             // parser, scripting off, ends it at its first body element, which then shows.
@@ -663,7 +664,7 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
     let sheets = loader::sheets_of(&parsed.dom, root, &base, f);
     let mut parsed = parsed;
     loader::policy::mark_styles(f, &mut parsed.dom);
-    let sources = loader::image_sources(&parsed.dom, root, &base, loader::SEEN_PIXELS);
+    let sources = loader::image_sources(&parsed.dom, root, &base, loader::SEEN_PIXELS, f.screen);
     let mut page = Page { source: Source::Still(parsed.dom), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new(), own: loader::policy::keep(f) };
     attach_fonts(&mut page, &base, f);
     Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)))
@@ -910,15 +911,26 @@ fn arrange_once(b: &mut Browser) {
     let zoom = b.zoom;
     let w = boxes::zoom::unscale(b.width.min(4096) as i64, zoom).max(1);
     let vh = boxes::zoom::unscale(view_height(b), zoom).max(1);
+    let screen = Some(css::media::Screen { width: w, height: vh });
     // A live page's scripts may have added images: fetch the new ones (not while the page's own
-    // pictures are still coming).
+    // pictures are still coming). (A window of another size may show others of a `srcset`.)
     let early = early_shown(b);
     if let (Source::Live(d), false) = (&b.page.source, early) {
         if let Some(u) = &b.page.url {
             let base = loader::base_url(jsdom::view(&d.session.page), u);
-            let sources = loader::image_sources(jsdom::view(&d.session.page), b.page.root, &base, loader::SEEN_PIXELS);
+            let sources = loader::image_sources(jsdom::view(&d.session.page), b.page.root, &base, loader::SEEN_PIXELS, screen);
             loader::fetch_pictures(sources.as_slice(), &base, &mut b.f, &mut b.page.images);
         }
+    }
+    if let (Source::Still(dom), false, true) = (&b.page.source, early, b.f.screen != screen) {
+        if let Some(u) = &b.page.url {
+            let base = loader::base_url(dom, u);
+            let sources = loader::image_sources(dom, b.page.root, &base, loader::SEEN_PIXELS, screen);
+            loader::fetch_pictures(sources.as_slice(), &base, &mut b.f, &mut b.page.images);
+        }
+    }
+    if !early {
+        b.f.screen = screen;
     }
     let p = &b.page;
     let mut drawn = dom_of(p).copy();
@@ -935,11 +947,15 @@ fn arrange_once(b: &mut Browser) {
     let mut bitmaps: Vec<Bitmap> = Vec::new();
     if let Some(u) = &p.url {
         let base = loader::base_url(&drawn, u);
-        let sources = loader::image_sources(&drawn, root, &base, loader::SEEN_PIXELS);
+        let sources = loader::image_sources(&drawn, root, &base, loader::SEEN_PIXELS, screen);
         for (node, k) in loader::uses_of(sources.as_slice(), &p.images) {
             if let Some(im) = p.images.pictures().get(k) {
                 if im.width > 0 && im.height > 0 {
-                    pictures.push(Picture { node, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized });
+                    let density = match visual::picture_src::chosen(&drawn, node, screen) {
+                        Some(c) => c.density,
+                        None => 1_000_000,
+                    };
+                    pictures.push(Picture { node, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized, loose: im.loose, density });
                     bitmaps.push(Bitmap { node, width: im.width, height: im.height, rgba: im.rgba.clone() });
                 }
             }
@@ -949,7 +965,7 @@ fn arrange_once(b: &mut Browser) {
     if let Source::Live(d) = &p.source {
         for c in d.session.page.canvases.as_slice() {
             if c.width > 0 && c.height > 0 {
-                pictures.push(Picture { node: c.node, width: c.width.min(1_048_576) as i64, height: c.height.min(1_048_576) as i64, sized: true });
+                pictures.push(Picture { node: c.node, width: c.width.min(1_048_576) as i64, height: c.height.min(1_048_576) as i64, sized: true, loose: false, density: 1_000_000 });
                 bitmaps.push(Bitmap { node: c.node, width: c.width, height: c.height, rgba: c.rgba.clone() });
             }
         }
@@ -964,7 +980,7 @@ fn arrange_once(b: &mut Browser) {
         width: w,
         height: vh,
     });
-    let (styles, visuals, grids) = (styled.styles, styled.visuals, styled.grids);
+    let (styles, mut visuals, grids) = (styled.styles, styled.visuals, styled.grids);
     let dom = &drawn;
     // Background images, by their URL's number.
     if let Some(u) = &p.url {
@@ -974,13 +990,14 @@ fn arrange_once(b: &mut Browser) {
                 if let Some(im) = p.images.pictures().get(at) {
                     if im.width > 0 && im.height > 0 {
                         let key = boxes::backdrop::KEY.saturating_add(k);
-                        pictures.push(Picture { node: key, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized });
+                        pictures.push(Picture { node: key, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized, loose: im.loose, density: 1_000_000 });
                         bitmaps.push(Bitmap { node: key, width: im.width, height: im.height, rgba: im.rgba.clone() });
                     }
                 }
             }
         }
     }
+    let placed = boxes::content_image::place(dom, styles.as_slice(), &mut visuals, &mut pictures, &mut bitmaps);
     let d = Boxes {
         dom,
         styles: styles.as_slice(),
@@ -995,8 +1012,8 @@ fn arrange_once(b: &mut Browser) {
         height: vh,
     };
     let l = match styled.layout {
-        Some(l) => l,
-        None => layout(&d, root),
+        Some(l) if !placed => l,
+        _ => layout(&d, root),
     };
     let items = boxes::zoom::scale(display_list(&d, &l, root).as_slice(), zoom);
     // The frames' documents, drawn at the frames' sizes, as far down as they are scrolled, with

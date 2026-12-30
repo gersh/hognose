@@ -1,0 +1,172 @@
+//! What SVG elements take of transforms and geometry apart from HTML boxes: lengths in units finer
+//! than layout's, an outer `<svg>`'s `transform` attribute as CSS, `transform-box`, and the
+//! geometry properties (SVG 2 §8). The transforms themselves are `transform`'s.
+
+use css::calc;
+use css::syntax::Tok;
+use crate::{Len, math};
+use crate::values::{Basis, Spec, Unit, calc_px, length_in, to_px};
+
+const LIMIT: i64 = 1 << 40;
+
+/// A length-percentage: 1/65536 pixels, and millionths of a percent.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Span {
+    pub px: i64,
+    pub pct: i64,
+}
+
+/// Millionths as 1/65536ths.
+fn fixed(micro: i64) -> i64 {
+    // 65536 / 10^6 is 1024 / 15625.
+    (micro.max(-(1 << 50)).min(1 << 50).saturating_mul(1024) / 15625).max(-LIMIT).min(LIMIT)
+}
+
+/// Length-percentage `v` with its units resolved by `b`; a bare number is pixels if `bare`.
+/// `None` too for one with a math function that needs what its percentages are of (`spec` has it).
+pub fn length(v: &[Tok], b: &Basis, bare: bool) -> Option<Span> {
+    span(spec(v, b, bare)?, b)
+}
+
+/// The value of length-percentage `v`, the units in its math functions resolved by `b`.
+pub fn spec(v: &[Tok], b: &Basis, bare: bool) -> Option<Spec> {
+    if !math::has(v) {
+        return length_in(v, bare);
+    }
+    let mut programs: Vec<css::math::Math> = Vec::new();
+    match math::reduce(b"x", v, Some(b), &mut programs) {
+        math::Reduced::Tokens(made) => length_in(made.as_slice(), bare),
+        _ => None,
+    }
+}
+
+/// `x` 1/65536 pixels as a CSS number of pixels, to six decimals.
+pub fn pixels(x: i64) -> Vec<u8> {
+    math::text(x.max(-LIMIT).min(LIMIT).saturating_mul(15625) / 1024)
+}
+
+/// Length or percentage `s` resolved by `b`.
+pub fn span(s: Spec, b: &Basis) -> Option<Span> {
+    match s {
+        Spec::Length(x, Unit::Px) => Some(Span { px: fixed(x), pct: 0 }),
+        Spec::Length(x, u) => Some(Span { px: to_px(x, u, b).saturating_mul(1024).max(-LIMIT).min(LIMIT), pct: 0 }),
+        Spec::Percent(p) => Some(Span { px: 0, pct: p }),
+        Spec::Calc(c, _) => Some(Span { px: calc_px(c, b).saturating_mul(1024).max(-LIMIT).min(LIMIT), pct: c.v[calc::PCT] }),
+        _ => None,
+    }
+}
+
+/// An outer `<svg>`'s `transform` attribute as `transform` takes it: SVG's numbers are pixels and
+/// degrees, and its commas may be left out (SVG 2 §8.5). Nothing if any of it is wrong. The
+/// center `rotate()` may name is passed over.
+pub fn from_attribute(v: &[Tok]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut name: Vec<u8> = Vec::new();
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    let mut inside = false;
+    // Whether a comma was last.
+    let mut comma = false;
+    for t in v {
+        match t {
+            Tok::Whitespace => continue,
+            Tok::Function(f) if !inside => {
+                name = f.clone();
+                args = Vec::new();
+                inside = true;
+            }
+            Tok::Number(n) if inside => args.push(n.clone()),
+            Tok::Comma if !comma && (!inside || args.len() > 0) => {
+                comma = true;
+                continue;
+            }
+            Tok::CloseParen if inside && !comma => {
+                inside = false;
+                let n = args.len();
+                let (kept, unit): (usize, &[u8]) = match name.as_slice() {
+                    b"translate" if n == 1 || n == 2 => (2, b"px"),
+                    b"scale" if n == 1 || n == 2 => (2, b""),
+                    b"rotate" if n == 1 || n == 3 => (1, b"deg"),
+                    b"skewX" | b"skewY" if n == 1 => (1, b"deg"),
+                    b"matrix" if n == 6 => (6, b""),
+                    _ => return Vec::new(),
+                };
+                args.truncate(kept);
+                call(&mut out, name.as_slice(), args.as_slice(), unit);
+            }
+            _ => return Vec::new(),
+        }
+        comma = false;
+    }
+    if inside || comma { Vec::new() } else { out }
+}
+
+/// Appends function `name` of the numbers `args` in `unit`.
+fn call(out: &mut Vec<Tok>, name: &[u8], args: &[Vec<u8>], unit: &[u8]) {
+    if out.len() > 0 {
+        out.push(Tok::Whitespace);
+    }
+    out.push(Tok::Function(name.to_vec()));
+    let mut first = true;
+    for a in args {
+        if !first {
+            out.push(Tok::Comma);
+        }
+        first = false;
+        out.push(if unit.len() == 0 { Tok::Number(a.clone()) } else { Tok::Dimension(a.clone(), unit.to_vec()) });
+    }
+    out.push(Tok::CloseParen);
+}
+
+/// `transform-box`: the box percentages and `transform-origin` are of (SVG's: `border-box` is
+/// its `stroke-box` and `content-box` its `fill-box`).
+pub const VIEW_BOX: u8 = 0;
+pub const FILL_BOX: u8 = 1;
+pub const STROKE_BOX: u8 = 2;
+
+pub fn reference(w: &[u8]) -> Option<u8> {
+    match w {
+        b"view-box" => Some(VIEW_BOX),
+        b"fill-box" | b"content-box" => Some(FILL_BOX),
+        b"stroke-box" | b"border-box" => Some(STROKE_BOX),
+        _ => None,
+    }
+}
+
+/// SVG's geometry properties other than `width` and `height` (SVG 2 §8), numbered from 0.
+pub const X: usize = 0;
+pub const Y: usize = 1;
+pub const CX: usize = 2;
+pub const CY: usize = 3;
+pub const R: usize = 4;
+pub const RX: usize = 5;
+pub const RY: usize = 6;
+pub const GEOMETRY: usize = 7;
+
+pub fn geometry(name: &[u8]) -> Option<usize> {
+    match name {
+        b"x" => Some(X),
+        b"y" => Some(Y),
+        b"cx" => Some(CX),
+        b"cy" => Some(CY),
+        b"r" => Some(R),
+        b"rx" => Some(RX),
+        b"ry" => Some(RY),
+        _ => None,
+    }
+}
+
+/// What a geometry property is set to: a length-percentage, or a program's (`Len::Math`).
+#[derive(Clone, Copy, Drop)]
+pub enum Shape {
+    Auto,
+    Of(Span),
+    Program(Len),
+}
+
+/// What the page's CSS sets a geometry property to: element, property and value.
+#[derive(Clone, Copy, Drop)]
+pub struct Shaped {
+    pub node: usize,
+    pub property: usize,
+    pub value: Shape,
+}

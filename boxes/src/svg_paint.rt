@@ -10,6 +10,8 @@ use font::scan::{render_even_odd, render_outline};
 
 /// Page coordinates drawn are kept within ±2^15 pixels (in 26.6).
 const FAR: i64 = 1 << 21;
+/// A shape wider or higher than this many pixels is cut to the part in its `<svg>`'s box.
+const LARGE: i64 = 2048;
 
 /// A point in 26.6, relative to the pixel `(ox, oy)`, with y up, kept near.
 fn local(x: i64, y: i64, ox: i64, oy: i64) -> (i32, i32) {
@@ -451,8 +453,20 @@ pub fn stroke_outline(parts: &[(Vec<(i64, i64)>, bool)], half: i64, look: Look) 
     lines
 }
 
+/// Whether a `viewBox` with no width or no height turns the drawing of `<svg>` `root` off (SVG 2
+/// §8.6).
+fn shut(d: &Doc, root: usize) -> bool {
+    match d.dom.attribute(root, b"viewBox").and_then(|vb| crate::svg::numbers(vb, 0, 4)) {
+        Some((v, _)) => v[2] == 0 || v[3] == 0,
+        None => false,
+    }
+}
+
 /// The display items that draw `<svg>` `root`'s shapes, in content box `area`.
 pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Item>) {
+    if shut(d, root) {
+        return;
+    }
     let drawn = crate::svg::shapes(d, root, area);
     for i in 0..drawn.len() {
         let Some(s) = drawn.get(i) else {
@@ -471,11 +485,11 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
         }
         let (l, t, r, b) = s.rect;
         let pad = s.half.max(0).saturating_mul(2) / ONE + 2;
-        let ox = (l / ONE).saturating_sub(pad);
-        let oy = (b / ONE).saturating_add(pad);
-        if r.saturating_sub(l) / ONE > (1 << 14) || b.saturating_sub(t) / ONE > (1 << 14) {
-            continue;
-        }
+        // Only what may show of a shape too big to draw whole.
+        let large = r.saturating_sub(l) / ONE > LARGE || b.saturating_sub(t) / ONE > LARGE;
+        let seen = (area.0.saturating_mul(1024), area.1.saturating_mul(1024), area.0.saturating_add(area.2).saturating_mul(1024), area.1.saturating_add(area.3).saturating_mul(1024));
+        let ox = (if large { l.max(seen.0) } else { l } / ONE).saturating_sub(pad);
+        let oy = (if large { b.min(seen.3) } else { b } / ONE).saturating_add(pad);
         let clips = clip_covers(s.clips.as_slice(), ox, oy);
         if let Some(c) = s.fill {
             if c >> 24 != 0 {
@@ -484,6 +498,9 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
                     if let Some(part) = s.parts.get(k) {
                         fill.push(part.0.clone());
                     }
+                }
+                if large {
+                    fill = crate::svg_near::cut(fill.as_slice(), seen);
                 }
                 mask(fill.as_slice(), c, s.fill_shade.as_ref(), false, s.even_odd, ox, oy, clips.as_slice(), out);
             }
@@ -499,6 +516,9 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
                     for piece in pieces.as_slice() {
                         lines.extend_from_slice(stroke(piece.0.as_slice(), piece.1, s.half, s.look).as_slice());
                     }
+                }
+                if large {
+                    lines = crate::svg_near::cut(lines.as_slice(), seen);
                 }
                 mask(lines.as_slice(), c, s.stroke_shade.as_ref(), true, false, ox, oy, clips.as_slice(), out);
             }

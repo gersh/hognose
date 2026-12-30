@@ -12,7 +12,8 @@
 //! `text`, `image` and a `use` of another file; masks are one strength each (`svg_mask`); clipping paths are `svg_clip`'s. The paint properties are read from the attributes and from CSS
 //! inside the `<svg>` (`svg_css`).
 
-use crate::{Doc, Span, style_of, visual_of};
+use crate::{Doc, style_of, visual_of};
+use crate::svg_len::{geometry, or_zero};
 use css::cascade::Display;
 use css::syntax::Tok;
 use crate::svg_css::{Declared, declared};
@@ -28,7 +29,7 @@ const MAX_ELEMENTS: usize = 4096;
 /// Lines each curve is cut into.
 const STEPS: i64 = 16;
 /// The most lines a curve is cut into (a cube of it still fits the weights' range).
-const MAX_STEPS: i64 = 64;
+pub const MAX_STEPS: i64 = 64;
 /// 0.5523 (a quarter circle's cubic control distance, per radius) in fixed point.
 const KAPPA: i64 = 36195;
 
@@ -400,16 +401,29 @@ pub fn attr_num(d: &Doc, n: usize, name: &[u8]) -> i64 {
     }
 }
 
-/// Number attribute `name` of element `n` (fixed point), a percentage of it of `of`.
-fn attr_len(d: &Doc, n: usize, name: &[u8], of: i64) -> i64 {
-    match d.dom.attribute(n, name) {
-        Some(v) => match number(v, 0) {
-            Some((x, j)) if v.get(j) == Some(&b'%') => mul(x.max(-(1 << 40)).min(1 << 40), of.max(0).min(1 << 40)) / 100,
-            Some((x, _)) => x,
-            None => 0,
-        },
-        None => 0,
+/// The radii of circle or ellipse `n` in a viewport `view` wide and high: an ellipse's missing
+/// (or `auto`) one is the other.
+pub fn radii(d: &Doc, n: usize, name: &[u8], view: (i64, i64)) -> (i64, i64) {
+    if name == b"circle" {
+        let r = or_zero(d, n, b"r", crate::svg_len::diagonal(view)).max(0);
+        return (r, r);
     }
+    match (geometry(d, n, b"rx", view.0), geometry(d, n, b"ry", view.1)) {
+        (Some(x), Some(y)) => (x.max(0), y.max(0)),
+        (Some(x), None) => (x.max(0), x.max(0)),
+        (None, Some(y)) => (y.max(0), y.max(0)),
+        (None, None) => (0, 0),
+    }
+}
+
+/// Whether `name` is a shape's.
+pub fn is_shape(name: &[u8]) -> bool {
+    matches!(name, b"path" | b"rect" | b"circle" | b"ellipse" | b"line" | b"polyline" | b"polygon")
+}
+
+/// Whether `name` is a text element's.
+pub fn texts(name: &[u8]) -> bool {
+    matches!(name, b"text" | b"tspan" | b"textPath")
 }
 
 /// An ellipse as four cubic quarters.
@@ -458,9 +472,8 @@ pub fn shape(d: &Doc, n: usize, name: &[u8]) -> Option<Vec<Seg>> {
 /// nothing to draw.
 pub fn shape_in(d: &Doc, n: usize, name: &[u8], view: (i64, i64)) -> Option<Vec<Seg>> {
     let (vw, vh) = view;
-    let diag = crate::svg_len::diagonal(view);
-    let ax = |a: &[u8]| attr_len(d, n, a, vw);
-    let ay = |a: &[u8]| attr_len(d, n, a, vh);
+    let ax = |a: &[u8]| or_zero(d, n, a, vw);
+    let ay = |a: &[u8]| or_zero(d, n, a, vh);
     let segs = if name == b"path" {
         path(d.dom.attribute(n, b"d")?)
     } else if name == b"rect" {
@@ -470,10 +483,7 @@ pub fn shape_in(d: &Doc, n: usize, name: &[u8], view: (i64, i64)) -> Option<Vec<
         }
         // Rounded corners (SVG 2 §10.4): a missing radius is the other one, each at most half
         // its side.
-        let (has_x, has_y) = (d.dom.attribute(n, b"rx").is_some(), d.dom.attribute(n, b"ry").is_some());
-        let (bx, by) = (ax(b"rx").max(0), ay(b"ry").max(0));
-        let rx = if has_x { bx } else if has_y { by } else { 0 };
-        let ry = if has_y { by } else if has_x { bx } else { 0 };
+        let (rx, ry) = radii(d, n, name, view);
         let (rx, ry) = (rx.min(w / 2), ry.min(h / 2));
         let mut v: Vec<Seg> = Vec::new();
         if rx > 0 && ry > 0 {
@@ -498,13 +508,13 @@ pub fn shape_in(d: &Doc, n: usize, name: &[u8], view: (i64, i64)) -> Option<Vec<
         v.push(to(CLOSE, x, y));
         v
     } else if name == b"circle" {
-        let r = attr_len(d, n, b"r", diag);
+        let (r, _) = radii(d, n, name, view);
         if r <= 0 {
             return None;
         }
         ellipse(ax(b"cx"), ay(b"cy"), r, r)
     } else if name == b"ellipse" {
-        let (rx, ry) = (ax(b"rx"), ay(b"ry"));
+        let (rx, ry) = radii(d, n, name, view);
         if rx <= 0 || ry <= 0 {
             return None;
         }
@@ -606,7 +616,7 @@ pub fn flatten_by(segs: &[Seg], m: Matrix, steps: i64) -> Vec<(Vec<(i64, i64)>, 
 }
 
 /// The box around the points: left, top, right, bottom.
-fn bounds(parts: &[(Vec<(i64, i64)>, bool)]) -> Option<(i64, i64, i64, i64)> {
+pub fn bounds(parts: &[(Vec<(i64, i64)>, bool)]) -> Option<(i64, i64, i64, i64)> {
     let mut r: Option<(i64, i64, i64, i64)> = None;
     for k in 0..parts.len() {
         let Some(part) = parts.get(k) else {
@@ -701,8 +711,21 @@ pub fn sin_cos(deg: i64) -> (i64, i64) {
     }
 }
 
+/// The tangent of `deg` degrees (fixed point), in fixed point.
+pub fn tangent(deg: i64) -> i64 {
+    let (sn, cs) = sin_cos(deg);
+    if cs > 0 || cs < -1 { lim(sn.saturating_mul(ONE) / cs) } else { LIMIT }
+}
+
 /// A `transform` attribute's functions, composed.
 pub fn transform(s: &[u8]) -> Matrix {
+    let (m, whole) = transform_part(s);
+    if whole { m } else { IDENTITY }
+}
+
+/// A `transform` attribute's functions, composed, up to the first that isn't written right, and
+/// whether that is all of it.
+fn transform_part(s: &[u8]) -> (Matrix, bool) {
     let mut m = IDENTITY;
     let mut i: usize = 0;
     let mut count: usize = 0;
@@ -734,7 +757,9 @@ pub fn transform(s: &[u8]) -> Matrix {
             }
         }
         let close = skip(s, at);
-        if s.get(close) != Some(&b')') {
+        // (`skip` passes a comma, which can't come last.)
+        let comma = s.get(at..close).unwrap_or(&[]).iter().any(|&c| c == b',');
+        if s.get(close) != Some(&b')') || comma {
             break;
         }
         let arg = |i: usize| match v.get(i) {
@@ -757,8 +782,7 @@ pub fn transform(s: &[u8]) -> Matrix {
                 r
             }
         } else if (named(b"skewX") || named(b"skewY")) && v.len() == 1 {
-            let (sn, cs) = sin_cos(arg(0));
-            let t = if cs > 0 || cs < -1 { lim(sn.saturating_mul(ONE) / cs) } else { LIMIT };
+            let t = tangent(arg(0));
             if named(b"skewX") { Matrix { c: t, ..IDENTITY } } else { Matrix { b: t, ..IDENTITY } }
         } else {
             break;
@@ -769,7 +793,7 @@ pub fn transform(s: &[u8]) -> Matrix {
         }
         i = close + 1;
     }
-    m
+    (m, skip(s, i) >= s.len())
 }
 
 /// The map from an `<svg>`'s coordinates to the page, for its content box `area` (in 1/64
@@ -1069,20 +1093,13 @@ fn inked(d: &Doc, c: &Declared, root: usize, color: Option<u32>, g: Option<usize
 
 /// The viewport of `<svg>` `root` in its user units: its `viewBox`'s size, else `area`'s
 /// (1/64 pixels).
-fn view_of(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> (i64, i64) {
-    if let Some(vb) = d.dom.attribute(root, b"viewBox") {
-        if let Some((v, _)) = numbers(vb, 0, 4) {
-            if v[2] > 0 && v[3] > 0 {
-                return (v[2], v[3]);
-            }
-        }
-    }
+pub fn view_of(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> (i64, i64) {
     let z = unit(d, root).max(1);
     let side = |v: i64| lim(lim(v.saturating_mul(1024)).saturating_mul(ONE) / z);
-    (side(area.2), side(area.3))
+    crate::svg_nested::units(d, root, (side(area.2), side(area.3)))
 }
 
-fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
+pub fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
     let e = d.dom.element(n)?;
     if e.ns != html::Ns::Svg {
         return None;
@@ -1093,25 +1110,28 @@ fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
 /// The shapes of `<svg>` `root` laid out in content box `area`, in the order they are drawn.
 pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let mut out: Vec<Drawn> = Vec::new();
+    if area.2 <= 0 || area.3 <= 0 {
+        return out;
+    }
     let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE, dashes: [0; DASHES], dash_count: 0, dash_offset: 0 }, opacity: ONE, even_odd: false, fill_ref: None, stroke_ref: None };
     let top = viewport(d, root, area);
     let view = view_of(d, root, area);
-    let diag = crate::svg_len::diagonal(view);
     let c = declared(d, root);
+    let own_boxes = crate::svg_box::own_boxes(d, root, area);
     // Each element to draw, with its map to the page, what it paints with, and the `<use>` it
     // is drawn for, if it is.
     let mut stack: Vec<crate::svg_pattern::Entry> = Vec::new();
-    let first = paint_of(d, &c, root, root, base, diag);
+    let first = paint_of(d, &c, root, root, base, crate::svg_len::diagonal(view));
     let kids = d.dom.children(root);
     for k in 0..kids.len() {
         if let Some(&c) = kids.get(kids.len() - 1 - k) {
-            stack.push((c, top, first, None, Vec::new(), WALKED));
+            stack.push((c, top, first, None, Vec::new(), WALKED, view));
         }
     }
     let mut visited: usize = 0;
     while visited < MAX_ELEMENTS {
         visited += 1;
-        let Some((n, m, p, owner, clips, kind)) = stack.pop() else {
+        let Some((n, m, p, owner, clips, kind, view)) = stack.pop() else {
             break
         };
         let Some(name) = name_of(d, n) else {
@@ -1122,10 +1142,8 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         }
         // A shape again for its stroke has its map and paint already.
         let again = kind == STROKE_ONLY || kind == FILL_ONLY;
-        let m = match (again, d.dom.attribute(n, b"transform")) {
-            (false, Some(t)) => then(m, transform(t)),
-            _ => m,
-        };
+        let diag = crate::svg_len::diagonal(view);
+        let m = if again { m } else { then(m, crate::svg_box::matrix(d, n, view, crate::svg_box::own_of(own_boxes.as_slice(), n))) };
         let mut p = if again { p } else { paint_of(d, &c, root, n, p, diag) };
         if let (false, Some(v)) = (again, d.dom.attribute(n, b"mask")) {
             p.opacity = mul(p.opacity, crate::svg_mask::strength(d, root, v));
@@ -1134,49 +1152,49 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         // A group's clip (and a `use`'s) is in its user space; a shape's, below, may be in its box.
         let mut clips = clips;
         if name == b"g" || name == b"a" || name == b"svg" || name == b"switch" || name == b"use" {
-            if let Some(k) = crate::svg_clip::clip_of(d, &c, root, n, m, None) {
+            if let Some(k) = crate::svg_clip::clip_of(d, &c, root, n, m, None, view) {
                 clips.push(k);
             }
         }
         if name == b"g" || name == b"a" || name == b"svg" || name == b"switch" {
             // A nested `<svg>` is a viewport of its own, its `viewBox` fitted into it.
-            let m = if name == b"svg" && n != root { then(m, crate::svg_nested::nested(d, n, view)) } else { m };
-            let kids = d.dom.children(n);
-            for k in 0..kids.len() {
-                if let Some(&ch) = kids.get(kids.len() - 1 - k) {
-                    stack.push((ch, m, p, owner, clips.clone(), kind));
+            let (mut m, mut view, mut clips) = (m, view, clips);
+            if name == b"svg" {
+                let (fit, within, area) = crate::svg_nested::nested(d, n, view);
+                if area.2 <= area.0 || area.3 <= area.1 {
+                    continue;
                 }
+                crate::svg_clip::viewport(d, &c, n, m, area, &mut clips);
+                m = then(m, fit);
+                view = within;
+            }
+            for &ch in crate::svg_box::backwards(crate::svg_box::children(d, n, name).as_slice()).as_slice() {
+                stack.push((ch, m, p, owner, clips.clone(), kind, view));
             }
             continue;
         }
         if name == b"use" {
             // Not inside what another `<use>` draws, so a `<use>` never draws itself.
             if owner.is_none() {
-                let drawn = used(d, root, n, m, area);
-                if drawn.is_none() {
-                    // What it draws isn't here (another file's, which isn't loaded): an empty
-                    // box where it is, as in Chromium.
-                    let at = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
-                    out.push(Drawn { node: n, parts: Vec::new(), fill: None, stroke: None, half: 0, look: p.look, even_odd: false, rect: mapped(at, (0, 0, 0, 0)), fill_shade: None, stroke_shade: None, clips: clips.clone(), image: None, fill_hit: false, inner: kind == CONTENT, cells: Vec::new() });
-                }
-                if let Some((t, m)) = drawn {
-                    let symbol = is_symbol(d, t);
-                    if symbol {
-                        let kids = d.dom.children(t);
-                        for k in 0..kids.len() {
-                            if let Some(&ch) = kids.get(kids.len() - 1 - k) {
-                                stack.push((ch, m, p, Some(n), clips.clone(), kind));
-                            }
+                if let Some((t, fit, within, area)) = used(d, n, view) {
+                    let m = then(m, Matrix { e: or_zero(d, n, b"x", view.0), f: or_zero(d, n, b"y", view.1), ..IDENTITY });
+                    if is_symbol(d, t) {
+                        crate::svg_clip::viewport(d, &c, t, m, (0, 0, area.0, area.1), &mut clips);
+                    }
+                    let m = then(m, fit);
+                    if is_symbol(d, t) {
+                        for &ch in crate::svg_box::backwards(d.dom.children(t)).as_slice() {
+                            stack.push((ch, m, p, Some(n), clips.clone(), kind, within));
                         }
                     } else {
-                        stack.push((t, m, p, Some(n), clips.clone(), kind));
+                        stack.push((t, m, p, Some(n), clips.clone(), kind, within));
                     }
                 }
             }
             continue;
         }
         if name == b"image" {
-            if let Some(at) = crate::svg_image::placed(d, n, m) {
+            if let Some(at) = crate::svg_image::placed(d, n, m, view) {
                 // Its box in page points, as shapes keep theirs.
                 let (ax, ay, aw, ah) = at.area;
                 let rect = (ax.saturating_mul(1024), ay.saturating_mul(1024), ax.saturating_add(aw).saturating_mul(1024), ay.saturating_add(ah).saturating_mul(1024));
@@ -1184,20 +1202,20 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             }
             continue;
         }
-        let is_text = name == b"text" || name == b"tspan" || name == b"textPath";
+        let is_text = texts(name);
         if is_text && !again {
             // Its `<tspan>`s, after its own text, each with its own paint.
-            spans(d, n, &mut stack, (n, m, p, owner, clips.clone(), kind));
+            spans(d, n, &mut stack, (n, m, p, owner, clips.clone(), kind, view));
         }
         // A text element's glyphs, in a box of their cells.
         let mut cells: Vec<(i64, i64, i64, i64)> = Vec::new();
         let (segs, own) = if is_text {
             let screen = screen_scale(m);
-            let Some(own) = crate::svg_text::cell(d, n, screen) else {
+            let Some(own) = crate::svg_text::cell(d, n, screen, view) else {
                 continue
             };
-            cells = mapped_all(m, crate::svg_text::cells(d, n, screen));
-            (crate::svg_text::segs(d, n, screen), own)
+            cells = mapped_all(m, crate::svg_text::cells(d, n, screen, view));
+            (crate::svg_text::segs(d, n, screen, view), own)
         } else {
             let Some(segs) = shape_in(d, n, name, view) else {
                 continue
@@ -1212,7 +1230,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
         let scale = isqrt(size.min(LIMIT).saturating_mul(ONE));
         let before = clips.clone();
         let mut clips = clips;
-        if let Some(k) = crate::svg_clip::clip_of(d, &c, root, n, m, Some(own)) {
+        if let Some(k) = crate::svg_clip::clip_of(d, &c, root, n, m, Some(own), view) {
             clips.push(k);
         }
         let tiled = match (p.fill, p.fill_ref) {
@@ -1227,7 +1245,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             // A pattern fill or stroke, drawn in order: the fill (its tiles, or this shape again
             // for it), then the stroke (its tiles, or this shape again for it, which also gives
             // the hit for a pattern fill).
-            stack.push((n, m, p, owner, before.clone(), STROKE_ONLY));
+            stack.push((n, m, p, owner, before.clone(), STROKE_ONLY, view));
             let parts = flatten(segs.as_slice(), m);
             if let Some(g) = stroke_tiled {
                 let outline = crate::svg_pattern::union_clip(crate::svg_paint::stroke_outline(parts.as_slice(), mul(p.width, scale) / 2, on_page(p.look, scale)));
@@ -1245,12 +1263,17 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
                     let mut tiles = crate::svg_pattern::entries(d, root, g, own, own, m, view, content, owner, clips.as_slice(), &outline);
                     stack.append(&mut tiles);
                 }
-                None => stack.push((n, m, p, owner, before, FILL_ONLY)),
+                None => stack.push((n, m, p, owner, before, FILL_ONLY, view)),
             }
             continue;
         }
         let (fill, fill_shade) = if tiled.is_some() || kind == STROKE_ONLY && stroke_tiled.is_some() { (None, None) } else { inked(d, &c, root, fade(p.fill, p.opacity), p.fill_ref, own, m, view) };
         let (stroke, stroke_shade) = if stroke_tiled.is_some() || kind == FILL_ONLY { (None, None) } else { inked(d, &c, root, fade(p.stroke, p.opacity), p.stroke_ref, own, m, view) };
+        // As far out as its stroke's miters may reach.
+        let half = if stroke.is_some() || stroke_shade.is_some() { mul(p.width, scale) / 2 } else { 0 };
+        let out_by = mul(half, p.look.miter.max(2 * ONE)).max(0).min(LIMIT);
+        let rect = mapped(m, own);
+        let clips = crate::svg_clip::needed(clips, (dif(rect.0, out_by), dif(rect.1, out_by), sum(rect.2, out_by), sum(rect.3, out_by)));
         out.push(Drawn {
             node: owner.unwrap_or(n),
             parts: flatten(segs.as_slice(), m),
@@ -1262,7 +1285,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             half: mul(p.width, scale) / 2,
             look: on_page(p.look, scale),
             even_odd: p.even_odd,
-            rect: mapped(m, own),
+            rect,
             image: None,
             fill_hit: tiled.is_some(),
             inner: kind == CONTENT,
@@ -1283,7 +1306,7 @@ fn mapped_all(m: Matrix, rs: Vec<(i64, i64, i64, i64)>) -> Vec<(i64, i64, i64, i
 
 /// How much bigger `m` draws text on the screen (fixed point): the root mean square of its
 /// scales along x and y, as Chromium's `CalculateScreenFontSizeScalingFactor` has it.
-fn screen_scale(m: Matrix) -> i64 {
+pub fn screen_scale(m: Matrix) -> i64 {
     let sq = sum(sum(mul(m.a, m.a), mul(m.b, m.b)), sum(mul(m.c, m.c), mul(m.d, m.d))) / 2;
     isqrt(sq.max(0).min(LIMIT).saturating_mul(ONE)).max(1)
 }
@@ -1302,94 +1325,34 @@ fn spans(d: &Doc, n: usize, stack: &mut Vec<crate::svg_pattern::Entry>, entry: c
     }
 }
 
-fn is_symbol(d: &Doc, n: usize) -> bool {
+pub fn is_symbol(d: &Doc, n: usize) -> bool {
     match name_of(d, n) {
         Some(s) => s.as_slice() == b"symbol",
         None => false,
     }
 }
 
-/// What `<use>` `n` (under `<svg>` `root`, laid out in `area`) draws, a same-document reference
-/// `#id`, and the map to the page for it, from `m`: moved by its `x` and `y`, and for a
-/// `<symbol>` with a `viewBox`, that box fitted to the `<use>`'s `width` and `height` (by
-/// default the `<svg>`'s own: its `viewBox`'s, or its box's) (SVG 2 §5.6).
-fn used(d: &Doc, root: usize, n: usize, m: Matrix, area: (i64, i64, i64, i64)) -> Option<(usize, Matrix)> {
+/// What `<use>` `n`, in a viewport `view` wide and high, draws, a same-document reference
+/// `#id`, with the map to the `<use>`'s units for it (after its `x` and `y`) and the viewport's
+/// size there and in the `<use>`'s units: for a `<symbol>` with a `viewBox`, that box fitted to the `<use>`'s `width` and
+/// `height` (by default the whole viewport's) (SVG 2 §5.6).
+pub fn used(d: &Doc, n: usize, view: (i64, i64)) -> Option<(usize, Matrix, (i64, i64), (i64, i64))> {
     let h = crate::svg_image::link(&d.dom, n)?;
     if h.len() < 2 || h[0] != b'#' {
         return None;
     }
     let t = crate::svg_mask::by_id(d, 0, &h[1..])?;
-    let m = then(m, Matrix { e: attr_num(d, n, b"x"), f: attr_num(d, n, b"y"), ..IDENTITY });
-    let symbol = is_symbol(d, t);
-    if !symbol || d.dom.attribute(t, b"viewBox").is_none() {
-        return Some((t, m));
+    if !is_symbol(d, t) {
+        return Some((t, IDENTITY, view, view));
     }
-    // The `<svg>`'s size in its own units.
-    let (mut w, mut h) = (lim(area.2.saturating_mul(1024)), lim(area.3.saturating_mul(1024)));
-    if let Some(vb) = d.dom.attribute(root, b"viewBox") {
-        if let Some((v, _)) = numbers(vb, 0, 4) {
-            if v[2] > 0 && v[3] > 0 {
-                w = v[2];
-                h = v[3];
-            }
-        }
-    }
-    if d.dom.attribute(n, b"width").is_some() {
-        w = attr_num(d, n, b"width");
-    }
-    if d.dom.attribute(n, b"height").is_some() {
-        h = attr_num(d, n, b"height");
-    }
+    // (The CSS properties don't size a `<use>`, in Chromium.)
+    let side = |name: &[u8], of: i64| match d.dom.attribute(n, name) {
+        Some(v) if v != b"auto" => crate::svg_len::value(d, n, v, of).unwrap_or(0),
+        _ => of,
+    };
+    let (w, h) = (side(b"width", view.0), side(b"height", view.1));
     if w <= 0 || h <= 0 {
         return None;
     }
-    Some((t, then(m, viewport(d, t, (0, 0, w / 1024, h / 1024)))))
-}
-
-/// The boxes of `<svg>` `root`'s shapes and groups (in 1/64 pixels).
-pub fn boxes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Span> {
-    let drawn = shapes(d, root, area);
-    let mut out: Vec<Span> = Vec::new();
-    for i in 0..drawn.len() {
-        let Some(s) = drawn.get(i) else {
-            continue
-        };
-        if s.inner {
-            continue;
-        }
-        // The shape's, then each group's around it up to the `<svg>`.
-        let mut n = s.node;
-        let mut steps: usize = 0;
-        while steps < 64 {
-            steps += 1;
-            let (l, t, r, b) = s.rect;
-            let (l, t, r, b) = (l / 1024, t / 1024, r / 1024, b / 1024);
-            let mut found = false;
-            for k in 0..out.len() {
-                if let Some(o) = out.get_mut(k) {
-                    if o.node == n {
-                        let (x0, y0) = (o.x.min(l), o.y.min(t));
-                        let (x1, y1) = (o.x.saturating_add(o.w).max(r), o.y.saturating_add(o.h).max(b));
-                        o.x = x0;
-                        o.y = y0;
-                        o.w = x1.saturating_sub(x0);
-                        o.h = y1.saturating_sub(y0);
-                        found = true;
-                    }
-                }
-            }
-            if !found {
-                out.push(Span { node: n, x: l, y: t, w: r.saturating_sub(l), h: b.saturating_sub(t), first: true, last: true, owner: 0 });
-            }
-            // An empty box (a `<use>` of nothing here) adds nothing to its groups'.
-            if r == l && b == t {
-                break;
-            }
-            match d.dom.parent(n) {
-                Some(q) if q != root => n = q,
-                _ => break,
-            }
-        }
-    }
-    out
+    Some((t, crate::svg_nested::fit(d, t, (0, 0, w, h)), crate::svg_nested::units(d, t, (w, h)), (w, h)))
 }

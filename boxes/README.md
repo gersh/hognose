@@ -270,20 +270,32 @@ control with the keyboard.
   wide). Its text beside an empty block still measures the block's full width.
 - `<svg>` as a replaced box sized by CSS, its `width`/`height`, or its `viewBox`'s proportions
   (filling the containing block's width when that is all it has). Its shapes (`svg.rt`,
-  `svg_paint.rt`): `path` (all commands; arcs are made cubics in `svg_arc.rt`, from SVG 2's
-  endpoint-to-center conversion, with angles found by bisection on the sine and cosine),
+  `svg_paint.rt`): `path` (all commands; arcs are made cubics in `svg_arc.rt`,
+  from SVG 2's endpoint-to-center conversion done on the unit circle, so that radii of millions
+  of units don't overflow; a shape far larger than its `<svg>` is cut to what shows (`svg-larger-than-page.html`);
+  an arc of at most 90° is one cubic found from its chord,
+  `svg-large-arcs.html`),
   `rect` (with rounded corners), `circle`, `ellipse`, `line`, `polyline` and `polygon` (their
-  percentages of the viewport's width, height, or normalized diagonal for `r`,
-  `svg-percent-shapes.html`; in a clip path or under a `textPath` still of 100), inside `g`, `a` and nested
+  sizes with every CSS unit, percentages of the viewport they are in and `calc()`, from the
+  attributes or from the page's CSS `x`, `y`, `width`, `height`, `cx`, `cy`, `r`, `rx` and `ry`,
+  `svg_len.rt`, `svg-geometry.html`; under a `textPath` percentages are of 100), inside `g`, `a` and nested
   `svg` elements (a nested `svg` a viewport of its own, its `viewBox` fitted into its `x`, `y`,
-  `width` and `height`, `svg_nested.rt`) and what a `use` draws (an element of the same document by `#id`, moved by
+  `width` and `height` and clipped to it unless `overflow` is `visible`, as a `symbol` a `use`
+  draws is, `svg_nested.rt`) and what a `use` draws (an element of the same document by `#id`, moved by
   its `x` and `y`; a `symbol`'s `viewBox` fitted to the `use`'s `width` and `height`, or the
   `svg`'s; a `use` in what a `use` draws draws nothing, and so does a reference to another
-  file, which isn't loaded; the `use`'s box is that of what it draws), placed by `viewBox`,
+  file, which isn't loaded; the `use`'s box is that of what it draws) and the first child of a `switch` that may be
+  shown, placed by `viewBox`,
   `preserveAspectRatio` and `transform` (`matrix`,
-  `translate`, `scale`, `rotate`, `skewX`, `skewY`). Each shape's box is the tight box of its
-  fill in its own coordinates, its corners mapped to the page, as `getBoundingClientRect`
-  gives it; a group's is the union of its shapes'. Fills and strokes come from the `fill`,
+  `translate`, `scale`, `rotate`, `skewX`, `skewY`). CSS `transform`, `translate`, `rotate` and
+  `scale` apply to the elements in it too, the property over the attribute, about their
+  `transform-origin` in their `transform-box` (`visual::motion`, `svg-transforms.html`); turns
+  out of the plane are left out. An `<svg>` with no width or no height draws nothing. The boxes of
+  the elements in it (`svg_box.rt`) are as `getBoundingClientRect` gives them: a shape's is the
+  tight box of its fill in its own coordinates, a group's its children's together in the group's,
+  their corners mapped to the page through every transform around them, those of the HTML boxes
+  too (`svg-turned.html`); a shape of no size and an empty group have a place and no size. A
+  `foreignObject` has its area's box, but the HTML in it isn't laid out. Fills and strokes come from the `fill`,
   `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `fill-opacity`, `stroke-opacity` and `opacity`
   attributes (inherited, with `currentColor`), drawn by the glyph rasterizer with the non-zero
   rule, or the even-odd one where `fill-rule` (an attribute, in an SVG `<style>` or the page's CSS, inherited)
@@ -319,8 +331,8 @@ control with the keyboard.
   (`svg-page-rules.html`: 100.0% of pixels). `<image>` (`svg_image.rt`) draws a PNG, GIF, JPEG
   or SVG picture, fetched like an `<img>`'s, in its `x`, `y`, `width` and `height` box (a
   missing size keeps the picture's proportions) by `preserveAspectRatio` (the nine alignments,
-  `meet`, `slice` clipped to the box, `none`), under maps that scale and move; it is hit
-  anywhere in its box. `href` and `xlink:href` both link `<use>`, gradients and images
+  `meet`, `slice` clipped to the box, `none`), under maps that scale and move (a turned one keeps its
+  box and isn't drawn); it is hit anywhere in its box. `href` and `xlink:href` both link `<use>`, gradients and images
   (`svg-image.html`: every box within 1 px, 100.0% of pixels). A fill `url(#id)` naming a
   `<pattern>` (`svg_pattern.rt`) draws the pattern's content again in each tile over the
   shape (up to 1,024), each copy clipped to the shape and to its tile (half a pixel wider, so
@@ -443,7 +455,10 @@ control with the keyboard.
   JPEG: parsed as an `<svg>` element and drawn with the same shapes at the file's size (its
   `width` and `height`, or one of them and the viewBox's proportions). A file with only a viewBox
   has proportions and no size: as an `<img>` it fills its containing block's width, like an
-  inline `<svg>`, and as a background it is contained in the area. Drawn over black and over
+  inline `<svg>`, and as a background it is contained in the area. One with neither, or with
+  `preserveAspectRatio="none"` and a side missing, has no proportions and is 300 by 150; a
+  `viewBox` with an empty side draws nothing (`svg-image-no-viewbox.html`). Its own `<style>` and
+  `style` attributes apply. Drawn over black and over
   white, which gives each pixel's coverage, so edges and `opacity` stay transparent.
 - SVG paint from CSS (`svg_css.rt`): `fill`, `stroke` and their widths, caps and opacities
   from the `<style>` elements inside an `<svg>` (matched by its selectors, the higher
@@ -456,25 +471,34 @@ control with the keyboard.
 - `filter: blur()`: a box's background color spread by a Gaussian of that deviation, as a
   shadow is (rounded corners blurred as a shadow's are); the rest of the box is drawn sharp.
 - An outer `<svg>`'s `width` and `height` attributes are presentation attributes (CSS sizes
-  under the author's, from `visual`'s hints), so an icon whose CSS sets only its height keeps the
+  under the author's, with every unit and `calc()`, `svg-units.html`), and so is its `transform`; so an icon whose CSS sets only its height keeps the
   width its attribute gives. A replaced item in a column flex container is as wide as its own
   sizes make it.
+- `content: url()` on an element (`content_image.rt`, `content-image.html`): it is replaced by the
+  image, or by nothing when that didn't load; not on form controls, media, frames or SVG. A
+  pseudo-element's image isn't shown.
 - Containers (`container-type`) have layout containment, so each is a formatting context
   of its own; `container_sizes` reads their content sizes from a layout. `styled::settle` styles
   and lays out a page with containers in turn until those sizes stay the same, at most four
   times, so `@container` rules and container units see them, nested containers too
   (`container-display.html`, `container-generated.html`).
 - `aspect-ratio`: a box whose height is `auto` gets it from its width (in the box `box-sizing`
-  names), in the flow and when absolutely positioned (where it isn't stretched between `top`
-  and `bottom`). On images and SVG it takes the place of the natural ratio (unless it says
+  names), in the flow and when absolutely positioned (between `top` and `bottom`
+  alone, with an `auto` width, it is stretched and its width follows, `absolute-ratio.html`). On images and SVG it takes the place of the natural ratio (unless it says
   `auto` too and there is one), so a width follows a height there. Any other box whose width
   is `auto` and whose height is definite takes its width from the height, in the flow, as a
   float or inline-block, and in its container's intrinsic widths (it grows to its content's
   narrowest while `min-width` is `auto` and it doesn't clip). An `<img>` with `width` and
   `height` attributes has `aspect-ratio: auto w / h` (HTML's presentational hint), except one
-  showing its alternative text inline, which has no ratio. Not yet in flex and grid sizing.
+  showing its alternative text inline, which has no ratio. Replaced elements of every kind
+  take it (`replaced.rt`), with their limits carried over by it, as flex and grid items too
+  (`replaced-aspect-ratio.html`, `replaced-aspect-ratio-items.html`).
+- A percentage `max-width` lets a replaced element that loaded shrink to nothing in its
+  container's intrinsic widths, down to a `min-width` in pixels
+  (`replaced-max-width-percent.html`).
 - Absolutely positioned boxes with both offsets on an axis and `auto` margins are centred in the
-  room their size leaves, whether the size is given or comes from a limit, an image or a ratio.
+  room their size leaves, whether the size is given or comes from a limit, an image or a ratio;
+  one too high for it sticks out as far above as below.
 - Mask images (`backdrop.rt`): a box with a `mask-image` shows its background color through
   the image's alpha, placed, sized and repeated as a background image is but in the border box
   (CSS Masking §6–7), and none of its other decorations; with no picture for the mask, none at
@@ -509,27 +533,25 @@ control with the keyboard.
   content.
 - A line may break before or after an image or inline block only where the inline element it is
   in wraps: not inside a `white-space: nowrap` span in a block that wraps.
-- Images that fail to load: with alt text, that text after room for Chromium's 16-pixel
-  broken-image icon, which is floated (the text starts below it when it doesn't fit beside);
-  an inline one is an inline block that ignores its `width` and `height` (attributes and
-  style), and a blockified one (a flex or grid item, a block, an inline block, a float or an
-  absolutely positioned one) keeps them, with the text inside (`broken::inline_alt`). A
-  box whose height comes from `aspect-ratio` grows to its content while `min-height` is `auto`
-  and it doesn't clip. The box holds its floated icon, so it is at least 16 pixels tall
-  (`alt-icon-height.html`). Without alt text, and without both a `width` and a `height` attribute,
-  it is a box holding the icon, with no proportions (`block::icon_only`): an inline one is the
-  16-pixel icon, whatever its `width` or `height` (unless both are set, when it is an inline
-  block of that size); a block in flow is as wide as a block, and one that shrinks to fit (a
-  float, a flex item, an absolutely positioned one) as wide as the icon, both 16 pixels tall,
-  unless their `width` and `height` say otherwise (`broken-icon-only.html`). With an
-  `aspect-ratio` the icon's size stays its natural one. An `<img>` with neither a `src` nor a
-  `srcset` has no icon, and is as large as its `width` and `height` say, 0 for want of one
-  (`image-no-source.html`).
-- `<picture>` (`picture_src.rt`): the layout takes the first `<source>` before the `<img>`
-  whose `type` is a format it decodes (or none) and whose `media` matches the viewport, by
-  its first `srcset` candidate, else the image's `src` (`picture-source.html`). Not yet: the
-  window's loader still fetches `src`, and of several candidates (`1x`, `2x`, widths) only
-  the first is taken, where Chromium picks by the device's pixel ratio.
+- Images that fail to load (`broken.rt`), as HTML §15.4.2 has them and Chromium lays them out:
+  one without `alt` or with an empty one (or any in quirks mode) whose size is known, by both
+  its sides or by one and its proportions, is an empty frame of that size. Any other is an
+  inline block with Chromium's 16-pixel broken-image icon, which is floated, and the
+  alternative text after it (`broken::inline_alt`): an inline one ignores its `width` and
+  `height`, and a blockified one (a flex or grid item, a float, an absolutely positioned one,
+  also through `display: contents` parents) or one of another `display` keeps them. In quirks
+  mode one with only a width or a height is square. `<input type=image>` is such an image too,
+  its text from `alt`, `title`, `value` or "Submit" (`broken-image-inline.html`,
+  `broken-image-block.html`, `broken-image-items.html`, `broken-image-quirks.html`,
+  `image-button.html`). An `<img>` that names no picture and has no alternative text is
+  only outlined, without the icon: it is as large as its `width` and `height` say, 0 for want
+  of one (`image-no-source.html`, `image-unnamed.html`). Not yet: the line of a list item's marker beside one.
+- `srcset` and `sizes` of an `<img>`, and `<picture>` (`visual/src/picture_src.rt`): the first
+  `<source>` before the `<img>` whose `type` is a format it decodes (or none) and whose `media`
+  matches the viewport, else the image itself; of its candidates (`2x`, `640w` with `sizes`) the
+  one Chromium picks for a device pixel ratio of 1, its natural size divided by its density.
+  The `width` and `height` of the `<source>` used give the image's size and ratio. The window's
+  loader picks the same way (`picture-source.html`, `srcset.html`). Not yet: `sizes=auto`.
 - Quirks mode (a page without a DOCTYPE): the line height quirk, for the block's strut and
   for inline boxes without text of their own or vertical borders and padding, in limited
   quirks mode too; the root element and body fill the viewport (quirks mode only).
@@ -655,7 +677,19 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
 - baselines where Chromium puts them (a text field's in its middle, a checkbox's at its bottom);
 - stretched in grid areas and flex lines as blocks are, though laid out as atoms: a text field,
   select, textarea or checkbox fills its area (an image button doesn't), and a checkbox bigger
-  than 13×13 is drawn as a square of its shorter side (`control-stretch.html`).
+  than 13×13 is drawn as a square of its shorter side (`control-stretch.html`). An explicit
+  `stretch` also stretches images and other replaced elements in a grid area, as `normal`
+  doesn't (`grid-stretch-images.html`). A checkbox or radio button has
+  no room for author padding or borders unless its `appearance` is `none`, when it is an
+  empty box (and a select has no arrow);
+- `<progress>`, `<meter>` and the `range` and `color` inputs (`gauge.rt`) at their Chromium
+  sizes and baselines, drawn plainly with their values (`control-kinds.html`);
+- with `aspect-ratio` (`control_ratio.rt`, `control-ratio.html`) a control is no narrower or
+  lower than its content where its proportions make that side, unless it scrolls. Not yet: the
+  `date` and `time` kinds and `file`, which are text fields here;
+- as flex and grid items their baselines are Chromium's (`control-baselines.html`), and an
+  inline block whose last child is a flex, grid or table container sits on that one's
+  (`inline-block-last-child.html`).
 
 They are painted with their values: the text (a password as bullets, a placeholder in gray or by its
 `::placeholder` rules' color, opacity and font, `placeholder.rt`), a
@@ -801,7 +835,10 @@ has a `poster`, a gradient up from the bottom, and the buttons that fit its size
 pixels across, mute from 170, fullscreen from 197, the time from 245; under 72 pixels high the
 buttons take the timeline's place), the play and menu buttons dimmed when there is nothing to
 play. An audio player is a light bar with a play mark. Nothing plays, a canvas isn't drawn on
-and a frame's page isn't loaded. `<embed>` and `<object>` aren't sized this way.
+and a frame's page isn't loaded. `<object>` and `<embed>` (`object.rt`,
+`objects.html`) have such a box when they show an image or a page (an `<object>` that names
+nothing and has no fallback too); an `<object>` that can't show its `data` is its fallback, an
+ordinary inline element, and an `<embed>` without a `src` has no box.
 
 An inline element with no border, padding or background is culled, as Chromium culls it: its
 rectangle (in boxdump and the inspector) is its own text at its own font's height, with the
