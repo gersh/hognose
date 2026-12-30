@@ -227,20 +227,32 @@ control with the keyboard.
   wide). Its text beside an empty block still measures the block's full width.
 - `<svg>` as a replaced box sized by CSS, its `width`/`height`, or its `viewBox`'s proportions
   (filling the containing block's width when that is all it has). Its shapes (`svg.rt`,
-  `svg_paint.rt`): `path` (all commands; arcs are made cubics in `svg_arc.rt`, from SVG 2's
-  endpoint-to-center conversion, with angles found by bisection on the sine and cosine),
+  `svg_paint.rt`): `path` (all commands; arcs are made cubics in `svg_arc.rt`,
+  from SVG 2's endpoint-to-center conversion done on the unit circle, so that radii of millions
+  of units don't overflow; a shape far larger than its `<svg>` is cut to what shows (`svg-larger-than-page.html`);
+  an arc of at most 90° is one cubic found from its chord,
+  `svg-large-arcs.html`),
   `rect` (with rounded corners), `circle`, `ellipse`, `line`, `polyline` and `polygon` (their
-  percentages of the viewport's width, height, or normalized diagonal for `r`,
-  `svg-percent-shapes.html`; in a clip path or under a `textPath` still of 100), inside `g`, `a` and nested
+  sizes with every CSS unit, percentages of the viewport they are in and `calc()`, from the
+  attributes or from the page's CSS `x`, `y`, `width`, `height`, `cx`, `cy`, `r`, `rx` and `ry`,
+  `svg_len.rt`, `svg-geometry.html`; under a `textPath` percentages are of 100), inside `g`, `a` and nested
   `svg` elements (a nested `svg` a viewport of its own, its `viewBox` fitted into its `x`, `y`,
-  `width` and `height`, `svg_nested.rt`) and what a `use` draws (an element of the same document by `#id`, moved by
+  `width` and `height` and clipped to it unless `overflow` is `visible`, as a `symbol` a `use`
+  draws is, `svg_nested.rt`) and what a `use` draws (an element of the same document by `#id`, moved by
   its `x` and `y`; a `symbol`'s `viewBox` fitted to the `use`'s `width` and `height`, or the
   `svg`'s; a `use` in what a `use` draws draws nothing, and so does a reference to another
-  file, which isn't loaded; the `use`'s box is that of what it draws), placed by `viewBox`,
+  file, which isn't loaded; the `use`'s box is that of what it draws) and the first child of a `switch` that may be
+  shown, placed by `viewBox`,
   `preserveAspectRatio` and `transform` (`matrix`,
-  `translate`, `scale`, `rotate`, `skewX`, `skewY`). Each shape's box is the tight box of its
-  fill in its own coordinates, its corners mapped to the page, as `getBoundingClientRect`
-  gives it; a group's is the union of its shapes'. Fills and strokes come from the `fill`,
+  `translate`, `scale`, `rotate`, `skewX`, `skewY`). CSS `transform`, `translate`, `rotate` and
+  `scale` apply to the elements in it too, the property over the attribute, about their
+  `transform-origin` in their `transform-box` (`visual::motion`, `svg-transforms.html`); turns
+  out of the plane are left out. An `<svg>` with no width or no height draws nothing. The boxes of
+  the elements in it (`svg_box.rt`) are as `getBoundingClientRect` gives them: a shape's is the
+  tight box of its fill in its own coordinates, a group's its children's together in the group's,
+  their corners mapped to the page through every transform around them, those of the HTML boxes
+  too (`svg-turned.html`); a shape of no size and an empty group have a place and no size. A
+  `foreignObject` has its area's box, but the HTML in it isn't laid out. Fills and strokes come from the `fill`,
   `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `fill-opacity`, `stroke-opacity` and `opacity`
   attributes (inherited, with `currentColor`), drawn by the glyph rasterizer with the non-zero
   rule, or the even-odd one where `fill-rule` (an attribute, in an SVG `<style>` or the page's CSS, inherited)
@@ -276,8 +288,8 @@ control with the keyboard.
   (`svg-page-rules.html`: 100.0% of pixels). `<image>` (`svg_image.rt`) draws a PNG, GIF, JPEG
   or SVG picture, fetched like an `<img>`'s, in its `x`, `y`, `width` and `height` box (a
   missing size keeps the picture's proportions) by `preserveAspectRatio` (the nine alignments,
-  `meet`, `slice` clipped to the box, `none`), under maps that scale and move; it is hit
-  anywhere in its box. `href` and `xlink:href` both link `<use>`, gradients and images
+  `meet`, `slice` clipped to the box, `none`), under maps that scale and move (a turned one keeps its
+  box and isn't drawn); it is hit anywhere in its box. `href` and `xlink:href` both link `<use>`, gradients and images
   (`svg-image.html`: every box within 1 px, 100.0% of pixels). A fill `url(#id)` naming a
   `<pattern>` (`svg_pattern.rt`) draws the pattern's content again in each tile over the
   shape (up to 1,024), each copy clipped to the shape and to its tile (half a pixel wider, so
@@ -391,7 +403,8 @@ control with the keyboard.
   has proportions and no size: as an `<img>` it fills its containing block's width, like an
   inline `<svg>`, and as a background it is contained in the area. One with neither, or with
   `preserveAspectRatio="none"` and a side missing, has no proportions and is 300 by 150; a
-  `viewBox` with an empty side draws nothing (`svg-image-no-viewbox.html`). Drawn over black and over
+  `viewBox` with an empty side draws nothing (`svg-image-no-viewbox.html`). Its own `<style>` and
+  `style` attributes apply. Drawn over black and over
   white, which gives each pixel's coverage, so edges and `opacity` stay transparent.
 - SVG paint from CSS (`svg_css.rt`): `fill`, `stroke` and their widths, caps and opacities
   from the `<style>` elements inside an `<svg>` (matched by its selectors, the higher
@@ -404,9 +417,12 @@ control with the keyboard.
 - `filter: blur()`: a box's background color spread by a Gaussian of that deviation, as a
   shadow is (rounded corners blurred as a shadow's are); the rest of the box is drawn sharp.
 - An outer `<svg>`'s `width` and `height` attributes are presentation attributes (CSS sizes
-  under the author's, from `visual`'s hints), so an icon whose CSS sets only its height keeps the
+  under the author's, with every unit and `calc()`, `svg-units.html`), and so is its `transform`; so an icon whose CSS sets only its height keeps the
   width its attribute gives. A replaced item in a column flex container is as wide as its own
   sizes make it.
+- `content: url()` on an element (`content_image.rt`, `content-image.html`): it is replaced by the
+  image, or by nothing when that didn't load; not on form controls, media, frames or SVG. A
+  pseudo-element's image isn't shown.
 - Containers (`container-type`) have layout containment, so each is a formatting context
   of its own; `container_sizes` reads their content sizes from a layout, for the container
   units in them (see `visual`).
@@ -469,11 +485,12 @@ control with the keyboard.
   `broken-image-block.html`, `broken-image-items.html`, `broken-image-quirks.html`,
   `image-button.html`). Not yet: `zoom`, which Chromium applies to the icon too, and the line
   of a list item's marker beside one.
-- `<picture>` (`picture_src.rt`): the layout takes the first `<source>` before the `<img>`
-  whose `type` is a format it decodes (or none) and whose `media` matches the viewport, by
-  its first `srcset` candidate, else the image's `src` (`picture-source.html`). Not yet: the
-  window's loader still fetches `src`, and of several candidates (`1x`, `2x`, widths) only
-  the first is taken, where Chromium picks by the device's pixel ratio.
+- `srcset` and `sizes` of an `<img>`, and `<picture>` (`visual/src/picture_src.rt`): the first
+  `<source>` before the `<img>` whose `type` is a format it decodes (or none) and whose `media`
+  matches the viewport, else the image itself; of its candidates (`2x`, `640w` with `sizes`) the
+  one Chromium picks for a device pixel ratio of 1, its natural size divided by its density.
+  The `width` and `height` of the `<source>` used give the image's size and ratio. The window's
+  loader picks the same way (`picture-source.html`, `srcset.html`). Not yet: `sizes=auto`.
 - Quirks mode (a page without a DOCTYPE): the line height quirk, for the block's strut and
   for inline boxes without text of their own or vertical borders and padding, in limited
   quirks mode too; the root element and body fill the viewport (quirks mode only).

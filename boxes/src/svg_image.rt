@@ -3,7 +3,8 @@
 //! element. Only maps that scale and move (no turning or skewing) are drawn.
 
 use crate::Doc;
-use crate::svg::{Matrix, ONE, attr_num, mapped, mul};
+use crate::svg::{Matrix, ONE, mapped, mul};
+use crate::svg_len::{geometry, or_zero};
 
 const LIMIT: i64 = 1 << 40;
 
@@ -85,36 +86,53 @@ fn word(v: &[u8], i: usize) -> (&[u8], usize) {
     (&v[a.min(b)..b], b)
 }
 
-/// Where `<image>` `n`, drawn by `m`, puts its picture: none without a loaded picture, with no
-/// room, or for a map that turns or skews.
-pub fn placed(d: &Doc, n: usize, m: Matrix) -> Option<Placed> {
+/// The picture's own size, in user units, of `<image>` `n`, if it has one.
+fn natural(d: &Doc, n: usize) -> Option<(i64, i64)> {
     let p = d.pictures.iter().find(|p| p.node == n)?;
-    if p.width <= 0 || p.height <= 0 || m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 {
+    if p.width <= 0 || p.height <= 0 { None } else { Some((p.width.min(1 << 20) * ONE, p.height.min(1 << 20) * ONE)) }
+}
+
+/// The `x`, `y`, `width` and `height` box of `<image>` `n`, in a viewport `view` wide and high
+/// (user units): a missing size keeps the picture's proportions, and is 0 without one.
+pub fn area(d: &Doc, n: usize, view: (i64, i64)) -> (i64, i64, i64, i64) {
+    let own = natural(d, n);
+    let side = |v: Option<i64>| match v {
+        Some(x) => Some(x.max(0).min(LIMIT)),
+        None => None,
+    };
+    let (w, h) = match (side(geometry(d, n, b"width", view.0)), side(geometry(d, n, b"height", view.1)), own) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((iw, ih))) => (w, over(w, ih, iw)),
+        (None, Some(h), Some((iw, ih))) => (over(h, iw, ih), h),
+        (None, None, Some(size)) => size,
+        (w, h, None) => (w.unwrap_or(0), h.unwrap_or(0)),
+    };
+    (or_zero(d, n, b"x", view.0), or_zero(d, n, b"y", view.1), w, h)
+}
+
+/// `a` times `b` over `c`, sizes of pictures.
+fn over(a: i64, b: i64, c: i64) -> i64 {
+    let (b, c) = (b.max(1) / ONE, c.max(1) / ONE);
+    (a.max(0).min(LIMIT).saturating_mul(b) / c.max(1)).min(LIMIT)
+}
+
+/// Where `<image>` `n`, drawn by `m`, puts its picture, in a viewport `view` wide and high: none
+/// without a loaded picture, with no room, or for a map that turns or skews.
+pub fn placed(d: &Doc, n: usize, m: Matrix, view: (i64, i64)) -> Option<Placed> {
+    let (iw, ih) = natural(d, n)?;
+    if m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 {
         return None;
     }
-    // The picture's own size in user units.
-    let (iw, ih) = (p.width.min(1 << 20) * ONE, p.height.min(1 << 20) * ONE);
-    let given = |name: &[u8]| -> Option<i64> {
-        let v = d.dom.attribute(n, name)?;
-        if v == b"auto" { None } else { Some(attr_num(d, n, name).max(0).min(LIMIT)) }
-    };
-    // A missing size keeps the picture's proportions.
-    let (w, h) = match (given(b"width"), given(b"height")) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, (w.saturating_mul(ih) / iw).min(LIMIT)),
-        (None, Some(h)) => ((h.saturating_mul(iw) / ih).min(LIMIT), h),
-        (None, None) => (iw, ih),
-    };
+    let (x, y, w, h) = area(d, n, view);
     if w <= 0 || h <= 0 {
         return None;
     }
-    let (x, y) = (attr_num(d, n, b"x").max(-LIMIT).min(LIMIT), attr_num(d, n, b"y").max(-LIMIT).min(LIMIT));
     let (dx, dy, dw, dh, clip) = match aspect(d.dom.attribute(n, b"preserveAspectRatio")) {
         None => (x, y, w, h, false),
         Some((ax, ay, slice)) => {
             // The scale (fixed point) that meets or slices the box.
-            let sx = w.saturating_mul(ONE) / iw;
-            let sy = h.saturating_mul(ONE) / ih;
+            let sx = w.saturating_mul(ONE) / iw.max(1);
+            let sy = h.saturating_mul(ONE) / ih.max(1);
             let s = if slice { sx.max(sy) } else { sx.min(sy) };
             let (dw, dh) = (mul(iw, s).min(LIMIT), mul(ih, s).min(LIMIT));
             let off = |a: u8, room: i64| -> i64 {

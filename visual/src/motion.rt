@@ -1,0 +1,341 @@
+//! Transforms as SVG elements take them (CSS Transforms 1 §13 and 2 §5): `translate`, `rotate`,
+//! `scale` and the functions of `transform`, in order, as steps `boxes` makes a matrix of once it
+//! knows the box their percentages are of. Turns about the x and y axes and perspective are
+//! left out, and a 3D matrix keeps its part in the plane. (An HTML box's transform is kept as a
+//! translation, a scaling and a turn: `flow`, `turn`.)
+
+use css::calc;
+use css::syntax::Tok;
+use crate::values::{Basis, MICRO, Spec, Unit, absolute, calc_px, components, has_math, ident, length_in, number, to_px};
+use crate::turn::angle;
+
+const LIMIT: i64 = 1 << 40;
+
+/// A length-percentage: 1/65536 pixels, and millionths of a percent.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Span {
+    pub px: i64,
+    pub pct: i64,
+}
+
+const ZERO: Span = Span { px: 0, pct: 0 };
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Step {
+    Move(Span, Span),
+    /// Factors across and down, in millionths.
+    Scale(i64, i64),
+    /// Clockwise, in millidegrees.
+    Turn(i64),
+    /// The angles of `skew()`, in millidegrees.
+    Skew(i64, i64),
+    /// `matrix()`: its first four numbers in millionths, its translation in 1/65536 pixels.
+    Matrix([i64; 6]),
+}
+
+/// An element's transform: the `translate`, `rotate` and `scale` properties, which apply first,
+/// and `transform`'s functions, if CSS sets it (an empty list for `none`).
+#[derive(Clone, Drop)]
+pub struct Motion {
+    pub first: Vec<Step>,
+    pub list: Option<Vec<Step>>,
+}
+
+/// The most functions kept of one `transform`.
+const MAX_STEPS: usize = 64;
+
+/// Millionths as 1/65536ths.
+fn fixed(micro: i64) -> i64 {
+    // 65536 / 10^6 is 1024 / 15625.
+    (micro.max(-(1 << 50)).min(1 << 50).saturating_mul(1024) / 15625).max(-LIMIT).min(LIMIT)
+}
+
+/// Length-percentage `v` with its units resolved by `b`; a bare number is pixels if `bare`.
+pub fn length(v: &[Tok], b: &Basis, bare: bool) -> Option<Span> {
+    let made;
+    let v = if has_math(v) {
+        made = absolute(v, b);
+        made.as_slice()
+    } else {
+        v
+    };
+    span(length_in(v, bare)?, b)
+}
+
+/// Length or percentage `s` resolved by `b`.
+pub fn span(s: Spec, b: &Basis) -> Option<Span> {
+    match s {
+        Spec::Length(x, Unit::Px) => Some(Span { px: fixed(x), pct: 0 }),
+        Spec::Length(x, u) => Some(Span { px: to_px(x, u, b).saturating_mul(1024).max(-LIMIT).min(LIMIT), pct: 0 }),
+        Spec::Percent(p) => Some(Span { px: 0, pct: p }),
+        Spec::Calc(c, _) => Some(Span { px: calc_px(c, b).saturating_mul(1024).max(-LIMIT).min(LIMIT), pct: c.v[calc::PCT] }),
+        _ => None,
+    }
+}
+
+/// Number `v` (perhaps a `calc()`), or a percentage as one, in millionths.
+fn plain(v: &[Tok]) -> Option<i64> {
+    let x = match v {
+        [Tok::Number(n)] => number(n.as_slice())?,
+        [Tok::Percentage(n)] => number(n.as_slice())? / 100,
+        _ => {
+            let c = calc::whole(v)?;
+            if c.length {
+                return None;
+            }
+            c.num
+        }
+    };
+    Some(x.max(-(1 << 40)).min(1 << 40))
+}
+
+fn degrees(v: &[Tok]) -> Option<i64> {
+    match v {
+        [t] => angle(t),
+        _ => None,
+    }
+}
+
+/// `v` without white space around it.
+fn bare(v: &[Tok]) -> &[Tok] {
+    let mut from = v.len();
+    let mut to = v.len();
+    for k in 0..v.len() {
+        if !matches!(v.get(k), Some(Tok::Whitespace)) {
+            from = from.min(k);
+            to = k.saturating_add(1);
+        }
+    }
+    v.get(from..to).unwrap_or(&[])
+}
+
+/// The step function `name` with arguments `a` makes: `Some(None)` for one that does nothing in
+/// the plane, `None` for one that isn't valid.
+fn step(name: &[u8], a: &[&[Tok]], b: &Basis) -> Option<Option<Step>> {
+    let n = a.len();
+    let at = |k: usize| -> &[Tok] { a.get(k).copied().unwrap_or(&[]) };
+    let len = |k: usize| length(at(k), b, false);
+    let num = |k: usize| plain(at(k));
+    let made = match name {
+        b"translate" if n == 1 => Step::Move(len(0)?, ZERO),
+        b"translate" if n == 2 => Step::Move(len(0)?, len(1)?),
+        b"translatex" if n == 1 => Step::Move(len(0)?, ZERO),
+        b"translatey" if n == 1 => Step::Move(ZERO, len(0)?),
+        b"translatez" if n == 1 => {
+            len(0)?;
+            return Some(None);
+        }
+        b"translate3d" if n == 3 => {
+            len(2)?;
+            Step::Move(len(0)?, len(1)?)
+        }
+        b"scale" if n == 1 => Step::Scale(num(0)?, num(0)?),
+        b"scale" if n == 2 => Step::Scale(num(0)?, num(1)?),
+        b"scalex" if n == 1 => Step::Scale(num(0)?, MICRO),
+        b"scaley" if n == 1 => Step::Scale(MICRO, num(0)?),
+        b"scalez" if n == 1 => {
+            num(0)?;
+            return Some(None);
+        }
+        b"scale3d" if n == 3 => {
+            num(2)?;
+            Step::Scale(num(0)?, num(1)?)
+        }
+        b"rotate" | b"rotatez" if n == 1 => Step::Turn(degrees(at(0))?),
+        b"rotatex" | b"rotatey" if n == 1 => {
+            degrees(at(0))?;
+            return Some(None);
+        }
+        b"rotate3d" if n == 4 => {
+            let (x, y, z, t) = (num(0)?, num(1)?, num(2)?, degrees(at(3))?);
+            if x != 0 || y != 0 || z == 0 {
+                return Some(None);
+            }
+            Step::Turn(if z < 0 { 0i64.saturating_sub(t) } else { t })
+        }
+        b"skew" if n == 1 => Step::Skew(degrees(at(0))?, 0),
+        b"skew" if n == 2 => Step::Skew(degrees(at(0))?, degrees(at(1))?),
+        b"skewx" if n == 1 => Step::Skew(degrees(at(0))?, 0),
+        b"skewy" if n == 1 => Step::Skew(0, degrees(at(0))?),
+        b"matrix" if n == 6 => Step::Matrix([num(0)?, num(1)?, num(2)?, num(3)?, fixed(num(4)?), fixed(num(5)?)]),
+        b"matrix3d" if n == 16 => {
+            for k in 0..16 {
+                num(k)?;
+            }
+            Step::Matrix([num(0)?, num(1)?, num(4)?, num(5)?, fixed(num(12)?), fixed(num(13)?)])
+        }
+        b"perspective" if n == 1 => return Some(None),
+        _ => return None,
+    };
+    Some(Some(made))
+}
+
+/// `transform` value `v`'s functions; `None` if it isn't valid.
+pub fn functions(v: &[Tok], b: &Basis) -> Option<Vec<Step>> {
+    let mut out: Vec<Step> = Vec::new();
+    if let Some(w) = ident(v) {
+        return if w.as_slice() == b"none" { Some(out) } else { None };
+    }
+    let mut depth: usize = 0;
+    let mut name: Vec<u8> = Vec::new();
+    let mut args: Vec<&[Tok]> = Vec::new();
+    let mut from: usize = 0;
+    let mut any = false;
+    for (k, t) in v.iter().enumerate() {
+        match t {
+            Tok::Whitespace => {}
+            Tok::Function(f) => {
+                if depth == 0 {
+                    name = f.to_ascii_lowercase();
+                    args = Vec::new();
+                    from = k.saturating_add(1);
+                }
+                depth = depth.saturating_add(1);
+            }
+            Tok::OpenParen if depth > 0 => depth = depth.saturating_add(1),
+            Tok::Comma if depth == 1 => {
+                args.push(bare(v.get(from..k).unwrap_or(&[])));
+                from = k.saturating_add(1);
+            }
+            Tok::CloseParen if depth > 0 => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    args.push(bare(v.get(from..k).unwrap_or(&[])));
+                    any = true;
+                    if let Some(s) = step(name.as_slice(), args.as_slice(), b)? {
+                        if out.len() < MAX_STEPS {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+            _ if depth > 0 => {}
+            _ => return None,
+        }
+    }
+    if any && depth == 0 { Some(out) } else { None }
+}
+
+/// The `translate` property's translation: `None` if it isn't valid.
+pub fn translation(v: &[Tok], b: &Basis) -> Option<Step> {
+    if let Some(w) = ident(v) {
+        return if w.as_slice() == b"none" { Some(Step::Move(ZERO, ZERO)) } else { None };
+    }
+    let c = components(v);
+    let one = |k: usize| match c.get(k) {
+        Some(x) => length(x.as_slice(), b, false),
+        None => Some(ZERO),
+    };
+    if c.len() == 0 || c.len() > 3 {
+        return None;
+    }
+    Some(Step::Move(one(0)?, one(1)?))
+}
+
+/// An outer `<svg>`'s `transform` attribute as `transform` takes it: SVG's numbers are pixels and
+/// degrees, and its commas may be left out (SVG 2 §8.5). Nothing if any of it is wrong. The
+/// center `rotate()` may name is passed over.
+pub fn from_attribute(v: &[Tok]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut name: Vec<u8> = Vec::new();
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    let mut inside = false;
+    // Whether a comma was last.
+    let mut comma = false;
+    for t in v {
+        match t {
+            Tok::Whitespace => continue,
+            Tok::Function(f) if !inside => {
+                name = f.clone();
+                args = Vec::new();
+                inside = true;
+            }
+            Tok::Number(n) if inside => args.push(n.clone()),
+            Tok::Comma if !comma && (!inside || args.len() > 0) => {
+                comma = true;
+                continue;
+            }
+            Tok::CloseParen if inside && !comma => {
+                inside = false;
+                let n = args.len();
+                let (kept, unit): (usize, &[u8]) = match name.as_slice() {
+                    b"translate" if n == 1 || n == 2 => (2, b"px"),
+                    b"scale" if n == 1 || n == 2 => (2, b""),
+                    b"rotate" if n == 1 || n == 3 => (1, b"deg"),
+                    b"skewX" | b"skewY" if n == 1 => (1, b"deg"),
+                    b"matrix" if n == 6 => (6, b""),
+                    _ => return Vec::new(),
+                };
+                args.truncate(kept);
+                call(&mut out, name.as_slice(), args.as_slice(), unit);
+            }
+            _ => return Vec::new(),
+        }
+        comma = false;
+    }
+    if inside || comma { Vec::new() } else { out }
+}
+
+/// Appends function `name` of the numbers `args` in `unit`.
+fn call(out: &mut Vec<Tok>, name: &[u8], args: &[Vec<u8>], unit: &[u8]) {
+    if out.len() > 0 {
+        out.push(Tok::Whitespace);
+    }
+    out.push(Tok::Function(name.to_vec()));
+    let mut first = true;
+    for a in args {
+        if !first {
+            out.push(Tok::Comma);
+        }
+        first = false;
+        out.push(if unit.len() == 0 { Tok::Number(a.clone()) } else { Tok::Dimension(a.clone(), unit.to_vec()) });
+    }
+    out.push(Tok::CloseParen);
+}
+
+/// `transform-box`: the box percentages and `transform-origin` are of (SVG's: `border-box` is
+/// its `stroke-box` and `content-box` its `fill-box`).
+pub const VIEW_BOX: u8 = 0;
+pub const FILL_BOX: u8 = 1;
+pub const STROKE_BOX: u8 = 2;
+
+pub fn reference(w: &[u8]) -> Option<u8> {
+    match w {
+        b"view-box" => Some(VIEW_BOX),
+        b"fill-box" | b"content-box" => Some(FILL_BOX),
+        b"stroke-box" | b"border-box" => Some(STROKE_BOX),
+        _ => None,
+    }
+}
+
+/// SVG's geometry properties other than `width` and `height` (SVG 2 §8), numbered from 0.
+pub const X: usize = 0;
+pub const Y: usize = 1;
+pub const CX: usize = 2;
+pub const CY: usize = 3;
+pub const R: usize = 4;
+pub const RX: usize = 5;
+pub const RY: usize = 6;
+pub const GEOMETRY: usize = 7;
+
+pub fn geometry(name: &[u8]) -> Option<usize> {
+    match name {
+        b"x" => Some(X),
+        b"y" => Some(Y),
+        b"cx" => Some(CX),
+        b"cy" => Some(CY),
+        b"r" => Some(R),
+        b"rx" => Some(RX),
+        b"ry" => Some(RY),
+        _ => None,
+    }
+}
+
+/// What the page's CSS sets a geometry property to: element, property and value (none for
+/// `auto`).
+#[derive(Clone, Copy, Drop)]
+pub struct Shaped {
+    pub node: usize,
+    pub property: usize,
+    pub value: Option<Span>,
+}

@@ -1,0 +1,382 @@
+//! Where the elements inside an `<svg>` are (`getBoundingClientRect`): each one's box in its own
+//! coordinates (a shape's fill, an image's area, a text's cells, a group's children's boxes
+//! together), its corners mapped to the page. And the elements' transforms (CSS Transforms 1),
+//! whose reference box can be the element's own.
+//!
+//! What a `<use>` draws is walked as if inside it, and counts in its box but has none of its own.
+//! A `<foreignObject>` has its area; the HTML in it isn't laid out.
+
+use crate::{Doc, Span, style_of, visual_of};
+use crate::svg::{IDENTITY, Matrix, ONE, bounds, dif, flatten, lim, map, mapped, mul, name_of, screen_scale, shape_in, sin_cos, sum, tangent, then, view_of, viewport};
+use crate::svg_len::{geometry, or_zero, resolved};
+use css::cascade::Display;
+use visual::motion::{FILL_BOX, STROKE_BOX, Step};
+
+pub type Rect = (i64, i64, i64, i64);
+
+/// The most elements one `<svg>` is measured for.
+const MAX_ELEMENTS: usize = 4096;
+/// No place in the walk.
+const NONE: usize = usize::MAX;
+
+/// An element of the walk, after the one it is in.
+#[derive(Clone, Copy, Drop)]
+pub struct Place {
+    pub node: usize,
+    /// Its place among them, or `usize::MAX` for a child of the `<svg>`.
+    pub parent: usize,
+    /// Whether it is drawn for a `<use>`, and so has no box itself.
+    inner: bool,
+    /// Whether its box is its children's (else they don't count in it, as a `<tspan>`).
+    group: bool,
+    /// The map from what is in it to the space it is transformed in: a nested `<svg>`'s or a
+    /// `<use>`'s.
+    fit: Matrix,
+    /// The viewport's size it is in.
+    view: (i64, i64),
+    /// Its box in its own coordinates, and whether it is counted in its group's.
+    pub own: Rect,
+    counts: bool,
+}
+
+/// The transform of element `n`, in a viewport `view` wide and high, whose own box is `own`: the
+/// page's CSS's `transform` or its attribute, after `translate`, `rotate` and `scale`, about its
+/// `transform-origin`.
+pub fn matrix(d: &Doc, n: usize, view: (i64, i64), own: Rect) -> Matrix {
+    let v = visual_of(d, n);
+    let motion = match v.motion {
+        0 => None,
+        k => d.grids.motions.get((k as usize).saturating_sub(1)),
+    };
+    let given = d.dom.attribute(n, b"transform");
+    if motion.is_none() && given.is_none() {
+        return IDENTITY;
+    }
+    // The box percentages are of. (The viewport's is at the origin, whatever its `viewBox`
+    // starts at, as in Chromium.)
+    let (x, y, w, h) = if v.transform_box == FILL_BOX || v.transform_box == STROKE_BOX {
+        let out = if v.transform_box == STROKE_BOX { stroke(d, n, view) / 2 } else { 0 };
+        (dif(own.0, out), dif(own.1, out), sum(dif(own.2, own.0), out.saturating_mul(2)), sum(dif(own.3, own.1), out.saturating_mul(2)))
+    } else {
+        (0, 0, view.0, view.1)
+    };
+    let mut m = IDENTITY;
+    let mut set = false;
+    if let Some(k) = motion {
+        for &s in k.first.as_slice() {
+            m = then(m, step(s, w, h));
+        }
+        if let Some(list) = &k.list {
+            set = true;
+            for &s in list.as_slice() {
+                m = then(m, step(s, w, h));
+            }
+        }
+    }
+    if let (false, Some(t)) = (set, given) {
+        m = then(m, crate::svg::transform(t));
+    }
+    // (With no styles, as in a file without any, the origin is SVG's initial one.)
+    if n >= d.visuals.len() {
+        return m;
+    }
+    let at = |l: visual::Len, size: i64| match l {
+        visual::Len::Px(p) => lim(p.saturating_mul(1024)),
+        visual::Len::Pct(p, more) => resolved(visual::motion::Span { px: more.saturating_mul(1024), pct: p }, size),
+        _ => 0,
+    };
+    let (ox, oy) = (sum(x, at(v.origin[0], w)), sum(y, at(v.origin[1], h)));
+    if ox == 0 && oy == 0 {
+        return m;
+    }
+    then(Matrix { e: ox, f: oy, ..IDENTITY }, then(m, Matrix { e: ox.saturating_neg(), f: oy.saturating_neg(), ..IDENTITY }))
+}
+
+/// Whether element `n`'s transform depends on its own box.
+fn boxed(d: &Doc, n: usize) -> bool {
+    visual_of(d, n).transform_box != visual::motion::VIEW_BOX && (visual_of(d, n).motion != 0 || d.dom.attribute(n, b"transform").is_some())
+}
+
+/// The width of element `n`'s own stroke, 0 for none (an inherited one isn't looked for).
+fn stroke(d: &Doc, n: usize, view: (i64, i64)) -> i64 {
+    let paint = visual_of(d, n).paint;
+    let none = match d.dom.attribute(n, b"stroke") {
+        Some(v) => v == b"none",
+        None => true,
+    };
+    if paint[1] == visual::NO_PAINT || (paint[1] == visual::NOT_SET && none) {
+        return 0;
+    }
+    if paint[2] != visual::NOT_SET {
+        return paint[2].max(0).min(1 << 40);
+    }
+    match d.dom.attribute(n, b"stroke-width") {
+        Some(v) => crate::svg_len::value(d, n, v, crate::svg_len::diagonal(view)).unwrap_or(ONE).max(0),
+        None => ONE,
+    }
+}
+
+/// Millionths as fixed point.
+fn unit(micro: i64) -> i64 {
+    lim(micro.max(-(1 << 46)).min(1 << 46).saturating_mul(1024) / 15625)
+}
+
+/// One transform function, its percentages of a box `w` wide and `h` high.
+fn step(s: Step, w: i64, h: i64) -> Matrix {
+    match s {
+        Step::Move(x, y) => Matrix { e: resolved(x, w), f: resolved(y, h), ..IDENTITY },
+        Step::Scale(x, y) => Matrix { a: unit(x), d: unit(y), ..IDENTITY },
+        Step::Turn(a) => {
+            let (sn, cs) = sin_cos(a.max(-(1 << 40)).min(1 << 40).saturating_mul(ONE) / 1000);
+            Matrix { a: cs, b: sn, c: sn.saturating_neg(), d: cs, e: 0, f: 0 }
+        }
+        Step::Skew(x, y) => {
+            let t = |a: i64| tangent(a.max(-(1 << 40)).min(1 << 40).saturating_mul(ONE) / 1000);
+            Matrix { a: ONE, b: t(y), c: t(x), d: ONE, e: 0, f: 0 }
+        }
+        Step::Matrix(m) => Matrix { a: unit(m[0]), b: unit(m[1]), c: unit(m[2]), d: unit(m[3]), e: lim(m[4]), f: lim(m[5]) },
+    }
+}
+
+/// Whether child `n` of a `<switch>` may be the one it shows: its `systemLanguage` is English
+/// and it needs no extensions.
+fn shown(d: &Doc, n: usize) -> bool {
+    let speaks = match d.dom.attribute(n, b"systemLanguage") {
+        Some(v) => v.len() >= 2 && v[..2].eq_ignore_ascii_case(b"en"),
+        None => true,
+    };
+    let plain = match d.dom.attribute(n, b"requiredExtensions") {
+        Some(v) => v.len() == 0,
+        None => true,
+    };
+    speaks && plain
+}
+
+/// `v` last first, as a stack takes what is to come off it in order.
+pub fn backwards(v: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = v.to_vec();
+    out.reverse();
+    out
+}
+
+/// The children of `n` that are drawn: a `<switch>`'s first that may be shown, else all.
+pub fn children(d: &Doc, n: usize, name: &[u8]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for &c in d.dom.children(n) {
+        if name != b"switch" {
+            out.push(c);
+        } else if d.dom.element(c).is_some() && shown(d, c) {
+            out.push(c);
+            break;
+        }
+    }
+    out
+}
+
+/// The box of shape `n` in its own coordinates, and whether it counts in a group's (one with
+/// nothing to draw has a place, or none and is at the origin, but doesn't count).
+fn shape_box(d: &Doc, n: usize, name: &[u8], view: (i64, i64)) -> (Rect, bool) {
+    if let Some(segs) = shape_in(d, n, name, view) {
+        if let Some(r) = bounds(flatten(segs.as_slice(), IDENTITY).as_slice()) {
+            // (Few lines show in the box of a big curve.)
+            if dif(r.2, r.0).max(dif(r.3, r.1)) > 1000 * ONE {
+                return (bounds(crate::svg::flatten_by(segs.as_slice(), IDENTITY, crate::svg::MAX_STEPS).as_slice()).unwrap_or(r), true);
+            }
+            return (r, true);
+        }
+    }
+    let (x, y, w, h) = if name == b"rect" {
+        (or_zero(d, n, b"x", view.0), or_zero(d, n, b"y", view.1), or_zero(d, n, b"width", view.0).max(0), or_zero(d, n, b"height", view.1).max(0))
+    } else if name == b"circle" || name == b"ellipse" {
+        let (rx, ry) = crate::svg::radii(d, n, name, view);
+        let (cx, cy) = (or_zero(d, n, b"cx", view.0), or_zero(d, n, b"cy", view.1));
+        (dif(cx, rx), dif(cy, ry), sum(rx, rx), sum(ry, ry))
+    } else {
+        (0, 0, 0, 0)
+    };
+    ((x, y, sum(x, w), sum(y, h)), false)
+}
+
+/// The elements of `<svg>` `root` that have boxes, laid out in content box `area` (1/64 pixels),
+/// each after the one it is in, with their boxes in their own coordinates.
+pub fn places(d: &Doc, root: usize, area: Rect) -> Vec<Place> {
+    let mut out: Vec<Place> = Vec::new();
+    // Each element to visit, the one it is in, whether a `<use>` draws it, the viewport's size,
+    // and the map to the page but for origins (for the size of text on the screen).
+    let mut stack: Vec<(usize, usize, bool, (i64, i64), Matrix)> = Vec::new();
+    let top = viewport(d, root, area);
+    let view = view_of(d, root, area);
+    for &c in backwards(d.dom.children(root)).as_slice() {
+        stack.push((c, NONE, false, view, top));
+    }
+    for _ in 0..MAX_ELEMENTS {
+        let Some((n, parent, inner, view, over)) = stack.pop() else {
+            break
+        };
+        let Some(name) = name_of(d, n) else {
+            continue
+        };
+        if style_of(d, n).display == Display::None {
+            continue;
+        }
+        let name = name.as_slice();
+        let me = out.len();
+        let zero = (0, 0, 0, 0);
+        let mut p = Place { node: n, parent, inner, group: false, fit: IDENTITY, view, own: zero, counts: false };
+        let over = then(over, matrix(d, n, view, zero));
+        let in_text = match out.get(parent) {
+            Some(q) => matches!(name_of(d, q.node), Some(t) if crate::svg::texts(t.as_slice()) || t.as_slice() == b"a") && !q.group,
+            None => false,
+        };
+        if crate::svg::texts(name) || (name == b"a" && in_text) {
+            if let Some(r) = crate::svg_text::cell(d, n, screen_scale(over), view) {
+                p.own = r;
+                p.counts = true;
+            }
+            for &c in backwards(d.dom.children(n)).as_slice() {
+                stack.push((c, me, inner, view, over));
+            }
+        } else if name == b"g" || name == b"a" || name == b"switch" || name == b"svg" {
+            p.group = true;
+            let mut within = view;
+            if name == b"svg" {
+                let (fit, size, _) = crate::svg_nested::nested(d, n, view);
+                p.fit = fit;
+                within = size;
+            }
+            let over = then(over, p.fit);
+            for &c in backwards(children(d, n, name).as_slice()).as_slice() {
+                stack.push((c, me, inner, within, over));
+            }
+        } else if name == b"use" {
+            p.group = true;
+            p.fit = Matrix { e: or_zero(d, n, b"x", view.0), f: or_zero(d, n, b"y", view.1), ..IDENTITY };
+            // Not inside what another `<use>` draws, so a `<use>` never draws itself.
+            if !inner {
+                if let Some((t, fit, within, _)) = crate::svg::used(d, n, view) {
+                    p.fit = then(p.fit, fit);
+                    let over = then(over, p.fit);
+                    if crate::svg::is_symbol(d, t) {
+                        for &c in backwards(d.dom.children(t)).as_slice() {
+                            stack.push((c, me, true, within, over));
+                        }
+                    } else {
+                        stack.push((t, me, true, within, over));
+                    }
+                }
+            }
+        } else if name == b"image" {
+            let (x, y, w, h) = crate::svg_image::area(d, n, view);
+            p.own = (x, y, sum(x, w), sum(y, h));
+            p.counts = w > 0 && h > 0;
+        } else if name == b"foreignObject" {
+            let (x, y) = (or_zero(d, n, b"x", view.0), or_zero(d, n, b"y", view.1));
+            p.own = (x, y, sum(x, or_zero(d, n, b"width", view.0).max(0)), sum(y, or_zero(d, n, b"height", view.1).max(0)));
+            p.counts = true;
+        } else if crate::svg::is_shape(name) {
+            (p.own, p.counts) = shape_box(d, n, name, view);
+        } else {
+            continue;
+        }
+        out.push(p);
+    }
+    // The groups' boxes, their children's together: an element comes after the one it is in.
+    for k in 0..out.len() {
+        let i = out.len().saturating_sub(k.saturating_add(1));
+        let Some(p) = out.get(i).copied() else {
+            continue
+        };
+        if !p.counts {
+            continue;
+        }
+        let r = mapped(within(d, &p), p.own);
+        if let Some(q) = out.get_mut(p.parent) {
+            if q.group {
+                q.own = if q.counts { (q.own.0.min(r.0), q.own.1.min(r.1), q.own.2.max(r.2), q.own.3.max(r.3)) } else { r };
+                q.counts = true;
+            }
+        }
+    }
+    out
+}
+
+/// The map from place `p`'s own coordinates to those of the element it is in.
+fn within(d: &Doc, p: &Place) -> Matrix {
+    then(matrix(d, p.node, p.view, reference(d, p)), p.fit)
+}
+
+/// Place `p`'s box as its own transform sees it: a nested `<svg>`'s is moved and scaled first, but
+/// a `<use>`'s isn't moved by its `x` and `y`, as in Chromium.
+fn reference(d: &Doc, p: &Place) -> Rect {
+    let (l, t, r, b) = mapped(p.fit, p.own);
+    match name_of(d, p.node) {
+        Some(n) if n.as_slice() == b"use" => {
+            let (x, y) = (or_zero(d, p.node, b"x", p.view.0), or_zero(d, p.node, b"y", p.view.1));
+            (dif(l, x), dif(t, y), dif(r, x), dif(b, y))
+        }
+        _ => (l, t, r, b),
+    }
+}
+
+/// The own boxes of the elements of `<svg>` `root`, by node: only when a transform needs them.
+pub fn own_boxes(d: &Doc, root: usize, area: Rect) -> Vec<(usize, Rect)> {
+    let mut out: Vec<(usize, Rect)> = Vec::new();
+    let mut needed = false;
+    if d.grids.motions.len() > 0 || d.visuals.len() > 0 {
+        let mut stack: Vec<usize> = [root].to_vec();
+        for _ in 0..MAX_ELEMENTS {
+            let Some(n) = stack.pop() else {
+                break
+            };
+            if boxed(d, n) {
+                needed = true;
+                break;
+            }
+            stack.extend_from_slice(d.dom.children(n));
+        }
+    }
+    if needed {
+        for p in places(d, root, area).as_slice() {
+            out.push((p.node, reference(d, p)));
+        }
+    }
+    out
+}
+
+/// Element `n`'s own box among `own_boxes`'.
+pub fn own_of(boxes: &[(usize, Rect)], n: usize) -> Rect {
+    for &(m, r) in boxes {
+        if m == n {
+            return r;
+        }
+    }
+    (0, 0, 0, 0)
+}
+
+/// The boxes of the elements in `<svg>` `root`, laid out in `area` and drawn by `outer` (the
+/// turns and mirrorings of the boxes it is in, in 1/65536 pixels), in 1/64 pixels.
+pub fn boxes(d: &Doc, root: usize, area: Rect, outer: Matrix) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    let top = then(outer, viewport(d, root, area));
+    let all = places(d, root, area);
+    let mut maps: Vec<Matrix> = Vec::new();
+    for p in all.as_slice() {
+        let m = then(maps.get(p.parent).copied().unwrap_or(top), within(d, p));
+        maps.push(m);
+        if p.inner {
+            continue;
+        }
+        let (l, t, r, b) = mapped(m, p.own);
+        // To the nearest 1/64: a map's products are cut down.
+        let near = |v: i64| v.saturating_add(512).div_euclid(1024);
+        let (x, y) = (near(l), near(t));
+        out.push(Span { node: p.node, x, y, w: near(r).saturating_sub(x), h: near(b).saturating_sub(y), first: true, last: true });
+    }
+    out
+}
+
+/// The map that turns the page by `turn` millidegrees about `(x, y)` (1/64 pixels).
+pub fn turned(turn: i64, x: i64, y: i64) -> Matrix {
+    let (x, y) = (lim(x.saturating_mul(1024)), lim(y.saturating_mul(1024)));
+    then(Matrix { e: x, f: y, ..IDENTITY }, then(step(Step::Turn(turn), 0, 0), Matrix { e: x.saturating_neg(), f: y.saturating_neg(), ..IDENTITY }))
+}

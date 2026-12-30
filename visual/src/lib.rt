@@ -25,7 +25,9 @@ pub mod grid;
 pub mod grid_template;
 pub mod logical;
 pub mod mix;
+pub mod motion;
 pub mod origin;
+pub mod picture_src;
 pub mod place;
 pub mod outline;
 pub mod textline;
@@ -205,6 +207,13 @@ pub struct Visual {
     /// How far it is turned about its origin, clockwise, in millidegrees from 0 to 360,000
     /// (`turn`): drawn so, laid out unturned.
     pub turn: i64,
+    /// The transform's functions, for an SVG element: 1 more than their number in
+    /// `Grids::motions`, 0 for none set; and `transform-box` (`motion::VIEW_BOX` and the like).
+    pub motion: u32,
+    pub transform_box: u8,
+    /// The image an element's `content` replaces it with: 1 more than its URL's number in
+    /// `Grids::urls`, 0 for none.
+    pub content: u32,
     /// `cursor`: the pointer's shape over it, one of `CURSOR_*` (`auto`, the initial value,
     /// leaves it to what is under the pointer).
     pub cursor: u8,
@@ -321,7 +330,17 @@ const OWN_SCALE_X: usize = 138;
 const OWN_SCALE_Y: usize = 139;
 /// `grid-auto-flow`: `Key(1)` for `column`, plus 2 for `dense`.
 const GRID_FLOW: usize = 140;
-pub const PROPS: usize = 141;
+/// `transform`'s functions and `translate`'s value, whole, for SVG elements (`motion`), and
+/// `transform-box`.
+const TRANSFORM_LIST: usize = 141;
+const TRANSLATE_LIST: usize = 142;
+const TRANSFORM_BOX: usize = 143;
+/// `content`, when it is an image.
+const CONTENT: usize = 144;
+pub const PROPS: usize = 145;
+/// SVG's geometry properties (`motion::geometry`) come after them: so few elements have one that
+/// they are kept in a list of their own.
+const SHAPED: usize = PROPS;
 
 pub const INDENT_HANGING: u8 = 1;
 pub const INDENT_EACH_LINE: u8 = 2;
@@ -366,7 +385,11 @@ pub fn families_apart() -> bool
         && SCROLLBAR_GUTTER < OWN_SCALE_X
         && OWN_SCALE_X < OWN_SCALE_Y
         && OWN_SCALE_Y < GRID_FLOW
-        && GRID_FLOW < PROPS
+        && GRID_FLOW < TRANSFORM_LIST
+        && TRANSFORM_LIST < TRANSLATE_LIST
+        && TRANSLATE_LIST < TRANSFORM_BOX
+        && TRANSFORM_BOX < CONTENT
+        && CONTENT < PROPS
 }
 
 
@@ -418,6 +441,9 @@ pub fn initial() -> Visual {
         line_clamp: 0,
         origin: [Len::Pct(50_000_000, 0), Len::Pct(50_000_000, 0)],
         turn: 0,
+        motion: 0,
+        transform_box: motion::VIEW_BOX,
+        content: 0,
         cursor: CURSOR_AUTO,
         web: 0,
         align_content: None,
@@ -499,6 +525,12 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         Some(x) => x.as_slice(),
         None => b"",
     };
+    if p >= SHAPED {
+        return if w == b"auto" { Some(Spec::Auto) } else { length_in(v, quirks) };
+    }
+    if p == TRANSFORM_BOX {
+        return Some(Spec::Key(motion::reference(w)?));
+    }
     if p == BORDER_COLLAPSE {
         return match w {
             b"separate" => Some(Spec::Key(0)),
@@ -962,9 +994,12 @@ fn index(name: &[u8]) -> Option<usize> {
         b"-webkit-box-orient" | b"box-orient" => BOX_ORIENT,
         b"transform-origin" | b"-webkit-transform-origin" => ORIGIN_X,
         b"rotate" => TURN,
+        b"transform-box" => TRANSFORM_BOX,
+        b"content" => CONTENT,
         b"cursor" => CURSOR,
         b"align-content" => ALIGN_CONTENT,
         b"vertical-align" => VERTICAL_ALIGN,
+        _ if motion::geometry(name).is_some() => SHAPED.saturating_add(motion::geometry(name).unwrap_or(0)),
         _ => {
             return match flow::index(name) {
                 Some(p) => Some(FLOW.saturating_add(p)),
@@ -1031,6 +1066,10 @@ fn longhands_one(name: &[u8]) -> Vec<usize> {
         b"place-items" => [FLOW + flow::ALIGN_ITEMS].to_vec(),
         b"place-self" => [FLOW + flow::ALIGN_SELF].to_vec(),
         b"scale" => [OWN_SCALE_X, OWN_SCALE_Y].to_vec(),
+        b"transform" | b"-webkit-transform" => {
+            [FLOW + flow::TRANSLATE_X, FLOW + flow::TRANSLATE_Y, FLOW + flow::SCALE_X, FLOW + flow::SCALE_Y, ROTATE, TRANSFORM_LIST].to_vec()
+        }
+        b"translate" => [FLOW + flow::TRANSLATE_X, FLOW + flow::TRANSLATE_Y, TRANSLATE_LIST].to_vec(),
         _ if textline::longhands(name).is_some() => {
             let mut out: Vec<usize> = Vec::new();
             for &p in textline::longhands(name).unwrap_or(Vec::new()).as_slice() {
@@ -1138,6 +1177,16 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
     if name == b"transform" || name == b"-webkit-transform" {
         // Its turn here; its translation and scaling with the flow properties.
         out.push((ROTATE, Spec::Number(turn::of_transform(v))));
+        if motion::functions(v, &values::nominal()).is_some() {
+            out.push((TRANSFORM_LIST, backdrop::keep(v.to_vec(), table)));
+        }
+    }
+    if name == b"content" {
+        let kept = content_image(v);
+        out.push((CONTENT, if kept.len() > 0 { backdrop::keep(kept, table) } else { Spec::Initial }));
+    }
+    if name == b"translate" && motion::translation(v, &values::nominal()).is_some() {
+        out.push((TRANSLATE_LIST, backdrop::keep(v.to_vec(), table)));
     }
     if name == b"transform-origin" || name == b"-webkit-transform-origin" {
         if let Some((x, y)) = origin::parse(v, quirks) {
@@ -1280,7 +1329,101 @@ struct Cascade {
     matched: Vec<Vec<(usize, usize)>>,
     /// Per element, whether its `direction` is `rtl`: its inline sides are swapped.
     rtl: Vec<bool>,
+    /// The geometry properties declared: element, property (`motion::geometry`) and value.
+    shaped: Vec<(usize, usize, Win)>,
 }
+
+/// The image that `content` value `v` is, its alternative text left out; empty when it isn't one.
+fn content_image(v: &[Tok]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    for t in v {
+        // `url(x)` is one token; `url("x")` a function's three.
+        match (out.len(), t) {
+            (_, Tok::Whitespace) => {}
+            (1, Tok::Delim(b'/')) | (3, Tok::Delim(b'/')) => break,
+            (0, Tok::Url(_)) => out.push(t.clone()),
+            (0, Tok::Function(f)) if f.eq_ignore_ascii_case(b"url") => out.push(t.clone()),
+            (1, Tok::Str(_)) if matches!(out.get(0), Some(Tok::Function(_))) => out.push(t.clone()),
+            (2, Tok::CloseParen) => out.push(t.clone()),
+            _ => return Vec::new(),
+        }
+    }
+    if matches!(out.len(), 1 | 3) { out } else { Vec::new() }
+}
+
+impl Cascade {
+    /// The tokens element `e`'s property `p` was given, if it keeps some.
+    fn kept(&self, e: usize, p: usize) -> Option<&[Tok]> {
+        match self.get(e, p) {
+            Spec::Grid(k) => match self.table.get(k as usize) {
+                Some(grid::Raw::Tokens(v)) => Some(v.as_slice()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Element `e`'s transform's functions put in `out`: 1 more than their number there, 0 for
+    /// none set.
+    fn motion_of(&self, e: usize, b: &Basis, out: &mut Grids) -> u32 {
+        let mut first: Vec<motion::Step> = Vec::new();
+        if let Some(v) = self.kept(e, TRANSLATE_LIST) {
+            if let Some(s) = motion::translation(v, b) {
+                first.push(s);
+            }
+        }
+        if let Spec::Number(a) = self.get(e, TURN) {
+            first.push(motion::Step::Turn(a));
+        }
+        if let (Spec::Number(x), Spec::Number(y)) = (self.get(e, OWN_SCALE_X), self.get(e, OWN_SCALE_Y)) {
+            first.push(motion::Step::Scale(x, y));
+        }
+        let list = match self.kept(e, TRANSFORM_LIST) {
+            Some(v) => motion::functions(v, b),
+            None => None,
+        };
+        if (first.len() == 0 && list.is_none()) || out.motions.len() >= MAX_MOTIONS {
+            return 0;
+        }
+        out.motions.push(motion::Motion { first, list });
+        out.motions.len().min(MAX_MOTIONS) as u32
+    }
+
+    /// Puts the geometry properties declared for element `e` in `out`, each the winner's.
+    fn shaped_as(&self, e: usize, b: &Basis, out: &mut Grids) {
+        if self.shaped.len() == 0 {
+            return;
+        }
+        let mut best: [Option<Win>; motion::GEOMETRY] = [None; motion::GEOMETRY];
+        for (n, p, w) in self.shaped.as_slice() {
+            if *n == e {
+                if let Some(slot) = best.get_mut(*p) {
+                    if !matches!(*slot, Some(x) if x.rank > w.rank) {
+                        *slot = Some(*w);
+                    }
+                }
+            }
+        }
+        for property in 0..motion::GEOMETRY {
+            let Some(w) = best[property] else {
+                continue
+            };
+            let value = match w.spec {
+                Spec::Auto => None,
+                s => match motion::span(s, b) {
+                    Some(v) => Some(v),
+                    None => continue,
+                },
+            };
+            out.shaped.push(motion::Shaped { node: e, property, value });
+        }
+    }
+}
+
+/// The most transforms kept.
+const MAX_MOTIONS: usize = 1 << 16;
+/// The most geometry declarations kept.
+const MAX_SHAPED: usize = 4096;
 
 /// A longhand on the left or right and its value, as the other side's (`float` and `clear`
 /// keep theirs but swap `inline-start` and `inline-end`, which come as the left and the right):
@@ -1322,6 +1465,9 @@ impl Cascade {
     }
 
     fn offer(&mut self, e: usize, p: usize, w: Win) {
+        if p >= SHAPED && self.shaped.len() < MAX_SHAPED {
+            self.shaped.push((e, p.saturating_sub(SHAPED), w));
+        }
         if p >= PROPS || e > 1 << 30 {
             return;
         }
@@ -1359,10 +1505,13 @@ impl Cascade {
 /// a math function that mixes relative units with others (`max(1em, 10px)`), sets its
 /// longhands to `Spec::Pending`: each element settles it.
 /// The presentation attributes the cascade here takes from SVG elements.
-const PRESENTATION: [&[u8]; 5] = [b"font-size", b"font-family", b"letter-spacing", b"word-spacing", b"text-anchor"];
+const PRESENTATION: [&[u8]; 7] = [b"font-size", b"font-family", b"letter-spacing", b"word-spacing", b"text-anchor", b"visibility", b"transform-origin"];
 
 /// Offers SVG element `e`'s presentation attributes as author declarations below every rule.
 fn presentation(dom: &Dom, e: usize, quirks: bool, c: &mut Cascade) {
+    if hints::outer_svg(dom, e) {
+        outer(dom, e, c);
+    }
     let css = css::cascade::presentation(dom, e, &PRESENTATION);
     if css.len() == 0 {
         return;
@@ -1370,6 +1519,36 @@ fn presentation(dom: &Dom, e: usize, quirks: bool, c: &mut Cascade) {
     let (sets, _) = settings(style_attribute(css.as_slice()).as_slice(), quirks, c);
     for &(p, s, _, sided) in sets.as_slice() {
         c.offer_sided(e, p, Win { rank: rank(false, false, 0), spec: s }, sided);
+    }
+}
+
+/// Offers outer `<svg>` `e`'s `width`, `height` and `transform` attributes, which take what the
+/// properties do and SVG's bare numbers.
+fn outer(dom: &Dom, e: usize, c: &mut Cascade) {
+    let mut decls: Vec<Decl> = Vec::new();
+    for name in [b"width".as_slice(), b"height", b"transform"] {
+        let Some(v) = dom.attribute(e, name) else {
+            continue
+        };
+        let t = tokenize(v.trim_ascii());
+        let value = if name == b"transform" {
+            motion::from_attribute(t.as_slice())
+        } else if has_var(t.as_slice()) || motion::length(t.as_slice(), &values::nominal(), true).is_some() {
+            t
+        } else {
+            // One that isn't a length is the initial 100%, as in Chromium.
+            [Tok::Percentage(b"100".to_vec())].to_vec()
+        };
+        if value.len() > 0 {
+            decls.push(Decl { name: name.to_vec(), value, important: false });
+        }
+    }
+    if decls.len() == 0 {
+        return;
+    }
+    let (sets, _) = settings(decls.as_slice(), true, c);
+    for &(p, s, _, _) in sets.as_slice() {
+        c.offer(e, p, Win { rank: rank(false, false, 0), spec: s });
     }
 }
 
@@ -1526,9 +1705,12 @@ fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: 
         for sel in selectors.as_slice() {
             let marked = select(dom, t, sel);
             for &e in t.order.as_slice() {
+                // Few elements match: the rest is asked of those only.
+                if e >= marked.len() || !marked[e] {
+                    continue;
+                }
                 let held = rule.queries.len() == 0 || container::holds(dom, sizes, rule.queries.as_slice(), e);
-                let reaches = ua || outside || !css::cascade::in_shadow(dom, e);
-                if e < marked.len() && marked[e] && held && reaches {
+                if held && (ua || outside || !css::cascade::in_shadow(dom, e)) {
                     for &(p, s, important, sided) in sets.as_slice() {
                         c.offer_sided(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s }, sided);
                     }
@@ -1595,7 +1777,8 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         (medium.saturating_mul(keyword.max(0).min(1 << 30)) / MICRO).min(MAX_FONT)
     };
     let (cqw, cqh) = container_size(parent, vw, vh);
-    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh };
+    let (ch, ex) = values::ch_ex(parent.font_size, parent.family);
+    let pb = Basis { em: parent.font_size, rem: root_size, vw, vh, ch, ex, cqw, cqh };
     let size = spec(FONT_SIZE);
     match source(size, FONT_SIZE) {
         From::Parent => {
@@ -1687,12 +1870,14 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     };
     // Kept only where it agrees with `font_size`, which the other properties use.
     v.fine = if fine.max(0) / 1024 == v.font_size { fine.max(0) } else { v.font_size.saturating_mul(1024) };
+    let (ch, ex) = values::ch_ex(v.font_size, v.family);
     let b = Basis {
         em: v.font_size,
         rem: root_size,
         vw,
         vh,
-        ch: v.font_size.saturating_mul(if v.family == Family::Mono { 602 } else { 636 }) / 1000,
+        ch,
+        ex,
         cqw,
         cqh,
     };
@@ -2042,6 +2227,19 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         flow_len(flow::TRANSLATE_X, Len::Px(0), parent.flow.translate[0]),
         flow_len(flow::TRANSLATE_Y, Len::Px(0), parent.flow.translate[1]),
     ];
+    if let Spec::Grid(_) = spec(CONTENT) {
+        v.content = match backdrop::url_number(spec(CONTENT), c.table.as_slice(), &mut out.urls) {
+            Some(k) => k.saturating_add(1),
+            None => 0,
+        };
+    }
+    v.motion = c.motion_of(e, &b, out);
+    v.transform_box = match spec(TRANSFORM_BOX) {
+        Spec::Key(k) => k,
+        Spec::Inherit => parent.transform_box,
+        _ => motion::VIEW_BOX,
+    };
+    c.shaped_as(e, &b, out);
     // The `scale` property scales on top of `transform`'s scaling.
     let own_scale = |p: usize| -> i64 {
         match spec(p) {
@@ -2144,7 +2342,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), customs: Vec::new(), matched: Vec::new(), rtl: directions(styles) };
+    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), customs: Vec::new(), matched: Vec::new(), rtl: directions(styles), shaped: Vec::new() };
     let mut grids = grid::no_grids();
     // Which elements are tables (`display: table` or `inline-table`, whatever their tag).
     let tables = table_boxes(styles);
@@ -2166,7 +2364,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
     let screen = Screen { width: vw, height: vh };
     apply_sheet(dom, &t, ua::UA, true, false, screen, &[], &mut c);
     for &e in t.order.as_slice() {
-        for &(p, s) in hints::hints(dom, e).as_slice() {
+        for &(p, s) in hints::hints(dom, e, screen).as_slice() {
             c.offer(e, p, Win { rank: rank(false, false, 0), spec: s });
         }
         presentation(dom, e, quirks, &mut c);
@@ -2217,7 +2415,8 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                     // `font-size` by the parent's font size; then the rest, by the element's
                     // own once it is known if a math function needs it.
                     let (cqw, cqh) = container_size(&parent, vw64, vh64);
-                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch: parent.font_size.saturating_mul(636) / 1000, cqw, cqh };
+                    let (ch, ex) = values::ch_ex(parent.font_size, parent.family);
+                    let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch, ex, cqw, cqh };
                     c.settle(e, vars, quirks, &pb, true);
                     let base = e.min(1 << 30).saturating_mul(PROPS);
                     let mut kept: Vec<Option<Win>> = Vec::new();
@@ -2231,9 +2430,9 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                                 *slot = *w;
                             }
                         }
-                        let ch = own.font_size.saturating_mul(if own.family == Family::Mono { 602 } else { 636 }) / 1000;
+                        let (ch, ex) = values::ch_ex(own.font_size, own.family);
                         let rem = if first { own.font_size } else { root_size };
-                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch, cqw, cqh };
+                        let ob = Basis { em: own.font_size, rem, vw: vw64, vh: vh64, ch, ex, cqw, cqh };
                         c.settle(e, vars, quirks, &ob, false);
                     }
                 }
@@ -2244,6 +2443,10 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
         }
         let v = if dom.element(e).is_some() {
             let mut v = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
+            // (A pseudo-element's image is in it, beside its text: not shown.)
+            if matches!(dom.element(e), Some(x) if x.name.starts_with(b"::")) {
+                v.content = 0;
+            }
             // Collapsed borders: a table and its cells each own half of the borders they share,
             // and the table has no spacing. (Each takes half its own border: the collapsed
             // border where neighbours' widths are equal, as they usually are.)

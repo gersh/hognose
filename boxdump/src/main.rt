@@ -195,7 +195,7 @@ fn run(input: &[u8]) -> Vec<u8> {
     let mut images: Vec<(Vec<u8>, image::Image, bool, bool)> = Vec::new();
     let mut page: Vec<u8> = Vec::new();
     let mut query: Vec<u8> = Vec::new();
-    let mut budget: usize = 64;
+    let mut budget: usize = 1024;
     while budget > 0 && at < input.len() {
         budget -= 1;
         let (header, next) = line_at(input, at);
@@ -246,8 +246,15 @@ fn run(input: &[u8]) -> Vec<u8> {
     let mut n: usize = 0;
     while n < total {
         // An image's picture, or a video's poster.
+        let mut density: i64 = 1_000_000;
         let named = if dom.is_html(n, Tag::Img) {
-            boxes::picture_src::chosen(&dom, n, Some(css::media::Screen { width, height }))
+            match visual::picture_src::chosen(&dom, n, Some(css::media::Screen { width, height })) {
+                Some(c) => {
+                    density = c.density;
+                    Some(c.url)
+                }
+                None => None,
+            }
         } else if visual::hints::image(&dom, n) {
             dom.attribute(n, b"src")
         } else if dom.is_html(n, Tag::Video) {
@@ -258,14 +265,14 @@ fn run(input: &[u8]) -> Vec<u8> {
         if let Some(data) = named.and_then(boxes::data_url::bytes) {
             // A data: URL holds its image.
             if let Some((img, sized, loose)) = decoded(data.as_slice()) {
-                pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized, loose });
+                pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized, loose, density });
                 bitmaps.push(Bitmap { node: n, width: img.width, height: img.height, rgba: img.rgba });
             }
         } else {
             if let Some(src) = named {
                 for (s, img, sized, loose) in images.as_slice() {
                     if s.as_slice() == src {
-                        pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized: *sized, loose: *loose });
+                        pictures.push(Picture { node: n, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized: *sized, loose: *loose, density });
                         bitmaps.push(Bitmap { node: n, width: img.width, height: img.height, rgba: img.rgba.clone() });
                         break;
                     }
@@ -278,32 +285,42 @@ fn run(input: &[u8]) -> Vec<u8> {
     let (visuals, grids) = visual::compute_grids(&dom, root, sheets.as_slice(), width, height, styles.as_slice());
     let mut visuals = visuals;
     boxes::broken::inline_alt(&dom, pictures.as_slice(), styles.as_slice(), &mut visuals);
-    // With containers, their sizes from a first layout, for the `cq` units in them.
-    let (visuals, grids) = if visual::has_containers(visuals.as_slice()) {
-        let d = Doc {
-            dom: &dom,
-            styles: styles.as_slice(),
-            visuals: visuals.as_slice(),
-            grids: &grids,
-            fonts: fonts.as_slice(),
-            faces: faces.as_slice(),
-            pictures: pictures.as_slice(),
-            controls: &[],
-            focus: usize::MAX,
-            width,
-            height,
+    let mut grids = grids;
+    // With containers, their sizes from a first layout, for the `cq` units in them; again while
+    // those change the sizes of containers inside others.
+    let mut known: Vec<visual::container::Container> = Vec::new();
+    // The last layout, if it is of the styles as they end up.
+    let mut settled: Option<Layout> = None;
+    let passes = boxes::container_passes(&dom, visuals.as_slice());
+    for pass in 0..passes {
+        let _ = pass;
+        let (sizes, laid) = {
+            let d = Doc {
+                dom: &dom,
+                styles: styles.as_slice(),
+                visuals: visuals.as_slice(),
+                grids: &grids,
+                fonts: fonts.as_slice(),
+                faces: faces.as_slice(),
+                pictures: pictures.as_slice(),
+                controls: &[],
+                focus: usize::MAX,
+                width,
+                height,
+            };
+            let l = layout(&d, root);
+            (boxes::container_sizes(&d, &l), l)
         };
-        let sizes = boxes::container_sizes(&d, &layout(&d, root));
-        if sizes.len() > 0 {
-            let (mut v, g) = visual::compute_sized(&dom, root, sheets.as_slice(), width, height, sizes.as_slice(), styles.as_slice());
-            boxes::broken::inline_alt(&dom, pictures.as_slice(), styles.as_slice(), &mut v);
-            (v, g)
-        } else {
-            (visuals, grids)
+        if sizes.len() == 0 || sizes == known {
+            settled = Some(laid);
+            break;
         }
-    } else {
-        (visuals, grids)
-    };
+        let (mut v, g) = visual::compute_sized(&dom, root, sheets.as_slice(), width, height, sizes.as_slice(), styles.as_slice());
+        boxes::broken::inline_alt(&dom, pictures.as_slice(), styles.as_slice(), &mut v);
+        visuals = v;
+        grids = g;
+        known = sizes;
+    }
     // Background images, by their URL's number.
     let mut u: usize = 0;
     while u < grids.urls.len() {
@@ -311,7 +328,7 @@ fn run(input: &[u8]) -> Vec<u8> {
         if let Some(data) = boxes::data_url::bytes(grids.urls[u].as_slice()) {
             let key = boxes::backdrop::KEY.saturating_add(u);
             if let Some((img, sized, loose)) = decoded(data.as_slice()) {
-                pictures.push(Picture { node: key, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized, loose });
+                pictures.push(Picture { node: key, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized, loose, density: 1_000_000 });
                 bitmaps.push(Bitmap { node: key, width: img.width, height: img.height, rgba: img.rgba });
             }
             u += 1;
@@ -322,7 +339,7 @@ fn run(input: &[u8]) -> Vec<u8> {
             let (s, img, sized, loose) = &images[j];
             if s.as_slice() == grids.urls[u].as_slice() {
                 let key = boxes::backdrop::KEY.saturating_add(u);
-                pictures.push(Picture { node: key, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized: *sized, loose: *loose });
+                pictures.push(Picture { node: key, width: img.width.min(1_048_576) as i64, height: img.height.min(1_048_576) as i64, sized: *sized, loose: *loose, density: 1_000_000 });
                 bitmaps.push(Bitmap { node: key, width: img.width, height: img.height, rgba: img.rgba.clone() });
                 break;
             }
@@ -330,6 +347,7 @@ fn run(input: &[u8]) -> Vec<u8> {
         }
         u += 1;
     }
+    let placed = boxes::content_image::place(&dom, styles.as_slice(), &mut visuals, &mut pictures, &mut bitmaps);
     let d = Doc {
         dom: &dom,
         styles: styles.as_slice(),
@@ -343,7 +361,10 @@ fn run(input: &[u8]) -> Vec<u8> {
         width,
         height,
     };
-    let l = layout(&d, root);
+    let l = match settled {
+        Some(l) if !placed => l,
+        _ => layout(&d, root),
+    };
     if mode == b"paint" {
         let scroll = number(args.as_slice(), 3);
         let mut left = boxes::frame::MAX_FRAMES;
@@ -430,7 +451,7 @@ fn run(input: &[u8]) -> Vec<u8> {
 #[total]
 fn page_number(dom: &Dom, numbers: &[i64], n: usize) -> i64 {
     let mut m = n;
-    let mut budget: usize = 64;
+    let mut budget: usize = 1024;
     while budget > 0 {
         budget -= 1;
         if m < numbers.len() && numbers[m] >= 0 {

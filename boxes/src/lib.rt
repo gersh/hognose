@@ -77,7 +77,6 @@ pub mod spread;
 pub mod backdrop;
 pub mod balance;
 pub mod data_url;
-pub mod picture_src;
 pub mod svg;
 pub mod svg_arc;
 pub mod svg_clip;
@@ -88,9 +87,12 @@ pub mod svg_grad;
 pub mod svg_image;
 pub mod svg_len;
 pub mod svg_mask;
+pub mod svg_near;
 pub mod svg_nested;
 pub mod svg_paint;
 pub mod svg_pattern;
+pub mod content_image;
+pub mod svg_box;
 pub mod svg_text;
 pub mod svg_textpath;
 pub mod through;
@@ -350,6 +352,8 @@ pub struct Picture {
     pub sized: bool,
     /// Whether it has no proportions: an SVG file without a viewBox, or both its sides.
     pub loose: bool,
+    /// Its pixels to a CSS pixel, in millionths (`srcset`).
+    pub density: i64,
 }
 
 /// A laid-out document.
@@ -561,7 +565,8 @@ pub fn container_sizes(d: &Doc, l: &Layout) -> Vec<visual::container::Container>
         if let Some(slot) = sizes.get_mut(b.node) {
             *slot = visual::container::Container {
                 w: b.content_width().max(0),
-                h: block::sub(b.h, b.vertical_extra()).max(0),
+                // Only a `size` container's height counts, so another's is no change in it.
+                h: if v.flow.container == 2 { block::sub(b.h, b.vertical_extra()).max(0) } else { 0 },
                 name: v.flow.container_name,
                 kind: v.flow.container,
             };
@@ -569,6 +574,33 @@ pub fn container_sizes(d: &Doc, l: &Layout) -> Vec<visual::container::Container>
     }
     sizes
 }
+
+/// How many layouts settle the containers of a page styled with `visuals`: none without any, and
+/// one more for each container around another, whose size can be of the outer one's.
+pub fn container_passes(dom: &html::Dom, visuals: &[visual::Visual]) -> usize {
+    let mut most: usize = 0;
+    for n in 0..visuals.len() {
+        if !matches!(visuals.get(n), Some(v) if v.flow.container > 0) {
+            continue;
+        }
+        let mut deep: usize = 1;
+        let mut p = dom.parent(n);
+        for _ in 0..512 {
+            let Some(q) = p else {
+                break
+            };
+            if matches!(visuals.get(q), Some(v) if v.flow.container > 0) {
+                deep = deep.saturating_add(1);
+            }
+            p = dom.parent(q);
+        }
+        most = most.max(deep);
+    }
+    most.min(MAX_PASSES)
+}
+
+/// The most layouts done for containers' sizes.
+const MAX_PASSES: usize = 6;
 
 /// The width of a scrollbar's gutter, in pixels.
 pub const GUTTER: i64 = 15;
@@ -600,29 +632,19 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
         height = height.max(boxes[0].h).max(overflow_bottom(d, &boxes));
     }
     let canvas = paint::canvas_color(d, root);
-    let mut shapes: Vec<Span> = Vec::new();
     let mirrors = turned::mirrors(d, boxes.as_slice());
+    let turns = turned::turns(d, boxes.as_slice());
+    let mut shapes: Vec<Span> = Vec::new();
     for i in 0..boxes.len() {
         let Some(b) = boxes.get(i) else {
             continue
         };
         if b.kind == Kind::Image && replaced::is_svg(d, b.node) {
             let area = (block::add(b.x, b.content_left()), block::add(b.y, b.content_top()), b.content_width(), block::sub(b.h, b.vertical_extra()).max(0));
-            // In a mirrored box, the shapes are mirrored within the drawing's area.
-            let (mx, my) = mirrors.get(i).copied().unwrap_or((false, false));
-            let (ax, ay, aw, ah) = area;
-            for s in svg::boxes(d, b.node, area).as_slice() {
-                let mut t = s.clone();
-                if mx {
-                    t.x = block::sub(block::add(ax, block::sub(aw, block::sub(s.x, ax))), s.w);
-                }
-                if my {
-                    t.y = block::sub(block::add(ay, block::sub(ah, block::sub(s.y, ay))), s.h);
-                }
-                shapes.push(t);
-            }
+            let flip = mirrors.get(i).copied().unwrap_or((false, false));
+            let outer = turned::outer(boxes.as_slice(), turns.as_slice(), i, area, flip);
+            shapes.append(&mut svg_box::boxes(d, b.node, area, outer));
         }
     }
-    let turns = turned::turns(d, boxes.as_slice());
     Layout { boxes, ifcs, spans, width, height, canvas, shapes, turns, scales, mirrors }
 }
