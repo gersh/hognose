@@ -1,0 +1,208 @@
+//! Controls drawn as a bar or a swatch, as Chromium's own theme draws them: `<progress>`,
+//! `<meter>`, `<input type=range>` and `<input type=color>`.
+
+use crate::block::{add, clamp, sub};
+use crate::control::{PX, input_type, state};
+use crate::paint::Item;
+use crate::{Box, Doc, Kind, visual_of};
+use html::Tag;
+use raster::Shape;
+
+const BLUE: u32 = 0xff00_75ff;
+const TRACK: u32 = 0xffef_efef;
+const OFF_TRACK: u32 = 0xfffa_fafa;
+const OFF: u32 = 0xffcb_cbcb;
+/// The line round a track: #767676 at half and at three tenths strength.
+const LINE: u32 = 0x8076_7676;
+const FAINT: u32 = 0x4d76_7676;
+/// A range's track is this high, and its thumb this wide.
+const THIN: i64 = 8 * PX;
+const THUMB: i64 = 16 * PX;
+/// A whole, for fractions of a bar.
+const ONE: i64 = 1 << 16;
+/// `css::calc::number` counts in millionths.
+const UNIT: i64 = 1_000_000;
+
+fn is(d: &Doc, n: usize, name: &[u8]) -> bool {
+    match d.dom.element(n) {
+        Some(e) => e.ns == html::Ns::Html && e.name.as_slice() == name,
+        None => false,
+    }
+}
+
+/// Whether element `n` is a `<progress>` or `<meter>`, whose content isn't shown.
+pub fn bar(d: &Doc, n: usize) -> bool {
+    is(d, n, b"progress") || is(d, n, b"meter")
+}
+
+/// The color of control `n`'s chosen parts: its `accent-color`, or gray when it is disabled.
+pub fn accent(d: &Doc, n: usize) -> u32 {
+    if d.dom.attribute(n, b"disabled").is_some() {
+        return OFF;
+    }
+    let own = visual_of(d, n).accent;
+    if own >> 24 == 0 { BLUE } else { own }
+}
+
+fn number(d: &Doc, n: usize, name: &[u8]) -> Option<i64> {
+    limited(d.dom.attribute(n, name)?)
+}
+
+fn limited(s: &[u8]) -> Option<i64> {
+    Some(css::calc::number(s)?.max(-(1 << 40)).min(1 << 40))
+}
+
+/// How far `v` is from `lo` to `hi`, as a fraction of `ONE`.
+fn fraction(v: i64, lo: i64, hi: i64) -> i64 {
+    let whole = hi.saturating_sub(lo);
+    if whole <= 0 {
+        return 0;
+    }
+    let part = v.saturating_sub(lo).max(0).min(whole);
+    (part.saturating_mul(ONE) / whole).max(0).min(ONE)
+}
+
+/// A `<meter>`'s fraction and color (HTML §4.10.14: green in the best of its three regions,
+/// yellow in the next, red in the one after).
+fn meter(d: &Doc, n: usize) -> (i64, u32) {
+    let min = number(d, n, b"min").unwrap_or(0);
+    let max = number(d, n, b"max").unwrap_or(UNIT).max(min);
+    let value = number(d, n, b"value").unwrap_or(0).max(min).min(max);
+    let low = number(d, n, b"low").unwrap_or(min).max(min).min(max);
+    let high = number(d, n, b"high").unwrap_or(max).max(low).min(max);
+    let best = number(d, n, b"optimum").unwrap_or(min.saturating_add(max) / 2).max(min).min(max);
+    let wanted: i64 = if best < low { 0 } else if best > high { 2 } else { 1 };
+    // A value on a region's edge is in the better of the two.
+    let at: i64 = if value < low || (value == low && wanted == 0) {
+        0
+    } else if value > high || (value == high && wanted == 2) {
+        2
+    } else {
+        1
+    };
+    let away = if at > wanted { at - wanted } else { wanted - at };
+    let color = if away == 0 { 0xff10_7c10 } else if away == 1 { 0xffff_b900 } else { 0xffd8_3b01 };
+    (fraction(value, min, max), color)
+}
+
+fn near(v: i64) -> i64 {
+    add(v, 32).div_euclid(64).saturating_mul(64)
+}
+
+/// `v`, a length of the theme's, in a box with `zoom` (millionths): at least a pixel.
+fn zoomed(v: i64, zoom: i64) -> i64 {
+    near(v.saturating_mul(zoom.max(0).min(1 << 30)) / UNIT).max(PX)
+}
+
+/// A bar with round ends from `(x, y)`, `w` by `h`: filled with `color` from one end over
+/// `part` of its width (from the right if `rtl`), the rest `rest`, and a line round it.
+fn pill(out: &mut Vec<Item>, (x, y, w, h): (i64, i64, i64, i64), part: i64, rtl: bool, colors: (u32, u32, u32), line_width: i64, over: bool) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = h.min(w) / 2;
+    let shape = Shape { x, y, w, h, radii: [r; 8] };
+    let (on, rest, line) = colors;
+    out.push(Item::Round { shape, inner: None, argb: rest });
+    let inside = Shape {
+        x: add(x, line_width),
+        y: add(y, line_width),
+        w: sub(w, line_width.saturating_mul(2)).max(0),
+        h: sub(h, line_width.saturating_mul(2)).max(0),
+        radii: [sub(r, line_width).max(0); 8],
+    };
+    let part = part.max(0).min(w);
+    if part > 0 {
+        let from = if rtl { sub(add(x, w), part) } else { x };
+        out.push(Item::Clip { x: from, y, w: part, h });
+        out.push(Item::Round { shape: if over { shape } else { inside }, inner: None, argb: on });
+        out.push(Item::Unclip);
+    }
+    out.push(Item::Round { shape, inner: Some(inside), argb: line });
+}
+
+/// Draws box `b` if it is one of these controls; whether it is.
+pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) -> bool {
+    let n = b.node;
+    if b.kind == Kind::Anonymous {
+        return false;
+    }
+    let meters = is(d, n, b"meter");
+    let kind = if d.dom.is_html(n, Tag::Input) { input_type(d, n) } else { Vec::new() };
+    let (range, swatch) = (kind.as_slice() == b"range", kind.as_slice() == b"color");
+    if !meters && !range && !swatch && !is(d, n, b"progress") {
+        return false;
+    }
+    let v = visual_of(d, n);
+    let x = near(add(b.x, b.content_left()));
+    let y = near(add(b.y, b.content_top()));
+    let w = near(b.content_width());
+    let h = sub(b.h, b.vertical_extra()).max(0);
+    let one = zoomed(PX, v.zoom);
+    let rtl = crate::style_of(d, n).rtl;
+    if swatch {
+        color(d, n, (x, y, w, h), one, out);
+        return true;
+    }
+    if range {
+        if v.flow.bare {
+            return true;
+        }
+        let min = number(d, n, b"min").unwrap_or(0);
+        let max = number(d, n, b"max").unwrap_or(100 * UNIT).max(min);
+        let (text, _) = state(d, n);
+        let value = limited(text.as_slice()).unwrap_or(min.saturating_add(max) / 2);
+        let on = accent(d, n);
+        let off = d.dom.attribute(n, b"disabled").is_some();
+        let (thumb, thin) = (zoomed(THUMB, v.zoom), zoomed(THIN, v.zoom));
+        let room = sub(w, thumb).max(0);
+        let at = clamp(room.saturating_mul(fraction(value, min, max)) / ONE);
+        let left = near(add(x, if rtl { sub(room, at) } else { at }));
+        let track = (add(x, one), near(add(y, sub(h, thin) / 2)), sub(w, one.saturating_mul(2)), thin);
+        let middle = sub(add(left, thumb / 2), track.0);
+        let part = if rtl { sub(track.2, middle) } else { middle };
+        let colors = if off { (on, OFF_TRACK, FAINT) } else { (on, TRACK, LINE) };
+        pill(out, track, part, rtl, colors, one, true);
+        let top = near(add(y, sub(h, thumb) / 2));
+        out.push(Item::Round { shape: Shape { x: left, y: top, w: thumb, h: thumb, radii: [thumb / 2; 8] }, inner: None, argb: on });
+        return true;
+    }
+    let (part, on) = if meters {
+        meter(d, n)
+    } else {
+        let max = number(d, n, b"max").filter(|m| *m > 0).unwrap_or(UNIT);
+        (fraction(number(d, n, b"value").unwrap_or(0), 0, max), accent(d, n))
+    };
+    // With a look of its own, a progress bar is plain rectangles (Chromium's sheet for
+    // `::-webkit-progress-bar` and `-value`).
+    if v.flow.bare || v.background >> 24 != 0 || v.decor.gradient.is_some() || b.border != [0; 4] {
+        if !meters {
+            let done = clamp(w.saturating_mul(part) / ONE);
+            out.push(Item::Fill { x, y, w, h, argb: 0xff80_8080 });
+            out.push(Item::Fill { x: if rtl { sub(add(x, w), done) } else { x }, y, w: done, h, argb: 0xff00_8000 });
+        }
+        return true;
+    }
+    let thin = h / 2;
+    let area = (x, add(y, sub(h, thin) / 2), w, thin);
+    if meters {
+        let inside = sub(w, one.saturating_mul(2)).max(0);
+        let done = clamp(inside.saturating_mul(part) / ONE);
+        pill(out, area, if done > 0 { near(add(done, one)) } else { 0 }, rtl, (on, TRACK, FAINT), one, false);
+    } else {
+        pill(out, area, near(clamp(w.saturating_mul(part) / ONE)), rtl, (on, TRACK, LINE), one, true);
+    }
+    true
+}
+
+/// An `<input type=color>`'s button and swatch, `area` its content box.
+fn color(d: &Doc, n: usize, (x, y, w, h): (i64, i64, i64, i64), one: i64, out: &mut Vec<Item>) {
+    let (text, _) = state(d, n);
+    let argb = match text.as_slice() {
+        [b'#', hex @ ..] if hex.len() == 6 || hex.len() == 3 => visual::values::hex_color(hex).unwrap_or(0xff00_0000),
+        _ => 0xff00_0000,
+    };
+    let area = Shape { x: add(x, one.saturating_mul(2)), y: add(y, one.saturating_mul(4)), w: sub(w, one.saturating_mul(4)).max(0), h: sub(h, one.saturating_mul(8)).max(0), radii: [0; 8] };
+    out.push(Item::Fill { x: area.x, y: area.y, w: area.w, h: area.h, argb: 0xff77_7777 });
+    out.push(Item::Fill { x: add(area.x, one), y: add(area.y, one), w: sub(area.w, one.saturating_mul(2)).max(0), h: sub(area.h, one.saturating_mul(2)).max(0), argb });
+}

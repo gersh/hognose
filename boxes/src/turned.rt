@@ -1,232 +1,339 @@
-//! Where turned boxes are drawn (`rotate`): a box's rectangle as `getBoundingClientRect` gives
-//! it, the bounding box of its corners turned by its own turn and those of the boxes around it,
-//! innermost first. Layout itself is unturned.
+//! Where transformed boxes are drawn (CSS Transforms 1 and 2). Layout is without transforms;
+//! then each box is moved and scaled by what its transform and those around it come to, and what
+//! is left over (a turn, a skew, a mirroring, perspective) is a map from there to the page,
+//! which a box shares with those in it. A group with a map of its own is drawn unmapped, then
+//! mapped (`raster::warp`); its unmapped middle is put where the mapped one goes, so it is
+//! drawn on the canvas.
 
+use css::math::{nearest, over, plus, times};
+use raster::warp::Warp;
+use crate::matrix::{Matrix, STILL, of_part, seen_from};
 use crate::{Box, Doc, Kind, Layout, block::{add, resolve, sub}, visual_of};
 
 const PX: i64 = 64;
 
-/// A turned box: its number, its turn (millidegrees, clockwise) and the point it turns about
-/// (1/64 px).
+/// A map from a group of boxes to the page.
 #[derive(Clone, Copy, Drop)]
-pub struct Turned {
+pub struct Map {
+    /// The outermost box it is of.
     pub index: usize,
-    pub turn: i64,
-    pub x: i64,
-    pub y: i64,
+    pub to: Warp,
+    /// What undoes it, unless it leaves nothing to see.
+    pub back: Option<Warp>,
+    /// The part of it on top of the map around the box, and what undoes that: none if nothing
+    /// of the group is seen (it is seen edge on, or from behind).
+    pub own: Option<(Warp, Warp)>,
 }
 
-/// The turned boxes, by number.
-pub fn turns(d: &Doc, boxes: &[Box]) -> Vec<Turned> {
-    let mut out: Vec<Turned> = Vec::new();
-    for (i, b) in boxes.iter().enumerate() {
-        if b.kind == Kind::Root || b.kind == Kind::Anonymous {
-            continue;
-        }
-        let v = visual_of(d, b.node);
-        if v.turn != 0 {
-            let at = |l: visual::Len, size: i64| -> i64 { resolve(l, size).unwrap_or(size / 2) };
-            out.push(Turned { index: i, turn: v.turn, x: add(b.x, at(v.origin[0], b.w)), y: add(b.y, at(v.origin[1], b.h)) });
-        }
+/// The boxes' maps: each box's, by number (one more than its place in `all`, 0 for none; empty
+/// when there are none).
+#[derive(Clone, Drop)]
+pub struct Maps {
+    pub of: Vec<u32>,
+    pub all: Vec<Map>,
+}
+
+pub fn none() -> Maps {
+    Maps { of: Vec::new(), all: Vec::new() }
+}
+
+impl Maps {
+    /// The number of box `i`'s map.
+    pub fn number(&self, i: usize) -> usize {
+        self.of.get(i).copied().unwrap_or(0) as usize
     }
-    out
-}
 
-/// Box `j`'s turn, if it is turned.
-fn turn_at(l: &Layout, j: usize) -> Option<Turned> {
-    for t in l.turns.as_slice() {
-        if t.index == j {
-            return Some(*t);
-        }
+    fn get(&self, number: usize) -> Option<&Map> {
+        self.all.get(number.wrapping_sub(1))
     }
-    None
-}
 
-/// Point `p` turned by `t`, whose sin and cos are `s` and `c`.
-fn spin(p: (i64, i64), t: &Turned, s: i64, c: i64) -> (i64, i64) {
-    let (ex, ey) = (sub(p.0, t.x), sub(p.1, t.y));
-    let x = ex.saturating_mul(c).saturating_sub(ey.saturating_mul(s)) / raster::turn::ONE;
-    let y = ex.saturating_mul(s).saturating_add(ey.saturating_mul(c)) / raster::turn::ONE;
-    (add(t.x, x), add(t.y, y))
-}
-
-/// The rectangle `r` (x, y, w, h in 1/64 px) of box `i` or something in it, as drawn: turned by
-/// box `i`'s turn and its ancestors'.
-pub fn rect(l: &Layout, i: usize, r: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
-    if l.turns.is_empty() {
-        return r;
+    /// The map box `i` begins, if it does.
+    pub fn begun(&self, i: usize) -> Option<&Map> {
+        self.get(self.number(i)).filter(|m| m.index == i)
     }
-    let (mut a, mut b, mut c, mut e) = ((r.0, r.1), (add(r.0, r.2), r.1), (r.0, add(r.1, r.3)), (add(r.0, r.2), add(r.1, r.3)));
-    let mut j = i;
-    let mut budget = l.boxes.len();
-    while budget > 0 {
-        budget -= 1;
-        if let Some(t) = turn_at(l, j) {
-            let (sn, cs) = raster::turn::sin_cos(t.turn);
-            a = spin(a, &t, sn, cs);
-            b = spin(b, &t, sn, cs);
-            c = spin(c, &t, sn, cs);
-            e = spin(e, &t, sn, cs);
-        }
-        let Some(bx) = l.boxes.get(j) else {
-            break
+
+    /// The rectangle `r` (x, y, w, h in 1/64 px) of box `i`, or of something in it, as
+    /// `getBoundingClientRect` gives it: the bounds of its mapped corners.
+    pub fn rect(&self, i: usize, r: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
+        let Some(m) = self.get(self.number(i)) else {
+            return r
         };
-        if bx.parent >= j {
-            break;
+        let mut found: Option<(f64, f64, f64, f64)> = None;
+        for (x, y) in [(r.0, r.1), (add(r.0, r.2), r.1), (r.0, add(r.1, r.3)), (add(r.0, r.2), add(r.1, r.3))] {
+            if let Some((px, py)) = m.to.apply(f64::rounded_from(x), f64::rounded_from(y)) {
+                found = Some(match found {
+                    Some(f) => (f.0.min(px), f.1.min(py), f.2.max(px), f.3.max(py)),
+                    None => (px, py, px, py),
+                });
+            }
         }
-        j = bx.parent;
+        match found {
+            Some(f) => {
+                let (x, y) = (place(f.0), place(f.1));
+                (x, y, sub(place(f.2), x), sub(place(f.3), y))
+            }
+            None => r,
+        }
     }
-    let x0 = a.0.min(b.0).min(c.0).min(e.0);
-    let y0 = a.1.min(b.1).min(c.1).min(e.1);
-    let x1 = a.0.max(b.0).max(c.0).max(e.0);
-    let y1 = a.1.max(b.1).max(c.1).max(e.1);
-    (x0, y0, sub(x1, x0), sub(y1, y0))
 }
 
-/// Point `p` turned back by `t` (the inverse of `spin`).
-fn unspin(p: (i64, i64), t: &Turned) -> (i64, i64) {
-    let (s, c) = raster::turn::sin_cos(t.turn);
-    let (ex, ey) = (sub(p.0, t.x), sub(p.1, t.y));
-    let x = ex.saturating_mul(c).saturating_add(ey.saturating_mul(s)) / raster::turn::ONE;
-    let y = ey.saturating_mul(c).saturating_sub(ex.saturating_mul(s)) / raster::turn::ONE;
-    (add(t.x, x), add(t.y, y))
+fn place(x: f64) -> i64 {
+    crate::block::clamp(nearest(x))
 }
 
-/// Where a point on the page is in each box's own unturned frame, for hit testing.
+/// Where a box is from where layout put it: `x` goes to `x * sx + tx`.
+#[derive(Clone, Copy, Drop)]
+struct Axis {
+    sx: f64,
+    sy: f64,
+    tx: f64,
+    ty: f64,
+}
+
+impl Axis {
+    fn warp(&self) -> Warp {
+        Warp { m: [self.sx, 0.0, self.tx, 0.0, self.sy, self.ty, 0.0, 0.0, 1.0] }
+    }
+
+    fn still(&self) -> bool {
+        self.sx == 1.0 && self.sy == 1.0 && self.tx == 0.0 && self.ty == 0.0
+    }
+}
+
+/// What the boxes in a box take from it.
+#[derive(Clone, Copy, Drop)]
+struct State {
+    axis: Axis,
+    map: u32,
+    /// In a `preserve-3d` element: its matrix up to the element that begins the space, and
+    /// where and under which map that one is.
+    space: Option<(Matrix, Axis, u32)>,
+    /// The nearest element with a box: its node and its border box as laid out.
+    near: Option<(usize, (i64, i64, i64, i64))>,
+}
+
+/// `len` of a border box's `size`, half of it by default.
+fn at(d: &Doc, len: visual::Len, size: i64) -> i64 {
+    resolve(d, len, size).unwrap_or(size / 2)
+}
+
+fn difference(a: f64, b: f64) -> f64 {
+    plus(a, times(b, -1.0))
+}
+
+/// The axis and the leftover map of a box whose plane `flat` maps, inside `outer`, so that its
+/// middle `(cx, cy)` goes where it is seen.
+fn split(flat: &Warp, outer: &Axis, cx: f64, cy: f64) -> (Axis, Warp) {
+    let whole = outer.warp().after(flat);
+    let m = &whole.m;
+    let w = plus(plus(times(m[6], cx), times(m[7], cy)), m[8]);
+    let (sx, sy, tx, ty) = match whole.apply(cx, cy) {
+        Some((x, y)) => {
+            // How much longer a step across, or down, is there.
+            let step = |a: f64, b: f64, c: f64| -> f64 {
+                let s = over(difference(a, times(x, c)), w).hypot(over(difference(b, times(y, c)), w));
+                if s > 0.0001 && s < 10000.0 { s } else { 1.0 }
+            };
+            let (sx, sy) = (step(m[0], m[3], m[6]), step(m[1], m[4], m[7]));
+            (sx, sy, difference(x, times(sx, cx)), difference(y, times(sy, cy)))
+        }
+        None => (1.0, 1.0, 0.0, 0.0),
+    };
+    let axis = Axis { sx, sy, tx, ty };
+    let undo = Warp { m: [over(1.0, sx), 0.0, over(times(tx, -1.0), sx), 0.0, over(1.0, sy), over(times(ty, -1.0), sy), 0.0, 0.0, 1.0] };
+    (axis, whole.after(&undo))
+}
+
+/// Moves and scales the boxes by their transforms, and those of the boxes around them. Their
+/// maps, and each box's scale in millionths across and down (empty when nothing is scaled),
+/// which its text is drawn at.
+pub fn transform(d: &Doc, boxes: &mut Vec<Box>) -> (Maps, Vec<(i64, i64)>) {
+    let mut maps = none();
+    let mut scales: Vec<(i64, i64)> = Vec::new();
+    let real = |b: &Box| b.kind != Kind::Root && b.kind != Kind::Anonymous;
+    if !boxes.iter().any(|b| real(b) && visual_of(d, b.node).moves != 0) {
+        return (maps, scales);
+    }
+    let mut states: Vec<State> = Vec::new();
+    let mut scaled = false;
+    for (i, b) in boxes.iter_mut().enumerate() {
+        let mut s = State { axis: Axis { sx: 1.0, sy: 1.0, tx: 0.0, ty: 0.0 }, map: 0, space: None, near: None };
+        if b.parent < i {
+            if let Some(p) = states.get(b.parent) {
+                s = *p;
+            }
+        }
+        if real(b) {
+            let v = visual_of(d, b.node);
+            let laid = (b.x, b.y, b.w, b.h);
+            // A group drawn as one is flat.
+            let solid = v.flow.solid && !v.flow.clips && v.flow.alpha == 255;
+            if v.moves != 0 || solid {
+                step(d, i, laid, &v, solid, &mut s, &mut maps);
+            } else {
+                s.space = None;
+            }
+            s.near = Some((b.node, laid));
+        }
+        let a = s.axis;
+        if !a.still() {
+            let x = |v: i64| place(plus(times(f64::rounded_from(v), a.sx), a.tx));
+            let y = |v: i64| place(plus(times(f64::rounded_from(v), a.sy), a.ty));
+            let (x0, x1, y0, y1) = (x(b.x), x(add(b.x, b.w)), y(b.y), y(add(b.y, b.h)));
+            b.x = x0;
+            b.y = y0;
+            b.w = sub(x1, x0);
+            b.h = sub(y1, y0);
+        }
+        let millionths = |v: f64| nearest(times(v, 1000000.0)).max(0).min(1_000_000_000);
+        let k = (millionths(a.sx), millionths(a.sy));
+        if k != (1_000_000, 1_000_000) {
+            scaled = true;
+            for (side, w) in b.border.iter_mut().enumerate() {
+                *w = by(*w, if side % 2 == 0 { k.1 } else { k.0 });
+            }
+            for (side, w) in b.padding.iter_mut().enumerate() {
+                *w = by(*w, if side % 2 == 0 { k.1 } else { k.0 });
+            }
+        }
+        scales.push(k);
+        maps.of.push(s.map);
+        states.push(s);
+    }
+    if !scaled {
+        scales.clear();
+    }
+    if maps.all.is_empty() {
+        maps.of.clear();
+    }
+    (maps, scales)
+}
+
+/// Box `i`'s own part of `s`, which comes as its parent's: `laid` is its border box as laid out,
+/// `solid` whether what is in it is in space with it.
+fn step(d: &Doc, i: usize, laid: (i64, i64, i64, i64), v: &visual::Visual, solid: bool, s: &mut State, maps: &mut Maps) {
+    let (x, y, w, h) = laid;
+    let mut own = STILL;
+    if let Some(moves) = d.grids.moves.get((v.moves as usize).wrapping_sub(1)) {
+        for p in moves.parts.iter() {
+            own = own.after(&of_part(d, p, w, h));
+        }
+        let ox = f64::rounded_from(add(x, at(d, v.origin[0], w)));
+        let oy = f64::rounded_from(add(y, at(d, v.origin[1], h)));
+        own = own.about(ox, oy, f64::rounded_from(v.flow.origin_z));
+    }
+    // Seen from its parent's `perspective`.
+    if let Some((node, (px, py, pw, ph))) = s.near {
+        let pv = visual_of(d, node);
+        if pv.flow.perspective > 0 {
+            let ex = f64::rounded_from(add(px, at(d, pv.eye[0], pw)));
+            let ey = f64::rounded_from(add(py, at(d, pv.eye[1], ph)));
+            own = seen_from(pv.flow.perspective).about(ex, ey, 0.0).after(&own);
+        }
+    }
+    let (all, outer, under) = match s.space {
+        Some((m, axis, map)) => (m.after(&own), axis, map),
+        None => (own, s.axis, s.map),
+    };
+    s.space = if solid { Some((all, outer, under)) } else { None };
+    if v.moves == 0 {
+        return;
+    }
+    let flat = all.flat();
+    let m = &flat.m;
+    let hidden = v.flow.one_sided && all.backwards();
+    let upright = m[1] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0 && m[8] > 0.0 && m[0] >= 0.0 && m[4] >= 0.0;
+    if upright && under == s.map && !hidden {
+        let k = |v: f64| over(v, m[8]);
+        s.axis = Axis {
+            sx: times(outer.sx, k(m[0])),
+            sy: times(outer.sy, k(m[4])),
+            tx: plus(times(outer.sx, k(m[2])), outer.tx),
+            ty: plus(times(outer.sy, k(m[5])), outer.ty),
+        };
+        return;
+    }
+    let half = |a: i64, b: i64| plus(f64::rounded_from(a), over(f64::rounded_from(b), 2.0));
+    let (axis, left) = split(&flat, &outer, half(x, w), half(y, h));
+    let to = match maps.get(under as usize) {
+        Some(o) => o.to.after(&left),
+        None => left,
+    };
+    // Drawn within the group its parent is drawn in.
+    let relative = match maps.get(s.map as usize) {
+        Some(p) => match p.back {
+            Some(back) => Some(back.after(&to)),
+            None => None,
+        },
+        None => Some(to),
+    };
+    let mut pair: Option<(Warp, Warp)> = None;
+    if let (Some(r), false) = (relative, hidden) {
+        if let Some(back) = r.inverse() {
+            pair = Some((r, back));
+        }
+    }
+    maps.all.push(Map { index: i, to, back: if hidden { None } else { to.inverse() }, own: pair });
+    s.map = maps.all.len().min(u32::MAX as usize) as u32;
+    s.axis = axis;
+}
+
+/// Where a point on the page is under each map, for hit testing.
 #[derive(Drop)]
 pub struct Frames {
-    /// By box: the point there. Empty when nothing is turned.
-    pub by_box: Vec<(i64, i64)>,
-    /// By element: the point in its first box's frame.
-    pub by_node: Vec<Option<(i64, i64)>>,
+    by_map: Vec<(i64, i64)>,
     pub x: i64,
     pub y: i64,
 }
 
-/// The pixel whose top left is `(x, y)` (1/64 px), turned back into each box's frame: its
-/// center is turned back by the box's turns, outermost first.
-pub fn frames(d: &Doc, l: &Layout, x: i64, y: i64) -> Frames {
-    let mut f = Frames { by_box: Vec::new(), by_node: Vec::new(), x, y };
-    if l.turns.is_empty() {
-        return f;
-    }
-    let half = PX / 2;
-    let center = (add(x, half), add(y, half));
-    let mut n = d.dom.len();
-    while n > 0 {
-        f.by_node.push(None);
-        n -= 1;
-    }
-    let mut i: usize = 0;
-    while i < l.boxes.len() {
-        let mut p = center;
-        if let Some(b) = l.boxes.get(i) {
-            if b.parent < i && b.parent < f.by_box.len() {
-                p = f.by_box[b.parent];
-            }
-            if let Some(t) = turn_at(l, i) {
-                p = unspin(p, &t);
-            }
-            if b.node < f.by_node.len() && f.by_node[b.node].is_none() {
-                f.by_node[b.node] = Some(p);
-            }
-        }
-        f.by_box.push(p);
-        i += 1;
+/// The pixel whose top left is `(x, y)` (1/64 px) taken back under each map by its center; out
+/// of reach where the map shows nothing.
+pub fn frames(l: &Layout, x: i64, y: i64) -> Frames {
+    let mut f = Frames { by_map: Vec::new(), x, y };
+    let center = (f64::rounded_from(add(x, PX / 2)), f64::rounded_from(add(y, PX / 2)));
+    for m in l.maps.all.as_slice() {
+        let p = match &m.back {
+            Some(back) => back.apply(center.0, center.1),
+            None => None,
+        };
+        f.by_map.push(match p {
+            Some((px, py)) => (sub(place(px), PX / 2), sub(place(py), PX / 2)),
+            None => (-(1 << 34), -(1 << 34)),
+        });
     }
     f
 }
 
-/// The pixel's top left in box `i`'s frame.
-pub fn at_box(f: &Frames, i: usize) -> (i64, i64) {
-    match f.by_box.get(i) {
-        Some(p) => (sub(p.0, PX / 2), sub(p.1, PX / 2)),
-        None => (f.x, f.y),
-    }
+/// The pixel's top left where box `i` is drawn unmapped.
+pub fn at_box(l: &Layout, f: &Frames, i: usize) -> (i64, i64) {
+    f.by_map.get(l.maps.number(i).wrapping_sub(1)).copied().unwrap_or((f.x, f.y))
 }
 
-/// The pixel's top left in the frame of element `n`'s nearest element with a box (a piece of
-/// an inline element on a line is in its block's frame).
-pub fn at_node(d: &Doc, f: &Frames, n: usize) -> (i64, i64) {
-    if f.by_box.is_empty() {
-        return (f.x, f.y);
-    }
-    let mut m = n;
-    let mut budget = d.dom.len().saturating_add(1);
-    while budget > 0 {
-        budget -= 1;
-        if let Some(Some(p)) = f.by_node.get(m) {
-            return (sub(p.0, PX / 2), sub(p.1, PX / 2));
+/// Whether what clips box `i`, under its map or those around it, leaves the pixel out.
+pub fn clipped(d: &Doc, l: &Layout, f: &Frames, i: usize) -> bool {
+    let mut j = i;
+    for _ in 0..l.maps.all.len().saturating_add(1) {
+        let Some(b) = l.boxes.get(j) else {
+            return false
+        };
+        let (x, y) = at_box(l, f, b.parent);
+        if let Some((cx, cy, cw, ch)) = crate::paint::clip_around(d, l.boxes.as_slice(), &l.maps, j) {
+            let over = x < add(cx, cw) && add(x, PX) > cx && y < add(cy, ch) && add(y, PX) > cy;
+            if !over || crate::paint::cut_by_corners(d, l, j, x, y) {
+                return true;
+            }
         }
-        match d.dom.parent(m) {
-            Some(p) => m = p,
-            None => break,
+        match l.maps.get(l.maps.number(b.parent)) {
+            Some(m) if m.index < j => j = m.index,
+            _ => return false,
         }
     }
-    (f.x, f.y)
+    false
 }
 
 /// `v` scaled by `f` millionths.
 pub fn by(v: i64, f: i64) -> i64 {
     crate::block::clamp(crate::block::clamp(v).saturating_mul(f.max(0).min(1_000_000_000)) / 1_000_000)
-}
-
-/// Whether each box is mirrored across and down: an odd number of negative scales on it and the
-/// boxes around it.
-pub fn mirrors(d: &Doc, boxes: &[Box]) -> Vec<(bool, bool)> {
-    let mut out: Vec<(bool, bool)> = Vec::new();
-    for i in 0..boxes.len() {
-        let Some(b) = boxes.get(i) else {
-            break
-        };
-        let mut m = (false, false);
-        if b.parent < i {
-            if let Some(p) = out.get(b.parent) {
-                m = *p;
-            }
-        }
-        if b.kind != Kind::Anonymous && b.kind != Kind::Root {
-            let own = visual_of(d, b.node).flow.scale;
-            m = (m.0 != (own[0] < 0), m.1 != (own[1] < 0));
-        }
-        out.push(m);
-    }
-    out
-}
-
-/// Each box's scale, in millionths across and down: its own (`scale`, `transform`'s scalings)
-/// times those of the boxes around it, as `position::place` scaled them. Empty when nothing is
-/// scaled. What is inside a box (its lines' text) is drawn at this scale.
-pub fn scales(d: &Doc, boxes: &[Box]) -> Vec<(i64, i64)> {
-    let mut out: Vec<(i64, i64)> = Vec::new();
-    let mut any = false;
-    let mut i: usize = 0;
-    while i < boxes.len() {
-        let Some(b) = boxes.get(i) else {
-            break
-        };
-        let mut s = (1_000_000, 1_000_000);
-        if b.parent < i {
-            if let Some(p) = out.get(b.parent) {
-                s = *p;
-            }
-        }
-        if b.kind != Kind::Anonymous && b.kind != Kind::Root {
-            let own = visual_of(d, b.node).flow.scale;
-            // A mirroring scale draws the text unmirrored, at the scale's size.
-            let (sx, sy) = (own[0].max(-1_000_000_000).min(1_000_000_000).abs(), own[1].max(-1_000_000_000).min(1_000_000_000).abs());
-            if sx != 1_000_000 || sy != 1_000_000 {
-                any = true;
-                s = (by(s.0, sx), by(s.1, sy));
-            }
-        }
-        out.push(s);
-        i += 1;
-    }
-    if !any {
-        out.clear();
-    }
-    out
 }
 
 /// A piece of a line in a box scaled by `(sx, sy)` millionths: its place in the box, its width
@@ -242,42 +349,16 @@ pub fn scaled(f: &crate::Frag, sx: i64, sy: i64) -> crate::Frag {
 
 /// The pieces of inline elements (`spans`) on the lines of scaled boxes, scaled with them about
 /// the box's corner, as the text in them is drawn.
-pub fn scale_spans(boxes: &[Box], ifcs: &[crate::Ifc], scales: &[(i64, i64)], spans: &mut Vec<crate::Span>) {
+pub fn scale_spans(boxes: &[Box], scales: &[(i64, i64)], spans: &mut Vec<crate::Span>) {
     if scales.is_empty() {
         return;
     }
-    let mut i: usize = 0;
-    while i < boxes.len() {
-        let (sx, sy) = match scales.get(i) {
-            Some(s) => *s,
-            None => (1_000_000, 1_000_000),
-        };
-        if let Some(b) = boxes.get(i) {
-            if let Some(k) = b.ifc {
-                if let Some(ifc) = ifcs.get(k) {
-                    if sx != 1_000_000 || sy != 1_000_000 {
-                        let mut j: usize = 0;
-                        while j < spans.len() {
-                            let node = spans[j].node;
-                            let mut mine = false;
-                            for f in ifc.frags.as_slice() {
-                                if f.kind == crate::FragKind::Open && f.node == node {
-                                    mine = true;
-                                }
-                            }
-                            if mine {
-                                let s = &mut spans[j];
-                                s.x = add(b.x, by(sub(s.x, b.x), sx));
-                                s.y = add(b.y, by(sub(s.y, b.y), sy));
-                                s.w = by(s.w, sx);
-                                s.h = by(s.h, sy);
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-            }
+    for s in spans.iter_mut() {
+        if let (Some(b), Some(&(sx, sy))) = (boxes.get(s.owner), scales.get(s.owner)) {
+            s.x = add(b.x, by(sub(s.x, b.x), sx));
+            s.y = add(b.y, by(sub(s.y, b.y), sy));
+            s.w = by(s.w, sx);
+            s.h = by(s.h, sy);
         }
-        i += 1;
     }
 }

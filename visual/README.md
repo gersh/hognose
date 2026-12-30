@@ -14,7 +14,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `border-spacing`, `vertical-align`, `letter-spacing`, `word-spacing` (lengths, rounded to the nearest 1/64 pixel, or percentages of the font size; one inherited takes the length), `text-indent` (a length or percentage, with `hanging` and `each-line`, inherited), `font-variant`/`font-variant-caps` (`small-caps`, also from the `font` shorthand), and `overflow-wrap` (`word-wrap`) and `word-break` (`break-word`, `anywhere`, `break-all`; all inherited), `-webkit-line-clamp`, and `-webkit-box-orient`, `-pack`, `-align`, `-flex`, `-direction` and `-ordinal-group` (`legacy_box.rt`: a `-webkit-box` is a flex container that only these arrange, and with a vertical one's line clamp a block that holds its floats); and for floats and flexbox (`flow.rt`): `float`, `clear`,
   `display: flex`/`-webkit-flex`/`-webkit-box`/`flow-root` and their `inline-` ones, and the two-word values (`inline flow-root`), `flex-direction`, `flex-wrap`, `flex-grow`,
   `flex-shrink`, `flex-basis`, `justify-content`, `align-items`, `align-self`, `column-gap`, `column-count`, `column-width`, `columns`,
-  `row-gap`, `order` (an integer, for flex and grid items), and whether `overflow` makes a box hold its floats; and for grid (`grid.rt`):
+  `row-gap`, `order` (an integer, for flex and grid items), `overflow-x` and `overflow-y` (one of them that scrolls makes the other's `visible` `auto`), and whether they make a box hold its floats; and for grid (`grid.rt`):
   `display: grid`/`inline-grid`, `grid-template-columns`/`-rows`/`-areas`,
   `grid-auto-columns`/`-rows`, `grid-auto-flow` (`row` or `column`, and `dense`), `grid-row-start`/`-end`, `grid-column-start`/`-end`,
   `justify-items`, `justify-self` (a track list may be `subgrid`, its own line names dropped); the shorthands are in `grid_template.rt`, `grid: auto-flow / ...` among them. Track lists and area maps don't fit in a `Visual` (it is
@@ -52,22 +52,56 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   shorthand's box keywords (one for both, or the origin then the clip). With
   `background-clip: text` the background is kept; `boxes` draws it through the text.
 - Shorthands: `margin`, `padding`, `border` and its sides and parts, `background` (its color,
-  a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `grid-template`, `grid`, `grid-area`,
+  a gradient or `url()` image, its repeat, position and size), `font`, `flex`, `flex-flow`, `gap` (and `grid-gap`), `overflow`, `place-content`, `place-items`, `place-self`, `grid-template`, `grid`, `grid-area`,
   `grid-row`, `grid-column`, `border-radius` (with `/` for elliptical corners, and
   `-webkit-border-radius`).
 - `@media` is evaluated on the viewport (see `css/README.md`).
-- `calc()`, `min()`, `max()` and `clamp()` (`css::calc`) for lengths: margins, padding,
-  borders, sizes and their limits, `font-size`, `line-height`, flex bases, gaps, offsets and
-  grid tracks; for `line-height`, also of numbers alone (`calc(1.25 / .875)`), which give a
-  number. Border widths take one in a single unit. One in a single unit becomes a plain length; one that mixes them is kept as
-  `Spec::Calc` and computed to pixels plus a percentage (`Len::Pct` has a pixel offset for it).
-  A negative result is clamped to 0 where the property can't be negative. A `min()`, `max()` or
-  `clamp()` whose arguments are in different units (`max(1em, 10px)`) can't be summed without
-  the element, so, if it would be valid with nominal pixels for its relative units, it is
-  pending like a `var()` (below): each element makes its `em`, `rem`, `ex`, `ch` and viewport
-  lengths pixels (`values::absolute`; in `font-size` by the parent's font, elsewhere by the
-  element's own, which may take a second pass) and parses it. Not done: percentages mixed with
-  lengths in them, which need the containing block.
+- The math functions of CSS Values 4 (`css::calc` and `css::math`): `calc()`, `min()`, `max()`,
+  `clamp()` (with `none`), `round()` with its strategies, `mod()`, `rem()`, `abs()`, `sign()`,
+  `pow()`, `sqrt()`, `hypot()`, `exp()`, `log()`, the trigonometric functions, `progress()`,
+  and `e`, `pi`, `infinity` and `NaN`, nested in any way, wherever a length, percentage,
+  number, integer or angle is taken, inside other functions too (`minmax()`, `translate()`).
+  A sum in a single unit becomes a plain length; one that mixes them is kept as `Spec::Calc`
+  and computed to pixels plus a percentage (`Len::Pct` has a pixel offset for it). `math.rt`
+  replaces every other one by its value. One whose percentages must be known first
+  (`min(100%, 300px)`) is a program in `Grids::math` that `Spec::Math` and `Len::Math` number:
+  `boxes` runs it when it knows what the percentages are of, and where a percentage would be
+  `auto`, so is it. Not done: such a program as the distance from the right or bottom edge in a
+  four-value `background-position`, which counts as 0. A negative result is 0 where the property can't be negative, and an
+  integer is rounded.
+- One with relative units that can't be summed without the element (`max(1em, 10px)`), and a
+  length in `lh`, `rlh`, `cap`, `rcap`, `ic`, `ric`, `rex` or `rch`, is pending like a `var()`
+  (below) if it is valid with nominal pixels for them: each element makes them pixels (in
+  `font-size` by the parent's font, elsewhere by the element's own, which may take a second
+  pass). `lh` is the line height, the parent's in `line-height` and `font-size`. The `ex`,
+  `cap`, `ic` and `ch` are DejaVu Sans's shares of the font size (`ch` is DejaVu Sans Mono's in
+  it), whatever the font.
+- A shorthand's values may touch where the syntax lets them (`calc(3px)4px`,
+  `1px solid rgb(0,0,0)`).
+- `accent-color`: a color, or `auto` for the control's own.
+- `appearance: none` (and `-webkit-appearance`), which leaves a checkbox or radio button a plain
+  empty box; without it they have no borders or padding, as in Chromium. Without it a select has
+  its arrow, too, and takes its font's line height instead of its own.
+- `zoom` (`zoom.rt`): a number or percentage, multiplied down the tree. Values are computed and
+  inherited without it, and the lengths of the element's final style are multiplied by it at the
+  end; percentages aren't. `zoom: reset` and `document`, which Chromium doesn't have, aren't read.
+- Containment (`contain.rt`): `contain`, `content-visibility` and `contain-intrinsic-width`,
+  `-height`, `-size` and their logical names (`auto` keeps no last size: a page is laid out
+  once). It also says which boxes contain the absolutely positioned and fixed boxes in them:
+  those with a transform, a perspective, a filter or a `backdrop-filter`, paint or layout
+  containment, or a `will-change` that names one of these.
+- Scrollbars' room (`scrollbar.rt`): `scrollbar-gutter`, `scrollbar-width`, `scrollbar-color` (only
+  whether it is set) and the `width`, `min-width`, `max-width` and `display` of
+  `::-webkit-scrollbar` rules, which count for an element while the other two are `auto`. The
+  root's gutter is the viewport's, by the body's `::-webkit-scrollbar` rules before its own. A
+  percentage width counts as 0. Rules for the scrollbar's parts and states do nothing.
+- A `line-height` in a length, a percentage or `calc()` is rounded to the nearest 1/64 pixel.
+- Transforms (`transform.rt`): the functions of `transform` in order, 2D and 3D, with `calc()`,
+  math functions and percentages in their arguments, and the `translate`, `rotate` and `scale`
+  properties, kept apart from it. Each element's are steps in `Grids::moves`, which boxes makes
+  a matrix of; percentages wait for its box. `transform-origin` (three values), `perspective`,
+  `perspective-origin`, `transform-style` and `backface-visibility` too. `transform-box` isn't
+  read.
 - Custom properties (`css::vars`). The cascade keeps each element's custom declarations, and a
   declaration whose value has a `var()` wins its longhands as `Spec::Pending`. Going down the
   tree, an element gets its custom properties (an element that declares none shares its
@@ -90,11 +124,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   (`css::container`) hold for an element when its nearest container (the one the rule names, by
   `container-name`; never the element itself) meets the condition. `style()` queries are
   answered from custom properties (`css::asked`).
-- the `scale` property, which multiplies `transform`'s scaling rather than replacing it
-  (`scale-with-transform.html`); negative scales mirror the boxes inside and SVG drawings (painted
-  and hit mirrored too); text in a mirrored box is drawn unmirrored (`scale-negative.html`);
-- `transform`'s `rotate()` and the `rotate` property, as a turn in millidegrees (`turn.rt`); and
-  `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
+- `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
 - Cascade layers, nested rules, `revert` and `revert-layer` (in `css`, whose ranks and rules this
   cascade shares), and registered custom properties: `@property`'s `initial-value` is declared on every
   element (or on the root, if the property inherits) below every author rule.
@@ -110,11 +140,15 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   space is named, so exact only when one color is transparent or both are the same); `inherit`, `initial`, `unset`; `!important`; quirks-mode
   unitless lengths.
 - Animations (`animate.rt`, with `@keyframes` read by `css/src/keyframes.rt`), as the page is
-  a moment after it loads: an animation that ends is over, and applies its end keyframe only
-  if it fills forwards; an endless one is at its start, its first keyframe (its last in
-  reverse) applied if it has started or fills backwards. The keyframe's declarations win over
-  the element's own, not over its `!important` ones. Only the first of a list of animations is
-  taken, and a negative delay as none. The Chromium side of the tests settles its animations
+  a moment after it loads: every animation of the list, the later over the earlier. One that
+  ends is over, and applies the values it ends with only if it fills forwards; an endless one is
+  where a negative delay puts it, else at its start, applied if it has started or fills
+  backwards. Between two keyframes (`between.rt`) lengths, percentages, numbers, colors and
+  transforms are blended along the easing (`ease.rt`: `cubic-bezier()`, `steps()`, `linear()`),
+  other values flip half way, custom properties too. The declarations win over the element's
+  own, not over its `!important` ones. Two transform lists that don't match are blended as 2D
+  matrices; 3D ones flip. A shadow, a gradient or a track list isn't blended. The Chromium side
+  of the tests settles its animations
   the same way (`tests/boxes_chromium.js`: `finish()`, or for an endless one `pause()` at time
   0), so that what it measures doesn't depend on how long the page took.
 - The user-agent sheet (`ua.rt`), as Chromium's for these properties.

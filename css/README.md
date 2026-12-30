@@ -103,6 +103,14 @@ and `+` and `-` need whitespace around them (`calc(10px+5px)` is invalid, as in 
 lengths, and a media query for its bounds. The tokens are flat, so it keeps a stack of open
 parentheses, 32 deep at most, instead of recursing.
 
+**The other math functions** (`src/math.rt`). `parse` reads any math function of the standard
+into a program in postfix order, with the types of §10.9: lengths may be multiplied and divided
+as long as the whole is a plain length, angle, time or number. `settled` makes its relative
+units pixels, and `run` its value, in floats as Chromium's are; percentages may be left in it as
+a share to add, or taken of a base. Whatever comes to more than Chromium's largest length is
+cut to it, and a NaN is 0. Not done: `sibling-index()`, `sibling-count()`, `random()` and
+`calc-size()`.
+
 **Custom properties and `var()`** (`src/vars.rt`, CSS Variables 1). The parser keeps a value
 with a `var()` as it is, and a custom property's name as written (it is case-sensitive).
 `vars::cascade` gives an element its custom properties: its parent's, then its own winning
@@ -212,6 +220,7 @@ Ten planted bugs were refused by the prover:
 | `src/vars.rt` | custom properties: their cascade per element and `var()` substitution |
 | `src/media.rt` | media queries evaluated on a screen |
 | `src/calc.rt` | `calc()`, `min()`, `max()` and `clamp()` as sums of terms by unit |
+| `src/math.rt` | the math functions in full, as programs for layout to run |
 | `src/selector.rt` | selectors as data, the document's index, matching a simple selector |
 | `src/selector_parse.rt` | selector parsing and specificity |
 | `src/matching.rt` | matching whole selectors |

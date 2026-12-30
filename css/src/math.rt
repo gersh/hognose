@@ -1,0 +1,846 @@
+//! The math functions of CSS Values 4 §10 in full: `calc()`, `min()`, `max()`, `clamp()`,
+//! `round()`, `mod()`, `rem()`, `abs()`, `sign()`, `pow()`, `sqrt()`, `hypot()`, `exp()`,
+//! `log()`, the trigonometric ones, `progress()`, and the constants `e`, `pi`, `infinity` and
+//! `NaN`, nested in any way, with the types of §10.9 (a length times a length is no length).
+//!
+//! `calc` sums lengths unit by unit, which is all most values need. One that it can't sum is
+//! read here into a program in postfix order: its relative units are made pixels once the
+//! element is known (`settled`), and what is left of its percentages is found when layout
+//! knows what they are of (`run`). The arithmetic is in floats, as Chromium's is.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use crate::parse::lower;
+use crate::syntax::Tok;
+
+/// The deepest nesting of parentheses, the most arguments of a function, and the longest
+/// program.
+const MAX_DEPTH: usize = 32;
+const MAX_NODES: usize = 1024;
+
+/// The relative units, by number: `Math::settled` takes the pixels of one of each.
+pub const EM: usize = 0;
+pub const REM: usize = 1;
+pub const EX: usize = 2;
+pub const CH: usize = 3;
+pub const VW: usize = 4;
+pub const VH: usize = 5;
+pub const VMIN: usize = 6;
+pub const VMAX: usize = 7;
+pub const CQW: usize = 8;
+pub const CQH: usize = 9;
+pub const CQMIN: usize = 10;
+pub const CQMAX: usize = 11;
+pub const LH: usize = 12;
+pub const RLH: usize = 13;
+pub const CAP: usize = 14;
+pub const RCAP: usize = 15;
+pub const IC: usize = 16;
+pub const RIC: usize = 17;
+pub const REX: usize = 18;
+pub const RCH: usize = 19;
+pub const UNITS: usize = 20;
+
+/// A node of a program: what it does (`OP_*`), a function's number (`FN_*`), a function's
+/// count of arguments or a unit's number, and a leaf's value.
+#[derive(Clone, Copy, Drop)]
+struct Node {
+    op: u8,
+    func: u8,
+    n: usize,
+    v: f64,
+}
+
+const OP_NUMBER: u8 = 0;
+const OP_PERCENT: u8 = 1;
+const OP_UNIT: u8 = 2;
+const OP_ADD: u8 = 3;
+const OP_NEGATE: u8 = 4;
+const OP_TIMES: u8 = 5;
+const OP_OVER: u8 = 6;
+const OP_CALL: u8 = 7;
+
+const FN_CALC: u8 = 0;
+const FN_MIN: u8 = 1;
+const FN_MAX: u8 = 2;
+const FN_CLAMP: u8 = 3;
+const FN_ROUND: u8 = 4;
+const FN_ROUND_UP: u8 = 5;
+const FN_ROUND_DOWN: u8 = 6;
+const FN_ROUND_ZERO: u8 = 7;
+const FN_MOD: u8 = 8;
+const FN_REM: u8 = 9;
+const FN_ABS: u8 = 10;
+const FN_SIGN: u8 = 11;
+const FN_POW: u8 = 12;
+const FN_SQRT: u8 = 13;
+const FN_HYPOT: u8 = 14;
+const FN_EXP: u8 = 15;
+const FN_LOG: u8 = 16;
+const FN_SIN: u8 = 17;
+const FN_COS: u8 = 18;
+const FN_TAN: u8 = 19;
+const FN_ASIN: u8 = 20;
+const FN_ACOS: u8 = 21;
+const FN_ATAN: u8 = 22;
+const FN_ATAN2: u8 = 23;
+const FN_PROGRESS: u8 = 24;
+
+/// A type (§10.9): the powers of a length, an angle and a time. A percentage is a length.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Type {
+    pub length: i32,
+    pub angle: i32,
+    pub time: i32,
+}
+
+pub const NUMBER: Type = Type { length: 0, angle: 0, time: 0 };
+pub const LENGTH: Type = Type { length: 1, angle: 0, time: 0 };
+pub const ANGLE: Type = Type { length: 0, angle: 1, time: 0 };
+pub const TIME: Type = Type { length: 0, angle: 0, time: 1 };
+
+/// A math function read: its program, its type, and whether it has percentages and relative
+/// units in it. Lengths are in pixels, angles in degrees and times in seconds.
+#[derive(Clone, Drop)]
+pub struct Math {
+    nodes: Vec<Node>,
+    pub kind: Type,
+    pub percent: bool,
+    pub relative: bool,
+}
+
+fn plain(x: MaybeNan<f64>) -> f64 {
+    f64::from_bits(x.to_bits())
+}
+
+fn nan(x: f64) -> MaybeNan<f64> {
+    MaybeNan::new(x)
+}
+
+pub fn plus(a: f64, b: f64) -> f64 {
+    plain(nan(a) + nan(b))
+}
+
+pub fn times(a: f64, b: f64) -> f64 {
+    plain(nan(a) * nan(b))
+}
+
+pub fn over(a: f64, b: f64) -> f64 {
+    plain(nan(a) / nan(b))
+}
+
+fn negated(a: f64) -> f64 {
+    plain(-nan(a))
+}
+
+const INFINITY_BITS: u64 = 0x7ff0000000000000;
+
+fn infinity() -> f64 {
+    f64::from_bits(INFINITY_BITS)
+}
+
+fn not_a_number() -> f64 {
+    over(0.0, 0.0)
+}
+
+fn infinite(x: f64) -> bool {
+    x.to_bits() & 0x7fffffffffffffff == INFINITY_BITS
+}
+
+/// A number's text, as the tokenizer leaves it.
+fn value(s: &[u8]) -> Option<f64> {
+    let mut mantissa: f64 = 0.0;
+    let mut scale: f64 = 1.0;
+    let mut power: usize = 0;
+    let mut minus = false;
+    let mut down = false;
+    let mut digits = false;
+    // 0 in the whole part, 1 in the fraction, 2 in the exponent.
+    let mut state: u8 = 0;
+    for &c in s {
+        if c >= b'0' && c <= b'9' {
+            let d = f64::rounded_from((c - b'0') as i64);
+            if state == 2 {
+                power = power.min(400) * 10 + ((c - b'0') as usize);
+            } else {
+                mantissa = plus(times(mantissa, 10.0), d);
+                if state == 1 {
+                    scale = times(scale, 10.0);
+                }
+                digits = true;
+            }
+        } else if c == b'-' {
+            if state == 2 {
+                down = true;
+            } else {
+                minus = true;
+            }
+        } else if c == b'.' && state == 0 {
+            state = 1;
+        } else if (c == b'e' || c == b'E') && state != 2 {
+            state = 2;
+        } else if c != b'+' {
+            return None;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    let mut x = over(mantissa, scale);
+    for _ in 0..power.min(400) {
+        x = if down { over(x, 10.0) } else { times(x, 10.0) };
+    }
+    Some(if minus { negated(x) } else { x })
+}
+
+/// The relative unit `u` (lowercase) names.
+pub fn unit(u: &[u8]) -> Option<usize> {
+    let k = match u {
+        b"em" => EM,
+        b"rem" => REM,
+        b"ex" => EX,
+        b"ch" => CH,
+        b"vw" | b"dvw" | b"svw" | b"lvw" | b"vi" | b"dvi" | b"svi" | b"lvi" => VW,
+        b"vh" | b"dvh" | b"svh" | b"lvh" | b"vb" | b"dvb" | b"svb" | b"lvb" => VH,
+        b"vmin" | b"dvmin" | b"svmin" | b"lvmin" => VMIN,
+        b"vmax" | b"dvmax" | b"svmax" | b"lvmax" => VMAX,
+        b"cqw" | b"cqi" => CQW,
+        b"cqh" | b"cqb" => CQH,
+        b"cqmin" => CQMIN,
+        b"cqmax" => CQMAX,
+        b"lh" => LH,
+        b"rlh" => RLH,
+        b"cap" => CAP,
+        b"rcap" => RCAP,
+        b"ic" => IC,
+        b"ric" => RIC,
+        b"rex" => REX,
+        b"rch" => RCH,
+        _ => return None,
+    };
+    Some(k)
+}
+
+/// The type of absolute unit `u` (lowercase), and how many pixels, degrees or seconds one is.
+fn absolute(u: &[u8]) -> Option<(Type, f64)> {
+    let r = match u {
+        b"px" => (LENGTH, 1.0),
+        b"pt" => (LENGTH, over(4.0, 3.0)),
+        b"pc" => (LENGTH, 16.0),
+        b"in" => (LENGTH, 96.0),
+        b"cm" => (LENGTH, over(96.0, 2.54)),
+        b"mm" => (LENGTH, over(96.0, 25.4)),
+        b"q" => (LENGTH, over(96.0, 101.6)),
+        b"deg" => (ANGLE, 1.0),
+        b"grad" => (ANGLE, 0.9),
+        b"turn" => (ANGLE, 360.0),
+        b"rad" => (ANGLE, 57.29577951308232),
+        b"s" => (TIME, 1.0),
+        b"ms" => (TIME, 0.001),
+        _ => return None,
+    };
+    Some(r)
+}
+
+/// A leaf of the program, and its type.
+fn leaf(t: &Tok) -> Option<(Node, Type)> {
+    let number = |v: f64| Node { op: OP_NUMBER, func: 0, n: 0, v };
+    match t {
+        Tok::Number(n) => Some((number(value(n.as_slice())?), NUMBER)),
+        Tok::Percentage(n) => Some((Node { op: OP_PERCENT, func: 0, n: 0, v: value(n.as_slice())? }, LENGTH)),
+        Tok::Dimension(n, u) => {
+            let v = value(n.as_slice())?;
+            let u = lower(u.as_slice());
+            if let Some(k) = unit(u.as_slice()) {
+                return Some((Node { op: OP_UNIT, func: 0, n: k, v }, LENGTH));
+            }
+            let (kind, of) = absolute(u.as_slice())?;
+            Some((number(times(v, of)), kind))
+        }
+        Tok::Ident(w) => {
+            let v = match lower(w.as_slice()).as_slice() {
+                b"e" => 2.718281828459045,
+                b"pi" => 3.141592653589793,
+                b"infinity" => infinity(),
+                b"-infinity" => negated(infinity()),
+                b"nan" => not_a_number(),
+                _ => return None,
+            };
+            Some((number(v), NUMBER))
+        }
+        _ => None,
+    }
+}
+
+/// Function `name`'s number.
+fn function(name: &[u8]) -> Option<u8> {
+    let k = match lower(name).as_slice() {
+        b"calc" | b"-webkit-calc" | b"-moz-calc" => FN_CALC,
+        b"min" => FN_MIN,
+        b"max" => FN_MAX,
+        b"clamp" => FN_CLAMP,
+        b"round" => FN_ROUND,
+        b"mod" => FN_MOD,
+        b"rem" => FN_REM,
+        b"abs" => FN_ABS,
+        b"sign" => FN_SIGN,
+        b"pow" => FN_POW,
+        b"sqrt" => FN_SQRT,
+        b"hypot" => FN_HYPOT,
+        b"exp" => FN_EXP,
+        b"log" => FN_LOG,
+        b"sin" => FN_SIN,
+        b"cos" => FN_COS,
+        b"tan" => FN_TAN,
+        b"asin" => FN_ASIN,
+        b"acos" => FN_ACOS,
+        b"atan" => FN_ATAN,
+        b"atan2" => FN_ATAN2,
+        b"progress" => FN_PROGRESS,
+        _ => return None,
+    };
+    Some(k)
+}
+
+/// Whether `name` is a math function's.
+pub fn named(name: &[u8]) -> bool {
+    function(name).is_some()
+}
+
+/// Whether `t` starts a math function.
+pub fn starts(t: &Tok) -> bool {
+    match t {
+        Tok::Function(name) => named(name.as_slice()),
+        _ => false,
+    }
+}
+
+/// An open parenthesis: its function, the type of the sum so far, whether the term being read
+/// is taken away, that term's type, an operator waiting for its right side (`*` or `/`, or 0),
+/// and the types of the arguments read (`None` for `none`, which `clamp()` takes at either
+/// end). `word` is set by an argument that is a word: `none` or a rounding strategy.
+#[derive(Drop)]
+struct Frame {
+    func: u8,
+    sum: Option<Type>,
+    negative: bool,
+    term: Option<Type>,
+    op: u8,
+    args: Vec<Option<Type>>,
+    word: bool,
+}
+
+fn open(func: u8) -> Frame {
+    Frame { func, sum: None, negative: false, term: None, op: 0, args: Vec::new(), word: false }
+}
+
+fn push(out: &mut Vec<Node>, op: u8, func: u8, n: usize, v: f64) {
+    out.push(Node { op, func, n, v });
+}
+
+/// A value of type `t` read into `f`: its term, or the right side of the term's operator.
+fn take(f: &mut Frame, t: Type, out: &mut Vec<Node>) -> Option<()> {
+    if f.word {
+        return None;
+    }
+    match f.term {
+        None => {
+            if f.op != 0 {
+                return None;
+            }
+            f.term = Some(t);
+        }
+        Some(a) => {
+            let over = f.op == b'/';
+            if f.op != b'*' && !over {
+                return None;
+            }
+            let join = |x: i32, y: i32| if over { x.saturating_sub(y) } else { x.saturating_add(y) };
+            f.term = Some(Type { length: join(a.length, t.length), angle: join(a.angle, t.angle), time: join(a.time, t.time) });
+            push(out, if over { OP_OVER } else { OP_TIMES }, 0, 0, 0.0);
+            f.op = 0;
+        }
+    }
+    Some(())
+}
+
+/// The term read so far added to the sum.
+fn fold(f: &mut Frame, out: &mut Vec<Node>) -> Option<()> {
+    if f.op != 0 {
+        return None;
+    }
+    let t = f.term?;
+    if f.negative {
+        push(out, OP_NEGATE, 0, 0, 0.0);
+    }
+    match f.sum {
+        None => f.sum = Some(t),
+        Some(s) => {
+            if s != t {
+                return None;
+            }
+            push(out, OP_ADD, 0, 0, 0.0);
+        }
+    }
+    f.term = None;
+    f.negative = false;
+    Some(())
+}
+
+/// The end of an argument, at a comma or the close parenthesis.
+fn argument(f: &mut Frame, out: &mut Vec<Node>) -> Option<()> {
+    if f.word {
+        f.word = false;
+        if f.func == FN_CLAMP {
+            // `none`: no limit at that end.
+            let low = f.args.len() == 0;
+            push(out, OP_NUMBER, 0, 0, if low { negated(infinity()) } else { infinity() });
+            f.args.push(None);
+        }
+        return Some(());
+    }
+    fold(f, out)?;
+    f.args.push(Some(f.sum?));
+    f.sum = None;
+    Some(())
+}
+
+/// Reads a word in `f`: `none`, or a rounding strategy. False if it is neither here.
+fn word(f: &mut Frame, w: &[u8]) -> bool {
+    if f.word || f.sum.is_some() || f.term.is_some() || f.negative {
+        return false;
+    }
+    if f.func == FN_CLAMP && w == b"none" && (f.args.len() == 0 || f.args.len() == 2) {
+        f.word = true;
+        return true;
+    }
+    if f.func == FN_ROUND && f.args.len() == 0 {
+        f.func = match w {
+            b"nearest" => FN_ROUND,
+            b"up" => FN_ROUND_UP,
+            b"down" => FN_ROUND_DOWN,
+            b"to-zero" => FN_ROUND_ZERO,
+            _ => return false,
+        };
+        f.word = true;
+        return true;
+    }
+    false
+}
+
+/// The one type all of `args` have.
+fn shared(args: &[Option<Type>]) -> Option<Type> {
+    let mut kind: Option<Type> = None;
+    for &a in args {
+        if let Some(t) = a {
+            if let Some(k) = kind {
+                if k != t {
+                    return None;
+                }
+            }
+            kind = Some(t);
+        }
+    }
+    kind
+}
+
+/// The type of `f`'s value at its close parenthesis, with its call added to the program.
+fn close(f: Frame, out: &mut Vec<Node>) -> Option<Type> {
+    let mut f = f;
+    // A strategy with nothing after it.
+    if f.word && f.func != FN_CLAMP {
+        return None;
+    }
+    argument(&mut f, out)?;
+    let n = f.args.len();
+    let kind = shared(f.args.as_slice())?;
+    let k = f.func;
+    let mut n = n;
+    let result = if k == FN_CALC {
+        return if n == 1 { Some(kind) } else { None };
+    } else if k == FN_MIN || k == FN_MAX || k == FN_HYPOT {
+        kind
+    } else if k == FN_CLAMP || k == FN_PROGRESS {
+        if n != 3 {
+            return None;
+        }
+        if k == FN_CLAMP { kind } else { NUMBER }
+    } else if k >= FN_ROUND && k <= FN_ROUND_ZERO {
+        if n == 1 && kind == NUMBER {
+            // A number is rounded to a whole one.
+            push(out, OP_NUMBER, 0, 0, 1.0);
+            n = 2;
+        }
+        if n != 2 {
+            return None;
+        }
+        kind
+    } else if k == FN_MOD || k == FN_REM || k == FN_ATAN2 {
+        if n != 2 {
+            return None;
+        }
+        if k == FN_ATAN2 { ANGLE } else { kind }
+    } else if k == FN_ABS || k == FN_SIGN {
+        if n != 1 {
+            return None;
+        }
+        if k == FN_SIGN { NUMBER } else { kind }
+    } else if k == FN_SIN || k == FN_COS || k == FN_TAN {
+        if n != 1 || (kind != NUMBER && kind != ANGLE) {
+            return None;
+        }
+        if kind == ANGLE {
+            push(out, OP_NUMBER, 0, 0, 0.017453292519943295);
+            push(out, OP_TIMES, 0, 0, 0.0);
+        }
+        NUMBER
+    } else {
+        // `pow()` takes two numbers, `log()` one or two, and the others one.
+        let most = if k == FN_POW || k == FN_LOG { 2 } else { 1 };
+        if kind != NUMBER || n > most || (k == FN_POW && n != 2) {
+            return None;
+        }
+        if k == FN_ASIN || k == FN_ACOS || k == FN_ATAN { ANGLE } else { NUMBER }
+    };
+    push(out, OP_CALL, k, n, 0.0);
+    Some(result)
+}
+
+fn spaced(toks: &[Tok], i: usize) -> bool {
+    matches!(toks.get(i), Some(Tok::Whitespace))
+}
+
+/// What is being read: the open parentheses, and the program so far.
+#[derive(Drop)]
+struct Reader {
+    stack: Vec<Frame>,
+    out: Vec<Node>,
+    percent: bool,
+    relative: bool,
+}
+
+/// Reads token `t`, with white space on both its sides if `apart`: the function's type if `t`
+/// ends it, or `None` if it isn't valid.
+fn read(r: &mut Reader, t: &Tok, apart: bool) -> Option<Option<Type>> {
+    if r.out.len() > MAX_NODES || r.stack.len() > MAX_DEPTH {
+        return None;
+    }
+    if let Tok::Function(name) = t {
+        r.stack.push(open(function(name.as_slice())?));
+        return Some(None);
+    }
+    if let Tok::CloseParen = t {
+        let kind = close(r.stack.pop()?, &mut r.out)?;
+        if r.stack.len() == 0 {
+            return Some(Some(kind));
+        }
+        take(r.stack.last_mut()?, kind, &mut r.out)?;
+        return Some(None);
+    }
+    let f = r.stack.last_mut()?;
+    match t {
+        Tok::Whitespace => {}
+        Tok::OpenParen => r.stack.push(open(FN_CALC)),
+        Tok::Delim(c) => {
+            let c = *c;
+            if f.term.is_none() || f.op != 0 {
+                return None;
+            }
+            if c == b'*' || c == b'/' {
+                f.op = c;
+            } else if (c == b'+' || c == b'-') && apart {
+                fold(f, &mut r.out)?;
+                f.negative = c == b'-';
+            } else {
+                return None;
+            }
+        }
+        Tok::Comma => {
+            if f.func == FN_CALC {
+                return None;
+            }
+            argument(f, &mut r.out)?;
+        }
+        _ => {
+            if let Tok::Ident(w) = t {
+                if word(f, lower(w.as_slice()).as_slice()) {
+                    return Some(None);
+                }
+            }
+            let (node, kind) = leaf(t)?;
+            if node.op == OP_PERCENT {
+                r.percent = true;
+            }
+            if node.op == OP_UNIT {
+                r.relative = true;
+            }
+            r.out.push(node);
+            take(f, kind, &mut r.out)?;
+        }
+    }
+    Some(None)
+}
+
+/// Reads the math function at the start of `toks`: its type, and how many tokens it took.
+fn read_all(r: &mut Reader, toks: &[Tok]) -> Option<(Type, usize)> {
+    for (i, t) in toks.iter().enumerate() {
+        let apart = i > 0 && spaced(toks, i.saturating_sub(1)) && spaced(toks, i.saturating_add(1));
+        if let Some(kind) = read(r, t, apart)? {
+            return Some((kind, i.saturating_add(1)));
+        }
+    }
+    // The end of the sheet or attribute closes what is open.
+    for _ in 0..MAX_DEPTH {
+        if let Some(kind) = read(r, &Tok::CloseParen, false)? {
+            return Some((kind, toks.len()));
+        }
+    }
+    None
+}
+
+/// The math function at the start of `toks` and how many tokens it took, or `None` if it isn't
+/// one or isn't valid.
+pub fn parse(toks: &[Tok]) -> Option<(Math, usize)> {
+    let mut r = Reader { stack: Vec::new(), out: Vec::new(), percent: false, relative: false };
+    let (kind, n) = read_all(&mut r, toks)?;
+    Some((Math { nodes: r.out, kind, percent: r.percent, relative: r.relative }, n))
+}
+
+fn sign(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { negated(1.0) } else { x }
+}
+
+/// `round(a, b)` (§10.3) by function `k`'s strategy.
+fn rounded(k: u8, a: f64, b: f64) -> f64 {
+    let b = b.abs();
+    if b == 0.0 || a.is_nan() || b.is_nan() || (infinite(a) && infinite(b)) {
+        return not_a_number();
+    }
+    if infinite(a) {
+        return a;
+    }
+    if infinite(b) {
+        return if k == FN_ROUND_UP && a > 0.0 {
+            b
+        } else if k == FN_ROUND_DOWN && a < 0.0 {
+            negated(b)
+        } else {
+            0.0
+        };
+    }
+    let low = times(over(a, b).floor(), b);
+    if low == a {
+        return a;
+    }
+    let high = plus(low, b);
+    let up = if k == FN_ROUND_UP {
+        true
+    } else if k == FN_ROUND_DOWN {
+        false
+    } else if k == FN_ROUND_ZERO {
+        a < 0.0
+    } else {
+        plus(high, negated(a)) <= plus(a, negated(low))
+    };
+    if up { high } else { low }
+}
+
+/// `mod(a, b)`, with the sign of `b`, or `rem(a, b)`, with the sign of `a`.
+fn remainder(floored: bool, a: f64, b: f64) -> f64 {
+    if b == 0.0 || infinite(a) {
+        return not_a_number();
+    }
+    let apart = (a < 0.0) != (b < 0.0);
+    if infinite(b) {
+        return if floored && apart && a != 0.0 { not_a_number() } else { a };
+    }
+    let r = plain(nan(a) % nan(b));
+    if floored && apart && r != 0.0 { plus(r, b) } else { r }
+}
+
+/// Degrees from radians.
+fn degrees(x: f64) -> f64 {
+    times(x, 57.29577951308232)
+}
+
+/// Function `k` of `args`.
+fn apply(k: u8, args: &[f64]) -> f64 {
+    for &x in args {
+        if x.is_nan() {
+            return x;
+        }
+    }
+    let at = |i: usize| -> f64 { args.get(i).copied().unwrap_or(0.0) };
+    let (a, b, c) = (at(0), at(1), at(2));
+    match k {
+        FN_MIN | FN_MAX | FN_HYPOT => {
+            let mut r = if k == FN_HYPOT { a.abs() } else { a };
+            for (i, &x) in args.iter().enumerate() {
+                if i > 0 {
+                    r = if k == FN_MIN { r.min(x) } else if k == FN_MAX { r.max(x) } else { r.hypot(x) };
+                }
+            }
+            r
+        }
+        FN_CLAMP => a.max(b.min(c)),
+        FN_ROUND | FN_ROUND_UP | FN_ROUND_DOWN | FN_ROUND_ZERO => rounded(k, a, b),
+        FN_MOD => remainder(true, a, b),
+        FN_REM => remainder(false, a, b),
+        FN_ABS => a.abs(),
+        FN_SIGN => sign(a),
+        FN_POW => a.powf(b),
+        FN_SQRT => plain(nan(a).sqrt()),
+        FN_EXP => a.exp(),
+        FN_LOG => if args.len() > 1 { over(a.ln(), b.ln()) } else { a.ln() },
+        FN_SIN => a.sin(),
+        FN_COS => a.cos(),
+        FN_TAN => a.tan(),
+        FN_ASIN => degrees(a.asin()),
+        FN_ACOS => degrees(a.acos()),
+        FN_ATAN => degrees(a.atan()),
+        FN_ATAN2 => degrees(a.atan2(b)),
+        _ => {
+            // `progress(a, from, to)`, kept between 0 and 1.
+            let whole = plus(c, negated(b));
+            if whole == 0.0 {
+                return 0.0;
+            }
+            over(plus(a, negated(b)), whole).max(0.0).min(1.0)
+        }
+    }
+}
+
+impl Math {
+    /// The program with its relative units made pixels: `units[k]` is how many unit `k` is.
+    pub fn settled(&self, units: &[f64; 20]) -> Math {
+        let mut nodes: Vec<Node> = Vec::new();
+        for &node in self.nodes.as_slice() {
+            nodes.push(if node.op == OP_UNIT {
+                let of = if node.n < UNITS { units[node.n] } else { 0.0 };
+                Node { op: OP_NUMBER, func: 0, n: 0, v: times(node.v, of) }
+            } else {
+                node
+            });
+        }
+        Math { nodes, kind: self.kind, percent: self.percent, relative: false }
+    }
+
+    /// The program of a length on an element drawn `z` times as large: percentages are of a base
+    /// that is so already.
+    pub fn zoomed(&self, z: f64) -> Math {
+        let mut nodes: Vec<Node> = Vec::new();
+        for &node in self.nodes.as_slice() {
+            nodes.push(if node.op == OP_PERCENT { Node { v: over(node.v, z), ..node } } else { node });
+        }
+        nodes.push(Node { op: OP_NUMBER, func: 0, n: 0, v: z });
+        nodes.push(Node { op: OP_TIMES, func: 0, n: 0, v: 0.0 });
+        Math { nodes, kind: self.kind, percent: self.percent, relative: self.relative }
+    }
+
+    /// The value, as a number (of pixels, degrees or seconds) and a percentage to add to it:
+    /// percentages are taken of `base` pixels if it is known. `None` if it isn't and the value
+    /// needs it, or if there are relative units left.
+    pub fn run(&self, base: Option<f64>) -> Option<(f64, f64)> {
+        let mut stack: Vec<(f64, f64)> = Vec::new();
+        for &node in self.nodes.as_slice() {
+            let r = match node.op {
+                OP_NUMBER => (node.v, 0.0),
+                OP_PERCENT => match base {
+                    Some(b) => (over(times(node.v, b), 100.0), 0.0),
+                    None => (0.0, node.v),
+                },
+                OP_NEGATE => {
+                    let a = stack.pop()?;
+                    (negated(a.0), negated(a.1))
+                }
+                OP_ADD => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    (plus(a.0, b.0), plus(a.1, b.1))
+                }
+                OP_TIMES => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    if a.1 != 0.0 && b.1 != 0.0 {
+                        return None;
+                    }
+                    // A percentage no more than a zero one: its product with infinity is no part.
+                    let share = |p: f64, by: f64| if p == 0.0 { 0.0 } else { times(p, by) };
+                    (times(a.0, b.0), plus(share(a.1, b.0), share(b.1, a.0)))
+                }
+                OP_OVER => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    if b.1 != 0.0 {
+                        return None;
+                    }
+                    (over(a.0, b.0), if a.1 == 0.0 { 0.0 } else { over(a.1, b.0) })
+                }
+                OP_CALL => {
+                    let from = stack.len().checked_sub(node.n)?;
+                    let mut args: Vec<f64> = Vec::new();
+                    for (i, &a) in stack.iter().enumerate() {
+                        if i >= from {
+                            if a.1 != 0.0 {
+                                return None;
+                            }
+                            args.push(a.0);
+                        }
+                    }
+                    stack.truncate(from);
+                    (apply(node.func, args.as_slice()), 0.0)
+                }
+                _ => return None,
+            };
+            stack.push(r);
+        }
+        stack.pop()
+    }
+
+    /// Whether `other` is the same program.
+    pub fn same(&self, other: &Math) -> bool {
+        if self.nodes.len() != other.nodes.len() || self.kind != other.kind {
+            return false;
+        }
+        for (a, b) in self.nodes.iter().zip(other.nodes.iter()) {
+            if a.op != b.op || a.func != b.func || a.n != b.n || a.v.to_bits() != b.v.to_bits() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// `x` through single precision, in which Chromium keeps a length: 99.99999999 is 100.
+fn single(x: f64) -> f64 {
+    let s: f32 = FloatCast::cast(x);
+    FloatCast::cast(s)
+}
+
+/// The most pixels a length has, as Chromium's layout has them (`infinity` is this many).
+const MOST: f64 = 33554428.0;
+
+/// `x` cut to the largest length, a NaN 0 (§10.12).
+fn censored(x: f64) -> f64 {
+    if x.is_nan() { 0.0 } else { single(x).max(negated(MOST)).min(MOST) }
+}
+
+/// A value in millionths.
+pub fn micro(x: f64) -> i64 {
+    FloatCast::cast(times(censored(x), 1000000.0).round())
+}
+
+/// A length in pixels as 1/64 pixels, its fraction dropped as Chromium drops it.
+pub fn layout(x: f64) -> i64 {
+    FloatCast::cast(times(censored(x), 64.0))
+}
+
+/// A length of `x` 1/64 pixels in pixels.
+pub fn pixels(x: i64) -> f64 {
+    over(f64::rounded_from(x), 64.0)
+}
+
+/// The whole number nearest to `x`.
+pub fn nearest(x: f64) -> i64 {
+    FloatCast::cast(x.round())
+}

@@ -9,6 +9,7 @@
 //! `hit` finds the element at a point of the page: the deepest box or inline element there.
 
 use crate::block::{add, clamp, get, sub};
+use crate::control_text::{arrow, cased, option_text, own_line, rows, say, say_as, size, wide};
 use crate::paint::Item;
 use crate::text::{Advances, metrics, width};
 use crate::{Box, Doc, Layout, face_of, visual_of};
@@ -36,11 +37,10 @@ pub enum Widget {
     Select,
 }
 
-const PX: i64 = 64;
+pub const PX: i64 = 64;
 const GRAY: u32 = 0xff76_7676;
 /// The largest checkbox drawn, so that its scaled sizes can't overflow.
 const MAX_CHECK: i64 = 4096 * PX;
-const BLUE: u32 = 0xff00_75ff;
 const WHITE: u32 = 0xffff_ffff;
 /// The user agent's color for placeholders.
 pub const GRAY_TEXT: u32 = 0xff75_7575;
@@ -54,7 +54,7 @@ fn lower(s: &[u8]) -> Vec<u8> {
 }
 
 /// An input's `type`, lowercased (`text` if it has none).
-fn input_type(d: &Doc, n: usize) -> Vec<u8> {
+pub fn input_type(d: &Doc, n: usize) -> Vec<u8> {
     match d.dom.attribute(n, b"type") {
         Some(t) => lower(t),
         None => b"text".to_vec(),
@@ -82,6 +82,14 @@ pub fn widget(d: &Doc, n: usize) -> Option<Widget> {
             }
         }
         _ => None,
+    }
+}
+
+/// Whether text field `n` is as wide as its `size` says: not a number's or a date's.
+pub fn sized(d: &Doc, n: usize) -> bool {
+    match input_type(d, n).as_slice() {
+        b"number" | b"date" | b"time" | b"month" | b"week" | b"datetime-local" | b"range" | b"color" => false,
+        _ => true,
     }
 }
 
@@ -187,7 +195,7 @@ pub fn state(d: &Doc, n: usize) -> (Vec<u8>, bool) {
                     pick = Some(all[0]);
                 }
                 match pick {
-                    Some(o) => text_content(d, o),
+                    Some(o) => option_text(d, o),
                     None => Vec::new(),
                 }
             }
@@ -214,7 +222,7 @@ pub fn state(d: &Doc, n: usize) -> (Vec<u8>, bool) {
 }
 
 /// A positive whole-number attribute, or `default`.
-fn count(d: &Doc, n: usize, name: &[u8], default: i64) -> i64 {
+pub fn count(d: &Doc, n: usize, name: &[u8], default: i64) -> i64 {
     let Some(a) = d.dom.attribute(n, name) else {
         return default
     };
@@ -231,124 +239,18 @@ fn count(d: &Doc, n: usize, name: &[u8], default: i64) -> i64 {
     if any && v > 0 { v } else { default }
 }
 
-/// The font size of `n`'s text, in 1/64 pixels.
-fn size(d: &Doc, n: usize) -> i64 {
-    visual_of(d, n).font_size.max(0).min(1 << 24)
-}
-
-/// The height of a line of `n`'s text with `line-height: normal`.
-fn line(d: &Doc, n: usize) -> i64 {
-    let (a, ds, gap) = metrics(d.fonts, face_of(d, n), size(d, n));
-    add(add(a, ds), gap)
-}
-
-/// `units` font units at size `fs` in 1/64 pixels: exactly (to a 1/64), or rounded to a whole
-/// pixel.
-fn scaled(units: i64, upem: i64, fs: i64, whole: bool) -> i64 {
-    let v = units.max(0).min(1 << 20).saturating_mul(fs.max(0).min(1 << 24));
-    let unit = if whole { PX } else { 1 };
-    let d = upem.max(16).min(1 << 20).saturating_mul(unit);
-    (v.saturating_add(d / 2) / d).min(1 << 30) * unit
-}
-
-/// A text field's content width for `chars` characters, as Chromium sizes it (measured): the
-/// font's average character width (`OS/2`; rounded to a pixel at a fractional font size) times
-/// `chars`, plus its glyph box's width (rounded to a pixel) less one average character; all
-/// rounded up to a pixel. With no average width, the width of `0` stands for both.
-fn field_width(d: &Doc, n: usize, chars: i64) -> i64 {
-    let (avg, widest) = char_widths(d, n);
-    let w = avg.saturating_mul(chars.max(1).min(100_000)).saturating_add(sub(widest, avg)).max(0);
-    clamp(w.saturating_add(PX - 1) / PX * PX)
-}
-
-/// A text area's content width for `cols` columns, as Chromium sizes it (measured): the font's
-/// average character width (`OS/2`, else the width of `0`), rounded up to a pixel where its
-/// fraction is half a pixel or more and kept exact otherwise, times `cols`, rounded up to a
-/// pixel, and a 15-pixel scroll bar.
-fn area_width(d: &Doc, n: usize, cols: i64) -> i64 {
-    let fs = size(d, n);
-    let face = face_of(d, n);
-    let cols = cols.max(1).min(100_000);
-    // The average width as a fraction (in 1/64 pixels): font units times size over units per em.
-    let (num, den) = match crate::text::face(d.fonts, face) {
-        Some(f) if f.average_width > 0 => {
-            // At the size kept finer (1/65536 pixels), as Chromium keeps it.
-            let fine = visual_of(d, n).fine.max(0).min(1 << 30);
-            ((f.average_width as i64).min(1 << 20).saturating_mul(fine), (f.units_per_em as i64).max(16).min(1 << 20).saturating_mul(1024))
-        }
-        _ => {
-            let mut adv = Advances::new();
-            (width(d.fonts, &mut adv, face, fs, b"0"), 1)
-        }
-    };
-    let exact = num / den;
-    let w = if exact % PX >= PX / 2 {
-        clamp(exact.saturating_add(PX - 1) / PX * PX).saturating_mul(cols)
-    } else {
-        // Exactly: the columns' width rounded up only at the end.
-        num.saturating_mul(cols).saturating_add(den - 1) / den
-    };
-    clamp(clamp(w.saturating_add(PX - 1) / PX * PX).saturating_add(15 * PX))
-}
-
-/// Control `n`'s average character width and its font's glyph box width, as `field_width`
-/// takes them.
-fn char_widths(d: &Doc, n: usize) -> (i64, i64) {
-    let fs = size(d, n);
-    let face = face_of(d, n);
-    let (avg, widest) = match crate::text::face(d.fonts, face) {
-        Some(f) if f.average_width > 0 => {
-            let upem = f.units_per_em as i64;
-            (scaled(f.average_width as i64, upem, fs, fs % PX != 0), scaled(f.bbox_width as i64, upem, fs, true))
-        }
-        _ => {
-            let mut adv = Advances::new();
-            let zero = width(d.fonts, &mut adv, face, fs, b"0");
-            (zero, zero)
-        }
-    };
-    (avg, widest)
-}
-
-/// The content size of control `n`, in 1/64 pixels.
-pub fn content_size(d: &Doc, n: usize) -> Option<(i64, i64)> {
-    let w = widget(d, n)?;
-    let fs = size(d, n);
-    let lh = line(d, n);
-    let mut adv = Advances::new();
-    Some(match w {
-        Widget::Field | Widget::Password => {
-            (field_width(d, n, count(d, n, b"size", 20)), lh)
-        }
-        Widget::Check | Widget::Radio => (13 * PX, 13 * PX),
-        Widget::Button => {
-            let (label, _) = state(d, n);
-            (width(d.fonts, &mut adv, face_of(d, n), fs, label.as_slice()), lh)
-        }
-        Widget::Select => {
-            let mut widest: i64 = 0;
-            for &o in options(d, n).as_slice() {
-                let t = text_content(d, o);
-                widest = widest.max(width(d.fonts, &mut adv, face_of(d, n), fs, t.as_slice()));
-            }
-            // The widest option, to a whole pixel, and room for the arrow.
-            (add(add(sub(widest, 1).max(0) / PX * PX, PX), 20 * PX), add(lh, 2 * PX))
-        }
-        Widget::Area => {
-            let cols = count(d, n, b"cols", 20);
-            let rows = count(d, n, b"rows", 2);
-            (area_width(d, n, cols), clamp(lh.saturating_mul(rows)))
-        }
-    })
-}
-
 /// Where control `n`'s baseline is, from the top of its border box `b` (whose borders and
 /// padding are set), for content `h` high: its text's, or the bottom of its border box.
 pub fn baseline(d: &Doc, n: usize, b: &Box, h: i64) -> Option<i64> {
     let w = widget(d, n)?;
     let top = b.content_top();
+    let bottom = add(add(top, h), add(b.padding[2], b.border[2]));
     match w {
-        Widget::Check | Widget::Radio | Widget::Area => Some(add(add(top, h), add(b.padding[2], b.border[2]))),
+        Widget::Check | Widget::Radio | Widget::Area => Some(bottom),
+        Widget::Select if rows(d, n).is_some() => Some(bottom),
+        Widget::Field if input_type(d, n).as_slice() == b"range" => Some(bottom),
+        // Its swatch's bottom.
+        Widget::Field if input_type(d, n).as_slice() == b"color" => Some(sub(add(top, h), 4 * PX)),
         _ => {
             let (a, ds, _) = metrics(d.fonts, face_of(d, n), size(d, n));
             Some(add(top, add(sub(h, add(a, ds)) / 2, a)))
@@ -379,13 +281,34 @@ fn disc(out: &mut Vec<Item>, cx: i64, cy: i64, rows: &[i64], argb: u32) {
     }
 }
 
+/// The options of list box `n`, `shown` of which fit its content box `(x, y, w, h)`, in text
+/// whose ascent is `a`.
+fn listed(d: &Doc, n: usize, (x, y, w, h): (i64, i64, i64, i64), shown: i64, a: i64, color: u32, out: &mut Vec<Item>) {
+    let one = h.max(0) / shown.max(1);
+    let mut top = y;
+    for &o in options(d, n).as_slice() {
+        if add(top, one) > add(y, h) {
+            break;
+        }
+        let t = fit(d, n, cased(d, n, option_text(d, o).as_slice()).as_slice(), w, false);
+        say(d, n, t, add(x, 2 * PX), add(top, a), color, out);
+        top = add(top, one);
+    }
+}
+
+/// A triangle of four rows pointing down, centered on `(cx, cy)`.
+fn pointer(out: &mut Vec<Item>, cx: i64, cy: i64, color: u32) {
+    for (k, &w) in [7i64, 5, 3, 1].iter().enumerate() {
+        fill(out, sub(cx, (w / 2).saturating_mul(PX)), add(cy, (k.min(3) as i64 - 2) * PX), w.saturating_mul(PX), PX, color);
+    }
+}
+
 /// `s` cut to fit `room` wide: its start, or (for `tail`) its end.
-fn fit(d: &Doc, face: usize, fs: i64, s: &[u8], room: i64, tail: bool) -> Vec<u8> {
-    let mut adv = Advances::new();
+fn fit(d: &Doc, n: usize, s: &[u8], room: i64, tail: bool) -> Vec<u8> {
     let mut from: usize = 0;
     let mut to = s.len();
     let mut budget = s.len();
-    while budget > 0 && from < to && width(d.fonts, &mut adv, face, fs, &s[from..to]) > room {
+    while budget > 0 && from < to && wide(d, n, &s[from..to]) > room {
         budget -= 1;
         if tail {
             from += 1;
@@ -416,7 +339,7 @@ fn flat_border(d: &Doc, b: &Box, out: &mut Vec<Item>) {
     }
     // A control with rounded corners is drawn as styled, with its stylesheet border (2px,
     // rounded), as Chromium draws it.
-    if crate::round::radii(&v, b.w, b.h).is_some() {
+    if crate::round::radii(d, &v, b.w, b.h).is_some() {
         return;
     }
     fill(out, b.x, b.y, b.w, b.h, GRAY);
@@ -442,8 +365,8 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
     let base = add(y, add(sub(ch, add(a, ds)) / 2, a));
     let focused = d.focus == n;
     flat_border(d, b, out);
+    let on = crate::gauge::accent(d, n);
     let (value, checked) = state(d, n);
-    let mut adv = Advances::new();
     match w {
         Widget::Field | Widget::Password => {
             let shown = if w == Widget::Password {
@@ -455,29 +378,31 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
                 }
                 dots
             } else {
-                value.clone()
+                cased(d, n, value.as_slice())
             };
             let room = sub(cw, PX).max(0);
-            let text = fit(d, face, fs, shown.as_slice(), room, focused);
+            let text = fit(d, n, shown.as_slice(), room, focused);
             if text.len() > 0 {
-                out.push(Item::Text { x, y: base, face, size: fs, argb: color, text: text.clone(), italic: false });
+                say(d, n, text.clone(), x, base, color, out);
             } else if let Some(p) = d.dom.attribute(n, b"placeholder") {
                 if let Some(l) = crate::placeholder::look(d, n) {
-                    let (a, ds, _) = metrics(d.fonts, l.face, l.size);
+                    let (a, ds, _) = metrics(d.fonts, face_of(d, l.node), size(d, l.node));
                     let base = add(y, add(sub(ch, add(a, ds)) / 2, a));
-                    let p = fit(d, l.face, l.size, p, room, false);
-                    out.push(Item::Text { x, y: base, face: l.face, size: l.size, argb: l.argb, text: p, italic: l.italic });
+                    let p = fit(d, l.node, cased(d, l.node, p).as_slice(), room, false);
+                    say_as(d, l.node, p, x, base, l.argb, l.italic, out);
                 }
             }
             if focused {
-                let at = add(x, width(d.fonts, &mut adv, face, fs, text.as_slice()));
+                let at = add(x, wide(d, n, text.as_slice()));
                 fill(out, at, sub(base, a), PX, add(a, ds), 0xff00_0000);
             }
         }
         Widget::Button => {
-            let tw = width(d.fonts, &mut adv, face, fs, value.as_slice());
-            out.push(Item::Text { x: add(x, sub(cw, tw) / 2), y: base, face, size: fs, argb: color, text: value, italic: false });
+            let value = cased(d, n, value.as_slice());
+            let tw = wide(d, n, value.as_slice());
+            say(d, n, value, add(x, sub(cw, tw) / 2), base, color, out);
         }
+        Widget::Check | Widget::Radio if visual_of(d, n).flow.bare => {}
         Widget::Check => {
             // A square as big as the box's shorter side, in whole pixels (13 by default; a
             // stretched checkbox is drawn bigger, as Chromium does), with the 13px design scaled
@@ -485,7 +410,7 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
             let side = (cw.min(ch).min(MAX_CHECK) / PX * PX).max(0);
             let left = add(x, sub(cw, side) / 2);
             let top = add(y, sub(ch, side) / 2);
-            fill(out, left, top, side, side, if checked { BLUE } else { GRAY });
+            fill(out, left, top, side, side, if checked { on } else { GRAY });
             if checked {
                 let thick = (side / 13).max(PX);
                 let mut r: usize = 0;
@@ -502,42 +427,41 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
         Widget::Radio => {
             let cx = add(x, cw / 2);
             let cy = add(y, ch / 2);
-            disc(out, cx, cy, RING.as_slice(), if checked { BLUE } else { GRAY });
+            disc(out, cx, cy, RING.as_slice(), if checked { on } else { GRAY });
             disc(out, cx, cy, INNER.as_slice(), WHITE);
             if checked {
-                disc(out, cx, cy, DOT.as_slice(), BLUE);
+                disc(out, cx, cy, DOT.as_slice(), on);
             }
         }
         Widget::Select => {
-            let text = fit(d, face, fs, value.as_slice(), sub(cw, 20 * PX).max(0), false);
-            out.push(Item::Text { x: add(x, 4 * PX), y: base, face, size: fs, argb: color, text, italic: false });
-            // A small triangle pointing down, near the right edge.
-            let cx = sub(add(x, cw), 9 * PX);
-            let cy = add(y, ch / 2);
-            let mut r: usize = 0;
-            while r < 4 {
-                let k = r as i64;
-                let w = 7 - 2 * k;
-                fill(out, sub(cx, (w / 2) * PX), add(cy, (k - 2) * PX), w * PX, PX, color);
-                r += 1;
+            if let Some(shown) = rows(d, n) {
+                listed(d, n, (x, y, cw, ch), shown, a, color, out);
+                return;
+            }
+            let (right, left) = arrow(d, n);
+            let text = fit(d, n, cased(d, n, value.as_slice()).as_slice(), sub(cw, right).max(0), false);
+            say(d, n, text, add(x, left), base, color, out);
+            if right > 0 {
+                // A small triangle pointing down, near the right edge.
+                pointer(out, sub(add(x, cw), 9 * PX), add(y, ch / 2), color);
             }
         }
         Widget::Area => {
-            let lh = line(d, n);
+            let lh = own_line(d, n);
             let mut top = y;
             let mut start: usize = 0;
             let mut i: usize = 0;
             let mut last_end = x;
-            let mut last_base = base;
+            let mut last_base = add(top, add(sub(lh, add(a, ds)) / 2, a));
             while i <= value.len() {
                 if i == value.len() || value[i] == b'\n' {
                     let base = add(top, add(sub(lh, add(a, ds)) / 2, a));
                     if add(top, lh) <= add(y, ch) || top == y {
-                        let t = fit(d, face, fs, &value[start..i], sub(cw, 16 * PX).max(0), false);
-                        last_end = add(x, width(d.fonts, &mut adv, face, fs, t.as_slice()));
+                        let t = fit(d, n, cased(d, n, &value[start..i]).as_slice(), sub(cw, 16 * PX).max(0), false);
+                        last_end = add(x, wide(d, n, t.as_slice()));
                         last_base = base;
                         if t.len() > 0 {
-                            out.push(Item::Text { x, y: base, face, size: fs, argb: color, text: t, italic: false });
+                            say(d, n, t, x, base, color, out);
                         }
                     }
                     top = add(top, lh.max(PX));
@@ -547,11 +471,10 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
             }
             if value.len() == 0 {
                 if let (Some(p), Some(l)) = (d.dom.attribute(n, b"placeholder"), crate::placeholder::look(d, n)) {
-                    let (a, ds, gap) = metrics(d.fonts, l.face, l.size);
-                    let lh = add(add(a, ds), gap);
-                    let base = add(y, add(sub(lh, add(a, ds)) / 2, a));
-                    let p = fit(d, l.face, l.size, p, sub(cw, 16 * PX).max(0), false);
-                    out.push(Item::Text { x, y: base, face: l.face, size: l.size, argb: l.argb, text: p, italic: l.italic });
+                    let (a, ds, _) = metrics(d.fonts, face_of(d, l.node), size(d, l.node));
+                    let base = add(y, add(sub(own_line(d, l.node), add(a, ds)) / 2, a));
+                    let p = fit(d, l.node, cased(d, l.node, p).as_slice(), sub(cw, 16 * PX).max(0), false);
+                    say_as(d, l.node, p, x, base, l.argb, l.italic, out);
                 }
             }
             if focused {
@@ -631,7 +554,7 @@ fn overlaps(x: i64, y: i64, bx: i64, by: i64, bw: i64, bh: i64) -> bool {
 /// or an inline element on a line there if it is inside that box.
 pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
     // The pixel in each box's own frame, turned back by the turned boxes around it.
-    let frames = crate::turned::frames(d, l, x, y);
+    let frames = crate::turned::frames(l, x, y);
     let mut found: Option<usize> = None;
     // The tree order of `found`'s element: boxes are laid out, and numbered, a block's children
     // after those of the blocks after it, so a box later in tree order isn't always a later box.
@@ -681,7 +604,7 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
         layer.push(z);
         layer_root.push(own_root);
         if let Some(b) = get(l.boxes.as_slice(), i) {
-            let (hx, hy) = crate::turned::at_box(&frames, i);
+            let (hx, hy) = crate::turned::at_box(l, &frames, i);
             let inside = |bx: i64, by: i64, bw: i64, bh: i64| overlaps(hx, hy, bx, by, bw, bh);
             // A cell takes half the border spacing around it; a list item, its marker.
             let (mut bx, mut by, mut bw, mut bh) = (b.x, b.y, b.w, b.h);
@@ -729,11 +652,7 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
             // Chromium hits a box with `opacity: 0`, but not a hidden one.
             let gone = b.kind != crate::Kind::Anonymous && !v.flow.visible;
             // Not where an `overflow` around it clips it away.
-            let (ox, oy) = crate::turned::at_box(&frames, b.parent);
-            let clipped = match crate::paint::clip_around(d, l.boxes.as_slice(), i) {
-                Some((cx, cy, cw, ch)) => !overlaps(ox, oy, cx, cy, cw, ch) || crate::paint::cut_by_corners(d, l.boxes.as_slice(), i, ox, oy),
-                None => false,
-            };
+            let clipped = crate::turned::clipped(d, l, &frames, i);
             let row_under = (b.kind == crate::Kind::Row && cell_table == Some(b.parent)) || in_slot(l.boxes.as_slice(), i);
             let rounded_out = crate::paint::outside_own_corners(d, b, hx, hy);
             if inside(bx, by, bw, bh) && !gone && !clipped && !row_under && !rounded_out {
@@ -759,8 +678,7 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
                 // Over an `<svg>`, the shape there.
                 if b.kind == crate::Kind::Image && crate::block::is_svg(d, b.node) {
                     let area = (add(b.x, b.content_left()), add(b.y, b.content_top()), b.content_width(), sub(b.h, b.vertical_extra()).max(0));
-                    let flip = l.mirrors.get(i).copied().unwrap_or((false, false));
-                    if let Some(shape) = crate::svg_paint::hit_flipped(d, b.node, area, flip, hx, hy) {
+                    if let Some(shape) = crate::svg_paint::hit(d, b.node, area, hx, hy) {
                         if up {
                             if z == top && r == top_rank {
                                 over = Some(shape);
@@ -780,7 +698,7 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
     }
     let mut span: Option<usize> = None;
     for s in l.spans.as_slice() {
-        let (hx, hy) = crate::turned::at_node(d, &frames, s.node);
+        let (hx, hy) = crate::turned::at_box(l, &frames, s.owner);
         if overlaps(hx, hy, s.x, s.y, s.w, s.h) {
             match span {
                 Some(t) if !contains(d, t, s.node) => {}

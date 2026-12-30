@@ -1,0 +1,96 @@
+//! Containment (CSS Containment 2 §3, §4): the sizes of boxes laid out as if they were empty, and
+//! which `content-visibility: auto` boxes are near enough the viewport to be laid out in full.
+//!
+//! The contents of a box contained in size are laid out in it all the same, and may overflow it.
+
+use crate::block::{add, clamp, get, sub};
+use crate::turned::Maps;
+use crate::{Box, Doc, Kind, visual_of};
+use visual::contain::{AUTO, HIDDEN, INLINE, SIZE};
+use visual::{Len, Visual};
+
+/// Whether box `b` is laid out as if empty across, and down. Not a table or its parts.
+pub fn held(d: &Doc, b: &Box) -> (bool, bool) {
+    if b.kind != Kind::Block && b.kind != Kind::InlineBlock && b.kind != Kind::Image {
+        return (false, false);
+    }
+    let c = visual_of(d, b.node).contain;
+    let both = b.away || c & SIZE != 0;
+    (both || c & INLINE != 0, both)
+}
+
+/// The content size of a box with `v` that is laid out as if empty: its `contain-intrinsic-`
+/// size, on axis `k` (0 across, 1 down).
+pub fn size(v: &Visual, k: usize) -> i64 {
+    match v.intrinsic.get(k) {
+        Some(Len::Px(x)) => clamp(*x).max(0),
+        _ => 0,
+    }
+}
+
+/// Marks every `content-visibility: auto` box as away from the viewport, and says whether there
+/// is any.
+pub fn hide(d: &Doc, boxes: &mut Vec<Box>) -> bool {
+    let mut any = false;
+    for b in boxes.iter_mut() {
+        if b.kind != Kind::Root && b.kind != Kind::Anonymous && visual_of(d, b.node).skips == AUTO {
+            b.away = true;
+            any = true;
+        }
+    }
+    any
+}
+
+/// The numbers of the boxes marked away that a layout shows to be near the viewport, or to be in
+/// view of a box that is. `judged` holds the boxes seen before, which keep what they were found.
+pub fn near(d: &Doc, boxes: &[Box], maps: &Maps, judged: &mut Vec<bool>) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    // For each box: whether its content is skipped, and what of the page is near enough for the
+    // boxes in it.
+    let (mx, my) = (px(d.width).saturating_mul(3) / 2, px(d.height).saturating_mul(3) / 2);
+    let mut skipped: Vec<bool> = Vec::new();
+    let mut room: Vec<(i64, i64, i64, i64)> = Vec::new();
+    for i in 0..boxes.len() {
+        let Some(b) = get(boxes, i) else {
+            break
+        };
+        let whole = (sub(0, mx), sub(0, my), add(px(d.width), mx), add(px(d.height), my));
+        let up = if i == 0 { false } else { skipped.get(b.parent).copied().unwrap_or(false) };
+        let (l, t, r, e) = if i == 0 { whole } else { room.get(b.parent).copied().unwrap_or(whole) };
+        let (x, y, w, h) = maps.rect(i, (b.x, b.y, b.w, b.h));
+        let v = visual_of(d, b.node);
+        let real = b.kind != Kind::Root && b.kind != Kind::Anonymous;
+        if b.away && !up && !judged.get(i).copied().unwrap_or(true) {
+            if let Some(slot) = judged.get_mut(i) {
+                *slot = true;
+            }
+            // Its sides at whole pixels; touching is enough only for a box with no area.
+            let bit = if w > 0 && h > 0 { 64 } else { 0 };
+            let (x1, y1, x2, y2) = (whole_px(x), whole_px(y), whole_px(add(x, w)), whole_px(add(y, h)));
+            if add(x1, bit) <= r && sub(x2, bit) >= l && add(y1, bit) <= e && sub(y2, bit) >= t {
+                out.push(i);
+            }
+        }
+        skipped.push(up || b.away || (real && v.skips == HIDDEN));
+        // The root's own `overflow` is the viewport's.
+        // Nothing is near in a box that clips and is out of the viewport itself.
+        let out_of_view = x > px(d.width) || add(x, w) < 0 || y > px(d.height) || add(y, h) < 0;
+        room.push(if real && v.flow.clips && b.parent > 0 && out_of_view {
+            (1 << 40, 1 << 40, 0, 0)
+        } else if real && v.flow.clips && b.parent > 0 {
+            (l.max(sub(x, mx)), t.max(sub(y, my)), r.min(add(add(x, w), mx)), e.min(add(add(y, h), my)))
+        } else {
+            (l, t, r, e)
+        });
+    }
+    out
+}
+
+fn px(v: i64) -> i64 {
+    v.max(0).min(1 << 20) * 64
+}
+
+/// The nearest whole pixel to `x`.
+fn whole_px(x: i64) -> i64 {
+    add(x, 32).div_euclid(64) * 64
+}

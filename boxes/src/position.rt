@@ -29,22 +29,22 @@ pub fn is_out(boxes: &[Box], i: usize) -> bool {
 /// boxes in it.
 fn positioned(d: &Doc, b: &Box) -> bool {
     // A closed details' slot contains the positioned boxes in it.
-    b.slot || (b.kind != Kind::Anonymous && b.kind != Kind::Root && visual_of(d, b.node).flow.position != Position::Static)
+    let v = visual_of(d, b.node);
+    b.slot || (b.kind != Kind::Anonymous && b.kind != Kind::Root && (v.flow.position != Position::Static || v.holds > 0))
 }
 
 /// The containing block of absolutely positioned box `i`: its nearest positioned ancestor's
-/// box, or the root box (the viewport) for none or for a `fixed` box.
+/// box, or the root box (the viewport) for none; a `fixed` one's is the nearest that is
+/// transformed, filtered or contained.
 pub fn containing(d: &Doc, boxes: &[Box], i: usize) -> usize {
     let Some(b) = get(boxes, i) else {
         return 0
     };
-    if visual_of(d, b.node).flow.position == Position::Fixed {
-        return 0;
-    }
+    let fixed = visual_of(d, b.node).flow.position == Position::Fixed;
     let mut p = b.parent;
     let mut steps: usize = 0;
     while p > 0 && p < boxes.len() && steps < boxes.len() {
-        if positioned(d, &boxes[p]) {
+        if positioned(d, &boxes[p]) && (!fixed || visual_of(d, boxes[p].node).holds > 1) {
             return p;
         }
         p = boxes[p].parent;
@@ -63,7 +63,8 @@ pub fn block_size(d: &Doc, boxes: &[Box], i: usize) -> (i64, Option<i64>) {
     if c == 0 {
         return (b.w, b.fixed_height);
     }
-    let w = add(b.content_width(), add(b.padding[1], b.padding[3]));
+    let g = visual_of(d, b.node).gutter;
+    let w = sub(add(b.content_width(), add(b.padding[1], b.padding[3])), add(g[0], g[1])).max(0);
     let h = match b.fixed_height {
         Some(h) => Some(add(h, add(b.padding[0], b.padding[2]))),
         None => None,
@@ -88,12 +89,12 @@ pub fn block_size(d: &Doc, boxes: &[Box], i: usize) -> (i64, Option<i64>) {
 /// The content width of an absolutely positioned box whose `width` is `auto` and whose `left`
 /// and `right` both resolve, in a containing block `cw` wide: what is left between them, less
 /// `extra` (its margins, borders and padding).
-pub fn stretched(v: &Visual, out: bool, cw: i64, extra: i64) -> Option<i64> {
+pub fn stretched(d: &Doc, v: &Visual, out: bool, cw: i64, extra: i64) -> Option<i64> {
     if !out {
         return None;
     }
-    let l = resolve(v.flow.inset[3], cw)?;
-    let r = resolve(v.flow.inset[1], cw)?;
+    let l = resolve(d, v.flow.inset[3], cw)?;
+    let r = resolve(d, v.flow.inset[1], cw)?;
     Some(sub(sub(cw, add(l, r)), extra).max(0))
 }
 
@@ -112,12 +113,15 @@ fn padding_box(d: &Doc, boxes: &[Box], c: usize) -> Area {
         return Area { x: 0, y: 0, w: clamp(d.width.max(0).saturating_mul(64)), h: clamp(d.height.max(0).saturating_mul(64)) };
     }
     match get(boxes, c) {
-        Some(b) => Area {
-            x: add(b.x, b.border[3]),
-            y: add(b.y, b.border[0]),
-            w: sub(b.w, add(b.border[1], b.border[3])).max(0),
-            h: sub(b.h, add(b.border[0], b.border[2])).max(0),
-        },
+        Some(b) => {
+            let g = visual_of(d, b.node).gutter;
+            Area {
+                x: add(add(b.x, b.border[3]), g[0]),
+                y: add(b.y, b.border[0]),
+                w: sub(b.w, add(add(b.border[1], b.border[3]), add(g[0], g[1]))).max(0),
+                h: sub(b.h, add(b.border[0], b.border[2])).max(0),
+            }
+        }
         None => Area { x: 0, y: 0, w: 0, h: 0 },
     }
 }
@@ -150,6 +154,36 @@ fn shift(boxes: &mut Vec<Box>, i: usize, dx: i64, dy: i64) {
     }
 }
 
+/// The content height of box `p` that percentages of the offsets in it are of; none if its
+/// content makes it.
+fn known_height(d: &Doc, boxes: &[Box], p: usize) -> Option<i64> {
+    let mut b = get(boxes, p)?;
+    if b.kind == Kind::Anonymous {
+        b = get(boxes, b.parent)?;
+    }
+    let h = sub(b.h, b.vertical_extra()).max(0);
+    if b.kind != Kind::Block || b.out || b.fixed_height.is_some() {
+        return Some(h);
+    }
+    // A flex or grid container may have stretched it.
+    if let Some(q) = get(boxes, b.parent) {
+        if q.flex || q.grid {
+            return Some(h);
+        }
+    }
+    let v = visual_of(d, b.node);
+    if v.height == Len::Auto { None } else { Some(h) }
+}
+
+/// Offset `l` down in a block `h` high: a percentage of a height that isn't known is `auto`.
+fn down(d: &Doc, l: Len, h: Option<i64>) -> Option<i64> {
+    match (l, h) {
+        (_, Some(h)) => resolve(d, l, h),
+        (Len::Px(x), None) => Some(x),
+        _ => None,
+    }
+}
+
 /// How far box `i`, already moved with its parent, moves of its own accord.
 fn offset(d: &Doc, boxes: &mut Vec<Box>, i: usize, moved: (i64, i64)) -> (i64, i64) {
     let Some(b) = get(boxes.as_slice(), i) else {
@@ -165,16 +199,17 @@ fn offset(d: &Doc, boxes: &mut Vec<Box>, i: usize, moved: (i64, i64)) -> (i64, i
             return (0, 0);
         }
         // Offsets from where it is, the percentages of its parent's content box.
-        let (cw, ch) = match get(boxes.as_slice(), b.parent) {
-            Some(p) => (p.content_width(), sub(p.h, p.vertical_extra()).max(0)),
-            None => (0, 0),
+        let cw = match get(boxes.as_slice(), b.parent) {
+            Some(p) => p.content_width(),
+            None => 0,
         };
-        let dx = match (resolve(inset[3], cw), resolve(inset[1], cw)) {
+        let ch = known_height(d, boxes.as_slice(), b.parent);
+        let dx = match (resolve(d, inset[3], cw), resolve(d, inset[1], cw)) {
             (Some(l), _) => l,
             (None, Some(r)) => 0 - r.max(-(1 << 40)).min(1 << 40),
             _ => 0,
         };
-        let dy = match (resolve(inset[0], ch), resolve(inset[2], ch)) {
+        let dy = match (down(d, inset[0], ch), down(d, inset[2], ch)) {
             (Some(t), _) => t,
             (None, Some(btm)) => 0 - btm.max(-(1 << 40)).min(1 << 40),
             _ => 0,
@@ -192,19 +227,19 @@ fn offset(d: &Doc, boxes: &mut Vec<Box>, i: usize, moved: (i64, i64)) -> (i64, i
         Some((s, n)) => Area { x: a.x, y: add(a.y, s), w: a.w, h: n },
         None => a,
     };
-    let (l, r) = (resolve(inset[3], a.w), resolve(inset[1], a.w));
-    let (t, btm) = (resolve(inset[0], a.h), resolve(inset[2], a.h));
+    let (l, r) = (resolve(d, inset[3], a.w), resolve(d, inset[1], a.w));
+    let (t, btm) = (resolve(d, inset[0], a.h), resolve(d, inset[2], a.h));
     let margin = b.margin;
     let vextra = b.vertical_extra();
     // A height from the containing block's: a percentage of it, or what is left between `top`
     // and `bottom`.
     let mut h = b.h;
     match v.height {
-        Len::Pct(_, _) => {
+        Len::Pct(_, _) | Len::Math(_, _) => {
             // An image's or a control's height was its intrinsic one where the percentage
             // didn't resolve in flow.
             if b.fixed_height.is_none() || b.kind == Kind::Image {
-                if let Some(x) = resolve(v.height, a.h) {
+                if let Some(x) = resolve(d, v.height, a.h) {
                     h = if v.border_box { x.max(vextra) } else { add(x.max(0), vextra) };
                 }
             }
@@ -251,18 +286,6 @@ fn offset(d: &Doc, boxes: &mut Vec<Box>, i: usize, moved: (i64, i64)) -> (i64, i
     (sub(x, bx), sub(y, by))
 }
 
-/// How far box `i`'s `transform` moves it: its translation, percentages of its own border box.
-fn translated(d: &Doc, boxes: &[Box], i: usize) -> (i64, i64) {
-    let Some(b) = get(boxes, i) else {
-        return (0, 0)
-    };
-    if b.kind == Kind::Anonymous || b.kind == Kind::Root {
-        return (0, 0);
-    }
-    let t = visual_of(d, b.node).flow.translate;
-    (resolve(t[0], b.w).unwrap_or(0), resolve(t[1], b.h).unwrap_or(0))
-}
-
 /// Moves the positioned boxes, on the page, to where their offsets put them, with everything
 /// in them.
 pub fn place(d: &Doc, boxes: &mut Vec<Box>) {
@@ -278,59 +301,8 @@ pub fn place(d: &Doc, boxes: &mut Vec<Box>) {
         let (px, py) = if p < i && p < moved.len() { moved[p] } else { (0, 0) };
         shift(boxes, i, px, py);
         let (ox, oy) = offset(d, boxes, i, (px, py));
-        let (tx, ty) = translated(d, boxes.as_slice(), i);
-        let (ox, oy) = (add(ox, tx), add(oy, ty));
         shift(boxes, i, ox, oy);
         moved.push((add(px, ox), add(py, oy)));
         i += 1;
-    }    // Inner boxes scale first, so an outer scaling scales them again.
-    for k in 1..n {
-        let i = n - k;
-        scale(d, boxes, i);
-    }
-}
-
-/// `v` scaled by `f` millionths.
-fn by(v: i64, f: i64) -> i64 {
-    clamp(clamp(v).saturating_mul(f.max(-1_000_000_000).min(1_000_000_000)) / 1_000_000)
-}
-
-/// Scales box `i` and the boxes in it by its `transform`'s scaling, about its center. A box's
-/// parent comes before it. A negative scaling mirrors the boxes about the origin (their sizes
-/// stay positive; what is in each is drawn unmirrored).
-fn scale(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
-    let Some(b) = get(boxes.as_slice(), i) else {
-        return
-    };
-    if b.kind == Kind::Anonymous || b.kind == Kind::Root {
-        return;
-    }
-    let v = visual_of(d, b.node);
-    let s = v.flow.scale;
-    let (sx, sy) = (s[0].max(-1_000_000_000).min(1_000_000_000), s[1].max(-1_000_000_000).min(1_000_000_000));
-    if sx == 1_000_000 && sy == 1_000_000 {
-        return;
-    }
-    // About its `transform-origin`, the middle unless it says otherwise.
-    let at = |l: visual::Len, size: i64| -> i64 { crate::block::resolve(l, size).unwrap_or(size / 2) };
-    let (ox, oy) = (add(b.x, at(v.origin[0], b.w)), add(b.y, at(v.origin[1], b.h)));
-    let n = boxes.len();
-    let mut inside: Vec<bool> = Vec::new();
-    for j in 0..n {
-        let Some(bj) = boxes.get_mut(j) else {
-            break
-        };
-        let p = bj.parent;
-        let yes = j == i || (j > i && p < j && p < inside.len() && inside[p]);
-        inside.push(yes);
-        if yes {
-            // Both edges mapped; the box is between them.
-            let (x1, x2) = (add(ox, by(sub(bj.x, ox), sx)), add(ox, by(sub(add(bj.x, bj.w), ox), sx)));
-            let (y1, y2) = (add(oy, by(sub(bj.y, oy), sy)), add(oy, by(sub(add(bj.y, bj.h), oy), sy)));
-            bj.x = x1.min(x2);
-            bj.y = y1.min(y2);
-            bj.w = sub(x1.max(x2), x1.min(x2));
-            bj.h = sub(y1.max(y2), y1.min(y2));
-        }
     }
 }

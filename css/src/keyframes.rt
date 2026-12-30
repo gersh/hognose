@@ -1,19 +1,22 @@
-//! `@keyframes` (CSS Animations 1 §3): each animation's first and last frames, the declarations
-//! of its `0%` (`from`) and `100%` (`to`) keyframes. A page is laid out as it is when it has
-//! just loaded, where an animation that has started is at its first frame (its last, if it runs
-//! in reverse). `@-webkit-keyframes` is the same rule. A later rule of the same name replaces an
-//! earlier one; keyframes with the same selector are merged, later declarations last.
+//! `@keyframes` (CSS Animations 1 §3): each animation's frames, in the order they come.
+//! `@-webkit-keyframes` is the same rule. A later rule of the same name replaces an earlier one;
+//! keyframes with the same selector are merged, later declarations last.
 
 use crate::parse::{Decl, declarations, lower, skip_value};
 use crate::syntax::{Tok, tokenize};
+
+/// One keyframe: how far along the animation it is, from 0 to a million, and its declarations.
+#[derive(Clone, Drop)]
+pub struct Frame {
+    pub at: i64,
+    pub decls: Vec<Decl>,
+}
 
 /// One `@keyframes` rule.
 #[derive(Clone, Drop)]
 pub struct Keyframes {
     pub name: Vec<u8>,
-    /// The declarations of its `0%` keyframes, then of its `100%` ones.
-    pub first: Vec<Decl>,
-    pub last: Vec<Decl>,
+    pub frames: Vec<Frame>,
 }
 
 /// The `@keyframes` rules of `sheets`, in order, wherever they are (in `@media` blocks too).
@@ -41,14 +44,14 @@ pub fn table(sheets: &[Vec<u8>]) -> Vec<Keyframes> {
             match rule(toks, i) {
                 Some((k, next)) => {
                     // A later rule of the same name replaces the earlier.
-                    let mut kept: Vec<Keyframes> = Vec::new();
-                    for o in out.as_slice() {
-                        if o.name != k.name {
-                            kept.push(o.clone());
+                    match out.iter().position(|o| o.name == k.name) {
+                        Some(at) => {
+                            if let Some(slot) = out.get_mut(at) {
+                                *slot = k;
+                            }
                         }
+                        None => out.push(k),
                     }
-                    out = kept;
-                    out.push(k);
                     i = next.max(i.saturating_add(1));
                 }
                 None => i = i.saturating_add(1),
@@ -58,14 +61,23 @@ pub fn table(sheets: &[Vec<u8>]) -> Vec<Keyframes> {
     out
 }
 
-/// The keyframes rule of `name`, if there is one.
-pub fn find<'a>(table: &'a [Keyframes], name: &[u8]) -> Option<&'a Keyframes> {
-    for k in table {
-        if k.name.as_slice() == name {
-            return Some(k);
+/// Adds the declarations of a keyframe at `at` to `frames`, which are in order.
+fn add(frames: &mut Vec<Frame>, at: i64, decls: &[Decl]) {
+    for f in frames.iter_mut() {
+        if f.at == at {
+            f.decls.extend_from_slice(decls);
+            return;
         }
     }
-    None
+    let mut after = 0usize;
+    for f in frames.iter() {
+        if f.at < at {
+            after = after.saturating_add(1);
+        }
+    }
+    let rest = frames.split_off(after.min(frames.len()));
+    frames.push(Frame { at, decls: decls.to_vec() });
+    frames.extend_from_slice(rest.as_slice());
 }
 
 /// The `@keyframes` rule whose at-keyword is `toks[at]`, and where it ends.
@@ -90,15 +102,15 @@ fn rule(toks: &[Tok], at: usize) -> Option<(Keyframes, usize)> {
     // The block: `{` at `i`, to its `}`.
     let end = skip_value(toks, i);
     let close = end.saturating_sub(1).min(toks.len());
-    let mut k = Keyframes { name, first: Vec::new(), last: Vec::new() };
+    let mut k = Keyframes { name, frames: Vec::new() };
     let mut j = i.saturating_add(1);
     for _ in 0..toks.len() {
         if j >= close {
             break;
         }
         // A keyframe's selectors run to its `{`.
-        let mut first = false;
-        let mut last = false;
+        let mut places: Vec<i64> = Vec::new();
+        let mut valid = true;
         let mut s = j;
         for _ in 0..toks.len() {
             if s >= close {
@@ -106,17 +118,18 @@ fn rule(toks: &[Tok], at: usize) -> Option<(Keyframes, usize)> {
             }
             match &toks[s] {
                 Tok::OpenCurly => break,
-                Tok::Ident(w) => {
-                    let w = lower(w.as_slice());
-                    first = first || w.as_slice() == b"from";
-                    last = last || w.as_slice() == b"to";
-                }
-                Tok::Percentage(p) => {
-                    let p = p.as_slice();
-                    first = first || is_zero(p);
-                    last = last || is_hundred(p);
-                }
-                _ => {}
+                Tok::Whitespace | Tok::Comma => {}
+                Tok::Ident(w) => match lower(w.as_slice()).as_slice() {
+                    b"from" => places.push(0),
+                    b"to" => places.push(1_000_000),
+                    _ => valid = false,
+                },
+                // Millionths of a percent.
+                Tok::Percentage(p) => match crate::calc::number(p.as_slice()) {
+                    Some(x) if x >= 0 && x <= 100_000_000 => places.push(x / 100),
+                    _ => valid = false,
+                },
+                _ => valid = false,
             }
             s = s.saturating_add(1);
         }
@@ -125,39 +138,12 @@ fn rule(toks: &[Tok], at: usize) -> Option<(Keyframes, usize)> {
         }
         let block_end = skip_value(toks, s);
         let decls = declarations(toks, s.saturating_add(1), block_end.saturating_sub(1));
-        if first {
-            k.first.extend_from_slice(decls.as_slice());
-        }
-        if last {
-            k.last.extend_from_slice(decls.as_slice());
+        if valid {
+            for &at in places.as_slice() {
+                add(&mut k.frames, at, decls.as_slice());
+            }
         }
         j = block_end.max(j.saturating_add(1));
     }
     Some((k, end))
-}
-
-/// Whether a percentage's number is 0 (`0`, `0.0`, `-0`).
-fn is_zero(p: &[u8]) -> bool {
-    let mut digit = false;
-    for &c in p {
-        match c {
-            b'0' => digit = true,
-            b'.' | b'+' | b'-' => {}
-            _ => return false,
-        }
-    }
-    digit
-}
-
-/// Whether a percentage's number is 100 (`100`, `100.0`).
-fn is_hundred(p: &[u8]) -> bool {
-    if !p.starts_with(b"100") {
-        return false;
-    }
-    for &c in &p[3..] {
-        if c != b'0' && c != b'.' {
-            return false;
-        }
-    }
-    true
 }

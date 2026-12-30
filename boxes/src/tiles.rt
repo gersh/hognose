@@ -1,0 +1,147 @@
+//! The tiles of a background's gradients (CSS Backgrounds 3 §3.4 to §3.9): each layer's own
+//! size, place and repetition, drawn inside the background's painting area.
+
+use crate::block::{add, clamp, resolve, sub};
+use crate::paint::Item;
+use crate::{Doc, gradient};
+use raster::Shape;
+use visual::backdrop::Size;
+use visual::decor::{Dir, Gradient, NO_LAYER};
+use visual::tiles::{Repeat, Tile};
+
+/// The most tiles drawn of one layer, from the top.
+const MOST: i64 = 16384;
+
+/// Along one axis: the first tile's start, the step from one to the next, and
+/// how many there are, to cover `clip` (start and size) for tiles `size` big placed at `at` from
+/// `start`, in an area `room` big.
+fn run(repeat: Repeat, start: i64, room: i64, at: i64, size: i64, clip: (i64, i64)) -> (i64, i64, i64) {
+    let whole = room / size.max(1);
+    let (first, step) = match repeat {
+        Repeat::Once => return (add(start, at), size, 1),
+        Repeat::Space if whole < 1 => return (add(start, at), size, 1),
+        Repeat::Space if whole > 1 => (start, add(size, sub(room, size.saturating_mul(whole)) / (whole - 1).max(1))),
+        // One tile fits: it is placed as given, and no other touches it.
+        Repeat::Space => return (add(start, at), size, 1),
+        _ => (add(start, at), size),
+    };
+    let step = step.max(1);
+    // The tile the painting area starts in.
+    let back = sub(clip.0, first).div_euclid(step);
+    let first = add(first, back.saturating_mul(step));
+    let count = add(sub(add(clip.0, clip.1), first), step - 1) / step;
+    (first, step, count.max(0))
+}
+
+fn side(d: &Doc, tile: &Tile, across: bool, area: i64) -> i64 {
+    let given = match tile.size {
+        Size::Given(w, h) => resolve(d, if across { w } else { h }, area),
+        _ => None,
+    };
+    let size = given.unwrap_or(area).max(0);
+    if tile.repeat[if across { 0 } else { 1 }] == Repeat::Round && size > 0 {
+        let n = (add(area, size / 2) / size).max(1);
+        return area / n;
+    }
+    size
+}
+
+/// The start and size of a run from `at`, `size` long, its ends moved to whole pixels.
+fn whole(at: i64, size: i64) -> (i64, i64) {
+    let near = |v: i64| add(v, 32).div_euclid(64).saturating_mul(64);
+    let start = near(at);
+    (start, sub(near(add(at, size)), start).max(0))
+}
+
+/// The tiles of gradient `g` over `area`, where they show in `clip`.
+fn tiled(d: &Doc, out: &mut Vec<Item>, g: &Gradient, tile: &Tile, area: Shape, clip: Shape) {
+    let w = side(d, tile, true, area.w);
+    let h = side(d, tile, false, area.h);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let at = |l: visual::Len, room: i64| resolve(d, l, room).unwrap_or(0);
+    let (mut x, mut across, mut columns) = run(tile.repeat[0], area.x, area.w, at(tile.x, sub(area.w, w)), w, (clip.x, clip.w));
+    let (mut y, mut down, mut rows) = run(tile.repeat[1], area.y, area.h, at(tile.y, sub(area.h, h)), h, (clip.y, clip.h));
+    let (mut w, mut h) = (w, h);
+    // A tile that doesn't repeat has its edges on whole pixels.
+    if tile.repeat[0] == Repeat::Once {
+        (x, w) = whole(x, w);
+    }
+    if tile.repeat[1] == Repeat::Once {
+        (y, h) = whole(y, h);
+    }
+    // A linear gradient straight down is the same all across, so touching tiles are one.
+    let (dx, dy) = match g.dir {
+        Dir::Radial(_) | Dir::Conic(_) => (1, 1),
+        dir => gradient::direction(dir, w, h),
+    };
+    if dx == 0 && across == w && columns > 1 {
+        w = clamp(w.saturating_mul(columns));
+        across = w;
+        columns = 1;
+    }
+    if dy == 0 && down == h && rows > 1 {
+        h = clamp(h.saturating_mul(rows));
+        down = h;
+        rows = 1;
+    }
+    let columns = columns.min(MOST);
+    let rows = rows.min(MOST / columns.max(1));
+    let left = x;
+    for _ in 0..rows {
+        x = left;
+        for _ in 0..columns {
+            if let Some(item) = gradient::item(d, g, Shape { x, y, w, h, radii: [0; 8] }) {
+                out.push(item);
+            }
+            x = add(x, across);
+        }
+        y = add(y, down);
+    }
+}
+
+/// A background's layers with `tiles` for its gradients, from the bottom one up, over `area`
+/// and inside `clip`, its `url()` image's `picture` among them.
+pub fn layers(d: &Doc, out: &mut Vec<Item>, v: &visual::Visual, tiles: &[Tile; 8], area: Shape, clip: Shape, picture: Option<Item>) {
+    let decor = &v.decor;
+    let n = &decor.layers;
+    let [a, b, c, e, f, g] = decor.deeper;
+    let of = [
+        (decor.gradient, n[0]),
+        (decor.under, n[1]),
+        (a, n[3]),
+        (b, n[4]),
+        (c, n[5]),
+        (e, n[6]),
+        (f, n[7]),
+        (g, n[8]),
+    ];
+    out.push(Item::Clip { x: clip.x, y: clip.y, w: clip.w, h: clip.h });
+    if clip.radii != [0; 8] {
+        out.push(Item::Corners { shape: clip });
+    }
+    // The gradients are in their layers' order, top first; the picture is between two of them.
+    let mut picture = picture;
+    let level = n[2];
+    for k in 0..8 {
+        let Some(&(Some(g), layer)) = of.get(7 - k) else {
+            continue
+        };
+        if layer == NO_LAYER {
+            continue;
+        }
+        if layer < level {
+            if let Some(p) = picture.take() {
+                out.push(p);
+            }
+        }
+        if let Some(tile) = tiles.get(7 - k) {
+            tiled(d, out, &g, tile, area, clip);
+        }
+    }
+    if let Some(p) = picture {
+        out.push(p);
+    }
+    out.push(Item::Unclip);
+}

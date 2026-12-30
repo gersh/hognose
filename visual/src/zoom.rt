@@ -1,0 +1,268 @@
+//! `zoom` (CSS Viewport 1 §7, as Chromium has it): every length of an element is as many times
+//! longer as its `zoom` and those around it come to, but for percentages. An element's values
+//! are computed, and inherited, as if there were none, with borders the exception, which are
+//! rounded to whole pixels after they are zoomed; then each element's are scaled at the end.
+//! What is in an `<svg>` is in its own units.
+
+use css::syntax::Tok;
+use html::{Dom, Ns, Tag};
+use crate::*;
+use crate::decor::{Dir, Shadow};
+use crate::grid::{Grids, Size, Tracks};
+use crate::transform::{Moves, Part, Step};
+
+/// The value 1, in millionths.
+pub const ONE: i64 = 1_000_000;
+
+/// A `zoom`: a number or a percentage, not negative; `normal` and 0 are 1.
+pub fn parse(v: &[Tok]) -> Option<Spec> {
+    let x = match v {
+        [Tok::Number(n)] => values::number(n.as_slice())?,
+        [Tok::Percentage(n)] => values::number(n.as_slice())? / 100,
+        [Tok::Ident(w)] => match lower(w.as_slice()).as_slice() {
+            b"normal" | b"reset" => ONE,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if x < 0 {
+        return None;
+    }
+    Some(Spec::Number(if x == 0 { ONE } else { x.max(100).min(1000 * ONE) }))
+}
+
+/// Zooms `a` and `b` together.
+pub fn both(a: i64, b: i64) -> i64 {
+    (a.max(100).min(1000 * ONE).saturating_mul(b.max(100).min(1000 * ONE)) / ONE).max(100).min(1000 * ONE)
+}
+
+/// `x` zoomed by `z`.
+pub fn times(x: i64, z: i64) -> i64 {
+    if z == ONE { x } else { (x.max(-MAX_LENGTH).min(MAX_LENGTH).saturating_mul(z) / ONE).max(-MAX_LENGTH).min(MAX_LENGTH) }
+}
+
+/// What `times` made `x` from.
+pub fn undone(x: i64, z: i64) -> i64 {
+    if z == ONE { x } else { (x.max(-MAX_LENGTH).min(MAX_LENGTH).saturating_mul(ONE) / z.max(1)).max(-MAX_LENGTH).min(MAX_LENGTH) }
+}
+
+/// `l` zoomed by `z`; a program is copied to say so.
+fn len(l: &mut Len, z: i64, programs: &mut Vec<css::math::Math>) {
+    *l = match *l {
+        Len::Px(x) => Len::Px(times(x, z)),
+        Len::Pct(p, x) => Len::Pct(p, times(x, z)),
+        Len::Math(k, zero) => {
+            let n = programs.len();
+            let copy = match programs.get((k & values::MATH_NUMBER) as usize) {
+                Some(m) => m.zoomed(css::math::over(f64::rounded_from(z), 1000000.0)),
+                None => return,
+            };
+            if n >= values::MATH_NUMBER as usize {
+                return;
+            }
+            programs.push(copy);
+            Len::Math((n as u32) | (k & values::MATH_FLOOR), times(zero, z))
+        }
+        other => other,
+    };
+}
+
+fn shadows(all: &mut [Shadow; 4], z: i64) {
+    for s in all.iter_mut() {
+        s.x = times(s.x, z);
+        s.y = times(s.y, z);
+        s.blur = times(s.blur, z);
+        s.spread = times(s.spread, z);
+    }
+}
+
+fn gradient(g: &mut Option<decor::Gradient>, z: i64, m: &mut Vec<css::math::Math>) {
+    let Some(g) = g else {
+        return
+    };
+    match &mut g.dir {
+        Dir::Radial(r) => {
+            if let Some(size) = &mut r.size {
+                for l in size.iter_mut() {
+                    len(l, z, m);
+                }
+            }
+            for l in r.at.iter_mut() {
+                len(l, z, m);
+            }
+        }
+        Dir::Conic(c) => {
+            for l in c.at.iter_mut() {
+                len(l, z, m);
+            }
+        }
+        _ => {}
+    }
+    for s in g.stops.iter_mut() {
+        if let Some(l) = &mut s.at {
+            len(l, z, m);
+        }
+    }
+}
+
+fn back(b: &mut backdrop::Back, z: i64, m: &mut Vec<css::math::Math>) {
+    len(&mut b.x, z, m);
+    len(&mut b.y, z, m);
+    if let backdrop::Size::Given(w, h) = &mut b.size {
+        len(w, z, m);
+        len(h, z, m);
+    }
+}
+
+/// Track list `k` zoomed: a copy's number.
+fn tracks(k: u32, z: i64, grids: &mut Grids) -> u32 {
+    let Some(t) = grids.tracks.get((k as usize).wrapping_sub(1)) else {
+        return k
+    };
+    let mut t: Tracks = t.clone();
+    for one in t.list.iter_mut() {
+        for size in [&mut one.min, &mut one.max] {
+            if let Size::Len(l) | Size::Fit(l) = size {
+                len(l, z, &mut grids.math);
+            }
+        }
+    }
+    grids.tracks.push(t);
+    grids.tracks.len().min(u32::MAX as usize) as u32
+}
+
+fn part(p: &mut Part, z: i64, m: &mut Vec<css::math::Math>) {
+    let whole = css::math::over(f64::rounded_from(z), 1000000.0);
+    for list in [&mut p.steps, &mut p.from, &mut p.to] {
+        for s in list.iter_mut() {
+            match s {
+                Step::Move(x, y, far) => {
+                    len(x, z, m);
+                    len(y, z, m);
+                    *far = times(*far, z);
+                }
+                Step::Matrix(of) => {
+                    for k in [12usize, 13, 14] {
+                        if let Some(v) = of.get_mut(k) {
+                            *v = css::math::times(*v, whole);
+                        }
+                    }
+                    for k in [3usize, 7, 11] {
+                        if let Some(v) = of.get_mut(k) {
+                            *v = css::math::over(*v, whole);
+                        }
+                    }
+                }
+                Step::Far(d) => *d = times(*d, z),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `v` zoomed by its `zoom`.
+fn visual(v: &mut Visual, grids: &mut Grids) {
+    let z = v.zoom;
+    v.fine = times(v.fine, z).max(0).min(values::MAX_FONT * 1024);
+    v.font_size = v.fine / 1024;
+    if let LineHeight::Px(x) = &mut v.line_height {
+        *x = times(*x, z);
+    }
+    v.spacing = times(v.spacing, z) / 64 * 64;
+    v.letter = times(v.letter, z);
+    v.word = times(v.word, z);
+    if let VAlign::Raise(x) = &mut v.valign {
+        *x = times(*x, z);
+    }
+    let m = &mut grids.math;
+    for s in [&mut v.margin, &mut v.padding] {
+        len(&mut s.top, z, m);
+        len(&mut s.right, z, m);
+        len(&mut s.bottom, z, m);
+        len(&mut s.left, z, m);
+    }
+    for l in [&mut v.width, &mut v.height, &mut v.min_width, &mut v.min_height, &mut v.max_width, &mut v.max_height, &mut v.indent] {
+        len(l, z, m);
+    }
+    for l in v.origin.iter_mut() {
+        len(l, z, m);
+    }
+    for l in v.eye.iter_mut() {
+        len(l, z, m);
+    }
+    for l in v.intrinsic.iter_mut() {
+        len(l, z, m);
+    }
+    let f = &mut v.flow;
+    for l in [&mut f.column_width, &mut f.basis, &mut f.column_gap, &mut f.row_gap] {
+        len(l, z, m);
+    }
+    for l in f.inset.iter_mut() {
+        len(l, z, m);
+    }
+    f.perspective = times(f.perspective, z);
+    f.origin_z = times(f.origin_z, z);
+    f.blur = times(f.blur, z);
+    let d = &mut v.decor;
+    for l in d.radii.iter_mut() {
+        len(l, z, m);
+    }
+    gradient(&mut d.gradient, z, m);
+    gradient(&mut d.under, z, m);
+    for g in d.deeper.iter_mut() {
+        gradient(g, z, m);
+    }
+    shadows(&mut d.shadows, z);
+    shadows(&mut d.text_shadows, z);
+    back(&mut d.back, z, m);
+    back(&mut d.mask, z, m);
+    d.outline.width = if d.outline.width > 0 { snap(times(d.outline.width, z)) } else { 0 };
+    d.outline.offset = times(d.outline.offset, z);
+    for x in [&mut d.line.thickness, &mut d.line.offset] {
+        if *x != textline::AUTO {
+            *x = times(*x, z);
+        }
+    }
+    v.grid.columns = tracks(v.grid.columns, z, grids);
+    v.grid.rows = tracks(v.grid.rows, z, grids);
+    v.grid.auto_columns = tracks(v.grid.auto_columns, z, grids);
+    v.grid.auto_rows = tracks(v.grid.auto_rows, z, grids);
+    if let Some(set) = grids.tiles.get((v.decor.tiles as usize).wrapping_sub(1)) {
+        let mut set = *set;
+        for t in set.iter_mut() {
+            len(&mut t.x, z, &mut grids.math);
+            len(&mut t.y, z, &mut grids.math);
+            if let backdrop::Size::Given(w, h) = &mut t.size {
+                len(w, z, &mut grids.math);
+                len(h, z, &mut grids.math);
+            }
+        }
+        grids.tiles.push(set);
+        v.decor.tiles = grids.tiles.len().min(u32::MAX as usize) as u32;
+    }
+    if let Some(moves) = grids.moves.get((v.moves as usize).wrapping_sub(1)) {
+        let mut moves: Moves = moves.clone();
+        for p in moves.parts.iter_mut() {
+            part(p, z, &mut grids.math);
+        }
+        grids.moves.push(moves);
+        v.moves = grids.moves.len().min(u32::MAX as usize) as u32;
+    }
+}
+
+/// Whether node `n` is inside an `<svg>`.
+fn drawn(dom: &Dom, n: usize) -> bool {
+    match dom.parent(n) {
+        Some(p) => dom.element(p).is_some_and(|e| e.ns == Ns::Svg && e.tag != Tag::Foreignobject),
+        None => false,
+    }
+}
+
+/// Zooms the computed `values` of every node.
+pub fn apply(dom: &Dom, values: &mut Vec<Visual>, grids: &mut Grids) {
+    for (n, v) in values.iter_mut().enumerate() {
+        if v.zoom != ONE && !drawn(dom, n) {
+            visual(v, grids);
+        }
+    }
+}

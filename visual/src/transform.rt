@@ -1,0 +1,390 @@
+//! Transforms (CSS Transforms 1 and 2): the `translate`, `rotate` and `scale` properties and
+//! `transform`'s list of functions, each kept as the steps it makes, in that order. `boxes` makes
+//! a matrix of them once it knows the box their percentages are of.
+//!
+//! Between two keyframes, steps of the same kind are blended one by one, a list that is shorter
+//! taking steps that do nothing, and what is left from the first that differ is blended as
+//! matrices (Transforms 1 §11, 2 §13).
+
+use css::syntax::Tok;
+use crate::Len;
+use crate::grid::Raw;
+use crate::turn::angle;
+use crate::values::{Basis, MAX_LENGTH, Spec, components, ident, len_of, length_in, number};
+
+#[derive(Clone, Copy, Drop)]
+pub enum Step {
+    /// Across, down and toward the viewer (1/64 pixels).
+    Move(Len, Len, i64),
+    Scale(f64, f64, f64),
+    /// About an axis, by degrees.
+    Turn([f64; 3], f64),
+    /// The angles of `skew()`, in degrees.
+    Skew(f64, f64),
+    /// `matrix3d()`'s numbers, a column at a time, lengths in pixels.
+    Matrix([f64; 16]),
+    /// `perspective()`: how far away the viewer is (1/64 pixels), 0 for `none`.
+    Far(i64),
+}
+
+/// One property's steps: `steps`, then `from` blended with `to` as matrices, `part` of the way.
+#[derive(Clone, Drop)]
+pub struct Part {
+    pub steps: Vec<Step>,
+    pub from: Vec<Step>,
+    pub to: Vec<Step>,
+    pub part: f64,
+}
+
+/// An element's transform: `translate`, `rotate`, `scale` and `transform`.
+#[derive(Clone, Drop)]
+pub struct Moves {
+    pub parts: [Part; 4],
+}
+
+pub const TRANSLATE: usize = 0;
+pub const ROTATE: usize = 1;
+pub const SCALE: usize = 2;
+pub const LIST: usize = 3;
+
+/// The most steps kept of one list, and the most transforms kept.
+const MAX_STEPS: usize = 64;
+const MAX_MOVES: usize = 1 << 20;
+
+fn nothing() -> Part {
+    Part { steps: Vec::new(), from: Vec::new(), to: Vec::new(), part: 0.0 }
+}
+
+impl Part {
+    fn is_none(&self) -> bool {
+        self.steps.len() == 0 && self.from.len() == 0 && self.to.len() == 0
+    }
+}
+
+/// Millionths as a number.
+fn whole(x: i64) -> f64 {
+    css::math::over(f64::rounded_from(x), 1000000.0)
+}
+
+/// A number, or a percentage as one.
+fn factor(v: &[Tok]) -> Option<f64> {
+    match v {
+        [Tok::Number(n)] => Some(whole(number(n.as_slice())?)),
+        [Tok::Percentage(n)] => Some(css::math::over(whole(number(n.as_slice())?), 100.0)),
+        _ => None,
+    }
+}
+
+fn plain(v: &[Tok]) -> Option<f64> {
+    match v {
+        [Tok::Number(_)] => factor(v),
+        _ => None,
+    }
+}
+
+fn degrees(v: &[Tok]) -> Option<f64> {
+    match v {
+        [t] => Some(css::math::over(f64::rounded_from(angle(t)?), 1000.0)),
+        _ => None,
+    }
+}
+
+const ZERO: Len = Len::Px(0);
+
+fn length(v: &[Tok], b: &Basis) -> Option<Len> {
+    match length_in(v, false)? {
+        Spec::Auto => None,
+        s => Some(len_of(s, b, ZERO)),
+    }
+}
+
+/// A length with no percentage, in 1/64 pixels.
+fn depth(v: &[Tok], b: &Basis) -> Option<i64> {
+    match length(v, b)? {
+        Len::Px(x) => Some(x),
+        _ => None,
+    }
+}
+
+/// The step the function `name` makes with arguments `a`, if it is valid.
+fn step(name: &[u8], a: &[Vec<Tok>], b: &Basis) -> Option<Step> {
+    let n = a.len();
+    let at = |k: usize| -> &[Tok] {
+        match a.get(k) {
+            Some(v) => v.as_slice(),
+            None => &[],
+        }
+    };
+    let len = |k: usize| length(at(k), b);
+    let num = |k: usize| factor(at(k));
+    let deg = |k: usize| degrees(at(k));
+    Some(match name {
+        b"translate" if n == 1 => Step::Move(len(0)?, ZERO, 0),
+        b"translate" if n == 2 => Step::Move(len(0)?, len(1)?, 0),
+        b"translatex" if n == 1 => Step::Move(len(0)?, ZERO, 0),
+        b"translatey" if n == 1 => Step::Move(ZERO, len(0)?, 0),
+        b"translatez" if n == 1 => Step::Move(ZERO, ZERO, depth(at(0), b)?),
+        b"translate3d" if n == 3 => Step::Move(len(0)?, len(1)?, depth(at(2), b)?),
+        b"scale" if n == 1 => Step::Scale(num(0)?, num(0)?, 1.0),
+        b"scale" if n == 2 => Step::Scale(num(0)?, num(1)?, 1.0),
+        b"scalex" if n == 1 => Step::Scale(num(0)?, 1.0, 1.0),
+        b"scaley" if n == 1 => Step::Scale(1.0, num(0)?, 1.0),
+        b"scalez" if n == 1 => Step::Scale(1.0, 1.0, num(0)?),
+        b"scale3d" if n == 3 => Step::Scale(num(0)?, num(1)?, num(2)?),
+        b"rotate" | b"rotatez" if n == 1 => Step::Turn([0.0, 0.0, 1.0], deg(0)?),
+        b"rotatex" if n == 1 => Step::Turn([1.0, 0.0, 0.0], deg(0)?),
+        b"rotatey" if n == 1 => Step::Turn([0.0, 1.0, 0.0], deg(0)?),
+        b"rotate3d" if n == 4 => Step::Turn([plain(at(0))?, plain(at(1))?, plain(at(2))?], deg(3)?),
+        b"skew" if n == 1 => Step::Skew(deg(0)?, 0.0),
+        b"skew" if n == 2 => Step::Skew(deg(0)?, deg(1)?),
+        b"skewx" if n == 1 => Step::Skew(deg(0)?, 0.0),
+        b"skewy" if n == 1 => Step::Skew(0.0, deg(0)?),
+        b"matrix" if n == 6 => {
+            let m = |k: usize| plain(at(k));
+            Step::Matrix([
+                m(0)?, m(1)?, 0.0, 0.0,
+                m(2)?, m(3)?, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                m(4)?, m(5)?, 0.0, 1.0,
+            ])
+        }
+        b"matrix3d" if n == 16 => {
+            let mut m = [0.0; 16];
+            for (k, slot) in m.iter_mut().enumerate() {
+                *slot = plain(at(k))?;
+            }
+            Step::Matrix(m)
+        }
+        b"perspective" if n == 1 => {
+            if matches!(ident(at(0)), Some(w) if w.as_slice() == b"none") {
+                Step::Far(0)
+            } else {
+                let x = depth(at(0), b)?;
+                if x < 0 {
+                    return None;
+                }
+                // Nearer than a pixel counts as a pixel.
+                Step::Far(x.max(64))
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// `transform`'s functions as steps, none for `none`.
+fn list(v: &[Tok], b: &Basis) -> Option<Vec<Step>> {
+    let mut out: Vec<Step> = Vec::new();
+    for part in components(v).as_slice() {
+        let name = match part.first() {
+            Some(Tok::Function(f)) => f.to_ascii_lowercase(),
+            _ => return None,
+        };
+        let s = step(name.as_slice(), crate::grid::arguments(part.as_slice()).as_slice(), b)?;
+        if out.len() < MAX_STEPS {
+            out.push(s);
+        }
+    }
+    if out.len() == 0 { None } else { Some(out) }
+}
+
+/// The `rotate` property: an angle, before or after an axis (a letter, or three numbers).
+fn turn(c: &[Vec<Tok>]) -> Option<Step> {
+    let mut by: Option<f64> = None;
+    let mut axis: Option<[f64; 3]> = None;
+    let mut nums: Vec<f64> = Vec::new();
+    for part in c {
+        let v = part.as_slice();
+        if let (true, Some(w)) = (axis.is_none() && nums.len() == 0, ident(v)) {
+            axis = Some(match w.as_slice() {
+                b"x" => [1.0, 0.0, 0.0],
+                b"y" => [0.0, 1.0, 0.0],
+                b"z" => [0.0, 0.0, 1.0],
+                _ => return None,
+            });
+        } else if matches!(v, [Tok::Dimension(_, _)]) && by.is_none() && (nums.len() == 0 || nums.len() == 3) {
+            by = Some(degrees(v)?);
+        } else if axis.is_none() && nums.len() < 3 {
+            nums.push(plain(v)?);
+        } else {
+            return None;
+        }
+    }
+    let axis = match (axis, nums.as_slice()) {
+        (Some(a), []) => a,
+        (None, []) => [0.0, 0.0, 1.0],
+        (None, [x, y, z]) => [*x, *y, *z],
+        _ => return None,
+    };
+    Some(Step::Turn(axis, by?))
+}
+
+/// The steps property `p` (`TRANSLATE` and the like) takes with value `v`, none for `none`; `None`
+/// if it isn't valid.
+pub fn steps(p: usize, v: &[Tok], b: &Basis) -> Option<Vec<Step>> {
+    let c = components(v);
+    if let [one] = c.as_slice() {
+        if matches!(ident(one.as_slice()), Some(w) if w.as_slice() == b"none") {
+            return Some(Vec::new());
+        }
+    }
+    if p == LIST {
+        return list(v, b);
+    }
+    let n = c.len();
+    if n == 0 {
+        return None;
+    }
+    if p == ROTATE {
+        return Some([turn(c.as_slice())?].to_vec());
+    }
+    if n > 3 {
+        return None;
+    }
+    let at = |k: usize| -> &[Tok] {
+        match c.get(k) {
+            Some(x) => x.as_slice(),
+            None => &[],
+        }
+    };
+    let s = if p == TRANSLATE {
+        Step::Move(length(at(0), b)?, if n > 1 { length(at(1), b)? } else { ZERO }, if n > 2 { depth(at(2), b)? } else { 0 })
+    } else {
+        let x = factor(at(0))?;
+        Step::Scale(x, if n > 1 { factor(at(1))? } else { x }, if n > 2 { factor(at(2))? } else { 1.0 })
+    };
+    Some([s].to_vec())
+}
+
+/// Which of the properties `name` is.
+pub fn property(name: &[u8]) -> Option<usize> {
+    match name {
+        b"translate" => Some(TRANSLATE),
+        b"rotate" => Some(ROTATE),
+        b"scale" => Some(SCALE),
+        b"transform" | b"-webkit-transform" => Some(LIST),
+        _ => None,
+    }
+}
+
+fn mix(a: f64, b: f64, t: f64) -> f64 {
+    css::math::plus(css::math::times(a, css::math::plus(1.0, css::math::times(t, -1.0))), css::math::times(b, t))
+}
+
+/// `a` and `b` (integers) blended.
+pub fn blend(a: i64, b: i64, t: f64) -> i64 {
+    css::math::nearest(mix(f64::rounded_from(a), f64::rounded_from(b), t))
+}
+
+/// Two lengths blended; the nearer where one is found by a program.
+fn blend_length(a: Len, b: Len, t: f64) -> Len {
+    let parts = |l: Len| -> Option<(i64, i64)> {
+        match l {
+            Len::Px(x) => Some((0, x)),
+            Len::Pct(p, x) => Some((p, x)),
+            _ => None,
+        }
+    };
+    match (parts(a), parts(b)) {
+        (Some((p, x)), Some((q, y))) => {
+            let x = blend(x, y, t).max(-MAX_LENGTH).min(MAX_LENGTH);
+            if p == 0 && q == 0 { Len::Px(x) } else { Len::Pct(blend(p, q, t).max(-1_000_000_000_000).min(1_000_000_000_000), x) }
+        }
+        _ => if t < 0.5 { a } else { b },
+    }
+}
+
+/// The step of `s`'s kind that does nothing.
+fn still(s: Step) -> Step {
+    match s {
+        Step::Move(_, _, _) => Step::Move(ZERO, ZERO, 0),
+        Step::Scale(_, _, _) => Step::Scale(1.0, 1.0, 1.0),
+        Step::Turn(axis, _) => Step::Turn(axis, 0.0),
+        Step::Skew(_, _) => Step::Skew(0.0, 0.0),
+        Step::Matrix(_) => Step::Matrix([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+        Step::Far(_) => Step::Far(0),
+    }
+}
+
+/// Two steps of one kind blended.
+fn blend_step(a: Step, b: Step, t: f64) -> Option<Step> {
+    match (a, b) {
+        (Step::Move(x, y, z), Step::Move(u, v, w)) => Some(Step::Move(blend_length(x, u, t), blend_length(y, v, t), blend(z, w, t))),
+        (Step::Scale(x, y, z), Step::Scale(u, v, w)) => Some(Step::Scale(mix(x, u, t), mix(y, v, t), mix(z, w, t))),
+        (Step::Skew(x, y), Step::Skew(u, v)) => Some(Step::Skew(mix(x, u, t), mix(y, v, t))),
+        (Step::Turn(p, x), Step::Turn(q, y)) => {
+            // One that doesn't turn takes the other's axis.
+            let same = p[0] == q[0] && p[1] == q[1] && p[2] == q[2];
+            if same || y == 0.0 {
+                Some(Step::Turn(p, mix(x, y, t)))
+            } else if x == 0.0 {
+                Some(Step::Turn(q, mix(x, y, t)))
+            } else {
+                None
+            }
+        }
+        // The matrix's far corner is one over the distance: that is blended.
+        (Step::Far(x), Step::Far(y)) => {
+            let near = |d: i64| if d <= 0 { 0.0 } else { css::math::over(1.0, f64::rounded_from(d)) };
+            let m = mix(near(x), near(y), t);
+            Some(Step::Far(if m > 0.0 { css::math::nearest(css::math::over(1.0, m)).max(64) } else { 0 }))
+        }
+        _ => None,
+    }
+}
+
+/// `a` and `b` blended, `t` of the way.
+fn between(a: &[Step], b: &[Step], t: f64) -> Part {
+    let mut out = nothing();
+    out.part = t;
+    let n = a.len().max(b.len());
+    for k in 0..n {
+        let made = match (a.get(k), b.get(k)) {
+            (Some(&x), Some(&y)) => blend_step(x, y, t),
+            (Some(&x), None) => blend_step(x, still(x), t),
+            (None, Some(&y)) => blend_step(still(y), y, t),
+            _ => None,
+        };
+        match made {
+            Some(s) => out.steps.push(s),
+            None => {
+                out.from = a.get(k..).unwrap_or(&[]).to_vec();
+                out.to = b.get(k..).unwrap_or(&[]).to_vec();
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// An element's transform from what the four properties came to, put in `all`: one more than its
+/// number there, 0 for none. `parent` is its parent's.
+pub fn resolve(specs: [Spec; 4], parent: u32, table: &[Raw], b: &Basis, all: &mut Vec<Moves>) -> u32 {
+    let mut parts = [nothing(), nothing(), nothing(), nothing()];
+    let mut any = false;
+    for (p, (slot, s)) in parts.iter_mut().zip(specs.iter()).enumerate() {
+        match s {
+            Spec::Inherit => {
+                if let Some(m) = all.get((parent as usize).wrapping_sub(1)) {
+                    if let Some(theirs) = m.parts.get(p) {
+                        *slot = theirs.clone();
+                    }
+                }
+            }
+            Spec::Grid(k) => match table.get(*k as usize) {
+                Some(Raw::Tokens(v)) => slot.steps = steps(p, v.as_slice(), b).unwrap_or(Vec::new()),
+                Some(Raw::Between(v, w, t)) => {
+                    let one = |v: &[Tok]| steps(p, v, b).unwrap_or(Vec::new());
+                    *slot = between(one(v.as_slice()).as_slice(), one(w.as_slice()).as_slice(), whole(*t));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        any = any || !slot.is_none();
+    }
+    if !any || all.len() >= MAX_MOVES {
+        return 0;
+    }
+    all.push(Moves { parts });
+    all.len().min(MAX_MOVES) as u32
+}

@@ -1,0 +1,222 @@
+//! Easing functions (CSS Easing 1 and 2): how far a change has come when a share of its time has
+//! passed.
+
+use css::math::{over, plus, times};
+use css::syntax::Tok;
+use crate::values::number;
+
+#[derive(Clone, Drop)]
+pub enum Ease {
+    Linear,
+    /// `cubic-bezier()`: its two inner points.
+    Cubic(f64, f64, f64, f64),
+    /// `steps()`: how many, and where they jump.
+    Steps(i64, Jump),
+    /// `linear()`: its points, input and output.
+    Points(Vec<(f64, f64)>),
+}
+
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Jump {
+    Start,
+    End,
+    Neither,
+    Both,
+}
+
+/// `ease`, the initial one.
+pub fn initial() -> Ease {
+    Ease::Cubic(0.25, 0.1, 0.25, 1.0)
+}
+
+/// The one named `w` (lowercase).
+pub fn keyword(w: &[u8]) -> Option<Ease> {
+    match w {
+        b"ease" => Some(initial()),
+        b"linear" => Some(Ease::Linear),
+        b"ease-in" => Some(Ease::Cubic(0.42, 0.0, 1.0, 1.0)),
+        b"ease-out" => Some(Ease::Cubic(0.0, 0.0, 0.58, 1.0)),
+        b"ease-in-out" => Some(Ease::Cubic(0.42, 0.0, 0.58, 1.0)),
+        b"step-start" => Some(Ease::Steps(1, Jump::Start)),
+        b"step-end" => Some(Ease::Steps(1, Jump::End)),
+        _ => None,
+    }
+}
+
+fn plain(t: Option<&Tok>) -> Option<f64> {
+    match t? {
+        Tok::Number(n) => Some(over(f64::rounded_from(number(n.as_slice())?), 1000000.0)),
+        _ => None,
+    }
+}
+
+/// The function a value (its tokens without the whitespace around it) names.
+pub fn parse(v: &[Tok]) -> Option<Ease> {
+    let name = match v.first()? {
+        Tok::Ident(w) => return if v.len() == 1 { keyword(w.to_ascii_lowercase().as_slice()) } else { None },
+        Tok::Function(f) => f.to_ascii_lowercase(),
+        _ => return None,
+    };
+    let a = crate::grid::arguments(v);
+    match (name.as_slice(), a.as_slice()) {
+        (b"cubic-bezier", [x1, y1, x2, y2]) => {
+            let (x1, y1, x2, y2) = (plain(x1.first())?, plain(y1.first())?, plain(x2.first())?, plain(y2.first())?);
+            if x1 < 0.0 || x1 > 1.0 || x2 < 0.0 || x2 > 1.0 {
+                return None;
+            }
+            Some(Ease::Cubic(x1, y1, x2, y2))
+        }
+        (b"steps", [n]) => Some(Ease::Steps(count(n.first())?, Jump::End)),
+        (b"steps", [n, how]) => {
+            let Some(Tok::Ident(w)) = how.first() else {
+                return None
+            };
+            let how = match w.to_ascii_lowercase().as_slice() {
+                b"start" | b"jump-start" => Jump::Start,
+                b"end" | b"jump-end" => Jump::End,
+                b"jump-none" => Jump::Neither,
+                b"jump-both" => Jump::Both,
+                _ => return None,
+            };
+            let n = count(n.first())?;
+            if how == Jump::Neither && n < 2 { None } else { Some(Ease::Steps(n, how)) }
+        }
+        (b"linear", all) => points(all),
+        _ => None,
+    }
+}
+
+fn count(t: Option<&Tok>) -> Option<i64> {
+    match t? {
+        Tok::Number(n) => {
+            let x = number(n.as_slice())?;
+            if x >= 1_000_000 && x % 1_000_000 == 0 { Some((x / 1_000_000).min(1_000_000)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// `linear()`'s points: an output each, with one place or two of its own or spread evenly
+/// between those that have.
+fn points(all: &[Vec<Tok>]) -> Option<Ease> {
+    let mut said: Vec<(Option<f64>, f64)> = Vec::new();
+    for one in all {
+        let mut out: Option<f64> = None;
+        let mut places: Vec<f64> = Vec::new();
+        for t in one.as_slice() {
+            match t {
+                Tok::Number(_) if out.is_none() => out = plain(Some(t)),
+                Tok::Percentage(n) if places.len() < 2 => places.push(over(f64::rounded_from(number(n.as_slice())?), 100000000.0)),
+                Tok::Whitespace => {}
+                _ => return None,
+            }
+        }
+        let y = out?;
+        if places.is_empty() {
+            said.push((None, y));
+        }
+        for &x in places.as_slice() {
+            said.push((Some(x), y));
+        }
+    }
+    let n = said.len();
+    if n < 2 {
+        return None;
+    }
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let mut before = 0.0;
+    for k in 0..n {
+        let (x, y) = *said.get(k)?;
+        let x = match x {
+            Some(x) => x.max(before),
+            None if k == 0 => 0.0,
+            None => {
+                // The next that has a place, and how many steps away it is.
+                let mut to = 1.0;
+                let mut steps = 1.0;
+                for j in k..n {
+                    match said.get(j) {
+                        Some((Some(p), _)) => {
+                            to = p.max(before);
+                            break;
+                        }
+                        _ => {
+                            if j.saturating_add(1) < n {
+                                steps = plus(steps, 1.0);
+                            }
+                        }
+                    }
+                }
+                plus(before, over(plus(to, times(before, -1.0)), steps))
+            }
+        };
+        before = x;
+        out.push((x, y));
+    }
+    Some(Ease::Points(out))
+}
+
+/// The curve through 0, `a`, `b` and 1 at `t`.
+fn bezier(a: f64, b: f64, t: f64) -> f64 {
+    let u = plus(1.0, times(t, -1.0));
+    let one = times(times(times(3.0, a), times(u, u)), t);
+    let two = times(times(times(3.0, b), u), times(t, t));
+    plus(plus(one, two), times(t, times(t, t)))
+}
+
+impl Ease {
+    /// How far the change has come at share `x` of its time, from 0 to 1.
+    pub fn at(&self, x: f64) -> f64 {
+        match self {
+            Ease::Linear => x,
+            Ease::Cubic(x1, y1, x2, y2) => {
+                if x <= 0.0 {
+                    return 0.0;
+                }
+                if x >= 1.0 {
+                    return 1.0;
+                }
+                // The curve's x only grows: halve towards the t it is `x` at.
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..50usize {
+                    let mid = over(plus(lo, hi), 2.0);
+                    if bezier(*x1, *x2, mid) < x {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                bezier(*y1, *y2, lo)
+            }
+            Ease::Steps(n, how) => {
+                let n = f64::rounded_from(*n);
+                let mut step = times(x, n).floor();
+                if *how == Jump::Start || *how == Jump::Both {
+                    step = plus(step, 1.0);
+                }
+                let jumps = match how {
+                    Jump::Neither => plus(n, -1.0),
+                    Jump::Both => plus(n, 1.0),
+                    _ => n,
+                };
+                over(step.max(0.0).min(jumps), jumps)
+            }
+            Ease::Points(p) => {
+                let mut last: Option<(f64, f64)> = None;
+                for &(px, py) in p.as_slice() {
+                    if x < px {
+                        return match last {
+                            Some((qx, qy)) => plus(qy, times(plus(py, times(qy, -1.0)), over(plus(x, times(qx, -1.0)), plus(px, times(qx, -1.0))))),
+                            None => py,
+                        };
+                    }
+                    last = Some((px, py));
+                }
+                match last {
+                    Some((_, y)) => y,
+                    None => x,
+                }
+            }
+        }
+    }
+}

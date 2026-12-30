@@ -1,0 +1,165 @@
+//! Containment (CSS Containment 2 and CSS Sizing 4 §4): `contain`, `content-visibility` and the
+//! `contain-intrinsic-` sizes.
+
+use css::parse::lower;
+use css::syntax::Tok;
+use crate::{Visual, non_negative};
+use crate::values::{Spec, length_in};
+
+/// What `contain` keeps apart: the size on both axes, the inline size, the layout, the painting.
+pub const SIZE: u8 = 1;
+pub const INLINE: u8 = 2;
+pub const LAYOUT: u8 = 4;
+pub const PAINT: u8 = 8;
+
+/// `content-visibility`.
+pub const VISIBLE: u8 = 0;
+pub const AUTO: u8 = 1;
+pub const HIDDEN: u8 = 2;
+
+/// Whether a value of `filter` or `backdrop-filter` is any but `none`.
+pub fn filters(v: &[Tok]) -> Option<Spec> {
+    match v {
+        [Tok::Ident(w)] => if lower(w.as_slice()).as_slice() == b"none" { Some(Spec::Key(0)) } else { None },
+        [Tok::Function(_), ..] => Some(Spec::Key(2)),
+        _ => None,
+    }
+}
+
+/// `will-change`: 1 if it names what makes a containing block of absolutely positioned boxes, 2
+/// if of fixed ones too.
+pub fn will(v: &[Tok]) -> Option<Spec> {
+    let mut most: u8 = 0;
+    for t in v {
+        match t {
+            Tok::Ident(w) => {
+                let k: u8 = match lower(w.as_slice()).as_slice() {
+                    b"position" => 1,
+                    b"transform" | b"-webkit-transform" | b"translate" | b"rotate" | b"scale" | b"perspective" | b"-webkit-perspective"
+                    | b"transform-style" | b"filter" | b"backdrop-filter" | b"-webkit-filter" | b"contain" => 2,
+                    _ => 0,
+                };
+                most = most.max(k);
+            }
+            Tok::Comma | Tok::Whitespace => {}
+            _ => return None,
+        }
+    }
+    Some(Spec::Key(most))
+}
+
+/// Adds to `v` what its containment asks for: the parts `content-visibility` and
+/// `container-type` contain, a formatting context, a clip, and whether it is the containing
+/// block of the positioned boxes in it. `held` is what its filters and `will-change` say.
+pub fn settle(v: &mut Visual, parent: &Visual, held: u8) {
+    if v.skips != VISIBLE {
+        v.contain = v.contain | LAYOUT | PAINT;
+    }
+    if v.skips == HIDDEN {
+        v.contain = v.contain | SIZE;
+    }
+    v.contain = v.contain | match v.flow.container {
+        0 => 0,
+        2 => SIZE,
+        _ => INLINE,
+    };
+    if v.contain & (LAYOUT | PAINT) != 0 || v.flow.container != 0 {
+        v.flow.contain = true;
+    }
+    if v.contain & PAINT != 0 {
+        v.flow.clips = true;
+        v.flow.clip_x = true;
+        v.flow.clip_y = true;
+    }
+    v.holds = if v.contain & (LAYOUT | PAINT) != 0 || v.moves != 0 || v.flow.perspective > 0 || v.flow.solid { 2 } else { held };
+    v.unseen = parent.unseen || parent.skips == HIDDEN;
+    if v.unseen {
+        v.flow.visible = false;
+    }
+}
+
+/// A `contain`, as a key of the parts.
+pub fn parse(v: &[Tok]) -> Option<Spec> {
+    let mut parts: u8 = 0;
+    let mut styled = false;
+    for t in v {
+        let Tok::Ident(w) = t else {
+            return None
+        };
+        let bit = match lower(w.as_slice()).as_slice() {
+            b"none" if v.len() == 1 => 0,
+            b"strict" if v.len() == 1 => SIZE | LAYOUT | PAINT,
+            b"content" if v.len() == 1 => LAYOUT | PAINT,
+            b"size" => SIZE,
+            b"inline-size" => INLINE,
+            b"layout" => LAYOUT,
+            b"paint" => PAINT,
+            b"style" if !styled => {
+                styled = true;
+                0
+            }
+            _ => return None,
+        };
+        if parts & bit != 0 || (bit == SIZE && parts & INLINE != 0) || (bit == INLINE && parts & SIZE != 0) {
+            return None;
+        }
+        parts = parts | bit;
+    }
+    if v.len() == 0 { None } else { Some(Spec::Key(parts)) }
+}
+
+pub fn visibility(w: &[u8]) -> Option<Spec> {
+    match w {
+        b"visible" => Some(Spec::Key(VISIBLE)),
+        b"auto" => Some(Spec::Key(AUTO)),
+        b"hidden" => Some(Spec::Key(HIDDEN)),
+        _ => None,
+    }
+}
+
+/// The parts of a value: `auto` with what is after it, or a size alone.
+fn parts(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut auto = false;
+    for c in crate::values::components(v).as_slice() {
+        let word = matches!(c.as_slice(), [Tok::Ident(w)] if lower(w.as_slice()).as_slice() == b"auto");
+        if auto {
+            if let Some(last) = out.last_mut() {
+                last.extend_from_slice(c.as_slice());
+            }
+        } else {
+            out.push(c.clone());
+        }
+        auto = word && !auto;
+    }
+    out
+}
+
+/// One `contain-intrinsic-` size. No size is remembered, so `auto` adds nothing.
+pub fn size(v: &[Tok]) -> Option<Spec> {
+    let v = match v {
+        [Tok::Ident(w), rest @ ..] if lower(w.as_slice()).as_slice() == b"auto" => {
+            crate::values::components(rest).first()?.clone()
+        }
+        _ => v.to_vec(),
+    };
+    if let [Tok::Ident(w)] = v.as_slice() {
+        return if lower(w.as_slice()).as_slice() == b"none" { Some(Spec::NoneValue) } else { None };
+    }
+    match non_negative(length_in(v.as_slice(), false)?)? {
+        Spec::Percent(_) => None,
+        s => Some(s),
+    }
+}
+
+/// `contain-intrinsic-size`: the width, and the height if it is another.
+pub fn sizes(v: &[Tok]) -> Option<(Spec, Spec)> {
+    match parts(v).as_slice() {
+        [one] => {
+            let s = size(one.as_slice())?;
+            Some((s, s))
+        }
+        [w, h] => Some((size(w.as_slice())?, size(h.as_slice())?)),
+        _ => None,
+    }
+}

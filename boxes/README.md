@@ -161,7 +161,7 @@ control with the keyboard.
   `flex-wrap`, `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's freezing loop and
   automatic minimum sizes, `justify-content`, `align-items`/`align-self` (stretch, start, end,
   center, baseline), `align-content` for the lines of a multi-line row container of a set
-  height, the `place-content`/`-items`/`-self` shorthands (their `justify-` halves dropped),
+  height, the `place-content`/`-items`/`-self` shorthands,
   auto margins, `gap`; a flex container's intrinsic widths; absolutely
   positioned children start where its only item would (§4.1). Text of white space only between
   a flex or grid container's children makes no item, whatever `white-space` says. An item stretched
@@ -228,8 +228,27 @@ control with the keyboard.
   `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
   children's margins inside it. The body's `overflow` goes to the viewport when the root's is
   `visible`, so then the body is not one.
-- `scrollbar-gutter: stable` on the root narrows the page by a scrollbar's 15 px, as Chromium
-  keeps room for one whether or not the page scrolls.
+- `scrollbar-gutter: stable` on the root narrows the page by a scrollbar's width, as Chromium
+  keeps room for one whether or not the page scrolls: 15 px, 10 if it is `thin`, or what
+  `::-webkit-scrollbar` rules say (`scrollbar-gutter-root.html`, `scrollbar-gutter-webkit.html`),
+  on both sides with `both-edges`. A box whose `overflow` isn't `visible` or `clip` keeps it
+  beside its content (`scrollbar-gutter.html`). Scrollbars take no room without it. Not yet: a
+  gutter wider than the box, one on a button, and one along the bottom in vertical text.
+- Margins don't collapse through an empty box that starts a formatting context
+  (`margins-through-empty.html`).
+- Containment (`contain.rt`): a box with `contain: size` or `inline-size` is as large as its
+  `contain-intrinsic-size` or as if it were empty, whatever it holds (`contain-size.html`). The
+  content of a `content-visibility: hidden` box isn't drawn but has boxes. A
+  `content-visibility: auto` box is laid out like that too, except when it is near the viewport: the page is laid out with all of them
+  at their placeholders' size, then again with those found within one and a half viewports of it
+  at their own, up to four times (`content-visibility-auto.html`, `content-visibility-list.html`).
+  Not yet: the margins of a child of a size-contained box of no set height, which Chromium lets
+  through its bottom.
+- Transformed and filtered boxes, and those with layout or paint containment, are the containing
+  block of the fixed and absolutely positioned boxes in them (`contain-positioned.html`).
+- `zoom` scales a box and what it holds, with its room in the layout: lengths, text, borders,
+  form controls, images and `<svg>` (`zoom-lengths.html`, `zoom-text.html`, `zoom-layouts.html`,
+  `zoom-replaced.html`).
 - An inline element that holds a block is laid out as a block; when nothing in it has height,
   `boxdump` measures it as `getBoundingClientRect` does, by its first, empty line box (zero
   wide). Its text beside an empty block still measures the block's full width.
@@ -330,31 +349,30 @@ control with the keyboard.
   opacity, a `use` of
   another file, and
   the CSS `fill` and `stroke` properties.
-- Positioning (`position.rt`): `relative` (offsets, percentages of the parent's content box),
+- An inline element's percentage margins and padding are of its block's width; in the block's
+  intrinsic widths they count as nothing (`inline-percent-sides.html`).
+- Positioning (`position.rt`): `relative` (offsets, percentages of the parent's content box, `auto` down where its height is),
   `absolute` and `fixed` (taken out of flow; the containing block is the nearest positioned
   ancestor's padding box, or the viewport; `left`/`right`/`top`/`bottom` and `inset`,
   stretching between two offsets, percentage heights, `auto` margins centring between offsets,
   and the static place, inline or block, when there are none); a shrink-to-fit width. A flex
   or grid container stretched taller by its offsets lays its content out again in that height
   (`refit.rt`). `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
-- `transform` and `translate` as a translation (`translate`, `translate3d`, `translateX`/`Y`,
-  `matrix`'s), percentages of the box's own size, scaled by the scalings before it.
-- `transform`'s scalings (`scale`, `scale3d`, `scaleX`/`Y`) and the `scale` property: the box
-  and the boxes in it, about its `transform-origin` (keywords in either order, lengths,
-  percentages; the center when it has none), after layout. The text on their lines is drawn at
-  the scale (by the scale down, so a scaling that differs across and down keeps glyphs' shape),
-  and the pieces of inline elements on those lines are scaled with it (`turned::scales`,
-  `turned::scale_spans`): the hand page `scale-text.html` is 100.0% of Chromium's pixels, every
-  box within 1 px.
-- Rotation: `transform`'s `rotate()` and `rotateZ()` (added up, in `deg`, `rad`, `grad` and
-  `turn`) and the `rotate` property. The box and what is in it are drawn as a group (a stacking
-  context, as with partial opacity), then turned clockwise about its `transform-origin`
-  (`raster::turn`): each pixel takes the one its center turns back onto, not blended. Layout is as
-  if it were not turned. Hit testing turns the point back into each box's frame
-  (`turned::frames`), so a click lands on what is drawn there (97.8% of `rotate.html`'s points
-  agree with Chromium, from 90.7% unturned); the rectangles `boxdump` reports and the inspector
-  shows are the turned ones' bounds, as `getBoundingClientRect` gives them (`turned::rect`). The hand page `rotate.html` is 99.7% of Chromium's
-  pixels; the rest is anti-aliasing at the turned edges, which Chromium blends.
+- Transforms (`turned.rt`, `matrix.rt`): boxes are laid out without them, then each one's
+  `translate`, `rotate`, `scale` and `transform` make a 4 × 4 matrix about its
+  `transform-origin`, seen from its parent's `perspective`; `preserve-3d` keeps the space of the
+  boxes in it. What only moves and scales is done to the boxes themselves, with the text on their
+  lines drawn at the scale down (`turned::scale_spans` for the pieces of inline elements), so
+  it stays sharp. What turns, mirrors, skews or foreshortens is a map that a box and those in it
+  share (`turned::Maps`): they are drawn as a group (a stacking context), upright, near the
+  size they are seen at, and `raster::warp` puts the pixels in place. The part that will be
+  seen is drawn on the canvas (`window.rt`), so of a group whose seen part is larger than the canvas before it is
+  turned, the edges are missing. Hit testing takes the point back into each box's frame
+  (`turned::frames`); the rectangles `boxdump` and the inspector give are the bounds of the
+  mapped corners, as `getBoundingClientRect`'s. The `transform-` pages are within 1 px in every
+  box, and 99.5% to 99.9% of their pixels match Chromium's; the rest is anti-aliased edges, and
+  glyphs under a scale that differs across and down, which keep their shape. Boxes in one 3D
+  space are painted in their order, not by depth.
 - Painting order: the boxes in flow (backgrounds, borders, replaced content), then the floats
   around them, each drawn whole (its boxes, its floats, then its text), then the inline
   content of the boxes in flow, so text a float covers is drawn over it, as Chromium draws it
@@ -387,7 +405,10 @@ control with the keyboard.
   drawn (`gradient-layers.html`, 99.8% of pixels), bottom layer first (`paint::layered`); the image takes the other lists' entries for
   its layer. `background-clip` and `-origin` (`backdrop::area_of`): the color and images
   drawn inside the clip box, placed in the origin box; a gradient is a tile the origin box's
-  size, repeated into the rest of the clip box. `background-clip: text` (`through.rt`): the
+  size, repeated into the rest of the clip box. Each gradient takes its layer's own
+  `background-size`, `-position` and `-repeat`, `round` and `space` included (`tiles.rt`;
+  `gradient-tiles.html`: 99.9% of pixels); at most 16384 tiles of one layer are drawn, from
+  the top. A `url()` image takes `round` and `space` as `repeat`. `background-clip: text` (`through.rt`): the
   background is drawn over the border box between `Item::Knock` and `Stencil`, then the glyphs
   of the box and the boxes in it are drawn again in white as its mask, and at `Unknock` each
   pixel is the canvas before mixed with the background by the mask (`raster`'s `knock.rt`);
@@ -472,8 +493,9 @@ control with the keyboard.
   block of that size); a block in flow is as wide as a block, and one that shrinks to fit (a
   float, a flex item, an absolutely positioned one) as wide as the icon, both 16 pixels tall,
   unless their `width` and `height` say otherwise (`broken-icon-only.html`). With an
-  `aspect-ratio` the icon's size stays its natural one. Not yet: `zoom`, which Chromium
-  applies to the icon too.
+  `aspect-ratio` the icon's size stays its natural one. An `<img>` with neither a `src` nor a
+  `srcset` has no icon, and is as large as its `width` and `height` say, 0 for want of one
+  (`image-no-source.html`).
 - `<picture>` (`picture_src.rt`): the layout takes the first `<source>` before the `<img>`
   whose `type` is a format it decodes (or none) and whose `media` matches the viewport, by
   its first `srcset` candidate, else the image's `src` (`picture-source.html`). Not yet: the
@@ -505,7 +527,8 @@ control with the keyboard.
   percentages against the border box. Each border side is the ring between the border box and
   the box less that side's width, so where two colors meet at a corner the later side covers
   the earlier (browsers split the corner along a diagonal). A box whose `overflow` clips cuts
-  its content at its rounded padding box too: a `Corners` item after its clip keeps a copy of
+  its content at its rounded padding box too (one that clips on one axis, `overflow: clip visible`,
+  only at that axis's sides, square): a `Corners` item after its clip keeps a copy of
   the canvas and, at the clip's end, puts back what was drawn outside the corners, mixed on
   their edge by coverage (`raster::Canvas::unround`); positioned boxes inside get the rounded
   clips around them as well (`overflow-rounded.html`: every box within 1 px, 100.0% of
@@ -587,8 +610,19 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
 
 - a text field's width from `size` (20) and the font's average character width and bounding box,
   as Chromium measures them (exact at whole-pixel sizes);
+- `<progress>`, `<meter>`, ranges and color inputs drawn as Chromium's theme draws them
+  (`gauge.rt`, `control-bars.html`: 98.9% of pixels): the value's share of the bar, a meter's
+  color from `low`, `high` and `optimum`, a range's thumb, `accent-color` (on checkboxes and
+  radio buttons too), disabled ones gray, right to left and zoomed. A progress bar with a
+  background, a border or `appearance: none` is a plain green and gray one; a meter so
+  styled, or a range with `appearance: none`, draws no bar. `::-webkit-progress-*`, `::-webkit-meter-*` and `::-webkit-slider-*`
+  rules aren't read, and a progress bar without a value is an empty one, not an animated one;
 - checkboxes and radio buttons 13×13 with their margins; buttons from their label; a select from
-  its widest option plus the arrow; a textarea from `cols` and `rows` in the monospace face;
+  its widest option (in its `text-transform`, `letter-spacing` and `word-spacing`; by its `label`;
+  set in by four spaces in an `<optgroup>`) plus the arrow, which `appearance: none` leaves out
+  (`select-sizes.html`); a textarea from `cols` and `rows` in the monospace face;
+- a line of its own `line-height` in a field, a textarea and a select without an appearance, no
+  lower than the font's in a field; the font's in a button and a menu (`control-line-height.html`);
 - baselines where Chromium puts them (a text field's in its middle, a checkbox's at its bottom);
 - stretched in grid areas and flex lines as blocks are, though laid out as atoms: a text field,
   select, textarea or checkbox fills its area (an image button doesn't), and a checkbox bigger
@@ -614,7 +648,7 @@ markers' (a disc, circle or square where Chromium sizes its symbol's box, the re
 text) and table cells'.
 
 Not done: in grid, column subgrids, baselines shared across a row, `calc()` as a line
-number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, anti-aliased turned edges, a `matrix`'s rotation, skewing, glyphs stretched by a scaling that differs across and down, a negative
+number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, 3D boxes sorted by depth, glyphs stretched by a scaling that differs across and down, a negative
 `z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
