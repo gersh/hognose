@@ -166,7 +166,9 @@ control with the keyboard.
   containers and items) grow to hold them. A box that holds its own floats goes beside the floats around it,
   narrowed if its width is `auto` (laid out again at that width), or below them; its margins may
   go under the floats and its border box not, so a margin on the floats' side counts only where
-  it reaches past them (`bfc-margin-under-float.html`).
+  it reaches past them (`bfc-margin-under-float.html`). As in Chromium, whether it fits beside
+  them takes in its width and the margin at its starting side only
+  (`bfc-negative-margins.html`).
   Floats inside blocks that don't hold them (however deep, in the same formatting context) are
   cleared and avoided by the boxes after those blocks, so a clearfix (`::after { clear: both;
   content: ""; display: table }`) encloses floats nested in its element's children.
