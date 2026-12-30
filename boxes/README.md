@@ -338,7 +338,8 @@ control with the keyboard.
   too (`svg-turned.html`); a shape of no size and an empty group have a place and no size. A
   `foreignObject` has its area's box, but the HTML in it isn't laid out. Fills and strokes come from the `fill`,
   `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `fill-opacity`, `stroke-opacity` and `opacity`
-  attributes (inherited, with `currentColor`), drawn by the glyph rasterizer with the non-zero
+  attributes (inherited, with `currentColor`: inside a `<use>`, the color that comes down from the
+  `<use>`, `svg_color.rt`), drawn by the glyph rasterizer with the non-zero
   rule, or the even-odd one where `fill-rule` (an attribute, in an SVG `<style>` or the page's CSS, inherited)
   says `evenodd` (`svg-fill-rule.html`: every box within 1 px, 100.0% of pixels), in the content
   box snapped to whole pixels; a stroke is quadrilaterals along its lines with its joins

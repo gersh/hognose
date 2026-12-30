@@ -870,9 +870,13 @@ pub struct Paint {
     /// The gradients the fill and stroke are, if they are.
     fill_ref: Option<usize>,
     stroke_ref: Option<usize>,
+    /// The element's `color`, and whether the fill and stroke are `currentColor`.
+    color: u32,
+    fill_current: bool,
+    stroke_current: bool,
 }
 
-fn color_attr(d: &Doc, n: usize, v: &[u8], was: Option<u32>) -> Option<u32> {
+fn color_attr(color: u32, v: &[u8], was: Option<u32>) -> Option<u32> {
     let toks = css::syntax::tokenize(v);
     let mut t: Vec<Tok> = Vec::new();
     for k in 0..toks.len() {
@@ -899,19 +903,19 @@ fn color_attr(d: &Doc, n: usize, v: &[u8], was: Option<u32>) -> Option<u32> {
     }
     match visual::values::color(t.as_slice()) {
         Some(visual::values::Spec::Color(c)) => Some(c),
-        Some(visual::values::Spec::CurrentColor) => Some(visual_of(d, n).color),
+        Some(visual::values::Spec::CurrentColor) => Some(color),
         _ => was,
     }
 }
 
 /// The color a value gives (none for `none`, a paint server or an invalid value).
 pub fn color_value(d: &Doc, n: usize, v: &[u8]) -> Option<u32> {
-    color_attr(d, n, v, None)
+    color_attr(visual_of(d, n).color, v, None)
 }
 
 /// A paint value: a gradient it names (with a stand-in black, whose alpha the opacities
 /// scale), else the color after a `url(...)` that names none, else a color.
-fn paint_value(d: &Doc, root: usize, n: usize, v: &[u8], was: Option<u32>) -> (Option<u32>, Option<usize>) {
+fn paint_value(d: &Doc, root: usize, color: u32, v: &[u8], was: Option<u32>) -> (Option<u32>, Option<usize>) {
     if let Some(Tok::Url(_)) = css::syntax::tokenize(v).get(0) {
         if let Some(g) = crate::svg_grad::gradient_of(d, root, v) {
             return (Some(0xff000000), Some(g));
@@ -920,9 +924,9 @@ fn paint_value(d: &Doc, root: usize, n: usize, v: &[u8], was: Option<u32>) -> (O
             Some(k) => &v[(k + 1).min(v.len())..],
             None => &v[v.len()..],
         };
-        return (color_attr(d, n, rest, None), None);
+        return (color_attr(color, rest, None), None);
     }
-    (color_attr(d, n, v, was), None)
+    (color_attr(color, v, was), None)
 }
 
 fn unit_attr(d: &Doc, c: &Declared, n: usize, name: &[u8]) -> Option<i64> {
@@ -956,8 +960,12 @@ fn fade(c: Option<u32>, a: i64) -> Option<u32> {
     Some((c & 0xffffff) | (k << 24))
 }
 
-/// A paint the page's CSS gives (`visual::Visual::paint`, set): a color or none.
-fn page_paint(v: i64) -> Option<u32> {
+/// A paint the page's CSS gives (`visual::Visual::paint`, set) an element of color `color`: a
+/// color or none.
+fn page_paint(v: i64, color: u32) -> Option<u32> {
+    if v == visual::CURRENT_PAINT {
+        return Some(color);
+    }
     if v < 0 || v > 0xffff_ffff {
         return None;
     }
@@ -968,19 +976,30 @@ fn page_paint(v: i64) -> Option<u32> {
 fn paint_of(d: &Doc, c: &Declared, root: usize, n: usize, p: Paint, diag: i64) -> Paint {
     let mut q = p;
     let page = visual_of(d, n).paint;
+    q.color = crate::svg_color::color_at(d, c, n, p.color);
+    if q.fill_current && q.color != p.color {
+        q.fill = crate::svg_color::again(p.fill, p.color, q.color);
+    }
+    if q.stroke_current && q.color != p.color {
+        q.stroke = crate::svg_color::again(p.stroke, p.color, q.color);
+    }
     // The font size, from 1/64 px to user units' fixed point.
     let of = crate::svg_len::Basis { diag, em: crate::svg_len::basis(d, n).em.max(0).min(1 << 30).saturating_mul(1024) };
     if !c.has(n, b"fill") && page[0] != visual::NOT_SET {
         q.fill_ref = crate::svg_grad::page_gradient(d, root, page[0]);
-        q.fill = if q.fill_ref.is_some() { Some(0xff000000) } else { page_paint(page[0]) };
+        q.fill = if q.fill_ref.is_some() { Some(0xff000000) } else { page_paint(page[0], q.color) };
+        q.fill_current = page[0] == visual::CURRENT_PAINT;
     } else if let Some(v) = c.get(d, n, b"fill") {
-        (q.fill, q.fill_ref) = paint_value(d, root, n, v, p.fill);
+        (q.fill, q.fill_ref) = paint_value(d, root, q.color, v, q.fill);
+        q.fill_current = crate::svg_color::is_current(v) || q.fill_current && css::parse::lower(v).as_slice() == b"inherit";
     }
     if !c.has(n, b"stroke") && page[1] != visual::NOT_SET {
         q.stroke_ref = crate::svg_grad::page_gradient(d, root, page[1]);
-        q.stroke = if q.stroke_ref.is_some() { Some(0xff000000) } else { page_paint(page[1]) };
+        q.stroke = if q.stroke_ref.is_some() { Some(0xff000000) } else { page_paint(page[1], q.color) };
+        q.stroke_current = page[1] == visual::CURRENT_PAINT;
     } else if let Some(v) = c.get(d, n, b"stroke") {
-        (q.stroke, q.stroke_ref) = paint_value(d, root, n, v, p.stroke);
+        (q.stroke, q.stroke_ref) = paint_value(d, root, q.color, v, q.stroke);
+        q.stroke_current = crate::svg_color::is_current(v) || q.stroke_current && css::parse::lower(v).as_slice() == b"inherit";
     }
     if !c.has(n, b"stroke-width") && page[2] != visual::NOT_SET {
         q.width = page[2].max(0).min(LIMIT);
@@ -1110,13 +1129,20 @@ pub fn name_of(d: &Doc, n: usize) -> Option<Vec<u8>> {
     Some(e.name.clone())
 }
 
+/// What pattern `g`'s content paints with, `base` being what the `<svg>`'s starts with.
+fn pattern_paint(d: &Doc, c: &Declared, root: usize, g: usize, base: Paint, diag: i64) -> Paint {
+    let n = crate::svg_pattern::holder(d, root, g);
+    let from = Paint { color: visual_of(d, n).color, ..base };
+    paint_of(d, c, root, n, from, diag)
+}
+
 /// The shapes of `<svg>` `root` laid out in content box `area`, in the order they are drawn.
 pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
     let mut out: Vec<Drawn> = Vec::new();
     if area.2 <= 0 || area.3 <= 0 {
         return out;
     }
-    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE, dashes: [0; DASHES], dash_count: 0, dash_offset: 0 }, opacity: ONE, even_odd: false, fill_ref: None, stroke_ref: None };
+    let base = Paint { fill: Some(0xff000000), stroke: None, width: ONE, look: Look { cap: CAP_BUTT, join: JOIN_MITER, miter: 4 * ONE, dashes: [0; DASHES], dash_count: 0, dash_offset: 0 }, opacity: ONE, even_odd: false, fill_ref: None, stroke_ref: None, color: visual_of(d, root).color, fill_current: false, stroke_current: false };
     let top = viewport(d, root, area);
     let view = view_of(d, root, area);
     let c = declared(d, root);
@@ -1253,7 +1279,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             let parts = flatten(segs.as_slice(), m);
             if let Some(g) = stroke_tiled {
                 let outline = crate::svg_pattern::union_clip(crate::svg_paint::stroke_outline(parts.as_slice(), mul(p.width, scale) / 2, on_page(p.look, scale)));
-                let content = faded(paint_of(d, &c, root, crate::svg_pattern::holder(d, root, g), base, diag), p.stroke, p.opacity);
+                let content = faded(pattern_paint(d, &c, root, g, base, diag), p.stroke, p.opacity);
                 // Out past the shape by the most a miter can reach.
                 let reach = mul(p.width, p.look.miter.max(ONE)).max(0).min(LIMIT);
                 let cover = (own.0.saturating_sub(reach), own.1.saturating_sub(reach), own.2.saturating_add(reach), own.3.saturating_add(reach));
@@ -1263,7 +1289,7 @@ pub fn shapes(d: &Doc, root: usize, area: (i64, i64, i64, i64)) -> Vec<Drawn> {
             match tiled {
                 Some(g) => {
                     let outline = crate::svg_pattern::shape_clip(parts.as_slice(), p.even_odd);
-                    let content = faded(paint_of(d, &c, root, crate::svg_pattern::holder(d, root, g), base, diag), p.fill, p.opacity);
+                    let content = faded(pattern_paint(d, &c, root, g, base, diag), p.fill, p.opacity);
                     let mut tiles = crate::svg_pattern::entries(d, root, g, own, own, m, view, content, owner, clips.as_slice(), &outline);
                     stack.append(&mut tiles);
                 }
