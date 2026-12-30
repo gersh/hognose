@@ -10,8 +10,11 @@
 
 use html::{Dom, Ns, Quirks};
 use crate::media::Screen;
-use crate::parse::{Decl, lower, media_matches, style_attribute, stylesheet_on};
-use crate::selector::{Tree, matched, parse_list, tree};
+use crate::container::{Container, holds};
+use crate::layers;
+use crate::parse::{Decl, lower, media_matches, style_attribute};
+use crate::rules::{Rule, Sheets, stylesheet_on};
+use crate::selector::{Tree, matched, tree};
 use crate::syntax::{Tok, tokenize};
 use crate::deferred::{Deferred, Filed};
 use crate::vars::Vars;
@@ -216,9 +219,10 @@ enum Value {
     Hyphens(u8),
     Inherit,
     Initial,
-    /// `revert` or `revert-layer` of `display`: the user agent's value (an author declaration
-    /// rolls back to that origin; cascade layers are not told apart).
+    /// `revert`: what an origin before this one says.
     Revert,
+    /// `revert-layer`: what a layer before this one says.
+    RevertLayer,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -237,32 +241,51 @@ struct Win {
     value: Value,
 }
 
+/// How many properties there are (`Prop`).
+const PROPS: usize = 21;
+
+/// The properties, each at its number.
+const ALL: [Prop; PROPS] = [
+    Prop::Display, Prop::Visibility, Prop::WhiteSpace, Prop::ListStyle, Prop::ListPosition, Prop::Weight,
+    Prop::FontStyle, Prop::Underline, Prop::Strike, Prop::Transform, Prop::Align, Prop::BlockAlign,
+    Prop::AlignStart, Prop::WrapMode, Prop::WrapStyle, Prop::AlignEnd, Prop::Justify, Prop::AlignLast,
+    Prop::Hyphens, Prop::Direction, Prop::UnicodeBidi,
+];
+
+fn number(p: Prop) -> usize
+    ensures { result < 21 }
+{
+    match p {
+        Prop::Display => 0,
+        Prop::Visibility => 1,
+        Prop::WhiteSpace => 2,
+        Prop::ListStyle => 3,
+        Prop::ListPosition => 4,
+        Prop::Weight => 5,
+        Prop::FontStyle => 6,
+        Prop::Underline => 7,
+        Prop::Strike => 8,
+        Prop::Transform => 9,
+        Prop::Align => 10,
+        Prop::BlockAlign => 11,
+        Prop::AlignStart => 12,
+        Prop::WrapMode => 13,
+        Prop::WrapStyle => 14,
+        Prop::AlignEnd => 15,
+        Prop::Justify => 16,
+        Prop::AlignLast => 17,
+        Prop::Hyphens => 18,
+        Prop::Direction => 19,
+        Prop::UnicodeBidi => 20,
+    }
+}
+
 /// For one element, the winning value of each property so far.
-#[derive(Clone, Copy, Drop)]
+#[derive(Clone, Drop)]
 pub struct Pending {
-    display: Option<Win>,
-    visibility: Option<Win>,
-    white_space: Option<Win>,
-    list_style: Option<Win>,
-    list_position: Option<Win>,
-    weight: Option<Win>,
-    font_style: Option<Win>,
-    underline: Option<Win>,
-    strike: Option<Win>,
-    transform: Option<Win>,
-    align: Option<Win>,
-    block_align: Option<Win>,
-    align_start: Option<Win>,
-    wrap_mode: Option<Win>,
-    wrap_style: Option<Win>,
-    direction: Option<Win>,
-    align_end: Option<Win>,
-    justify: Option<Win>,
-    unicode_bidi: Option<Win>,
-    align_last: Option<Win>,
-    hyphens: Option<Win>,
-    /// The user agent's winning `display`, which `revert` rolls back to.
-    ua_display: Option<Win>,
+    wins: [Option<Win>; PROPS],
+    /// Every declaration offered, if the page may roll one back (`layers::reverts`).
+    log: Vec<(Prop, Win)>,
 }
 
 fn better(slot: Option<Win>, w: Win) -> Option<Win> {
@@ -274,62 +297,47 @@ fn better(slot: Option<Win>, w: Win) -> Option<Win> {
     }
 }
 
-fn offer(p: &mut Pending, prop: Prop, w: Win) {
-    match prop {
-        Prop::Display => {
-            if w.rank < LEVEL {
-                p.ua_display = better(p.ua_display, w);
+fn offer(p: &mut Pending, prop: Prop, w: Win, log: bool) {
+    let k = number(prop);
+    p.wins[k] = better(p.wins[k], w);
+    if log {
+        p.log.push((prop, w));
+    }
+}
+
+impl Pending {
+    fn get(&self, prop: Prop) -> Option<Win> {
+        self.wins[number(prop)]
+    }
+
+    /// Puts in place of each winner that says `revert` or `revert-layer` what it rolls back to
+    /// (CSS Cascading 5 §7.3).
+    fn roll_back(&mut self) {
+        for prop in ALL {
+            let k = number(prop);
+            for _ in 0..self.log.len() {
+                let Some(w) = self.wins[k] else {
+                    break
+                };
+                let layer = match w.value {
+                    Value::Revert => false,
+                    Value::RevertLayer => true,
+                    _ => break,
+                };
+                let mut best: Option<Win> = None;
+                for &(q, x) in self.log.as_slice() {
+                    if q == prop && layers::below(x.rank, w.rank, layer) {
+                        best = better(best, x);
+                    }
+                }
+                self.wins[k] = best;
             }
-            p.display = better(p.display, w);
         }
-        Prop::Visibility => p.visibility = better(p.visibility, w),
-        Prop::WhiteSpace => p.white_space = better(p.white_space, w),
-        Prop::ListStyle => p.list_style = better(p.list_style, w),
-        Prop::ListPosition => p.list_position = better(p.list_position, w),
-        Prop::Weight => p.weight = better(p.weight, w),
-        Prop::FontStyle => p.font_style = better(p.font_style, w),
-        Prop::Underline => p.underline = better(p.underline, w),
-        Prop::Strike => p.strike = better(p.strike, w),
-        Prop::Transform => p.transform = better(p.transform, w),
-        Prop::Align => p.align = better(p.align, w),
-        Prop::BlockAlign => p.block_align = better(p.block_align, w),
-        Prop::AlignStart => p.align_start = better(p.align_start, w),
-        Prop::WrapMode => p.wrap_mode = better(p.wrap_mode, w),
-        Prop::WrapStyle => p.wrap_style = better(p.wrap_style, w),
-        Prop::Direction => p.direction = better(p.direction, w),
-        Prop::AlignEnd => p.align_end = better(p.align_end, w),
-        Prop::Justify => p.justify = better(p.justify, w),
-        Prop::UnicodeBidi => p.unicode_bidi = better(p.unicode_bidi, w),
-        Prop::AlignLast => p.align_last = better(p.align_last, w),
-        Prop::Hyphens => p.hyphens = better(p.hyphens, w),
     }
 }
 
 pub fn empty() -> Pending {
-    Pending {
-        display: None,
-        visibility: None,
-        white_space: None,
-        list_style: None,
-        list_position: None,
-        weight: None,
-        font_style: None,
-        underline: None,
-        strike: None,
-        transform: None,
-        align: None,
-        block_align: None,
-        align_start: None,
-        wrap_mode: None,
-        wrap_style: None,
-        direction: None,
-        align_end: None,
-        justify: None,
-        unicode_bidi: None,
-        align_last: None,
-        hyphens: None,
-        ua_display: None,
-    }
+    Pending { wins: [None; PROPS], log: Vec::new() }
 }
 
 /// The words of a value: its identifiers, lowercase, or `None` if it has anything but
@@ -461,16 +469,18 @@ fn wide(w: &[u8], inherited: bool) -> Option<Value> {
     match w {
         b"inherit" => Some(Value::Inherit),
         b"initial" => Some(Value::Initial),
-        b"unset" | b"revert" | b"revert-layer" => {
+        b"unset" => {
             if inherited { Some(Value::Inherit) } else { Some(Value::Initial) }
         }
+        b"revert" => Some(Value::Revert),
+        b"revert-layer" => Some(Value::RevertLayer),
         _ => None,
     }
 }
 
 fn is_inherited(p: Prop) -> bool {
     match p {
-        Prop::Display | Prop::Underline | Prop::Strike => false,
+        Prop::Display | Prop::Underline | Prop::Strike | Prop::UnicodeBidi => false,
         _ => true,
     }
 }
@@ -520,16 +530,15 @@ fn settings(d: &Decl, out: &mut Vec<Set>) {
         b"unicode-bidi" => &[Prop::UnicodeBidi],
         b"text-align-last" => &[Prop::AlignLast],
         b"hyphens" => &[Prop::Hyphens],
+        // Every property but `direction` and `unicode-bidi`, the last two.
+        b"all" => &ALL[..PROPS - 2],
         _ => return,
     };
     // A CSS-wide keyword sets every property the declaration covers.
     if let Some(k) = keyword(v) {
         if wide(k.as_slice(), true).is_some() {
             for &p in props {
-                let back = k.as_slice() == b"revert" || k.as_slice() == b"revert-layer";
-                if back && p == Prop::Display {
-                    out.push(Set { prop: p, value: Value::Revert, important });
-                } else if let Some(value) = wide(k.as_slice(), is_inherited(p)) {
+                if let Some(value) = wide(k.as_slice(), is_inherited(p)) {
                     out.push(Set { prop: p, value, important });
                 }
             }
@@ -821,27 +830,6 @@ fn settings(d: &Decl, out: &mut Vec<Set>) {
     }
 }
 
-/// Ranks: a level for origin and importance, times this, plus the specificity.
-const LEVEL: usize = 33554432;
-/// The specificity of a `style` attribute: above every selector's.
-const STYLE_ATTRIBUTE: usize = 16777216;
-
-/// The level of a declaration from the user agent (`ua`) or the author.
-fn level(ua: bool, important: bool) -> usize
-    ensures { result ≤ 3 }
-{
-    if ua {
-        if important { 3 } else { 0 }
-    } else {
-        if important { 2 } else { 1 }
-    }
-}
-
-fn rank(ua: bool, important: bool, specificity: usize) -> usize {
-    let s = if specificity <= STYLE_ATTRIBUTE { specificity } else { STYLE_ATTRIBUTE };
-    level(ua, important) * LEVEL + s
-}
-
 /// What declarations `decls` set (each with its place in cascade order), and those each element
 /// settles (`later`): custom or not, `!important`, number.
 fn split(decls: &[Decl], later: &mut Deferred) -> (Vec<(Set, usize)>, Vec<(bool, bool, usize)>) {
@@ -864,17 +852,17 @@ fn split(decls: &[Decl], later: &mut Deferred) -> (Vec<(Set, usize)>, Vec<(bool,
     (sets, kept)
 }
 
-/// Declarations `sets` and `kept` (from `split`) apply to element `e` with specificity
-/// `specificity`.
-fn apply(e: usize, sets: &[(Set, usize)], kept: &[(bool, bool, usize)], ua: bool, specificity: usize, pending: &mut Vec<Pending>, later: &mut Deferred) {
+/// Declarations `sets` and `kept` (from `split`) apply to element `e`, with rank `ranks.0`, or
+/// `ranks.1` if `!important`.
+fn apply(e: usize, sets: &[(Set, usize)], kept: &[(bool, bool, usize)], ranks: (usize, usize), pending: &mut Vec<Pending>, later: &mut Deferred) {
     for &(s, seq) in sets {
-        let w = Win { rank: rank(ua, s.important, specificity), seq, value: s.value };
+        let w = Win { rank: if s.important { ranks.1 } else { ranks.0 }, seq, value: s.value };
         if e < pending.len() {
-            offer(&mut pending[e], s.prop, w);
+            offer(&mut pending[e], s.prop, w, later.reverts);
         }
     }
     for &(custom, important, k) in kept {
-        later.mark(e, custom, rank(ua, important, specificity), k);
+        later.mark(e, custom, if important { ranks.1 } else { ranks.0 }, k);
     }
 }
 
@@ -893,26 +881,48 @@ pub fn in_shadow(dom: &Dom, e: usize) -> bool {
     dom.attribute(e, SCOPE).is_some()
 }
 
-/// Applies the rules of style sheet `css`.
-pub fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, screen: Option<Screen>, pending: &mut Vec<Pending>, later: &mut Deferred) {
-    // A shadow tree's sheet reaches only its own tree; the document's, none of them.
-    let outside = shadow_sheet(css);
-    for rule in stylesheet_on(css, screen) {
-        let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
-            continue
-        };
+/// Applies `rules`, those of a style sheet of the user agent's (`ua`) or the author's, or of a
+/// shadow tree's (`shadow`). `sizes` are the containers', for those in `@container` blocks.
+fn apply_rules(dom: &Dom, t: &Tree, rules: &[Rule], ua: bool, shadow: bool, sizes: &[Container], pending: &mut Vec<Pending>, later: &mut Deferred) {
+    for rule in rules {
+        if rule.selectors.len() == 0 || (rule.queries.len() > 0 && sizes.len() == 0) {
+            continue;
+        }
         let (sets, kept) = split(rule.decls.as_slice(), later);
         if sets.len() == 0 && kept.len() == 0 {
             continue;
         }
-        for sel in selectors.as_slice() {
+        for sel in rule.selectors.as_slice() {
+            let ranks = (layers::rank(ua, false, rule.layer, sel.specificity), layers::rank(ua, true, rule.layer, sel.specificity));
             for &e in matched(dom, t, sel).as_slice() {
-                if ua || outside || !in_shadow(dom, e) {
-                    apply(e, sets.as_slice(), kept.as_slice(), ua, sel.specificity, pending, later);
+                // A shadow tree's sheet reaches only its own tree; the document's, none of them.
+                let reaches = ua || shadow || !in_shadow(dom, e);
+                if reaches && (rule.queries.len() == 0 || holds(dom, sizes, rule.queries.as_slice(), dom.parent(e))) {
+                    apply(e, sets.as_slice(), kept.as_slice(), ranks, pending, later);
                 }
             }
         }
     }
+}
+
+/// Applies the user agent's sheet, the presentation attributes, the author's `sheets` and the
+/// `style` attributes, in the order of the cascade.
+pub fn apply_all(dom: &Dom, t: &Tree, sheets: &Sheets, sizes: &[Container], pending: &mut Vec<Pending>, later: &mut Deferred) {
+    let screen = sheets.screen;
+    later.reverts = sheets.reverts || layers::attribute_reverts(dom);
+    apply_rules(dom, t, stylesheet_on(crate::ua::UA, screen).as_slice(), true, false, &[], pending, later);
+    if dom.quirks == Quirks::Quirks {
+        apply_rules(dom, t, stylesheet_on(crate::ua::QUIRKS, screen).as_slice(), true, false, &[], pending, later);
+    }
+    apply_presentation(dom, t, pending, later);
+    for (k, sheet) in sheets.rules.iter().enumerate() {
+        let shadow = match sheets.text.get(k) {
+            Some(css) => shadow_sheet(css.as_slice()),
+            None => false,
+        };
+        apply_rules(dom, t, sheet.as_slice(), false, shadow, sizes, pending, later);
+    }
+    apply_attributes(dom, t, pending, later);
 }
 
 /// Element `e`'s declarations with a `var()` (in `later`), substituted from its custom properties
@@ -934,14 +944,14 @@ fn settle(e: usize, vars: &Vars, pending: &mut Vec<Pending>, later: &Deferred) {
         settings(&Decl { name: d.name.clone(), value, important: d.important }, &mut sets);
         for &s in sets.as_slice() {
             if e < pending.len() {
-                offer(&mut pending[e], s.prop, Win { rank: r, seq: *seq, value: s.value });
+                offer(&mut pending[e], s.prop, Win { rank: r, seq: *seq, value: s.value }, later.reverts);
             }
         }
     }
 }
 
 /// The presentation attributes the cascade here takes from SVG elements.
-const PRESENTATION: [&[u8]; 2] = [b"font-weight", b"font-style"];
+const PRESENTATION: [&[u8]; 3] = [b"font-weight", b"font-style", b"display"];
 
 /// The CSS that SVG element `e`'s presentation attributes `names` stand for (SVG 2 §6.6), as
 /// a `style` attribute's text: each `name:value`, a bare number taken in pixels.
@@ -968,22 +978,22 @@ pub fn presentation(dom: &Dom, e: usize, names: &[&[u8]]) -> Vec<u8> {
 }
 
 /// Applies SVG elements' presentation attributes: author declarations below every rule.
-pub fn apply_presentation(dom: &Dom, t: &Tree, pending: &mut Vec<Pending>, later: &mut Deferred) {
+fn apply_presentation(dom: &Dom, t: &Tree, pending: &mut Vec<Pending>, later: &mut Deferred) {
     for &e in t.order.as_slice() {
         let css = presentation(dom, e, &PRESENTATION);
         if css.len() > 0 {
             let (sets, kept) = split(style_attribute(css.as_slice()).as_slice(), later);
-            apply(e, sets.as_slice(), kept.as_slice(), false, 0, pending, later);
+            apply(e, sets.as_slice(), kept.as_slice(), (layers::hint(), layers::hint()), pending, later);
         }
     }
 }
 
 /// Applies the `style` attributes.
-pub fn apply_attributes(dom: &Dom, t: &Tree, pending: &mut Vec<Pending>, later: &mut Deferred) {
+fn apply_attributes(dom: &Dom, t: &Tree, pending: &mut Vec<Pending>, later: &mut Deferred) {
     for &e in t.order.as_slice() {
         if let Some(css) = dom.style_attribute(e) {
             let (sets, kept) = split(style_attribute(css).as_slice(), later);
-            apply(e, sets.as_slice(), kept.as_slice(), false, STYLE_ATTRIBUTE, pending, later);
+            apply(e, sets.as_slice(), kept.as_slice(), (layers::attached(false), layers::attached(true)), pending, later);
         }
     }
 }
@@ -1143,17 +1153,6 @@ fn pick<T: Copy>(c: Choice<T>, parent: T, init: T, inherited: bool) -> T {
         Choice::Unset => {
             if inherited { parent } else { init }
         }
-    }
-}
-
-/// The winner `w`, or for `revert` the user agent's, `ua`.
-fn reverted(w: Option<Win>, ua: Option<Win>) -> Option<Win> {
-    match w {
-        Some(win) => match win.value {
-            Value::Revert => ua,
-            _ => w,
-        },
-        None => None,
     }
 }
 
@@ -1364,7 +1363,7 @@ fn get_rtl(w: Option<Win>) -> Choice<bool> {
 
 fn resolve(p: &Pending, parent: &Style) -> Style {
     let init = initial();
-    let internal = match p.align {
+    let internal = match p.get(Prop::Align) {
         Some(w) => match w.value {
             Value::InternalCenter => true,
             _ => false,
@@ -1374,36 +1373,36 @@ fn resolve(p: &Pending, parent: &Style) -> Style {
     let align = if internal {
         if parent.align_start { Align::Center } else { parent.align }
     } else {
-        pick(get_align(p.align), parent.align, init.align, true)
+        pick(get_align(p.get(Prop::Align)), parent.align, init.align, true)
     };
     // Text decorations propagate: an element has its ancestors' as well as its own.
-    let own_underline = pick(get_underline(p.underline), parent.underline, false, false);
-    let own_strike = pick(get_strike(p.strike), parent.strike, false, false);
+    let own_underline = pick(get_underline(p.get(Prop::Underline)), parent.underline, false, false);
+    let own_strike = pick(get_strike(p.get(Prop::Strike)), parent.strike, false, false);
     Style {
-        display: pick(get_display(reverted(p.display, p.ua_display)), parent.display, init.display, false),
+        display: pick(get_display(p.get(Prop::Display)), parent.display, init.display, false),
         slot_display: Display::None,
-        visible: pick(get_visible(p.visibility), parent.visible, init.visible, true),
+        visible: pick(get_visible(p.get(Prop::Visibility)), parent.visible, init.visible, true),
         white_space: with_wrap(
-            pick(get_white_space(p.white_space), parent.white_space, init.white_space, true),
-            pick(get_wrap(p.wrap_mode), wraps(parent.white_space), true, true),
+            pick(get_white_space(p.get(Prop::WhiteSpace)), parent.white_space, init.white_space, true),
+            pick(get_wrap(p.get(Prop::WrapMode)), wraps(parent.white_space), true, true),
         ),
-        list_style: pick(get_list_style(p.list_style), parent.list_style, init.list_style, true),
-        inside: pick(get_inside(p.list_position), parent.inside, init.inside, true),
-        bold: pick(get_bold(p.weight), parent.bold, init.bold, true),
-        italic: pick(get_italic(p.font_style), parent.italic, init.italic, true),
+        list_style: pick(get_list_style(p.get(Prop::ListStyle)), parent.list_style, init.list_style, true),
+        inside: pick(get_inside(p.get(Prop::ListPosition)), parent.inside, init.inside, true),
+        bold: pick(get_bold(p.get(Prop::Weight)), parent.bold, init.bold, true),
+        italic: pick(get_italic(p.get(Prop::FontStyle)), parent.italic, init.italic, true),
         underline: parent.underline || own_underline,
         strike: parent.strike || own_strike,
-        transform: pick(get_transform(p.transform), parent.transform, init.transform, true),
+        transform: pick(get_transform(p.get(Prop::Transform)), parent.transform, init.transform, true),
         align,
-        block_align: pick(get_align(p.block_align), parent.block_align, init.block_align, true),
-        align_start: pick(get_start(p.align_start), parent.align_start, init.align_start, true),
-        align_end: pick(get_start(p.align_end), parent.align_end, init.align_end, true),
-        justify: pick(get_start(p.justify), parent.justify, init.justify, true),
-        rtl: pick(get_rtl(p.direction), parent.rtl, init.rtl, true),
-        unicode_bidi: pick(get_bidi(p.unicode_bidi), parent.unicode_bidi, init.unicode_bidi, false),
-        align_last: pick(get_last(p.align_last), parent.align_last, init.align_last, true),
-        hyphens: pick(get_hyphens(p.hyphens), parent.hyphens, init.hyphens, true),
-        balance: pick(get_wrap(p.wrap_style), parent.balance, false, true),
+        block_align: pick(get_align(p.get(Prop::BlockAlign)), parent.block_align, init.block_align, true),
+        align_start: pick(get_start(p.get(Prop::AlignStart)), parent.align_start, init.align_start, true),
+        align_end: pick(get_start(p.get(Prop::AlignEnd)), parent.align_end, init.align_end, true),
+        justify: pick(get_start(p.get(Prop::Justify)), parent.justify, init.justify, true),
+        rtl: pick(get_rtl(p.get(Prop::Direction)), parent.rtl, init.rtl, true),
+        unicode_bidi: pick(get_bidi(p.get(Prop::UnicodeBidi)), parent.unicode_bidi, init.unicode_bidi, false),
+        align_last: pick(get_last(p.get(Prop::AlignLast)), parent.align_last, init.align_last, true),
+        hyphens: pick(get_hyphens(p.get(Prop::Hyphens)), parent.hyphens, init.hyphens, true),
+        balance: pick(get_wrap(p.get(Prop::WrapStyle)), parent.balance, false, true),
     }
 }
 
@@ -1418,6 +1417,11 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>]) -> Vec<Style> {
 /// The computed styles, with `@media` queries evaluated on `screen` (none: every query that
 /// names a screen holds).
 pub fn compute_on(dom: &Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Screen>) -> Vec<Style> {
+    compute_sized(dom, root, &Sheets::new(sheets, screen), &[])
+}
+
+/// `compute_on`, for sheets read already, with the rules in `@container` blocks, for containers of the sizes `sizes`.
+pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, sizes: &[Container]) -> Vec<Style> {
     let n = dom.len();
     let t = tree(dom, root);
     let mut pending = Vec::new();
@@ -1426,23 +1430,13 @@ pub fn compute_on(dom: &Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Scr
     // Per node, its custom properties: a number in `maps`.
     let mut map_of: Vec<usize> = Vec::new();
     let mut maps: Vec<Vars> = [Vars::new()].to_vec();
-    let mut i: usize = 0;
-    while i < n {
+    for _ in 0..n {
         pending.push(empty());
         styles.push(initial());
         later.grow();
         map_of.push(0);
-        i += 1;
     }
-    apply_sheet(dom, &t, crate::ua::UA, true, screen, &mut pending, &mut later);
-    if dom.quirks == Quirks::Quirks {
-        apply_sheet(dom, &t, crate::ua::QUIRKS, true, screen, &mut pending, &mut later);
-    }
-    apply_presentation(dom, &t, &mut pending, &mut later);
-    for css in sheets {
-        apply_sheet(dom, &t, css.as_slice(), false, screen, &mut pending, &mut later);
-    }
-    apply_attributes(dom, &t, &mut pending, &mut later);
+    apply_all(dom, &t, sheets, sizes, &mut pending, &mut later);
     for &e in t.order.as_slice() {
         // The custom properties, from the parent's; then the values with a `var()`.
         let from = match dom.parent(e) {
@@ -1465,6 +1459,11 @@ pub fn compute_on(dom: &Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Scr
         }
         if let Some(v) = maps.get(mine) {
             settle(e, v, &mut pending, &later);
+        }
+        if later.reverts {
+            if let Some(p) = pending.get_mut(e) {
+                p.roll_back();
+            }
         }
         let parent = match dom.parent(e) {
             Some(p) => {

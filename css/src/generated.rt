@@ -20,13 +20,19 @@
 //! up at each open quote and down at each close one, in document order, and `quotes` (inherited;
 //! `auto` taken as English's “ ” ‘ ’, `none`, or pairs of strings) says what each depth draws.
 //! The user agent's rules give `<q>` its quotes, below every author rule.
+//!
+//! A form control whose `::placeholder` a rule styles gets a stand-in too, `::placeholder`,
+//! without content: `boxes::control` draws the placeholder with its style.
 
 use html::{Attribute, Data, Dom, Element, Ns, Quirks};
 use html::tags::Tag;
 use crate::counters::{ALL, Changes, Counters, list, no_changes};
 use crate::media::Screen;
-use crate::parse::{lower, style_attribute, stylesheet_on};
-use crate::selector::{AFTER, BEFORE, Tree, hosts, parse_list, tree};
+use crate::container::{Container, holds};
+use crate::layers;
+use crate::parse::{lower, style_attribute};
+use crate::rules::{Rule, Sheets, stylesheet_on};
+use crate::selector::{AFTER, BEFORE, PLACEHOLDER, Tree, hosts, stand_in, tree};
 use crate::syntax::Tok;
 
 /// A part of a `content` value.
@@ -158,7 +164,7 @@ fn content(v: &[Tok]) -> Option<Option<Vec<Part>>> {
             Tok::Ident(w) => {
                 let w = lower(w.as_slice());
                 let w = w.as_slice();
-                if w == b"none" || w == b"normal" {
+                if w == b"none" || w == b"normal" || w == b"initial" || w == b"unset" {
                     none = true;
                 } else if w == b"open-quote" {
                     parts.push(Part::Quote(0));
@@ -240,13 +246,17 @@ struct Best {
     value: Option<Vec<Part>>,
 }
 
-const LEVEL: usize = 16777217;
+/// A selector's declarations' ranks (`layers::rank`): normal and `!important`.
+#[derive(Clone, Copy, Drop)]
+struct Ranks {
+    normal: usize,
+    important: usize,
+}
 
-/// The rank of an author declaration: importance, then specificity. The user agent's rules
-/// rank 0, below every author one.
-fn rank(important: bool, specificity: usize) -> usize {
-    let s = specificity.min(LEVEL - 2);
-    if important { LEVEL + s } else { s + 1 }
+impl Ranks {
+    fn of(self, important: bool) -> usize {
+        if important { self.important } else { self.normal }
+    }
 }
 
 /// The user agent's rules for generated content (HTML §15.3.6).
@@ -301,13 +311,12 @@ fn text(dom: &Dom, e: usize, parts: &[Part], c: &mut Counters, depth: &mut usize
     out
 }
 
-/// Offers the `content` values of a rule to the pseudo-elements of the `marked` elements, the
-/// user agent's (`ua`) at rank 0.
-fn mark(marked: &[usize], values: &[(bool, Option<Vec<Part>>)], specificity: usize, ua: bool, slots: &mut Vec<Option<Best>>) {
+/// Offers the `content` values of a rule to the pseudo-elements of the `marked` elements.
+fn mark(marked: &[usize], values: &[(bool, Option<Vec<Part>>)], ranks: Ranks, slots: &mut Vec<Option<Best>>) {
     for &e in marked {
         for (important, v) in values {
             if let Some(slot) = slots.get_mut(e) {
-                offer(slot, if ua { 0 } else { rank(*important, specificity) }, v.clone());
+                offer(slot, ranks.of(*important), v.clone());
             }
         }
     }
@@ -316,7 +325,7 @@ fn mark(marked: &[usize], values: &[(bool, Option<Vec<Part>>)], specificity: usi
 /// Offers the `content` values with a `var()`, `raw`, to the `marked` elements' slots, each
 /// substituted from the element's custom properties (`maps`, by `map_of`), the rule's own
 /// (`own`) over them and those declared so far (`seen`) under them.
-fn mark_vars(marked: &[usize], raw: &[(bool, Vec<Tok>)], own: &crate::vars::Vars, seen: &crate::vars::Vars, map_of: &[usize], maps: &[crate::vars::Vars], specificity: usize, ua: bool, slots: &mut Vec<Option<Best>>) {
+fn mark_vars(marked: &[usize], raw: &[(bool, Vec<Tok>)], own: &crate::vars::Vars, seen: &crate::vars::Vars, map_of: &[usize], maps: &[crate::vars::Vars], ranks: Ranks, slots: &mut Vec<Option<Best>>) {
     for &e in marked {
         let mut vars = own.clone();
         if let Some(&m) = map_of.get(e) {
@@ -331,7 +340,7 @@ fn mark_vars(marked: &[usize], raw: &[(bool, Vec<Tok>)], own: &crate::vars::Vars
             };
             if let Some(parts) = content(v.as_slice()) {
                 if let Some(slot) = slots.get_mut(e) {
-                    offer(slot, if ua { 0 } else { rank(*important, specificity) }, parts);
+                    offer(slot, ranks.of(*important), parts);
                 }
             }
         }
@@ -340,10 +349,10 @@ fn mark_vars(marked: &[usize], raw: &[(bool, Vec<Tok>)], own: &crate::vars::Vars
 
 /// Offers `quotes` values (indices in the table of values) of a rule to `target` (0 the
 /// element, 1 its `::before`, 2 its `::after`) of the `marked` elements.
-fn mark_quotes(marked: &[usize], values: &[(bool, usize)], specificity: usize, target: usize, slots: &mut Vec<Option<(usize, usize)>>) {
+fn mark_quotes(marked: &[usize], values: &[(bool, usize)], ranks: Ranks, target: usize, slots: &mut Vec<Option<(usize, usize)>>) {
     for &e in marked {
         for (important, v) in values {
-            offer_quotes(slots, e, target, rank(*important, specificity), *v);
+            offer_quotes(slots, e, target, ranks.of(*important), *v);
         }
     }
 }
@@ -396,12 +405,12 @@ fn counter_values(decls: &[crate::parse::Decl]) -> Vec<(usize, bool, Vec<(Vec<u8
     out
 }
 
-/// Offers counter declarations of specificity `specificity` to `target` (0 the element, 1 its
+/// Offers counter declarations to `target` (0 the element, 1 its
 /// `::before`, 2 its `::after`) of the `marked` elements.
-fn mark_counters(marked: &[usize], values: &[(usize, bool, Vec<(Vec<u8>, i64)>)], specificity: usize, target: usize, slots: &mut Vec<Option<ListBest>>) {
+fn mark_counters(marked: &[usize], values: &[(usize, bool, Vec<(Vec<u8>, i64)>)], ranks: Ranks, target: usize, slots: &mut Vec<Option<ListBest>>) {
     for &e in marked {
         for (prop, important, v) in values {
-            offer_list(slots, e, target, *prop, rank(*important, specificity), v.clone());
+            offer_list(slots, e, target, *prop, ranks.of(*important), v.clone());
         }
     }
 }
@@ -441,41 +450,45 @@ fn changes(slots: &[Option<ListBest>], e: usize, target: usize) -> Changes {
 /// sheets `sheets` (with `@media` on `screen`) give content, under `root`. Existing nodes keep
 /// their indices; the stand-ins and their text come after them.
 pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Screen>) {
+    generate_sized(dom, root, &Sheets::new(sheets, screen), &[])
+}
+
+/// `generate`, for sheets read already, with the rules in `@container` blocks, for containers of the sizes `sizes`.
+pub fn generate_sized(dom: &mut Dom, root: usize, sheets: &Sheets, sizes: &[Container]) {
     let n = dom.len();
     let t: Tree = tree(dom, root);
     let mut before = nones(n);
     let mut after = nones(n);
     let mut lists: Vec<Option<ListBest>> = Vec::new();
-    let mut slot: usize = 0;
-    while slot < n.saturating_mul(9) {
+    for _ in 0..n.saturating_mul(9) {
         lists.push(None);
-        slot += 1;
     }
     // The `quotes` values met, `auto` first, and what each element and pseudo-element declares.
     let mut table: Vec<Vec<Vec<u8>>> = Vec::new();
     table.push(english());
     let mut quoted: Vec<Option<(usize, usize)>> = Vec::new();
-    let mut q: usize = 0;
-    while q < n.saturating_mul(3) {
+    for _ in 0..n.saturating_mul(3) {
         quoted.push(None);
-        q += 1;
     }
     // The custom properties declared so far, for `var()` in `content` where the element's own
     // don't have the name (registered initial values among them).
     let mut seen = crate::vars::Vars::new();
     // Each element's custom properties, computed when a `content` first has a `var()`.
     let mut element_vars: Option<(Vec<usize>, Vec<crate::vars::Vars>)> = None;
-    for s in 0..sheets.len().saturating_add(1) {
+    // The controls whose placeholder a rule styles.
+    let mut placed: Vec<bool> = Vec::zeroed(n);
+    let native: Vec<Rule> = stylesheet_on(UA, sheets.screen);
+    let mut all: Vec<&[Rule]> = Vec::new();
+    all.push(native.as_slice());
+    for rules in sheets.rules.as_slice() {
+        all.push(rules.as_slice());
+    }
+    for (s, &rules) in all.iter().enumerate() {
         let ua = s == 0;
-        let css: &[u8] = if ua {
-            UA
-        } else {
-            match sheets.get(s - 1) {
-                Some(c) => c.as_slice(),
-                None => continue,
+        for rule in rules {
+            if rule.selectors.len() == 0 || (rule.queries.len() > 0 && sizes.len() == 0) {
+                continue;
             }
-        };
-        for rule in stylesheet_on(css, screen) {
             let mut values: Vec<(bool, Option<Vec<Part>>)> = Vec::new();
             let mut qs: Vec<(bool, usize)> = Vec::new();
             // `content` with a `var()`, substituted per element below; and the rule's own
@@ -504,34 +517,58 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
                 }
             }
             let counts = counter_values(rule.decls.as_slice());
-            if values.len() == 0 && raw.len() == 0 && counts.len() == 0 && qs.len() == 0 {
+            let holds_place = rule.selectors.iter().any(|sel| sel.pseudo == PLACEHOLDER);
+            if values.len() == 0 && raw.len() == 0 && counts.len() == 0 && qs.len() == 0 && !holds_place {
                 continue;
             }
             if raw.len() > 0 && element_vars.is_none() {
-                element_vars = Some(crate::custom::custom_properties_on(dom, root, sheets, screen));
+                element_vars = Some(crate::custom::custom_properties_on(dom, root, sheets, sizes));
             }
-            let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
-                continue
-            };
-            for sel in selectors.as_slice() {
+            for sel in rule.selectors.as_slice() {
                 if sel.pseudo == 0 && counts.len() == 0 && qs.len() == 0 {
                     continue;
                 }
-                let marked = hosts(dom, &t, sel);
+                let mut marked = hosts(dom, &t, sel);
+                if rule.queries.len() > 0 {
+                    let mut held: Vec<usize> = Vec::new();
+                    for &e in marked.as_slice() {
+                        // A pseudo-element's own element can be its container.
+                        let from = if sel.pseudo == 0 { dom.parent(e) } else { Some(e) };
+                        if holds(dom, sizes, rule.queries.as_slice(), from) {
+                            held.push(e);
+                        }
+                    }
+                    marked = held;
+                }
+                if sel.pseudo == PLACEHOLDER {
+                    for &e in marked.as_slice() {
+                        let control = dom.is_html(e, Tag::Input) || dom.is_html(e, Tag::Textarea);
+                        if control && dom.attribute(e, b"placeholder").is_some() {
+                            if let Some(x) = placed.get_mut(e) {
+                                *x = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let ranks = Ranks {
+                    normal: layers::rank(ua, false, rule.layer, sel.specificity),
+                    important: layers::rank(ua, true, rule.layer, sel.specificity),
+                };
                 let target = if sel.pseudo == 0 { 0 } else if sel.pseudo == BEFORE { 1 } else { 2 };
                 if target == 1 {
-                    mark(marked.as_slice(), values.as_slice(), sel.specificity, ua, &mut before);
+                    mark(marked.as_slice(), values.as_slice(), ranks, &mut before);
                 } else if target == 2 {
-                    mark(marked.as_slice(), values.as_slice(), sel.specificity, ua, &mut after);
+                    mark(marked.as_slice(), values.as_slice(), ranks, &mut after);
                 }
                 if target != 0 && raw.len() > 0 {
                     if let Some((map_of, maps)) = &element_vars {
                         let slots = if target == 1 { &mut before } else { &mut after };
-                        mark_vars(marked.as_slice(), raw.as_slice(), &own, &seen, map_of.as_slice(), maps.as_slice(), sel.specificity, ua, slots);
+                        mark_vars(marked.as_slice(), raw.as_slice(), &own, &seen, map_of.as_slice(), maps.as_slice(), ranks, slots);
                     }
                 }
-                mark_counters(marked.as_slice(), counts.as_slice(), sel.specificity, target, &mut lists);
-                mark_quotes(marked.as_slice(), qs.as_slice(), sel.specificity, target, &mut quoted);
+                mark_counters(marked.as_slice(), counts.as_slice(), ranks, target, &mut lists);
+                mark_quotes(marked.as_slice(), qs.as_slice(), ranks, target, &mut quoted);
             }
         }
     }
@@ -549,12 +586,12 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
             if let Some(css) = dom.style_attribute(e) {
                 let decls = style_attribute(css);
                 for (prop, important, v) in counter_values(decls.as_slice()).as_slice() {
-                    offer_list(&mut lists, e, 0, *prop, rank(*important, LEVEL - 1), v.clone());
+                    offer_list(&mut lists, e, 0, *prop, layers::attached(*important), v.clone());
                 }
                 for d in decls.as_slice() {
                     if lower(d.name.as_slice()).as_slice() == b"quotes" {
                         if let Some(v) = quotes_value(d.value.as_slice()) {
-                            offer_quotes(&mut quoted, e, 0, rank(d.important, LEVEL - 1), table.len());
+                            offer_quotes(&mut quoted, e, 0, layers::attached(d.important), table.len());
                             table.push(v);
                         }
                     }
@@ -567,18 +604,14 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
     let mut c = Counters::new(n, order.as_slice(), parents.as_slice());
     let mut before_text: Vec<Option<Vec<u8>>> = Vec::new();
     let mut after_text: Vec<Option<Vec<u8>>> = Vec::new();
-    let mut f: usize = 0;
-    while f < n {
+    for _ in 0..n {
         before_text.push(None);
         after_text.push(None);
-        f += 1;
     }
     // Each element's `quotes` (an index in the table), inherited from its parent's.
     let mut inherited: Vec<usize> = Vec::new();
-    let mut h: usize = 0;
-    while h < n {
+    for _ in 0..n {
         inherited.push(0);
-        h += 1;
     }
     let mut depth: usize = 0;
     let mut pending: Vec<usize> = Vec::new();
@@ -587,8 +620,10 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
             Some(&x) => x,
             None => ALL,
         };
-        while pending.len() > 0 {
-            let p = pending[pending.len() - 1];
+        for _ in 0..pending.len() {
+            let Some(&p) = pending.last() else {
+                break
+            };
             if x != ALL && c.inside(x, p) {
                 break;
             }
@@ -631,18 +666,20 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
             pending.push(x);
         }
     }
-    let mut e: usize = 0;
-    while e < n {
-        for kind in [BEFORE, AFTER] {
-            let slot = if kind == BEFORE { before_text.get(e) } else { after_text.get(e) };
-            if let Some(Some(words)) = slot {
-                let words = words.clone();
-                let name: &[u8] = if kind == BEFORE { b"::before" } else { b"::after" };
+    for e in 0..n {
+        for kind in [BEFORE, AFTER, PLACEHOLDER] {
+            let words: Option<Vec<u8>> = if kind == PLACEHOLDER {
+                if placed.get(e) == Some(&true) { Some(Vec::new()) } else { None }
+            } else {
+                let slot = if kind == BEFORE { before_text.get(e) } else { after_text.get(e) };
+                slot.cloned().flatten()
+            };
+            if let Some(words) = words {
                 // A full copy gets no more generated boxes.
                 let Some(g) = dom.try_add(Data::Element(Element {
                     ns: Ns::Html,
                     tag: Tag::Other,
-                    name: name.to_vec(),
+                    name: stand_in(kind).to_vec(),
                     attrs: Vec::new(),
                     contents: None,
                     html_point: false,
@@ -665,6 +702,5 @@ pub fn generate(dom: &mut Dom, root: usize, sheets: &[Vec<u8>], screen: Option<S
                 }
             }
         }
-        e += 1;
     }
 }

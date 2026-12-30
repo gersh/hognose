@@ -1,0 +1,137 @@
+//! The selectors of nested style rules (CSS Nesting 1 §3), as ones that stand alone: `&` is the
+//! rule around it, `:is()` of its selectors, and a selector that starts with a combinator, or
+//! has no `&`, is relative to it.
+
+use crate::parse::lower;
+use crate::syntax::Tok;
+
+/// The most tokens a nested rule's selectors may come to: `& &` nested in itself doubles them.
+const MAX_TOKENS: usize = 16384;
+
+fn is_ws(t: &Tok) -> bool {
+    match t {
+        Tok::Whitespace => true,
+        _ => false,
+    }
+}
+
+/// `t` split at the commas outside parentheses and brackets, each part without the whitespace
+/// before it.
+fn parts(t: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut part: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for x in t {
+        match x {
+            Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => depth = depth.saturating_add(1),
+            Tok::CloseParen | Tok::CloseSquare => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let comma = match x {
+            Tok::Comma => depth == 0,
+            _ => false,
+        };
+        if comma {
+            out.push(part);
+            part = Vec::new();
+        } else if part.len() > 0 || !is_ws(x) {
+            part.push(x.clone());
+        }
+    }
+    out.push(part);
+    out
+}
+
+fn ampersand(t: &Tok) -> bool {
+    match t {
+        Tok::Delim(b'&') => true,
+        _ => false,
+    }
+}
+
+fn combinator(t: Option<&Tok>) -> bool {
+    match t {
+        Some(Tok::Delim(c)) => *c == b'>' || *c == b'+' || *c == b'~',
+        _ => false,
+    }
+}
+
+/// Whether the selectors `parent` can stand as they are for an `&` that starts a selector: one
+/// selector, without a pseudo-element.
+fn plain(parent: &[Tok]) -> bool {
+    let mut depth: usize = 0;
+    let mut colon = false;
+    for t in parent {
+        let after = colon;
+        colon = false;
+        match t {
+            Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => depth = depth.saturating_add(1),
+            Tok::CloseParen | Tok::CloseSquare => depth = depth.saturating_sub(1),
+            Tok::Comma if depth == 0 => return false,
+            Tok::Colon => {
+                if after {
+                    return false;
+                }
+                colon = true;
+            }
+            Tok::Ident(w) if after => match lower(w.as_slice()).as_slice() {
+                b"before" | b"after" | b"first-line" | b"first-letter" => return false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    parent.len() > 0
+}
+
+/// The parent's selectors in place of an `&`.
+fn put(out: &mut Vec<Tok>, parent: &[Tok], bare: bool) {
+    if bare {
+        out.extend_from_slice(parent);
+    } else {
+        out.push(Tok::Colon);
+        out.push(Tok::Function(b"is".to_vec()));
+        out.extend_from_slice(parent);
+        out.push(Tok::CloseParen);
+    }
+}
+
+/// The selectors `prelude` of a rule nested in one whose selectors are `parent`; `None` if they
+/// are too long.
+pub fn nest(parent: &[Tok], prelude: &[Tok]) -> Option<Vec<Tok>> {
+    let bare = plain(parent);
+    let mut out: Vec<Tok> = Vec::new();
+    for (k, part) in parts(prelude).as_slice().iter().enumerate() {
+        if k > 0 {
+            out.push(Tok::Comma);
+        }
+        if part.len() == 0 {
+            // An empty selector makes the list invalid, as it stands.
+            continue;
+        }
+        let relative = combinator(part.first()) || !part.as_slice().iter().any(ampersand);
+        if relative {
+            put(&mut out, parent, bare);
+            out.push(Tok::Whitespace);
+        }
+        for (i, t) in part.as_slice().iter().enumerate() {
+            if ampersand(t) {
+                if out.len() > MAX_TOKENS {
+                    return None;
+                }
+                // `&div` isn't a selector, whatever stands for the `&`.
+                let named = match part.get(i.saturating_add(1)) {
+                    Some(Tok::Ident(_)) => true,
+                    _ => false,
+                };
+                put(&mut out, parent, bare && i == 0 && !relative && !named);
+            } else {
+                out.push(t.clone());
+            }
+        }
+        if out.len() > MAX_TOKENS {
+            return None;
+        }
+    }
+    Some(out)
+}

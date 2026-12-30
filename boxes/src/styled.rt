@@ -1,0 +1,108 @@
+//! A document's styles, for laying it out: the stand-ins for its pseudo-elements, and the
+//! computed values of the css and visual crates.
+//!
+//! With containers (`container-type`), what `@container` rules and `cq` units say depends on
+//! the containers' sizes, which come from layout, which depends on the styles. So the document
+//! is laid out and styled in turn until the sizes stay the same, at most `PASSES` times: a
+//! container's size doesn't depend on what is in it, so each pass settles at least one more
+//! level of containers.
+
+use crate::control::Control;
+use crate::{Doc, Layout, Picture, WebFace, container_sizes, layout};
+use css::container::{Container, asked};
+use css::media::Screen;
+use css::rules::Sheets;
+use font::Font;
+use html::Dom;
+
+/// The most times a document with containers is laid out to find their sizes.
+const PASSES: usize = 4;
+
+/// What a document is laid out with, but for its styles.
+#[derive(Clone, Copy, Drop)]
+pub struct Setting<'a> {
+    pub sheets: &'a [Vec<u8>],
+    pub fonts: &'a [Font],
+    pub faces: &'a [WebFace],
+    pub pictures: &'a [Picture],
+    pub controls: &'a [Control],
+    pub focus: usize,
+    pub width: i64,
+    pub height: i64,
+}
+
+#[derive(Drop)]
+pub struct Styled {
+    pub styles: Vec<css::cascade::Style>,
+    pub visuals: Vec<visual::Visual>,
+    pub grids: visual::Grids,
+    /// The layout with these styles, if finding them made it.
+    pub layout: Option<Layout>,
+}
+
+/// Whether the containers have the same sizes in `a` and `b`.
+fn same(a: &[Container], b: &[Container]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.w == y.w && x.h == y.h && x.name == y.name && x.kind == y.kind)
+}
+
+fn styled(dom: &Dom, root: usize, s: &Setting, sheets: &Sheets, styles: Vec<css::cascade::Style>, sizes: &[Container]) -> Styled {
+    let (mut visuals, grids) = visual::compute_sized(dom, root, sheets, s.width, s.height, sizes, styles.as_slice());
+    crate::broken::inline_alt(dom, s.pictures, styles.as_slice(), &mut visuals);
+    Styled { styles, visuals, grids, layout: None }
+}
+
+/// Adds to `dom` the stand-ins for its pseudo-elements (`css::generated`), and styles it.
+pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
+    let sheets = Sheets::new(s.sheets, Some(Screen { width: s.width, height: s.height }));
+    let nodes = dom.len();
+    // The document without stand-ins, if other sizes may give it others.
+    let clean = if asked(s.sheets) { Some(dom.copy()) } else { None };
+    css::generated::generate_sized(dom, root, &sheets, &[]);
+    let first = css::cascade::compute_sized(dom, root, &sheets, &[]);
+    let mut out = styled(dom, root, s, &sheets, first, &[]);
+    if !visual::has_containers(out.visuals.as_slice()) {
+        return out;
+    }
+    let mut last: Vec<Container> = Vec::new();
+    for _ in 0..PASSES {
+        let l = {
+            let d = Doc {
+                dom,
+                styles: out.styles.as_slice(),
+                visuals: out.visuals.as_slice(),
+                grids: &out.grids,
+                fonts: s.fonts,
+                faces: s.faces,
+                pictures: s.pictures,
+                controls: s.controls,
+                focus: s.focus,
+                width: s.width,
+                height: s.height,
+            };
+            let l = layout(&d, root);
+            let mut sizes = container_sizes(&d, &l);
+            // A stand-in has nothing in it to ask, and its number can change.
+            sizes.truncate(nodes);
+            if same(sizes.as_slice(), last.as_slice()) {
+                Some(l)
+            } else {
+                last = sizes;
+                None
+            }
+        };
+        if l.is_some() {
+            out.layout = l;
+            break;
+        }
+        let styles = match &clean {
+            Some(c) => {
+                *dom = c.copy();
+                css::generated::generate_sized(dom, root, &sheets, last.as_slice());
+                css::cascade::compute_sized(dom, root, &sheets, last.as_slice())
+            }
+            None => out.styles.clone(),
+        };
+        out = styled(dom, root, s, &sheets, styles, last.as_slice());
+    }
+    out
+}

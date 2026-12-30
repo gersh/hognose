@@ -1,11 +1,8 @@
-//! Rules and declarations (CSS Syntax §5), from tokens.
-//!
-//! At-rules are skipped, except `@media` for a query a screen meets, `@supports` for a condition
-//! that holds and `@layer`, whose rules count as if they were at the top level (a layer's rules
-//! are ranked by their order in the sheet, not by their layer's), and `@property` (`property`).
-//! Nested rules inside a style rule (CSS nesting) are skipped.
+//! Declarations (CSS Syntax §5), from tokens. A style sheet's rules are in `rules`.
 
 use crate::syntax::{Tok, tokenize};
+
+pub use crate::rules::{Rule, author, stylesheet, stylesheet_on};
 
 /// A declaration: a lowercase property name, its value without the surrounding whitespace and
 /// without `!important`, and whether it was important.
@@ -14,16 +11,6 @@ pub struct Decl {
     pub name: Vec<u8>,
     pub value: Vec<Tok>,
     pub important: bool,
-}
-
-/// A style rule: the selector's tokens and the declarations.
-#[derive(Drop)]
-pub struct Rule {
-    pub prelude: Vec<Tok>,
-    pub decls: Vec<Decl>,
-    /// The preludes of the `@container` blocks it is in, outermost first (`stylesheet_queried`):
-    /// a container's name, perhaps, and a condition on its size.
-    pub queries: Vec<Vec<Tok>>,
 }
 
 fn is_ws(t: &Tok) -> bool {
@@ -128,41 +115,76 @@ pub fn media_matches(toks: &[Tok]) -> bool {
     !any
 }
 
-/// The declarations in `toks[from..to]`: a declaration list (§5.4.5).
+/// Whether a custom property's declaration starts at `i`: its name, then a colon.
+pub fn custom_at(toks: &[Tok], i: usize) -> bool {
+    match toks.get(i) {
+        Some(Tok::Ident(n)) if n.starts_with(b"--") => {}
+        _ => return false,
+    }
+    for t in toks.iter().skip(i.saturating_add(1)) {
+        match t {
+            Tok::Whitespace => {}
+            Tok::Colon => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Where the declaration at `i` ends, at a `;` or, in a block (`nested`), at its `}`, `to` at
+/// most; or, if it isn't one but a rule, where its `{` is, and true (CSS Syntax §5.4.4). Only a
+/// custom property's value holds a `{}` block.
+pub fn item(toks: &[Tok], i: usize, to: usize, nested: bool) -> (usize, bool) {
+    let end = to.min(toks.len());
+    let custom = custom_at(toks, i);
+    let mut j = i;
+    for _ in 0..toks.len() {
+        if j >= end || j >= toks.len() {
+            break;
+        }
+        match &toks[j] {
+            Tok::Semicolon => return (j, false),
+            Tok::CloseCurly if nested => return (j, false),
+            Tok::OpenCurly if !custom => return (j, true),
+            _ => {}
+        }
+        j = skip_value(toks, j);
+    }
+    (end, false)
+}
+
+/// The declarations in `toks[from..to]`: a declaration list, as a `style` attribute's, in which
+/// rules aren't nested: one is skipped, to the next `;`.
 pub fn declarations(toks: &[Tok], from: usize, to: usize) -> Vec<Decl> {
-    let end = if to < toks.len() { to } else { toks.len() };
+    let end = to.min(toks.len());
     let mut out = Vec::new();
     let mut i = from;
-    while i < end {
-        // One declaration runs up to the next top-level semicolon. A `{}` block before that
-        // makes it a nested rule instead (CSS Syntax §5.4.4, with nesting), which ends after
-        // the block; nested rules are skipped.
-        let mut j = i;
-        let mut nested = false;
-        while j < end {
-            match &toks[j] {
-                Tok::Semicolon => break,
-                Tok::OpenCurly => {
-                    nested = true;
-                    j = skip_value(toks, j);
+    for _ in 0..toks.len() {
+        if i >= end {
+            break;
+        }
+        let (j, block) = item(toks, i, end, false);
+        let mut stop = j;
+        if block {
+            for _ in 0..toks.len() {
+                if stop >= end || stop >= toks.len() {
                     break;
                 }
-                _ => j = skip_value(toks, j),
+                if let Tok::Semicolon = &toks[stop] {
+                    break;
+                }
+                stop = skip_value(toks, stop);
             }
-        }
-        if nested {
-            i = if j > i { j } else { i + 1 };
         } else {
-            let stop = if j < end { j } else { end };
-            declaration(toks, i, stop, &mut out);
-            i = if j < end { j + 1 } else { end };
+            declaration(toks, i, j, &mut out);
         }
+        i = stop.max(i).saturating_add(1);
     }
     out
 }
 
 /// Parses `toks[from..to]` as one declaration, appending it to `out` if it is valid.
-fn declaration(toks: &[Tok], from: usize, to: usize, out: &mut Vec<Decl>) {
+pub fn declaration(toks: &[Tok], from: usize, to: usize, out: &mut Vec<Decl>) {
     let mut i = from;
     while i < to && i < toks.len() && is_ws(&toks[i]) {
         i += 1;
@@ -190,8 +212,7 @@ fn declaration(toks: &[Tok], from: usize, to: usize, out: &mut Vec<Decl>) {
     let mut value: Vec<Tok> = Vec::new();
     while i < to && i < toks.len() {
         match &toks[i] {
-            // A nested block in a declaration's value makes it a nested rule, which is skipped.
-            Tok::OpenCurly => return,
+            Tok::OpenCurly if !name.starts_with(b"--") => return,
             t => value.push(t.clone()),
         }
         i += 1;
@@ -224,7 +245,7 @@ fn declaration(toks: &[Tok], from: usize, to: usize, out: &mut Vec<Decl>) {
 }
 
 /// Drops leading and trailing whitespace tokens.
-fn trim(v: &mut Vec<Tok>) {
+pub fn trim(v: &mut Vec<Tok>) {
     while v.len() > 0 && is_ws(&v[v.len() - 1]) {
         v.pop();
     }
@@ -240,169 +261,6 @@ fn trim(v: &mut Vec<Tok>) {
             k += 1;
         }
     }
-}
-
-/// Consumes a qualified rule from `i` (§5.4.3), appending it to `rules` if it has a block, and
-/// returns the position after it.
-fn qualified(toks: &[Tok], i: usize, queries: &[Vec<Tok>], rules: &mut Vec<Rule>) -> usize
-    requires { i < length toks.now }
-    ensures { i < result }
-{
-    let mut j = i;
-    while j < toks.len() {
-        if let Tok::OpenCurly = &toks[j] {
-            break;
-        }
-        j = skip_value(toks, j);
-    }
-    if j >= toks.len() {
-        return j;
-    } else {
-        let after = skip_value(toks, j);
-        let mut prelude = Vec::new();
-        let mut k = i;
-        while k < j && k < toks.len() {
-            prelude.push(toks[k].clone());
-            k += 1;
-        }
-        trim(&mut prelude);
-        // The block's contents are between `{` and the matching `}` (or the end).
-        let close = if after > j + 1 && after <= toks.len() {
-            match &toks[after - 1] {
-                Tok::CloseCurly => after - 1,
-                _ => after,
-            }
-        } else {
-            after
-        };
-        let decls = declarations(toks, j + 1, close);
-        rules.push(Rule { prelude, decls, queries: queries.to_vec() });
-        return after;
-    }
-}
-
-/// The rules of a style sheet, taking every `@media` query that names a screen to hold.
-pub fn stylesheet(css: &[u8]) -> Vec<Rule> {
-    stylesheet_on(css, None)
-}
-
-/// The rules of a style sheet, with `@media` queries evaluated on `screen` (see `media`). Rules
-/// in `@container` blocks are left out.
-pub fn stylesheet_on(css: &[u8], screen: Option<crate::media::Screen>) -> Vec<Rule> {
-    sheet(css, screen, false)
-}
-
-/// `stylesheet_on`, with the rules in `@container` blocks too, each with the blocks' preludes
-/// (`Rule::queries`): which elements they hold for depends on their containers' sizes.
-pub fn stylesheet_queried(css: &[u8], screen: Option<crate::media::Screen>) -> Vec<Rule> {
-    sheet(css, screen, true)
-}
-
-fn sheet(css: &[u8], screen: Option<crate::media::Screen>, queried: bool) -> Vec<Rule> {
-    let toks = tokenize(css);
-    let toks = toks.as_slice();
-    let mut rules = crate::property::defaults(toks);
-    // How many `@media`, `@supports`, `@layer` and `@container` blocks the position is inside.
-    let mut media: usize = 0;
-    // The `@container` blocks it is inside: the depth inside each, and its prelude.
-    let mut open: Vec<(usize, Vec<Tok>)> = Vec::new();
-    let mut queries: Vec<Vec<Tok>> = Vec::new();
-    let mut i: usize = 0;
-    while i < toks.len() {
-        match &toks[i] {
-            Tok::Whitespace | Tok::Cdo | Tok::Cdc => {
-                i += 1;
-            }
-            Tok::CloseCurly => {
-                if media > 0 {
-                    let closes = match open.last() {
-                        Some((d, _)) => *d == media,
-                        None => false,
-                    };
-                    if closes {
-                        open.pop();
-                        queries.pop();
-                    }
-                    media -= 1;
-                    i += 1;
-                } else {
-                    // At the top level a `}` starts a rule's prelude (one no selector can parse).
-                    i = qualified(toks, i, queries.as_slice(), &mut rules);
-                }
-            }
-            Tok::AtKeyword(name) => {
-                // The prelude runs to a semicolon or a block.
-                let mut j = i + 1;
-                while j < toks.len() {
-                    match &toks[j] {
-                        Tok::Semicolon | Tok::OpenCurly => break,
-                        _ => {}
-                    }
-                    j = skip_value(toks, j);
-                }
-                if j >= toks.len() {
-                    i = j;
-                } else if let Tok::Semicolon = &toks[j] {
-                    i = j + 1;
-                } else if (lower(name.as_slice()).as_slice() == b"media"
-                    && crate::media::matches(&toks[i + 1..j], screen))
-                    || (lower(name.as_slice()).as_slice() == b"supports"
-                        && crate::supports::holds(&toks[i + 1..j]))
-                    || lower(name.as_slice()).as_slice() == b"layer"
-                {
-                    media = crate::syntax::add(media, 1);
-                    i = j + 1;
-                } else if queried && lower(name.as_slice()).as_slice() == b"container" {
-                    media = crate::syntax::add(media, 1);
-                    let mut prelude: Vec<Tok> = Vec::new();
-                    let mut k = i + 1;
-                    while k < j && k < toks.len() {
-                        prelude.push(toks[k].clone());
-                        k += 1;
-                    }
-                    trim(&mut prelude);
-                    open.push((media, prelude.clone()));
-                    queries.push(prelude);
-                    i = j + 1;
-                } else {
-                    i = skip_value(toks, j);
-                }
-            }
-            _ => {
-                // In a block, a prelude that meets the block's `}` before any `{` is dropped,
-                // and the `}` still closes the block (CSS Syntax 3 §5.4.3, as `{width: 1px}` in
-                // an `@media` block is).
-                let j = prelude_end(toks, i);
-                let stray = media > 0
-                    && j < toks.len()
-                    && match &toks[j] {
-                        Tok::CloseCurly => true,
-                        _ => false,
-                    };
-                if stray {
-                    i = if j > i { j } else { i + 1 };
-                } else {
-                    i = qualified(toks, i, queries.as_slice(), &mut rules);
-                }
-            }
-        }
-    }
-    rules
-}
-
-/// Where the prelude from `i` ends: at the first `{` or `}` outside a nested block, or the end.
-fn prelude_end(toks: &[Tok], i: usize) -> usize
-    ensures { i ≤ result }
-{
-    let mut j = i;
-    while j < toks.len() {
-        match &toks[j] {
-            Tok::OpenCurly | Tok::CloseCurly => break,
-            _ => {}
-        }
-        j = skip_value(toks, j);
-    }
-    j
 }
 
 /// The declarations of a `style` attribute.

@@ -31,10 +31,10 @@ below check that. There are no assumptions: nothing is `assume`d, admitted or tr
 | `align` | `text-align` |
 | `block_align` | `text-align`: only `-webkit-center` and `-webkit-right` (from `<center>` and the `align` attribute) also move blocks |
 
-The CSS-wide keywords work: `inherit`, `initial`, and `unset`. `revert` and `revert-layer` of
-`display` take the user agent's value (cascade layers are not told apart, so `revert-layer` in
-an author layer goes back to the user agent's too); of any other property they are treated as
-`unset` (`display-revert.html`). The sources are applied in this order:
+The CSS-wide keywords work, on every property and on `all`: `inherit`, `initial`, `unset`,
+`revert` (what an origin before says) and `revert-layer` (what a layer before says, in a custom
+property and through `var()` too). A page that says either has every declaration kept for each
+element, to roll back to (`Pending::log`). The sources are applied in this order:
 
 1. the UA sheet (`src/ua.rt`);
 2. author sheets in document order: `style_elements` collects the `<style>` elements whose `media`
@@ -42,7 +42,25 @@ an author layer goes back to the user agent's too); of any other property they a
    sheet is applied;
 3. `style` attributes, which rank above any selector of the same origin.
 
-A declaration's rank is (origin and importance, specificity, order), as in CSS Cascading §6.
+A declaration's rank (`layers::rank`) is (origin and importance, layer, specificity, order), as in
+CSS Cascading 5 §6. SVG's presentation attributes `font-weight`, `font-style` and `display` are
+author declarations below every layer.
+
+**Cascade layers** (`src/layers.rt`, `src/rules.rt`). `rules::author` parses a page's sheets
+together, so that they share their layers: `@layer` blocks and statements, dotted and nested
+names, anonymous layers, in the order they are first named, a layer after those nested in it, and
+unlayered rules after all; `!important` reverses them. A layer in an `@media` or `@supports` block
+that doesn't hold isn't declared. A shadow tree's sheet has layers of its own.
+
+**Nested rules** (CSS Nesting 1, `src/nesting.rt`). A rule in a style rule becomes one of its own,
+its `&`s replaced by the parent's selectors (in `:is()` where there are several or they combine),
+with an implied one where it has none. `@media`, `@supports`, `@layer` and `@container` nest too,
+their bare declarations being the parent's. Declarations after a nested rule come after it.
+`@scope` isn't known.
+
+**Imports** (`src/import.rt`). `Imports` puts the sheets a sheet imports into its text, in blocks for
+the `layer`, `supports()` and media query of each `@import`; the caller gets them (`loader` by
+URL, at most 32 for a sheet, 8 deep). The parser itself skips `@import`.
 
 **Media queries** (`src/media.rt`, Media Queries 4). `compute_on(dom, root, sheets, screen)`
 evaluates `@media` against a screen of a given size in CSS pixels; `compute` (the text browser's)
@@ -58,10 +76,14 @@ per CSS pixel), `color`, `monochrome`, `hover`, `pointer`, `prefers-color-scheme
 are for `width`, `height` and `resolution` only. A width or height can be a `calc()` (in a
 range form, on the right of the name only).
 
-**`@container` rules.** `stylesheet_on` leaves out the rules in `@container` blocks;
-`stylesheet_queried` keeps them, each with the blocks' preludes (`Rule::queries`), for `visual`
-to hold against the containers' sizes. `media::container_holds` reads a prelude's condition as a
-media query's on a container's size. An SVG's `<style>` is one of the document's style sheets.
+**`@container` rules** (`src/container.rt`). A rule in an `@container` block has the blocks'
+preludes (`Rule::queries`). `stylesheet_on` leaves these rules out; `compute_sized` and
+`generate_sized`, given the containers' sizes from a layout, offer them to the elements they hold
+for, as `visual` does, so they reach every property and `::before` and `::after` (whose own
+element can be their container). `media::container_holds` reads a condition as a media query's on
+a container's size. A query about the height, `aspect-ratio` or `orientation` passes over the
+containers of only an `inline-size`. `style()` queries are false. An SVG's `<style>` is one of the
+document's style sheets.
 
 **A custom property's open `url(`.** Chromium substitutes a custom property's text and reads it
 again, so a `url(` that a style attribute's end leaves open (`style="--bg: url("a.jpg")"`, where
@@ -95,8 +117,7 @@ substituting them going down the tree, each still ranked in its place in cascade
 `content` substitutes from the custom properties the sheets declared before it (the rule's
 own last), not per element: enough for a rule that sets one and uses it, as Tailwind's do.
 
-**Cascade layers and registered properties.** A rule in an `@layer` block counts where it is in
-the source: layers aren't ranked against each other or against unlayered rules. `@property`
+**Registered properties.** `@property`
 with an `initial-value` (`property.rt`) becomes a rule before every other one, declaring that
 value on every element and pseudo-element (or on the root, if the property inherits); one
 that doesn't inherit and has none declares `initial` (guaranteed-invalid) on every element, so
@@ -281,14 +302,15 @@ keeps its first two names, declared or not.
     `@`, URLs without a scheme and numbers out of range, not `pattern` or `step`.
   - `:nth-child(An+B of S)` takes a pseudo-element in `S`, as Chromium does; it matches nothing.
   - The other dynamic pseudo-classes (`:target`, `:visited`, `:autofill`, `:fullscreen`, ...)
-    never match. Neither do pseudo-elements other than `::before` and `::after`.
+    never match. Neither do pseudo-elements other than `::before`, `::after` and `::placeholder`.
 - **Generated content** (`generated.rt`, for the graphical browser): `generate` adds to a copy
   of the document a stand-in element for each `::before` and `::after` whose `content` isn't
   `none` or `normal`, named `::before` or `::after` (a name no parser makes), as its element's
   first or last child, with the text. Selectors match a stand-in only through its
   pseudo-element, and aren't otherwise aware of it (it isn't a sibling or a child to them), so
   both cascades style it as the pseudo-element, inheriting from its element, and layout treats
-  it as any element. `content` takes strings, `attr()`, `counter()`, `counters()` and the
+  it as any element. A control whose `::placeholder` (or `::-webkit-input-placeholder`) a rule
+  styles has a stand-in for it too, without text. `content` takes strings, `attr()`, `counter()`, `counters()` and the
   quotes; images in it give nothing. The text browser
   doesn't show generated content.
 - **Quotes** (CSS Generated Content 3 §3): `<q>` draws its quotes from the user agent's
@@ -321,10 +343,9 @@ keeps its first two names, declared or not.
     value is of a kind, or a keyword, that it takes (`src/supports_names.rt`). What is inside a
     function, the order of components and most limits on their number aren't checked. It is yes
     for properties Hognose doesn't draw, too.
-  - `@layer`, `@container` and other block at-rules are skipped with their contents.
+  - Other block at-rules, `@scope` among them, are skipped with their contents.
   - A declaration under one of the `-webkit-` names Chromium keeps for a standard property
     (`-webkit-flex`, `-webkit-margin-start`, ...) is one of that property (`src/alias.rt`).
-  - Nested style rules (CSS nesting) are skipped; the declarations around them still apply.
 - **Quadratic case:** `-of-type` pseudo-classes walk the siblings. 20,000 siblings that all have
   different tag names take 2.5 s.
 - **Not yet:** `<link rel=stylesheet>` sheets come in B4, with networking. HTML presentational

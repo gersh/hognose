@@ -18,7 +18,6 @@
 pub mod animate;
 pub mod backdrop;
 pub mod colors;
-pub mod container;
 pub mod decor;
 pub mod flow;
 pub mod grid;
@@ -64,9 +63,12 @@ pub mod ua;
 pub mod values;
 
 use css::media::Screen;
-use css::parse::{Decl, lower, style_attribute, stylesheet_on, stylesheet_queried};
+use css::container;
+use css::layers;
+use css::parse::{Decl, lower, style_attribute};
+use css::rules::{Rule, Sheets, stylesheet_on};
 use css::vars::{self, Vars, has_var, is_custom, substitute};
-use css::selector::{Tree, matched, parse_list, tree};
+use css::selector::{Tree, matched, tree};
 use css::syntax::{Tok, tokenize};
 use html::{Dom, Quirks, Tag};
 pub use decor::Decor;
@@ -1114,10 +1116,17 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
         let wide = match w.as_slice() {
             b"inherit" => Some(Spec::Inherit),
             b"initial" => Some(Spec::Initial),
-            b"unset" | b"revert" | b"revert-layer" => Some(Spec::Unset),
+            b"unset" => Some(Spec::Unset),
+            b"revert" => Some(Spec::Revert),
+            b"revert-layer" => Some(Spec::RevertLayer),
             _ => None,
         };
         if let Some(s) = wide {
+            if name == b"all" {
+                for p in 0..PROPS {
+                    out.push((p, s));
+                }
+            }
             for &p in longhands(name).as_slice() {
                 out.push((p, s));
             }
@@ -1262,18 +1271,6 @@ struct Win {
     spec: Spec,
 }
 
-const LEVEL: usize = 33554432;
-const STYLE_ATTRIBUTE: usize = 16777216;
-
-fn rank(ua: bool, important: bool, specificity: usize) -> usize {
-    let level: usize = if ua {
-        if important { 3 } else { 0 }
-    } else {
-        if important { 2 } else { 1 }
-    };
-    level * LEVEL + specificity.min(STYLE_ATTRIBUTE)
-}
-
 /// The cascade's state: a winner per element and property.
 #[derive(Drop)]
 struct Cascade {
@@ -1288,6 +1285,9 @@ struct Cascade {
     customs: Vec<(Vec<u8>, Vec<Tok>)>,
     /// Per element, the custom declarations that apply to it: rank and number in `customs`.
     matched: Vec<Vec<(usize, usize)>>,
+    /// Per element, every declaration offered, if the page may roll one back
+    /// (`css::layers::reverts`); else none.
+    log: Vec<Vec<(usize, Win)>>,
     /// Per element, whether its `direction` is `rtl`: its inline sides are swapped.
     rtl: Vec<bool>,
 }
@@ -1346,6 +1346,25 @@ impl Cascade {
         if !keep {
             self.wins[i] = Some(w);
         }
+        if let Some(l) = self.log.get_mut(e) {
+            l.push((p, w));
+        }
+    }
+
+    /// What element `e`'s declaration `w` of property `p`, `revert` or (for `layer`)
+    /// `revert-layer`, rolls back to (CSS Cascading 5 §7.3).
+    fn before(&self, e: usize, p: usize, w: Win, layer: bool) -> Option<Win> {
+        let mut best: Option<Win> = None;
+        for &(q, x) in self.log.get(e)?.as_slice() {
+            let first = match best {
+                Some(b) => x.rank >= b.rank,
+                None => true,
+            };
+            if q == p && first && layers::below(x.rank, w.rank, layer) {
+                best = Some(x);
+            }
+        }
+        best
     }
 
     fn get(&self, e: usize, p: usize) -> Spec {
@@ -1369,7 +1388,7 @@ impl Cascade {
 /// a math function that mixes relative units with others (`max(1em, 10px)`), sets its
 /// longhands to `Spec::Pending`: each element settles it.
 /// The presentation attributes the cascade here takes from SVG elements.
-const PRESENTATION: [&[u8]; 5] = [b"font-size", b"font-family", b"letter-spacing", b"word-spacing", b"text-anchor"];
+const PRESENTATION: [&[u8]; 6] = [b"display", b"font-size", b"font-family", b"letter-spacing", b"word-spacing", b"text-anchor"];
 
 /// Offers SVG element `e`'s presentation attributes as author declarations below every rule.
 fn presentation(dom: &Dom, e: usize, quirks: bool, c: &mut Cascade) {
@@ -1379,7 +1398,7 @@ fn presentation(dom: &Dom, e: usize, quirks: bool, c: &mut Cascade) {
     }
     let (sets, _) = settings(style_attribute(css.as_slice()).as_slice(), quirks, c);
     for &(p, s, _, sided) in sets.as_slice() {
-        c.offer_sided(e, p, Win { rank: rank(false, false, 0), spec: s }, sided);
+        c.offer_sided(e, p, Win { rank: layers::hint(), spec: s }, sided);
     }
 }
 
@@ -1426,11 +1445,11 @@ fn settings(decls: &[Decl], quirks: bool, c: &mut Cascade) -> (Vec<(usize, Spec,
 
 impl Cascade {
     /// Custom declarations `customs` (numbers in `self.customs`, with `!important`) apply to
-    /// element `e`.
-    fn offer_customs(&mut self, e: usize, customs: &[(usize, bool)], ua: bool, specificity: usize) {
+    /// element `e`, with rank `ranks.0`, or `ranks.1` if `!important`.
+    fn offer_customs(&mut self, e: usize, customs: &[(usize, bool)], ranks: (usize, usize)) {
         if let Some(m) = self.matched.get_mut(e) {
             for &(k, important) in customs {
-                m.push((rank(ua, important, specificity), k));
+                m.push((if important { ranks.1 } else { ranks.0 }, k));
             }
         }
     }
@@ -1452,6 +1471,10 @@ impl Cascade {
     /// `font-size` and in viewport units.
     fn settle(&mut self, e: usize, vars: &Vars, quirks: bool, b: &Basis, font: bool) -> bool {
         let mut relative = false;
+        let rounds = match self.log.get(e) {
+            Some(l) => l.len().saturating_mul(2).saturating_add(1),
+            None => 1,
+        };
         for p in 0..PROPS {
             if e > 1 << 30 {
                 return relative;
@@ -1460,42 +1483,58 @@ impl Cascade {
                 continue;
             }
             let i = e * PROPS + p;
-            let Some(Some(w)) = self.wins.get(i) else {
-                continue
+            let mut won = match self.wins.get(i) {
+                Some(Some(w)) if matches!(w.spec, Spec::Pending(_) | Spec::Revert | Spec::RevertLayer) => Some(*w),
+                _ => continue,
             };
-            let w = *w;
-            let Spec::Pending(k) = w.spec else {
-                continue
-            };
-            let Some(d) = self.pending.get(k as usize) else {
-                continue
-            };
-            let d = d.clone();
-            let mut spec = Spec::Unset;
-            if let Some(v) = substitute(d.value.as_slice(), vars) {
-                let v = if values::has_math(v.as_slice()) {
-                    if !font && values::font_relative(v.as_slice()) {
-                        relative = true;
-                    }
-                    values::absolute(v.as_slice(), b)
-                } else {
-                    v
+            // A value rolls back to one with a `var()`, whose value may roll back in turn.
+            for _ in 0..rounds {
+                let Some(w) = won else {
+                    break
                 };
-                let mut sets = Vec::new();
-                expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
-                // A right-to-left element's inline sides were offered mirrored.
-                let word = values::ident(v.as_slice());
-                let flip = self.rtl.get(e).copied().unwrap_or(false)
-                    && logical::sided(d.name.as_slice(), word.as_ref().map(|w| w.as_slice()));
-                for &(q, s) in sets.as_slice() {
-                    let (q, s) = if flip { mirror(q, s) } else { (q, s) };
-                    if q == p {
-                        spec = s;
+                let k = match w.spec {
+                    Spec::Pending(k) => k,
+                    Spec::Revert => {
+                        won = self.before(e, p, w, false);
+                        continue;
+                    }
+                    Spec::RevertLayer => {
+                        won = self.before(e, p, w, true);
+                        continue;
+                    }
+                    _ => break,
+                };
+                let Some(d) = self.pending.get(k as usize) else {
+                    break
+                };
+                let d = d.clone();
+                let mut spec = Spec::Unset;
+                if let Some(v) = substitute(d.value.as_slice(), vars) {
+                    let v = if values::has_math(v.as_slice()) {
+                        if !font && values::font_relative(v.as_slice()) {
+                            relative = true;
+                        }
+                        values::absolute(v.as_slice(), b)
+                    } else {
+                        v
+                    };
+                    let mut sets = Vec::new();
+                    expand(d.name.as_slice(), v.as_slice(), quirks, &mut self.table, &mut sets);
+                    // A right-to-left element's inline sides were offered mirrored.
+                    let word = values::ident(v.as_slice());
+                    let flip = self.rtl.get(e).copied().unwrap_or(false)
+                        && logical::sided(d.name.as_slice(), word.as_ref().map(|w| w.as_slice()));
+                    for &(q, s) in sets.as_slice() {
+                        let (q, s) = if flip { mirror(q, s) } else { (q, s) };
+                        if q == p {
+                            spec = s;
+                        }
                     }
                 }
+                won = Some(Win { rank: w.rank, spec });
             }
             if let Some(slot) = self.wins.get_mut(i) {
-                *slot = Some(Win { rank: w.rank, spec });
+                *slot = won;
             }
         }
         relative
@@ -1505,43 +1544,43 @@ impl Cascade {
 /// Animations, at the frame they are at when the page has loaded (`animate.rt`): over the
 /// elements' own declarations (offered last, at the style attribute's rank), under their
 /// `!important` ones.
-fn apply_frames(dom: &Dom, t: &Tree, sheets: &[Vec<u8>], screen: Screen, quirks: bool, c: &mut Cascade) {
-    let frames = css::keyframes::table(sheets);
-    for &(e, k, last) in animate::playing(dom, t, sheets, screen, frames.as_slice()).as_slice() {
+fn apply_frames(dom: &Dom, t: &Tree, sheets: &Sheets, quirks: bool, c: &mut Cascade) {
+    let frames = sheets.frames.as_slice();
+    for &(e, k, last) in animate::playing(dom, t, sheets.rules.as_slice(), frames).as_slice() {
         let Some(f) = frames.get(k) else {
             continue
         };
         let decls = if last { f.last.as_slice() } else { f.first.as_slice() };
         let (sets, customs) = settings(decls, quirks, c);
         for &(p, s, _, sided) in sets.as_slice() {
-            c.offer_sided(e, p, Win { rank: rank(false, false, STYLE_ATTRIBUTE), spec: s }, sided);
+            c.offer_sided(e, p, Win { rank: layers::attached(false), spec: s }, sided);
         }
-        c.offer_customs(e, customs.as_slice(), false, STYLE_ATTRIBUTE);
+        c.offer_customs(e, customs.as_slice(), (layers::attached(false), layers::attached(true)));
     }
 }
 
-fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: Screen, sizes: &[container::Container], c: &mut Cascade) {
-    // Without containers' sizes no `@container` rule holds, so they needn't be read.
-    let rules = if sizes.len() > 0 { stylesheet_queried(css, Some(screen)) } else { stylesheet_on(css, Some(screen)) };
-    // A shadow tree's sheet reaches only its own tree; the document's, none of them.
-    let outside = css::cascade::shadow_sheet(css);
+/// Applies `rules`, those of a style sheet of the user agent's (`ua`) or the author's, or of a
+/// shadow tree's (`shadow`); `sizes` are the containers', for those in `@container` blocks.
+fn apply_rules(dom: &Dom, t: &Tree, rules: &[Rule], ua: bool, shadow: bool, quirks: bool, sizes: &[container::Container], c: &mut Cascade) {
     for rule in rules {
-        let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
-            continue
-        };
+        if rule.selectors.len() == 0 || (rule.queries.len() > 0 && sizes.len() == 0) {
+            continue;
+        }
         let (sets, customs) = settings(rule.decls.as_slice(), quirks, c);
         if sets.len() == 0 && customs.len() == 0 {
             continue;
         }
-        for sel in selectors.as_slice() {
+        for sel in rule.selectors.as_slice() {
+            let ranks = (layers::rank(ua, false, rule.layer, sel.specificity), layers::rank(ua, true, rule.layer, sel.specificity));
             for &e in matched(dom, t, sel).as_slice() {
-                let held = rule.queries.len() == 0 || container::holds(dom, sizes, rule.queries.as_slice(), e);
-                let reaches = ua || outside || !css::cascade::in_shadow(dom, e);
+                let held = rule.queries.len() == 0 || container::holds(dom, sizes, rule.queries.as_slice(), dom.parent(e));
+                // A shadow tree's sheet reaches only its own tree; the document's, none of them.
+                let reaches = ua || shadow || !css::cascade::in_shadow(dom, e);
                 if held && reaches {
                     for &(p, s, important, sided) in sets.as_slice() {
-                        c.offer_sided(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s }, sided);
+                        c.offer_sided(e, p, Win { rank: if important { ranks.1 } else { ranks.0 }, spec: s }, sided);
                     }
-                    c.offer_customs(e, customs.as_slice(), ua, sel.specificity);
+                    c.offer_customs(e, customs.as_slice(), ranks);
                 }
             }
         }
@@ -2136,7 +2175,7 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> 
 
 /// `compute`'s values, and the track lists and areas of the grid containers among them.
 pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, styles: &[css::cascade::Style]) -> (Vec<Visual>, Grids) {
-    compute_sized(dom, root, sheets, vw, vh, &[], styles)
+    compute_sized(dom, root, &Sheets::new(sheets, Some(Screen { width: vw, height: vh })), vw, vh, &[], styles)
 }
 
 /// Whether any element is a container (`container-type`), whose size the `cq` units in it are
@@ -2150,7 +2189,6 @@ pub fn has_containers(visuals: &[Visual]) -> bool {
     false
 }
 
-/// `compute_grids`, with the content sizes of the containers (`container-type`) known from a
 /// Whether each element's `direction` is `rtl`, from its style.
 fn directions(styles: &[css::cascade::Style]) -> Vec<bool> {
     let mut out: Vec<bool> = Vec::new();
@@ -2160,12 +2198,15 @@ fn directions(styles: &[css::cascade::Style]) -> Vec<bool> {
     out
 }
 
-/// layout, by node (1/64 pixels; -1 for not known), for the `cq` units in them.
-pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, sizes: &[container::Container], styles: &[css::cascade::Style]) -> (Vec<Visual>, Grids) {
+/// `compute_grids`, for sheets read already (for a screen `vw` × `vh`), with the content sizes
+/// of the containers (`container-type`) known from a layout, by node (1/64 pixels; -1 for not
+/// known), for the `cq` units in them and the rules in `@container` blocks.
+pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, sizes: &[container::Container], styles: &[css::cascade::Style]) -> (Vec<Visual>, Grids) {
     let n = dom.len().min(16_777_216);
     let t = tree(dom, root);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: css::faces::declared(sheets), pending: Vec::new(), customs: Vec::new(), matched: Vec::new(), rtl: directions(styles) };
+    let mut c = Cascade { wins: Vec::new(), table: Vec::new(), declared: sheets.families.clone(), pending: Vec::new(), customs: Vec::new(), matched: Vec::new(), log: Vec::new(), rtl: directions(styles) };
+    let reverts = sheets.reverts || layers::attribute_reverts(dom);
     let mut grids = grid::no_grids();
     // Which elements are tables (`display: table` or `inline-table`, whatever their tag).
     let tables = table_boxes(styles);
@@ -2181,30 +2222,33 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
         }
         styles.push(initial());
         c.matched.push(Vec::new());
+        if reverts {
+            c.log.push(Vec::new());
+        }
         map_of.push(0);
         i += 1;
     }
     let screen = Screen { width: vw, height: vh };
-    apply_sheet(dom, &t, ua::UA, true, false, screen, &[], &mut c);
+    apply_rules(dom, &t, stylesheet_on(ua::UA, Some(screen)).as_slice(), true, false, false, &[], &mut c);
     for &e in t.order.as_slice() {
         for &(p, s) in hints::hints(dom, e).as_slice() {
-            c.offer(e, p, Win { rank: rank(false, false, 0), spec: s });
+            c.offer(e, p, Win { rank: layers::hint(), spec: s });
         }
         presentation(dom, e, quirks, &mut c);
     }
-    for css in sheets {
-        apply_sheet(dom, &t, css.as_slice(), false, quirks, screen, sizes, &mut c);
+    for (css, own) in sheets.text.iter().zip(sheets.rules.iter()) {
+        apply_rules(dom, &t, own.as_slice(), false, css::cascade::shadow_sheet(css.as_slice()), quirks, sizes, &mut c);
     }
     for &e in t.order.as_slice() {
         if let Some(css) = dom.style_attribute(e) {
             let (sets, customs) = settings(style_attribute(css).as_slice(), quirks, &mut c);
             for &(p, s, important, sided) in sets.as_slice() {
-                c.offer_sided(e, p, Win { rank: rank(false, important, STYLE_ATTRIBUTE), spec: s }, sided);
+                c.offer_sided(e, p, Win { rank: layers::attached(important), spec: s }, sided);
             }
-            c.offer_customs(e, customs.as_slice(), false, STYLE_ATTRIBUTE);
+            c.offer_customs(e, customs.as_slice(), (layers::attached(false), layers::attached(true)));
         }
     }
-    apply_frames(dom, &t, sheets, screen, quirks, &mut c);
+    apply_frames(dom, &t, sheets, quirks, &mut c);
     let vw64 = vw.max(0).min(1 << 20) * 64;
     let vh64 = vh.max(0).min(1 << 20) * 64;
     let mut root_size = MEDIUM;
@@ -2233,7 +2277,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
                 maps.push(v);
                 mine = maps.len() - 1;
             }
-            if c.pending.len() > 0 {
+            if c.pending.len() > 0 || c.log.len() > 0 {
                 if let Some(vars) = maps.get(mine) {
                     // `font-size` by the parent's font size; then the rest, by the element's
                     // own once it is known if a math function needs it.

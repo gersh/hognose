@@ -160,48 +160,78 @@ pub fn sheets_with(dom: &Dom, root: usize, base: &Url, f: &mut Fetcher, fetched:
         match s {
             Sheet::Text(t, node) => {
                 if policy::inline_permitted(f, csp::STYLE, dom, *node) {
-                    sheets.push(t.clone());
+                    sheets.push(imported(t.as_slice(), base, f, fetched, &mut fetches));
                 }
             }
             Sheet::Link(href, media) => {
-                let (allowed, key) = match web::url::parse(href.as_slice(), Some(base)) {
-                    Some(u) => (policy::permitted(f, csp::STYLE, &u, base), web::url::serialize(&u, false)),
-                    None => (false, Vec::new()),
-                };
-                let mut known: Option<Option<Vec<u8>>> = None;
-                for (k, text) in fetched.as_slice() {
-                    if *k == key {
-                        known = Some(text.clone());
-                    }
-                }
-                let got = match known {
-                    Some(text) => text,
-                    None => {
-                        if fetches < MAX_SHEETS && allowed {
-                            fetches += 1;
-                            let text = fetch_sheet(href.as_slice(), base, f);
-                            if fetched.len() < MAX_SHEETS {
-                                fetched.push((key, text.clone()));
-                            }
-                            text
-                        } else {
-                            None
-                        }
-                    }
-                };
-                if allowed {
-                    if let Some(sheet) = got {
-                        let m = match media {
-                            Some(m) => Some(m.as_slice()),
-                            None => None,
-                        };
-                        sheets.push(css::cascade::under_media(sheet.as_slice(), m));
-                    }
+                if let Some(sheet) = sheet_text(href.as_slice(), base, f, fetched, &mut fetches) {
+                    let m = match media {
+                        Some(m) => Some(m.as_slice()),
+                        None => None,
+                    };
+                    let from = web::url::parse(href.as_slice(), Some(base));
+                    let whole = match &from {
+                        Some(u) => imported(sheet.as_slice(), u, f, fetched, &mut fetches),
+                        None => sheet,
+                    };
+                    sheets.push(css::cascade::under_media(whole.as_slice(), m));
                 }
             }
         }
     }
     sheets
+}
+
+/// The text of the style sheet at `href`, from `fetched` or fetched, if the page may load it
+/// and it came. At most `MAX_SHEETS` are fetched, counted in `fetches`.
+#[partial]
+#[unconfined]
+fn sheet_text(href: &[u8], base: &Url, f: &mut Fetcher, fetched: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>, fetches: &mut usize) -> Option<Vec<u8>> {
+    let u = web::url::parse(href, Some(base))?;
+    if !policy::permitted(f, csp::STYLE, &u, base) {
+        return None;
+    }
+    let key = web::url::serialize(&u, false);
+    for (k, text) in fetched.as_slice() {
+        if *k == key {
+            return text.clone();
+        }
+    }
+    if *fetches >= MAX_SHEETS {
+        return None;
+    }
+    *fetches = fetches.saturating_add(1);
+    let text = match boxes::data_url::bytes(href) {
+        Some(data) => Some(data),
+        None => fetch_sheet(href, base, f),
+    };
+    if fetched.len() < MAX_SHEETS {
+        fetched.push((key, text.clone()));
+    }
+    text
+}
+
+/// Style sheet `css`, whose own URL is `base`, with the sheets it imports in it
+/// (`css::import`).
+#[partial]
+#[unconfined]
+fn imported(css: &[u8], base: &Url, f: &mut Fetcher, fetched: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>, fetches: &mut usize) -> Vec<u8> {
+    if !css::import::any(css) {
+        return css.to_vec();
+    }
+    let mut all = css::import::Imports::new(css);
+    let mut bases: Vec<Url> = Vec::new();
+    bases.push(base.clone());
+    while let Some((k, href)) = all.next() {
+        let from = match bases.get(k) {
+            Some(u) => u.clone(),
+            None => base.clone(),
+        };
+        let text = sheet_text(href.as_slice(), &from, f, fetched, fetches).unwrap_or(Vec::new());
+        all.give(text.as_slice());
+        bases.push(web::url::parse(href.as_slice(), Some(&from)).unwrap_or(from));
+    }
+    all.finish()
 }
 
 /// Fetches together the linked sheets of `sources` that the page may load and `fetched` doesn't

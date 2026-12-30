@@ -37,8 +37,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `stroke-width`, as declared on the element itself (`Visual::paint`, not inherited: `boxes`
   inherits them down the SVG tree; a `url()` fill or stroke is a number in `Grids::urls`), a
   gradient stop's `stop-color`, `clip-path: url()`, `fill-rule`, `clip-rule` and `text-anchor`.
-  SVG elements' presentation attributes `font-size`, `font-family`, `letter-spacing`,
-  `word-spacing` and `text-anchor` (and in `css`, `font-weight` and `font-style`) are author
+  SVG elements' presentation attributes `display`, `font-size`, `font-family`, `letter-spacing`,
+  `word-spacing` and `text-anchor` (and in `css`, `font-weight`, `font-style` and `display`) are author
   declarations below every rule, as SVG 2 §6.6 has them; a bare number is in pixels.
   `text-overflow` (`clip`, `ellipsis` or a string, the string kept in `Grids::urls` and
   numbered in `Flow::mark`) among the flow properties.
@@ -86,19 +86,16 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   shorthand (`name / type`): the container units in a container are of its
   content box, the width alone for `inline-size`; outside every container, of the viewport.
   A container's size comes from layout, so a page with containers is computed (`compute_sized`)
-  and laid out a second time with the sizes the first layout gave (`boxes::container_sizes`).
-  `@container` rules (`container.rt`) hold for an element when its nearest container (the one
-  the rule names, by `container-name`; never the element itself) meets the condition, a media
-  query's `width`, `height`, `aspect-ratio` and `orientation` read on the container's content
-  box; nested in `@media` too. An `inline-size` container's height is taken as zero, where
-  Chromium takes a condition on it as unknown. `style()` queries are false.
+  and laid out again with the sizes a layout gave (`boxes::styled`). `@container` rules
+  (`css::container`) hold for an element when its nearest container (the one the rule names, by
+  `container-name`; never the element itself) meets the condition. `style()` queries are false.
 - the `scale` property, which multiplies `transform`'s scaling rather than replacing it
   (`scale-with-transform.html`); negative scales mirror the boxes inside and SVG drawings (painted
   and hit mirrored too); text in a mirrored box is drawn unmirrored (`scale-negative.html`);
 - `transform`'s `rotate()` and the `rotate` property, as a turn in millidegrees (`turn.rt`); and
   `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
-- Cascade layers and registered custom properties (in `css`): rules in `@layer` blocks count
-  in source order, without ranking the layers; `@property`'s `initial-value` is declared on every
+- Cascade layers, nested rules, `revert` and `revert-layer` (in `css`, whose ranks and rules this
+  cascade shares), and registered custom properties: `@property`'s `initial-value` is declared on every
   element (or on the root, if the property inherits) below every author rule.
 - `mask-image` (and `-webkit-mask-image`, `mask`): masks aren't applied, so a box with one
   doesn't paint its background (usually an icon's colour, which the mask would cut to shape).

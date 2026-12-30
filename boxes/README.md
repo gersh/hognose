@@ -68,7 +68,7 @@ control with the keyboard.
 - `text-align-last` (inherited): the block's last line and those a `<br>` ends go at the
   start, end, left, right or center, or are spread with `justify`; `auto` keeps `text-align`'s
   (`text-align-last.html`: every box within 1 px, 100.0% of Chromium's pixels)
-- `text-indent`: a block's first line starts in by it (a length, a percentage of the block's
+- `text-indent`: a block's first line, in its shrink-to-fit width too, starts in by it (a length, a percentage of the block's
   content width, or a `calc()` of both; negative for a hanging indent), at the right in a
   right-to-left block; inherited, so a child block's first line is indented too, and an
   anonymous block's only when it is its element's first child (CSS 2.1 §16.1); lines after a
@@ -409,8 +409,10 @@ control with the keyboard.
   width its attribute gives. A replaced item in a column flex container is as wide as its own
   sizes make it.
 - Containers (`container-type`) have layout containment, so each is a formatting context
-  of its own; `container_sizes` reads their content sizes from a layout, for the container
-  units in them (see `visual`).
+  of its own; `container_sizes` reads their content sizes from a layout. `styled::settle` styles
+  and lays out a page with containers in turn until those sizes stay the same, at most four
+  times, so `@container` rules and container units see them, nested containers too
+  (`container-display.html`, `container-generated.html`).
 - `aspect-ratio`: a box whose height is `auto` gets it from its width (in the box `box-sizing`
   names), in the flow and when absolutely positioned (where it isn't stretched between `top`
   and `bottom`). On images and SVG it takes the place of the natural ratio (unless it says
@@ -587,7 +589,8 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
   select, textarea or checkbox fills its area (an image button doesn't), and a checkbox bigger
   than 13×13 is drawn as a square of its shorter side (`control-stretch.html`).
 
-They are painted with their values: the text (a password as bullets, a placeholder in gray), a
+They are painted with their values: the text (a password as bullets, a placeholder in gray or by its
+`::placeholder` rules' color, opacity and font, `placeholder.rt`), a
 caret in the focused field, checked boxes and radio buttons, a select's option and arrow, a
 textarea's lines, and Chromium's flat 1 px borders.
 

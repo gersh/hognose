@@ -1,0 +1,332 @@
+//! `@import` (CSS Cascading 5 §2.1): the sheets a style sheet imports, put into its text.
+//!
+//! An import's rules come before the sheet's own, under the import's conditions and in its
+//! layer. So the sheet's text becomes, for each import, the `@layer` statements before it, then
+//! the imported text inside `@media`, `@supports` and `@layer` blocks, and then the sheet itself,
+//! in which the parser skips `@import`. Whoever has the sheets drives it: `next` names one to
+//! get, `give` takes it, and `finish` is the whole text.
+
+use crate::state::starts;
+
+/// The most sheets one sheet imports, with those they import.
+pub const MOST: usize = 32;
+/// How deep imports nest.
+const MAX_DEPTH: usize = 8;
+
+/// An `@import` rule.
+#[derive(Clone, Drop)]
+struct Import {
+    url: Vec<u8>,
+    /// The `@layer` statements before it, since the last import.
+    before: Vec<u8>,
+    /// The blocks its sheet goes in, opened, and how many.
+    open: Vec<u8>,
+    blocks: usize,
+    /// The sheet's place, once asked for.
+    sheet: Option<usize>,
+}
+
+#[derive(Drop)]
+struct Sheet {
+    text: Vec<u8>,
+    depth: usize,
+    imports: Vec<Import>,
+}
+
+/// A sheet and those it imports.
+#[derive(Drop)]
+pub struct Imports {
+    sheets: Vec<Sheet>,
+}
+
+fn at(s: &[u8], i: usize) -> u8 {
+    s.get(i).copied().unwrap_or(0)
+}
+
+/// `s[a..b]`, as much of it as there is.
+fn part(s: &[u8], a: usize, b: usize) -> &[u8] {
+    let b = b.min(s.len());
+    if a <= b { &s[a..b] } else { &s[0..0] }
+}
+
+fn space(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == 0x0c || c == b'\r'
+}
+
+/// The position after the whitespace and comments at `i`.
+fn skip(s: &[u8], i: usize) -> usize {
+    let mut j = i;
+    let mut comment = false;
+    for _ in 0..s.len() {
+        if comment {
+            if at(s, j) == b'*' && at(s, j.saturating_add(1)) == b'/' {
+                comment = false;
+                j = j.saturating_add(2);
+            } else {
+                j = j.saturating_add(1);
+            }
+        } else if space(at(s, j)) {
+            j = j.saturating_add(1);
+        } else if at(s, j) == b'/' && at(s, j.saturating_add(1)) == b'*' {
+            comment = true;
+            j = j.saturating_add(2);
+        } else {
+            break;
+        }
+        if j >= s.len() {
+            break;
+        }
+    }
+    j
+}
+
+/// Where the text from `i` first has one of `ends`, outside strings and parentheses, or its end.
+fn until(s: &[u8], i: usize, ends: &[u8]) -> usize {
+    let mut quote: u8 = 0;
+    let mut depth: usize = 0;
+    let mut escaped = false;
+    let mut j = i;
+    for &c in part(s, i, s.len()) {
+        if escaped {
+            escaped = false;
+        } else if c == b'\\' {
+            escaped = true;
+        } else if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if depth == 0 && ends.contains(&c) {
+            return j;
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'(' {
+            depth = depth.saturating_add(1);
+        } else if c == b')' {
+            depth = depth.saturating_sub(1);
+        }
+        j = j.saturating_add(1);
+    }
+    j
+}
+
+/// The import whose text, after `@import`, is at `i`, and the position after its `;`.
+fn import(s: &[u8], i: usize) -> Option<(Import, usize)> {
+    let mut j = skip(s, i);
+    let mut function = false;
+    if starts(part(s, j, s.len()), b"url(") {
+        function = true;
+        j = skip(s, j.saturating_add(4));
+    }
+    let c = at(s, j);
+    let url: Vec<u8>;
+    if c == b'"' || c == b'\'' {
+        let from = j.saturating_add(1);
+        let mut end = from;
+        for &x in part(s, from, s.len()) {
+            if x == c {
+                break;
+            }
+            end = end.saturating_add(1);
+        }
+        url = part(s, from, end).to_vec();
+        j = end.saturating_add(1);
+        if function {
+            j = skip(s, j);
+            if at(s, j) != b')' {
+                return None;
+            }
+            j = j.saturating_add(1);
+        }
+    } else if function {
+        let mut end = j;
+        for &x in part(s, j, s.len()) {
+            if x == b')' {
+                break;
+            }
+            end = end.saturating_add(1);
+        }
+        url = part(s, j, end).trim_ascii().to_vec();
+        j = end.saturating_add(1);
+    } else {
+        return None;
+    }
+    let mut layer: Option<Vec<u8>> = None;
+    let mut supports: Option<Vec<u8>> = None;
+    j = skip(s, j);
+    if starts(part(s, j, s.len()), b"layer(") {
+        let from = j.saturating_add(6);
+        let end = until(s, from, b");");
+        layer = Some(part(s, from, end).to_vec());
+        j = skip(s, end.saturating_add(1));
+    } else if starts(part(s, j, s.len()), b"layer") {
+        let after = at(s, j.saturating_add(5));
+        if after == 0 || after == b';' || after == b'/' || space(after) {
+            layer = Some(Vec::new());
+            j = skip(s, j.saturating_add(5));
+        }
+    }
+    if starts(part(s, j, s.len()), b"supports(") {
+        let from = j.saturating_add(9);
+        let end = until(s, from, b");");
+        supports = Some(part(s, from, end).to_vec());
+        j = skip(s, end.saturating_add(1));
+    }
+    let end = until(s, j, b";{}");
+    if at(s, end) == b'{' || at(s, end) == b'}' {
+        return None;
+    }
+    let media = part(s, j, end).trim_ascii();
+    let mut open: Vec<u8> = Vec::new();
+    let mut blocks: usize = 0;
+    if media.len() > 0 {
+        open.extend_from_slice(b"@media ");
+        open.extend_from_slice(media);
+        open.extend_from_slice(b"{");
+        blocks = 1;
+    }
+    if let Some(c) = supports {
+        // A declaration, or a condition: either is one in parentheses.
+        open.extend_from_slice(b"@supports (");
+        open.extend_from_slice(c.as_slice());
+        open.extend_from_slice(b"){");
+        blocks = blocks.saturating_add(1);
+    }
+    if let Some(name) = layer {
+        open.extend_from_slice(b"@layer ");
+        open.extend_from_slice(name.as_slice());
+        open.extend_from_slice(b"{");
+        blocks = blocks.saturating_add(1);
+    }
+    Some((Import { url, before: Vec::new(), open, blocks, sheet: None }, end.saturating_add(1)))
+}
+
+/// The imports of style sheet `s`: those before any rule but `@charset` and `@layer`
+/// statements.
+fn imports(s: &[u8]) -> Vec<Import> {
+    let mut out: Vec<Import> = Vec::new();
+    let mut before: Vec<u8> = Vec::new();
+    let mut i = if s.starts_with(crate::cascade::SHADOW_SHEET) { crate::cascade::SHADOW_SHEET.len() } else { 0 };
+    for _ in 0..s.len() {
+        i = skip(s, i);
+        let rest = part(s, i, s.len());
+        if starts(rest, b"<!--") {
+            i = i.saturating_add(4);
+        } else if starts(rest, b"@charset") {
+            i = until(s, i, b";").saturating_add(1);
+        } else if starts(rest, b"@layer") {
+            let end = until(s, i, b";{");
+            if at(s, end) != b';' {
+                break;
+            }
+            before.extend_from_slice(part(s, i, end.saturating_add(1)));
+            i = end.saturating_add(1);
+        } else if starts(rest, b"@import") {
+            match import(s, i.saturating_add(7)) {
+                Some((mut x, next)) => {
+                    x.before = core::mem::replace(&mut before, Vec::new());
+                    out.push(x);
+                    i = next;
+                }
+                None => i = until(s, i, b";").saturating_add(1),
+            }
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+impl Imports {
+    pub fn new(css: &[u8]) -> Imports {
+        let mut sheets: Vec<Sheet> = Vec::new();
+        sheets.push(Sheet { text: css.to_vec(), depth: 0, imports: imports(css) });
+        Imports { sheets }
+    }
+
+    /// The next sheet to get: the number of the sheet that imports it, and its URL as written
+    /// there. The answer goes to `give`.
+    pub fn next(&self) -> Option<(usize, Vec<u8>)> {
+        if self.sheets.len() >= MOST {
+            return None;
+        }
+        for (k, s) in self.sheets.iter().enumerate() {
+            if s.depth >= MAX_DEPTH {
+                continue;
+            }
+            for x in s.imports.as_slice() {
+                if x.sheet.is_none() {
+                    return Some((k, x.url.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Gives the sheet `next` named, empty if it couldn't be had; its number.
+    pub fn give(&mut self, css: &[u8]) -> usize {
+        let n = self.sheets.len();
+        let mut depth: usize = 0;
+        let mut taken = false;
+        for s in self.sheets.iter_mut() {
+            if taken || s.depth >= MAX_DEPTH {
+                continue;
+            }
+            for x in s.imports.iter_mut() {
+                if !taken && x.sheet.is_none() {
+                    x.sheet = Some(n);
+                    depth = s.depth.saturating_add(1);
+                    taken = true;
+                }
+            }
+        }
+        self.sheets.push(Sheet { text: css.to_vec(), depth, imports: imports(css) });
+        n
+    }
+
+    /// The sheet's text with those it imports.
+    pub fn finish(self) -> Vec<u8> {
+        let mut sheets = self.sheets;
+        let mut done: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..sheets.len() {
+            done.push(Vec::new());
+        }
+        // A sheet's imports come after it.
+        for _ in 0..done.len() {
+            let Some(s) = sheets.pop() else {
+                break
+            };
+            let mut text: Vec<u8> = Vec::new();
+            // The mark of a shadow tree's sheet stays first.
+            if s.imports.len() > 0 && s.text.starts_with(crate::cascade::SHADOW_SHEET) {
+                text.extend_from_slice(crate::cascade::SHADOW_SHEET);
+            }
+            for x in s.imports.as_slice() {
+                text.extend_from_slice(x.before.as_slice());
+                text.extend_from_slice(x.open.as_slice());
+                if let Some(k) = x.sheet {
+                    if let Some(t) = done.get(k) {
+                        text.extend_from_slice(t.as_slice());
+                    }
+                }
+                text.push(b'\n');
+                for _ in 0..x.blocks {
+                    text.push(b'}');
+                }
+                text.push(b'\n');
+            }
+            text.extend_from_slice(s.text.as_slice());
+            if let Some(slot) = done.get_mut(sheets.len()) {
+                *slot = text;
+            }
+        }
+        match done.into_iter().next() {
+            Some(t) => t,
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Whether style sheet `css` may import another.
+pub fn any(css: &[u8]) -> bool {
+    imports(css).len() > 0
+}

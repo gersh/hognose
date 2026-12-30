@@ -1,0 +1,323 @@
+//! A style sheet's rules (CSS Syntax 3 §5), flat: those in the `@media` and `@supports` blocks
+//! that hold, in `@layer` blocks, in `@container` blocks (`Rule::queries`) and nested in other
+//! style rules (`nesting`), in the order they apply. Other at-rules are skipped, but `@property`
+//! (`property`).
+//!
+//! A style rule with rules nested in it comes as several: its declarations before the first
+//! nested one, that one, those after it, and so on (CSS Nesting 1 §4.1).
+
+use crate::layers::{Layers, UNLAYERED, names};
+use crate::media::Screen;
+use crate::selector::{Selector, parse_list};
+use crate::parse::{Decl, declaration, item, lower, skip_value, trim};
+use crate::syntax::{Tok, tokenize};
+
+/// A style rule: the selector's tokens and the declarations.
+#[derive(Drop)]
+pub struct Rule {
+    pub prelude: Vec<Tok>,
+    /// The selectors in it: none if it is invalid.
+    pub selectors: Vec<Selector>,
+    pub decls: Vec<Decl>,
+    /// The preludes of the `@container` blocks it is in, outermost first: a
+    /// container's name, perhaps, and a condition on its size.
+    pub queries: Vec<Vec<Tok>>,
+    /// The place of the cascade layer it is in, or `UNLAYERED` (`layers`).
+    pub layer: usize,
+}
+
+/// The layer's number of the rules that stand for `@property` registrations: below every other.
+pub const BELOW: usize = usize::MAX;
+
+/// A document's style sheets read for a screen, once for all that applies them.
+#[derive(Drop)]
+pub struct Sheets<'a> {
+    pub text: &'a [Vec<u8>],
+    pub screen: Option<Screen>,
+    /// Each sheet's rules (`author`).
+    pub rules: Vec<Vec<Rule>>,
+    /// Their `@keyframes` rules and `@font-face` families, for a screen.
+    pub frames: Vec<crate::keyframes::Keyframes>,
+    pub families: Vec<u32>,
+    /// Whether a value in them may roll back (`layers::reverts`).
+    pub reverts: bool,
+}
+
+impl<'a> Sheets<'a> {
+    pub fn new(text: &'a [Vec<u8>], screen: Option<Screen>) -> Sheets<'a> {
+        let rules = author(text, screen);
+        let reverts = crate::layers::reverts(rules.as_slice());
+        let (frames, families) = match screen {
+            Some(_) => (crate::keyframes::table(text), crate::faces::declared(text)),
+            None => (Vec::new(), Vec::new()),
+        };
+        Sheets { text, screen, rules, frames, families, reverts }
+    }
+}
+
+/// The rules of a style sheet, taking every `@media` query that names a screen to hold.
+pub fn stylesheet(css: &[u8]) -> Vec<Rule> {
+    stylesheet_on(css, None)
+}
+
+/// The rules of a style sheet, with `@media` queries evaluated on `screen` (see `media`). Rules
+/// in `@container` blocks are left out.
+pub fn stylesheet_on(css: &[u8], screen: Option<Screen>) -> Vec<Rule> {
+    let mut layers = Layers::new();
+    let mut rules = sheet(css, screen, &mut layers);
+    rules.retain(|r| r.queries.len() == 0);
+    place(&mut rules, &layers);
+    rules
+}
+
+/// The rules of each of a document's style sheets, whose layers are ordered together. A shadow
+/// tree's sheet has its own. The rules in `@container` blocks are there too, with the blocks'
+/// preludes: which elements they hold for depends on their containers' sizes.
+pub fn author(sheets: &[Vec<u8>], screen: Option<Screen>) -> Vec<Vec<Rule>> {
+    let mut layers = Layers::new();
+    let mut out: Vec<Vec<Rule>> = Vec::new();
+    let mut own: Vec<bool> = Vec::new();
+    for css in sheets {
+        let css = css.as_slice();
+        if crate::cascade::shadow_sheet(css) {
+            let mut inner = Layers::new();
+            let mut rules = sheet(css, screen, &mut inner);
+            place(&mut rules, &inner);
+            out.push(rules);
+            own.push(true);
+        } else {
+            out.push(sheet(css, screen, &mut layers));
+            own.push(false);
+        }
+    }
+    for (k, rules) in out.iter_mut().enumerate() {
+        if own.get(k) != Some(&true) {
+            place(rules, &layers);
+        }
+    }
+    out
+}
+
+/// Gives each rule its layer's place for its layer's number, and its selectors.
+fn place(rules: &mut Vec<Rule>, layers: &Layers) {
+    let places = layers.places();
+    for r in rules.iter_mut() {
+        r.layer = if r.layer == BELOW { 0 } else { places.get(r.layer).copied().unwrap_or(UNLAYERED) };
+        r.selectors = parse_list(r.prelude.as_slice()).unwrap_or(Vec::new());
+    }
+}
+
+/// A block the position is inside.
+#[derive(Clone, Copy, Drop)]
+struct Open {
+    /// What `&` is in it: a place in the list of selectors.
+    selector: Option<usize>,
+    /// The number of the layer it is in.
+    layer: usize,
+    /// Whether it is an `@container` block.
+    query: bool,
+}
+
+/// `toks[from..to]`, trimmed.
+fn cut(toks: &[Tok], from: usize, to: usize) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    for t in toks.iter().skip(from).take(to.saturating_sub(from)) {
+        out.push(t.clone());
+    }
+    trim(&mut out);
+    out
+}
+
+/// What an at-rule does with its block.
+enum Enters {
+    Block(Open),
+    Skips,
+}
+
+/// Where the prelude of the at-rule at `i` ends: at a `;` or `{`, or, `nested` in a block, at
+/// its `}`.
+fn at_prelude(toks: &[Tok], i: usize, nested: bool) -> usize {
+    let mut j = i.saturating_add(1);
+    for _ in 0..toks.len() {
+        if j >= toks.len() {
+            break;
+        }
+        match &toks[j] {
+            Tok::Semicolon | Tok::OpenCurly => break,
+            Tok::CloseCurly if nested => break,
+            _ => {}
+        }
+        j = skip_value(toks, j);
+    }
+    j
+}
+
+/// Whether the block of at-rule `name` (lowercase), with prelude `prelude`, is read in a block
+/// `at`, and as what; an `@container`'s prelude goes on `queries`.
+fn enters(name: &[u8], prelude: &[Tok], screen: Option<Screen>, at: Open, layers: &mut Layers, queries: &mut Vec<Vec<Tok>>) -> Enters {
+    let inner = Open { query: false, ..at };
+    match name {
+        b"media" => if crate::media::matches(prelude, screen) { Enters::Block(inner) } else { Enters::Skips },
+        b"supports" => if crate::supports::holds(prelude) { Enters::Block(inner) } else { Enters::Skips },
+        b"layer" => match names(prelude) {
+            Some(list) => {
+                if list.len() > 1 {
+                    return Enters::Skips;
+                }
+                let layer = match list.first() {
+                    Some(path) => layers.declare(at.layer, path.as_slice()),
+                    None => layers.declare(at.layer, &[]),
+                };
+                Enters::Block(Open { layer, ..inner })
+            }
+            None => Enters::Skips,
+        },
+        b"container" => {
+            queries.push(prelude.to_vec());
+            Enters::Block(Open { query: true, ..inner })
+        }
+        _ => Enters::Skips,
+    }
+}
+
+/// The rules of `css`, each with its layer's number in `layers`.
+fn sheet(css: &[u8], screen: Option<Screen>, layers: &mut Layers) -> Vec<Rule> {
+    let toks = tokenize(css);
+    let toks = toks.as_slice();
+    let mut rules = crate::property::defaults(toks);
+    let mut open: Vec<Open> = Vec::new();
+    let mut queries: Vec<Vec<Tok>> = Vec::new();
+    let mut selectors: Vec<Vec<Tok>> = Vec::new();
+    // The declarations read in the innermost block since the last rule in it.
+    let mut decls: Vec<Decl> = Vec::new();
+    let mut i: usize = 0;
+    // Each round goes past a token at least.
+    for _ in 0..toks.len() {
+        if i >= toks.len() {
+            break;
+        }
+        let at = match open.last() {
+            Some(o) => *o,
+            None => Open { selector: None, layer: 0, query: false },
+        };
+        let nested = open.len() > 0;
+        let mut rule = false;
+        match &toks[i] {
+            Tok::Whitespace | Tok::Cdo | Tok::Cdc => {
+                i += 1;
+                continue;
+            }
+            Tok::Semicolon if at.selector.is_some() => {
+                i += 1;
+                continue;
+            }
+            Tok::CloseCurly if nested => {
+                flush(at, &mut decls, selectors.as_slice(), queries.as_slice(), &mut rules);
+                open.pop();
+                if at.query {
+                    queries.pop();
+                }
+                i += 1;
+                continue;
+            }
+            Tok::AtKeyword(name) => {
+                let j = at_prelude(toks, i, nested);
+                let name = lower(name.as_slice());
+                match toks.get(j) {
+                    Some(Tok::OpenCurly) => {
+                        flush(at, &mut decls, selectors.as_slice(), queries.as_slice(), &mut rules);
+                        let prelude = cut(toks, i.saturating_add(1), j);
+                        match enters(name.as_slice(), prelude.as_slice(), screen, at, layers, &mut queries) {
+                            Enters::Block(o) => {
+                                open.push(o);
+                                i = j.saturating_add(1);
+                            }
+                            Enters::Skips => i = if j < toks.len() { skip_value(toks, j) } else { j },
+                        }
+                    }
+                    Some(Tok::Semicolon) => {
+                        if name.as_slice() == b"layer" && at.selector.is_none() {
+                            let prelude = cut(toks, i.saturating_add(1), j);
+                            if let Some(list) = names(prelude.as_slice()) {
+                                for path in list.as_slice() {
+                                    layers.declare(at.layer, path.as_slice());
+                                }
+                            }
+                        }
+                        i = j.saturating_add(1);
+                    }
+                    _ => i = j,
+                }
+                continue;
+            }
+            _ => {}
+        }
+        // A declaration, if a style rule is around it, or a rule.
+        let mut j = i;
+        if at.selector.is_some() {
+            let (end, block) = item(toks, i, toks.len(), true);
+            j = end;
+            rule = block;
+            if !block {
+                declaration(toks, i, end, &mut decls);
+            }
+        } else {
+            for _ in 0..toks.len() {
+                if j >= toks.len() {
+                    break;
+                }
+                match &toks[j] {
+                    Tok::OpenCurly => {
+                        rule = true;
+                        break;
+                    }
+                    // In a block, a prelude that meets the block's `}` before any `{` is dropped,
+                    // and the `}` still closes the block (CSS Syntax 3 §5.4.3, as `{width: 1px}` in
+                    // an `@media` block is). At the top level it is part of the prelude.
+                    Tok::CloseCurly if nested => break,
+                    _ => {}
+                }
+                j = skip_value(toks, j);
+            }
+        }
+        if rule && j < toks.len() {
+            flush(at, &mut decls, selectors.as_slice(), queries.as_slice(), &mut rules);
+            let prelude = cut(toks, i, j);
+            let own = match at.selector {
+                Some(k) => match selectors.get(k) {
+                    Some(parent) => crate::nesting::nest(parent.as_slice(), prelude.as_slice()),
+                    None => None,
+                },
+                None => Some(prelude),
+            };
+            match own {
+                Some(p) => {
+                    open.push(Open { selector: Some(selectors.len()), layer: at.layer, query: false });
+                    selectors.push(p);
+                    i = j + 1;
+                }
+                None => i = skip_value(toks, j),
+            }
+        } else {
+            i = j.max(i.saturating_add(1));
+        }
+    }
+    // What the end of the sheet leaves open ends there.
+    if let Some(&at) = open.last() {
+        flush(at, &mut decls, selectors.as_slice(), queries.as_slice(), &mut rules);
+    }
+    rules
+}
+
+/// Makes a rule of the declarations `decls` read in block `at`, if there are any.
+fn flush(at: Open, decls: &mut Vec<Decl>, selectors: &[Vec<Tok>], queries: &[Vec<Tok>], rules: &mut Vec<Rule>) {
+    if decls.len() == 0 {
+        return;
+    }
+    let own = core::mem::replace(decls, Vec::new());
+    if let Some(k) = at.selector {
+        if let Some(p) = selectors.get(k) {
+            rules.push(Rule { prelude: p.clone(), selectors: Vec::new(), decls: own, queries: queries.to_vec(), layer: at.layer });
+        }
+    }
+}

@@ -1,0 +1,252 @@
+//! Cascade layers and the cascade's order (CSS Cascading 5 §6): origin and importance, then
+//! element-attached styles, then layers, then specificity, as one number, a declaration's rank.
+//! Order of appearance breaks a tie, in the cascades themselves.
+//!
+//! Layers are ordered by where each name is first declared, in all the sheets of a document
+//! together; a layer's own rules come after its nested layers', and unlayered rules after every
+//! layer's. For `!important` declarations the order of layers is reversed.
+
+use crate::syntax::Tok;
+
+/// What `Rule::layer` is for a rule in no layer.
+pub const UNLAYERED: usize = 65535;
+/// The most layers told apart: later ones share the last one's place.
+const MOST: usize = 65000;
+/// The place of element-attached styles, above every layer.
+const ATTACHED: usize = 65536;
+
+/// The layers of a set of style sheets, by number: 0 is the outside, where unlayered rules are.
+#[derive(Drop)]
+pub struct Layers {
+    /// Each layer's parent, declared before it, and its name (empty for an anonymous one).
+    nodes: Vec<(usize, Vec<u8>)>,
+}
+
+impl Layers {
+    pub fn new() -> Layers {
+        let mut nodes: Vec<(usize, Vec<u8>)> = Vec::new();
+        nodes.push((0, Vec::new()));
+        Layers { nodes }
+    }
+
+    /// The layer in `parent` named `name`, declared now if it wasn't; an empty name's is new.
+    fn child(&mut self, parent: usize, name: &[u8]) -> usize {
+        if name.len() > 0 {
+            for (k, (p, n)) in self.nodes.iter().enumerate() {
+                if k > 0 && *p == parent && n.as_slice() == name {
+                    return k;
+                }
+            }
+        }
+        if self.nodes.len() < MOST {
+            self.nodes.push((parent, name.to_vec()));
+        }
+        self.nodes.len().saturating_sub(1)
+    }
+
+    /// The layer in `parent` that `path` names, each name in the one before it; none: a new
+    /// anonymous one.
+    pub fn declare(&mut self, parent: usize, path: &[Vec<u8>]) -> usize {
+        if path.len() == 0 {
+            return self.child(parent, b"");
+        }
+        let mut at = parent;
+        for name in path {
+            at = self.child(at, name.as_slice());
+        }
+        at
+    }
+
+    /// Each layer's place in the cascade, from 1, by number; `UNLAYERED` for the outside.
+    pub fn places(&self) -> Vec<usize> {
+        let n = self.nodes.len();
+        // How many layers each is, with those in it.
+        let mut sizes: Vec<usize> = Vec::new();
+        for _ in 0..n {
+            sizes.push(1);
+        }
+        for i in 0..n {
+            let k = n.saturating_sub(i).saturating_sub(1);
+            let size = sizes.get(k).copied().unwrap_or(1);
+            if let (true, Some((p, _))) = (k > 0, self.nodes.get(k)) {
+                if let Some(s) = sizes.get_mut(*p) {
+                    *s = s.saturating_add(size);
+                }
+            }
+        }
+        // Where the next layer in each starts; a layer's own place is its last.
+        let mut next: Vec<usize> = Vec::new();
+        let mut places: Vec<usize> = Vec::new();
+        for (k, (p, _)) in self.nodes.iter().enumerate() {
+            if k == 0 {
+                next.push(1);
+                places.push(UNLAYERED);
+                continue;
+            }
+            let start = next.get(*p).copied().unwrap_or(1);
+            let size = sizes.get(k).copied().unwrap_or(1);
+            next.push(start);
+            places.push(start.saturating_add(size).saturating_sub(1).max(1).min(MOST));
+            if let Some(s) = next.get_mut(*p) {
+                *s = start.saturating_add(size);
+            }
+        }
+        places
+    }
+}
+
+/// The names in an `@layer` rule's prelude, each a path (`a.b`); `None` if it isn't valid.
+pub fn names(prelude: &[Tok]) -> Option<Vec<Vec<Vec<u8>>>> {
+    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut path: Vec<Vec<u8>> = Vec::new();
+    // Whether a name must come next (after a `.` or `,`), and whether the path is over.
+    let mut awaited = false;
+    let mut over = false;
+    for t in prelude {
+        match t {
+            Tok::Whitespace => {
+                if awaited && path.len() > 0 {
+                    return None;
+                }
+                over = path.len() > 0;
+            }
+            Tok::Ident(w) => {
+                if over || (path.len() > 0 && !awaited) {
+                    return None;
+                }
+                path.push(w.clone());
+                awaited = false;
+            }
+            Tok::Delim(b'.') => {
+                if awaited || over || path.len() == 0 {
+                    return None;
+                }
+                awaited = true;
+            }
+            Tok::Comma => {
+                if path.len() == 0 || awaited {
+                    return None;
+                }
+                out.push(path);
+                path = Vec::new();
+                awaited = true;
+                over = false;
+            }
+            _ => return None,
+        }
+    }
+    if path.len() > 0 {
+        if awaited {
+            return None;
+        }
+        out.push(path);
+    } else if out.len() > 0 {
+        return None;
+    }
+    Some(out)
+}
+
+const LAYER: usize = 33554432;
+const LEVEL: usize = 4398046511104;
+/// The highest specificity a selector counts for.
+const MOST_SPECIFIC: usize = 16777216;
+
+/// The rank of a declaration of the user agent's (`ua`) or the author's, `!important` or not,
+/// in layer `layer` (a `Rule::layer`), with specificity `specificity`.
+pub fn rank(ua: bool, important: bool, layer: usize, specificity: usize) -> usize {
+    let layer = layer.min(UNLAYERED);
+    let place = if important { UNLAYERED - layer } else { layer };
+    level(ua, important) + place * LAYER + specificity.min(MOST_SPECIFIC)
+}
+
+/// The rank of a `style` attribute's declaration.
+pub fn attached(important: bool) -> usize {
+    level(false, important) + ATTACHED * LAYER
+}
+
+/// The rank of a presentational hint: the author's, below every rule.
+pub fn hint() -> usize {
+    level(false, false)
+}
+
+fn level(ua: bool, important: bool) -> usize
+    ensures { result ≤ 13194139533312 }
+{
+    if ua {
+        if important { 3 * LEVEL } else { 0 }
+    } else {
+        if important { 2 * LEVEL } else { LEVEL }
+    }
+}
+
+/// How far down a declaration of rank `rank` is rolled back: its origin and layer as one number,
+/// whether it is `!important` or not.
+fn depth(rank: usize) -> usize {
+    let important = rank >= 2 * LEVEL;
+    let ua = rank < LEVEL || rank >= 3 * LEVEL;
+    let place = (rank % LEVEL) / LAYER;
+    if ua {
+        0
+    } else if important && place < ATTACHED {
+        ATTACHED.saturating_add(UNLAYERED.saturating_sub(place))
+    } else {
+        ATTACHED.saturating_add(place)
+    }
+}
+
+/// Whether a declaration of rank `other` still counts where one of rank `from` that says
+/// `revert` (or `revert-layer`, if `layer`) won: one of an origin (or a layer) before its own,
+/// as Chromium has it (the layers before `from`'s, `!important` or not).
+pub fn below(other: usize, from: usize, layer: bool) -> bool {
+    if layer { depth(other) < depth(from) } else { depth(other) == 0 && depth(from) > 0 }
+}
+
+/// Whether `value` is `revert` (`Some(false)`) or `revert-layer` (`Some(true)`).
+pub fn rolls(value: &[Tok]) -> Option<bool> {
+    match value {
+        [Tok::Ident(w)] => {
+            let w = crate::parse::lower(w.as_slice());
+            if w.as_slice() == b"revert" {
+                Some(false)
+            } else if w.as_slice() == b"revert-layer" {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a value in `rules` has the word `revert` or `revert-layer`: then, or if a `style`
+/// attribute has one (`attribute_reverts`), the cascades keep every declaration, to roll back to.
+pub fn reverts(rules: &[Vec<crate::rules::Rule>]) -> bool {
+    for sheet in rules {
+        for r in sheet.as_slice() {
+            for d in r.decls.as_slice() {
+                for t in d.value.as_slice() {
+                    if let Tok::Ident(w) = t {
+                        if w.len() >= 6 && crate::state::starts(w.as_slice(), b"revert") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a `style` attribute of `dom` may have the word `revert` or `revert-layer`.
+pub fn attribute_reverts(dom: &html::Dom) -> bool {
+    for e in 0..dom.len() {
+        if let Some(css) = dom.style_attribute(e) {
+            for part in css.split(|c| *c == b':' || *c == b' ' || *c == b',') {
+                if crate::state::starts(part, b"revert") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
