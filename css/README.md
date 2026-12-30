@@ -82,7 +82,9 @@ preludes (`Rule::queries`). `stylesheet_on` leaves these rules out; `compute_siz
 for, as `visual` does, so they reach every property and `::before` and `::after` (whose own
 element can be their container). `media::container_holds` reads a condition as a media query's on
 a container's size. A query about the height, `aspect-ratio` or `orientation` passes over the
-containers of only an `inline-size`. `style()` queries are false. An SVG's `<style>` is one of the
+containers of only an `inline-size`. `style()` queries ask about
+custom properties of any element around (`asked.rt`): a value or that there is one, not a range,
+and not other properties; at most 64 different ones. An SVG's `<style>` is one of the
 document's style sheets.
 
 **A custom property's open `url(`.** Chromium substitutes a custom property's text and reads it

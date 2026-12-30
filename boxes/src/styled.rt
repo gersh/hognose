@@ -5,7 +5,8 @@
 //! the containers' sizes, which come from layout, which depends on the styles. So the document
 //! is laid out and styled in turn until the sizes stay the same, at most `PASSES` times: a
 //! container's size doesn't depend on what is in it, so each pass settles at least one more
-//! level of containers.
+//! level of containers. The answers to `style()` queries, which are of the elements around too,
+//! are found the same way.
 
 use crate::control::Control;
 use crate::{Doc, Layout, Picture, WebFace, container_sizes, layout};
@@ -47,7 +48,7 @@ fn measured(dom: &Dom) -> bool {
 
 /// Whether the containers have the same sizes in `a` and `b`.
 fn same(a: &[Container], b: &[Container]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.w == y.w && x.h == y.h && x.name == y.name && x.kind == y.kind)
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.w == y.w && x.h == y.h && x.name == y.name && x.kind == y.kind && x.styles == y.styles)
 }
 
 fn styled(dom: &Dom, root: usize, s: &Setting, sheets: &Sheets, styles: Vec<css::cascade::Style>, sizes: &[Container]) -> Styled {
@@ -57,31 +58,35 @@ fn styled(dom: &Dom, root: usize, s: &Setting, sheets: &Sheets, styles: Vec<css:
 }
 
 /// `styled`, with the first letters its `::first-letter` rules pick out, as elements of `dom`.
-fn lettered(dom: &mut Dom, root: usize, s: &Setting, sheets: &Sheets, styles: Vec<css::cascade::Style>, sizes: &[Container]) -> Styled {
+fn lettered(dom: &mut Dom, root: usize, s: &Setting, sheets: &mut Sheets, styles: Vec<css::cascade::Style>, sizes: &[Container]) -> Styled {
     let out = styled(dom, root, s, sheets, styles, sizes);
     if !sheets.letters || !crate::first_letter::place(dom, root, sheets, sizes, &out) {
         return out;
     }
+    sheets.look(dom, root);
     let again = css::cascade::compute_sized(dom, root, sheets, sizes);
     styled(dom, root, s, sheets, again, sizes)
 }
 
 /// Adds to `dom` the stand-ins for its pseudo-elements (`css::generated`), and styles it.
 pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
-    let sheets = Sheets::new(s.sheets, Some(Screen { width: s.width, height: s.height }));
+    let mut sheets = Sheets::new(s.sheets, Some(Screen { width: s.width, height: s.height }));
     let nodes = dom.len();
     // The document without stand-ins, if other sizes may give it others.
     let clean = if sheets.regenerates { Some(dom.copy()) } else { None };
     css::generated::generate_sized(dom, root, &sheets, &[]);
+    sheets.look(dom, root);
     let first = css::cascade::compute_sized(dom, root, &sheets, &[]);
-    let mut out = lettered(dom, root, s, &sheets, first, &[]);
-    if !visual::has_containers(out.visuals.as_slice()) {
+    let mut out = lettered(dom, root, s, &mut sheets, first, &[]);
+    if sheets.asked.len() == 0 && !visual::has_containers(out.visuals.as_slice()) {
         return out;
     }
     let mut last: Vec<Container> = Vec::new();
     let measured = sheets.measured || measured(dom);
     for _ in 0..PASSES {
-        let l = {
+        let mut sizes: Vec<Container> = Vec::new();
+        let mut laid: Option<Layout> = None;
+        if visual::has_containers(out.visuals.as_slice()) {
             let d = Doc {
                 dom,
                 styles: out.styles.as_slice(),
@@ -96,30 +101,34 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
                 height: s.height,
             };
             let l = layout(&d, root);
-            let mut sizes = container_sizes(&d, &l);
+            sizes = container_sizes(&d, &l);
             // A stand-in has nothing in it to ask, and its number can change.
             sizes.truncate(nodes);
-            if same(sizes.as_slice(), last.as_slice()) || (!measured && alike(&sheets, last.as_slice(), sizes.as_slice())) {
-                Some(l)
-            } else {
-                last = sizes;
-                None
+            laid = Some(l);
+        }
+        if sheets.asked.len() > 0 {
+            let mut names: Vec<u32> = Vec::new();
+            for v in out.visuals.iter().take(nodes) {
+                names.push(v.flow.container_name);
             }
-        };
-        if l.is_some() {
-            out.layout = l;
+            css::asked::answer(dom, root, &sheets, last.as_slice(), names.as_slice(), &mut sizes);
+        }
+        if same(sizes.as_slice(), last.as_slice()) || (!measured && alike(&sheets, last.as_slice(), sizes.as_slice())) {
+            out.layout = laid;
             break;
         }
+        last = sizes;
         if let Some(c) = &clean {
             *dom = c.copy();
             css::generated::generate_sized(dom, root, &sheets, last.as_slice());
+            sheets.look(dom, root);
         }
         let styles = if sheets.queried {
             css::cascade::compute_sized(dom, root, &sheets, last.as_slice())
         } else {
             out.styles.clone()
         };
-        out = lettered(dom, root, s, &sheets, styles, last.as_slice());
+        out = lettered(dom, root, s, &mut sheets, styles, last.as_slice());
     }
     out
 }

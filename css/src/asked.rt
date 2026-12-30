@@ -1,0 +1,265 @@
+//! `style()` queries (CSS Conditional 5 §4.3) in `@container` rules: `--name: value` and
+//! `--name`, about the computed custom properties of the container, which any element is.
+//!
+//! What they ask is numbered once for all sheets (`number`), leaving a mark in the rules'
+//! queries. As with sizes, the answers come from the page as it is styled so far (`answer`), and
+//! are kept with the containers, where `container::holds` reads them (`told`).
+
+use crate::container::{Container, none};
+use crate::parse::{lower, trim};
+use crate::rules::{Rule, Sheets};
+use crate::syntax::Tok;
+use crate::vars::{Vars, has_var, is_custom, substitute};
+use html::Dom;
+
+/// The most features asked about: one bit each in `Container::styles`.
+const MOST: usize = 64;
+
+/// A feature: a custom property, and the value it is to have, or none for any.
+#[derive(Clone, Drop)]
+pub struct Asked {
+    pub name: Vec<u8>,
+    pub value: Option<Vec<Tok>>,
+}
+
+/// Feature `t` of a `style()`, if it is of a kind known here.
+fn feature(t: &[Tok]) -> Option<Asked> {
+    let name = match t.first() {
+        Some(Tok::Ident(n)) if is_custom(n.as_slice()) => n.clone(),
+        _ => return None,
+    };
+    let mut rest: Vec<Tok> = Vec::new();
+    for x in t.iter().skip(1) {
+        rest.push(x.clone());
+    }
+    trim(&mut rest);
+    match rest.first() {
+        None => return Some(Asked { name, value: None }),
+        Some(Tok::Colon) => {}
+        _ => return None,
+    }
+    let mut value: Vec<Tok> = Vec::new();
+    for x in rest.iter().skip(1) {
+        value.push(x.clone());
+    }
+    trim(&mut value);
+    let n = value.len();
+    if let (Some(Tok::Delim(b'!')), Some(Tok::Ident(w))) = (value.get(n.saturating_sub(2)), value.get(n.saturating_sub(1))) {
+        if lower(w.as_slice()).as_slice() == b"important" {
+            value.truncate(n.saturating_sub(2));
+            trim(&mut value);
+        }
+    }
+    Some(Asked { name, value: Some(value) })
+}
+
+fn same(a: &Asked, b: &Asked) -> bool {
+    a.name == b.name && match (&a.value, &b.value) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The mark for feature number `k`: a hash no style sheet has, as a NUL in one is replaced.
+fn mark(k: usize) -> Tok {
+    Tok::Hash([0, (k % 256) as u8].to_vec(), false)
+}
+
+fn marked(t: &Tok) -> Option<u8> {
+    match t {
+        Tok::Hash(h, _) => match h.as_slice() {
+            [0, k] => Some(*k),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Query `q` with its `style()` functions as groups, their features as marks, numbered in
+/// `list`; none if it has no such function, or one that isn't known.
+fn numbered(q: &[Tok], list: &mut Vec<Asked>) -> Option<Vec<Tok>> {
+    let mut out: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    // How deep the `style()` is that the position is in.
+    let mut within: Option<usize> = None;
+    let mut any = false;
+    // The feature being read.
+    let mut own: Option<Vec<Tok>> = None;
+    let mut base: usize = 0;
+    let mut opened = false;
+    for t in q {
+        let mut opens = false;
+        match t {
+            Tok::Function(f) => {
+                depth = depth.saturating_add(1);
+                if own.is_none() {
+                    if within.is_some() || lower(f.as_slice()).as_slice() != b"style" {
+                        return None;
+                    }
+                    within = Some(depth);
+                    any = true;
+                    opens = true;
+                }
+            }
+            Tok::OpenParen => {
+                depth = depth.saturating_add(1);
+                opens = own.is_none();
+            }
+            Tok::CloseParen => {
+                if depth == base {
+                    if let Some(f) = own.take() {
+                        let f = feature(f.as_slice())?;
+                        let k = match list.iter().position(|x| same(x, &f)) {
+                            Some(k) => k,
+                            None => {
+                                if list.len() >= MOST {
+                                    return None;
+                                }
+                                list.push(f);
+                                list.len() - 1
+                            }
+                        };
+                        out.push(mark(k));
+                    }
+                }
+                if within == Some(depth) {
+                    within = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Tok::Ident(w) if opened && within.is_some() && own.is_none() && is_custom(w.as_slice()) => {
+                own = Some(Vec::new());
+                base = depth;
+            }
+            _ => {}
+        }
+        if let Some(o) = &mut own {
+            o.push(t.clone());
+        } else {
+            out.push(if opens { Tok::OpenParen } else { t.clone() });
+        }
+        opened = opens || (opened && match t { Tok::Whitespace => true, _ => false });
+    }
+    if any && own.is_none() { Some(out) } else { None }
+}
+
+/// Numbers the features the `style()` queries of `rules` ask about, marking them there.
+pub fn number(rules: &mut Vec<Vec<Rule>>) -> Vec<Asked> {
+    let mut list: Vec<Asked> = Vec::new();
+    for sheet in rules.iter_mut() {
+        for r in sheet.iter_mut() {
+            for q in r.queries.iter_mut() {
+                if let Some(m) = numbered(q.as_slice(), &mut list) {
+                    *q = m;
+                }
+            }
+        }
+    }
+    list
+}
+
+/// Whether query `q` has marks, and whether it asks about a size too.
+pub fn asks(q: &[Tok]) -> (bool, bool) {
+    let sizes: [&[u8]; 12] = [
+        b"width", b"min-width", b"max-width", b"inline-size", b"min-inline-size", b"max-inline-size",
+        b"height", b"min-height", b"max-height", b"block-size", b"min-block-size", b"max-block-size",
+    ];
+    let mut style = false;
+    let mut size = false;
+    for t in q {
+        style = style || marked(t).is_some();
+        if let Tok::Ident(w) = t {
+            let w = lower(w.as_slice());
+            size = size || sizes.iter().any(|s| *s == w.as_slice()) || w.ends_with(b"aspect-ratio") || w.as_slice() == b"orientation";
+        }
+    }
+    (style, size)
+}
+
+/// Query `q` with a feature every size has, or none has, for each mark, by the answers `bits`.
+pub fn told(q: &[Tok], bits: u64) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    for t in q {
+        match marked(t) {
+            Some(k) => {
+                let yes = (k as usize) < MOST && (bits >> (k % 64)) & 1 == 1;
+                out.push(Tok::Ident(if yes { b"min-width".to_vec() } else { b"max-width".to_vec() }));
+                out.push(Tok::Colon);
+                out.push(Tok::Dimension(if yes { b"0".to_vec() } else { b"-1".to_vec() }, b"px".to_vec()));
+            }
+            None => out.push(t.clone()),
+        }
+    }
+    out
+}
+
+/// Whether an element with the custom properties `own`, whose parent has `parent`, is as `a`
+/// asks.
+fn has(a: &Asked, own: &Vars, parent: &Vars) -> bool {
+    let is = own.get(a.name.as_slice());
+    let Some(v) = &a.value else {
+        return is.is_some()
+    };
+    if let [Tok::Ident(w)] = v.as_slice() {
+        match lower(w.as_slice()).as_slice() {
+            b"initial" => return is.is_none(),
+            b"inherit" | b"unset" => return match (is, parent.get(a.name.as_slice())) {
+                (Some(x), Some(y)) => x == y,
+                (None, None) => true,
+                _ => false,
+            },
+            _ => {}
+        }
+    }
+    if has_var(v.as_slice()) {
+        return match substitute(v.as_slice(), own) {
+            Some(mut s) => {
+                trim(&mut s);
+                is == Some(&s)
+            }
+            // The guaranteed-invalid value.
+            None => is.is_none(),
+        };
+    }
+    is == Some(v)
+}
+
+/// Adds to the containers `sizes` the answers for each of a document's nodes, `names` having
+/// their containers' names, in the document styled with the containers `last`.
+pub fn answer(dom: &Dom, root: usize, sheets: &Sheets, last: &[Container], names: &[u32], sizes: &mut Vec<Container>) {
+    let (map_of, maps) = crate::custom::custom_properties_on(dom, root, sheets, last);
+    for _ in sizes.len()..names.len() {
+        sizes.push(none());
+    }
+    let empty = Vars::new();
+    // The answers for each map, with the parent's: most elements have their parent's.
+    let mut known: Vec<Option<(usize, u64)>> = Vec::new();
+    for _ in 0..maps.len() {
+        known.push(None);
+    }
+    for (e, c) in sizes.iter_mut().enumerate() {
+        c.name = names.get(e).copied().unwrap_or(0);
+        let mine = map_of.get(e).copied().unwrap_or(0);
+        let over = match dom.parent(e) {
+            Some(p) => map_of.get(p).copied().unwrap_or(0),
+            None => 0,
+        };
+        if let Some(Some((p, bits))) = known.get(mine) {
+            if *p == over {
+                c.styles = *bits;
+                continue;
+            }
+        }
+        let own = maps.get(mine).unwrap_or(&empty);
+        let parent = maps.get(over).unwrap_or(&empty);
+        let mut bits: u64 = 0;
+        for a in sheets.asked.iter().rev() {
+            bits = (bits << 1) | (if has(a, own, parent) { 1 } else { 0 });
+        }
+        c.styles = bits;
+        if let Some(slot) = known.get_mut(mine) {
+            *slot = Some((over, bits));
+        }
+    }
+}

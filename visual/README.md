@@ -88,7 +88,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   A container's size comes from layout, so a page with containers is computed (`compute_sized`)
   and laid out again with the sizes a layout gave (`boxes::styled`). `@container` rules
   (`css::container`) hold for an element when its nearest container (the one the rule names, by
-  `container-name`; never the element itself) meets the condition. `style()` queries are false.
+  `container-name`; never the element itself) meets the condition. `style()` queries are
+  answered from custom properties (`css::asked`).
 - the `scale` property, which multiplies `transform`'s scaling rather than replacing it
   (`scale-with-transform.html`); negative scales mirror the boxes inside and SVG drawings (painted
   and hit mirrored too); text in a mirrored box is drawn unmirrored (`scale-negative.html`);
