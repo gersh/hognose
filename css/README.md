@@ -302,7 +302,8 @@ keeps its first two names, declared or not.
     `@`, URLs without a scheme and numbers out of range, not `pattern` or `step`.
   - `:nth-child(An+B of S)` takes a pseudo-element in `S`, as Chromium does; it matches nothing.
   - The other dynamic pseudo-classes (`:target`, `:visited`, `:autofill`, `:fullscreen`, ...)
-    never match. Neither do pseudo-elements other than `::before`, `::after` and `::placeholder`.
+    never match. Neither do pseudo-elements other than `::before`, `::after`, `::placeholder` and
+    `::first-letter`.
 - **Generated content** (`generated.rt`, for the graphical browser): `generate` adds to a copy
   of the document a stand-in element for each `::before` and `::after` whose `content` isn't
   `none` or `normal`, named `::before` or `::after` (a name no parser makes), as its element's
@@ -310,7 +311,8 @@ keeps its first two names, declared or not.
   pseudo-element, and aren't otherwise aware of it (it isn't a sibling or a child to them), so
   both cascades style it as the pseudo-element, inheriting from its element, and layout treats
   it as any element. A control whose `::placeholder` (or `::-webkit-input-placeholder`) a rule
-  styles has a stand-in for it too, without text. `content` takes strings, `attr()`, `counter()`, `counters()` and the
+  styles has a stand-in for it too, without text. A `::first-letter`'s stand-in
+  is put where the letter is once the page is styled (`boxes::first_letter`). `content` takes strings, `attr()`, `counter()`, `counters()` and the
   quotes; images in it give nothing. The text browser
   doesn't show generated content.
 - **Quotes** (CSS Generated Content 3 §3): `<q>` draws its quotes from the user agent's

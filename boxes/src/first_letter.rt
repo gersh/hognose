@@ -1,0 +1,207 @@
+//! `::first-letter` (CSS Pseudo-Elements 4 §2.2): the first letter of a block's text, with the
+//! punctuation around it, styled by its own rules.
+//!
+//! Which text is a block's first depends on the styles of what is in it, so the stand-ins are
+//! made once a document is styled: the letter leaves its text for a stand-in element
+//! `::first-letter` before it, and the document is styled again.
+
+use crate::styled::Styled;
+use css::Display;
+use css::container::{Container, holds};
+use css::rules::Sheets;
+use css::selector::{FIRST_LETTER, HOST, generated, hosts, stand_in, tree};
+use html::{Attribute, Data, Dom, Element, Ns, Tag};
+use visual::{Float, Position};
+
+/// Whether `c` is punctuation as the first letter takes it with it: Unicode's Ps, Pe, Pi, Pf and
+/// Po, where they are common.
+fn punctuation(c: u32) -> bool {
+    const RUNS: [(u32, u32); 20] = [
+        (0x21, 0x23), (0x25, 0x2a), (0x2c, 0x2f), (0x3a, 0x3b), (0x3f, 0x40), (0x5b, 0x5d), (0x5f, 0x5f),
+        (0x7b, 0x7b), (0x7d, 0x7d), (0xa1, 0xa1), (0xa7, 0xa7), (0xab, 0xab), (0xb6, 0xb7), (0xbb, 0xbb),
+        (0xbf, 0xbf), (0x2010, 0x2027), (0x2030, 0x205e), (0x3001, 0x3003), (0x3008, 0x301f), (0xff01, 0xff0f),
+    ];
+    RUNS.iter().any(|r| c >= r.0 && c <= r.1)
+}
+
+fn space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0xa0 || c == 0x3000
+}
+
+/// Whether `c` belongs to the letter before it: a combining mark, a variation selector or a
+/// joiner.
+fn joins(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0x200d || (c >= 0x20d0 && c <= 0x20ff)
+}
+
+/// What a text has of a first letter: where it is, from after the white space the text starts
+/// with, through any punctuation and spaces, one letter, and the punctuation after it.
+#[derive(Clone, Copy, Drop)]
+struct Found {
+    from: usize,
+    to: usize,
+    /// Whether the letter is there, and whether punctuation is.
+    letter: bool,
+    marks: bool,
+}
+
+fn letters(t: &[u8]) -> Found {
+    let mut from: Option<usize> = None;
+    let mut letter = false;
+    let mut marks = false;
+    let mut i: usize = 0;
+    for _ in 0..t.len() {
+        if i >= t.len() {
+            break;
+        }
+        let (c, next) = raster::text::next_char(t, i);
+        let mark = punctuation(c);
+        if letter {
+            if !mark && !joins(c) {
+                break;
+            }
+        } else {
+            if mark || !space(c) || c == 0xa0 {
+                from = Some(from.unwrap_or(i));
+            }
+            marks = marks || mark;
+            letter = !mark && !space(c);
+        }
+        i = next.max(i.saturating_add(1)).min(t.len());
+    }
+    Found { from: from.unwrap_or(0), to: i, letter, marks }
+}
+
+/// Whether element `e` is a block container, whose first line can have a first letter.
+fn contains(s: &Styled, e: usize) -> bool {
+    let (Some(st), Some(v)) = (s.styles.get(e), s.visuals.get(e)) else {
+        return false
+    };
+    let f = &v.flow;
+    let out = f.float != Float::None || f.position == Position::Absolute || f.position == Position::Fixed;
+    match st.display {
+        Display::Block | Display::ListItem | Display::InlineBlock | Display::TableCell | Display::TableCaption => !f.flex && !f.grid,
+        Display::Inline => out,
+        _ => false,
+    }
+}
+
+/// The text with the first letter of block container `e`, if it has one, and where in it. A
+/// text of punctuation alone before the letter's is taken, and the letter isn't, as in Chromium.
+fn first_text(dom: &Dom, s: &Styled, e: usize) -> Option<(usize, usize, usize)> {
+    let mut held: Option<(usize, usize, usize)> = None;
+    let mut todo: Vec<usize> = Vec::new();
+    for &c in dom.children(e).iter().rev() {
+        todo.push(c);
+    }
+    for _ in 0..dom.len() {
+        let n = todo.pop()?;
+        if let Some(node) = dom.node(n) {
+            if let Data::Text(t) = &node.data {
+                let f = letters(t.as_slice());
+                if f.letter {
+                    return Some(held.unwrap_or((n, f.from, f.to)));
+                }
+                if f.marks && held.is_none() {
+                    held = Some((n, f.from, f.to));
+                }
+                continue;
+            }
+        }
+        let Some(el) = dom.element(n) else {
+            continue
+        };
+        let (Some(st), Some(v)) = (s.styles.get(n), s.visuals.get(n)) else {
+            return None
+        };
+        let f = &v.flow;
+        if st.display == Display::None || f.float != Float::None || f.position == Position::Absolute || f.position == Position::Fixed {
+            continue;
+        }
+        let whole = el.ns != Ns::Html || el.tag == Tag::Img || el.tag == Tag::Br || el.tag == Tag::Video
+            || generated(dom, n) == FIRST_LETTER;
+        let open = match st.display {
+            Display::Inline | Display::Contents => true,
+            Display::Block | Display::ListItem => !f.flex && !f.grid && held.is_none(),
+            _ => false,
+        };
+        if whole || !open {
+            return None;
+        }
+        for &c in dom.children(n).iter().rev() {
+            todo.push(c);
+        }
+    }
+    None
+}
+
+/// Moves the letters `a..b` of text `n` of `dom` into a stand-in for the first letter of `host`.
+fn split(dom: &mut Dom, n: usize, a: usize, b: usize, host: usize) -> bool {
+    let Some(p) = dom.parent(n) else {
+        return false
+    };
+    let (before, letter, after) = match dom.node(n) {
+        Some(node) => match &node.data {
+            Data::Text(t) => {
+                let b = b.min(t.len());
+                let a = a.min(b);
+                (t[..a].to_vec(), t[a..b].to_vec(), t[b..].to_vec())
+            }
+            _ => return false,
+        },
+        None => return false,
+    };
+    let mut attrs: Vec<Attribute> = Vec::new();
+    attrs.push(Attribute { name: HOST.to_vec(), value: css::selector::numeral(host) });
+    let made = dom.try_add(Data::Element(Element {
+        ns: Ns::Html,
+        tag: Tag::Other,
+        name: stand_in(FIRST_LETTER).to_vec(),
+        attrs,
+        contents: None,
+        html_point: false,
+    }));
+    let (Some(g), Some(w), Some(lead)) = (made, dom.try_add(Data::Text(letter)), dom.try_add(Data::Text(before))) else {
+        return false
+    };
+    dom.append(g, w);
+    dom.insert_before(p, lead, Some(n));
+    dom.insert_before(p, g, Some(n));
+    if let Some(node) = dom.node_mut(n) {
+        node.data = Data::Text(after);
+    }
+    true
+}
+
+/// Gives the block containers that `::first-letter` rules of `sheets` match their stand-ins, in
+/// a document styled as `s` with containers of the sizes `sizes`; whether there are any new.
+pub fn place(dom: &mut Dom, root: usize, sheets: &Sheets, sizes: &[Container], s: &Styled) -> bool {
+    let t = tree(dom, root);
+    let mut styled: Vec<bool> = Vec::zeroed(dom.len());
+    for rules in sheets.rules.as_slice() {
+        for rule in rules.as_slice() {
+            for sel in rule.selectors.as_slice() {
+                if sel.pseudo != FIRST_LETTER {
+                    continue;
+                }
+                for &e in hosts(dom, &t, sel).as_slice() {
+                    if rule.queries.len() == 0 || holds(dom, sizes, rule.queries.as_slice(), Some(e)) {
+                        if let Some(x) = styled.get_mut(e) {
+                            *x = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut any = false;
+    // The innermost of the blocks that a letter is the first of comes first.
+    for &e in t.order.iter().rev() {
+        if styled.get(e) == Some(&true) && contains(s, e) {
+            if let Some((n, a, b)) = first_text(dom, s, e) {
+                any = split(dom, n, a, b, e) || any;
+            }
+        }
+    }
+    any
+}

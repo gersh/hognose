@@ -68,6 +68,11 @@ control with the keyboard.
 - `text-align-last` (inherited): the block's last line and those a `<br>` ends go at the
   start, end, left, right or center, or are spread with `justify`; `auto` keeps `text-align`'s
   (`text-align-last.html`: every box within 1 px, 100.0% of Chromium's pixels)
+- `::first-letter` (`first_letter.rt`): the first letter of a block container's text, with the
+  punctuation and spaces before it and the punctuation after, in the block or the blocks and
+  inlines it begins with, is an element of its own, styled by its rules (all of them, where
+  Chromium takes only some properties), floated ones too; `::first-line` isn't known
+  (`first-letter.html`)
 - `text-indent`: a block's first line, in its shrink-to-fit width too, starts in by it (a length, a percentage of the block's
   content width, or a `calc()` of both; negative for a hanging indent), at the right in a
   right-to-left block; inherited, so a child block's first line is indented too, and an
