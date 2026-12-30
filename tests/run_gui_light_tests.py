@@ -22,6 +22,7 @@ SITE['/runawayload.html'] = STYLE + block('#ff0000') + LINK + "<script>for (;;);
 SITE['/busy.html'] = STYLE + block('#ff0000', id='b') + ("<script>const b = document.getElementById('b'); b.onclick = () => { b.style.background = '#00aa00'; };"
     "setTimeout(() => { let n = 0; for (let i = 0; i < 1500000; i++) n += i; }, 300)</script>")
 g.FILES['/big.png'] = (png(4096, 4096, (0, 0xaa, 0)), 'image/png')
+SITE['/elements.html'] = STYLE + '<div class=a><span>one</span> <b>two</b> <i>three</i></div>' * 5000
 SITE['/often.html'] = STYLE + "<img src=/big.png width=100 height=50 style='display:block'>" + '<img src=/big.png width=10 height=10>' * 30
 SITE['/canvases.html'] = STYLE + block('#ff0000', id='b') + """<script>
 let drawn = 0;
@@ -189,6 +190,28 @@ def case_canvas_budget(base):
         assert peak(gui) < 700, f'{peak(gui):.0f} MB'
     finally:
         gui.close()
+
+def case_many_elements(base):
+    """A page of 20,000 elements is laid out in under 900 MB."""
+    gui = Gui(base + '/elements.html', ['--no-js'])
+    try:
+        gui.connect()
+        assert peak(gui) < 900, f'{peak(gui):.0f} MB'
+    finally:
+        gui.close()
+
+def case_many_siblings(base):
+    """Laying out a page of paragraphs takes time in proportion to them: not four times as long
+    for twice as many."""
+    took = []
+    for n in (15000, 30000):
+        SITE['/siblings.html'] = STYLE + '<p>x</p>' * n
+        gui = Gui(base + '/siblings.html', ['--no-js'])
+        try:
+            took.append(cpu(gui))
+        finally:
+            gui.close()
+    assert took[1] < 3 * took[0], f'{took[0]:.1f} s, then {took[1]:.1f} s'
 
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith('case_')]
 

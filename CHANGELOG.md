@@ -12,6 +12,11 @@ new; the README has what is verified and how it is tested.
   load's scripts. A click that comes while the scripts are busy is heard after.
 - **Less memory for pictures.** A decoded image is held once however often the page shows it, and
   a canvas's pixels aren't copied to be drawn. A page's canvases hold 256 MB at most.
+- **Large pages take a third of the memory and half the time.** The box properties' cascade kept
+  a place for each of its 197 properties for every node, text included (12 KB a node); it keeps
+  those declared now. Whether a block's last line is trimmed (`text-box-trim`) was found by going
+  through all its siblings for each of them. A page of 20,000 elements took 1.7 GB at its peak
+  and takes 0.6 GB.
 - **How light the browser is, measured.** `tools/light.py` loads the top sites, pages with scripts
   and pages made to be heavy, and says which keep within 1 GB of memory, leave the CPU alone,
   load in 5 s and leave the window answering. The script benches (`jsrun/bench/run.py`,

@@ -110,6 +110,9 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   a matrix of; percentages wait for its box. `transform-origin` (three values), `perspective`,
   `perspective-origin`, `transform-style` and `backface-visibility` too. `transform-box` isn't
   read.
+- The cascade keeps the winner of each property an element has declared, a row an element
+  (`wins.rt`), so a page's memory goes with what its sheets say, not with elements times
+  properties.
 - Custom properties (`css::vars`). The cascade keeps each element's custom declarations, and a
   declaration whose value has a `var()` wins its longhands as `Spec::Pending`. Going down the
   tree, an element gets its custom properties (an element that declares none shares its
