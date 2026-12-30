@@ -3,7 +3,9 @@
 
     python3 tools/top100.py [--refresh] [--chromium] [-k DOMAIN] [--report FILE] [--actions FILE]
 
-The sites are tests/top100.json (Moz's Top 500, the first 100 root domains). Each is fetched
+The sites are tests/top100.json: the first 100 root domains of Moz's Top 500 whose page can be
+had. tests/top100_left_out.json has those passed over (they refuse automated browsers, or don't
+answer), and the report names them. Each site is fetched
 once from https://DOMAIN/ as tests/run_site_tests.py does it (the page as served, its style
 sheets put inline, its images fetched, scripts out, every font DejaVu Sans, the pseudo-elements' too) and kept in
 tests/sites/cache/top100/ (not in git). --chromium asks again for those that failed, through
@@ -31,6 +33,7 @@ import run_box_tests as T
 import pagecheck
 
 LIST = os.path.join(ROOT, 'tests/top100.json')
+LEFT_OUT = os.path.join(ROOT, 'tests/top100_left_out.json')
 CACHE = os.path.join(ROOT, 'tests/sites/cache/top100')
 W, H = 1280, 800
 PIXEL = 16
@@ -176,6 +179,10 @@ def main():
             else:
                 ok = b >= BOXES_NEEDED and p >= PIXELS_NEEDED
                 f.write(f'| {rank} | {d} | {b:.1%} | {p:.1%} | {n} | {took:.1f} s | {"yes" if ok else "no"} | {note} | {action(actions.get(d))} |\n')
+        f.write('\n## Sites passed over\n\nThe next ones on the list stand in for these, whose page could not be had:\n\n'
+                '| Rank | Site | Why |\n|---|---|---|\n')
+        for s in json.load(open(LEFT_OUT)):
+            f.write(f"| {s['rank']} | {s['domain']} | {s['why']} |\n")
     print(f'{passed} of {len(rows)} pass; report in {a.report}')
 
 

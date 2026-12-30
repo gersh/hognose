@@ -7,6 +7,9 @@ new; the README has what is verified and how it is tested.
 
 - **Text fields with a percentage height.** A field whose percentage height is of nothing is as
   high as its font's own line, whatever its `line-height`, as in Chromium (jsr.io).
+- **Fifteen of the top 100 replaced.** Thirteen sites refuse automated browsers and two addresses
+  don't answer, so the next on Moz's list whose page can be had stand in for them;
+  `tests/top100_left_out.json` and the report name every site passed over, and why.
 - **Snapshots through Chromium.** `tools/top100.py --chromium` asks again for the top sites that
   refuse a script, through an automated Chromium that says what it is.
 - **Fixes where features meet.** Multi-column boxes and buttons have their columns' baselines
