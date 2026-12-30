@@ -600,6 +600,13 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
 
 - a text field's width from `size` (20) and the font's average character width and bounding box,
   as Chromium measures them (exact at whole-pixel sizes);
+- `<progress>`, `<meter>`, ranges and color inputs drawn as Chromium's theme draws them
+  (`gauge.rt`, `control-bars.html`: 98.9% of pixels): the value's share of the bar, a meter's
+  color from `low`, `high` and `optimum`, a range's thumb, `accent-color` (on checkboxes and
+  radio buttons too), disabled ones gray, right to left and zoomed. A progress bar with a
+  background, a border or `appearance: none` is a plain green and gray one; a meter so
+  styled, or a range with `appearance: none`, draws no bar. `::-webkit-progress-*`, `::-webkit-meter-*` and `::-webkit-slider-*`
+  rules aren't read, and a progress bar without a value is an empty one, not an animated one;
 - checkboxes and radio buttons 13×13 with their margins; buttons from their label; a select from
   its widest option (in its `text-transform`, `letter-spacing` and `word-spacing`; by its `label`;
   set in by four spaces in an `<optgroup>`) plus the arrow, which `appearance: none` leaves out
