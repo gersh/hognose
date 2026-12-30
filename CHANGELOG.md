@@ -5,6 +5,28 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **CSS transitions.** The whole of the module, in the window: the longhands, the shorthand and
+  `transition-behavior`, delays and easings, lengths, colors, transforms, shadows, grid tracks and
+  the discrete properties, `visibility` and `display`; started by `:hover`, the focus or a
+  change of class, turned round part way and cancelled. The window is laid out again only while
+  one runs, or when a delay ends. A menu that hides after a delay can be reached with the pointer.
+- **`pointer-events`.** All its values, for HTML and SVG, in clicks, hovering and the focus: a
+  label drawn over a field no longer keeps clicks from it.
+- **How far a page scrolls.** The root's `overflow` goes to the viewport as the body's did, and
+  `hidden` there keeps the page from being scrolled. A page's height is that of what can be seen:
+  what a clip cuts away adds nothing, whatever is between it and the clip.
+- **Clips and stacking.** An absolutely positioned box is cut by its containing blocks' clips
+  only, not those of the boxes in between. A box with a negative `z-index` is drawn over
+  its stacking context's background and under its content, not over the content.
+- **`SameSite` in frames.** A request from a page in a frame is same-site only if every page the
+  frame is in is of its site too; a frame's own address likewise. Such a request took `Strict`
+  and `Lax` cookies when only the page that made it was same-site.
+- **Smaller layout fixes.** `auto` margins of a box too wide for its room are 0; `z-index: auto`
+  written out makes no stacking context; `font: 0 …` has a size of 0 and not a weight; an
+  absolutely positioned block at the start of a line is at the line's top, not below it; a box
+  that `min-height` makes taller keeps its last child's bottom margin inside; a float with no
+  width stays beside one that is wider than their block, and none goes above an earlier one
+  that reaches out of a short box. A visible shape in a hidden `<svg>` is drawn.
 - **Fixes where features meet.** Multi-column boxes and buttons have their columns' baselines
   and room for the first box's margin; percentages in cloned decorations and in inline boxes in
   columns are of the right width; SVG lengths in font units are zoomed once; an absolutely

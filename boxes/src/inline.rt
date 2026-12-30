@@ -255,6 +255,7 @@ pub fn put_float(d: &Doc, boxes: &mut Vec<Box>, f: usize, ex: &mut Vec<Excl>, l:
     }
     let (w, h) = crate::float::size(b);
     let left = b.float != visual::Float::Right;
+    let y = y.max(crate::float::lowest_top(ex.as_slice()));
     let y = crate::float::cleared(ex.as_slice(), visual_of(d, b.node).flow.clear, y);
     let (x0, y0) = crate::float::place(ex.as_slice(), left, w, h, l, r, y);
     if f < boxes.len() {
@@ -384,6 +385,8 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
     }
     // The top of the last float placed: a float goes no higher.
     let mut floor = i64::MIN;
+    // Where the line was before it moved down below floats, with the room it had there.
+    let mut lead: Option<(i64, i64, i64)> = None;
     let mut out: Vec<Line> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     let mut raised: Vec<i64> = Vec::new();
@@ -458,9 +461,13 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
                 continue;
             }
         }
-        // A line that doesn't fit beside floats goes below them.
-        if (fa > left || fb < right) && measure(d, frags.as_slice(), ls, le) > width {
+        // A line that doesn't fit beside floats goes below them, but in a block of no width, where
+        // it wouldn't fit there either (as in Chromium).
+        if right > left && (fa > left || fb < right) && measure(d, frags.as_slice(), ls, le) > width {
             if let Some(nb) = crate::float::next_bottom(ex.as_slice(), y) {
+                if lead.is_none() {
+                    lead = Some((y, fa, fb));
+                }
                 y = nb;
                 continue;
             }
@@ -606,6 +613,9 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
             baseline = clamp(y.saturating_add(crate::broken::ICON_SIDE));
         }
         crate::bidi::reorder(d, frags.as_mut_slice(), ls, le, levels.as_slice(), st.rtl);
+        // Whether something on the line is before piece j, and a float.
+        let mut after = false;
+        let mut floated = false;
         let mut j = ls;
         while j < le {
             frags[j].x = clamp(frags[j].x.saturating_add(ra).saturating_add(offset));
@@ -620,11 +630,18 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
             }
             if frags[j].kind == FragKind::Float && frags[j].node < boxes.len() && boxes[frags[j].node].out {
                 // An absolutely positioned box's static place: where it is on the line, or for
-                // one that was a block, at the start of the next.
-                let fx = frags[j].x;
+                // one that was a block, at the start of the next. With nothing before it on the
+                // line, it is where the line was before floats moved it down.
                 let c = frags[j].node;
+                let wrapped = get(boxes.as_slice(), owner).is_some_and(|b| b.kind == Kind::Anonymous);
+                let (ly, la, lb) = match lead {
+                    Some(l) if !after && !(wrapped && floated) => l,
+                    _ => (y, fa, fb),
+                };
+                let aside = if wrapped { 0 } else if st.rtl { sub(lb, fb) } else { sub(la, fa) };
+                let fx = add(frags[j].x, aside);
                 let inline = inline_level(d, &boxes[c]);
-                let by = if inline { y } else { add(y, height) };
+                let by = if inline || !after { ly } else { add(y, height) };
                 let bx = if inline && has {
                     static_edge(&boxes[c], st.rtl, fx)
                 } else {
@@ -634,6 +651,8 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
                 b.x = bx;
                 b.y = clamp(by.saturating_add(b.margin[0]));
             }
+            floated = floated || (frags[j].kind == FragKind::Float && get(boxes.as_slice(), frags[j].node).is_some_and(|b| !b.out));
+            after = after || takes_place(&frags[j]);
             j += 1;
         }
         let mut j = ls;
@@ -646,6 +665,7 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
             j += 1;
         }
         out.push(Line { start: ls, end: le, top: y, height, baseline });
+        lead = None;
         y = clamp(y.saturating_add(height));
         for &f in deferred.as_slice() {
             if f < frags.len() && f < placed.len() {
@@ -752,6 +772,17 @@ pub fn static_left(d: &Doc, boxes: &[Box], p: usize, c: usize, line: (i64, i64))
         0
     };
     static_edge(b, st.rtl, at)
+}
+
+/// Whether piece `f` is something on its line for a block's static position after it: an inline
+/// element that has only begun isn't, without an edge of its own.
+fn takes_place(f: &Frag) -> bool {
+    match f.kind {
+        FragKind::Word | FragKind::Atom | FragKind::Close | FragKind::Break => true,
+        FragKind::Space => f.shown,
+        FragKind::Open => f.width != 0,
+        FragKind::Float => false,
+    }
 }
 
 /// The left edge of box `b`, whose static position is `at` in a box of direction `rtl`.

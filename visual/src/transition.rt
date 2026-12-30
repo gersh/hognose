@@ -1,0 +1,884 @@
+//! CSS Transitions (Transitions 1, and 2's `transition-behavior`): when a property's computed
+//! value changes between two layouts of a page and its element's `transition` says so, the change
+//! takes time.
+//!
+//! The one who draws the page keeps a `Past` between layouts: what each element's properties came
+//! to, and the changes under way. A layout is given it with the time (`Clock`) and gives back the
+//! next one, whose `next` says when the page is to be laid out again: at once while a change
+//! moves, later if all of them wait for their delay, never if there is none.
+//!
+//! For each property a layout compares the value before (the last layout's, with the changes under
+//! way moved up to now) with the value after (without any), and starts, reverses, cancels or ends
+//! changes as §3 says. What a change comes to goes into the cascade over everything else, so what
+//! is computed or inherited from it follows. Values are kept as computed: lengths in pixels and
+//! percentages, tokens with their lengths in pixels.
+//!
+//! An element that wasn't drawn in the last layout, or isn't in this one, has nothing to change
+//! from: `display: none` ends its changes, unless `display` itself changes with
+//! `transition-behavior: allow-discrete`.
+
+use css::calc::PX;
+use css::cascade::Display;
+use css::math::{over, plus, times};
+use css::parse::{Decl, lower};
+use css::syntax::Tok;
+use css::vars::Vars;
+use html::Dom;
+use crate::*;
+use crate::between::{mixed, start};
+use crate::ease::Ease;
+use crate::grid::Raw;
+use crate::listed::{Said, items, time};
+
+const PROPERTY: usize = 0;
+const DURATION: usize = 1;
+const DELAY: usize = 2;
+const EASING: usize = 3;
+const BEHAVIOR: usize = 4;
+
+/// `display`, which the css crate computes, numbered after the properties here.
+const DISPLAY: usize = PROPS;
+
+#[derive(Clone, Drop)]
+enum Name {
+    None,
+    All,
+    /// In lowercase.
+    One(Vec<u8>),
+}
+
+/// One transition of a list. A longhand's list sets only its own part.
+#[derive(Clone, Drop)]
+struct One {
+    name: Name,
+    /// In milliseconds.
+    duration: f64,
+    delay: f64,
+    ease: Ease,
+    /// `allow-discrete`.
+    discrete: bool,
+}
+
+fn plain() -> One {
+    One { name: Name::All, duration: 0.0, delay: 0.0, ease: ease::initial(), discrete: false }
+}
+
+/// The longhand `name` (lowercase, without a prefix) is, or all for the shorthand.
+pub fn longhand(name: &[u8]) -> Option<Option<usize>> {
+    Some(match name {
+        b"transition" => None,
+        b"transition-property" => Some(PROPERTY),
+        b"transition-duration" => Some(DURATION),
+        b"transition-delay" => Some(DELAY),
+        b"transition-timing-function" => Some(EASING),
+        b"transition-behavior" => Some(BEHAVIOR),
+        _ => return None,
+    })
+}
+
+/// `v` as longhand `p`'s value in `a`, if it is one.
+fn read(p: usize, v: &[Tok], a: &mut One) -> Option<()> {
+    let word = match v {
+        [Tok::Ident(w)] => lower(w.as_slice()),
+        _ => Vec::new(),
+    };
+    match p {
+        PROPERTY => {
+            a.name = match word.as_slice() {
+                b"" => return None,
+                b"none" => Name::None,
+                b"all" => Name::All,
+                _ => Name::One(word),
+            }
+        }
+        DURATION => {
+            let t = time(v)?;
+            if t < 0.0 {
+                return None;
+            }
+            a.duration = t;
+        }
+        DELAY => a.delay = time(v)?,
+        EASING => a.ease = ease::parse(v)?,
+        BEHAVIOR => {
+            a.discrete = match word.as_slice() {
+                b"normal" => false,
+                b"allow-discrete" => true,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Whether a declaration's value is a list it can have.
+pub fn valid(d: &Decl, value: &[Tok]) -> bool {
+    list(d, value).is_some()
+}
+
+/// A declaration's list, if it is valid. A CSS-wide keyword is taken as `initial`, which they
+/// all are but `inherit`.
+fn list(d: &Decl, value: &[Tok]) -> Option<Vec<One>> {
+    let which = longhand(d.name.as_slice())?;
+    if let Some(w) = values::ident(value) {
+        if matches!(w.as_slice(), b"initial" | b"inherit" | b"unset" | b"revert" | b"revert-layer") {
+            return Some([plain()].to_vec());
+        }
+    }
+    let mut out: Vec<One> = Vec::new();
+    for item in items(value).as_slice() {
+        let mut a = plain();
+        let c = values::components(item.as_slice());
+        if let Some(p) = which {
+            let [only] = c.as_slice() else {
+                return None
+            };
+            read(p, only.as_slice(), &mut a)?;
+        } else {
+            if c.len() == 0 {
+                return None;
+            }
+            // Each part is the first longhand's it can be that is still to come (§2.5).
+            let mut seen = [false; 5];
+            for part in c.as_slice() {
+                let mut taken = false;
+                for p in [DURATION, DELAY, EASING, BEHAVIOR, PROPERTY] {
+                    if let (false, Some(slot)) = (taken, seen.get_mut(p)) {
+                        if !*slot && read(p, part.as_slice(), &mut a).is_some() {
+                            *slot = true;
+                            taken = true;
+                        }
+                    }
+                }
+                if !taken {
+                    return None;
+                }
+            }
+        }
+        out.push(a);
+    }
+    // `none` stands alone.
+    if out.len() > 1 && out.iter().any(|a| matches!(a.name, Name::None)) {
+        return None;
+    }
+    Some(out)
+}
+
+/// The properties `name` is or stands for, with their left and right swapped for a right-to-left
+/// element's inline sides.
+fn numbers(name: &[u8], rtl: bool) -> Vec<usize> {
+    // `flow` has the containers' kinds of it.
+    if name == b"display" {
+        return [FLOW + flow::DISPLAY, DISPLAY].to_vec();
+    }
+    let flip = rtl && logical::sided(name, None);
+    declared::longhands(name).iter().map(|&p| if flip { cascade::mirror(p, Spec::Unset).0 } else { p }).collect()
+}
+
+/// How a property's change goes: how long, after how long, and its easing.
+#[derive(Clone, Drop)]
+struct How {
+    duration: f64,
+    delay: f64,
+    ease: Ease,
+    discrete: bool,
+}
+
+impl How {
+    /// Whether a change takes any time at all.
+    fn takes_time(&self) -> bool {
+        plus(self.duration, self.delay) > 0.0
+    }
+}
+
+/// What element `e`'s declarations say of each property (and `display`): the last item of
+/// `transition-property`'s list that names it (§2.1).
+fn says(said: &Said, e: usize, vars: &Vars, rtl: bool) -> Vec<Option<How>> {
+    let mut out: Vec<Option<How>> = Vec::new();
+    for _ in 0..PROPS + 1 {
+        out.push(None);
+    }
+    let mut lists: Vec<Vec<One>> = Vec::new();
+    let found = said.values(e, vars);
+    for p in 0..5 {
+        lists.push(match found.get(p) {
+            Some(Some(d)) => list(d, d.value.as_slice()),
+            _ => None,
+        }.unwrap_or([plain()].to_vec()));
+    }
+    let n = match lists.first() {
+        Some(names) => names.len(),
+        None => 0,
+    };
+    for i in 0..n {
+        let part = |p: usize| -> Option<&One> {
+            let l = lists.get(p)?;
+            if l.len() == 0 { None } else { l.get(i % l.len()) }
+        };
+        let (Some(name), Some(duration), Some(delay), Some(ease), Some(behavior)) = (part(PROPERTY), part(DURATION), part(DELAY), part(EASING), part(BEHAVIOR)) else {
+            continue
+        };
+        let how = How { duration: duration.duration, delay: delay.delay, ease: ease.ease.clone(), discrete: behavior.discrete };
+        match &name.name {
+            Name::None => {}
+            Name::All => {
+                for slot in out.iter_mut() {
+                    *slot = Some(how.clone());
+                }
+            }
+            Name::One(name) => {
+                for &p in numbers(name.as_slice(), rtl).as_slice() {
+                    if let Some(slot) = out.get_mut(p) {
+                        *slot = Some(how.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A property's computed value, outside a cascade: what a `Spec` numbers in the cascade's table
+/// is here itself.
+#[derive(Clone, Drop, PartialEq)]
+struct Value {
+    spec: Spec,
+    raw: Option<Raw>,
+}
+
+fn of(spec: Spec) -> Value {
+    Value { spec, raw: None }
+}
+
+impl Value {
+    /// The value as the cascade takes it.
+    fn thawed(&self, table: &mut Vec<Raw>) -> Spec {
+        match &self.raw {
+            Some(r) => grid::table_push(table, r.clone()),
+            None => self.spec,
+        }
+    }
+}
+
+/// `spec` with what it numbers in `table`.
+fn kept(spec: Spec, table: &[Raw]) -> Value {
+    match spec {
+        Spec::Grid(k) => match table.get(k as usize) {
+            Some(r) => Value { spec: Spec::Grid(0), raw: Some(r.clone()) },
+            None => of(Spec::Initial),
+        },
+        _ => of(spec),
+    }
+}
+
+/// Millionths of a pixel, of 1/64ths.
+fn micro(x: i64) -> i64 {
+    x.max(-MAX_LENGTH).min(MAX_LENGTH).saturating_mul(15625)
+}
+
+/// A length, percentage or sum with its units made pixels.
+fn absolute(s: Spec, b: &Basis) -> Spec {
+    match s {
+        Spec::Length(_, Unit::Px) => s,
+        Spec::Length(x, u) => Spec::Length(micro(values::to_px(x, u, b)), Unit::Px),
+        Spec::Calc(c, positive) => {
+            let mut v = [0i64; 12];
+            let pct = c.v[css::calc::PCT];
+            let px = c.v[css::calc::PX].saturating_add(micro(values::calc_px(c, b).saturating_sub(values::to_px(c.v[css::calc::PX], Unit::Px, b))));
+            v[css::calc::PCT] = pct;
+            v[css::calc::PX] = px;
+            if pct == 0 {
+                Spec::Length(if positive { px.max(0) } else { px }, Unit::Px)
+            } else if px == 0 {
+                Spec::Percent(pct)
+            } else {
+                Spec::Calc(css::calc::Sum { length: true, num: 0, v }, positive)
+            }
+        }
+        _ => s,
+    }
+}
+
+/// A value's tokens with their lengths made pixels; `None` if one is a program.
+fn absolute_tokens(v: &[Tok], b: &Basis) -> Option<Vec<Tok>> {
+    let mut out: Vec<Tok> = Vec::new();
+    for t in v {
+        out.push(match t {
+            Tok::Dimension(_, _) => match values::length(t, false) {
+                Some(Spec::Math(_, _, _)) => return None,
+                Some(s) => match absolute(s, b) {
+                    Spec::Length(x, _) => Tok::Dimension(math::text(x), b"px".to_vec()),
+                    _ => t.clone(),
+                },
+                None => t.clone(),
+            },
+            _ => t.clone(),
+        });
+    }
+    Some(out)
+}
+
+fn absolute_size(s: grid::RawSize, b: &Basis) -> grid::RawSize {
+    match s {
+        grid::RawSize::Spec(s) => grid::RawSize::Spec(absolute(s, b)),
+        grid::RawSize::Fit(s) => grid::RawSize::Fit(absolute(s, b)),
+        s => s,
+    }
+}
+
+/// What the cascade's `s` for property `p` computes to; `None` if that can't be told before
+/// layout (a math function of percentages).
+fn computed(p: usize, s: Spec, b: &Basis, table: &[Raw]) -> Option<Value> {
+    Some(match s {
+        Spec::Math(_, _, _) => return None,
+        Spec::Percent(x) if p == LINE_HEIGHT || p == LETTER_SPACING || p == WORD_SPACING => {
+            of(Spec::Length(micro(values::to_px(x / 100, Unit::Em, b)), Unit::Px))
+        }
+        Spec::NoneValue | Spec::Normal => of(Spec::Initial),
+        Spec::Auto if p < MARGIN || p >= MARGIN + 4 => of(Spec::Initial),
+        Spec::Grid(k) => match table.get(k as usize) {
+            Some(Raw::Tokens(v)) => {
+                if matches!(values::ident(v.as_slice()), Some(w) if w.as_slice() == b"none") {
+                    return Some(of(Spec::Initial));
+                }
+                Value { spec: Spec::Grid(0), raw: Some(Raw::Tokens(absolute_tokens(v.as_slice(), b)?)) }
+            }
+            Some(Raw::Tracks(list, at, n, fit, names, inner)) => {
+                let mut made: Vec<grid::RawTrack> = Vec::new();
+                for t in list.as_slice() {
+                    made.push(grid::RawTrack { min: absolute_size(t.min, b), max: absolute_size(t.max, b) });
+                }
+                Value { spec: Spec::Grid(0), raw: Some(Raw::Tracks(made, *at, *n, *fit, names.clone(), inner.clone())) }
+            }
+            Some(r) => Value { spec: Spec::Grid(0), raw: Some(r.clone()) },
+            None => return None,
+        },
+        _ => of(absolute(s, b)),
+    })
+}
+
+/// A change under way, or done: a done one is kept while its property stays as it left it, so
+/// that it doesn't start again.
+#[derive(Clone, Drop)]
+struct Run {
+    p: usize,
+    from: Value,
+    to: Value,
+    /// What it would be a reversal to come back to, and how much of its duration such a one
+    /// takes (§3.1's reversing-adjusted start value and reversing shortening factor).
+    back: Value,
+    factor: f64,
+    /// When it starts to move, and when it ends.
+    start: f64,
+    end: f64,
+    ease: Ease,
+    discrete: bool,
+}
+
+impl Run {
+    fn done(&self, now: f64) -> bool {
+        now >= self.end
+    }
+
+    /// How far it has come.
+    fn part(&self, now: f64) -> f64 {
+        if self.done(now) {
+            1.0
+        } else if now < self.start {
+            0.0
+        } else {
+            self.ease.at(over(plus(now, times(self.start, -1.0)), plus(self.end, times(self.start, -1.0))))
+        }
+    }
+
+    fn value(&self, now: f64) -> Value {
+        let t = self.part(now);
+        if self.done(now) {
+            return self.to.clone();
+        }
+        if t == 0.0 {
+            return self.from.clone();
+        }
+        let mut table: Vec<Raw> = Vec::new();
+        let (a, b) = (self.from.thawed(&mut table), self.to.thawed(&mut table));
+        match mixed(self.p, a, b, t, &mut table) {
+            Some(s) => kept(s, table.as_slice()),
+            None => {
+                // Content is shown all the way between shown and hidden.
+                let hidden = |s: Spec| self.p == CONTENT_VISIBILITY && s == Spec::Key(contain::HIDDEN);
+                let first = if hidden(a) { false } else if hidden(b) { true } else { t < 0.5 };
+                if first { self.from.clone() } else { self.to.clone() }
+            }
+        }
+    }
+
+    /// When what it comes to next changes, after `now`: `now` itself if it moves.
+    fn next(&self, now: f64) -> Option<f64> {
+        if self.done(now) {
+            None
+        } else if now < self.start {
+            Some(self.start)
+        } else if self.p == FLOW + flow::VISIBILITY && now > self.start {
+            Some(self.end)
+        } else {
+            Some(now)
+        }
+    }
+}
+
+/// `display` changing: it is shown as `from` until half way, or all the way before `none`.
+#[derive(Clone, Drop)]
+struct Leaving {
+    from: Display,
+    to: Display,
+    start: f64,
+    end: f64,
+    ease: Ease,
+    /// The kind of container it was, which `flow` has.
+    kind: Value,
+}
+
+impl Leaving {
+    /// Whether it is still drawn as what it was.
+    fn holds(&self, now: f64) -> bool {
+        now < self.end && (self.to == Display::None || now < self.start || self.ease.at(over(plus(now, times(self.start, -1.0)), plus(self.end, times(self.start, -1.0)))) < 0.5)
+    }
+
+    /// When that may change next.
+    fn next(&self, now: f64) -> f64 {
+        if self.to == Display::None { self.end } else if now < self.start { self.start } else { now }
+    }
+}
+
+/// What an element drawn in a layout came to.
+#[derive(Clone, Drop)]
+struct Kept {
+    parent: Option<usize>,
+    /// Its own values, of the properties the page's transitions name, by property; what it
+    /// inherits, or leaves at the initial value, isn't there.
+    own: Vec<(usize, Value)>,
+    runs: Vec<Run>,
+    /// As drawn.
+    display: Display,
+    leaving: Option<Leaving>,
+}
+
+/// What a layout leaves for the next.
+#[derive(Drop)]
+pub struct Past {
+    /// How many nodes the page had before the stand-ins for its pseudo-elements, which are
+    /// numbered anew each time; and those: the element each is in, its name and its number.
+    count: usize,
+    stand_ins: Vec<(usize, Vec<u8>, usize)>,
+    of: Vec<Option<Kept>>,
+    /// When the page is to be laid out again, if nothing else changes it.
+    pub next: Option<f64>,
+}
+
+/// What a layout is given: the last one's `Past`, the time in milliseconds, and how many nodes
+/// the page has without stand-ins (`boxes::styled` counts them).
+#[derive(Clone, Copy, Drop)]
+pub struct Clock<'a> {
+    pub past: Option<&'a Past>,
+    pub now: f64,
+    pub count: usize,
+}
+
+/// Whether property `p` is inherited.
+fn passed_on(p: usize) -> bool {
+    inherited(p) || p == FLOW + flow::VISIBILITY
+}
+
+/// The value of property `p` in `of`: element `e`'s own, or the nearest above it that has one if
+/// `p` is inherited. With `now`, the changes under way count.
+fn find(of_all: &[Option<Kept>], e: usize, p: usize, now: Option<f64>) -> Value {
+    let mut at = e;
+    for _ in 0..of_all.len() {
+        let Some(Some(k)) = of_all.get(at) else {
+            break
+        };
+        if let Some(now) = now {
+            if let Some(r) = k.runs.iter().find(|r| r.p == p && !r.done(now)) {
+                return r.value(now);
+            }
+        }
+        if let Some((_, v)) = k.own.iter().find(|o| o.0 == p) {
+            return v.clone();
+        }
+        match k.parent {
+            Some(up) if passed_on(p) => at = up,
+            _ => break,
+        }
+    }
+    of(Spec::Initial)
+}
+
+impl Past {
+    /// The number node `e` of `dom` had then.
+    fn number(&self, dom: &Dom, e: usize, count: usize) -> Option<usize> {
+        if e < count {
+            return if e < self.count { Some(e) } else { None };
+        }
+        let (Some(up), Some(x)) = (dom.parent(e), dom.element(e)) else {
+            return None
+        };
+        self.stand_ins.iter().find(|s| s.0 == up && s.1.as_slice() == x.name.as_slice()).map(|s| s.2)
+    }
+}
+
+/// The transitions of a layout being made.
+#[derive(Drop)]
+pub(crate) struct Motion<'a> {
+    clock: Clock<'a>,
+    said: Said,
+    /// The properties any transition of the page names.
+    wanted: Vec<bool>,
+    out: Past,
+    /// The elements that aren't drawn.
+    hidden: Vec<bool>,
+    /// What `display` is while it changes, by element.
+    pub shown: Vec<(usize, Display)>,
+    /// What elements would come to with no change under way, where a font size that changes makes
+    /// it another: one more than its number in `asides`, by element.
+    aside: Vec<u32>,
+    asides: Vec<Visual>,
+}
+
+/// The transitions of a page whose declarations are `said`; `None` if it has none, or isn't laid
+/// out by the clock.
+pub(crate) fn motion<'a>(clock: Option<Clock<'a>>, said: Said, dom: &Dom) -> Option<Motion<'a>> {
+    let clock = clock?;
+    let mut wanted: Vec<bool> = Vec::new();
+    for _ in 0..PROPS + 1 {
+        wanted.push(false);
+    }
+    let mut any = false;
+    for d in said.decls.as_slice() {
+        if !matches!(longhand(d.name.as_slice()), Some(None | Some(PROPERTY) | Some(DURATION))) {
+            continue;
+        }
+        for one in list(d, d.value.as_slice()).unwrap_or([plain()].to_vec()).as_slice() {
+            // (A duration alone is of every property.)
+            any = any || !matches!(one.name, Name::None);
+            match &one.name {
+                Name::None => {}
+                Name::All => {
+                    for slot in wanted.iter_mut() {
+                        *slot = true;
+                    }
+                }
+                Name::One(name) => {
+                    for rtl in [false, true] {
+                        for &p in numbers(name.as_slice(), rtl).as_slice() {
+                            if let Some(slot) = wanted.get_mut(p) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    // `currentcolor` is of `color`.
+    if let Some(slot) = wanted.get_mut(COLOR) {
+        *slot = true;
+    }
+    let mut out = Motion {
+        clock,
+        said,
+        wanted,
+        out: Past { count: clock.count, stand_ins: Vec::new(), of: Vec::new(), next: None },
+        hidden: Vec::new(),
+        shown: Vec::new(),
+        aside: Vec::new(),
+        asides: Vec::new(),
+    };
+    for _ in 0..dom.len() {
+        out.out.of.push(None);
+        out.hidden.push(false);
+        out.aside.push(0);
+    }
+    Some(out)
+}
+
+/// Whether `a` and `b` are one value of property `p`, which may be left unsaid.
+fn same(p: usize, a: &Value, b: &Value) -> bool {
+    let said = |v: &Value| if v.spec == Spec::Initial { start(p).unwrap_or(v.spec) } else { v.spec };
+    a == b || (a.raw.is_none() && b.raw.is_none() && said(a) == said(b))
+}
+
+/// Border width `v`, as it computes: in whole pixels.
+fn whole(v: Value) -> Value {
+    let w = match v.spec {
+        Spec::Length(w, Unit::Px) => w,
+        // One blended from two.
+        Spec::Calc(sum, _) => sum.v[PX],
+        _ => return v,
+    };
+    of(Spec::Length(if w <= 0 { 0 } else if w < MICRO { MICRO } else { w / MICRO * MICRO }, Unit::Px))
+}
+
+/// The value a change of property `p` to it starts from or ends at: `currentcolor` as `color`.
+fn colored(v: Value, p: usize, color: &Value) -> Value {
+    if p == DECOR + decor::SHADOW || p == DECOR + decor::TEXT_SHADOW {
+        let current = match color.spec {
+            Spec::Color(x) => x,
+            _ => initial().color,
+        };
+        let said = match &v.raw {
+            Some(Raw::Tokens(t)) => crate::blend::shadows_in(t.as_slice(), current),
+            _ => None,
+        };
+        return match said {
+            Some(t) => Value { spec: v.spec, raw: Some(Raw::Tokens(t)) },
+            None => v,
+        };
+    }
+    if p == COLOR && v.spec == Spec::Initial {
+        return of(Spec::Color(initial().color));
+    }
+    let current = v.spec == Spec::CurrentColor || (v.spec == Spec::Initial && p >= BORDER_COLOR && p < BORDER_COLOR + 4);
+    if !current {
+        return v;
+    }
+    match color.spec {
+        Spec::Color(_) => color.clone(),
+        _ => of(Spec::Color(initial().color)),
+    }
+}
+
+impl<'a> Motion<'a> {
+    fn wake(&mut self, at: Option<f64>) {
+        self.out.next = match (self.out.next, at) {
+            (Some(a), Some(b)) => Some(if b < a { b } else { a }),
+            (a, b) => a.or(b),
+        };
+    }
+
+    /// What element `e` would come to with no change under way in or above it, if that is
+    /// another font size than it is drawn with.
+    pub(crate) fn aside(&self, e: usize) -> Option<Visual> {
+        let k = self.aside.get(e).copied()?;
+        self.asides.get((k as usize).wrapping_sub(1)).copied()
+    }
+
+    pub(crate) fn set_aside(&mut self, e: usize, v: Visual) {
+        self.asides.push(v);
+        if let Some(slot) = self.aside.get_mut(e) {
+            *slot = self.asides.len().min(u32::MAX as usize) as u32;
+        }
+    }
+
+    /// Element `e` of `dom`, whose `display` computes to `after`: what it is drawn as. First of
+    /// the element's steps; `None` if it isn't drawn.
+    pub(crate) fn enter(&mut self, dom: &Dom, e: usize, after: Display, vars: &Vars) -> Option<Display> {
+        let now = self.clock.now;
+        let up = dom.parent(e).filter(|&p| dom.element(p).is_some());
+        let above = up.and_then(|p| self.hidden.get(p).copied()).unwrap_or(false);
+        let mut leaving: Option<Leaving> = None;
+        let mut shown = after;
+        if let (false, Some(past)) = (above, self.clock.past) {
+            let was = past.number(dom, e, self.clock.count);
+            if let (Some(o), Some(Some(old))) = (was, was.and_then(|o| past.of.get(o))) {
+                let same = old.leaving.as_ref().filter(|l| l.to == after);
+                let under_way = same.filter(|l| now < l.end).cloned();
+                leaving = match under_way {
+                    Some(l) => Some(l),
+                    // (One that is done was drawn as what it came to only if that is drawn.)
+                    None if old.display != after && same.is_none() && self.said.any(e) => {
+                        match says(&self.said, e, vars, false).get(DISPLAY) {
+                            Some(Some(how)) if how.discrete && how.takes_time() => {
+                                let start = plus(now, how.delay);
+                                Some(Leaving { from: old.display, to: after, start, end: plus(start, how.duration), ease: how.ease.clone(), kind: find(past.of.as_slice(), o, FLOW + flow::DISPLAY, Some(now)) })
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(l) = &leaving {
+                    if l.holds(now) {
+                        shown = l.from;
+                        self.wake(Some(l.next(now)));
+                    }
+                }
+            }
+        }
+        if shown != after {
+            self.shown.push((e, shown));
+        }
+        let out = above || shown == Display::None;
+        if let Some(slot) = self.hidden.get_mut(e) {
+            *slot = out;
+        }
+        if out {
+            return None;
+        }
+        if let (true, Some(up), Some(x)) = (e >= self.clock.count, up, dom.element(e)) {
+            self.out.stand_ins.push((up, x.name.clone(), e));
+        }
+        if let Some(slot) = self.out.of.get_mut(e) {
+            *slot = Some(Kept { parent: up, own: Vec::new(), runs: Vec::new(), display: shown, leaving });
+        }
+        Some(shown)
+    }
+
+    /// Element `e`'s own values, of its declarations in `c`: `v` is what it computes to without
+    /// a change under way, and `b` what its units are of.
+    fn keep(&mut self, e: usize, c: &Cascade, v: &Visual, b: &Basis) -> Vec<usize> {
+        let mut own: Vec<(usize, Value)> = Vec::new();
+        // The properties whose values aren't known.
+        let mut unknown: Vec<usize> = Vec::new();
+        let up = match self.out.of.get(e) {
+            Some(Some(k)) => k.parent,
+            _ => None,
+        };
+        for (p, &wanted) in self.wanted.iter().enumerate() {
+            if !wanted || p >= PROPS {
+                continue;
+            }
+            let s = c.own(e, p);
+            if p >= BORDER_WIDTH && p < BORDER_WIDTH + 4 {
+                // 3px (`medium`) for one that isn't set, whatever the style.
+                let w = match absolute(s, b) {
+                    Spec::Length(x, Unit::Px) => x,
+                    _ => 3 * MICRO,
+                };
+                own.push((p, whole(of(Spec::Length(w, Unit::Px)))));
+                continue;
+            }
+            match s {
+                Spec::Unset => {}
+                Spec::Initial => if passed_on(p) {
+                    own.push((p, of(Spec::Initial)));
+                },
+                Spec::Inherit => if !passed_on(p) {
+                    if let Some(up) = up {
+                        own.push((p, find(self.out.of.as_slice(), up, p, None)));
+                    }
+                },
+                _ if p == FONT_SIZE => {
+                    own.push((p, of(Spec::Length(v.fine.max(0).min(MAX_FONT * 1024).saturating_mul(15625) / 1024, Unit::Px))));
+                }
+                _ => match computed(p, s, b, c.table.as_slice()) {
+                    Some(x) => own.push((p, x)),
+                    None => unknown.push(p),
+                },
+            }
+        }
+        if let Some(Some(k)) = self.out.of.get_mut(e) {
+            k.own = own;
+        }
+        unknown
+    }
+
+    /// Starts, goes on with, turns round and ends the changes of element `e`'s properties (§3),
+    /// and puts what they come to in `c`: whether there are any, and whether the font size is
+    /// one. `v`, `b`: as `keep` has them.
+    pub(crate) fn play(&mut self, dom: &Dom, e: usize, c: &mut Cascade, v: &Visual, b: &Basis, vars: &Vars) -> (bool, bool) {
+        let unknown = self.keep(e, c, v, b);
+        let now = self.clock.now;
+        let Some(past) = self.clock.past else {
+            return (false, false)
+        };
+        let Some(o) = past.number(dom, e, self.clock.count) else {
+            return (false, false)
+        };
+        let Some(Some(old)) = past.of.get(o) else {
+            return (false, false)
+        };
+        // (With none said it is `all 0s`, which lets those under way end.)
+        if !self.said.any(e) && old.runs.len() == 0 {
+            return (false, false);
+        }
+        let how = says(&self.said, e, vars, c.rtl.get(e).copied().unwrap_or(false));
+        let color_before = find(past.of.as_slice(), o, COLOR, Some(now));
+        let color_after = find(self.out.of.as_slice(), e, COLOR, None);
+        let mut runs: Vec<Run> = Vec::new();
+        for (p, how) in how.iter().enumerate() {
+            let Some(how) = how else {
+                continue
+            };
+            if p >= PROPS || unknown.iter().any(|&q| q == p) {
+                continue;
+            }
+            let going = old.runs.iter().find(|r| r.p == p);
+            let said = find(self.out.of.as_slice(), e, p, None);
+            let after = colored(said.clone(), p, &color_after);
+            if let Some(r) = going {
+                if same(p, &r.to, &after) {
+                    runs.push(r.clone());
+                    continue;
+                }
+            }
+            let was = find(past.of.as_slice(), o, p, Some(now));
+            let was = if p >= BORDER_WIDTH && p < BORDER_WIDTH + 4 { whole(was) } else { was };
+            // (`currentcolor` stays `currentcolor` whatever `color` does.)
+            let still = was == said;
+            let before = colored(was, p, &color_before);
+            if still || same(p, &before, &after) || !how.takes_time() || !(how.discrete || mixes(p, &before, &after)) {
+                continue;
+            }
+            let going = going.filter(|r| !r.done(now));
+            let run = match going {
+                Some(r) if same(p, &r.back, &after) => {
+                    // Turned round: as much shorter as it had come less far.
+                    let x = plus(times(r.part(now), r.factor), plus(1.0, times(r.factor, -1.0)));
+                    let x = if x < 0.0 { times(x, -1.0) } else { x };
+                    let factor = if x > 1.0 { 1.0 } else { x };
+                    let delay = if how.delay < 0.0 { times(how.delay, factor) } else { how.delay };
+                    let start = plus(now, delay);
+                    Run { p, from: before, to: after, back: r.to.clone(), factor, start, end: plus(start, times(how.duration, factor)), ease: how.ease.clone(), discrete: how.discrete }
+                }
+                _ => {
+                    let start = plus(now, how.delay);
+                    Run { p, from: before.clone(), to: after, back: before, factor: 1.0, start, end: plus(start, how.duration), ease: how.ease.clone(), discrete: how.discrete }
+                }
+            };
+            runs.push(run);
+        }
+        let leaving = match self.out.of.get(e) {
+            Some(Some(k)) => k.leaving.as_ref().filter(|l| l.to == Display::None && l.holds(now)).map(|l| l.kind.clone()),
+            _ => None,
+        };
+        let mut any = false;
+        let mut font = false;
+        for r in runs.as_slice() {
+            if r.done(now) {
+                continue;
+            }
+            self.wake(r.next(now));
+            let spec = r.value(now).thawed(&mut c.table);
+            // Over every declaration, `!important` ones too.
+            c.offer(e, r.p, Win { rank: usize::MAX, spec });
+            any = true;
+            font = font || r.p == FONT_SIZE;
+        }
+        // What isn't to be drawn any more keeps its kind till then.
+        if let Some(kind) = leaving {
+            let spec = kind.thawed(&mut c.table);
+            c.offer(e, FLOW + flow::DISPLAY, Win { rank: usize::MAX, spec });
+            any = true;
+        }
+        if let Some(Some(k)) = self.out.of.get_mut(e) {
+            k.runs = runs;
+        }
+        (any, font)
+    }
+
+    pub(crate) fn finish(self) -> (Past, Vec<(usize, Display)>) {
+        let Motion { out, shown, .. } = self;
+        (out, shown)
+    }
+}
+
+/// Whether there are values between `a` and `b`.
+fn mixes(p: usize, a: &Value, b: &Value) -> bool {
+    let mut table: Vec<Raw> = Vec::new();
+    let (x, y) = (a.thawed(&mut table), b.thawed(&mut table));
+    mixed(p, x, y, 0.5, &mut table).is_some()
+}

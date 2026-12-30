@@ -10,7 +10,9 @@ use html::Tag;
 use raster::Shape;
 use visual::{Border, BorderStyle};
 
+pub use crate::clip::{clip_around, padding_area};
 pub use crate::draw::{Bitmap, paint};
+use crate::clip::{clip_area, corners_around, corners_of};
 
 /// Something to draw, in 1/64 pixels on the page.
 #[derive(Clone, Drop)]
@@ -694,82 +696,9 @@ pub fn outside_own_corners(d: &Doc, b: &Box, x: i64, y: i64) -> bool {
         return false;
     }
     match crate::round::radii(d, &visual_of(d, b.node), b.w, b.h) {
-        Some(radii) => !crate::round::contains(Shape { x: b.x, y: b.y, w: b.w, h: b.h, radii }, add(x, 32), add(y, 32)),
+        Some(radii) => !crate::round::touches(Shape { x: b.x, y: b.y, w: b.w, h: b.h, radii }, x, y),
         None => false,
     }
-}
-
-/// Box `b`'s padding box with its rounded corners, if it has any.
-fn corners_of(d: &Doc, b: &Box) -> Option<Shape> {
-    if b.kind == Kind::Anonymous || b.kind == Kind::Root {
-        return None;
-    }
-    let radii = crate::round::radii(d, &visual_of(d, b.node), b.w, b.h)?;
-    Some(crate::round::inset(Shape { x: b.x, y: b.y, w: b.w, h: b.h, radii }, b.border))
-}
-
-/// The rounded padding boxes of what clips box `i` from around it (`clip_around`'s boxes
-/// that have rounded corners), as `Corners` items.
-pub(crate) fn corners_around(d: &Doc, boxes: &[Box], maps: &Maps, i: usize, out: &mut Vec<Item>) {
-    let Some(b) = get(boxes, i) else {
-        return
-    };
-    let cb = if b.out { crate::position::containing(d, boxes, i) } else { usize::MAX };
-    let mut active = !b.out;
-    let mut p = b.parent;
-    let frame = maps.number(p);
-    for _ in 0..boxes.len() {
-        if p == 0 || p >= boxes.len() || maps.number(p) != frame {
-            break;
-        }
-        if p == cb {
-            active = true;
-        }
-        let Some(a) = boxes.get(p) else {
-            break
-        };
-        let f = visual_of(d, a.node).flow;
-        if active && a.kind != Kind::Anonymous && f.clip_x && f.clip_y {
-            if let Some(shape) = corners_of(d, a) {
-                out.push(Item::Corners { shape });
-            }
-        }
-        p = a.parent;
-    }
-}
-
-/// Whether the rounded corners of what clips box `i` from around it cut the pixel whose top left
-/// is `(x, y)` away (its center outside one of them).
-pub fn cut_by_corners(d: &Doc, l: &Layout, i: usize, x: i64, y: i64) -> bool {
-    let mut items: Vec<Item> = Vec::new();
-    corners_around(d, l.boxes.as_slice(), &l.maps, i, &mut items);
-    for item in items.as_slice() {
-        if let Item::Corners { shape } = item {
-            if !crate::round::contains(*shape, add(x, 32), add(y, 32)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Box `b`'s padding box, which its `overflow` clips to.
-pub fn padding_area(b: &Box) -> (i64, i64, i64, i64) {
-    (add(b.x, b.border[3]), add(b.y, b.border[0]), sub(b.w, add(b.border[1], b.border[3])).max(0), sub(b.h, add(b.border[0], b.border[2])).max(0))
-}
-
-/// What box `b`'s `overflow` clips to: its padding box, endless along an axis that doesn't clip.
-fn clip_area(d: &Doc, b: &Box) -> (i64, i64, i64, i64) {
-    const ENDLESS: i64 = 1 << 32;
-    let (x, y, w, h) = padding_area(b);
-    // A closed details' slot clips on both.
-    if b.slot {
-        return (x, y, w, h);
-    }
-    let f = visual_of(d, b.node).flow;
-    let (x, w) = if f.clip_x { (x, w) } else { (0 - ENDLESS, 2 * ENDLESS) };
-    let (y, h) = if f.clip_y { (y, h) } else { (0 - ENDLESS, 2 * ENDLESS) };
-    (x, y, w, h)
 }
 
 /// Whether box `b` is positioned, so it is drawn after the boxes in flow, or drawn as if it were.
@@ -820,7 +749,7 @@ fn transforms(v: &visual::Visual) -> bool {
 }
 
 /// Whether a box is drawn as a group of its own: partly transparent, or transformed.
-fn grouped(d: &Doc, b: &Box) -> bool {
+pub(crate) fn grouped(d: &Doc, b: &Box) -> bool {
     alpha_of(d, b) < 255 || (b.kind != Kind::Root && b.kind != Kind::Anonymous && transforms(&visual_of(d, b.node)))
 }
 
@@ -831,46 +760,6 @@ fn alpha_of(d: &Doc, b: &Box) -> u8 {
         Some(n) => ((own as u32) * (visual_of(d, n).flow.alpha as u32) / 255).min(255) as u8,
         None => own,
     }
-}
-
-/// What clips box `i` from around it: the padding boxes of its ancestors whose `overflow`
-/// clips, where an absolutely positioned box is clipped only by its containing block and the
-/// boxes around that. Only those under the same map are looked at: a map's group is clipped by
-/// what is around it once it is mapped. None if nothing does.
-pub fn clip_around(d: &Doc, boxes: &[Box], maps: &Maps, i: usize) -> Option<(i64, i64, i64, i64)> {
-    let b = get(boxes, i)?;
-    let cb = if b.out { crate::position::containing(d, boxes, i) } else { usize::MAX };
-    let mut active = !b.out;
-    let mut clip: Option<(i64, i64, i64, i64)> = None;
-    let mut p = b.parent;
-    let frame = maps.number(p);
-    let mut steps: usize = 0;
-    while p > 0 && p < boxes.len() && steps < boxes.len() && maps.number(p) == frame {
-        if p == cb {
-            active = true;
-        }
-        let a = &boxes[p];
-        // A closed details' slot clips everything in it away (its paint is contained, and it is
-        // no height).
-        if a.slot || (active && a.kind != Kind::Anonymous && visual_of(d, a.node).flow.clips) {
-            let r = if a.slot { padding_area(a) } else { clip_area(d, a) };
-            clip = Some(match clip {
-                Some(c) => intersect(c, r),
-                None => r,
-            });
-        }
-        p = a.parent;
-        steps += 1;
-    }
-    clip
-}
-
-fn intersect(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> (i64, i64, i64, i64) {
-    let x0 = a.0.max(b.0);
-    let y0 = a.1.max(b.1);
-    let x1 = add(a.0, a.2).min(add(b.0, b.2));
-    let y1 = add(a.1, a.3).min(add(b.1, b.3));
-    (x0, y0, sub(x1, x0).max(0), sub(y1, y0).max(0))
 }
 
 /// The backgrounds of the columns, row group and row that cell `i` is in, drawn behind it (CSS
@@ -953,7 +842,8 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
         out.push(Item::Clip { x: b.x, y: b.y, w: b.w, h: 0 });
         clipped = true;
     }
-    if !shown {
+    // (A hidden `<svg>`'s shapes may be visible.)
+    if !shown && !(b.kind == Kind::Image && crate::replaced::is_svg(d, b.node)) {
     } else if crate::gauge::items(d, b, out) {
     } else if b.kind == Kind::Image && crate::control::laid(d, b.node).is_some() {
         crate::control::items(d, b, out);
@@ -1189,7 +1079,7 @@ enum Todo {
 /// Whether box `i` is positioned with `z-index: auto` and makes no stacking context of its own
 /// (it isn't `fixed`, nor partly transparent): the positioned boxes in it are drawn among those
 /// of the stacking context around it (CSS 2.1 §9.9.1).
-fn flat(d: &Doc, l: &Layout, i: usize) -> bool {
+pub(crate) fn flat(d: &Doc, l: &Layout, i: usize) -> bool {
     let Some(b) = get(l.boxes.as_slice(), i) else {
         return false
     };
@@ -1273,16 +1163,49 @@ fn members(d: &Doc, l: &Layout, start: usize) -> Vec<usize> {
     all
 }
 
-/// The positioned boxes `defer` in the order they are drawn: by `z-index`, and in tree order
-/// among equals.
-fn stacked(d: &Doc, l: &Layout, defer: &[usize]) -> Vec<usize> {
-    let z = |i: usize| match get(l.boxes.as_slice(), i) {
+/// The `z-index` box `i` is drawn at, or that of what was lifted out if `i` is its number.
+fn level(d: &Doc, l: &Layout, i: usize) -> i64 {
+    match get(l.boxes.as_slice(), i) {
         Some(b) => level_of(d, b),
         None => match crate::lifted::entry(l, i) {
             Some(e) => crate::lifted::level(d, e.node),
             None => 0,
         },
-    };
+    }
+}
+
+/// How many of the items of box `i`, a stacking context, are drawn before the boxes in it with a
+/// negative `z-index`: its background and borders (CSS 2.1 §E.2, steps 1 to 3). For the page, the
+/// root element's.
+fn behind(d: &Doc, l: &Layout, i: usize, root: usize, adv: &mut Advances) -> usize {
+    let mut at = i;
+    if i == 0 {
+        for &c in get(l.boxes.as_slice(), 0).map(|b| b.children.as_slice()).unwrap_or(&[]) {
+            if get(l.boxes.as_slice(), c).is_some_and(|b| b.node == root && !positioned(d, b) && !grouped(d, b)) {
+                at = c;
+            }
+        }
+    }
+    let mut own: Vec<Item> = Vec::new();
+    own_items(d, l, &mut own, at, root, adv, false);
+    // Up to the clip it leaves open.
+    let mut open: Vec<usize> = Vec::new();
+    for (k, item) in own.iter().enumerate() {
+        match item {
+            Item::Clip { .. } => open.push(k),
+            Item::Unclip => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open.first().copied().unwrap_or(own.len())
+}
+
+/// The positioned boxes `defer` in the order they are drawn: by `z-index`, and in tree order
+/// among equals.
+fn stacked(d: &Doc, l: &Layout, defer: &[usize]) -> Vec<usize> {
+    let z = |i: usize| level(d, l, i);
     let mut order: Vec<usize> = Vec::new();
     for &i in defer {
         let zi = z(i);
@@ -1311,6 +1234,17 @@ enum Layer {
     Unclip,
     Unfade,
     Unturn,
+    /// What a stacking context draws after the boxes behind its content, by its number in a list.
+    Rest(usize),
+}
+
+/// Adds `boxes` to the work left, so that the first is taken first.
+fn next_last(work: &mut Vec<Layer>, boxes: &[usize]) {
+    for k in 0..boxes.len() {
+        if let Some(&j) = boxes.get(boxes.len() - 1 - k) {
+            work.push(Layer::Box(j));
+        }
+    }
 }
 
 /// The display list: each box's background and borders, then its content, in tree order. A
@@ -1340,8 +1274,9 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
     }
     let mut adv = Advances::new();
     let mut work: Vec<Layer> = Vec::new();
+    let mut rests: Vec<Vec<Item>> = Vec::new();
     work.push(Layer::Box(0));
-    let mut budget = l.boxes.len().saturating_add(l.lifted.len()).saturating_mul(3).saturating_add(3);
+    let mut budget = l.boxes.len().saturating_add(l.lifted.len()).saturating_mul(4).saturating_add(4);
     while budget > 0 {
         budget -= 1;
         let Some(layer) = work.pop() else {
@@ -1358,6 +1293,12 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
             }
             Layer::Unturn => {
                 out.push(Item::Unturn);
+                continue;
+            }
+            Layer::Rest(k) => {
+                if let Some(items) = rests.get(k) {
+                    out.extend_from_slice(items.as_slice());
+                }
                 continue;
             }
             Layer::Box(i) => i,
@@ -1387,19 +1328,26 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
             }
         }
         let mut defer: Vec<usize> = Vec::new();
-        floated(d, l, &mut out, i, root, &mut adv, &mut defer);
+        let mut items: Vec<Item> = Vec::new();
+        floated(d, l, &mut items, i, root, &mut adv, &mut defer);
         if i != 0 && flat(d, l, i) {
             // Its positioned boxes are drawn in the stacking context around it.
+            out.extend(items);
             continue;
         }
         let order = stacked(d, l, members(d, l, i).as_slice());
-        let mut k = order.len();
-        while k > 0 {
-            k -= 1;
-            if k < order.len() {
-                work.push(Layer::Box(order[k]));
-            }
+        // Those with a negative `z-index` go between its background and its content.
+        let low = order.iter().position(|&j| level(d, l, j) >= 0).unwrap_or(order.len());
+        next_last(&mut work, order.get(low..).unwrap_or(&[]));
+        if low == 0 {
+            out.extend(items);
+            continue;
         }
+        let first = behind(d, l, i, root, &mut adv).min(items.len());
+        work.push(Layer::Rest(rests.len()));
+        rests.push(items.get(first..).unwrap_or(&[]).to_vec());
+        out.extend_from_slice(items.get(..first).unwrap_or(&[]));
+        next_last(&mut work, order.get(..low).unwrap_or(&[]));
     }
     out
 }

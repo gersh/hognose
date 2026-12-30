@@ -159,6 +159,22 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   of the tests settles its animations
   the same way (`tests/boxes_chromium.js`: `finish()`, or for an endless one `pause()` at time
   0), so that what it measures doesn't depend on how long the page took.
+- Transitions (`transition.rt`, CSS Transitions 1 and 2): `transition-property`, `-duration`,
+  `-delay`, `-timing-function`, `-behavior` and the shorthand, prefixed or not. `compute_timed`
+  is given the time and a `Past`, what the last layout's elements computed to for the properties
+  the page's sheets name in a transition, and gives the next one. A value that changed starts one
+  from where the element was; one that turns back takes only the time it had run (§3.1's reversing
+  factor); one whose property, duration or element goes is cancelled. An element that inherits a
+  changing value follows it, and its own transition starts from it. `blend.rt` blends what
+  `between.rt` doesn't: shadows, background sizes and positions, grid tracks, chains of
+  transforms. A value that can't be blended flips, only with `allow-discrete`; `visibility`
+  is seen as soon as either end is, `display` as long as either end isn't `none`.
+  `Past::next` says when the page is to be laid out again, or never. Not yet: `@starting-style`,
+  properties the text cascade (css) holds (`font-weight`, `white-space`), a `calc()` with a
+  percentage inside `min()` or `max()`, the documents in frames, transition events for scripts.
+- `pointer-events` (`pointing.rt`), all its values, inherited.
+- The page's own scrolling (`viewport.rt`, CSS Overflow 3 §3.3): the root's `overflow` goes to
+  the viewport, or the body's when the root's is `visible`, and the box it came from clips nothing.
 - The user-agent sheet (`ua.rt`), as Chromium's for these properties.
 - HTML's presentational attributes (`hints.rt`): `width`, `height`, `bgcolor`, `<body text>`,
   `border` (tables, their cells, images), `cellpadding`, `cellspacing`, `valign`, and

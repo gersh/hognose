@@ -13,7 +13,7 @@ const fs = require('fs');
     await page.setContent(c.html, { waitUntil: 'load' });
     out.push(await page.evaluate(points => {
       const all = [...document.getElementsByTagName('*')];
-      return points.map(([x, y]) => all.indexOf(document.elementFromPoint(x + 0.5, y + 0.5)));
+      return points.map(([x, y]) => all.indexOf(document.elementFromPoint(x, y)));
     }, c.points));
   }
   await browser.close();

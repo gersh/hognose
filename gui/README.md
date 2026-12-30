@@ -118,6 +118,10 @@ or the one pressed changed and the page's sheets name `:hover` or `:active`; a p
 them doesn't even hit-test the move. Toggling a checkbox lays out again (instead of only
 repainting) when the sheets name `:checked`.
 
+CSS transitions (`moving.rt`): the page keeps when it was shown and what its last layout says of
+its transitions, and is laid out again 16 ms later at the soonest while one runs, when its delay
+ends, or never: a page at rest waits for its reader and its scripts only.
+
 Each step lays the page out as `boxdump` does: the `css` cascade, `visual`'s box properties,
 `boxes::layout` and its display list, painted on a `raster::Canvas` with the page scrolled under
 the bar; the bar is drawn over the top 36 rows. Images come from the loader's cache, and the
@@ -159,6 +163,9 @@ its end (`gui`). All refused. The developer tools' own four are in `devtools`.
 Not proved: that what is shown is what a browser would show. The tests check that.
 
 ## How it is tested
+
+`tests/run_gui_moving_tests.py` runs transitions in real time: a hovered box, a menu with a delay,
+the focus, a script's class, and that a page at rest is not laid out and uses no processor time.
 
 `tests/run_gui_tests.py` starts `gui` against a local site and drives it with the Python RFB
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and

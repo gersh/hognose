@@ -6,7 +6,7 @@
 //! of monospace; the rest have a fixed size), and drawn by this module with the value it holds: the value a page's scripts
 //! left it with (`Doc::controls`), else its markup's. The focused control draws a caret.
 //!
-//! `hit` finds the element at a point of the page: the deepest box or inline element there.
+//! `hit` (`hit.rt`) finds the element at a point of the page.
 
 use crate::block::{add, clamp, get, sub};
 use crate::control_text::{arrow, cased, option_text, own_line, rows, say, say_as, size, wide};
@@ -15,6 +15,8 @@ use crate::text::{Advances, metrics, width};
 use crate::{Box, Doc, Layout, face_of, visual_of};
 use html::{Data, Ns, Tag};
 use visual::{Border, BorderStyle};
+
+pub use crate::hit::hit;
 
 /// A control's state as a page's scripts left it: the text it shows, and for a checkbox or radio
 /// button, `checked` 1 (off) or 2 (on); 0 otherwise.
@@ -542,32 +544,6 @@ pub fn contains(d: &Doc, a: usize, b: usize) -> bool {
     false
 }
 
-/// Where an outside disc, circle or square marker `m` is, for a font whose ascent is `a`: how
-/// far left of the content it starts and how wide it is, as Chromium sizes the symbol's box
-/// (its `offset` is two thirds of the ascent in whole pixels, and 8 pixels more of margin).
-/// None for a marker of text.
-fn symbol_box(m: &[u8], a: i64) -> Option<(i64, i64)> {
-    if m != "\u{2022} ".as_bytes() && m != "\u{25e6} ".as_bytes() && m != "\u{25aa} ".as_bytes() {
-        return None;
-    }
-    let ascent = (a.max(0).min(1 << 40) + 32) / 64;
-    let offset = ascent * 2 / 3;
-    Some(((offset + 8) * PX, ((offset + 1) / 2 + 2) * PX))
-}
-
-/// Whether box `i` is in a closed details' slot, where nothing is hit.
-fn in_slot(boxes: &[crate::Box], i: usize) -> bool {
-    let mut p = i;
-    for _ in 0..boxes.len() {
-        match get(boxes, p) {
-            Some(b) if b.slot => return true,
-            Some(b) if b.parent < p => p = b.parent,
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Each node's place in tree order (from the document's root).
 pub fn tree_rank(d: &Doc) -> Vec<usize> {
     let mut rank: Vec<usize> = Vec::new();
@@ -583,194 +559,4 @@ pub fn tree_rank(d: &Doc) -> Vec<usize> {
         k = k.saturating_add(1);
     }
     rank
-}
-
-/// Whether the pixel whose top left is `(x, y)` overlaps the rectangle.
-fn overlaps(x: i64, y: i64, bx: i64, by: i64, bw: i64, bh: i64) -> bool {
-    x < add(bx, bw) && add(x, PX) > bx && y < add(by, bh) && add(y, PX) > by
-}
-
-/// The element at the pixel whose top left is `(x, y)` on the page (in 1/64 pixels), as
-/// Chromium hit-tests a point: the last box over any of the pixel in tree order (the deepest),
-/// or an inline element on a line there if it is inside that box.
-pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
-    // The pixel in each box's own frame, turned back by the turned boxes around it.
-    let frames = crate::turned::frames(l, x, y);
-    let mut found: Option<usize> = None;
-    // The tree order of `found`'s element: boxes are laid out, and numbered, a block's children
-    // after those of the blocks after it, so a box later in tree order isn't always a later box.
-    let mut found_rank: usize = 0;
-    // The table of the cell `found` is, if it is one: its later rows are under its cells.
-    let mut cell_table: Option<usize> = None;
-    // Positioned boxes, and the boxes in them, are drawn over the rest.
-    let mut over: Option<usize> = None;
-    let mut lifted: Vec<bool> = Vec::new();
-    lifted.push(false);
-    // The `z-index` of the outermost box with one that each box is in: the higher is drawn over.
-    let mut layer: Vec<i64> = Vec::new();
-    layer.push(0);
-    let mut top: i64 = i64::MIN;
-    // Positioned boxes are drawn, and hit, as Chromium stacks them: by `z-index`, then by the
-    // tree order of the outermost positioned box each is in (its layer), which is not always
-    // the order of the boxes (an absolutely positioned box is laid out after its block).
-    let rank = tree_rank(d);
-    let rank_of = |i: usize| match get(l.boxes.as_slice(), i) {
-        Some(b) => rank.get(b.node).copied().unwrap_or(0),
-        None => 0,
-    };
-    let mut layer_root: Vec<usize> = Vec::new();
-    layer_root.push(0);
-    let mut top_rank: usize = 0;
-    let mut i: usize = 1;
-    while i < l.boxes.len() {
-        let up = match get(l.boxes.as_slice(), i) {
-            Some(b) => {
-                (b.parent < lifted.len() && lifted[b.parent])
-                    || crate::paint::positioned(d, b)
-            }
-            None => false,
-        };
-        let z = match get(l.boxes.as_slice(), i) {
-            Some(b) => {
-                let outer = if b.parent < layer.len() { layer[b.parent] } else { 0 };
-                if outer != 0 { outer } else { crate::paint::level_of(d, b) }
-            }
-            None => 0,
-        };
-        let own_root = match get(l.boxes.as_slice(), i) {
-            Some(b) if b.parent < lifted.len() && lifted[b.parent] && b.parent < layer_root.len() => layer_root[b.parent],
-            _ => i,
-        };
-        lifted.push(up);
-        layer.push(z);
-        layer_root.push(own_root);
-        if let Some(b) = get(l.boxes.as_slice(), i) {
-            let (hx, hy) = crate::turned::at_box(l, &frames, i);
-            let inside = |bx: i64, by: i64, bw: i64, bh: i64| overlaps(hx, hy, bx, by, bw, bh);
-            // A cell takes half the border spacing around it; a list item, its marker.
-            let (mut bx, mut by, mut bw, mut bh) = (b.x, b.y, b.w, b.h);
-            if b.kind == crate::Kind::Cell {
-                // (None in a table whose borders collapse.)
-                let (across, down) = match get(l.boxes.as_slice(), b.parent) {
-                    Some(row) => (crate::table::spacing(d, l.boxes.as_slice(), row.parent), crate::table::spacing_down(d, l.boxes.as_slice(), row.parent)),
-                    None => (0, 0),
-                };
-                let (across, down) = (across.max(0) / 2, down.max(0) / 2);
-                bx = sub(bx, across);
-                by = sub(by, down);
-                bw = add(bw, add(across, across));
-                bh = add(bh, add(down, down));
-            }
-            if let Some(m) = &b.marker {
-                // The marker, drawn to the left of the content on the first line.
-                let v = visual_of(d, b.node);
-                let f = face_of(d, b.node);
-                let (a, ds, _) = metrics(d.fonts, f, v.font_size);
-                let mut adv = Advances::new();
-                let w = width(d.fonts, &mut adv, f, v.font_size, m.as_slice());
-                let base = match b.first_baseline {
-                    Some(y) => add(b.y, y),
-                    None => add(add(b.y, b.content_top()), a),
-                };
-                let right = add(b.x, b.content_left());
-                // In a right-to-left item, mirrored about the content's right edge.
-                let rtl = crate::style_of(d, b.node).rtl;
-                let edge = add(right, b.content_width());
-                let (left, w) = match symbol_box(m.as_slice(), a) {
-                    Some((before, size)) => if rtl { (sub(add(edge, before), size), size) } else { (sub(right, before), size) },
-                    None => if rtl { (edge, w) } else { (sub(right, w), w) },
-                };
-                if inside(left, sub(base, a), w, add(a, ds)) {
-                    let nr = rank.get(b.node).copied().unwrap_or(0);
-                    if found.is_none() || nr >= found_rank {
-                        found = Some(b.node);
-                        found_rank = nr;
-                    }
-                }
-            }
-            let v = visual_of(d, b.node);
-            // Chromium hits a box with `opacity: 0`, but not a hidden one.
-            let gone = b.kind != crate::Kind::Anonymous && !v.flow.visible;
-            // Not where an `overflow` around it clips it away.
-            let clipped = crate::turned::clipped(d, l, &frames, i);
-            let row_under = (b.kind == crate::Kind::Row && cell_table == Some(b.parent)) || in_slot(l.boxes.as_slice(), i);
-            let rounded_out = crate::paint::outside_own_corners(d, b, hx, hy);
-            if inside(bx, by, bw, bh) && !gone && !clipped && !row_under && !rounded_out {
-                let r = rank_of(own_root);
-                if up {
-                    if z > top || (z == top && r >= top_rank) {
-                        over = Some(b.node);
-                        top = z;
-                        top_rank = r;
-                    }
-                } else {
-                    let nr = rank.get(b.node).copied().unwrap_or(0);
-                    if found.is_none() || nr >= found_rank {
-                        found = Some(b.node);
-                        found_rank = nr;
-                        cell_table = if b.kind == crate::Kind::Cell {
-                            get(l.boxes.as_slice(), b.parent).map(|row| row.parent)
-                        } else {
-                            None
-                        };
-                    }
-                }
-                // Over an `<svg>`, the shape there.
-                if b.kind == crate::Kind::Image && crate::replaced::is_svg(d, b.node) {
-                    let area = (add(b.x, b.content_left()), add(b.y, b.content_top()), b.content_width(), sub(b.h, b.vertical_extra()).max(0));
-                    if let Some(shape) = crate::svg_paint::hit(d, b.node, area, hx, hy) {
-                        if up {
-                            if z == top && r == top_rank {
-                                over = Some(shape);
-                            }
-                        } else if found == Some(b.node) {
-                            found = Some(shape);
-                            found_rank = rank.get(shape).copied().unwrap_or(found_rank);
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    // Inline elements drawn apart from their lines are among the positioned boxes.
-    for s in l.spans.as_slice() {
-        let (hx, hy) = crate::turned::at_box(l, &frames, s.owner);
-        if l.lifted.len() == 0 || !overlaps(hx, hy, s.x, s.y, s.w, s.h) {
-            continue;
-        }
-        let Some(n) = crate::lifted::around(d, l, s.node) else {
-            continue
-        };
-        // What is in it is over it.
-        let under = match over {
-            Some(o) => contains(d, s.node, o),
-            None => false,
-        };
-        let (z, r) = (crate::lifted::level(d, n), rank.get(n).copied().unwrap_or(0));
-        if !under && visual_of(d, s.node).flow.visible && (z > top || (z == top && r >= top_rank)) {
-            over = Some(s.node);
-            top = z;
-            top_rank = r;
-        }
-    }
-    if over.is_some() {
-        found = over;
-    }
-    let mut span: Option<usize> = None;
-    for s in crate::hit_parts::parts(d, l).as_slice() {
-        let (hx, hy) = crate::turned::at_box(l, &frames, s.owner);
-        if overlaps(hx, hy, s.x, s.y, s.w, s.h) {
-            // The last one, or what is in it, as lines are drawn over those before them.
-            match span {
-                Some(t) if contains(d, s.node, t) => {}
-                _ => span = Some(s.node),
-            }
-        }
-    }
-    match (found, span) {
-        (Some(f), Some(s)) => if contains(d, f, s) { Some(s) } else { Some(f) },
-        (None, Some(s)) => Some(s),
-        (f, None) => f,
-    }
 }

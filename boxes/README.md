@@ -274,8 +274,13 @@ control with the keyboard.
 - A box that starts a formatting context (the root, floats, inline-blocks, cells, `overflow`
   other than `visible` or `clip` (CSS Overflow 3 §3.1: `clip` makes no scroll container),
   `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
-  children's margins inside it. The body's `overflow` goes to the viewport when the root's is
-  `visible`, so then the body is not one.
+  children's margins inside it. The root's `overflow` goes to the viewport, or the body's when
+  the root's is `visible`, so then the body is not one.
+- How far a page scrolls (`reach.rt`, CSS Overflow 3 §2.2): to the end of every box, as its
+  transforms place it and as the clips between it and its containing blocks cut it; what a clip
+  cuts away, or is above or left of the page, adds nothing. A box that scrolls holds what is
+  in it. `Layout::locked` is a page whose `overflow` is `hidden` or `clip`: its reader can't
+  scroll it. `tests/run_scroll_tests.py` compares both with Chromium.
 - `scrollbar-gutter: stable` on the root narrows the page by a scrollbar's width, as Chromium
   keeps room for one whether or not the page scrolls: 15 px, 10 if it is `thin`, or what
   `::-webkit-scrollbar` rules say (`scrollbar-gutter-root.html`, `scrollbar-gutter-webkit.html`),
@@ -461,11 +466,13 @@ control with the keyboard.
   through a line of text); flex and grid items are drawn whole too, one after another, and one
   with a `z-index` as if positioned (CSS Flexbox 1 §5.4, `flex-paint-order.html`); positioned
   boxes after the flow, sorted by `z-index` (stable, tree order for
-  ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
+  ties; one with a negative `z-index` between its context's background and what is in it,
+  `negative-z.html`), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
   partial opacity keeps its positioned descendants to itself, drawn after it; one with
   `z-index: auto` makes none, so the positioned boxes in it are sorted among those of the
   context around it (CSS 2.1 §9.9.1); `overflow` other than `visible` clips its
-  content to the padding box, except absolute boxes whose containing block is outside it;
+  content to the padding box, except absolute boxes whose containing block is outside it: a box
+  is cut by the clips of its containing blocks, and of nothing in between (`clip.rt`);
   `visibility: hidden` (inherited, overridable) and `opacity: 0` draw nothing. A box with
   partial opacity is drawn as a positioned one with `z-index: 0` is, after the flow, and with
   everything in it (its positioned boxes too) as one group at that opacity: the canvas is kept
@@ -474,7 +481,9 @@ control with the keyboard.
   the flow in the same order (`lifted.rt`, `inline-stacking.html`: 99.8% of pixels), its text at
   its opacity; with one such element in another, the inner one is drawn with the outer one's
   text, without a level or an opacity of its own, and the boxes in a partly transparent one
-  fade each on its own. Hit testing follows the same order and clips.
+  fade each on its own. Hit testing follows the same order and clips
+  (`hit.rt`), and `pointer-events` (`svg_hit.rt` for shapes: `fill`, `stroke`, `painted`, `all`,
+  their `visible` forms and `bounding-box`); a box it is `none` for is passed through.
 - `object-fit` (fill, contain, cover, none, scale-down) for images, clipped to the content box.
 - Background gradients (`gradient.rt`): a `linear-gradient` over the padding box (rounded
   when the box is), between the background color and the borders. The direction comes from the
@@ -748,21 +757,21 @@ textarea's lines, and Chromium's flat 1 px borders.
 
 ## Hit testing
 
-`control::hit` finds the element under a pixel as `document.elementFromPoint` does: the last box
-painted that overlaps the pixel's square, with table cells taking half the border spacing
-around them and list items their marker; then the deepest inline element there. Positioned
+`hit::hit` finds the element under a pixel as `document.elementFromPoint` does: the last box
+painted that overlaps the pixel's square, a rounded corner's only where it reaches in, with list
+items taking their marker, and a table, not its rows, being hit between its cells; then the deepest inline element there. Positioned
 boxes are over the rest by `z-index`, then by the tree order of the outermost positioned box
 each is in, as Chromium paints them (`positioned-hit-order.html`: an absolutely positioned box
 inside a static block is under a later one). Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,723,307 points agree. The points that
+hand-written pages without images and 40 random documents, and fails if a point differs on the
+pages named `EXACT` in it (`pointer-events.html` and the like): 98.7% of 1,723,307 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
 
 Not done: in grid, column subgrids, baselines shared across a row, `calc()` as a line
-number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, 3D boxes sorted by depth, glyphs stretched by a scaling that differs across and down, a negative
-`z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` boxes following
+number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, 3D boxes sorted by depth, glyphs stretched by a scaling that differs across and down, `fixed` and `sticky` boxes following
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
