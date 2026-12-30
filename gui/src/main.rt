@@ -30,6 +30,7 @@ mod frame_scroll;
 mod framelink;
 mod marks;
 mod select;
+mod stopped;
 mod tabs;
 mod input;
 mod page;
@@ -226,6 +227,9 @@ fn main() -> u8 {
         current: 0,
         loading: None,
         queued: None,
+        lent: false,
+        behind: false,
+        orphan: None,
     };
     loader::load_storage(&mut b.f, storage_file);
     loader::load_cache(&mut b.f, cache_file);
@@ -539,14 +543,15 @@ fn random(n: usize) -> Option<Vec<u8>> {
 #[partial]
 #[unconfined]
 fn timer_wait(b: &Browser) -> Option<u64> {
-    if page::is_loading(b) {
+    if page::is_loading(b) || b.lent {
         // Look for the page every 20 ms; the page shown waits, its scripts too.
         return Some(20);
     }
     let Source::Live(d) = &b.page.source else {
         return None
     };
-    if d.session.how == jsdom::BUSY {
+    if d.session.how == jsdom::BUSY || (d.session.how == jsdom::WAITING && jsdom::queued(&d.session.page)) {
+        // In the middle of something, or with events that came while another page loaded.
         return Some(0);
     }
     if d.session.how == jsdom::WAITING && d.session.due != jsdom::NO_DUE {
@@ -564,15 +569,30 @@ fn tick(b: &mut Browser) {
         Some(0) => {}
         _ => return,
     }
-    run_scripts(b);
+    step_scripts(b);
 }
 
-/// Lets the live page's scripts run what is queued and due, then lays it out again if they
-/// changed it, or goes where they asked.
+/// Lets the scripts hear of what was queued for them. Scripts in the middle of something hear of
+/// it when they are done with that, which `tick` sees to, a step at a time between the user's
+/// events.
 #[partial]
 #[unconfined]
 fn run_scripts(b: &mut Browser) {
-    if page::early_shown(b) {
+    if let Source::Live(d) = &b.page.source {
+        if d.session.how == jsdom::BUSY {
+            return;
+        }
+    }
+    step_scripts(b);
+}
+
+/// Lets the live page's scripts run what is queued and due, for `WINDOW_FUEL`, then lays it out
+/// again if they changed it (once they wait: what they are in the middle of isn't shown), or goes
+/// where they asked.
+#[partial]
+#[unconfined]
+fn step_scripts(b: &mut Browser) {
+    if page::early_shown(b) || (b.lent && b.loading.is_none()) {
         // The loading thread has the fetcher: what the page queued runs once the load is done.
         return;
     }
@@ -580,12 +600,14 @@ fn run_scripts(b: &mut Browser) {
     let mut changed = false;
     let mut moved = false;
     if let Source::Live(d) = &mut b.page.source {
-        loader::pump(d, &mut b.f);
+        loader::pump(d, &mut b.f, loader::WINDOW_FUEL);
         next = loader::navigation(d);
-        changed = d.session.page.changed || jsdom::ended(&d.session);
-        moved = d.session.page.moved || jsdom::ended(&d.session);
-        d.session.page.changed = false;
-        d.session.page.moved = false;
+        if d.session.how != jsdom::BUSY {
+            changed = d.session.page.changed || jsdom::ended(&d.session);
+            moved = d.session.page.moved || jsdom::ended(&d.session);
+            d.session.page.changed = false;
+            d.session.page.moved = false;
+        }
     }
     match next {
         Next::Go(url, form) => {

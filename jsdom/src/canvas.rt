@@ -5,10 +5,14 @@
 //! antialiased rasterizer, by the nonzero rule, and blends them in, source over.
 
 use font::Outline;
+use std::sync::Arc;
 
 /// The most pixels a surface has, and the most surfaces a page has.
 pub const MAX_PIXELS: usize = 1 << 22;
 pub const MAX_SURFACES: usize = 64;
+/// The most pixels all of a page's surfaces have together: 256 MB of them. (`resize` sums what
+/// they hold each time, so there's no counter to fall out of step.)
+pub const MAX_HELD: usize = 1 << 26;
 /// The most numbers one call reads.
 const MAX_NUMBERS: usize = 1 << 20;
 
@@ -17,7 +21,8 @@ pub struct Surface {
     pub node: usize,
     pub width: usize,
     pub height: usize,
-    pub rgba: Vec<u8>,
+    /// Shared with what the window draws of it until something is drawn on it again.
+    pub rgba: Arc<Vec<u8>>,
     /// Whether something from another origin was drawn on it (its origin-clean flag, unset):
     /// then the scripts can't read its pixels, and it stays so.
     pub tainted: bool,
@@ -79,14 +84,25 @@ fn find(p: &crate::Page, node: usize) -> Option<usize> {
     None
 }
 
+/// The pixels of the page's surfaces together, but for canvas `node`'s.
+fn held(p: &crate::Page, node: usize) -> usize {
+    let mut sum: usize = 0;
+    for s in p.canvases.as_slice() {
+        if s.node != node {
+            sum = sum.saturating_add(s.width.saturating_mul(s.height));
+        }
+    }
+    sum
+}
+
 /// The surface of canvas `node`, made `width × height` and clear (a new one if it has none).
-/// False if that is too large, or the page has too many.
+/// False if that is too large, or the page has too many or would hold more than `MAX_HELD`.
 fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
     requires { length p.old.canvases ≤ types.canvas-MAX_SURFACES }
     ensures { length p.new.canvases ≤ types.canvas-MAX_SURFACES }
     ensures { result ≡ true → width * height ≤ types.canvas-MAX_PIXELS }
 {
-    if width.saturating_mul(height) > MAX_PIXELS {
+    if width.saturating_mul(height) > MAX_PIXELS || held(p, node).saturating_add(width.saturating_mul(height)) > MAX_HELD {
         return false;
     }
     let rgba: Vec<u8> = Vec::zeroed(width * height * 4);
@@ -94,7 +110,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
         Some(i) => {
             if i < p.canvases.len() {
                 let tainted = p.canvases[i].tainted;
-                p.canvases[i] = Surface { node, width, height, rgba, tainted, clip: Vec::new(), op: 0, shadow: Vec::new(), even_odd: false };
+                p.canvases[i] = Surface { node, width, height, rgba: Arc::new(rgba), tainted, clip: Vec::new(), op: 0, shadow: Vec::new(), even_odd: false };
             }
             true
         }
@@ -102,7 +118,7 @@ fn resize(p: &mut crate::Page, node: usize, width: usize, height: usize) -> bool
             if p.canvases.len() >= MAX_SURFACES {
                 return false;
             }
-            p.canvases.push(Surface { node, width, height, rgba, tainted: false, clip: Vec::new(), op: 0, shadow: Vec::new(), even_odd: false });
+            p.canvases.push(Surface { node, width, height, rgba: Arc::new(rgba), tainted: false, clip: Vec::new(), op: 0, shadow: Vec::new(), even_odd: false });
             true
         }
     }
@@ -187,6 +203,7 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
     let top = -(bm.top as i64);
     let left = bm.left as i64;
     let op = s.op;
+    let px: &mut Vec<u8> = Arc::make_mut(&mut s.rgba);
     // The pixels to visit: those the shape covers, or, for an operator that changes the rest,
     // the whole surface (where the shape doesn't cover, its source is transparent).
     let all = !clear && crate::composite::unbounded(op);
@@ -211,7 +228,7 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
                 }
             }
             crate::shadow::blur(sh, &mut m);
-            crate::shadow::draw(s.rgba.as_mut_slice(), s.width, s.clip.as_slice(), op, sh, &m);
+            crate::shadow::draw(px.as_mut_slice(), s.width, s.clip.as_slice(), op, sh, &m);
         }
     }
     for ry in 0..rows {
@@ -233,7 +250,7 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
             }
             let k = (y as usize).saturating_mul(s.width).saturating_add(x as usize);
             let d = k.saturating_mul(4);
-            if d.saturating_add(3) >= s.rgba.len() {
+            if d.saturating_add(3) >= px.len() {
                 continue;
             }
             // The clip's coverage there.
@@ -244,11 +261,11 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
             if clear {
                 let c = (cov as u64) * within.min(255) / 255;
                 let keep = 255 - c.min(255);
-                s.rgba[d + 3] = ((s.rgba[d + 3] as u64) * keep / 255).min(255) as u8;
-                if s.rgba[d + 3] == 0 {
-                    s.rgba[d] = 0;
-                    s.rgba[d + 1] = 0;
-                    s.rgba[d + 2] = 0;
+                px[d + 3] = ((px[d + 3] as u64) * keep / 255).min(255) as u8;
+                if px[d + 3] == 0 {
+                    px[d] = 0;
+                    px[d + 1] = 0;
+                    px[d + 2] = 0;
                 }
                 continue;
             }
@@ -257,7 +274,7 @@ fn fill(p: &mut crate::Page, i: usize, v: &[i64], clear: bool, paint: u64)
                 continue;
             }
             let sa = ((cov as u64) * (ca as u64) + 127) / 255;
-            crate::composite::composite(s.rgba.as_mut_slice(), d, cr, cg, cb, sa, within, op);
+            crate::composite::composite(px.as_mut_slice(), d, cr, cg, cb, sa, within, op);
         }
     }
     if from_tainted {
@@ -422,17 +439,18 @@ fn put(p: &mut crate::Page, i: usize, v: &[i64])
     let (x0, y0) = (at(v, 0), at(v, 1));
     let w = at(v, 2).max(0).min(65536);
     let h = at(v, 3).max(0).min(65536);
+    let px: &mut Vec<u8> = Arc::make_mut(&mut s.rgba);
     let mut k: usize = 4;
     for y in 0..h {
         for x in 0..w {
             let (sx, sy) = (x0.saturating_add(x), y0.saturating_add(y));
             if sx >= 0 && sy >= 0 && sx < int(s.width) && sy < int(s.height) {
                 let d = ((sy as usize).saturating_mul(s.width).saturating_add(sx as usize)).saturating_mul(4);
-                if d.saturating_add(3) < s.rgba.len() {
-                    s.rgba[d] = byte(at(v, k));
-                    s.rgba[d + 1] = byte(at(v, k.saturating_add(1)));
-                    s.rgba[d + 2] = byte(at(v, k.saturating_add(2)));
-                    s.rgba[d + 3] = byte(at(v, k.saturating_add(3)));
+                if d.saturating_add(3) < px.len() {
+                    px[d] = byte(at(v, k));
+                    px[d + 1] = byte(at(v, k.saturating_add(1)));
+                    px[d + 2] = byte(at(v, k.saturating_add(2)));
+                    px[d + 3] = byte(at(v, k.saturating_add(3)));
                 }
             }
             k = k.saturating_add(4);

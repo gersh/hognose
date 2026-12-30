@@ -64,13 +64,13 @@ ARRIVED = b"<!DOCTYPE html><title>arrived</title><body style='margin:0; height:3
 
 # ---- The network: none but the loopback ----
 
-def alone():
-    """Runs this program again in a network namespace of its own, unless it is in one already;
+def alone(program=__file__):
+    """Runs `program` again in a network namespace of its own, unless it is in one already;
     then brings the loopback up and checks that there is no way out."""
     if os.environ.get('TOP100_ACTIONS_ALONE') != '1':
         env = dict(os.environ, TOP100_ACTIONS_ALONE='1')
         how = ['unshare', '-n'] if os.geteuid() == 0 else ['unshare', '-r', '-n']
-        os.execvpe('unshare', how + [sys.executable, os.path.abspath(__file__)] + sys.argv[1:], env)
+        os.execvpe('unshare', how + [sys.executable, os.path.abspath(program)] + sys.argv[1:], env)
     import fcntl
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 1
@@ -132,6 +132,8 @@ class Certificates:
 class Web:
     """Every host there is, for one gui: a proxy that opens each tunnel to itself. It serves the
     site's page and images; once `acting`, it keeps the requests that are not for images."""
+    HEADERS = "Content-Security-Policy: script-src 'none'\r\n"
+
     def __init__(self, domain, html, images, certificates):
         self.home, self.html, self.certificates = f'https://{domain}/', html.encode(), certificates
         self.images = {os.path.basename(src): data for src, data in images}
@@ -185,7 +187,7 @@ class Web:
                     length = int(v)
             body = f.read(length).decode('latin-1')
             status, kind, out = self.answer(line[0], origin + line[1], body)
-            c.sendall(f"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Security-Policy: script-src 'none'\r\n"
+            c.sendall(f"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{self.HEADERS}"
                       f'Content-Length: {len(out)}\r\n\r\n'.encode() + out)
             self.busy -= 1
 
@@ -225,7 +227,7 @@ class Screen(rfb.Client):
 
 
 class Window:
-    """A gui at a page, and its screen."""
+    """A gui at a page (or at none, with no `url`), and its screen."""
     def __init__(self, gui, web, url, roots):
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
@@ -235,7 +237,7 @@ class Window:
         env.update(http_proxy=proxy, https_proxy=proxy, HOGNOSE_EXTRA_ROOTS=roots)
         self.web = web
         self.err = tempfile.TemporaryFile()
-        self.p = subprocess.Popen([gui, '--listen', f'127.0.0.1:{port}', '--size', f'{W}x{H + BAR}', url],
+        self.p = subprocess.Popen([gui, '--listen', f'127.0.0.1:{port}', '--size', f'{W}x{H + BAR}'] + ([url] if url else []),
                                   cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=self.err)
         self.sock = None
         try:

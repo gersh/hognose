@@ -67,7 +67,7 @@ and so does each WASI call.
   QuickJS-ng's own.
   `RegExp/property-escapes` (442 generated tests) is left out of the slice: each takes about 17
   seconds on `jsrun`.
-- **Speed**: `jsrun/bench/run.py`. With `-c opt`, against a native build of the same QuickJS-ng:
+- **Speed**: `jsrun/bench/run.py` (`--baseline` compares with `tests/bench_baseline.json`). With `-c opt`, against a native build of the same QuickJS-ng:
 
   | script | Wasm instructions | jsrun | native | |
   |---|---|---|---|---|

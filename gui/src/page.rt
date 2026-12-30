@@ -145,8 +145,16 @@ pub struct Browser {
     pub current: usize,
     /// The page being loaded, by another thread.
     pub loading: Option<Loading>,
-    /// Where to go once the page being loaded has come back, stopped.
+    /// Where to go once the loader is free: the page being loaded has come back, stopped, or
+    /// another tab's has.
     pub queued: Option<Going>,
+    /// Whether a loading thread has the fetcher: this tab's, another's, or `orphan`'s.
+    pub lent: bool,
+    /// Whether the page shown was laid out while the fetcher was away, so that parts of it may
+    /// still have to be fetched.
+    pub behind: bool,
+    /// The load of a tab that was closed, until it gives the fetcher back.
+    pub orphan: Option<Loading>,
 }
 
 /// A navigation: where, with what form, from where, whether it is a new step in the history,
@@ -160,10 +168,11 @@ pub struct Going {
     pub view: bool,
 }
 
-/// What the loading thread sends back: the fetcher, and the page or why there is none.
+/// What the loading thread sends back: the fetcher (until `reclaim` takes it), and the page or
+/// why there is none.
 #[derive(Drop)]
 pub struct Loaded {
-    pub f: Fetcher,
+    pub f: Option<Fetcher>,
     pub page: Opened,
 }
 
@@ -189,6 +198,8 @@ pub struct Loading {
     pub worker: Option<JoinHandle<()>>,
     /// Whether the user stopped it: what comes back is dropped.
     pub stopped: bool,
+    /// Tells the loading thread to run the page's scripts no further.
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
     pub started: Option<std::time::Instant>,
 }
 
@@ -313,19 +324,114 @@ pub fn go_view(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Orig
         let html = crate::marks::page(b.bookmarks.as_slice());
         let p = still(html.as_slice(), Some(url.clone()));
         if let Some(l) = &mut b.loading {
-            l.stopped = true;
+            drop_load(l);
         }
+        b.queued = None;
         show(b, url, form, push, view, Ok(p));
         return;
     }
     let going = Going { url, form, origin: origin.clone(), push, view };
     if let Some(l) = &mut b.loading {
         // One load at a time: this one goes once the one under way comes back, which is dropped.
-        l.stopped = true;
+        drop_load(l);
         b.queued = Some(going);
         return;
     }
-    start(b, going);
+    begin(b, going);
+}
+
+/// Has what load `l` brings dropped, and its page's scripts run no further.
+#[partial]
+#[unconfined]
+fn drop_load(l: &mut Loading) {
+    l.stopped = true;
+    l.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Starts loading, or if another tab's load has the fetcher, has it start once that is done.
+#[partial]
+#[unconfined]
+fn begin(b: &mut Browser, going: Going) {
+    if !b.lent {
+        start(b, going);
+        return;
+    }
+    show_going(&mut b.bar, &going);
+    b.queued = Some(going);
+}
+
+/// The bar while the page of `going` loads.
+#[partial]
+#[unconfined]
+fn show_going(bar: &mut Bar, going: &Going) {
+    bar.address = address_of(&going.url, going.view);
+    bar.editing = false;
+    bar.selected = false;
+    bar.loading = true;
+}
+
+/// Closes the tab that `l` loads for: its thread is told to stop, and keeps the fetcher until it
+/// has.
+#[partial]
+#[unconfined]
+pub fn abandon(b: &mut Browser, mut l: Loading) {
+    drop_load(&mut l);
+    let done = {
+        let g = l.slot.lock();
+        match &*g {
+            Some(x) => x.f.is_none(),
+            None => false,
+        }
+    };
+    if !done {
+        b.orphan = Some(l);
+    }
+}
+
+/// The fetcher, if load `l` is done with it.
+#[partial]
+#[unconfined]
+fn returned(l: &Loading) -> Option<Fetcher> {
+    let mut g = l.slot.lock();
+    match &mut *g {
+        Some(x) => x.f.take(),
+        None => None,
+    }
+}
+
+/// Takes the fetcher back from the load that has it, whichever tab's it is, if that is done.
+#[partial]
+#[unconfined]
+fn reclaim(b: &mut Browser) {
+    if !b.lent {
+        return;
+    }
+    let mut got: Option<Fetcher> = None;
+    if let Some(l) = &b.loading {
+        got = returned(l);
+    }
+    if got.is_none() {
+        if let Some(l) = &b.orphan {
+            got = returned(l);
+        }
+        if got.is_some() {
+            b.orphan = None;
+        }
+    }
+    if got.is_none() {
+        for t in b.tabs.as_slice() {
+            if let Some(l) = &t.loading {
+                if got.is_none() {
+                    got = returned(l);
+                }
+            }
+        }
+    }
+    if let Some(f) = got {
+        b.f = f;
+        b.f.cancel = None;
+        b.lent = false;
+    }
 }
 
 /// Starts loading in another thread, which takes the fetcher; `poll` takes it back.
@@ -334,6 +440,9 @@ pub fn go_view(b: &mut Browser, url: Url, form: Option<Form>, origin: &net::Orig
 fn start(b: &mut Browser, going: Going) {
     b.f.screen = Some(css::media::Screen { width: boxes::zoom::unscale(b.width.min(4096) as i64, b.zoom).max(1), height: boxes::zoom::unscale(view_height(b), b.zoom).max(1) });
     let mut f = core::mem::replace(&mut b.f, stand_in());
+    b.lent = true;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    f.cancel = Some(cancel.clone());
     let engine = b.engine.clone();
     let slot: Arc<Mutex<Option<Loaded>>> = Arc::new(Mutex::new(None));
     let theirs = slot.clone();
@@ -347,19 +456,16 @@ fn start(b: &mut Browser, going: Going) {
     let worker = std::thread::spawn(move || {
         let page = open(&mut f, &engine, &url, form.as_ref(), &origin, view, &downloads, &ahead);
         let mut g = theirs.lock();
-        *g = Some(Loaded { f, page });
+        *g = Some(Loaded { f: Some(f), page });
     });
-    b.bar.address = address_of(&going.url, going.view);
-    b.bar.editing = false;
-    b.bar.selected = false;
-    b.bar.loading = true;
-    b.loading = Some(Loading { going, slot, early, shown_early: false, worker: Some(worker), stopped: false, started: std::time::Instant::try_now().ok() });
+    show_going(&mut b.bar, &going);
+    b.loading = Some(Loading { going, slot, early, shown_early: false, worker: Some(worker), stopped: false, cancel, started: std::time::Instant::try_now().ok() });
 }
 
-/// Whether a page is loading.
+/// Whether a page is loading, or waits to.
 #[total]
 pub fn is_loading(b: &Browser) -> bool {
-    b.loading.is_some()
+    b.loading.is_some() || b.queued.is_some()
 }
 
 /// Whether the page shown was sent ahead of its pictures, which are still coming: until they
@@ -378,7 +484,7 @@ pub fn early_shown(b: &Browser) -> bool {
 #[unconfined]
 pub fn stop(b: &mut Browser) {
     if let Some(l) = &mut b.loading {
-        l.stopped = true;
+        drop_load(l);
     }
     b.queued = None;
     b.bar.loading = false;
@@ -393,6 +499,20 @@ pub fn stop(b: &mut Browser) {
 #[partial]
 #[unconfined]
 pub fn poll(b: &mut Browser) -> bool {
+    reclaim(b);
+    if b.loading.is_none() && !b.lent {
+        // The loader is free: this tab's load that waited for it goes, or what the page shown
+        // lacked is fetched.
+        if let Some(g) = b.queued.take() {
+            start(b, g);
+            return true;
+        }
+        if b.behind {
+            arrange(b);
+            clamp(b);
+            return true;
+        }
+    }
     // The page sent ahead of its pictures: shown now, unless the load was stopped.
     // A page sent ahead again (the scripted page after the page as parsed) takes its place.
     let ahead = match &b.loading {
@@ -423,7 +543,12 @@ pub fn poll(b: &mut Browser) -> bool {
     let done = match &b.loading {
         Some(l) => {
             let mut g = l.slot.lock();
-            g.take()
+            // Done, and `reclaim` has its fetcher.
+            let ready = match &*g {
+                Some(x) => x.f.is_none(),
+                None => false,
+            };
+            if ready { g.take() } else { None }
         }
         None => return false,
     };
@@ -436,14 +561,14 @@ pub fn poll(b: &mut Browser) -> bool {
     if let Some(w) = l.worker.take() {
         w.join();
     }
-    b.f = loaded.f;
     b.bar.loading = false;
     if let Some(next) = b.queued.take() {
-        start(b, next);
+        begin(b, next);
         return true;
     }
     if l.stopped {
-        // Stopped: the page shown stays, and so does the frame.
+        // Stopped: the page shown stays, and so does the frame; what it lacks stays unfetched.
+        b.behind = false;
         return false;
     }
     match loaded.page {
@@ -781,7 +906,8 @@ const NOSCRIPT: &[u8] = b"noscript { display: none }";
 #[unconfined]
 pub fn arrange(b: &mut Browser) {
     loader::policy::restore(&mut b.f, &b.page.own);
-    let early = early_shown(b);
+    let early = early_shown(b) || b.lent;
+    b.behind = early;
     // A live page's scripts may have added or changed style sheets.
     if let (Source::Live(d), false) = (&mut b.page.source, early) {
         if loader::refresh_sheets(d, &mut b.f) {
@@ -823,7 +949,11 @@ fn controls_of(p: &Page) -> Vec<Control> {
             for c in d.session.page.controls.as_slice() {
                 v.push(Control { node: c.node, value: c.value.clone(), checked: c.checked });
             }
-            // Typed before the scripts ran, and not yet reported by them.
+            // Typed before the scripts ran, and not yet reported by them (or after they were
+            // stopped, when they report nothing).
+            if jsdom::ended(&d.session) {
+                v.retain(|c: &Control| !p.typed.iter().any(|t| t.node == c.node));
+            }
             for t in p.typed.as_slice() {
                 if !v.iter().any(|c| c.node == t.node) {
                     v.push(t.clone());
@@ -913,8 +1043,9 @@ fn arrange_once(b: &mut Browser) {
     let vh = boxes::zoom::unscale(view_height(b), zoom).max(1);
     let screen = Some(css::media::Screen { width: w, height: vh });
     // A live page's scripts may have added images: fetch the new ones (not while the page's own
-    // pictures are still coming). (A window of another size may show others of a `srcset`.)
-    let early = early_shown(b);
+    // pictures are still coming, or another tab's load has the fetcher). (A window of another
+    // size may show others of a `srcset`.)
+    let early = early_shown(b) || b.lent;
     if let (Source::Live(d), false) = (&b.page.source, early) {
         if let Some(u) = &b.page.url {
             let base = loader::base_url(jsdom::view(&d.session.page), u);
@@ -1092,6 +1223,7 @@ pub fn draw(b: &mut Browser) -> Vec<u32> {
     let mut field = crate::find::field(b);
     field.extend(crate::marks::star(b));
     field.extend(crate::find::zoom_label(b));
+    field.extend(crate::stopped::notice(b));
     paint(field.as_slice(), &mut c, match &b.page.fonts { Some(x) => x.as_slice(), None => b.fonts.as_slice() }, &mut b.caches, &[], 0);
     if let Some(l) = &b.loading {
         // While a page loads, a blue strip runs along the bar's lower edge.

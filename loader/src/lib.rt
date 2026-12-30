@@ -376,7 +376,7 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
         if cache.contains(url.as_slice()) {
             continue;
         }
-        let mut picture = layout::Picture { width: 0, height: 0, rgba: Vec::new(), sized: true, loose: false };
+        let mut picture = layout::Picture { width: 0, height: 0, rgba: std::sync::Arc::new(Vec::new()), sized: true, loose: false };
         let allowed = match web::url::parse(url.as_slice(), None) {
             Some(u) => policy::permitted(f, csp::IMG, &u, base),
             None => false,
@@ -386,16 +386,16 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
         } else if let Some(data) = boxes::data_url::bytes(url.as_slice()) {
             // A data: URL holds its image.
             if let Ok(im) = image::decode(data.as_slice()) {
-                picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true, loose: false };
+                picture = layout::Picture { width: im.width, height: im.height, rgba: std::sync::Arc::new(im.rgba), sized: true, loose: false };
             } else if let Some(s) = boxes::svg_file::decode(data.as_slice()) {
-                picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized, loose: s.loose };
+                picture = layout::Picture { width: s.width, height: s.height, rgba: std::sync::Arc::new(s.rgba), sized: s.sized, loose: s.loose };
             }
         } else if let Some(k) = bodies.iter().position(|(key, _)| key == url) {
             if let Some((_, Some(body))) = bodies.get(k) {
                 if let Ok(im) = image::decode(body.as_slice()) {
-                    picture = layout::Picture { width: im.width, height: im.height, rgba: im.rgba, sized: true, loose: false };
+                    picture = layout::Picture { width: im.width, height: im.height, rgba: std::sync::Arc::new(im.rgba), sized: true, loose: false };
                 } else if let Some(s) = boxes::svg_file::decode(body.as_slice()) {
-                    picture = layout::Picture { width: s.width, height: s.height, rgba: s.rgba, sized: s.sized, loose: s.loose };
+                    picture = layout::Picture { width: s.width, height: s.height, rgba: std::sync::Arc::new(s.rgba), sized: s.sized, loose: s.loose };
                 }
             }
         }
@@ -425,6 +425,12 @@ pub const SCRIPT_FUEL: u64 = 10_000_000_000;
 /// How many they may take for each thing that happens later (a click, a timer, a response):
 /// about six seconds. A script still busy after that goes on at the next.
 pub const SLICE_FUEL: u64 = 1_000_000_000;
+/// The fuel a window gives one step of its page's scripts, about a quarter of a second: between
+/// steps it answers the user.
+pub const WINDOW_FUEL: u64 = 50_000_000;
+/// The fuel scripts may take without once waiting, after the load (which has `SCRIPT_FUEL`):
+/// about 15 seconds. Then they are stopped (`jsdom::halt`).
+pub const RUNAWAY_FUEL: u64 = 3_000_000_000;
 
 /// The most rounds of requests and responses after one thing happens.
 pub const MAX_ROUNDS: usize = 16;
@@ -629,11 +635,13 @@ pub struct Fetcher {
     pub font_sets: u64,
     /// The viewport pages' images are chosen for (`srcset`); with none, their `src`.
     pub screen: Option<css::media::Screen>,
+    /// Set by whoever no longer wants the page being loaded: its scripts run no further.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// A fetcher with no cookies or storage kept from before, and no files.
 pub fn new_fetcher(jar: cookie::Jar, cookie_file: Option<Vec<u8>>) -> Fetcher {
-    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none(), snapshot: Vec::new(), cache_file: None, fonts: None, font_sets: 0, screen: None }
+    Fetcher { pool: net::new_pool(), jar, cookie_file, store: storage::new_store(), storage_file: None, page: None, csp_header: Vec::new(), policy: csp::none(), snapshot: Vec::new(), cache_file: None, fonts: None, font_sets: 0, screen: None, cancel: None }
 }
 
 /// Reads the storage file into the fetcher's store, if there is one (a missing file is an
@@ -722,16 +730,47 @@ pub fn save_cache(f: &Fetcher) -> bool {
 }
 
 /// Runs the live page's scripts up to `t` ms, with the jar moved into the page meanwhile, so
-/// that `document.cookie` sees it.
+/// that `document.cookie` sees it. Scripts that take `doc.most` fuel without once waiting are
+/// stopped. Returns the fuel not spent.
 #[partial]
 #[unconfined]
-pub fn settle(doc: &mut Doc, f: &mut Fetcher, t: u64, fuel: u64) {
+pub fn settle(doc: &mut Doc, f: &mut Fetcher, t: u64, fuel: u64) -> u64 {
     doc.session.page.jar = core::mem::replace(&mut f.jar, cookie::new_jar());
     jsdom::cookie_time(&mut doc.session.page, net::now_seconds());
     lend_storage(&mut doc.session.page, f, &doc.url);
-    jsdom::settle(&mut doc.session, t, fuel);
+    let mut left = fuel;
+    while left > 0 && !cancelled(f) {
+        // In steps, so that a load nobody wants any more ends soon.
+        let step = left.min(WINDOW_FUEL);
+        let unspent = jsdom::settle(&mut doc.session, t, step);
+        let spent = step.saturating_sub(unspent);
+        left = left.saturating_sub(spent);
+        if doc.session.how != jsdom::BUSY {
+            doc.unbroken = 0;
+            break;
+        }
+        doc.unbroken = doc.unbroken.saturating_add(spent);
+        if doc.unbroken >= doc.most {
+            jsdom::halt(&mut doc.session);
+            break;
+        }
+        if spent == 0 {
+            break;
+        }
+    }
     return_storage(&mut doc.session.page, f);
     f.jar = core::mem::replace(&mut doc.session.page.jar, cookie::new_jar());
+    left
+}
+
+/// Whether nobody wants the page being loaded any more (`Fetcher::cancel`).
+#[partial]
+#[unconfined]
+fn cancelled(f: &Fetcher) -> bool {
+    match &f.cancel {
+        Some(c) => c.load(std::sync::atomic::Ordering::Relaxed),
+        None => false,
+    }
 }
 
 /// A page in the pager whose scripts still run: its session, and what laying it out again needs.
@@ -749,6 +788,9 @@ pub struct Doc {
     pub own: policy::Kept,
     pub status: u16,
     pub started: Option<std::time::Instant>,
+    /// The fuel its scripts have taken since they last waited, and the most they may.
+    pub unbroken: u64,
+    pub most: u64,
 }
 
 /// Reads the page's style sheets again, as its scripts have left the document (a `<style>` added
@@ -921,12 +963,14 @@ pub fn image_fetch(page: &Url, u: &Url, r: &jsdom::Request, f: &mut Fetcher) -> 
 
 /// Sends the requests the page's scripts made (by `script_fetch`, which keeps to the same-origin
 /// policy and CORS) and gives them the responses, then lets the scripts run, for `MAX_ROUNDS`
-/// rounds.
+/// rounds and `fuel` in all, or until they are in the middle of something (`BUSY`): requests
+/// left are sent the next time.
 #[partial]
 #[unconfined]
-pub fn serve(doc: &mut Doc, f: &mut Fetcher) {
+pub fn serve(doc: &mut Doc, f: &mut Fetcher, fuel: u64) {
     let mut rounds: usize = 0;
-    while rounds < MAX_ROUNDS {
+    let mut left = fuel;
+    while rounds < MAX_ROUNDS && left > 0 && doc.session.how != jsdom::BUSY {
         rounds += 1;
         let requests = core::mem::take(&mut doc.session.page.requests);
         if requests.len() == 0 {
@@ -973,18 +1017,18 @@ pub fn serve(doc: &mut Doc, f: &mut Fetcher) {
             jsdom::respond(&mut doc.session.page, r.id, answer);
         }
         let t = elapsed(doc);
-        settle(doc, f, t, SLICE_FUEL);
+        left = settle(doc, f, t, left);
     }
 }
 
-/// Runs the page's scripts up to now: the timers due, and the events queued.
+/// Runs the page's scripts up to now, for at most `fuel`: the timers due, and the events queued.
 #[partial]
 #[unconfined]
-pub fn pump(doc: &mut Doc, f: &mut Fetcher) {
+pub fn pump(doc: &mut Doc, f: &mut Fetcher, fuel: u64) {
     policy::restore(f, &doc.own);
     let t = elapsed(doc);
-    settle(doc, f, t, SLICE_FUEL);
-    serve(doc, f);
+    let left = settle(doc, f, t, fuel);
+    serve(doc, f, left);
     // What the scripts print goes nowhere in the pager.
     let _ = jsdom::take_output(&mut doc.session);
 }
@@ -1041,9 +1085,10 @@ pub fn open(fetched: &Fetched, parsed: Parsed, f: &mut Fetcher, engine: &[u8], i
     page.csp = f.policy.clone();
     jsdom::cookie_url(&mut page, &fetched.url, net::now_seconds());
     let session = jsdom::open_from(engine, f.snapshot.as_slice(), page, address.as_slice(), sources, now_ns());
-    let mut doc = Doc { session, root, sheets: Vec::new(), fetched_sheets: sheets, pictures: no_pictures(), url: fetched.url.clone(), own: policy::keep(f), status: fetched.status, started: std::time::Instant::try_now().ok() };
+    let mut doc = Doc { session, root, sheets: Vec::new(), fetched_sheets: sheets, pictures: no_pictures(), url: fetched.url.clone(), own: policy::keep(f), status: fetched.status, started: std::time::Instant::try_now().ok(), unbroken: 0, most: SCRIPT_FUEL };
     settle(&mut doc, f, 0, SCRIPT_FUEL);
-    serve(&mut doc, f);
+    serve(&mut doc, f, SCRIPT_FUEL);
+    doc.most = RUNAWAY_FUEL;
     let _ = jsdom::take_output(&mut doc.session);
     let base = base_url(jsdom::view(&doc.session.page), &fetched.url);
     doc.sheets = sheets_with(jsdom::view(&doc.session.page), root, &base, f, &mut doc.fetched_sheets);

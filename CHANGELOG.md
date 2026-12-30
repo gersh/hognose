@@ -5,6 +5,18 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Runaway scripts are stopped, and the window answers meanwhile.** A page's scripts get a
+  quarter of a second at a time in the window; those that never wait are stopped, with a notice,
+  and the page's links go on working. A new tab opens at once while a page loads (it used to wait
+  for the load to end), a load goes on behind another tab, and Escape or closing the tab ends the
+  load's scripts. A click that comes while the scripts are busy is heard after.
+- **Less memory for pictures.** A decoded image is held once however often the page shows it, and
+  a canvas's pixels aren't copied to be drawn. A page's canvases hold 256 MB at most.
+- **How light the browser is, measured.** `tools/light.py` loads the top sites, pages with scripts
+  and pages made to be heavy, and says which keep within 1 GB of memory, leave the CPU alone,
+  load in 5 s and leave the window answering. The script benches (`jsrun/bench/run.py`,
+  `wasm/bench.py`) keep a baseline in `tests/bench_baseline.json` and print the ratio to it
+  (`--baseline`).
 - **Fixes where features meet.** Multi-column boxes and buttons have their columns' baselines
   and room for the first box's margin; percentages in cloned decorations and in inline boxes in
   columns are of the right width; SVG lengths in font units are zoomed once; an absolutely

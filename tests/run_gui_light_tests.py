@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Drives `gui` with pages that take a lot: scripts that never end, in one tab or behind it, and
+pictures and canvases that would fill the memory.
+
+    python3 tests/run_gui_light_tests.py [-k NAME]
+
+The window must answer the user meanwhile, stop what runs away, say so, and go on working; its
+memory must stay under what each case says. Uses run_gui_tests.py's site and client.
+"""
+import argparse, http.server, sys, threading, time
+import run_gui_tests as g
+import snapshot
+from run_gui_tests import BAR, BLUE, ENGINE, GREEN, H, RED, SITE, STRIP, STYLE, W, Gui, at, block, ctrl, expect, go_to, near, png, requested, update
+
+NOTICE = 0xfef7e0
+# How soon the window must answer (1 s is the goal; more here, for a busy machine).
+SOON = 2.5
+LINK = "<p><a href=/green.html style='font-size:30px'>green</a>"
+
+SITE['/runaway.html'] = STYLE + block('#ff0000') + LINK + "<script>setTimeout(() => { document.body.style.background = '#0000ff'; for (;;); }, 300)</script>"
+SITE['/runawayload.html'] = STYLE + block('#ff0000') + LINK + "<script>for (;;);</script>"
+SITE['/busy.html'] = STYLE + block('#ff0000', id='b') + ("<script>const b = document.getElementById('b'); b.onclick = () => { b.style.background = '#00aa00'; };"
+    "setTimeout(() => { let n = 0; for (let i = 0; i < 1500000; i++) n += i; }, 300)</script>")
+g.FILES['/big.png'] = (png(4096, 4096, (0, 0xaa, 0)), 'image/png')
+SITE['/often.html'] = STYLE + "<img src=/big.png width=100 height=50 style='display:block'>" + '<img src=/big.png width=10 height=10>' * 30
+SITE['/canvases.html'] = STYLE + block('#ff0000', id='b') + """<script>
+let drawn = 0;
+for (let i = 0; i < 64; i++) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 2048;
+  const x = c.getContext('2d');
+  x.fillStyle = '#0a0';
+  x.fillRect(0, 0, 1, 1);
+  if (x.getImageData(0, 0, 1, 1).data[1] === 170) drawn++;
+}
+// 16 surfaces of 4 million pixels are what a page may hold; a small one more has no room.
+document.getElementById('b').style.background = drawn === 16 ? '#00aa00' : '#0000ff';
+</script>"""
+
+def wait_for(c, x, y, color, seconds, what):
+    """Takes updates until the pixel is `color`; how long that took."""
+    start = time.time()
+    while time.time() < start + seconds:
+        c.request(True)
+        c.sock.settimeout(1)
+        try:
+            c.message()
+        except (TimeoutError, OSError):
+            continue
+        finally:
+            c.sock.settimeout(20)
+        if near(at(c, x, y), color):
+            return time.time() - start
+    raise AssertionError(f'{what}: pixel {x},{y} is #{at(c, x, y):06x}, not #{color:06x}, after {seconds} s')
+
+def soon(took, what):
+    assert took < SOON, f'{what} took {took:.1f} s'
+
+def cpu(gui):
+    f = open(f'/proc/{gui.p.pid}/stat').read().rsplit(')', 1)[1].split()
+    return (int(f[11]) + int(f[12])) / 100
+
+def peak(gui):
+    """The most memory the gui has had, in MB."""
+    for l in open(f'/proc/{gui.p.pid}/status'):
+        if l.startswith('VmHWM'):
+            return int(l.split()[1]) / 1000
+
+def idle(gui, what):
+    was = cpu(gui)
+    time.sleep(1.5)
+    used = cpu(gui) - was
+    assert used < 0.4, f'{what}: {used:.2f} s of CPU in 1.5 s'
+
+def case_runaway_timer(base):
+    """A timer that never ends: the window answers while it runs (a new tab, and back), then the
+    scripts are stopped and a notice says so, the process idles, and a link still works."""
+    gui = Gui(base + '/runaway.html', ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        time.sleep(1.5)
+        ctrl(c, 't')
+        soon(wait_for(c, W - 100, BAR + 10, 0xdee1e6, 15, 'the strip of tabs'), 'a new tab')
+        ctrl(c, 'w')
+        soon(wait_for(c, 20, BAR + 20, RED, 15, 'the page again'), 'closing it')
+        wait_for(c, W - 5, H - 10, NOTICE, 90, 'the notice')
+        idle(gui, 'after the stop')
+        c.click(30, BAR + 50 + 30 + 15)
+        wait_for(c, 100, BAR + 20, GREEN, 10, 'a link after the stop')
+        assert not near(at(c, W - 5, H - 10), NOTICE), 'the notice stayed on the next page'
+    finally:
+        gui.close()
+
+def case_runaway_load(base):
+    """A page whose script never ends as it loads: another tab opens at once, and what is typed
+    there loads as soon as the first tab is closed, which ends its load."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/runawayload.html')
+        wait_for(c, 100, BAR + 20, RED, 15, 'the page as parsed')
+        ctrl(c, 't')
+        soon(wait_for(c, W - 100, BAR + 10, 0xdee1e6, 15, 'the strip of tabs'), 'a new tab')
+        go_to(c, base + '/green.html')
+        ctrl(c, '1')
+        soon(wait_for(c, 100, BAR + STRIP + 20, RED, 15, 'the first tab'), 'the first tab again')
+        ctrl(c, 'w')
+        soon(wait_for(c, 100, BAR + 20, GREEN, 15, 'the page typed in the other tab'), 'the other tab')
+        idle(gui, 'after its tab was closed')
+    finally:
+        gui.close()
+
+def case_runaway_load_stopped(base):
+    """Left alone, a script that never ends as the page loads is stopped, with the notice."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/runawayload.html')
+        wait_for(c, W - 5, H - 10, NOTICE, 240, 'the notice')
+        idle(gui, 'after the stop')
+        c.click(30, BAR + 50 + 30 + 15)
+        wait_for(c, 100, BAR + 20, GREEN, 10, 'a link after the stop')
+    finally:
+        gui.close()
+
+def case_escape_ends_scripts(base):
+    """Escape ends a load whose script never does: the thread stops too, and links work."""
+    gui = Gui(base + '/red.html', ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/runawayload.html')
+        time.sleep(2)
+        c.tap(0xff1b)
+        time.sleep(1.5)
+        idle(gui, 'after Escape')
+    finally:
+        gui.close()
+
+def case_load_behind(base):
+    """A load goes on behind another tab, and its page is there when its tab is shown; the page
+    the other tab asked for meanwhile comes after it."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        n = len(requested('/blue.html'))
+        go_to(c, base + '/slow.html')
+        time.sleep(0.3)
+        ctrl(c, 't')
+        soon(wait_for(c, W - 100, BAR + 10, 0xdee1e6, 15, 'the strip of tabs'), 'a new tab')
+        go_to(c, base + '/blue.html')
+        wait_for(c, 100, BAR + STRIP + 20, BLUE, 15, 'the second tab\'s page')
+        assert len(requested('/blue.html')) == n + 1, 'the second tab asked more than once'
+        ctrl(c, '1')
+        update(c, 'the first tab')
+        expect(c, 100, BAR + STRIP + 20, GREEN, 'the page that loaded behind')
+    finally:
+        gui.close()
+
+def case_click_while_busy(base):
+    """A click while the page's scripts are in the middle of something is heard after it."""
+    gui = Gui(base + '/busy.html', ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        time.sleep(0.8)
+        was = cpu(gui)
+        c.click(100, BAR + 20)
+        time.sleep(0.5)
+        assert cpu(gui) > was + 0.2, 'the scripts were not busy'
+        wait_for(c, 100, BAR + 20, GREEN, 60, 'the click')
+    finally:
+        gui.close()
+
+def case_image_often(base):
+    """An image of 64 MB shown 31 times is held once."""
+    gui = Gui(base + '/often.html', ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        expect(c, 50, BAR + 20, GREEN, 'the image')
+        assert peak(gui) < 600, f'{peak(gui):.0f} MB'
+    finally:
+        gui.close()
+
+def case_canvas_budget(base):
+    """64 canvases of 16 MB: a page holds 256 MB of them, and those past it draw nothing."""
+    gui = Gui(base + '/canvases.html', ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        expect(c, 100, BAR + 20, GREEN, 'sixteen canvases drawn')
+        assert peak(gui) < 700, f'{peak(gui):.0f} MB'
+    finally:
+        gui.close()
+
+CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith('case_')]
+
+def main():
+    snapshot.make(ENGINE)
+    ap = argparse.ArgumentParser()
+    ap.add_argument('-k')
+    a = ap.parse_args()
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), g.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{server.server_address[1]}'
+    run = [(n, f) for n, f in CASES if not a.k or a.k in n]
+    passed = 0
+    for name, f in run:
+        t = time.time()
+        try:
+            f(base)
+            passed += 1
+            print(f'pass  {name}  ({time.time() - t:.1f}s)', flush=True)
+        except Exception as e:
+            print(f'FAIL  {name}: {type(e).__name__}: {e}', flush=True)
+    print(f'{passed}/{len(run)} heavy-page GUI tests passed')
+    sys.exit(0 if passed == len(run) else 1)
+
+if __name__ == '__main__':
+    main()

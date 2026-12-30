@@ -67,8 +67,9 @@ the page the last one left.
   in a tab behind this one, which loads when you first show it. With two tabs or more, a strip
   under the bar shows them with their titles: click one to show it, its × to close it, `+` for
   a new one. Each tab has its own history, find, selection and zoom. A tab behind is paused (its
-  scripts' timers wait), and as there is one loader, a load under way finishes before another
-  tab is shown.
+  scripts' timers wait), but its load goes on, and shows when the tab does. There is one
+  fetcher, so one load at a time: meanwhile a page asked for in another tab waits its turn, and
+  so do the scripts of the page shown. Closing a tab, or Escape, ends its load, scripts and all.
 - **Find in page:** Ctrl+F (or Cmd+F) opens a field at the right of the bar. Type, and every
   match in the page's text is lit yellow and the current one orange, with "2 of 5" beside the
   query; Enter (or Ctrl+G) goes to the next, Shift+Enter (or Ctrl+Shift+G) to the one before,
@@ -91,6 +92,13 @@ the page the last one left.
   them, so `preventDefault()` works. Their timers keep running while nobody types: the server
   waits on the socket only until the next timer is due, and an update the viewer asked for is
   sent when the scripts change the page. `fetch` and `XMLHttpRequest` go to the page's origin.
+- **Scripts that run on:** the window gives its page's scripts a quarter of a second at a time
+  (`loader::WINDOW_FUEL`, counted in engine instructions) and answers the user in between; what
+  they are in the middle of isn't drawn until they wait. Scripts that never wait are stopped,
+  after about a minute while the page loads (`SCRIPT_FUEL`) and a quarter of that later
+  (`RUNAWAY_FUEL`): a notice along the lower edge says so, the engine's memory is freed, and the
+  page stays, its links and fields working as on a page without scripts (`stopped.rt`). Timers
+  that keep firing are not stopped.
 - Without scripts (`--no-js`, or no engine), links are followed and fields can be typed in, but
   forms are not sent: that is the scripts' job here.
 - **View source:** Ctrl+U, or an address that starts `view-source:`, fetches the page again and
@@ -156,9 +164,16 @@ number of rows, taking a character off a field's text that never stops (both `sh
 textarea's lines split one byte past its value (`boxes`), and trimming the typed address past
 its end (`gui`). All refused. The developer tools' own four are in `devtools`.
 
-Not proved: that what is shown is what a browser would show. The tests check that.
+Not proved: that what is shown is what a browser would show, that the window answers in time,
+and that a page keeps within some amount of memory. The tests check those.
 
 ## How it is tested
+
+`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot: scripts that never end,
+at load and after it (the window must answer, stop them, say so and go on), a load behind another
+tab, Escape, a click while the scripts are busy, and an image and canvases that would fill the
+memory. `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
+heavy pages.
 
 `tests/run_gui_tests.py` starts `gui` against a local site and drives it with the Python RFB
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and

@@ -19,6 +19,10 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
   `<style>` added or changed, a shadow tree's sheet, a new `<link>`), fetching only linked
   sheets the page has not fetched yet (`sheets_with`). Both browsers call it before they lay a
   live page out again; `run_live_tests`' `style.html` fails without it.
+- `settle`, `serve` and `pump` run a live page's scripts for the fuel they are given in all, and
+  stop scripts that take `Doc::most` without once waiting (`jsdom::halt`): `SCRIPT_FUEL` while
+  the page loads, `RUNAWAY_FUEL` after. `Fetcher::cancel` ends the scripts of a load nobody wants
+  any more, at the next step of `WINDOW_FUEL`.
 - `Fetcher` holds the cookie jar and the file it is kept in (`save_cookies`).
 - The page itself asks for its parts (`policy::page_of`): the policy, the cookies sent
   (`SameSite`) and CORS go by its URL, never by the base URL that `<base href>` or an

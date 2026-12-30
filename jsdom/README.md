@@ -38,6 +38,7 @@ bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm URL       # the l
   serializing, parsing a fragment or a document, running selectors (the `css` crate's matcher), and
   parsing URLs (the `web` crate's parser). It also runs the engine:
   - `Live` keeps the engine's store and thread between steps;
+  - `halt` ends a session where it is and frees its engine, for scripts that run too long;
   - `resume` runs it until it waits, ends, or uses up the fuel it was given;
   - a `Session` (`open`, `settle`, `close`) drives a page on a clock, with queues of events for
     the engine and of requests for the browser to send.
@@ -355,7 +356,9 @@ at each join, all wound one way so that they fill as their union. The host (`src
 `CANVAS` call) keeps each canvas's pixels and fills the polygons with the font crate's
 antialiasing rasterizer (`font::scan`, as FreeType's), blending source over. The GUI paints a
 canvas's pixels as the element's picture. A page has at most 64 canvases, each at most 2²²
-pixels, and that is proved (`resize`, `call`).
+pixels, and that is proved (`resize`, `call`); together they hold at most 2²⁶ pixels (256 MB),
+which `resize` checks and `run_gui_light_tests` tests. Their pixels are shared with what the
+window draws until the page draws on them again.
 
 **Text on canvases.** `fillText`, `strokeText` and `measureText` use the browser's fonts. The
 page's `fonts` come from `gui`, and from `jspage --fonts DIR`. `canvas.js` reads the `font`
