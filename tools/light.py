@@ -81,7 +81,7 @@ class Window(act.Window):
     """A gui, watched: a thread of its own reads every frame the gui sends and asks for the next,
     and another samples the memory and stops the gui at `cap` bytes."""
     def __init__(self, gui, web, roots, cap):
-        self.cap, self.killed, self.ended, self.changes, self.strips = cap, False, None, [], []
+        self.cap, self.killed, self.ended, self.changes, self.strips, self.cleared = cap, False, None, [], [], None
         super().__init__(gui, web, None, roots)
         self.lock = threading.Lock()
         self.crc = zlib.crc32(self.c.fb[BAR:])
@@ -92,7 +92,7 @@ class Window(act.Window):
 
     def read(self):
         """Keeps when the page's part of the window changed (`changes`), and when a frame with the
-        loading strip in it came (`strips`)."""
+        loading strip in it came (`strips`), and the first without it since (`cleared`)."""
         try:
             while True:
                 if self.c.message()[0] != 'update':
@@ -106,6 +106,9 @@ class Window(act.Window):
                         self.changes.append(now)
                     if self.loading():
                         self.strips.append(now)
+                        self.cleared = None
+                    elif self.cleared is None:
+                        self.cleared = now
                 self.c.request(True)
         except (EOFError, OSError, ValueError) as e:
             self.ended = f'{type(e).__name__}: {e}'
@@ -161,14 +164,15 @@ class Window(act.Window):
         self.c.key(CONTROL, False)
 
     def loaded(self, start, limit):
-        """Waits for the load to end; the time of the first frame without the strip, or None."""
+        """Waits for the load to end; the time of the first frame without the strip, or None. (No
+        frame at all comes while the window lays the page out: that isn't the end.)"""
         while self.alive() and time.time() < start + limit:
             now = time.time()
             with self.lock:
-                last = self.strips[-1] if self.strips else None
+                strips, cleared = len(self.strips) > 0, self.cleared
             if self.web.busy == 0 and getattr(self.web, 'seen', True):
-                since = last if last is not None else start + 1.0
-                if now - since > QUIET:
+                since = cleared if strips else start + 1.0
+                if since is not None and now - since > QUIET:
                     return since
             time.sleep(0.02)
         return None

@@ -17,6 +17,9 @@ new; the README has what is verified and how it is tested.
   those declared now. Whether a block's last line is trimmed (`text-box-trim`) was found by going
   through all its siblings for each of them. A page of 20,000 elements took 1.7 GB at its peak
   and takes 0.6 GB.
+- **Custom properties are shared.** An element that declares any had a copy of every custom
+  property it inherits; it shares the names and values it doesn't change. One top site's page
+  took 1 GB at its peak and takes 0.26 GB, and loads in a third of the time.
 - **How light the browser is, measured.** `tools/light.py` loads the top sites, pages with scripts
   and pages made to be heavy, and says which keep within 1 GB of memory, leave the CPU alone,
   load in 5 s and leave the window answering. The script benches (`jsrun/bench/run.py`,

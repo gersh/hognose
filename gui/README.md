@@ -95,7 +95,7 @@ the page the last one left.
 - **Scripts that run on:** the window gives its page's scripts a quarter of a second at a time
   (`loader::WINDOW_FUEL`, counted in engine instructions) and answers the user in between; what
   they are in the middle of isn't drawn until they wait. Scripts that never wait are stopped,
-  after about a minute while the page loads (`SCRIPT_FUEL`) and a quarter of that later
+  after a minute or two while the page loads (`SCRIPT_FUEL`) and about a quarter of that later
   (`RUNAWAY_FUEL`): a notice along the lower edge says so, the engine's memory is freed, and the
   page stays, its links and fields working as on a page without scripts (`stopped.rt`). Timers
   that keep firing are not stopped.

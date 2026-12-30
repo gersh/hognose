@@ -6,6 +6,8 @@
 //! them) runs out of passes and is invalid, as a cycle is in browsers. A value that grows past
 //! `MAX_TOKENS` is invalid too, which bounds what nested references can build.
 
+use std::sync::Arc;
+
 use crate::syntax::Tok;
 use crate::parse::lower;
 
@@ -14,11 +16,15 @@ pub const MAX_PASSES: usize = 64;
 /// The longest value substitution may build.
 pub const MAX_TOKENS: usize = 4096;
 
+/// A custom declaration's name and tokens.
+pub type Custom = (Arc<Vec<u8>>, Arc<Vec<Tok>>);
+
 /// Custom properties by name: each one's tokens, or `None` for the guaranteed-invalid value.
+/// An element shares the names and the values it has from its parent and from the sheets.
 #[derive(Clone, Drop)]
 pub struct Vars {
-    names: Vec<Vec<u8>>,
-    values: Vec<Option<Vec<Tok>>>,
+    names: Vec<Arc<Vec<u8>>>,
+    values: Vec<Option<Arc<Vec<Tok>>>>,
 }
 
 impl Vars {
@@ -45,13 +51,21 @@ impl Vars {
     }
 
     pub fn set(&mut self, name: &[u8], value: Option<Vec<Tok>>) {
-        if let Some(k) = self.find(name) {
+        let shared = match value {
+            Some(v) => Some(Arc::new(v)),
+            None => None,
+        };
+        self.put(&Arc::new(name.to_vec()), shared);
+    }
+
+    fn put(&mut self, name: &Arc<Vec<u8>>, value: Option<Arc<Vec<Tok>>>) {
+        if let Some(k) = self.find(name.as_slice()) {
             if let Some(slot) = self.values.get_mut(k) {
                 *slot = value;
                 return;
             }
         }
-        self.names.push(name.to_vec());
+        self.names.push(name.clone());
         self.values.push(value);
     }
 
@@ -59,7 +73,7 @@ impl Vars {
         self.names.len()
     }
 
-    fn entry(&self, name: &[u8]) -> Option<&Option<Vec<Tok>>> {
+    fn entry(&self, name: &[u8]) -> Option<&Option<Arc<Vec<Tok>>>> {
         self.values.get(self.find(name)?)
     }
 
@@ -81,7 +95,7 @@ impl Vars {
                     if let Some(toks) = v {
                         name_all(toks.as_slice(), &mut todo);
                     }
-                    out.set(n.as_slice(), v.clone());
+                    out.put(&Arc::new(n), v.clone());
                     break;
                 }
             }
@@ -323,8 +337,8 @@ fn over(b: (usize, usize), a: (usize, usize)) -> bool {
 /// The winning custom declarations among `m` (rank and number in `customs`): for each name the
 /// one with the highest rank, the later on a tie, or what it rolls back to if it says `revert`
 /// or `revert-layer`; as name and tokens, in the order of `m`.
-pub fn winners(m: &[(usize, usize)], customs: &[(Vec<u8>, Vec<Tok>)]) -> Vec<(Vec<u8>, Vec<Tok>)> {
-    let mut own: Vec<(Vec<u8>, Vec<Tok>)> = Vec::new();
+pub fn winners(m: &[(usize, usize)], customs: &[Custom]) -> Vec<Custom> {
+    let mut own: Vec<Custom> = Vec::new();
     for &(r, k) in m {
         let Some((name, value)) = customs.get(k) else {
             continue
@@ -343,7 +357,7 @@ pub fn winners(m: &[(usize, usize)], customs: &[(Vec<u8>, Vec<Tok>)]) -> Vec<(Ve
         if beaten {
             continue;
         }
-        let mut won: Option<&Vec<Tok>> = Some(value);
+        let mut won: Option<&Arc<Vec<Tok>>> = Some(value);
         let mut rank = r;
         for _ in 0..m.len() {
             let layer = match won {
@@ -383,7 +397,7 @@ pub fn winners(m: &[(usize, usize)], customs: &[(Vec<u8>, Vec<Tok>)]) -> Vec<(Ve
 }
 
 /// Whether an element with the custom declarations `own` has just what its parent has, `parent`.
-fn unchanged(parent: &Vars, own: &[(Vec<u8>, Vec<Tok>)]) -> bool {
+fn unchanged(parent: &Vars, own: &[Custom]) -> bool {
     own.iter().all(|(n, v)| {
         let has = parent.get(n.as_slice());
         if let [Tok::Ident(w)] = v.as_slice() {
@@ -393,13 +407,16 @@ fn unchanged(parent: &Vars, own: &[(Vec<u8>, Vec<Tok>)]) -> bool {
                 _ => {}
             }
         }
-        has == Some(v) && !has_var(v.as_slice())
+        match has {
+            Some(h) => h.as_slice() == v.as_slice() && !has_var(v.as_slice()),
+            None => false,
+        }
     })
 }
 
 /// The custom properties of an element whose declarations are `m` (rank and number in
 /// `customs`) and whose parent's are `parent`: none if they are its parent's.
-pub fn declared(parent: &Vars, m: &[(usize, usize)], customs: &[(Vec<u8>, Vec<Tok>)]) -> Option<Vars> {
+pub fn declared(parent: &Vars, m: &[(usize, usize)], customs: &[Custom]) -> Option<Vars> {
     let own = winners(m, customs);
     if unchanged(parent, own.as_slice()) { None } else { Some(cascade(parent, own.as_slice())) }
 }
@@ -407,7 +424,7 @@ pub fn declared(parent: &Vars, m: &[(usize, usize)], customs: &[(Vec<u8>, Vec<To
 /// The custom properties an element ends with: `parent`'s, then `own`, the winning custom
 /// declarations in cascade order (name and raw tokens), set and then resolved against each
 /// other. `inherit` and `unset` keep the parent's value; `initial` and a cycle make it invalid.
-pub fn cascade(parent: &Vars, own: &[(Vec<u8>, Vec<Tok>)]) -> Vars {
+pub fn cascade(parent: &Vars, own: &[Custom]) -> Vars {
     let mut out = parent.clone();
     for (n, v) in own {
         let word = match v.as_slice() {
@@ -416,22 +433,28 @@ pub fn cascade(parent: &Vars, own: &[(Vec<u8>, Vec<Tok>)]) -> Vars {
         };
         match word.as_slice() {
             b"inherit" | b"unset" | b"revert" | b"revert-layer" => {
-                let keep = parent.get(n.as_slice()).cloned();
-                out.set(n.as_slice(), keep);
+                let keep = match parent.entry(n.as_slice()) {
+                    Some(v) => v.clone(),
+                    None => None,
+                };
+                out.put(n, keep);
             }
-            b"initial" => out.set(n.as_slice(), None),
-            _ => out.set(n.as_slice(), Some(v.clone())),
+            b"initial" => out.put(n, None),
+            _ => out.put(n, Some(v.clone())),
         }
     }
     // Resolve the element's own values, each against the others as they stand.
     for (n, _) in own {
-        let raw = match out.get(n.as_slice()) {
-            Some(v) => v.clone(),
-            None => continue,
+        let raw = match out.entry(n.as_slice()) {
+            Some(Some(v)) => v.clone(),
+            _ => continue,
         };
         if has_var(raw.as_slice()) {
-            let r = substitute(raw.as_slice(), &out);
-            out.set(n.as_slice(), r);
+            let r = match substitute(raw.as_slice(), &out) {
+                Some(v) => Some(Arc::new(v)),
+                None => None,
+            };
+            out.put(n, r);
         }
     }
     out

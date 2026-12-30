@@ -23,6 +23,10 @@ SITE['/busy.html'] = STYLE + block('#ff0000', id='b') + ("<script>const b = docu
     "setTimeout(() => { let n = 0; for (let i = 0; i < 1500000; i++) n += i; }, 300)</script>")
 g.FILES['/big.png'] = (png(4096, 4096, (0, 0xaa, 0)), 'image/png')
 SITE['/elements.html'] = STYLE + '<div class=a><span>one</span> <b>two</b> <i>three</i></div>' * 5000
+# As the pages of some frameworks do: many custom properties on the root, and more on each element.
+SITE['/properties.html'] = (STYLE + '<style>:root {' + ''.join(f'--root-{i}: 1px solid rgb({i % 256}, 2, 3);' for i in range(400)) + '}'
+    '* {' + ''.join(f'--own-{i}: 0 0 #0000;' for i in range(50)) + '}'
+    'div {--own-0: 1px} p {--own-0: 2px}</style>' + '<div><p>x</p></div>' * 1500)
 SITE['/often.html'] = STYLE + "<img src=/big.png width=100 height=50 style='display:block'>" + '<img src=/big.png width=10 height=10>' * 30
 SITE['/canvases.html'] = STYLE + block('#ff0000', id='b') + """<script>
 let drawn = 0;
@@ -197,6 +201,16 @@ def case_many_elements(base):
     try:
         gui.connect()
         assert peak(gui) < 900, f'{peak(gui):.0f} MB'
+    finally:
+        gui.close()
+
+def case_many_properties(base):
+    """3,000 elements that each declare 50 custom properties, not all as their parent's are, and
+    inherit 400 share their values."""
+    gui = Gui(base + '/properties.html', ['--no-js'])
+    try:
+        gui.connect()
+        assert peak(gui) < 700, f'{peak(gui):.0f} MB'
     finally:
         gui.close()
 

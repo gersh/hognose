@@ -112,7 +112,8 @@ cut to it, and a NaN is 0. Not done: `sibling-index()`, `sibling-count()`, `rand
 `calc-size()`.
 
 **Custom properties and `var()`** (`src/vars.rt`, CSS Variables 1). The parser keeps a value
-with a `var()` as it is, and a custom property's name as written (it is case-sensitive).
+with a `var()` as it is, and a custom property's name as written (it is case-sensitive). The
+names and values an element inherits, or a sheet gives to many, are shared, not copied.
 `vars::cascade` gives an element its custom properties: its parent's, then its own winning
 declarations (`inherit` and `unset` keep the parent's value, `initial` none), each resolved
 against the others. `substitute` replaces each `var(--name, fallback)` with the property's
