@@ -97,7 +97,8 @@ control with the keyboard.
   anonymous block's only when it is its element's first child (CSS 2.1 §16.1); lines after a
   `<br>` are not (`text-indent.html`: 100.0% of Chromium's pixels). With `each-line` they are
   too, and `hanging` indents the other lines instead (`text-indent-keywords.html`: every box
-  within 1 px, 100.0% of Chromium's pixels)
+  within 1 px, 100.0% of Chromium's pixels). In a box as wide as its content, what `hanging`
+  takes of lines that wrap isn't counted, as in Chromium (`text-indent-intrinsic.html`)
 - `letter-spacing` after every character and `word-spacing` on every space and no-break space
   (lengths, negative ones too), and `font-variant: small-caps` synthesized as Chromium
   synthesizes it for fonts without small capitals: runs of lowercase letters drawn as capitals
@@ -284,7 +285,7 @@ control with the keyboard.
 - Margins don't collapse through an empty box that starts a formatting context
   (`margins-through-empty.html`).
 - Containment (`contain.rt`): a box with `contain: size` or `inline-size` is as large as its
-  `contain-intrinsic-size` or as if it were empty, whatever it holds (`contain-size.html`). The
+  `contain-intrinsic-size` or as if it were empty, whatever it holds (`contain-size.html`, `contain-size-controls.html`). The
   content of a `content-visibility: hidden` box isn't drawn but has boxes. A
   `content-visibility: auto` box is laid out like that too, except when it is near the viewport: the page is laid out with all of them
   at their placeholders' size, then again with those found within one and a half viewports of it
@@ -708,7 +709,8 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
 `<select>` as atoms on lines, sized as Chromium sizes them with its default style sheet:
 
 - a text field's width from `size` (20) and the font's average character width and bounding box,
-  as Chromium measures them (exact at whole-pixel sizes);
+  as Chromium measures them, the average rounded up from half a pixel
+  (`field-width-rounded.html`);
 - `<progress>`, `<meter>`, ranges and color inputs drawn as Chromium's theme draws them
   (`gauge.rt`, `control-bars.html`: 98.9% of pixels): the value's share of the bar, a meter's
   color from `low`, `high` and `optimum`, a range's thumb, `accent-color` (on checkboxes and

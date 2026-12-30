@@ -5,6 +5,11 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Fixes where features meet.** Multi-column boxes and buttons have their columns' baselines
+  and room for the first box's margin; percentages in cloned decorations and in inline boxes in
+  columns are of the right width; SVG lengths in font units are zoomed once; an absolutely
+  positioned inline box starts beside the floats; hanging `text-indent` no longer widens boxes
+  sized by their content; `contain-intrinsic-size` sizes form controls. 26 new test pages.
 - **Grid placement, the whole of the spec's section.** Placing grid items is now CSS Grid 1 §8
   from end to end: named lines counted from either end and in spans, their names kept wherever
   they are given; auto-placement sparse and `dense`, adding columns where a row is full;

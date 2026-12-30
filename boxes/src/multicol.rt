@@ -100,6 +100,8 @@ struct Part {
     /// Where it is in the end.
     at: (i64, i64),
     parent: usize,
+    /// Whether it stays whole, in flow: its own baselines count then.
+    whole: bool,
 }
 
 /// Where a piece goes: its column, and what is at the top of that column; and where it ends.
@@ -176,7 +178,7 @@ fn whole(d: &Doc, boxes: &[Box], c: &Box) -> bool {
 fn gather(d: &Doc, boxes: &[Box], ifcs: &[Ifc], i: usize, kids: &[usize]) -> Found {
     let mut f = Found { pieces: Vec::new(), parts: Vec::new(), start: None, rule: 0 };
     let mut todo: Vec<Visit> = Vec::new();
-    f.parts.push(Part { c: i, x: 0, y: 0, from: 0, to: 0, lines: None, at: (0, 0), parent: 0 });
+    f.parts.push(Part { c: i, x: 0, y: 0, from: 0, to: 0, lines: None, at: (0, 0), parent: 0, whole: false });
     let Some(own) = get(boxes, i) else {
         return f
     };
@@ -228,7 +230,9 @@ fn gather(d: &Doc, boxes: &[Box], ifcs: &[Ifc], i: usize, kids: &[usize]) -> Fou
         let (x, y) = (add(t.x, b.x), add(t.y, b.y));
         let me = f.parts.len();
         let from = f.pieces.len();
-        f.parts.push(Part { c: t.c, x, y, from, to: from.saturating_add(1), lines: None, at: (0, 0), parent: t.parent });
+        let kept = whole(d, boxes, b);
+        let shows = kept && !b.out && b.float == Float::None;
+        f.parts.push(Part { c: t.c, x, y, from, to: from.saturating_add(1), lines: None, at: (0, 0), parent: t.parent, whole: shows });
         if b.out {
             continue;
         }
@@ -236,7 +240,7 @@ fn gather(d: &Doc, boxes: &[Box], ifcs: &[Ifc], i: usize, kids: &[usize]) -> Fou
         if f.start.is_none() {
             f.start = Some(y);
         }
-        if whole(d, boxes, b) {
+        if kept {
             let (up, down) = if b.float != Float::None { (b.margin[0], b.margin[2]) } else { (0, 0) };
             emit(&mut f, sub(y, up), add(add(y, b.h), down), true, own.whole);
             f.rule = f.rule.max(own.after);
@@ -378,7 +382,8 @@ fn balanced(pieces: &[Piece], top: i64, content: i64, n: i64) -> i64 {
             break
         };
         if p.solid {
-            tallest = tallest.max(sub(p.bottom, p.top));
+            // (The first one has its margin above it.)
+            tallest = tallest.max(sub(p.bottom, if k == 0 { top } else { p.top }));
         }
         if p.rule == COLUMN && k > 0 {
             runs.push((sub(p.start, from).max(0), 1));
@@ -455,6 +460,10 @@ pub fn balance(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, con
     let ct = b.content_top();
     let kids = b.children.clone();
     restore(boxes, ifcs, i);
+    if let Some(b) = boxes.get_mut(i) {
+        b.first_baseline = None;
+        b.last_baseline = None;
+    }
     // The children between those that span the columns are columns of their own, one row of them
     // below the other.
     let mut row: Vec<usize> = Vec::new();
@@ -491,11 +500,27 @@ pub fn balance(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, con
                 y = add(y, x.h);
                 above = x.margin[2];
                 spanned = true;
+                let (first, last) = (x.first_baseline.map(|v| add(v, x.y)), x.last_baseline.map(|v| add(v, x.y)));
+                reach(boxes, i, first, last);
             }
         }
     }
     let end = add(y, above);
     if spanned { sub(end, ct).max(0) } else { sub(y, ct).max(0) }
+}
+
+/// Counts baselines `first` and `last` of something in box `i`'s columns among its own, the
+/// highest of the first ones and the lowest of the last ones of all columns, as Chromium does.
+fn reach(boxes: &mut Vec<Box>, i: usize, first: Option<i64>, last: Option<i64>) {
+    let Some(b) = boxes.get_mut(i) else {
+        return
+    };
+    if let Some(y) = first {
+        b.first_baseline = Some(b.first_baseline.unwrap_or(y).min(y));
+    }
+    if let Some(y) = last {
+        b.last_baseline = Some(b.last_baseline.unwrap_or(y).max(y));
+    }
 }
 
 /// Puts box `c` back where it was before it went into a column, if it did.
@@ -672,7 +697,15 @@ fn settle(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, row: &[u
         if let Some(q) = f.parts.get_mut(k) {
             q.at = at;
         }
+        if p.whole {
+            if let Some(b) = get(boxes.as_slice(), p.c) {
+                let (first, last) = (b.first_baseline.map(|v| add(v, at.1)), b.last_baseline.map(|v| add(v, at.1)));
+                reach(boxes, i, first, last);
+            }
+        }
         if let Some(from) = p.lines {
+            let mut first: Option<i64> = None;
+            let mut last: Option<i64> = None;
             // Its lines, each to its column.
             let ifc = get(boxes.as_slice(), p.c).and_then(|b| b.ifc);
             let Some(ifc) = ifc.and_then(|n| ifcs.get_mut(n)) else {
@@ -689,6 +722,9 @@ fn settle(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, row: &[u
                 ifc.moved.push((dx, dy));
                 l.top = add(l.top, dy);
                 l.baseline = add(l.baseline, dy);
+                let base = add(l.baseline, at.1);
+                first = Some(first.unwrap_or(base).min(base));
+                last = Some(last.unwrap_or(base).max(base));
                 for g in l.start..l.end {
                     let Some(w) = ifc.frags.get_mut(g) else {
                         break
@@ -703,6 +739,7 @@ fn settle(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, row: &[u
                     }
                 }
             }
+            reach(boxes, i, first, last);
         }
     }
     let parts: Vec<usize> = f.parts.iter().map(|p| p.c).collect();
