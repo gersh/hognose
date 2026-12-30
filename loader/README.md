@@ -20,6 +20,11 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
   sheets the page has not fetched yet (`sheets_with`). Both browsers call it before they lay a
   live page out again; `run_live_tests`' `style.html` fails without it.
 - `Fetcher` holds the cookie jar and the file it is kept in (`save_cookies`).
+- The page itself asks for its parts (`policy::page_of`): the policy, the cookies sent
+  (`SameSite`) and CORS go by its URL, never by the base URL that `<base href>` or an
+  importing sheet sets. One fetcher serves every tab and frame, so a page keeps its URL and
+  policies (`policy::Kept`) and gives them back to the fetcher before parts load for it.
+  `run_cookie_live_tests` checks both.
 
 Tested through the browsers: `browse`'s suites (`run_ui_tests`, `run_render_tests`,
 `run_live_tests`, `run_image_page_tests`, `run_cookie_live_tests`, `run_net_tests`) all passed

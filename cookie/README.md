@@ -127,7 +127,8 @@ suffix rule.
 `tests/run_cookie_live_tests.py` runs the browser against a loopback site and checks what the
 server receives. It covers a login (a POST whose response sets a cookie and redirects), cookies
 on redirect hops, HttpOnly cookies hidden from scripts, `document.cookie` writes, `fetch`,
-Secure over http, paths, `--cookies FILE` across runs, and SameSite on a link from another site.
+Secure over http, paths, `--cookies FILE` across runs, SameSite on a link from another site, and
+SameSite on a page's parts from another site, through `<base href>` and `@import` too.
 It has 11 cases.
 
 ## What it doesn't do (yet)

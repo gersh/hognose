@@ -7,11 +7,13 @@ see it), cookies stored on a redirect and sent on its next hop, HttpOnly cookies
 `document.cookie`, scripts writing `document.cookie`, `fetch` sending cookies, a Secure cookie
 refused over http, Path scoping, `--cookies FILE` keeping persistent cookies (and only those)
 from one run to the next, expiry by Max-Age=0, and SameSite on a navigation from another site
-(127.0.0.1 and localhost are different sites).
+(127.0.0.1 and localhost are different sites) and on a page's parts from another site, however
+the page names them: through a `<base href>`, an `@import` in the other site's sheet, a web font,
+or after a page that didn't load.
 
 Usage: run_cookie_live_tests.py [BINARY] [ENGINE] [-v]
 """
-import http.server, os, re, subprocess, sys, tempfile, threading, time, urllib.parse
+import http.server, os, re, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
 import snapshot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,12 +39,20 @@ go.addEventListener('click', async () => {
 </script>""",
 }
 
+# The Cookie header of each request for a page's part (`/part/NAME`), in order, by name.
+SEEN = {}
+
+def png(w, h):
+    chunk = lambda k, d: struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress((b"\0" + b"\x40" * 3 * w) * h)) + chunk(b"IEND", b""))
+
 class Handler(http.server.BaseHTTPRequestHandler):
-    def reply(self, status, body, headers=()):
+    def reply(self, status, body, headers=(), kind=None):
         self.send_response(status)
         for k, v in headers:
             self.send_header(k, v)
-        self.send_header("Content-Type", "text/html" if not body.startswith(b"cookie=") else "text/plain")
+        self.send_header("Content-Type", kind or "text/html" if kind or not body.startswith(b"cookie=") else "text/plain")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -74,6 +84,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Links to the other site, with this port.
             port = self.server.server_address[1]
             self.reply(200, f"<title>Links</title><p><a href=http://localhost:{port}/show>there</a>".encode())
+        elif path.startswith("/part/"):
+            # A part of a page: a style sheet (one that imports another for `outer`), or an image.
+            name = path[len("/part/"):]
+            SEEN.setdefault(name, []).append(self.cookie())
+            if name.startswith("image"):
+                self.reply(200, png(8, 8), kind="image/png")
+            elif name.startswith("outer"):
+                self.reply(200, b"@import 'in" + name[len("outer"):].encode() + b"'; p { color: red }", kind="text/css")
+            else:
+                self.reply(200, b"p { color: blue }", kind="text/css")
+        elif path == "/parts.html":
+            # A page whose parts are at localhost: `how` says in what way.
+            self.reply(200, parts(q["how"][0], self.server.server_address[1]))
         elif path in PAGES:
             self.reply(200, PAGES[path])
         else:
@@ -95,6 +118,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def q(*headers, to=None):
     parts = [("h", h) for h in headers] + ([("to", to)] if to else [])
     return "/set?" + urllib.parse.urlencode(parts)
+
+def parts(how, port):
+    there = f"http://localhost:{port}"
+    if how == "base":
+        return f"""<title>Base</title><base href={there}/part/><link rel=stylesheet href=one>
+<p>text<img src=image width=40 height=40><img src=image2 width=40 height=40>""".encode()
+    if how == "base2":
+        return f"""<title>Base</title><base href={there}/part/><link rel=stylesheet href=two><link rel=stylesheet href=three><p>text""".encode()
+    if how == "script":
+        return f"""<title>Base</title><base href={there}/part/><script src=script></script><p>text""".encode()
+    if how == "import":
+        return f"""<title>Import</title><link rel=stylesheet href={there}/part/outer1><p>text""".encode()
+    if how == "back":
+        return f"""<title>Back</title><p><a href=http://localhost:1/>dead</a> <button id=go>Go</button>
+<script>go.addEventListener('click', () => {{
+  const l = document.createElement('link');
+  l.rel = 'stylesheet';
+  l.href = '{there}/part/late';
+  document.body.append(l);
+}});</script>""".encode()
 
 def statuses(out):
     return re.findall(r"^-- (.*?) -- (\S+) -- \? help >", out, re.M)
@@ -166,6 +209,23 @@ def main():
                 (["--cookies", jar, f"http://localhost:{port}/show"], None)],
                lambda o: "server sees [st=1; lx=1; df=1]" in o[0] and "server sees [lx=1; df=1]" in o[1]
                    and "server sees [st=1; lx=1; df=1]" in o[2])
+
+        # A page's parts at localhost, which has cookies of each kind (SameSite=None needs
+        # Secure, so none here goes to another site's page). `names` are the parts asked for.
+        def part(name, how, names, options=[], commands=None):
+            for host, sent in (("127.0.0.1", ""), ("localhost", "st=1; lx=1; df=1")):
+                def check(o, sent=sent, names=names):
+                    seen = {n: SEEN.pop(n, None) for n in names}
+                    if any(v != [sent] for v in seen.values()) and verbose:
+                        print("the server saw", seen)
+                    return all(v == [sent] for v in seen.values())
+                yield (f"{name}, from " + ("another site: no cookies" if sent == "" else "the same site: all cookies"),
+                       [(["--cookies", jar] + options + [f"http://{host}:{port}/parts.html?how={how}"], commands)], check)
+        yield from part("<base href>, a sheet and images", "base", ["one", "image", "image2"], ["--ansi"])
+        yield from part("<base href>, two sheets", "base2", ["two", "three"])
+        yield from part("<base href>, a script", "script", ["script"], [], ["q"])
+        yield from part("@import in a sheet", "import", ["outer1", "in1"])
+        yield from part("a sheet added after a link that didn't load", "back", ["late"], [], ["1", "b", "2", "q"])
 
     failed = total = 0
     for name, runs, check in steps():

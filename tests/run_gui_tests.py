@@ -147,6 +147,7 @@ SITE['/deep/er/sheet.html'] = STYLE + "<link rel=stylesheet href=/css/site.css>"
 SITE['/css/site.css'] = "@font-face {font-family: 'Web Face'; src: url(../fonts/free.woff)} p {font: 40px 'Web Face', sans-serif; margin: 0}"
 # From another origin (localhost, not 127.0.0.1): used only if CORS allows it.
 SITE['/crossfont.html'] = STYLE + FACE % ('http://localhost:PORT/fonts/free.woff', 'woff') + TEXT
+SITE['/basefont.html'] = STYLE + '<base href=http://localhost:PORT/>' + FACE % ('/fonts/free.woff', 'woff') + TEXT
 SITE['/corsfont.html'] = STYLE + FACE % ('http://localhost:PORT/cors/free.woff', 'woff') + TEXT
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -665,6 +666,7 @@ def case_web_fonts(base):
     assert text_pixels('/webwoff2-bare.html', base) == w, 'a .woff2 URL without format() is read too'
     assert text_pixels('/deep/er/sheet.html', base) == w, "a linked sheet's font, relative to the sheet"
     assert text_pixels('/crossfont.html', base) == fallback, "another origin's font without CORS isn't used"
+    assert text_pixels('/basefont.html', base) == fallback, "nor when <base href> names the font's origin"
     assert text_pixels('/corsfont.html', base) == w, "another origin's font with Access-Control-Allow-Origin is"
 
 def case_image(base):
