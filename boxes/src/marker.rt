@@ -1,0 +1,150 @@
+//! List items' markers: their text, in the numbering `list-style-type` asks for, and how wide an
+//! inside one is.
+
+use crate::build::piece;
+use crate::{Doc, Frag, FragKind, face_of, style_of, visual_of};
+use css::cascade::{Display, ListStyle};
+
+/// The leading digits of `v`, at most 1 000 000.
+pub fn small_number(v: &[u8]) -> usize {
+    let mut n: usize = 0;
+    let mut started = false;
+    for &b in v {
+        if b >= b'0' && b <= b'9' {
+            n = n.min(1_000_000).saturating_mul(10).saturating_add((b - b'0') as usize).min(1_000_000);
+            started = true;
+        } else if started || !(b == b' ' || b == b'\t' || b == b'\n') {
+            break;
+        }
+    }
+    n
+}
+
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut v = n.min(1_000_000_000);
+    let mut k: usize = 0;
+    while k < 12 {
+        digits.push(b'0' + (v % 10) as u8);
+        v /= 10;
+        k += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        if i < digits.len() {
+            out.push(digits[i]);
+        }
+    }
+}
+
+fn push_roman(out: &mut Vec<u8>, n: usize, upper: bool) {
+    let table: [(usize, &[u8]); 13] = [
+        (1000, b"m"), (900, b"cm"), (500, b"d"), (400, b"cd"), (100, b"c"), (90, b"xc"), (50, b"l"),
+        (40, b"xl"), (10, b"x"), (9, b"ix"), (5, b"v"), (4, b"iv"), (1, b"i"),
+    ];
+    let mut v = n.min(3999);
+    for &(value, s) in table.as_slice() {
+        let mut k: usize = 0;
+        while v >= value && k < 4 {
+            for &c in s {
+                out.push(if upper { c.to_ascii_uppercase() } else { c });
+            }
+            v -= value;
+            k += 1;
+        }
+    }
+}
+
+fn push_alpha(out: &mut Vec<u8>, n: usize, upper: bool) {
+    let mut letters: Vec<u8> = Vec::new();
+    let mut v = n.min(1_000_000_000);
+    let mut k: usize = 0;
+    while v > 0 && k < 8 {
+        let r = (v - 1) % 26;
+        letters.push(if upper { b'A' } else { b'a' } + r as u8);
+        v = (v - 1) / 26;
+        k += 1;
+    }
+    let mut i = letters.len();
+    while i > 0 {
+        i -= 1;
+        if i < letters.len() {
+            out.push(letters[i]);
+        }
+    }
+}
+
+/// An inside marker of list item `li`: a word as wide as Chromium makes it. A number's is its
+/// text; a disc, circle or square is drawn `(ascent * 2/3 + 1)/2 + 2` px wide, with a margin of
+/// -1 px before it and 1em after it; a disclosure triangle 0.66em wide with 0.4em after it, each
+/// cut to 1/64 px (Chromium's `ListMarker::WidthOfSymbol` and `InlineMarginsForInside`).
+pub fn inside_marker(d: &Doc, li: usize, style: ListStyle) -> Option<Frag> {
+    let m = marker(d, li, style)?;
+    let v = visual_of(d, li);
+    let f = face_of(d, li);
+    let size = v.font_size.max(0).min(1 << 30);
+    let symbol = style == ListStyle::Disc || style == ListStyle::Circle || style == ListStyle::Square;
+    let disclosure = style == ListStyle::DisclosureClosed || style == ListStyle::DisclosureOpen;
+    let w = if symbol {
+        let a = crate::text::metrics(d.fonts, f, size).0.max(0).min(1 << 30) / 64;
+        ((a * 2 / 3 + 1) / 2 + 1) * 64 + size
+    } else if disclosure {
+        size * 66 / 100 + size * 4 / 10
+    } else {
+        let fine = crate::text::width_fine(d.fonts, f, size, m.as_slice()).max(0).min(1 << 50);
+        fine / crate::text::FINE + if fine % crate::text::FINE > 0 { 1 } else { 0 }
+    };
+    Some(piece(FragKind::Word, li, m, w, f, size, v.color))
+}
+
+/// A list item's marker, with the space after it.
+pub fn marker(d: &Doc, li: usize, style: ListStyle) -> Option<Vec<u8>> {
+    let mut m: Vec<u8> = Vec::new();
+    match style {
+        ListStyle::None => return None,
+        ListStyle::Disc => m.extend_from_slice("\u{2022} ".as_bytes()),
+        ListStyle::Circle => m.extend_from_slice("\u{25e6} ".as_bytes()),
+        ListStyle::Square => m.extend_from_slice("\u{25aa} ".as_bytes()),
+        ListStyle::DisclosureClosed => m.extend_from_slice("\u{25b8} ".as_bytes()),
+        ListStyle::DisclosureOpen => m.extend_from_slice("\u{25be} ".as_bytes()),
+        _ => {
+            // The item's number: the list's start, counting the items before it, from the last
+            // with a value.
+            let parent = d.dom.parent(li).unwrap_or(0);
+            let mut n: usize = match d.dom.attribute(parent, b"start") {
+                Some(v) => small_number(v),
+                None => 1,
+            };
+            for &c in d.dom.children(parent) {
+                if d.dom.element(c).is_some() && style_of(d, c).display == Display::ListItem {
+                    if let Some(v) = d.dom.attribute(c, b"value") {
+                        n = small_number(v);
+                    }
+                    if c == li {
+                        break;
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+            match style {
+                ListStyle::LowerAlpha | ListStyle::UpperAlpha => {
+                    if n == 0 { push_number(&mut m, n) } else { push_alpha(&mut m, n, style == ListStyle::UpperAlpha) }
+                }
+                ListStyle::LowerRoman | ListStyle::UpperRoman => {
+                    if n == 0 || n >= 4000 {
+                        push_number(&mut m, n)
+                    } else {
+                        push_roman(&mut m, n, style == ListStyle::UpperRoman)
+                    }
+                }
+                _ => push_number(&mut m, n),
+            }
+            m.extend_from_slice(b". ");
+        }
+    }
+    Some(m)
+}

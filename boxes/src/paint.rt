@@ -1,17 +1,16 @@
 //! Painting: a laid-out document as a display list (rectangles, runs of text, images) in the
-//! order CSS paints them, and the list drawn on a canvas.
+//! order CSS paints them (`draw` draws the list on a canvas).
 
 use crate::block::{add, clamp, get, sub};
-use crate::build::px;
-use crate::text::{Advances, FONTS, face, runs, size_of, width};
-use crate::{Box, Doc, FragKind, Kind, Layout, face_of, style_of, visual_of};
-use font::{Cache, Font};
-use html::Tag;
-use raster::text::text_in;
-use raster::{Canvas, Rect, Shape};
-use raster::warp::Warp;
-use visual::{Border, BorderStyle};
+use crate::draw::round_px;
+use crate::text::{Advances, width};
 use crate::turned::Maps;
+use crate::{Box, Doc, FragKind, Kind, Layout, face_of, style_of, visual_of};
+use html::Tag;
+use raster::Shape;
+use visual::{Border, BorderStyle};
+
+pub use crate::draw::{Bitmap, paint};
 
 /// Something to draw, in 1/64 pixels on the page.
 #[derive(Clone, Drop)]
@@ -430,7 +429,6 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
     ring(out, ix, iy, iw, ih, inner, inner_colors, gap);
 }
 
-/// A span's background image over its border box `shape`, placed in its padding box.
 /// The end of a background drawn through text: its mask, `mask`.
 fn through(out: &mut Vec<Item>, mask: Vec<Item>) {
     out.push(Item::Stencil);
@@ -440,6 +438,7 @@ fn through(out: &mut Vec<Item>, mask: Vec<Item>) {
     out.push(Item::Unknock);
 }
 
+/// A span's background image over its border box `shape`, placed in its padding box.
 fn span_image(d: &Doc, out: &mut Vec<Item>, s: &crate::Span, v: &visual::Visual, shape: Shape) {
     let l = if s.first { v.border_left.width } else { 0 };
     let r = if s.last { v.border_right.width } else { 0 };
@@ -1403,266 +1402,4 @@ pub fn display_list(d: &Doc, l: &Layout, root: usize) -> Vec<Item> {
         }
     }
     out
-}
-
-/// 1/64 pixels to whole pixels, rounded.
-pub fn round_px(v: i64) -> i64 {
-    let v = clamp(v);
-    if v >= 0 { add(v, 32) / 64 } else { 0 - (sub(31, v) / 64) }
-}
-
-/// An image to draw: the element, its pixels' width and height, and its RGBA bytes.
-#[derive(Clone, Drop)]
-pub struct Bitmap {
-    pub node: usize,
-    pub width: usize,
-    pub height: usize,
-    pub rgba: Vec<u8>,
-}
-
-/// Draws the display list on `c`, the page scrolled down `scroll` pixels. `caches` keeps drawn
-/// glyphs, one cache per face (a cache serves one font); it grows to `FONTS` as needed.
-/// Image `node` drawn scaled to `(x, y, w, h)` on the canvas (in 1/64 pixels), only inside
-/// `clip` if there is one.
-fn picture(c: &mut Canvas, images: &[Bitmap], node: usize, at: (i64, i64, i64, i64), clip: Option<Shape>) {
-    let (x, y, w, h) = at;
-    for b in images {
-        if b.node == node {
-            let x0 = round_px(x);
-            let y0 = round_px(y);
-            let r = Rect { x: x0, y: y0, w: sub(round_px(add(x, w)), x0), h: sub(round_px(add(y, h)), y0) };
-            match clip {
-                Some(s) => c.image_in(b.rgba.as_slice(), b.width, b.height, r, s),
-                None => c.image(b.rgba.as_slice(), b.width, b.height, r),
-            }
-            break;
-        }
-    }
-}
-
-/// Picture `node` as tiles `(x, y, w, h)` (1/64 pixels), repeated as `repeat` says, inside
-/// `area`; whole-pixel tiles, as Chromium draws them.
-fn tiles(c: &mut Canvas, images: &[Bitmap], node: usize, tile: (i64, i64, i64, i64), area: Shape, repeat: (bool, bool), tint: Option<u32>) {
-    let (x, y, w, h) = tile;
-    for b in images {
-        if b.node == node {
-            let x0 = round_px(x);
-            let y0 = round_px(y);
-            let r = Rect { x: x0, y: y0, w: round_px(w).max(1), h: round_px(h).max(1) };
-            let round = area.radii.iter().any(|&q| q != 0);
-            let clip = if round { Some(area) } else { None };
-            match tint {
-                Some(argb) => c.masked(b.rgba.as_slice(), b.width, b.height, r, raster::shape::bounds(&area), repeat, clip, argb),
-                None => c.tiled(b.rgba.as_slice(), b.width, b.height, r, raster::shape::bounds(&area), repeat, clip),
-            }
-            break;
-        }
-    }
-}
-
-/// Whether a line of text at baseline `y` (1/64 px, on the canvas), `size` (1/64 px) and blurred
-/// by `sigma` (1/64 px) lies wholly above or below what the canvas draws: no glyph reaches more
-/// than twice its size from the baseline (as `raster` draws glyphs, no further than the font's
-/// extent), and a blur three sigmas past it.
-fn off(c: &Canvas, y: i64, size: i64, sigma: i64) -> bool {
-    let r = c.clip_rect();
-    let reach = add(add(size.max(0).saturating_mul(2), sigma.max(0).saturating_mul(3)), 64 * 64);
-    let top = sub(y, reach);
-    let bottom = add(y, reach);
-    bottom < r.y.saturating_mul(64) || top > add(r.y, r.h).saturating_mul(64)
-}
-
-/// Ends the rounded clips opened inside the innermost clip, the `depth`th: what was drawn in
-/// each outside its corners is taken away.
-fn unround(c: &mut Canvas, rounds: &mut Vec<(usize, Shape, Vec<u32>)>, depth: usize) {
-    for _ in 0..MAX_FADES {
-        let Some(last) = rounds.last() else {
-            break
-        };
-        if last.0 != depth {
-            break;
-        }
-        if let Some((_, shape, before)) = rounds.pop() {
-            c.unround(before.as_slice(), shape);
-        }
-    }
-}
-
-/// The most opacity groups open at once that are drawn as groups (each keeps a copy of the
-/// canvas); deeper ones are drawn opaque.
-const MAX_FADES: usize = 8;
-
-pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Cache>, images: &[Bitmap], scroll: i64) {
-    // Where the canvas is on the page.
-    let mut dx: i64 = 0;
-    let mut dy = clamp(scroll).saturating_mul(64);
-    // A cache for each font, web fonts too.
-    let want = fonts.len().max(FONTS).min(64);
-    while caches.len() < want {
-        caches.push(Cache::new());
-    }
-    let base = c.clip_rect();
-    let mut clips: Vec<Rect> = Vec::new();
-    // The open rounded clips: how many clips were open at each, its shape and the canvas
-    // before it.
-    let mut rounds: Vec<(usize, Shape, Vec<u32>)> = Vec::new();
-    // The open opacity groups: each one's opacity and the canvas before it.
-    let mut fades: Vec<(u32, Vec<u32>)> = Vec::new();
-    // The open turned groups: each one's map and what undoes it, the canvas before it, and
-    // where the canvas was.
-    let mut turns: Vec<(Option<(Warp, Warp)>, Vec<u32>, (i64, i64))> = Vec::new();
-    // The open backgrounds drawn through text: the canvas before each, and with it.
-    let mut knocks: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
-    for item in items {
-        let moved;
-        let item = if dx == 0 {
-            item
-        } else {
-            moved = crate::window::aside(item, dx);
-            &moved
-        };
-        match item {
-            Item::Clip { x, y, w, h } => {
-                let top = if clips.len() > 0 { clips[clips.len() - 1] } else { base };
-                let x0 = round_px(*x);
-                let y0 = round_px(sub(*y, dy));
-                let x1 = round_px(add(*x, *w));
-                let y1 = round_px(sub(add(*y, *h), dy));
-                let r = Rect {
-                    x: x0.max(top.x),
-                    y: y0.max(top.y),
-                    w: sub(x1.min(add(top.x, top.w)), x0.max(top.x)).max(0),
-                    h: sub(y1.min(add(top.y, top.h)), y0.max(top.y)).max(0),
-                };
-                clips.push(r);
-                c.clip(r);
-            }
-            Item::Fade { alpha } => {
-                if fades.len() < MAX_FADES {
-                    fades.push((*alpha, c.snapshot()));
-                } else {
-                    // Too deep: drawn opaque, and its end is matched to nothing.
-                    fades.push((255, Vec::new()));
-                }
-            }
-            Item::Turn { map, area } => {
-                // What is around the group clips it once it is mapped.
-                clips.push(if map.is_some() { base } else { Rect { x: 0, y: 0, w: 0, h: 0 } });
-                c.clip(clips[clips.len() - 1]);
-                match map {
-                    Some((to, back)) if turns.len() < MAX_FADES => {
-                        let around = (dx, dy);
-                        let (left, top) = (clamp(base.x).saturating_mul(64), clamp(base.y).saturating_mul(64));
-                        let size = (clamp(base.w).saturating_mul(64), clamp(base.h).saturating_mul(64));
-                        let o = crate::window::origin(to, back, *area, (add(dx, left), add(dy, top)), size);
-                        (dx, dy) = (sub(o.0, left), sub(o.1, top));
-                        turns.push((Some((to.seen((dx, dy), around), back.seen(around, (dx, dy)))), c.snapshot(), around));
-                    }
-                    _ => turns.push((None, Vec::new(), (dx, dy))),
-                }
-            }
-            Item::Knock => {
-                knocks.push((if knocks.len() < MAX_FADES { c.snapshot() } else { Vec::new() }, Vec::new()));
-            }
-            Item::Stencil => {
-                if let Some(last) = knocks.last_mut() {
-                    if !last.0.is_empty() {
-                        last.1 = c.snapshot();
-                        c.stencil();
-                    }
-                }
-            }
-            Item::Unknock => {
-                if let Some((before, painted)) = knocks.pop() {
-                    if !painted.is_empty() {
-                        c.knock(before.as_slice(), painted.as_slice());
-                    }
-                }
-            }
-            Item::Unturn => {
-                unround(c, &mut rounds, clips.len());
-                clips.pop();
-                c.clip(if clips.len() > 0 { clips[clips.len() - 1] } else { base });
-                if let Some((map, before, around)) = turns.pop() {
-                    if let Some((to, back)) = map {
-                        c.warp(before.as_slice(), &to, &back);
-                    }
-                    (dx, dy) = around;
-                }
-            }
-            Item::Unfade => {
-                if let Some((alpha, before)) = fades.pop() {
-                    if alpha < 255 {
-                        c.fade(before.as_slice(), alpha);
-                    }
-                }
-            }
-            Item::Corners { shape } => {
-                if rounds.len() < MAX_FADES {
-                    rounds.push((clips.len(), Shape { y: sub(shape.y, dy), ..*shape }, c.snapshot()));
-                }
-            }
-            Item::Unclip => {
-                unround(c, &mut rounds, clips.len());
-                clips.pop();
-                c.clip(if clips.len() > 0 { clips[clips.len() - 1] } else { base });
-            }
-            Item::Fill { x, y, w, h, argb } => {
-                let x0 = round_px(*x);
-                let y0 = round_px(sub(*y, dy));
-                let x1 = round_px(add(*x, *w));
-                let y1 = round_px(sub(add(*y, *h), dy));
-                c.fill(Rect { x: x0, y: y0, w: sub(x1, x0), h: sub(y1, y0) }, *argb);
-            }
-            Item::Text { x, y, face: f, size, argb, text: s, italic } if !off(c, sub(*y, dy), *size, 0) => {
-                crate::text_shadow::text(c, fonts, caches, *f, *size, s.as_slice(), *x, round_px(sub(*y, dy)), *argb, *italic);
-            }
-            Item::Shadowed { x, y, w, face: f, size, argb, text: s, italic, sigma } if !off(c, sub(*y, dy), *size, *sigma) => {
-                crate::text_shadow::draw(c, fonts, caches, (*x, sub(*y, dy), *w), *f, *size, s.as_slice(), *argb, *italic, *sigma);
-            }
-            Item::Round { shape, inner, argb } => {
-                let up = |s: &Shape| Shape { y: sub(s.y, dy), ..*s };
-                c.rounded(up(shape), match inner {
-                    Some(i) => Some(up(i)),
-                    None => None,
-                }, *argb);
-            }
-            Item::Gradient { shape, dx: gx, dy: gy, stops, repeat } => {
-                c.gradient_repeat(Shape { y: sub(shape.y, dy), ..*shape }, *gx, *gy, stops.as_slice(), *repeat);
-            }
-            Item::Radial { shape, cx, cy, rx, ry, stops, repeat } => {
-                c.radial(Shape { y: sub(shape.y, dy), ..*shape }, *cx, sub(*cy, dy), *rx, *ry, stops.as_slice(), *repeat);
-            }
-            Item::Conic { shape, cx, cy, from, stops, repeat } => {
-                c.conic(Shape { y: sub(shape.y, dy), ..*shape }, *cx, sub(*cy, dy), *from, stops.as_slice(), *repeat);
-            }
-            Item::Shadow { shape, sigma, argb, hole, inside } => {
-                c.shadow(Shape { y: sub(shape.y, dy), ..*shape }, *sigma, *argb, Shape { y: sub(hole.y, dy), ..*hole }, *inside);
-            }
-            Item::Framed { node, x, y, w, h, clip } => {
-                picture(c, images, *node, (*x, sub(*y, dy), *w, *h), Some(Shape { y: sub(clip.y, dy), ..*clip }));
-            }
-            Item::Picture { node, x, y, w, h } => {
-                picture(c, images, *node, (*x, sub(*y, dy), *w, *h), None);
-            }
-            Item::Icon { x, y } => {
-                let side = crate::broken::SIDE as i64;
-                c.image(&crate::broken::ICON, crate::broken::SIDE, crate::broken::SIDE, Rect { x: round_px(*x), y: round_px(sub(*y, dy)), w: side, h: side });
-            }
-            Item::Mask { x, y, w, h, cov, argb } => {
-                c.glyph(cov.as_slice(), *w, *h, *x / 64, sub(*y, dy) / 64, *argb);
-            }
-            Item::Shaded { x, y, w, h, cov, shade } => {
-                let mut s = shade.clone();
-                s.f = sub(s.f, dy);
-                c.shaded(cov.as_slice(), *w, *h, *x / 64, sub(*y, dy) / 64, &s);
-            }
-            Item::Tiles { node, x, y, w, h, area, repeat, tint } => {
-                tiles(c, images, *node, (*x, sub(*y, dy), *w, *h), Shape { y: sub(area.y, dy), ..*area }, *repeat, *tint);
-            }
-            // Text out of sight.
-            Item::Text { .. } | Item::Shadowed { .. } => {}
-        }
-    }
-    c.clip(base);
 }
