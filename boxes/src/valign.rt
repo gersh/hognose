@@ -1,0 +1,272 @@
+//! Vertical alignment on a line (CSS 2.1 §10.8.1): how far each piece's baseline is from the
+//! line's, and how far the line reaches above and below its own.
+//!
+//! The inline elements on the line are a stack, each with how far what is in it reaches. As one
+//! closes, it is moved against its parent and widens the parent's reach. `text-top` and
+//! `text-bottom` wait for the parent to close, whose font they are aligned to; `top` and
+//! `bottom` for the nearest element around them so aligned (its aligned subtree), or the line.
+//! An atom is an element with nothing in it. As in Chromium, moving an element moves what
+//! waits in it too, so `top` inside `super` ends up above the line's top.
+
+use crate::block::{add, clamp, get, sub};
+use crate::text::{half_x, metrics};
+use crate::{Box, Doc, Frag, FragKind, face_of, visual_of};
+use visual::VAlign;
+
+/// How far something reaches above and below its baseline; none for what takes no room.
+type Reach = Option<(i64, i64)>;
+
+/// An element, or an atom, that waits for the room it is aligned in: its pieces are at
+/// `from..to` among the places.
+#[derive(Clone, Copy, Drop)]
+struct Wait {
+    valign: VAlign,
+    reach: Reach,
+    from: usize,
+    to: usize,
+}
+
+/// An inline element open on the line, or the line's root at the bottom of the stack.
+#[derive(Drop)]
+struct Level {
+    valign: VAlign,
+    /// Whether it has a box of its own in Chromium (`spans::culled`).
+    boxed: bool,
+    /// Its font's ascent and descent, and half its x-height.
+    font: (i64, i64, i64),
+    /// Its baseline below the line's by lengths, `sub` and `super` alone (`Frag::shift`).
+    shift: i64,
+    reach: Reach,
+    from: usize,
+    waiting: Vec<Wait>,
+}
+
+/// Where a line's pieces go: `at` holds the baselines of the elements open from earlier lines,
+/// then of the line's pieces, below the line's.
+#[derive(Drop)]
+pub struct Placed {
+    pub up: i64,
+    pub down: i64,
+    pub at: Vec<i64>,
+}
+
+fn unite(a: Reach, b: Reach) -> Reach {
+    match (a, b) {
+        (Some((u, l)), Some((v, m))) => Some((u.max(v), l.max(m))),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        _ => None,
+    }
+}
+
+fn moved(r: Reach, by: i64) -> Reach {
+    match r {
+        Some((u, l)) => Some((sub(u, by), add(l, by))),
+        None => None,
+    }
+}
+
+/// Moves the places `from..to` down by `by`.
+fn shift_all(at: &mut Vec<i64>, from: usize, to: usize, by: i64) {
+    if by == 0 {
+        return;
+    }
+    for k in from..to.min(at.len()) {
+        if let Some(p) = at.get_mut(k) {
+            *p = add(*p, by);
+        }
+    }
+}
+
+fn edge(v: VAlign) -> bool {
+    v == VAlign::Top || v == VAlign::Bottom
+}
+
+/// Aligns what waits in `s`, all its content being known.
+fn settle(s: &mut Level, at: &mut Vec<i64>) {
+    let mut edges = false;
+    for k in 0..s.waiting.len() {
+        let Some(&w) = s.waiting.get(k) else {
+            break
+        };
+        let (up, down) = w.reach.unwrap_or((0, 0));
+        let by = match w.valign {
+            VAlign::TextTop => sub(up, s.font.0),
+            VAlign::TextBottom => sub(s.font.1, down),
+            _ => {
+                edges = true;
+                continue;
+            }
+        };
+        shift_all(at, w.from, w.to, by);
+        s.reach = unite(s.reach, moved(w.reach, by));
+    }
+    if !edges {
+        return;
+    }
+    // One taller than the rest grows it past the other edge.
+    let (mut up, mut down) = s.reach.unwrap_or((0, 0));
+    for k in 0..s.waiting.len() {
+        let Some(&w) = s.waiting.get(k) else {
+            break
+        };
+        let (u, l) = w.reach.unwrap_or((0, 0));
+        let h = add(u, l);
+        if h > add(up, down) {
+            if w.valign == VAlign::Top {
+                down = sub(h, up);
+            } else if w.valign == VAlign::Bottom {
+                up = sub(h, down);
+            }
+        }
+    }
+    for k in 0..s.waiting.len() {
+        let Some(&w) = s.waiting.get(k) else {
+            break
+        };
+        if !edge(w.valign) {
+            continue;
+        }
+        let (u, l) = w.reach.unwrap_or((0, 0));
+        let by = if w.valign == VAlign::Top { sub(u, up) } else { sub(down, l) };
+        shift_all(at, w.from, w.to, by);
+        s.reach = unite(s.reach, moved(w.reach, by));
+    }
+}
+
+/// Closes the top of `stack`, whose pieces end at place `to`: aligned to its parent, or left
+/// waiting in what it is aligned to.
+fn close(stack: &mut Vec<Level>, at: &mut Vec<i64>, to: usize) {
+    if stack.len() < 2 {
+        return;
+    }
+    let Some(mut s) = stack.pop() else {
+        return
+    };
+    settle(&mut s, at);
+    let wait = Wait { valign: s.valign, reach: s.reach, from: s.from, to };
+    if edge(s.valign) {
+        // The nearest one around it aligned to an edge, or the root.
+        let n = stack.len();
+        for k in 0..n {
+            let i = n.saturating_sub(k).saturating_sub(1);
+            if let Some(p) = stack.get_mut(i) {
+                if i == 0 || edge(p.valign) {
+                    p.waiting.push(wait);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    let last = stack.len().saturating_sub(1);
+    let Some(p) = stack.get_mut(last) else {
+        return
+    };
+    let by = match s.valign {
+        VAlign::TextTop | VAlign::TextBottom => {
+            p.waiting.push(wait);
+            return;
+        }
+        VAlign::Middle => {
+            let (u, l) = s.reach.unwrap_or((0, 0));
+            sub(sub(u, l) / 2, p.font.2)
+        }
+        _ => sub(s.shift, p.shift),
+    };
+    shift_all(at, s.from, to, by);
+    p.reach = unite(p.reach, moved(s.reach, by));
+    // Chromium has the line hold an element with a box of its own where it is before the
+    // `top` or `bottom` element around it is aligned, too.
+    let free = moved(s.reach, s.shift);
+    if s.boxed && stack.iter().any(|q| edge(q.valign)) {
+        if let Some(root) = stack.get_mut(0) {
+            root.reach = unite(root.reach, free);
+        }
+    }
+}
+
+/// The level of the element that piece `f` opens, its pieces from place `from` on.
+fn opened(d: &Doc, f: &Frag, from: usize, quirks: bool) -> Level {
+    let v = visual_of(d, f.node);
+    let (a, ds, _) = metrics(d.fonts, f.face, f.size);
+    // In quirks mode one with no text of its own and no edges takes no room.
+    let reach = if !quirks || crate::inline::edged(d, f.node) { Some(crate::inline::frag_extent(d, f)) } else { None };
+    Level { valign: v.valign, boxed: !crate::spans::culled(d, f.node), font: (a, ds, half_x(d.fonts, f.face, f.size)), shift: f.shift, reach, from, waiting: Vec::new() }
+}
+
+/// How far atom `b` reaches above and below its baseline, margins and all.
+pub fn atom_reach(d: &Doc, b: &Box) -> (i64, i64) {
+    let h = crate::inline::margin_box(b).1;
+    let base = match crate::inline::atom_baseline(d, b) {
+        Some(l) => add(b.margin[0], l),
+        None => h,
+    };
+    (base, sub(h, base))
+}
+
+/// Places the pieces `frags[ls..le]` of a line in the block of element `node`, the elements
+/// that pieces `open` started being open from earlier lines; `strut` is the block's own reach,
+/// where it counts.
+pub fn place(d: &Doc, boxes: &[Box], frags: &[Frag], ls: usize, le: usize, open: &[usize], node: usize, strut: Reach, quirks: bool) -> Placed {
+    let v = visual_of(d, node);
+    let face = face_of(d, node);
+    let (a, ds, _) = metrics(d.fonts, face, v.font_size);
+    let mut at: Vec<i64> = Vec::new();
+    let mut stack: Vec<Level> = Vec::new();
+    stack.push(Level {
+        valign: VAlign::Baseline,
+        boxed: false,
+        font: (a, ds, half_x(d.fonts, face, v.font_size)),
+        shift: 0,
+        reach: strut,
+        from: 0,
+        waiting: Vec::new(),
+    });
+    for &k in open {
+        if let Some(f) = frags.get(k) {
+            stack.push(opened(d, f, at.len(), quirks));
+        }
+        at.push(0);
+    }
+    for j in ls..le.min(frags.len()) {
+        let slot = at.len();
+        at.push(0);
+        let Some(f) = frags.get(j) else {
+            continue
+        };
+        match f.kind {
+            FragKind::Open => stack.push(opened(d, f, slot, quirks)),
+            FragKind::Close => close(&mut stack, &mut at, slot.saturating_add(1)),
+            FragKind::Float => {}
+            FragKind::Atom => {
+                if let Some(b) = get(boxes, f.node) {
+                    let reach = Some(atom_reach(d, b));
+                    let valign = visual_of(d, b.node).valign;
+                    stack.push(Level { valign, boxed: false, font: (0, 0, 0), shift: f.shift, reach, from: slot, waiting: Vec::new() });
+                    close(&mut stack, &mut at, slot.saturating_add(1));
+                }
+            }
+            _ => {
+                if f.shown || f.kind == FragKind::Break {
+                    let own = Some(crate::inline::frag_extent(d, f));
+                    let last = stack.len().saturating_sub(1);
+                    if let Some(s) = stack.get_mut(last) {
+                        s.reach = unite(s.reach, own);
+                    }
+                }
+            }
+        }
+    }
+    let n = at.len();
+    for _ in 1..stack.len() {
+        close(&mut stack, &mut at, n);
+    }
+    let (up, down) = match stack.pop() {
+        Some(mut root) => {
+            settle(&mut root, &mut at);
+            root.reach.unwrap_or((0, 0))
+        }
+        None => (0, 0),
+    };
+    Placed { up: clamp(up), down: clamp(down), at }
+}

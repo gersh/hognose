@@ -1,35 +1,279 @@
 //! `-webkit-line-clamp` (CSS Overflow 4 §4.2, as Chromium does it for a vertical
-//! `display: -webkit-box`): a block shows only its first N lines, its content height ending at
-//! the N-th line's bottom. Its own lines only: not those of blocks in it, and the last line
-//! shown doesn't end in an ellipsis.
+//! `display: -webkit-box`): a block shows only its first N lines, those of the plain blocks in
+//! it among them, and ends at the N-th line's bottom. If more lines follow, that line ends in
+//! "…", after its last piece or, where there is no room, in place of what doesn't fit. The lines
+//! after it keep their places, and so do the pieces the mark hides.
 
-use crate::block::sub;
-use crate::{Box, Doc, Ifc, visual_of};
+use crate::block::{add, get, holds, sub};
+use crate::text::{Advances, width};
+use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, face_of, style_of, visual_of};
 
-/// The content height of box `i`, whose inline content is `h` high, with its lines clamped.
-pub fn clamped(d: &Doc, boxes: &[Box], ifcs: &[Ifc], i: usize, h: i64) -> i64 {
-    let Some(b) = boxes.get(i) else {
-        return h
-    };
-    if b.kind == crate::Kind::Anonymous {
-        return h;
+/// The mark at the end of the last line shown.
+#[derive(Clone, Drop)]
+pub struct Dots {
+    /// The line, and the piece the mark is drawn after.
+    line: usize,
+    pub at: usize,
+    /// What is drawn of that piece, if it isn't all, and how far right of it the mark is.
+    pub kept: Option<Vec<u8>>,
+    pub mark: i64,
+    pub before: i64,
+    /// How much wider the mark makes the piece, and whether on its left.
+    wider: i64,
+    rtl: bool,
+}
+
+/// Marked piece `f` as it is drawn.
+pub fn cut(f: &Frag, m: &Dots) -> Frag {
+    let mut g = f.clone();
+    g.x = add(f.x, m.before);
+    g.width = sub(f.width, m.wider);
+    if let Some(t) = &m.kept {
+        g.text = t.clone();
+        g.width = if m.rtl { sub(add(f.x, f.width), g.x) } else { m.mark };
+        g.hyphen = 0;
     }
-    let n = visual_of(d, b.node).line_clamp;
+    g
+}
+
+/// Whether the mark hides piece `k`, at `x`.
+pub fn hidden(ifc: &Ifc, k: usize, x: i64) -> bool {
+    let (Some(m), Some(l)) = (&ifc.dots, ifc.dots.as_ref().and_then(|m| ifc.lines.get(m.line))) else {
+        return false
+    };
+    let Some(f) = ifc.frags.get(m.at) else {
+        return false
+    };
+    k != m.at && k >= l.start && k < l.end && (if m.rtl { x < f.x } else { x > f.x })
+}
+
+/// Widens the marked piece by `by`, and moves the edges of the elements it is in with it.
+fn widen(ifc: &mut Ifc, line: usize, at: usize, by: i64, rtl: bool) {
+    let Some(&l) = ifc.lines.get(line) else {
+        return
+    };
+    if let Some(f) = ifc.frags.get_mut(at) {
+        f.width = add(f.width, by);
+        if rtl {
+            f.x = sub(f.x, by);
+        }
+    }
+    // The elements around the piece end after it, on its left on a right-to-left line.
+    let mut inner: usize = 0;
+    let n = l.end.saturating_sub(at).saturating_sub(1);
+    for q in 0..n {
+        let k = at.saturating_add(q).saturating_add(1);
+        let Some(f) = ifc.frags.get_mut(k) else {
+            break
+        };
+        if f.kind == FragKind::Open {
+            inner = inner.saturating_add(1);
+        } else if f.kind == FragKind::Close {
+            if inner > 0 {
+                inner -= 1;
+            } else {
+                f.x = if rtl { sub(f.x, by) } else { add(f.x, by) };
+            }
+        }
+    }
+}
+
+/// Takes the mark off again.
+pub fn unmark(ifc: &mut Ifc) {
+    if let Some(m) = ifc.dots.clone() {
+        widen(ifc, m.line, m.at, sub(0, m.wider), m.rtl);
+    }
+    ifc.dots = None;
+}
+
+/// Puts the mark on line `line` of `ifc`, whose owner is `b`.
+fn mark(d: &Doc, b: &Box, ifc: &mut Ifc, line: usize) {
+    let Some(&l) = ifc.lines.get(line) else {
+        return
+    };
+    let st = style_of(d, b.node);
+    let rtl = st.rtl;
+    let v = visual_of(d, b.node);
+    let mut adv = Advances::new();
+    let mw = width(d.fonts, &mut adv, face_of(d, b.node), v.font_size, crate::ellipsis::MARK.as_slice());
+    // Where the pieces start and end; the room is counted from the line's start, wherever
+    // `text-align` puts that.
+    let mut near = i64::MAX;
+    let mut far = i64::MIN;
+    for k in l.start..l.end {
+        if let Some(f) = ifc.frags.get(k) {
+            if f.shown {
+                near = near.min(f.x);
+                far = far.max(add(f.x, f.width));
+            }
+        }
+    }
+    if near > far {
+        return;
+    }
+    let side = crate::inline::line_start(&st);
+    let (left, right) = (b.content_left(), add(b.content_left(), b.content_width()));
+    let edge = if rtl {
+        if side == css::Align::Right { left } else { sub(far, b.content_width()) }
+    } else if side == css::Align::Left {
+        right
+    } else {
+        add(near, b.content_width())
+    };
+    // The last piece with room for some of it and the mark.
+    let limit = if rtl { add(edge, mw) } else { sub(edge, mw) };
+    let mut past: Option<i64> = None;
+    for _ in l.start..l.end {
+        let mut best: Option<(usize, i64)> = None;
+        for k in l.start..l.end {
+            let Some(f) = ifc.frags.get(k) else {
+                break
+            };
+            if !f.shown || !(f.kind == FragKind::Word || f.kind == FragKind::Atom || f.kind == FragKind::Break) {
+                continue;
+            }
+            let at = if rtl { sub(0, add(f.x, f.width)) } else { f.x };
+            let earlier = match past {
+                Some(p) => at < p,
+                None => true,
+            };
+            let later = match best {
+                Some((_, x)) => at >= x,
+                None => true,
+            };
+            if earlier && later {
+                best = Some((k, at));
+            }
+        }
+        let Some((k, at)) = best else {
+            break
+        };
+        past = Some(at);
+        let Some(f) = ifc.frags.get(k) else {
+            break
+        };
+        let whole = if rtl { f.x >= limit } else { add(f.x, f.width) <= limit };
+        let (kept, before, place, wider) = if whole {
+            (None, 0, if rtl { sub(0, mw) } else { f.width }, mw)
+        } else if f.kind != FragKind::Word {
+            continue;
+        } else if rtl {
+            let text = crate::ellipsis::fitting_end(d, &mut adv, f.face, f.size, f.text.as_slice(), sub(add(f.x, f.width), limit));
+            let dx = sub(f.width, width(d.fonts, &mut adv, f.face, f.size, text.as_slice()));
+            if text.len() == 0 {
+                continue;
+            }
+            (Some(text), dx, sub(dx, mw), sub(mw, dx).max(0))
+        } else {
+            let text = crate::ellipsis::fitting(d, &mut adv, f.face, f.size, f.text.as_slice(), sub(limit, f.x));
+            let w = width(d.fonts, &mut adv, f.face, f.size, text.as_slice());
+            if text.len() == 0 {
+                continue;
+            }
+            (Some(text), 0, w, sub(add(w, mw), f.width).max(0))
+        };
+        widen(ifc, line, k, wider, rtl);
+        // On a right-to-left line the piece now starts where the mark does.
+        let by = if rtl { wider } else { 0 };
+        ifc.dots = Some(Dots { line, at: k, kept, mark: add(place, by), before: add(before, by), wider, rtl });
+        return;
+    }
+}
+
+/// The content height of block `i`, whose content is `h` high, with its lines clamped.
+pub fn clamped(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, h: i64) -> i64 {
+    let n = match get(boxes.as_slice(), i) {
+        Some(b) if b.kind != Kind::Anonymous && b.kind != Kind::Root => visual_of(d, b.node).line_clamp,
+        _ => 0,
+    };
     if n <= 0 {
         return h;
     }
-    let Some(k) = b.ifc else {
-        return h
-    };
-    let Some(f) = ifcs.get(k) else {
-        return h
-    };
     let shown = n.min(1 << 20) as usize;
-    if f.lines.len() <= shown {
+    // The lines before the block visited, and the block with the last one shown.
+    let mut before: usize = 0;
+    let mut last: Option<(usize, usize)> = None;
+    let mut more = false;
+    let mut todo: Vec<usize> = Vec::new();
+    todo.push(i);
+    for _ in 0..boxes.len() {
+        let Some(c) = todo.pop() else {
+            break
+        };
+        let Some(b) = get(boxes.as_slice(), c) else {
+            continue
+        };
+        let plain = (b.kind == Kind::Block || b.kind == Kind::Anonymous) && !b.flex && !b.grid;
+        if c != i && (b.out || !plain || b.float != visual::Float::None || holds(d, boxes.as_slice(), c)) {
+            continue;
+        }
+        if let Some(f) = b.ifc.and_then(|k| ifcs.get_mut(k)) {
+            unmark(f);
+            let lines = f.lines.len();
+            if last.is_some() {
+                more = more || lines > 0;
+            } else if before.saturating_add(lines) >= shown {
+                let k = shown.saturating_sub(before).saturating_sub(1);
+                last = Some((c, k));
+                more = k.saturating_add(1) < lines;
+            }
+            before = before.saturating_add(lines);
+        }
+        for q in 0..b.children.len() {
+            if let Some(&g) = b.children.get(b.children.len().saturating_sub(q).saturating_sub(1)) {
+                todo.push(g);
+            }
+        }
+    }
+    let Some((c, k)) = last else {
+        return h
+    };
+    if !more {
         return h;
     }
-    match f.lines.get(shown - 1) {
-        Some(l) => sub(l.top.saturating_add(l.height), b.content_top()).max(0).min(h),
-        None => h,
+    let Some(b) = get(boxes.as_slice(), c) else {
+        return h
+    };
+    let Some(ifc) = b.ifc.and_then(|n| ifcs.get_mut(n)) else {
+        return h
+    };
+    mark(d, b, ifc, k);
+    let mut end = match ifc.lines.get(k) {
+        Some(l) => sub(add(l.top, l.height), b.content_top()).max(0),
+        None => return h,
+    };
+    // The blocks around that line end after it, and what follows them moves up.
+    let mut c = c;
+    for _ in 0..boxes.len() {
+        if c == i {
+            break;
+        }
+        let Some(b) = boxes.get_mut(c) else {
+            break
+        };
+        let to = add(end, b.vertical_extra());
+        let up = sub(b.h, to).max(0);
+        b.h = sub(b.h, up);
+        let bottom = add(b.y, b.h);
+        let p = b.parent;
+        let kids = match get(boxes.as_slice(), p) {
+            Some(q) => q.children.clone(),
+            None => return h,
+        };
+        let mut after = false;
+        for &g in kids.as_slice() {
+            if after {
+                if let Some(q) = boxes.get_mut(g) {
+                    q.y = sub(q.y, up);
+                }
+            }
+            after = after || g == c;
+        }
+        end = match get(boxes.as_slice(), p) {
+            Some(q) => sub(bottom, q.content_top()).max(0),
+            None => return h,
+        };
+        c = p;
     }
+    end.min(h)
 }

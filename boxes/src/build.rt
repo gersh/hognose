@@ -780,20 +780,20 @@ struct Pieces {
 }
 
 fn piece(kind: FragKind, node: usize, text: Vec<u8>, width: i64, face: usize, size: i64, color: u32) -> Frag {
-    Frag { kind, node, text, width, face, size, color, wrap: false, x: 0, baseline: 0, shown: true, shift: 0, kern: 0, hyphen: 0, cut: false }
+    Frag { kind, node, text, width, face, size, color, wrap: false, x: 0, baseline: 0, shown: true, shift: 0, raise: 0, kern: 0, hyphen: 0, cut: false, extra: false }
 }
 
-fn wraps(ws: WhiteSpace) -> bool {
+pub fn wraps(ws: WhiteSpace) -> bool {
     ws == WhiteSpace::Normal || ws == WhiteSpace::PreWrap || ws == WhiteSpace::PreLine
 }
 
 /// The piece where inline element `n` opens, or ends (`FragKind::Close`), with its margin, border
-/// and padding there, or none where a block interrupts it (`cut`).
-fn edge_piece(d: &Doc, kind: FragKind, n: usize, shift: i64, cut: bool) -> Frag {
+/// and padding on that side, or none where a block interrupts it (`cut`).
+pub fn edge_piece(d: &Doc, kind: FragKind, n: usize, shift: i64, cut: bool) -> Frag {
     let v = visual_of(d, n);
     let w = if cut {
         0
-    } else if kind == FragKind::Open {
+    } else if (kind == FragKind::Open) != style_of(d, n).rtl {
         px(v.margin.left).saturating_add(v.border_left.width).saturating_add(px(v.padding.left))
     } else {
         px(v.margin.right).saturating_add(v.border_right.width).saturating_add(px(v.padding.right))
@@ -818,7 +818,7 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, step
         p.frags.push(icon);
         p.space = false;
         pieces_of(d, adv, &mut p, node, alt);
-        return Ifc { owner, frags: p.frags, lines: Vec::new() };
+        return Ifc { owner, frags: p.frags, lines: Vec::new(), raised: Vec::new(), moved: Vec::new(), dots: None };
     }
     if let Some(m) = take_inside(st, owner) {
         p.frags.push(m);
@@ -920,10 +920,7 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, step
                 }
                 if owner_wraps {
                     // A line may break before an atom, outside the inline elements it starts.
-                    let mut j = p.frags.len();
-                    while j > 0 && j <= p.frags.len() && p.frags[j - 1].kind == FragKind::Open {
-                        j -= 1;
-                    }
+                    let j = before_opens(p.frags.as_slice());
                     if j > 0 && j <= p.frags.len() {
                         p.frags[j - 1].wrap = true;
                     }
@@ -941,7 +938,30 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, step
             }
         }
     }
-    Ifc { owner, frags: p.frags, lines: Vec::new() }
+    Ifc { owner, frags: p.frags, lines: Vec::new(), raised: Vec::new(), moved: Vec::new(), dots: None }
+}
+
+/// Where the inline elements still open at the end of `frags` with nothing before what comes next
+/// but empty elements start: a line may break there, not inside them.
+fn before_opens(frags: &[Frag]) -> usize {
+    let n = frags.len();
+    let mut at = n;
+    let mut closed: usize = 0;
+    for q in 0..n {
+        let i = n.saturating_sub(q).saturating_sub(1);
+        match frags.get(i).map(|f| f.kind) {
+            Some(FragKind::Close) => closed = closed.saturating_add(1),
+            Some(FragKind::Open) => {
+                if closed == 0 {
+                    at = i;
+                } else {
+                    closed -= 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    at
 }
 
 fn transformed(t: Transform, word: &[u8]) -> Vec<u8> {
@@ -1135,6 +1155,8 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
     let lines = keep || s.white_space == WhiteSpace::PreLine;
     let wrap = wraps(s.white_space);
     let space_fine = width_fine(d.fonts, face, size, b" ");
+    // Without kerning each letter is a piece of its own.
+    let kerned = crate::features::kerned(&v.typeset);
     // A space with `letter-spacing` and `word-spacing` added.
     let gap = space_fine.saturating_add(crate::spacing::extra(b" ", v.letter, v.word).saturating_add(v.word.max(-(1 << 26)).min(1 << 26)).saturating_mul(FINE));
     // The text's width so far, in `width_fine`'s units, and rounded up to 1/64 pixels: each
@@ -1178,7 +1200,8 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
                     let part = &word[from..to];
                     crate::bidi::track(&mut p.controls, part);
                     let w = crate::arabic::shape(transformed(s.transform, part).as_slice(), crate::bidi::force_of(d, t, p.controls.as_slice()));
-                    if v.letter == 0 && v.word == 0 && !v.small_caps {
+                    let w = if v.small_caps { w } else { crate::features::set(d.fonts, adv, face, &v.typeset, v.letter != 0, w) };
+                    if v.letter == 0 && v.word == 0 && !v.small_caps && kerned {
                         let wd = advance(&mut fine, &mut snapped, width_fine(d.fonts, face, size, w.as_slice()));
                         let mut f = piece(FragKind::Word, t, w, wd, face, size, v.color);
                         f.wrap = to < word.len() && soft.get(k).copied().unwrap_or(false);
@@ -1189,7 +1212,17 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
                     } else {
                         // Spaced or in small capitals: in chunks, each measured and drawn apart.
                         let small = crate::spacing::small_size(v.fine);
-                        let parts = crate::spacing::chunks(w.as_slice(), v.small_caps, size, small, v.letter != 0);
+                        let parts = if v.small_caps {
+                            crate::spacing::chunks(w.as_slice(), true, size, small, v.letter != 0 || !kerned)
+                        } else if v.letter != 0 || !kerned {
+                            let mut each: Vec<(Vec<u8>, i64)> = Vec::new();
+                            for u in crate::features::units(w.as_slice()) {
+                                each.push((u, size));
+                            }
+                            each
+                        } else {
+                            [(w, size)].to_vec()
+                        };
                         let count = parts.len();
                         for j in 0..count {
                             let Some((c, z)) = parts.get(j) else {
@@ -1200,7 +1233,7 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
                             let wd = advance(&mut fine, &mut snapped, width_fine(d.fonts, face, z, c.as_slice()).saturating_add(more));
                             let mut f = piece(FragKind::Word, t, c, wd, face, z, v.color);
                             f.wrap = j.saturating_add(1) == count && to < word.len() && soft.get(k).copied().unwrap_or(false);
-                            if j > 0 || k > 0 || !p.space {
+                            if kerned && (j > 0 || k > 0 || !p.space) {
                                 kern_join(d, p, &f);
                             }
                             push_piece(p, f);

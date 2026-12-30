@@ -1,52 +1,261 @@
-//! `text-wrap: balance` (CSS Text 4 §6.1): a block's lines are broken as if it were as narrow
-//! as it can be without taking more lines, so they come out about as long as each other. The
-//! block keeps its width (the lines are aligned in all of it); only the breaks move. As Blink
-//! does, the width is found by halving, and only a few lines are balanced.
+//! `text-wrap-style` (CSS Text 4 §6.1), as Blink's score-based line breaker does it. `balance`
+//! breaks a paragraph's lines to be about as long as each other, and `pretty` moves the breaks
+//! of its last lines when it would end in a line of one short word. Both keep the lines as many
+//! as they would be and leave the least total of the squares of the room left on them; the block
+//! keeps its width.
 
+use crate::block::{add, clamp, sub};
+use crate::float::Excl;
 use crate::{Box, Doc, Frag, FragKind};
 
-/// The most lines balanced: more are broken as usual.
+/// The most lines balanced: a paragraph of more is broken as usual.
 const MOST_LINES: usize = 6;
-/// The most widths tried.
-const TRIES: usize = 40;
+/// The last lines `pretty` may break again.
+const LAST_LINES: usize = 4;
+/// What a last line of one word costs `pretty`: a thousand pixels squared.
+const ORPHAN: i64 = 1_000_000 * 4096;
 
-/// How many lines pieces `frags` take `avail` wide, counting up to `most + 1`.
-fn count(d: &Doc, frags: &[Frag], avail: i64, most: usize) -> usize {
-    let mut n: usize = 0;
-    let mut start: usize = 0;
-    while start < frags.len() && n <= most {
-        start = crate::inline::next_line(d, frags, start, avail).max(start + 1).min(frags.len());
-        n = n.saturating_add(1);
-    }
-    n
+/// What tells how much room each line has: the floats `ex`, the block's content edges, the top
+/// of its first line, how tall a line is, and its `text-indent` with its keywords.
+#[derive(Clone, Copy, Drop)]
+pub struct Rooms<'a> {
+    pub ex: &'a [Excl],
+    pub l: i64,
+    pub r: i64,
+    pub y: i64,
+    pub line: i64,
+    pub indent: i64,
+    pub first: bool,
+    pub hanging: bool,
+    pub each: bool,
 }
 
-/// The width to break lines of pieces `frags` in, a block `avail` wide that balances its lines.
-/// Lines with floats or forced breaks among them are broken as usual (`avail`); an absolutely
-/// positioned box among them (out of the flow, taking no room on a line) doesn't stop it.
-pub fn width(d: &Doc, boxes: &[Box], frags: &[Frag], avail: i64) -> i64 {
-    for f in frags {
-        let out = f.kind == FragKind::Float && boxes.get(f.node).map(|b| b.out) == Some(true);
-        if (f.kind == FragKind::Float && !out) || f.kind == FragKind::Break {
-            return avail;
+/// The room on line `n`, which comes after a forced break or not.
+fn room(rooms: &Rooms, n: usize, after_break: bool) -> i64 {
+    let down = rooms.line.max(0).min(1 << 30).saturating_mul(n.min(1 << 20) as i64);
+    let y = add(rooms.y, down);
+    let (a, b) = crate::float::room(rooms.ex, rooms.l, rooms.r, y, add(y, rooms.line));
+    let affected = (n == 0 && rooms.first) || (rooms.each && after_break);
+    sub(sub(b, a), if affected != rooms.hanging { rooms.indent } else { 0 }).max(0)
+}
+
+/// A place a line may end: before piece `at`, `end` far along the pieces if it ends there
+/// (without the white space that hangs, with the hyphen shown), or `start` if one starts there.
+#[derive(Clone, Copy, Drop)]
+struct Stop {
+    at: usize,
+    start: i64,
+    end: i64,
+}
+
+/// Whether the text at piece `at` is in an element whose lines don't wrap: Blink breaks no line
+/// before one as it weighs the ways to break them.
+fn held(d: &Doc, frags: &[Frag], at: usize) -> bool {
+    match frags.get(at) {
+        Some(f) => (f.kind == FragKind::Word || f.kind == FragKind::Open) && !crate::build::wraps(crate::style_of(d, f.node).white_space),
+        _ => false,
+    }
+}
+
+/// The places a line may end in pieces `from..to`, `from` first and `to` last.
+fn stops(d: &Doc, frags: &[Frag], from: usize, to: usize) -> Vec<Stop> {
+    let mut out: Vec<Stop> = Vec::new();
+    out.push(Stop { at: from, start: 0, end: 0 });
+    let mut along: i64 = 0;
+    // The white space at the end so far, and whether the line that would start at the last stop
+    // has only white space on it.
+    let mut hang: i64 = 0;
+    let mut blank = true;
+    for i in from..to.min(frags.len()) {
+        let Some(f) = frags.get(i) else {
+            break
+        };
+        along = add(along, f.width);
+        if crate::inline::collapsible(d, f) {
+            hang = add(hang, f.width);
+        } else if !((f.kind == FragKind::Open || f.kind == FragKind::Close || f.kind == FragKind::Float) && f.width == 0) {
+            if blank {
+                let last = out.len().saturating_sub(1);
+                if let Some(s) = out.get_mut(last) {
+                    s.start = sub(along, f.width);
+                }
+                blank = false;
+            }
+            hang = 0;
+        }
+        if f.wrap && !blank {
+            let at = crate::inline::past_empty(frags, i.saturating_add(1)).min(to);
+            let hyphen = if f.kind == FragKind::Word && crate::text::ends_soft(f.text.as_slice()) {
+                crate::text::width_px(d.fonts, f.face, f.size, b"-")
+            } else {
+                0
+            };
+            if at < to && !held(d, frags, at) {
+                out.push(Stop { at, start: along, end: add(sub(along, hang), hyphen) });
+                blank = true;
+            }
         }
     }
-    let n = count(d, frags, avail, MOST_LINES);
-    if n < 2 || n > MOST_LINES {
-        return avail;
+    out.push(Stop { at: to, start: along, end: sub(along, hang) });
+    out
+}
+
+/// The best way to one stop with a number of lines: its cost, and the stop its last line starts
+/// at.
+#[derive(Clone, Copy, Drop)]
+struct Way {
+    cost: i64,
+    from: usize,
+}
+
+/// The ends of the lines that break `stops` into as many lines as there are `rooms`, best;
+/// none if they don't fit.
+fn best(stops: &[Stop], rooms: &[i64], pretty: bool) -> Option<Vec<usize>> {
+    let lines = rooms.len();
+    let last = stops.len().checked_sub(1)?;
+    let mut table: Vec<Vec<Option<Way>>> = Vec::new();
+    for n in 0..lines {
+        let avail = rooms.get(n).copied().unwrap_or(0);
+        let mut row: Vec<Option<Way>> = Vec::new();
+        for k in 0..stops.len() {
+            let mut way: Option<Way> = None;
+            let end = stops.get(k).map(|s| s.end).unwrap_or(0);
+            for q in 0..k {
+                let j = k.saturating_sub(q).saturating_sub(1);
+                let Some(s) = stops.get(j) else {
+                    break
+                };
+                let left = sub(avail, sub(end, s.start));
+                // Text may pass the edge by one layout unit, as in `next_line`.
+                if left < -1 {
+                    break;
+                }
+                let before = if n == 0 {
+                    if j == 0 { Some(0) } else { None }
+                } else {
+                    match table.get(n.saturating_sub(1)).and_then(|r: &Vec<Option<Way>>| r.get(j)) {
+                        Some(Some(w)) => Some(w.cost),
+                        _ => None,
+                    }
+                };
+                let Some(before) = before else {
+                    continue
+                };
+                let own = if pretty && k == last && n.saturating_add(1) == lines {
+                    if q == 0 { ORPHAN } else { 0 }
+                } else {
+                    let left = left.max(0).min(1 << 28);
+                    left.saturating_mul(left)
+                };
+                let cost = before.saturating_add(own);
+                // Of two as good, the one that breaks later.
+                if way.map(|w| cost < w.cost).unwrap_or(true) {
+                    way = Some(Way { cost, from: j });
+                }
+            }
+            row.push(way);
+        }
+        table.push(row);
     }
-    // The narrowest width taking `n` lines is in `(lo, hi]`.
-    let mut lo: i64 = 0;
-    let mut hi: i64 = avail.max(0);
-    let mut tries: usize = 0;
-    while hi.saturating_sub(lo) > 1 && tries < TRIES {
-        tries += 1;
-        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-        if count(d, frags, mid, n) <= n {
-            hi = mid;
-        } else {
-            lo = mid;
+    let mut ends: Vec<usize> = Vec::new();
+    let mut k = last;
+    for q in 0..lines {
+        let row = table.get(lines.saturating_sub(q).saturating_sub(1))?;
+        let w = (*row.get(k)?)?;
+        ends.push(stops.get(k)?.at);
+        k = w.from;
+    }
+    ends.reverse();
+    Some(ends)
+}
+
+/// Where each line of pieces `frags` from `start` on ends, for as many lines as are known: none
+/// for a block whose lines are broken as usual, which those after floats among the text are, and
+/// those with a word too long for its line. `style` is the block's `Style::wrap_style`.
+pub fn plan(d: &Doc, boxes: &[Box], frags: &[Frag], start: usize, style: u8, rooms: &Rooms) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    if style == 0 {
+        return out;
+    }
+    let mut text = false;
+    for i in start..frags.len() {
+        let Some(f) = frags.get(i) else {
+            break
+        };
+        let float = f.kind == FragKind::Float && boxes.get(f.node).map(|b| b.out) != Some(true);
+        if float && text {
+            return out;
+        }
+        text = text || !float;
+    }
+    let mut from = start;
+    let mut after_break = false;
+    // The paragraph so far: where it starts, and its lines' ends and rooms.
+    let mut top = start;
+    let mut ends: Vec<usize> = Vec::new();
+    let mut avail: Vec<i64> = Vec::new();
+    // The rooms Blink weighs them with, which take a `hanging` indent for a plain one.
+    let mut seen: Vec<i64> = Vec::new();
+    for _ in start..frags.len() {
+        if from >= frags.len() {
+            break;
+        }
+        let w = room(rooms, out.len().saturating_add(ends.len()), after_break);
+        let e = crate::inline::next_line(d, frags, from, w).max(from + 1).min(frags.len());
+        if crate::inline::measure(d, frags, from, e) > add(w, 1) {
+            return out;
+        }
+        ends.push(e);
+        avail.push(w);
+        seen.push(room(&Rooms { hanging: false, ..*rooms }, out.len().saturating_add(ends.len()).saturating_sub(1), after_break));
+        after_break = crate::inline::broken(frags, from, e);
+        from = e;
+        if after_break || from >= frags.len() {
+            let again = rebroken(d, frags, top, ends.as_slice(), avail.as_slice(), seen.as_slice(), style);
+            for k in again {
+                out.push(k);
+            }
+            ends = Vec::new();
+            avail = Vec::new();
+            seen = Vec::new();
+            top = from;
         }
     }
-    hi
+    out
+}
+
+/// The line ends of a paragraph from piece `top` on, whose lines would end at `ends` in rooms
+/// `avail`, `seen` being those they are weighed with.
+fn rebroken(d: &Doc, frags: &[Frag], top: usize, ends: &[usize], avail: &[i64], seen: &[i64], style: u8) -> Vec<usize> {
+    let n = ends.len();
+    let kept = ends.to_vec();
+    let Some(&to) = ends.last() else {
+        return kept
+    };
+    if n < 2 || (style == 1 && n > MOST_LINES) {
+        return kept;
+    }
+    // The lines before `skip` stay as they are.
+    let skip = if style == 1 { 0 } else { n.saturating_sub(LAST_LINES) };
+    if style == 2 {
+        let from = ends.get(n.saturating_sub(2)).copied().unwrap_or(top);
+        let short = crate::inline::measure(d, frags, from, to).saturating_mul(3) < avail.last().copied().unwrap_or(0);
+        if !short || stops(d, frags, from, to).len() > 2 {
+            return kept;
+        }
+    }
+    let from = if skip == 0 { top } else { ends.get(skip.saturating_sub(1)).copied().unwrap_or(top) };
+    let places = stops(d, frags, from, to);
+    let rooms = seen.get(skip..).map(|r| r.to_vec()).unwrap_or(Vec::new());
+    match best(places.as_slice(), rooms.as_slice(), style == 2) {
+        Some(more) => {
+            let mut out = kept;
+            out.truncate(skip);
+            for k in more {
+                out.push(k);
+            }
+            out
+        }
+        None => kept,
+    }
 }

@@ -1,0 +1,214 @@
+//! Words set with their font's own features: ligatures, alternates and numerals, from its
+//! `GSUB` (`shaping::simple`), as `visual::typeset` asks for them. A word keeps its text; a glyph
+//! put in place of some letters is a code point for the glyph itself (`font::GLYPHS`) followed
+//! by one for each of the letters, which is neither drawn nor measured (`raster::text::LETTERS`).
+//! So a word measures, cuts and draws as any text does, and `plain` gives back what it says.
+
+use crate::arabic::push_char;
+use crate::text::{Advances, pick};
+use font::{Font, GLYPHS};
+use raster::text::{LETTERS, LETTERS_END, invisible, next_char};
+use shaping::simple::{Plan, begins, plan, shape};
+use visual::typeset::{KERN, TAGS, Typeset, features};
+
+/// A font's plan for a set of features.
+#[derive(Clone, Drop)]
+pub struct Known {
+    face: usize,
+    set: u64,
+    plan: Plan,
+}
+
+/// The most plans kept, and the most letters of a word shaped together.
+const PLANS: usize = 32;
+const MOST: usize = 128;
+
+fn tags(set: u64) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut bit: u64 = 1;
+    for t in TAGS {
+        if set & bit != 0 && bit != KERN {
+            out.push(t);
+        }
+        bit = bit << 1;
+    }
+    out
+}
+
+/// Whether kerning is on.
+pub fn kerned(t: &Typeset) -> bool {
+    features(t, false) & KERN != 0
+}
+
+/// Whether `c` is shaped here: a letter, digit or sign of a script drawn in order.
+fn plainly(c: u32) -> bool {
+    c > 0x20 && c != 0xa0 && !invisible(c) && (c < 0x590 || (c >= 0x1e00 && c < 0x2000) || (c >= 0x2010 && c < LETTERS_END - LETTERS))
+}
+
+/// Whether a glyph was put in place of letters in `s`.
+pub fn shaped(s: &[u8]) -> bool {
+    s.iter().any(|&b| b == 0xf4)
+}
+
+/// `s` as it was before a glyph was put in place of its letters.
+pub fn plain(s: &[u8]) -> Vec<u8> {
+    if !shaped(s) {
+        return s.to_vec();
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (c, next) = next_char(s, i);
+        if c >= LETTERS && c < LETTERS_END {
+            push_char(&mut out, c - LETTERS);
+        } else if c < GLYPHS {
+            push_char(&mut out, c);
+        }
+        i = next.max(i.saturating_add(1));
+    }
+    out
+}
+
+/// `s` in pieces: each character, or each glyph with the letters it is for.
+pub fn units(s: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (c, next) = next_char(s, i);
+        let next = next.max(i.saturating_add(1)).min(s.len());
+        let part = if i < next { &s[i..next] } else { &s[0..0] };
+        if c >= LETTERS && c < LETTERS_END && out.len() > 0 {
+            if let Some(l) = out.last_mut() {
+                l.extend_from_slice(part);
+            }
+        } else {
+            out.push(part.to_vec());
+        }
+        i = next;
+    }
+    out
+}
+
+/// Where byte `k` of `s` is among the letters of the glyph it belongs to: where the glyph and
+/// its letters start and end, how many letters start before `k`, and how many there are. None
+/// for a byte of a character drawn as itself.
+pub fn within(s: &[u8], k: usize) -> Option<(usize, usize, i64, i64)> {
+    if !shaped(s) {
+        return None;
+    }
+    let mut from: usize = 0;
+    let mut before: i64 = 0;
+    let mut all: i64 = 0;
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (c, next) = next_char(s, i);
+        if c >= LETTERS && c < LETTERS_END {
+            all = all.saturating_add(1);
+            if i < k {
+                before = before.saturating_add(1);
+            }
+        } else {
+            if i >= k {
+                break;
+            }
+            from = i;
+            before = 0;
+            all = 0;
+        }
+        i = next.max(i.saturating_add(1));
+    }
+    if all == 0 { None } else { Some((from, i.min(s.len()), before, all)) }
+}
+
+/// The plan for `face` with the features of `set`, from those `known` or made now.
+fn planned(known: &mut Vec<Known>, font: &Font, face: usize, set: u64) -> usize {
+    for k in 0..known.len() {
+        if let Some(p) = known.get(k) {
+            if p.face == face && p.set == set {
+                return k;
+            }
+        }
+    }
+    if known.len() >= PLANS {
+        known.clear();
+    }
+    known.push(Known { face, set, plan: plan(font, tags(set).as_slice()) });
+    known.len().saturating_sub(1)
+}
+
+/// Letters `cps` as text: the glyphs that differ from their own put in place of them.
+fn write(font: &Font, p: &Plan, cps: &[u32], out: &mut Vec<u8>) {
+    let glyphs = shape(font, p, cps);
+    for k in 0..glyphs.len() {
+        let Some(&(g, from)) = glyphs.get(k) else {
+            break
+        };
+        let to = match glyphs.get(k.saturating_add(1)) {
+            Some(&(_, t)) => t,
+            None => cps.len(),
+        };
+        let one = cps.get(from).copied().unwrap_or(0);
+        if to == from.saturating_add(1) && font.glyph(one) == g {
+            push_char(out, one);
+            continue;
+        }
+        push_char(out, GLYPHS.saturating_add((g & 0xffff) as u32));
+        for j in from..to {
+            push_char(out, LETTERS.saturating_add(cps.get(j).copied().unwrap_or(0).min(LETTERS_END - LETTERS - 1)));
+        }
+    }
+}
+
+/// Word `s`, in face `face`, set with the features `t` asks for (`spaced`: with
+/// `letter-spacing`).
+pub fn set(fonts: &[Font], adv: &mut Advances, face: usize, t: &Typeset, spaced: bool, s: Vec<u8>) -> Vec<u8> {
+    let Some(font) = crate::text::face(fonts, face) else {
+        return s
+    };
+    if font.is_color() || s.len() == 0 {
+        return s;
+    }
+    let k = planned(&mut adv.plans, font, face, features(t, spaced));
+    let Some(known) = adv.plans.get(k) else {
+        return s
+    };
+    let p = &known.plan;
+    let mut cps: Vec<u32> = Vec::new();
+    let mut any = false;
+    let mut i: usize = 0;
+    for _ in 0..s.len() {
+        if i >= s.len() {
+            break;
+        }
+        let (c, next) = next_char(s.as_slice(), i);
+        any = any || c >= GLYPHS || (plainly(c) && begins(font, p, c));
+        cps.push(c);
+        i = next.max(i.saturating_add(1));
+    }
+    if !any {
+        return s;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut run: Vec<u32> = Vec::new();
+    for &c in cps.as_slice() {
+        if plainly(c) && pick(fonts, face, c) == face && run.len() < MOST {
+            run.push(c);
+            continue;
+        }
+        write(font, p, run.as_slice(), &mut out);
+        run = Vec::new();
+        // A character of the plane that stands for glyphs is its own glyph.
+        push_char(&mut out, if c >= GLYPHS { GLYPHS.saturating_add((font.mapped(c) & 0xffff) as u32) } else { c });
+    }
+    write(font, p, run.as_slice(), &mut out);
+    out
+}

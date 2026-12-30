@@ -6,7 +6,7 @@
 //! L2), mirroring each reversed run within the room it takes. A piece wholly right to left is
 //! drawn reversed (`arabic::shape`).
 
-use crate::{Doc, Frag, FragKind};
+use crate::{Doc, Frag, FragKind, style_of};
 use raster::text::next_char;
 
 /// A piece's class for the rules: strong left to right, strong right to left, European
@@ -186,7 +186,8 @@ pub fn cuts(s: &[u8], breaks: Vec<usize>) -> (Vec<usize>, Vec<bool>) {
 fn class(f: &Frag) -> u8 {
     match f.kind {
         FragKind::Word => {
-            let s = f.text.as_slice();
+            let text = if crate::features::shaped(f.text.as_slice()) { crate::features::plain(f.text.as_slice()) } else { Vec::new() };
+            let s = if text.len() > 0 { text.as_slice() } else { f.text.as_slice() };
             let mut has = [false; 4];
             let mut i: usize = 0;
             for _ in 0..s.len() {
@@ -656,7 +657,7 @@ pub fn levels(d: &Doc, frags: &[Frag], rtl: bool) -> Vec<u8> {
     let mut any = false;
     for f in frags {
         let c = class(f);
-        if c == R || override_of(d, f) == 1 {
+        if c == R || override_of(d, f) == 1 || (f.kind == FragKind::Open && style_of(d, f.node).rtl) {
             any = true;
         }
         cls.push(c);
@@ -935,10 +936,9 @@ fn room(f: &Frag) -> i64 {
 
 /// Puts the pieces `ls..le` of a line in visual order: the runs at each level from the
 /// highest down to 1 are reversed (rule L2), the spaces at the line's end being left to right
-/// (rule L1). Each reversed run's pieces are mirrored within the room the run takes; an
-/// element whose edges take no room then spans its contents, and another keeps its start on
-/// its left.
-pub fn reorder(frags: &mut [Frag], ls: usize, le: usize, levels: &[u8], rtl: bool) {
+/// (rule L1). Each reversed run's pieces are mirrored within the room the run takes, and
+/// each element's edges put around what is in it, by its direction.
+pub fn reorder(d: &Doc, frags: &mut [Frag], ls: usize, le: usize, levels: &[u8], rtl: bool) {
     let para: u8 = if rtl { 1 } else { 0 };
     if levels.len() < frags.len() || le > frags.len() || ls >= le {
         return;
@@ -980,9 +980,6 @@ pub fn reorder(frags: &mut [Frag], ls: usize, le: usize, levels: &[u8], rtl: boo
             top = top.max(v);
         }
     }
-    if top == 0 {
-        return;
-    }
     // The visual order, as numbers of pieces from `ls`.
     let mut ord: Vec<usize> = Vec::new();
     for k in 0..n {
@@ -1014,102 +1011,109 @@ pub fn reorder(frags: &mut [Frag], ls: usize, le: usize, levels: &[u8], rtl: boo
             }
         }
     }
-    // An element turned around keeps its start on its left and its end on its right.
+    // Each element's edges go around its pieces on the line, inner elements' first.
     let mut open: Vec<usize> = Vec::new();
-    for k in ls..le {
-        let Some(f) = frags.get(k) else {
+    for k in 0..n {
+        let Some(f) = frags.get(ls + k) else {
             break
         };
         if f.kind == FragKind::Open {
             open.push(k);
         } else if f.kind == FragKind::Close {
-            if let Some(o) = open.pop() {
-                let (ox, ow) = match frags.get(o) {
-                    Some(g) => (g.x, room(g)),
-                    None => (0, 0),
-                };
-                let (cx, cw) = match frags.get(k) {
-                    Some(g) => (g.x, room(g)),
-                    None => (0, 0),
-                };
-                // The room its contents take, drawn ones only.
-                let mut lo = i64::MAX;
-                let mut hi = i64::MIN;
-                for m in o.saturating_add(1)..k {
-                    if let Some(g) = frags.get(m) {
-                        if g.shown {
-                            lo = lo.min(g.x);
-                            hi = hi.max(g.x.saturating_add(room(g)));
-                        }
-                    }
-                }
-                if ow == 0 && cw == 0 && lo <= hi {
-                    // Edges that take no room: the element spans its contents.
-                    if let Some(g) = frags.get_mut(o) {
-                        g.x = lo;
-                    }
-                    if let Some(g) = frags.get_mut(k) {
-                        g.x = hi;
-                    }
-                } else if ox > cx || (ox == cx && ow > 0) {
-                    if let Some(g) = frags.get_mut(o) {
-                        g.x = cx;
-                    }
-                    if let Some(g) = frags.get_mut(k) {
-                        g.x = crate::block::clamp(ox.saturating_add(ow).saturating_sub(cw));
-                    }
-                }
+            let from = open.pop();
+            wrap(d, frags, ls, &mut ord, from, Some(k));
+        }
+    }
+    open.reverse();
+    for &k in open.as_slice() {
+        wrap(d, frags, ls, &mut ord, Some(k), None);
+    }
+}
+
+/// Puts the pieces that open (`from`) and end (`to`) an element, those of them that are on the
+/// line, on the left and right of what is in it.
+fn wrap(d: &Doc, frags: &mut [Frag], ls: usize, ord: &mut Vec<usize>, from: Option<usize>, to: Option<usize>) {
+    let Some(f) = from.or(to).and_then(|k| frags.get(ls.saturating_add(k))) else {
+        return
+    };
+    let rtl = style_of(d, f.node).rtl;
+    let (left, right) = if rtl { (to, from) } else { (from, to) };
+    // The two edges of an empty element are side by side.
+    if let (Some(k), Some(e), None) = (left, right, held(frags, ls, ord.as_slice(), from, to)) {
+        let mut seen = false;
+        let mut at: Option<usize> = None;
+        for q in 0..ord.len() {
+            if ord.get(q) == Some(&k) {
+                seen = true;
+            } else if ord.get(q) == Some(&e) && !seen {
+                at = Some(q);
+            }
+        }
+        if let Some(q) = at {
+            shift(frags, ls, ord, k, q, true);
+        }
+        return;
+    }
+    if let Some(k) = left {
+        if let Some((first, _)) = held(frags, ls, ord.as_slice(), from, to) {
+            shift(frags, ls, ord, k, first, true);
+        }
+    }
+    if let Some(k) = right {
+        if let Some((_, last)) = held(frags, ls, ord.as_slice(), from, to) {
+            shift(frags, ls, ord, k, last, false);
+        }
+    }
+}
+
+/// The places in `ord` of the first and the last drawn piece between `from` and `to`.
+fn held(frags: &[Frag], ls: usize, ord: &[usize], from: Option<usize>, to: Option<usize>) -> Option<(usize, usize)> {
+    let mut out: Option<(usize, usize)> = None;
+    for p in 0..ord.len() {
+        let Some(&k) = ord.get(p) else {
+            break
+        };
+        let inside = from.map(|a| k > a).unwrap_or(true) && to.map(|b| k < b).unwrap_or(true);
+        if inside && frags.get(ls.saturating_add(k)).map(|g| g.shown).unwrap_or(false) {
+            out = Some((out.map(|o| o.0).unwrap_or(p), p));
+        }
+    }
+    out
+}
+
+/// Moves piece `k` just before (or after) the one at place `at` of `ord`; those it passes take
+/// up the room it leaves.
+fn shift(frags: &mut [Frag], ls: usize, ord: &mut Vec<usize>, k: usize, at: usize, before: bool) {
+    let mut p = ord.len();
+    for q in 0..ord.len() {
+        if ord.get(q) == Some(&k) {
+            p = q;
+        }
+    }
+    let w = frags.get(ls.saturating_add(k)).map(|f| room(f)).unwrap_or(0);
+    // Its place once it is out of the order.
+    let to = if p < at { if before { at.saturating_sub(1) } else { at } } else if before { at } else { at.saturating_add(1) };
+    if p >= ord.len() || to == p || to >= ord.len() {
+        return;
+    }
+    let (a, b, by) = if p < to { (p.saturating_add(1), to.saturating_add(1), crate::block::sub(0, w)) } else { (to, p, w) };
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    for q in a..b {
+        if let Some(&j) = ord.get(q) {
+            if let Some(g) = frags.get_mut(ls.saturating_add(j)) {
+                g.x = crate::block::add(g.x, by);
+                lo = lo.min(g.x);
+                hi = hi.max(crate::block::add(g.x, room(g)));
             }
         }
     }
-    // An element that goes on past the line spans what follows its start; one that began on
-    // an earlier line spans what comes before its end.
-    for &o in open.as_slice() {
-        let zero = match frags.get(o) {
-            Some(g) => room(g) == 0,
-            None => false,
-        };
-        let mut lo = i64::MAX;
-        for m in o.saturating_add(1)..le {
-            if let Some(g) = frags.get(m) {
-                if g.shown && g.kind != FragKind::Close {
-                    lo = lo.min(g.x);
-                }
-            }
-        }
-        if zero && lo < i64::MAX {
-            if let Some(g) = frags.get_mut(o) {
-                g.x = lo;
-            }
-        }
+    if let (true, Some(f)) = (lo <= hi, frags.get_mut(ls.saturating_add(k))) {
+        f.x = if p < to { hi } else { crate::block::sub(lo, w) };
     }
-    let mut depth: usize = 0;
-    for k in ls..le {
-        let (kind, zero) = match frags.get(k) {
-            Some(g) => (g.kind, room(g) == 0),
-            None => break,
-        };
-        if kind == FragKind::Open {
-            depth = depth.saturating_add(1);
-        } else if kind == FragKind::Close {
-            if depth > 0 {
-                depth -= 1;
-            } else if zero {
-                let mut hi = i64::MIN;
-                for m in ls..k {
-                    if let Some(g) = frags.get(m) {
-                        if g.shown && g.kind != FragKind::Open {
-                            hi = hi.max(g.x.saturating_add(room(g)));
-                        }
-                    }
-                }
-                if hi > i64::MIN {
-                    if let Some(g) = frags.get_mut(k) {
-                        g.x = hi;
-                    }
-                }
-            }
-        }
+    if p < ord.len() {
+        ord.remove(p);
+        ord.insert(to.min(ord.len()), k);
     }
 }
 

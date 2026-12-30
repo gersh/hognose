@@ -2,6 +2,7 @@
 //! order CSS paints them, and the list drawn on a canvas.
 
 use crate::block::{add, clamp, get, sub};
+use crate::build::px;
 use crate::text::{Advances, FONTS, face, runs, size_of, width};
 use crate::{Box, Doc, FragKind, Kind, Layout, face_of, style_of, visual_of};
 use font::{Cache, Font};
@@ -95,7 +96,7 @@ pub fn canvas_color(d: &Doc, root: usize) -> u32 {
     0xffffffff
 }
 
-fn fill(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32) {
+pub fn fill(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32) {
     if w > 0 && h > 0 && argb >> 24 != 0 {
         out.push(Item::Fill { x, y, w, h, argb });
     }
@@ -149,7 +150,7 @@ fn base(b: &Border) -> u32 {
     if b.current { (b.color & 0xff000000) | 0xeeeeee } else { b.color }
 }
 
-fn side_color(b: &Border, shadowed: bool) -> u32 {
+pub fn side_color(b: &Border, shadowed: bool) -> u32 {
     match b.style {
         BorderStyle::Inset | BorderStyle::Groove => shade(base(b), shadowed),
         BorderStyle::Outset | BorderStyle::Ridge => shade(base(b), !shadowed),
@@ -159,7 +160,7 @@ fn side_color(b: &Border, shadowed: bool) -> u32 {
 
 /// The color of the inner half of a border side: a `groove`'s is shaded as `outset`, a
 /// `ridge`'s as `inset` (Chromium draws the outer half as the other); others are one color.
-fn inner_color(b: &Border, shadowed: bool) -> u32 {
+pub fn inner_color(b: &Border, shadowed: bool) -> u32 {
     match b.style {
         BorderStyle::Groove => shade(base(b), !shadowed),
         BorderStyle::Ridge => shade(base(b), shadowed),
@@ -169,7 +170,7 @@ fn inner_color(b: &Border, shadowed: bool) -> u32 {
 
 /// A ring of four sides inside the rectangle at `x`, `y`, `w`, `h`: widths and colors top,
 /// right, bottom, left; the top side broken between `gap`'s two x positions.
-fn ring(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, widths: [i64; 4], colors: [u32; 4], gap: Option<(i64, i64)>) {
+pub fn ring(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, widths: [i64; 4], colors: [u32; 4], gap: Option<(i64, i64)>) {
     let [t, r, bo, l] = widths;
     let inner = sub(h, add(t, bo));
     match gap {
@@ -290,6 +291,13 @@ fn decorate(d: &Doc, out: &mut Vec<Item>, b: &Box, skip_background: bool, legend
         v.border_right.current = false;
         v.border_bottom.current = false;
         v.border_left.current = false;
+    }
+    // Collapsed borders are drawn line by line (`collapse`).
+    if b.collapsed {
+        v.border_top.color = 0;
+        v.border_right.color = 0;
+        v.border_bottom.color = 0;
+        v.border_left.color = 0;
     }
     // A table's captions sit above and below its border; a fieldset's border goes through its
     // legend's middle.
@@ -471,25 +479,24 @@ pub fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &
         Some(p) => holders.get(k).copied().unwrap_or(None) != p,
         None => false,
     };
-    for s in l.spans.as_slice() {
-        // The spans of this context are the ones on its lines whose element is in its pieces.
-        if s.owner != i {
-            continue;
-        }
-        let mut mine = false;
-        let mut at: usize = 0;
-        for f in ifc.frags.as_slice() {
-            if f.kind == FragKind::Open && f.node == s.node {
-                mine = !left_out(at);
-                break;
-            }
-            at = at.saturating_add(1);
-        }
-        if !mine {
-            continue;
-        }
+    for &j in crate::spans::in_order(l.spans.as_slice(), ifc, i, holders.as_slice(), part).as_slice() {
+        let Some(s) = l.spans.get(j) else {
+            continue
+        };
         let v = visual_of(d, s.node);
         if !v.flow.visible || v.flow.faded {
+            continue;
+        }
+        // One that isn't split over lines is drawn as a block is.
+        if s.first && s.last && v.decor.back.clip != visual::backdrop::TEXT {
+            let mut q = crate::new_box(Kind::Block, s.node, i);
+            q.x = s.x;
+            q.y = s.y;
+            q.w = s.w;
+            q.h = s.h;
+            q.border = [v.border_top.width, v.border_right.width, v.border_bottom.width, v.border_left.width];
+            q.padding = [px(v.padding.top), px(v.padding.right), px(v.padding.bottom), px(v.padding.left)];
+            decorate(d, out, &q, false, None, Vec::new());
             continue;
         }
         // A span split over lines is rounded only where it starts and ends.
@@ -556,10 +563,28 @@ pub fn inline_content(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, adv: &
             Some(&(sx, sy)) if sx != 1_000_000 || sy != 1_000_000 => Some(crate::turned::scaled(f0, sx, sy)),
             _ => None,
         };
-        let f = match &scaled {
-            Some(g) => g,
-            None => f0,
+        // With `-webkit-line-clamp`, the last line shown ends in a mark, which hides what is after it.
+        let dots = match &ifc.dots {
+            Some(m) if m.at == k => Some(m),
+            _ => None,
         };
+        let cut = dots.map(|m| crate::line_clamp::cut(f0, m));
+        let f = match (&scaled, &cut) {
+            (Some(g), _) => g,
+            (None, Some(g)) => g,
+            _ => f0,
+        };
+        if let Some(m) = dots {
+            let o = visual_of(d, b.node);
+            if o.flow.visible && !left_out(k) {
+                let face = crate::face_of(d, b.node);
+                let (x, y) = (add(b.x, add(f0.x, m.mark)), add(b.y, sub(f0.baseline, f0.raise)));
+                out.push(Item::Text { x, y, face, size: o.font_size, argb: o.color, text: crate::ellipsis::MARK.to_vec(), italic: crate::slanted(d, b.node, face) });
+            }
+        }
+        if crate::line_clamp::hidden(ifc, k, f0.x) {
+            continue;
+        }
         if !f.shown || !(f.kind == FragKind::Word || f.kind == FragKind::Space) || left_out(k) {
             continue;
         }
@@ -811,6 +836,30 @@ fn intersect(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> (i64, i64, i64
     (x0, y0, sub(x1, x0).max(0), sub(y1, y0).max(0))
 }
 
+/// The backgrounds of the columns, row group and row that cell `i` is in, drawn behind it (CSS
+/// 2.1 §17.5.1).
+fn layers(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize) {
+    let Some(b) = get(l.boxes.as_slice(), i) else {
+        return
+    };
+    for &(node, x, y, w, h) in crate::columns::behind(d, l.boxes.as_slice(), i).as_slice() {
+        let v = visual_of(d, node);
+        if v.decor.gradient.is_none() && v.decor.back.url.is_none() {
+            fill(out, b.x, b.y, b.w, b.h, v.background);
+            continue;
+        }
+        let mut q = crate::new_box(Kind::Block, node, b.parent);
+        q.x = x;
+        q.y = y;
+        q.w = w;
+        q.h = h;
+        q.collapsed = true;
+        out.push(Item::Clip { x: b.x, y: b.y, w: b.w, h: b.h });
+        decorate(d, out, &q, false, None, Vec::new());
+        out.push(Item::Unclip);
+    }
+}
+
 /// What box `b` draws itself, before its children: its background and borders, then (inside
 /// its clip, if its `overflow` clips, which is left open for its children) an image, a form
 /// control, its lines. Returns whether it opened a clip.
@@ -823,6 +872,9 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
     let mut clipped = false;
     // A hidden box draws nothing of its own; its lines are drawn word by word as theirs are.
     let shown = b.kind == Kind::Anonymous || visual_of(d, b.node).flow.visible;
+    if shown && (b.kind == Kind::Cell || b.kind == Kind::Anonymous) {
+        layers(d, l, out, i);
+    }
     if b.kind != Kind::Root && b.kind != Kind::Anonymous && b.kind != Kind::Row {
         let body = body_of(d, root);
         let propagated = visual_of(d, root).background >> 24 == 0;
@@ -837,13 +889,27 @@ fn own_items(d: &Doc, l: &Layout, out: &mut Vec<Item>, i: usize, root: usize, ad
             };
             let v = visual_of(d, b.node);
             let mask = if v.decor.back.clip == visual::backdrop::TEXT { crate::through::mask(d, l, i, adv) } else { Vec::new() };
-            decorate(d, out, b, skip, legend, mask);
+            if b.pieces.len() > 1 {
+                // Broken across columns, each fragment is drawn, with the borders it has.
+                for q in crate::multicol::fragments(b) {
+                    decorate(d, out, &q, skip, None, Vec::new());
+                }
+            } else {
+                decorate(d, out, b, skip, legend, mask);
+            }
+            crate::multicol::rules(d, out, b);
+            if b.collapsed && b.kind == Kind::Table {
+                crate::collapse::gaps(l.boxes.as_slice(), b, out);
+            }
             crate::dash::outline(out, &visual_of(d, b.node), (b.x, b.y, b.w, b.h));
         }
         if visual_of(d, b.node).flow.clips {
             open_clip(d, out, b);
             clipped = true;
         }
+    }
+    if shown && b.collapsed && b.kind != Kind::Table {
+        crate::collapse::cell(l.boxes.as_slice(), i, out);
     }
     // A closed details' slot clips what is in it away: it is no height.
     if b.slot {

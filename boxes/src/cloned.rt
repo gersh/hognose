@@ -1,0 +1,137 @@
+//! `box-decoration-break: clone` (CSS Fragmentation 3 §5.4) on inline elements: where a line
+//! ends in one, its margin, border and padding end there and start again on the next line, taking
+//! their room on both. The line gets pieces that close the element, and the next one pieces that
+//! open it, as if it were two elements; `Frag::extra` marks them, and they go when the lines are
+//! laid out again.
+
+use crate::block::add;
+use crate::build::edge_piece;
+use crate::{Doc, Frag, FragKind, style_of, visual_of};
+
+fn clones(d: &Doc, f: &Frag) -> bool {
+    visual_of(d, f.node).fragment.clone
+}
+
+/// Whether any of `frags` opens such an element.
+pub fn any(d: &Doc, frags: &[Frag]) -> bool {
+    frags.iter().any(|f| f.kind == FragKind::Open && clones(d, f))
+}
+
+/// `frags` without the pieces added at lines' ends.
+pub fn plain(frags: &[Frag]) -> Vec<Frag> {
+    let mut out: Vec<Frag> = Vec::new();
+    for f in frags {
+        if !f.extra {
+            out.push(f.clone());
+        }
+    }
+    out
+}
+
+/// The pieces that opened the elements still open where the line `frags[ls..le]` ends, `open`
+/// being those open where it starts; from the outermost that clones its edges, if one does.
+fn left_open(d: &Doc, frags: &[Frag], open: &[usize], ls: usize, le: usize) -> Vec<usize> {
+    let mut stack = open.to_vec();
+    for k in ls..le.min(frags.len()) {
+        if let Some(f) = frags.get(k) {
+            if f.kind == FragKind::Open {
+                stack.push(k);
+            } else if f.kind == FragKind::Close {
+                stack.pop();
+            }
+        }
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for &k in stack.as_slice() {
+        if let Some(f) = frags.get(k) {
+            if out.len() > 0 || clones(d, f) {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// How much room the edges added at the end of the line `frags[ls..le]` take when it is broken:
+/// those of elements open from earlier lines (Chromium leaves out the others).
+pub fn ends(d: &Doc, frags: &[Frag], open: &[usize], ls: usize, le: usize) -> i64 {
+    let mut out: i64 = 0;
+    for &k in left_open(d, frags, open, ls, le).as_slice() {
+        if let Some(f) = frags.get(k) {
+            if k < ls && clones(d, f) {
+                out = add(out, edge_piece(d, FragKind::Close, f.node, f.shift, false).width);
+            }
+        }
+    }
+    out
+}
+
+/// How much further the line `frags[ls..le]`, which goes on, reaches for `text-align`: Chromium
+/// counts the right edges of the elements that start on it and clone them twice.
+pub fn twice(d: &Doc, frags: &[Frag], open: &[usize], ls: usize, le: usize) -> i64 {
+    let mut out: i64 = 0;
+    for &k in left_open(d, frags, open, ls, le).as_slice() {
+        if let Some(f) = frags.get(k) {
+            if k >= ls && clones(d, f) {
+                let side = if style_of(d, f.node).rtl { FragKind::Open } else { FragKind::Close };
+                out = add(out, edge_piece(d, side, f.node, f.shift, false).width);
+            }
+        }
+    }
+    out
+}
+
+/// The pieces to put at the end of the line `frags[ls..le]`: those that end the line, then
+/// those that start the next.
+pub fn edges(d: &Doc, frags: &[Frag], open: &[usize], ls: usize, le: usize) -> (Vec<Frag>, Vec<Frag>) {
+    let stack = left_open(d, frags, open, ls, le);
+    let mut close: Vec<Frag> = Vec::new();
+    let mut again: Vec<Frag> = Vec::new();
+    for &k in stack.as_slice() {
+        if let Some(f) = frags.get(k) {
+            let cut = !clones(d, f);
+            let mut c = edge_piece(d, FragKind::Close, f.node, f.shift, cut);
+            c.extra = true;
+            close.push(c);
+            let mut o = edge_piece(d, FragKind::Open, f.node, f.shift, cut);
+            o.extra = true;
+            again.push(o);
+        }
+    }
+    close.reverse();
+    (close, again)
+}
+
+/// The edges of the elements open so far that clone them, as `block::ifc_intrinsic` counts the
+/// room they take at the start and end of each line.
+#[derive(Drop)]
+pub struct Open {
+    each: Vec<(i64, i64)>,
+    pub start: i64,
+    pub end: i64,
+}
+
+impl Open {
+    pub fn new() -> Open {
+        Open { each: Vec::new(), start: 0, end: 0 }
+    }
+
+    /// Goes past piece `f`.
+    pub fn pass(&mut self, d: &Doc, f: &Frag) {
+        if f.kind == FragKind::Open {
+            let e = if clones(d, f) {
+                (f.width, edge_piece(d, FragKind::Close, f.node, f.shift, false).width)
+            } else {
+                (0, 0)
+            };
+            self.each.push(e);
+            self.start = add(self.start, e.0);
+            self.end = add(self.end, e.1);
+        } else if f.kind == FragKind::Close {
+            if let Some(e) = self.each.pop() {
+                self.start = crate::block::sub(self.start, e.0);
+                self.end = crate::block::sub(self.end, e.1);
+            }
+        }
+    }
+}

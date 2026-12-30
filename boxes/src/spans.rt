@@ -1,0 +1,279 @@
+//! The boxes of the inline elements on each line (CSS 2.1 §9.4.2), as Chromium reports them.
+
+use crate::block::{add, clamp, get, or_zero, sub};
+use crate::build::px;
+use crate::text::metrics;
+use crate::{Box, Doc, FragKind, Ifc, Span, face_of, style_of, visual_of};
+use css::cascade::Display;
+
+/// The border box of inline element `node` on a line, from `start` to `end` across, on the
+/// page.
+fn span(d: &Doc, node: usize, face: usize, size: i64, baseline: i64, start: i64, end: i64, ends: (bool, bool)) -> Span {
+    let v = visual_of(d, node);
+    let (mut a, mut ds, _) = metrics(d.fonts, face, size);
+    // `text-box-trim` on an inline element trims its own box alone.
+    let trim = v.fragment.trim;
+    if trim != 0 {
+        let (over, under) = crate::text_box::reach(d, node);
+        a = if trim == visual::fragment::TRIM_END { a } else { over };
+        ds = if trim == visual::fragment::TRIM_START { ds } else { under };
+    }
+    let top = clamp(a.saturating_add(px(v.padding.top)).saturating_add(v.border_top.width));
+    let bottom = clamp(ds.saturating_add(px(v.padding.bottom)).saturating_add(v.border_bottom.width));
+    Span { node, x: start, y: sub(baseline, top), w: sub(end, start).max(0), h: add(top, bottom), first: ends.0, last: ends.1, ended: if style_of(d, node).rtl { ends.0 } else { ends.1 }, owner: crate::NOBODY }
+}
+
+/// The boxes of the inline elements on every line, on the page.
+pub fn spans(d: &Doc, boxes: &[Box], ifcs: &[Ifc]) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    // In the order of the boxes, so an element's pieces are in order.
+    for o in boxes {
+        let Some(ifc) = o.ifc.and_then(|k| ifcs.get(k)) else {
+            continue
+        };
+        let from = out.len();
+        spans_of(d, boxes, ifc, o.x, o.y, &mut out);
+        for k in from..out.len() {
+            if let Some(s) = out.get_mut(k) {
+                let (dx, dy) = crate::relative::shifted(d, boxes, s.node, ifc.owner);
+                s.owner = ifc.owner;
+                s.x = add(s.x, dx);
+                s.y = add(s.y, dy);
+            }
+        }
+    }
+    out
+}
+
+/// The boxes of the inline elements on the lines of `ifc`, whose owner's border box is at
+/// (`ox`, `oy`), before their own offsets move them.
+pub fn spans_of(d: &Doc, boxes: &[Box], ifc: &Ifc, ox: i64, oy: i64, out: &mut Vec<Span>) {
+    let Some(o) = get(boxes, ifc.owner) else {
+        return
+    };
+    // How far the elements open from line to line are below each line's baseline.
+    let mut raised = ifc.raised.iter();
+    // Elements open: the element, where its box starts on this line, its face and size,
+    // how far its baseline is below the line's, and whether it started on this line.
+    let mut open: Vec<(usize, i64, usize, i64, i64, bool)> = Vec::new();
+    // In right-to-left text: whether each of them runs right to left, where the piece that
+    // opens it ends, and how far left and right what is in it reaches.
+    let turned = style_of(d, o.node).rtl || ifc.frags.iter().any(|f| f.kind == FragKind::Open && style_of(d, f.node).rtl);
+    let mut reach: Vec<(bool, i64, i64, i64)> = Vec::new();
+    for n in 0..ifc.lines.len() {
+        let Some(l) = ifc.lines.get(n) else {
+            break
+        };
+        let mut line_start: Option<i64> = None;
+        let mut line_end: i64 = 0;
+        // A line of no height still has boxes if there is anything on it.
+        let mut full = l.height > 0;
+        let end = l.end.min(ifc.frags.len());
+        for j in l.start..end {
+            let f = &ifc.frags[j];
+            // The line's left: its first piece's, unless right-to-left text was reordered.
+            line_start = Some(match line_start {
+                Some(x) => x.min(f.x),
+                None => f.x,
+            });
+            full = full || f.kind == FragKind::Break || f.kind == FragKind::Atom || (f.kind == FragKind::Word && f.shown);
+            if f.shown {
+                line_end = line_end.max(clamp(f.x.saturating_add(f.width)));
+            }
+        }
+        let ls = line_start.unwrap_or(0);
+        for k in 0..open.len() {
+            let raise = raised.next().copied().unwrap_or(0);
+            if let Some(o) = open.get_mut(k) {
+                o.1 = ls;
+                o.4 = raise;
+                o.5 = false;
+            }
+        }
+        for r in reach.iter_mut() {
+            *r = (r.0, 0, i64::MAX, i64::MIN);
+        }
+        let mut shown_end = i64::MIN;
+        let mut shown_start = i64::MAX;
+        // A <br> on a right-to-left line is at its left end.
+        let rtl = style_of(d, o.node).rtl;
+        for j in l.start..end {
+            let f = &ifc.frags[j];
+            if f.shown && f.kind != FragKind::Break {
+                // The furthest right, which on a line with right-to-left text may not be
+                // the last piece's end.
+                shown_end = shown_end.max(clamp(f.x.saturating_add(f.width)));
+                shown_start = shown_start.min(f.x);
+            }
+            if turned && f.shown && f.kind != FragKind::Break {
+                // (An element's own end is not in it.)
+                let mut left = if f.kind == FragKind::Close { reach.len().saturating_sub(1) } else { reach.len() };
+                for r in reach.iter_mut() {
+                    if left > 0 {
+                        *r = (r.0, r.1, r.2.min(f.x), r.3.max(add(f.x, f.width)));
+                        left -= 1;
+                    }
+                }
+            }
+            if turned && f.kind == FragKind::Open {
+                let v = visual_of(d, f.node);
+                let mr = if f.cut { 0 } else { or_zero(v.margin.right, 0) };
+                reach.push((style_of(d, f.node).rtl, sub(add(f.x, f.width), mr), i64::MAX, i64::MIN));
+            }
+            if f.kind == FragKind::Open {
+                let ml = if f.cut { 0 } else { or_zero(visual_of(d, f.node).margin.left, 0) };
+                open.push((f.node, clamp(f.x.saturating_add(ml)), f.face, f.size, f.raise, !f.cut));
+            } else if f.kind == FragKind::Break && d.dom.element(f.node).is_some() {
+                // A <br> gets an empty box where the line ends, as browsers report it.
+                let base = clamp(oy.saturating_add(l.baseline).saturating_add(f.raise));
+                let at = if rtl && shown_start < i64::MAX {
+                    shown_start
+                } else if shown_end > i64::MIN {
+                    shown_end
+                } else {
+                    f.x
+                };
+                // In columns, one is reported as if its block's first fragment held its line.
+                let (bx, by) = crate::multicol::unmoved(boxes, ifc, n);
+                let (x, base) = (add(add(ox, at), bx), add(base, by));
+                // (It has a width if the ellipsis of `-webkit-line-clamp` is in it.)
+                out.push(span(d, f.node, f.face, f.size, base, x, add(x, f.width), (true, true)));
+            } else if f.kind == FragKind::Close {
+                if let Some((n, start, face, size, shift, first)) = open.pop() {
+                    let mr = if f.cut { 0 } else { or_zero(visual_of(d, n).margin.right, 0) };
+                    let mut right = sub(add(f.x, f.width), mr);
+                    let mut start = start;
+                    let mut ends = (first, !f.cut);
+                    if let Some((rtl, opened, lo, hi)) = reach.pop() {
+                        if rtl {
+                            let ml = if f.cut { 0 } else { or_zero(visual_of(d, n).margin.left, 0) };
+                            ends = (!f.cut, first);
+                            start = if f.cut && lo <= hi { lo } else { add(f.x, ml) };
+                            right = if first { opened } else if lo <= hi { hi } else { add(f.x, f.width) };
+                        } else if !first && lo <= hi {
+                            start = lo;
+                        }
+                    }
+                    let base = clamp(oy.saturating_add(l.baseline).saturating_add(shift));
+                    if full {
+                        out.push(span(d, n, face, size, base, add(ox, start), add(ox, right), ends));
+                    } else if first {
+                        // An empty element on a line of no height (only empty elements and
+                        // collapsed spaces): Chromium's box for it is empty, where the line
+                        // starts.
+                        out.push(Span { node: n, x: add(ox, start), y: add(oy, l.top), w: 0, h: 0, first: true, last: true, ended: true, owner: crate::NOBODY });
+                    }
+                }
+            }
+        }
+        if full {
+            let mut each = reach.iter();
+            for &(n, start, face, size, shift, first) in open.as_slice() {
+                let base = clamp(oy.saturating_add(l.baseline).saturating_add(shift));
+                let (mut x0, mut x1) = (start, line_end);
+                let mut ends = (first, false);
+                if let Some(&(rtl, opened, lo, hi)) = each.next() {
+                    if rtl {
+                        ends = (false, first);
+                    }
+                    if lo <= hi {
+                        x0 = if first && !rtl { start } else { lo };
+                        x1 = if first && rtl { opened } else { hi };
+                    }
+                }
+                out.push(span(d, n, face, size, base, add(ox, x0), add(ox, x1), ends));
+            }
+        }
+    }
+}
+
+/// Whether inline element `n` is one Chromium culls, drawing no box of its own: it has no
+/// border, padding, background or shadow, and isn't positioned.
+pub fn culled(d: &Doc, n: usize) -> bool {
+    let v = visual_of(d, n);
+    let sides = v.border_top.width == 0 && v.border_right.width == 0 && v.border_bottom.width == 0
+        && v.border_left.width == 0 && px(v.padding.top) == 0 && px(v.padding.right) == 0
+        && px(v.padding.bottom) == 0 && px(v.padding.left) == 0;
+    sides && v.background >> 24 == 0 && v.decor.gradient.is_none() && v.decor.count == 0
+        && v.flow.position == visual::Position::Static
+}
+
+/// More pieces for culled inline elements: each piece on a line of an inline element that isn't
+/// culled counts toward the rectangles of the culled elements around it (up to the first that
+/// isn't) that have its font's metrics, as Chromium reports a culled inline's rectangle: its own text at its
+/// own font's height, with the boxes in it of the same font.
+pub fn culled_spans(d: &Doc, spans: &[Span]) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    for k in 0..spans.len() {
+        let Some(s) = spans.get(k) else {
+            break
+        };
+        if d.dom.element(s.node).is_none() || culled(d, s.node) {
+            continue;
+        }
+        let mut a = d.dom.parent(s.node);
+        for _ in 0..64 {
+            let Some(p) = a else {
+                break
+            };
+            if style_of(d, p).display == Display::Contents {
+                a = d.dom.parent(p);
+                continue;
+            }
+            if !has_span(spans, p) || !culled(d, p) {
+                break;
+            }
+            // The same font metrics (ascent, descent and line gap), as Chromium compares them.
+            let theirs = metrics(d.fonts, face_of(d, s.node), visual_of(d, s.node).font_size);
+            if metrics(d.fonts, face_of(d, p), visual_of(d, p).font_size) == theirs {
+                out.push(Span { node: p, ..*s });
+            }
+            a = d.dom.parent(p);
+        }
+    }
+    out
+}
+
+/// Whether element `n` has a piece on some line (it is an inline element).
+fn has_span(spans: &[Span], n: usize) -> bool {
+    for k in 0..spans.len() {
+        if let Some(s) = spans.get(k) {
+            if s.node == n {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Which of `spans` are on the lines of `ifc`, box `owner`'s, and belong to elements whose place
+/// in it is in context `part` by `holders` (any, if None): an element's before those of the elements in it, which open after it.
+pub fn in_order(spans: &[Span], ifc: &Ifc, owner: usize, holders: &[Option<usize>], part: Option<Option<usize>>) -> Vec<usize> {
+    let mut opened: Vec<(usize, usize)> = Vec::new();
+    for j in 0..spans.len() {
+        let Some(s) = spans.get(j) else {
+            break
+        };
+        if s.owner != owner {
+            continue;
+        }
+        let Some(at) = ifc.frags.iter().position(|f| f.kind == FragKind::Open && f.node == s.node) else {
+            continue
+        };
+        if part.is_some() && Some(holders.get(at).copied().unwrap_or(None)) != part {
+            continue;
+        }
+        let mut after: usize = 0;
+        for o in opened.as_slice() {
+            if o.0 > at {
+                after = after.saturating_add(1);
+            }
+        }
+        opened.insert(opened.len().saturating_sub(after), (at, j));
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for o in opened.as_slice() {
+        out.push(o.1);
+    }
+    out
+}

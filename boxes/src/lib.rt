@@ -47,6 +47,11 @@ pub mod order;
 pub mod wbr;
 pub mod wrap;
 pub mod line_clamp;
+pub mod cloned;
+pub mod collapse;
+pub mod columns;
+pub mod features;
+pub mod text_box;
 pub mod text_shadow;
 pub mod ellipsis;
 pub mod fieldset;
@@ -72,6 +77,7 @@ pub mod subgrid;
 pub mod position;
 pub mod round;
 pub mod spacing;
+pub mod spans;
 pub mod spread;
 pub mod backdrop;
 pub mod balance;
@@ -82,6 +88,7 @@ pub mod svg_arc;
 pub mod svg_clip;
 pub mod svg_css;
 pub mod turned;
+pub mod valign;
 pub mod hit_parts;
 pub mod lifted;
 pub mod relative;
@@ -209,6 +216,21 @@ pub struct Box {
     pub col_edges: Vec<(i64, i64)>,
     pub row_edges: Vec<(i64, i64)>,
     pub out: bool,
+    /// In the columns of a multi-column container: its place and size in their single column,
+    /// and, where it is broken across columns, its fragments' (left, top, width, height) from
+    /// its own top left, in order.
+    pub home: Option<[i64; 4]>,
+    pub pieces: Vec<[i64; 4]>,
+    /// For a multi-column container: the boxes that went into its columns, and where the rules
+    /// between them are drawn (middle, top, height), from its top left.
+    pub settled: Vec<usize>,
+    pub rules: Vec<[i64; 3]>,
+    /// For a table: what is known of its columns.
+    pub columns: columns::Grid,
+    /// For a table and its cells: whether their borders collapse; and the row a cell starts in,
+    /// known in such a table only.
+    pub collapsed: bool,
+    pub row: usize,
 }
 
 pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
@@ -224,6 +246,13 @@ pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
         area_h: None,
         col_edges: Vec::new(),
         row_edges: Vec::new(),
+        home: None,
+        pieces: Vec::new(),
+        settled: Vec::new(),
+        rules: Vec::new(),
+        columns: columns::none(),
+        collapsed: false,
+        row: 0,
         x: 0,
         y: 0,
         w: 0,
@@ -319,6 +348,8 @@ pub struct Frag {
     pub shown: bool,
     /// How far its baseline is below the line's, from `vertical-align: sub` and `super`.
     pub shift: i64,
+    /// How far its baseline is below the line's in all, on the line it is on.
+    pub raise: i64,
     /// The kerning with the next word added to its width, which bidi takes back if they are
     /// drawn apart.
     pub kern: i64,
@@ -328,6 +359,8 @@ pub struct Frag {
     /// For an inline element's edge: whether a block interrupts it there, so it has no margin,
     /// border or padding.
     pub cut: bool,
+    /// Whether it was added at a line's end (`cloned`).
+    pub extra: bool,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -347,6 +380,13 @@ pub struct Ifc {
     pub owner: usize,
     pub frags: Vec<Frag>,
     pub lines: Vec<Line>,
+    /// For each line in turn, how far below its baseline those of the inline elements open from
+    /// earlier lines are, the outermost first.
+    pub raised: Vec<i64>,
+    /// How far each line was moved into its column, in a multi-column container.
+    pub moved: Vec<(i64, i64)>,
+    /// The mark that ends its last line shown, with `-webkit-line-clamp`.
+    pub dots: Option<line_clamp::Dots>,
 }
 
 /// An inline element's border box on one line, on the page.
@@ -357,10 +397,12 @@ pub struct Span {
     pub y: i64,
     pub w: i64,
     pub h: i64,
-    /// Whether the element starts and ends on this line, so this piece has its left and
-    /// right borders.
+    /// Whether this piece has the element's left and right borders: it starts and ends on this
+    /// line (ends and starts, right to left).
     pub first: bool,
     pub last: bool,
+    /// Whether the element ends on this line.
+    pub ended: bool,
     /// The box whose lines it is on, or `NOBODY`.
     pub owner: usize,
 }
@@ -522,14 +564,14 @@ fn groups(boxes: &[Box], spans: &mut Vec<Span>) {
                 let y0 = s.y.min(b.y);
                 let x1 = block::add(s.x, s.w).max(block::add(b.x, b.w));
                 let y1 = block::add(s.y, s.h).max(block::add(b.y, b.h));
-                out[k] = Span { node: g, x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), first: true, last: true, owner: NOBODY };
+                out[k] = Span { node: g, x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), first: true, last: true, ended: true, owner: NOBODY };
                 found = true;
                 break;
             }
             k += 1;
         }
         if !found {
-            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true, owner: NOBODY });
+            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true, ended: true, owner: NOBODY });
         }
     }
     spans.extend_from_slice(out.as_slice());
@@ -614,6 +656,10 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
     let d = &narrowed;
     let mut adv = text::Advances::new();
     let (mut boxes, mut ifcs) = build::build(d, root, &mut adv);
+    // Collapsed borders have the widths the tables settle on.
+    let settled = collapse::settle(d, &mut boxes);
+    let collapsed = Doc { visuals: if settled.len() > 0 { settled.as_slice() } else { d.visuals }, ..*d };
+    let d = &collapsed;
     block::intrinsic(d, &mut boxes, &ifcs);
     block::widths(d, &mut boxes, &ifcs);
     block::heights(d, &mut boxes, &mut ifcs);
@@ -621,16 +667,17 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
     let wraps = relative::wraps(d, boxes.as_slice());
     block::place(&mut boxes);
     position::place(d, &mut boxes);
-    let mut spans = inline::spans(d, &boxes, &ifcs);
+    let mut spans = spans::spans(d, &boxes, &ifcs);
     let wraps = relative::placed(d, boxes.as_slice(), spans.as_slice(), wraps);
     relative::move_lines(d, boxes.as_slice(), &mut ifcs);
     let lifted = lifted::find(d, &mut boxes, ifcs.as_slice());
     let ranks = if lifted.len() > 0 { control::tree_rank(d) } else { Vec::new() };
-    let culled = inline::culled_spans(d, spans.as_slice());
+    let culled = spans::culled_spans(d, spans.as_slice());
     spans.extend_from_slice(culled.as_slice());
     let scales = turned::scales(d, boxes.as_slice());
     turned::scale_spans(boxes.as_slice(), ifcs.as_slice(), scales.as_slice(), &mut spans);
     groups(&boxes, &mut spans);
+    columns::spans(d, boxes.as_slice(), &mut spans);
     let width = full.max(0).min(1 << 20) * 64;
     let mut height = d.height.max(0).min(1 << 20) * 64;
     if boxes.len() > 0 {

@@ -529,7 +529,12 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
     let mut trailing: i64 = 0;
     // The spaces at the end of `unit` (where spaces don't wrap): they hang at the end of a line.
     let mut unit_trailing: i64 = 0;
+    let mut cloned = crate::cloned::Open::new();
     for f in ifc.frags.as_slice() {
+        if f.extra {
+            continue;
+        }
+        cloned.pass(d, f);
         if f.kind == FragKind::Float && crate::position::is_out(boxes, f.node) {
             continue;
         }
@@ -560,16 +565,18 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
             line = clamp(line.saturating_add(b));
         } else if f.kind == FragKind::Space {
             line = clamp(line.saturating_add(b));
-            trailing = clamp(trailing.saturating_add(b));
+            // Preserved ones count at a line's end; where they wrap, they hang past its narrowest.
+            let kept = !crate::inline::collapsible(d, f);
+            trailing = if kept { 0 } else { clamp(trailing.saturating_add(b)) };
             if !f.wrap {
                 unit = clamp(unit.saturating_add(a));
-                unit_trailing = clamp(unit_trailing.saturating_add(a));
+                unit_trailing = if kept { 0 } else { clamp(unit_trailing.saturating_add(a)) };
             }
         } else if f.kind == FragKind::Break {
-            max = max.max(sub(line, trailing));
-            min = min.max(sub(unit, unit_trailing));
-            line = 0;
-            unit = 0;
+            max = max.max(add(sub(line, trailing), cloned.end));
+            min = min.max(add(sub(unit, unit_trailing), cloned.end));
+            line = cloned.start;
+            unit = cloned.start;
             trailing = 0;
             unit_trailing = 0;
         } else if f.kind == FragKind::Open || f.kind == FragKind::Close {
@@ -579,8 +586,8 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
             line = clamp(line.saturating_add(b));
         } else if let Some(w) = crate::wrap::narrowest(d, f) {
             // A word that may break after any letter: alone, as narrow as its widest letter.
-            min = min.max(sub(unit, unit_trailing)).max(w);
-            unit = 0;
+            min = min.max(add(sub(unit, unit_trailing), cloned.end)).max(add(w, add(cloned.start, cloned.end)));
+            unit = cloned.start;
             line = clamp(line.saturating_add(b));
             trailing = 0;
             unit_trailing = 0;
@@ -597,8 +604,8 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
             } else {
                 0
             };
-            min = min.max(add(sub(unit, unit_trailing), hyphen));
-            unit = 0;
+            min = min.max(add(add(sub(unit, unit_trailing), hyphen), cloned.end));
+            unit = cloned.start;
             unit_trailing = 0;
         }
     }
@@ -638,7 +645,7 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
         let k = boxes[i].kind;
         let node = boxes[i].node;
         let v = sized_visual(d, node);
-        let (mut min, mut max) = if k == Kind::Image {
+        let (min, max) = if k == Kind::Image {
             // Percentages of a width not yet known don't count, but a percentage width makes
             // it compressible, needing no room at least (CSS Sizing 3 §5.2.2), except in the
             // table cells Chromium sizes.
@@ -680,6 +687,7 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
             }
             (min, max.max(min))
         };
+        let (mut min, mut max) = crate::multicol::intrinsic(d, boxes.as_slice(), i, (min, max));
         if i < boxes.len() {
             boxes[i].content_min = clamp(min);
         }
@@ -856,7 +864,7 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         let parent_height = if boxes[i].in_grid && !boxes[i].out { boxes[i].area_h } else { parent_height };
         // In a multi-column container, a box's containing block is its column.
         let cw = match get(boxes.as_slice(), p) {
-            Some(b) if !boxes[i].out => match crate::multicol::columns(d, b) {
+            Some(b) if !boxes[i].out && !crate::multicol::spans(d, &boxes[i]) => match crate::multicol::columns(d, b) {
                 Some((_, w, _)) => w,
                 None => cw,
             },
@@ -942,6 +950,10 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                 let mr = or_zero(v.margin.right, cw);
                 let avail = sub(cw, add(add(ml, mr), extra)).max(0);
                 width = intrinsic_width(&v, &boxes[i], avail);
+                // A button's automatic width shrinks to fit whatever its `display` (HTML §15.5.2).
+                if width.is_none() && v.width == Len::Auto && crate::button::element(d, node) {
+                    width = Some(avail.max(boxes[i].min_content).min(boxes[i].max_content));
+                }
             }
             if k == Kind::Table {
                 let most = crate::table::widest(d, boxes, i);
@@ -1218,7 +1230,12 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         collapses(d, boxes.as_slice(), i) && b.border[2] == 0 && b.padding[2] == 0 && b.fixed_height.is_none();
     let content_top = b.content_top();
     let cl = b.content_left();
-    let cr = add(cl, b.content_width());
+    // In a multi-column container, its column's.
+    let cr = add(cl, match crate::multicol::columns(d, b) {
+        Some((_, w, _)) => w,
+        None => b.content_width(),
+    });
+    let rtl = style_of(d, b.node).rtl;
     let contain = holds(d, boxes.as_slice(), i);
     let mut own_top = pair(b.margin[0]);
     let own_bottom = pair(b.margin[2]);
@@ -1247,7 +1264,7 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         if boxes[c].out {
             // Where it would be in flow, taking no room there.
             let at = if !seen && open_top { y } else { clamp(y.saturating_add(sum(pending))) };
-            boxes[c].x = clamp(cl.saturating_add(boxes[c].margin[3]));
+            boxes[c].x = add(cl, crate::inline::static_left(d, boxes.as_slice(), i, c));
             boxes[c].y = clamp(at.saturating_add(boxes[c].margin[0]));
             continue;
         }
@@ -1342,27 +1359,37 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         let mut h = h;
         if ex.len() > 0 && !through && boxes[c].kind != Kind::Anonymous && holds(d, boxes.as_slice(), c) {
             let v = visual_of(d, boxes[c].node);
-            let (ml, mr) = (boxes[c].margin[3], or_zero(v.margin.right, sub(cr, cl)));
+            let (ml, mr) = (or_zero(v.margin.left, sub(cr, cl)), or_zero(v.margin.right, sub(cr, cl)));
             // One as wide as it can be narrows to the room beside the floats, as Chromium's
             // does, even below its content's narrowest; others keep their widths.
             let auto = v.width == Len::Auto && boxes[c].kind == Kind::Block && boxes[c].float == visual::Float::None;
-            // Its margins may go under the floats, its border box not.
-            let need = if auto { boxes[c].horizontal_extra().max(64) } else { boxes[c].w };
-            let (ny, left) = crate::float::place_beside(ex.as_slice(), cl, cr, ml, mr, need, h, at);
-            if auto {
-                let (ra, rb) = crate::float::room(ex.as_slice(), cl, cr, ny, add(ny, h.max(1)));
-                let (a, b) = crate::float::edges_beside(cl, cr, ml, mr, ra, rb);
-                let w = sub(b, a);
-                if w < boxes[c].w && fuel > 0 {
-                    relayout(d, boxes, ifcs, c, w, fuel - 1);
-                    if c >= boxes.len() {
-                        continue;
+            let sides = boxes[c].horizontal_extra();
+            let least = match resolve(v.min_width, sub(cr, cl)) {
+                Some(m) => sides.max(if v.border_box { m } else { add(m, sides) }),
+                None => sides,
+            };
+            let need = if auto { least } else { boxes[c].w };
+            let (ny, edges) = crate::float::place_beside(ex.as_slice(), cl, cr, ml, mr, need, h, at);
+            if let Some((a, b)) = edges {
+                if auto {
+                    let w = sub(b, a).max(least);
+                    if w < boxes[c].w && fuel > 0 {
+                        relayout(d, boxes, ifcs, c, w, fuel - 1);
+                        if c >= boxes.len() {
+                            continue;
+                        }
+                        h = boxes[c].h;
                     }
-                    h = boxes[c].h;
                 }
-                boxes[c].x = clamp(a);
-            } else {
-                boxes[c].x = clamp(boxes[c].x.max(left));
+                // What is left goes to its `auto` margins, or after it.
+                let free = sub(sub(b, a), boxes[c].w).max(0);
+                let before = match (v.margin.left == Len::Auto, v.margin.right == Len::Auto) {
+                    (true, true) => free / 2,
+                    (true, false) => free,
+                    (false, true) => 0,
+                    _ => if rtl { free } else { 0 },
+                };
+                boxes[c].x = clamp(add(a, before));
             }
             if ny > pos {
                 avoid = ny;
@@ -1476,21 +1503,25 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
 /// Box `i`'s lines, beside the floats `outer`; returns their height, with its own floats if it
 /// holds them.
 fn ifc_height(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, outer: &[Excl]) -> i64 {
-    let mut h = crate::inline::lines(d, boxes, ifcs, i, outer);
+    let h = crate::inline::lines(d, boxes, ifcs, i, outer);
+    let mut h = crate::text_box::trim(d, boxes, ifcs, i, h);
     if i >= boxes.len() {
         return h;
     }
     if holds(d, boxes.as_slice(), i) {
         h = h.max(sub(float_bottom(boxes.as_slice(), i), boxes[i].content_top()));
     }
-    h = crate::line_clamp::clamped(d, boxes.as_slice(), ifcs.as_slice(), i, h);
+    h = crate::line_clamp::clamped(d, boxes, ifcs, i, h);
+    if i >= boxes.len() {
+        return h;
+    }
     let k = boxes[i].kind;
     let b = &mut boxes[i];
     b.top = pair(b.margin[0]);
     b.bottom = pair(b.margin[2]);
     // One with no height or a zero one (CSS 2.1 § 8.3.1).
     b.through = (k == Kind::Block || k == Kind::Anonymous) && h == 0 && b.vertical_extra() == 0
-        && b.fixed_height.unwrap_or(0) == 0;
+        && b.fixed_height.unwrap_or(0) == 0 && crate::multicol::columns(d, b).is_none();
     if b.through {
         b.top = combine(b.top, b.bottom);
         b.bottom = b.top;
@@ -1643,6 +1674,11 @@ fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel:
         return;
     }
     let none: Vec<Excl> = Vec::new();
+    crate::multicol::home(&mut boxes[i]);
+    crate::multicol::restore(boxes, ifcs, i);
+    if i >= boxes.len() {
+        return;
+    }
     let k = boxes[i].kind;
     let content = if k == Kind::Image {
         boxes[i].fixed_height.unwrap_or(0)
@@ -1661,10 +1697,11 @@ fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel:
             Some(b) => alt_text(d, b.node).is_some(),
             None => false,
         };
-        if alt { h.max(ICON) } else { h }
+        if alt { h.max(ICON) } else { crate::multicol::balance(d, boxes, ifcs, i, h) }
     } else if fuel > 0 {
         let c = stack(d, boxes, ifcs, i, fuel - 1, none.as_slice());
-        crate::multicol::balance(d, boxes, i, c)
+        let c = crate::line_clamp::clamped(d, boxes, ifcs, i, c);
+        crate::multicol::balance(d, boxes, ifcs, i, c)
     } else {
         0
     };

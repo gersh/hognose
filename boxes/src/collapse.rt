@@ -1,0 +1,434 @@
+//! Collapsed borders (CSS 2.2 §17.6.2): a table with `border-collapse: collapse` has one border
+//! on each line of its grid, the winner of those its cells, rows, row groups, columns, column
+//! groups and itself have there. A cell takes half of the borders around it as its own borders,
+//! and so does the table of the widest on each of its sides.
+
+use crate::block::{add, clamp, get, sub};
+use crate::paint::Item;
+use crate::{Box, Doc, Kind, style_of, visual_of};
+use css::cascade::Display;
+use visual::{Border, BorderStyle, Len, Visual};
+
+/// The most edges a table can have; one with more keeps its cells' own borders.
+const MOST: usize = 1 << 20;
+
+/// The border along one side of one slot of the grid.
+#[derive(Clone, Copy, Drop)]
+pub struct Edge {
+    pub w: i64,
+    pub style: BorderStyle,
+    pub color: u32,
+    /// Nothing is drawn here: a border is `hidden`, or a cell spans the line.
+    pub shut: bool,
+}
+
+const NONE: Edge = Edge { w: 0, style: BorderStyle::None, color: 0, shut: false };
+
+/// The edges of a grid of `rows` by `cols` slots: `down` has `cols + 1` for each row, `across`
+/// `cols` for each line between rows, the first row's top first.
+#[derive(Clone, Drop)]
+pub struct Edges {
+    pub rows: usize,
+    pub cols: usize,
+    pub down: Vec<Edge>,
+    pub across: Vec<Edge>,
+    /// Whether a cell takes each slot.
+    pub taken: Vec<bool>,
+}
+
+pub fn none() -> Edges {
+    Edges { rows: 0, cols: 0, down: Vec::new(), across: Vec::new(), taken: Vec::new() }
+}
+
+fn down_at(e: &Edges, r: usize, c: usize) -> usize {
+    r.saturating_mul(e.cols.saturating_add(1)).saturating_add(c)
+}
+
+fn across_at(e: &Edges, r: usize, c: usize) -> usize {
+    r.saturating_mul(e.cols).saturating_add(c)
+}
+
+/// The styles from the weakest to the strongest, for borders of one width.
+fn rank(s: BorderStyle) -> u8 {
+    match s {
+        BorderStyle::Double => 8,
+        BorderStyle::Solid => 7,
+        BorderStyle::Dashed => 6,
+        BorderStyle::Dotted => 5,
+        BorderStyle::Ridge => 4,
+        BorderStyle::Outset => 3,
+        BorderStyle::Groove => 2,
+        BorderStyle::Inset => 1,
+        _ => 0,
+    }
+}
+
+/// Puts border `b` on edge `at` of `v` if it wins over what is there.
+fn offer(v: &mut Vec<Edge>, at: usize, b: &Border) {
+    if let Some(e) = v.get_mut(at) {
+        if e.shut {
+            return;
+        }
+        if b.style == BorderStyle::Hidden {
+            *e = Edge { w: 0, style: BorderStyle::Hidden, color: 0, shut: true };
+            return;
+        }
+        if b.width > e.w || (b.width == e.w && b.width > 0 && rank(b.style) > rank(e.style)) {
+            *e = Edge { w: clamp(b.width), style: b.style, color: b.color, shut: false };
+        }
+    }
+}
+
+fn shut(v: &mut Vec<Edge>, at: usize) {
+    if let Some(e) = v.get_mut(at) {
+        *e = Edge { w: 0, style: BorderStyle::None, color: 0, shut: true };
+    }
+}
+
+/// Offers the borders of an element that takes rows `r.0..r.1` and columns `c.0..c.1`.
+fn around(e: &mut Edges, v: &Visual, r: (usize, usize), c: (usize, usize), rtl: bool) {
+    let (start, end) = if rtl { (&v.border_right, &v.border_left) } else { (&v.border_left, &v.border_right) };
+    let (r0, r1) = (r.0, r.1.min(e.rows));
+    let (c0, c1) = (c.0, c.1.min(e.cols));
+    if r0 >= r1 || c0 >= c1 {
+        return;
+    }
+    if start.style != BorderStyle::None || end.style != BorderStyle::None {
+        for k in r0..r1 {
+            let (a, z) = (down_at(e, k, c0), down_at(e, k, c1));
+            offer(&mut e.down, a, start);
+            offer(&mut e.down, z, end);
+        }
+    }
+    if v.border_top.style != BorderStyle::None || v.border_bottom.style != BorderStyle::None {
+        for k in c0..c1 {
+            let (a, z) = (across_at(e, r0, k), across_at(e, r1, k));
+            offer(&mut e.across, a, &v.border_top);
+            offer(&mut e.across, z, &v.border_bottom);
+        }
+    }
+}
+
+/// Marks the slots of a cell as taken, and the lines it spans as having no border.
+fn spanned(e: &mut Edges, r: (usize, usize), c: (usize, usize)) {
+    let (r1, c1) = (r.1.min(e.rows), c.1.min(e.cols));
+    for i in r.0..r1 {
+        for j in c.0..c1 {
+            let at = across_at(e, i, j);
+            if let Some(t) = e.taken.get_mut(at) {
+                *t = true;
+            }
+            if j > c.0 {
+                let at = down_at(e, i, j);
+                shut(&mut e.down, at);
+            }
+            if i > r.0 {
+                shut(&mut e.across, at);
+            }
+        }
+    }
+}
+
+/// The widest of edges `from..to` of `down` in column line `c`.
+fn widest_down(e: &Edges, from: usize, to: usize, c: usize) -> i64 {
+    let mut out: i64 = 0;
+    for r in from..to.min(e.rows) {
+        out = out.max(e.down.get(down_at(e, r, c)).map(|x| x.w).unwrap_or(0));
+    }
+    out
+}
+
+/// The widest of edges `from..to` of `across` in row line `r`.
+fn widest_across(e: &Edges, from: usize, to: usize, r: usize) -> i64 {
+    let mut out: i64 = 0;
+    for c in from..to.min(e.cols) {
+        out = out.max(e.across.get(across_at(e, r, c)).map(|x| x.w).unwrap_or(0));
+    }
+    out
+}
+
+/// Half the borders around rows `r` and columns `c`: top, right, bottom, left.
+fn halves(e: &Edges, r: (usize, usize), c: (usize, usize), rtl: bool) -> [i64; 4] {
+    let start = widest_down(e, r.0, r.1, c.0) / 2;
+    let end = widest_down(e, r.0, r.1, c.1.min(e.cols)) / 2;
+    let top = widest_across(e, c.0, c.1, r.0) / 2;
+    let bottom = widest_across(e, c.0, c.1, r.1.min(e.rows)) / 2;
+    if rtl { [top, start, bottom, end] } else { [top, end, bottom, start] }
+}
+
+/// The edges of table `t`, its cells in rows `rs` numbered.
+fn edges(d: &Doc, boxes: &[Box], t: usize, rs: &[usize], rtl: bool) -> Edges {
+    let mut e = none();
+    let Some(b) = get(boxes, t) else {
+        return e
+    };
+    let (rows, cols) = (rs.len(), b.columns.cols.len());
+    if rows == 0 || cols == 0 || rows.saturating_add(1).saturating_mul(cols.saturating_add(1)) > MOST {
+        return e;
+    }
+    e.rows = rows;
+    e.cols = cols;
+    for _ in 0..rows.saturating_mul(cols.saturating_add(1)) {
+        e.down.push(NONE);
+    }
+    for _ in 0..rows.saturating_add(1).saturating_mul(cols) {
+        e.across.push(NONE);
+    }
+    for _ in 0..rows.saturating_mul(cols) {
+        e.taken.push(false);
+    }
+    // On a tie the cell wins over the row, that over the row group, the column, the column
+    // group and the table; and of two cells the one further to the start and the top.
+    for i in 0..rows {
+        let Some(row) = rs.get(i).and_then(|&r| get(boxes, r)) else {
+            continue
+        };
+        for &c in row.children.as_slice() {
+            if let Some(cb) = get(boxes, c) {
+                let r = (i, i.saturating_add(cb.row_span.max(1)));
+                let k = (cb.column, cb.column.saturating_add(cb.span.max(1)));
+                spanned(&mut e, r, k);
+                if cb.kind == Kind::Cell {
+                    around(&mut e, &visual_of(d, cb.node), r, k, rtl);
+                }
+            }
+        }
+    }
+    for i in 0..rows {
+        if let Some(row) = rs.get(i).and_then(|&r| get(boxes, r)) {
+            if row.node != b.node && row.group != Some(row.node) {
+                around(&mut e, &visual_of(d, row.node), (i, i.saturating_add(1)), (0, cols), rtl);
+            }
+        }
+    }
+    let group = |i: usize| rs.get(i).and_then(|&r| get(boxes, r)).and_then(|b| b.group);
+    let mut from: usize = 0;
+    for i in 0..rows {
+        let next = i.saturating_add(1);
+        if next < rows && group(next) == group(i) {
+            continue;
+        }
+        if let Some(g) = group(i) {
+            around(&mut e, &visual_of(d, g), (from, next), (0, cols), rtl);
+        }
+        from = next;
+    }
+    for columns in [true, false] {
+        for p in b.columns.parts.as_slice() {
+            if (style_of(d, p.node).display == Display::TableColumn) == columns {
+                around(&mut e, &visual_of(d, p.node), (0, rows), (p.from, p.to), rtl);
+            }
+        }
+    }
+    if b.anon.is_none() {
+        around(&mut e, &visual_of(d, b.node), (0, rows), (0, cols), rtl);
+    }
+    e
+}
+
+fn with(v: &mut Visual, w: [i64; 4]) {
+    v.border_top.width = w[0];
+    v.border_right.width = w[1];
+    v.border_bottom.width = w[2];
+    v.border_left.width = w[3];
+}
+
+/// Gives the tables whose borders collapse, and their cells, the borders they have in the
+/// layout; returns the visual styles with those, or nothing if there is no such table.
+pub fn settle(d: &Doc, boxes: &mut Vec<Box>) -> Vec<Visual> {
+    let mut out: Vec<Visual> = Vec::new();
+    for t in 0..boxes.len() {
+        let (node, anon) = match get(boxes.as_slice(), t) {
+            Some(b) if b.kind == Kind::Table => (b.node, b.anon),
+            _ => continue,
+        };
+        if !visual_of(d, anon.unwrap_or(node)).collapse {
+            continue;
+        }
+        let rtl = style_of(d, anon.unwrap_or(node)).rtl;
+        let rs = crate::table::rows(boxes.as_slice(), t);
+        crate::table::number(d, boxes, t, rs.as_slice());
+        let e = edges(d, boxes.as_slice(), t, rs.as_slice(), rtl);
+        if out.len() == 0 {
+            out = d.visuals.to_vec();
+        }
+        for i in 0..rs.len() {
+            let cells = match rs.get(i).and_then(|&r| get(boxes.as_slice(), r)) {
+                Some(r) if e.rows > 0 => r.children.clone(),
+                _ => Vec::new(),
+            };
+            for &c in cells.as_slice() {
+                if let Some(cb) = boxes.get_mut(c) {
+                    let r = (i, i.saturating_add(cb.row_span.max(1)));
+                    let w = halves(&e, r, (cb.column, cb.column.saturating_add(cb.span.max(1))), rtl);
+                    cb.border = w;
+                    cb.row = i;
+                    cb.collapsed = true;
+                    if cb.kind == Kind::Cell {
+                        if let Some(v) = out.get_mut(cb.node) {
+                            with(v, w);
+                        }
+                    }
+                }
+            }
+        }
+        if anon.is_none() {
+            if let Some(v) = out.get_mut(node) {
+                // One with no rows has no border.
+                if e.rows > 0 || rs.len() == 0 {
+                    with(v, halves(&e, (0, e.rows), (0, e.cols), rtl));
+                    v.padding.top = Len::Px(0);
+                    v.padding.right = Len::Px(0);
+                    v.padding.bottom = Len::Px(0);
+                    v.padding.left = Len::Px(0);
+                }
+            }
+        }
+        if let Some(b) = boxes.get_mut(t) {
+            b.collapsed = e.rows > 0;
+            b.columns.edges = e;
+            b.columns.rows = rs;
+        }
+    }
+    out
+}
+
+/// Where row line `r` and column line `c` of table `t` are on the page; lines are numbered from
+/// the start, on the right in a right-to-left table.
+fn line_y(boxes: &[Box], b: &Box, r: usize) -> i64 {
+    match b.columns.rows.get(r).and_then(|&k| get(boxes, k)) {
+        Some(row) => row.y,
+        None => match b.columns.rows.last().and_then(|&k| get(boxes, k)) {
+            Some(row) => add(row.y, row.h),
+            None => b.y,
+        },
+    }
+}
+
+fn line_x(b: &Box, c: usize) -> i64 {
+    add(b.x, b.columns.lines.get(c).copied().unwrap_or(0))
+}
+
+/// The start of a side along a line, at a joint with sides across it `p` wide at most: it goes
+/// through to their far side, or stops short of thicker ones.
+fn joint(at: i64, w: i64, p: i64, back: bool) -> i64 {
+    let half = if p > w { -(p / 2) } else { p / 2 };
+    if back { sub(at, half) } else { add(at, half) }
+}
+
+/// Draws the edge along column line `c` in rows `from..to`.
+fn draw_down(boxes: &[Box], b: &Box, from: usize, to: usize, c: usize, out: &mut Vec<Item>) {
+    let e = &b.columns.edges;
+    let Some(&s) = e.down.get(down_at(e, from, c)) else {
+        return
+    };
+    if s.w <= 0 {
+        return;
+    }
+    let near = c.saturating_sub(1);
+    let above = widest_across(e, near, c.saturating_add(1), from);
+    let below = widest_across(e, near, c.saturating_add(1), to);
+    let y0 = joint(line_y(boxes, b, from), s.w, above, true);
+    let y1 = joint(line_y(boxes, b, to), s.w, below, false);
+    strip(out, sub(line_x(b, c), s.w / 2), y0, sub(y1, y0), &s, false);
+}
+
+/// Draws the edge along row line `r` in columns `from..to`.
+fn draw_across(boxes: &[Box], b: &Box, from: usize, to: usize, r: usize, out: &mut Vec<Item>) {
+    let e = &b.columns.edges;
+    let Some(&s) = e.across.get(across_at(e, r, from)) else {
+        return
+    };
+    if s.w <= 0 {
+        return;
+    }
+    let near = r.saturating_sub(1);
+    let first = widest_down(e, near, r.saturating_add(1), from);
+    let last = widest_down(e, near, r.saturating_add(1), to);
+    let (a, z) = (line_x(b, from), line_x(b, to));
+    let (x0, x1) = if a <= z {
+        (joint(a, s.w, first, true), joint(z, s.w, last, false))
+    } else {
+        (joint(z, s.w, last, true), joint(a, s.w, first, false))
+    };
+    strip(out, x0, sub(line_y(boxes, b, r), s.w / 2), sub(x1, x0), &s, true);
+}
+
+/// A strip of border `s`, `len` long from its left or top end `(x, y)`.
+fn strip(out: &mut Vec<Item>, x: i64, y: i64, len: i64, s: &Edge, across: bool) {
+    if len <= 0 || s.color >> 24 == 0 {
+        return;
+    }
+    if s.style == BorderStyle::Dashed || s.style == BorderStyle::Dotted {
+        crate::dash::side(out, x, y, len, s.w, across, s.color, s.style == BorderStyle::Dotted);
+        return;
+    }
+    // `inset` is drawn as `ridge` is, and `outset` as `groove`.
+    let style = match s.style {
+        BorderStyle::Inset => BorderStyle::Ridge,
+        BorderStyle::Outset => BorderStyle::Groove,
+        x => x,
+    };
+    let side = Border { width: s.w, style, color: s.color, current: false };
+    let half = s.w / 2;
+    let (first, far, second) = crate::double::side(&side, sub(s.w, half), half);
+    let one = crate::paint::side_color(&side, false);
+    let two = crate::paint::inner_color(&side, false);
+    if one == two && far == first {
+        band(out, x, y, len, 0, s.w, across, one);
+    } else {
+        band(out, x, y, len, 0, first, across, one);
+        band(out, x, y, len, far, second, across, two);
+    }
+}
+
+fn band(out: &mut Vec<Item>, x: i64, y: i64, len: i64, at: i64, thick: i64, across: bool, argb: u32) {
+    if across {
+        crate::paint::fill(out, x, add(y, at), len, thick, argb);
+    } else {
+        crate::paint::fill(out, add(x, at), y, thick, len, argb);
+    }
+}
+
+/// Draws the borders around cell `i`, each whole: the next cell's background covers its half of
+/// the ones they share, and that cell draws them again.
+pub fn cell(boxes: &[Box], i: usize, out: &mut Vec<Item>) {
+    let Some(cb) = get(boxes, i) else {
+        return
+    };
+    let t = get(boxes, cb.parent).and_then(|r| get(boxes, r.parent));
+    let Some(b) = t else {
+        return
+    };
+    if !cb.collapsed || !b.collapsed {
+        return;
+    }
+    let e = &b.columns.edges;
+    let (r0, r1) = (cb.row, cb.row.saturating_add(cb.row_span.max(1)).min(e.rows));
+    let (c0, c1) = (cb.column, cb.column.saturating_add(cb.span.max(1)).min(e.cols));
+    for r in r0..r1 {
+        draw_down(boxes, b, r, r.saturating_add(1), c0, out);
+        draw_down(boxes, b, r, r.saturating_add(1), c1, out);
+    }
+    for c in c0..c1 {
+        draw_across(boxes, b, c, c.saturating_add(1), r0, out);
+        draw_across(boxes, b, c, c.saturating_add(1), r1, out);
+    }
+}
+
+/// Draws the borders around the slots of table `b` that no cell takes.
+pub fn gaps(boxes: &[Box], b: &Box, out: &mut Vec<Item>) {
+    let e = &b.columns.edges;
+    for r in 0..e.rows {
+        for c in 0..e.cols {
+            if e.taken.get(across_at(e, r, c)).copied().unwrap_or(true) {
+                continue;
+            }
+            let (below, after) = (r.saturating_add(1), c.saturating_add(1));
+            draw_down(boxes, b, r, below, c, out);
+            draw_down(boxes, b, r, below, after, out);
+            draw_across(boxes, b, c, after, r, out);
+            draw_across(boxes, b, c, after, below, out);
+        }
+    }
+}

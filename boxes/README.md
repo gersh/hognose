@@ -30,11 +30,13 @@ control with the keyboard.
   `pre-line`), greedy line breaking at spaces, `<wbr>` (even between `nowrap` runs; it has no
   box, `wbr.rt`) and `<br>` (with `text-wrap: balance`, as
   narrow as the lines can be without taking more of them, up to six lines, as Blink does, an
-  absolutely positioned child among them not stopping it, `balance-with-absolute.html`;
-  `balance.rt`), `text-align`, `line-height` (normal,
+  absolutely positioned child among them not stopping it, `balance-with-absolute.html`; with
+  `pretty`, no last line much shorter than the rest, as Blink's scoring breaks the last four
+  lines; `balance.rt`, `text-wrap-style.html`), `text-align`, `line-height` (normal,
   numbers, lengths) with half-leading as Chromium rounds it, `vertical-align` (baseline, sub,
   super, middle, top, bottom, text-top, text-bottom, a length, and a percentage of the line
-  height, `normal` taken as 1.164 em), inline padding, borders and backgrounds. A line with
+  height, `normal` taken as 1.164 em; the boxes of inline elements that hold text move with it,
+  `top` and `bottom` as subtrees of the line's own, `valign.rt`, `inline-vertical-align.html`), inline padding, borders and backgrounds. A line with
   text or an atom on it gives its block a baseline even when `line-height: 0` makes it no
   height; an empty line gives none.
 - Breaking inside words (`wrap.rt`): `overflow-wrap: break-word` cuts a word that has no room
@@ -47,11 +49,28 @@ control with the keyboard.
   are cut from their letters.
 - `-webkit-line-clamp` (`line_clamp.rt`): a vertical `display: -webkit-box` is laid out as a
   block that holds its floats, and with a clamp of N its content ends at its N-th line's
-  bottom. Not done: lines in blocks inside it aren't counted, the last line shown gets no
-  ellipsis, and a horizontal `-webkit-box` is laid out as a flex row, where Chromium keeps
+  bottom. Lines in blocks inside it count too, and
+  the last line shown ends in an ellipsis where more follow (`line-clamp-ellipsis.html`). Not
+  done: a horizontal `-webkit-box` is laid out as a flex row, where Chromium keeps
   its items inline (the old flexbox).
 - A `<button>`'s content is centred vertically when the button is taller than it (`button.rt`),
   as Chromium's button layout does; an absolutely positioned child isn't moved with it.
+  A `<button>` with `display: block`, `flex` or `grid` and an automatic width shrinks to fit
+  (`button-display.html`).
+- `box-decoration-break: clone` on inline elements (`cloned.rt`): each line's part has its own
+  start and end margin, border and padding, which take room on the line, and its own
+  background, corners and shadow (`box-decoration-break.html`). A right-to-left element
+  starts at its right edge: the margins, borders and paddings on its sides are where they are
+  named, on whichever lines it starts and ends.
+- `text-box-trim` and `text-box-edge` (`text_box.rt`): the first and last lines of a block, or
+  of the blocks first and last in it, cut to the font's cap height, x-height, alphabetic
+  baseline or text edges, and an inline element's box likewise (`text-box.html`).
+- Font features (`features.rt`, `shaping::simple`): `liga`, `clig`, `dlig`, `hlig`, `calt` and
+  the figure features as `font-variant-ligatures` and `font-variant-numeric` ask, and any of 64
+  tags by `font-feature-settings`; `font-kerning: none` (`font-features.html`). Letters are
+  shaped a word at a time within one element. Not done: `ccmp` and `locl` for Latin text,
+  form controls' text, small capitals' runs, ligatures across elements, and the kerning Chromium keeps
+  between two letters that `word-break: break-all` parts.
 - Soft hyphens (`&shy;`, U+00AD): not drawn nor measured, but a line may break after one, and
   then a hyphen is drawn at its end; a break there counts only where the hyphen fits too, and a
   word's narrowest (min-content) part includes it (`soft-hyphens.html`: 100.0% of Chromium's
@@ -110,27 +129,35 @@ control with the keyboard.
   Tables 3's min-content, percentage, specified and max-content guesses, ported from Blink's
   `DistributeInlineSizeToComputedInlineSizeAuto` in `spread.rt`), a `colspan` cell's narrowest
   and widest spread over its columns the same way (shorter spans first; a spanning cell's own
-  percentage isn't shared out to its columns), `rowspan` (cells below skip the columns a cell
+  percentage isn't shared out to its columns), the widths, spans and `min-width` of `<col>` and
+  `<colgroup>` (`columns.rt`, `table-column-widths.html`, `table-columns.html`), `table-layout:
+  fixed` (the columns' widths, then the first row's cells', the rest evenly,
+  `table-layout-fixed.html`), `visibility: collapse` on rows and columns, `rowspan` (cells below skip the columns a cell
   above spans down into; 0 spans to the table's last row; a spanning cell taller than its rows
   grows them as Blink does: the rows without a set height by their heights, else the empty ones
   evenly, else all; hit testing puts its rows under it),
-  `width` (as a border box), `border-spacing`, captions above the table's border, row groups,
+  `width` (as a border box), `border-spacing` (one length or two), captions above the table's border, row groups,
   `vertical-align` in cells (a `baseline` cell, and one with a value that acts as it there, is
   moved down to the lowest first-line baseline in its row, or its content box's bottom where
   it has no line, and the row grows to hold it; not done: a cell spanning rows stays at its
   top), nested tables, `border` and `cellpadding` attributes. Columns no cell starts in (past
   the last cell of every row, under a `colspan`) are dropped, taking neither width nor spacing,
   as Chromium drops them (`table_absent.rt`). A table's `height` or `min-height` past its rows
-  is dealt out to them by their heights, evenly if they are all empty, and a table is never
-  shorter than its rows and captions (`table_fill.rt`). An absolutely positioned
+  is dealt out to its bodies, and a row group's to its rows: up to percentages first, then by
+  height to rows with none set, evenly if they are empty, else by height to all
+  (`table_fill.rt`, `table-heights.html`); a table is never shorter than its rows and captions.
+  Not done: a row group with no rows takes no part of it. An absolutely positioned
   caption takes no room, shrinks to fit and starts at the table's content box's top (not
-  done: Chromium puts it below a `<thead>`).
-  `border-collapse: collapse`: no spacing (on any table box), and a `<table>` and its cells each own half of the
-  borders they share, the table's side taking the widest of its own and its cells' (with its
-  color). Where unequal widths meet inside the table, each cell still keeps half its own, where
-  CSS 2 §17.6.2 gives the wider border to both, and a cell on the table's edge with no border
-  of its own takes none of the table's, where Chromium gives it half. A `display: table` box
-  that isn't a `<table>` keeps its whole border (its cells are mostly anonymous, and borderless).
+  done: Chromium puts it below a `<thead>`). Backgrounds of column groups, columns, row groups and
+  rows are drawn behind each cell, placed on the whole group, column or row
+  (`table-backgrounds.html`).
+  `border-collapse: collapse` (`collapse.rt`, CSS 2.2 §17.6.2): no spacing or table padding, and
+  each line of the grid has one border, the widest of its cells', row's, row group's, column's,
+  column group's and table's there (`hidden` wins; on a tie the style, then that order), half
+  of it taken by the cell on each side, and by the table on its edges
+  (`table-border-collapse.html`). Not done: where two lines cross, the thicker border goes
+  through, whatever their styles; Chromium also widens the second column and the table's end
+  edge when only cells below the first row have borders, which looks like an accident.
 - Floats (CSS 2.1 §9.5): `float: left|right`, and `align` on images and tables; lines get
   shorter beside them, a float in the middle of a line goes on it if it fits and below it if not,
   floats stack along their side and drop below when there's no room, `clear` and
@@ -178,11 +205,14 @@ control with the keyboard.
   §9.7 has it (`flex_grow.rt`).
 - Multi-column layout (`multicol.rt`, CSS Multi-column 1): `column-count`, `column-width`,
   `columns` and `column-gap` (`normal` is 1em) give the number and width of the columns (§3.4);
-  the container is a new formatting context. Its blocks are balanced: the least height that
-  holds them in that many columns, found by halving, with each block whole in one column.
-  Blocks that only wrap others (a `<ul>` around list items) break across columns, and each piece
-  takes its part's height. Not done: breaking a paragraph's lines, or a block that is one unit
-  (Chromium splits those), `column-span`, `column-fill: auto` and column rules.
+  the container is a new formatting context. Its content is balanced: the least height that
+  holds it in that many columns. Blocks and paragraphs break across columns between blocks and
+  lines (`orphans` and `widows`, `break-before`, `-after` and `-inside`), each fragment drawn with
+  the borders and backgrounds it has; `column-fill: auto` with a height, `column-span: all`,
+  column rules, and the container's own narrowest and widest (`columns-balance.html`,
+  `columns-fragments.html`, `columns-widths.html`). Not done: flex and grid containers,
+  tables and floats are kept whole in one column, `text-box-trim` on the container does
+  nothing, and `box-decoration-break: clone` is taken as `slice` on a block broken across columns.
 - Grid (`grid.rt`, CSS Grid 1): `display: grid` and `inline-grid`; `grid-template-columns`/`-rows`
   with lengths, percentages, `fr`, `auto`, `min-content`, `max-content`, `minmax()`,
   `fit-content()` and `repeat()` (a count, `auto-fill` and `auto-fit`, whose empty tracks
@@ -494,8 +524,7 @@ control with the keyboard.
   share an anonymous cell. Table parts outside a table (cells, rows, row groups, captions or
   columns in a row, with only white space between them) go in an anonymous table, a block's
   among blocks and an inline one's on a line or in an inline element (`table_tree.rt`,
-  `anonymous-tables.html`). The widths and rectangles of columns (`<col>`, `table-column`) aren't
-  supported. Percentage columns widen a table only where it isn't in a cell or a flex
+  `anonymous-tables.html`). Percentage columns widen a table only where it isn't in a cell or a flex
   container (`percent-columns-nested.html`). Captions go above or
   below (`caption-side`), and the table is at least as wide as their narrowest. An
   `inline-table` sits on its line as an inline-block does, shrunk to fit with its margins as
@@ -627,14 +656,14 @@ scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
 block do go beside them), writing modes,
-justification by letters (for scripts without spaces), automatic hyphenation (`hyphens: auto` is taken as `manual`, where Chromium hyphenates English words by its dictionary), row spans, fixed table layout, the "Details"
+justification by letters (for scripts without spaces), automatic hyphenation (`hyphens: auto` is taken as `manual`, where Chromium hyphenates English words by its dictionary), the "Details"
 summary of a `<details>` without a summary,
 italic faces
 (the six faces are regular and bold of DejaVu Sans, Serif and Sans Mono; italic text is
 drawn slanted, as Chromium draws DejaVu Sans and Serif italics where no italic face is
 installed, a quarter of each point's height above the baseline, and monospace the same,
 where Chromium has DejaVu Sans Mono Oblique), and text shaping
-beyond `kern` (GPOS kerning, ligatures and Indic conjuncts are G5's). Arabic marks sit on
+beyond kerning, the features above and the `shaping` crate's scripts. Arabic marks sit on
 their letter's `GPOS` anchors, or on the mark below them, in canonical order (HarfBuzz's
 modified classes: shadda first); lam with alef makes its ligature past the lam's marks, and
 each mark is drawn on its own letter's part of it (mark-to-ligature, `arabic-marks.html`). Right-to-left text on a line is ordered as UAX #9 orders it (`bidi.rt`), in a paragraph
