@@ -21,7 +21,7 @@ chromium.png, side by side as compare.png too.
 It needs boxdump built (bazel build -c opt //boxdump) and Playwright's Chromium, as the box
 tests do.
 """
-import argparse, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request
+import argparse, base64, json, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tests'))
@@ -47,7 +47,38 @@ def fetch(url):
         return r.read(), r.headers.get_content_charset() or 'utf-8'
 
 
-def load(page):
+class Chromium:
+    """`fetch` through a page loaded in Chromium (tools/chromium_fetch.js), for sites that refuse
+    this script: the document as served, and its parts as the browser received them."""
+
+    def __init__(self, shot=None):
+        self.shot = shot
+        self.opened = False
+        self.status = None
+        self.process = subprocess.Popen(['node', os.path.join(ROOT, 'tools/chromium_fetch.js')],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def fetch(self, url):
+        ask = {'get': url} if self.opened else {'open': url, 'shot': self.shot}
+        self.process.stdin.write(json.dumps(ask) + '\n')
+        self.process.stdin.flush()
+        r = json.loads(self.process.stdout.readline() or '{"error": "Chromium stopped"}')
+        if 'error' in r:
+            raise OSError(r['error'])
+        if not self.opened:
+            self.opened, self.status = True, r['status']
+        elif r['status'] >= 400:
+            raise OSError(f"HTTP {r['status']}")
+        charset = re.search(r'charset=["\']?([\w-]+)', r['type'])
+        self.url = r['url']
+        return base64.b64decode(r['body']), charset.group(1) if charset else 'utf-8'
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.wait(30)
+
+
+def load(page, fetch=fetch):
     """The page's HTML, its base URL (None for a file) and the images it uses, as
     [(src as rewritten, bytes)]."""
     if not re.match(r'https?://', page):

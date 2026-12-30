@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Moz's top 100 sites, from snapshots: how close hognose comes to Chromium on each.
 
-    python3 tools/top100.py [--refresh] [-k DOMAIN] [--report FILE] [--actions FILE]
+    python3 tools/top100.py [--refresh] [--chromium] [-k DOMAIN] [--report FILE] [--actions FILE]
 
 The sites are tests/top100.json (Moz's Top 500, the first 100 root domains). Each is fetched
 once from https://DOMAIN/ as tests/run_site_tests.py does it (the page as served, its style
 sheets put inline, its images fetched, scripts out, every font DejaVu Sans, the pseudo-elements' too) and kept in
-tests/sites/cache/top100/ (not in git). Each snapshot is laid out by `boxdump` and by Chromium
+tests/sites/cache/top100/ (not in git). --chromium asks again for those that failed, through
+Playwright's Chromium, which some sites answer where they refuse a script; it says it is an
+automated browser, and a site that refuses it stays without a snapshot. Each snapshot is laid out by `boxdump` and by Chromium
 (Playwright's) at 1280 x 800, and scored:
 
 - boxes: the share of laid-out elements whose border box is within 1 px of Chromium's (0 if
@@ -35,22 +37,36 @@ PIXEL = 16
 BOXES_NEEDED, PIXELS_NEEDED = 0.95, 0.97
 
 
-def snapshot(domain, refresh):
-    """(html, images) for the site, or None with why if it couldn't be fetched."""
+# Addresses of the list with no page of their own (they serve other pages' files, or old short
+# links): what a visitor sees there is the owner's error page, so that is their snapshot.
+NO_HOME_PAGE = {'googleusercontent.com', 'gstatic.com', 'goo.gl'}
+
+
+def snapshot(domain, refresh, chromium=False):
+    """(html, images) for the site, or None with why if it couldn't be fetched. With `chromium`,
+    a site that failed before is asked for again through Chromium."""
     folder = os.path.join(CACHE, domain)
     page = os.path.join(folder, 'page.html')
     failed = os.path.join(folder, 'failed.txt')
     if refresh and os.path.isdir(folder):
         shutil.rmtree(folder)
-    if os.path.exists(failed):
+    if chromium and os.path.exists(failed):
+        os.remove(failed)
+    elif os.path.exists(failed):
         return None, open(failed).read()
     if not os.path.exists(page):
         os.makedirs(folder, exist_ok=True)
+        browser = pagecheck.Chromium() if chromium else None
         try:
-            html, _, images = pagecheck.load(f'https://{domain}/')
+            html, _, images = pagecheck.load(f'https://{domain}/', browser.fetch if browser else pagecheck.fetch)
+            if browser and browser.status >= 400 and domain not in NO_HOME_PAGE:
+                raise OSError(f'refuses Chromium too: HTTP {browser.status}')
         except Exception as e:
             open(failed, 'w').write(f'{type(e).__name__}: {e}'[:300])
             return None, open(failed).read()
+        finally:
+            if browser:
+                browser.close()
         open(page, 'w', encoding='utf-8').write(html)
         json.dump([src for src, _ in images], open(os.path.join(folder, 'images.json'), 'w'))
         for k, (src, data) in enumerate(images):
@@ -121,6 +137,7 @@ def action(r):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--refresh', action='store_true')
+    ap.add_argument('--chromium', action='store_true', help='ask for the sites with no snapshot again, through Chromium')
     ap.add_argument('-k')
     ap.add_argument('--report', default=os.path.join(ROOT, 'TOP100.md'))
     ap.add_argument('--actions', default=os.path.join(ROOT, 'TOP100_ACTIONS.json'))
@@ -131,14 +148,14 @@ def main():
         d = site['domain']
         if a.k and a.k not in d:
             continue
-        snap, why = snapshot(d, a.refresh)
+        snap, why = snapshot(d, a.refresh, a.chromium)
         if snap is None:
             rows.append((site['rank'], d, None, None, 0, 0.0, why))
             print(f"{site['rank']:3} {d:28} no snapshot: {why[:60]}", flush=True)
             continue
         try:
             b, p, n, took = scores(*snap)
-            note = ''
+            note = 'the address has no page: this is its error page' if d in NO_HOME_PAGE else ''
         except Exception as e:
             b, p, n, took, note = 0.0, 0.0, 0, 0.0, f'{type(e).__name__}: {e}'[:120]
         rows.append((site['rank'], d, b, p, n, took, note))
