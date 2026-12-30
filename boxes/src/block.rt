@@ -63,7 +63,13 @@ pub fn styled(k: Kind) -> bool {
     !(k == Kind::Root || k == Kind::Anonymous || k == Kind::Row)
 }
 
-/// The horizontal margins, borders and padding of an element in pixels, percentages as 0.
+/// The room `scrollbar-gutter` keeps beside the content of a box with `v`.
+pub fn gutters(v: &Visual) -> i64 {
+    add(v.gutter[0], v.gutter[1])
+}
+
+/// The horizontal margins, borders, padding and scrollbar room of an element in pixels,
+/// percentages as 0.
 pub fn horizontal_px(v: &Visual, k: Kind) -> i64 {
     if !styled(k) {
         return 0;
@@ -73,7 +79,8 @@ pub fn horizontal_px(v: &Visual, k: Kind) -> i64 {
         m.saturating_add(v.border_left.width)
             .saturating_add(v.border_right.width)
             .saturating_add(px(v.padding.left))
-            .saturating_add(px(v.padding.right)),
+            .saturating_add(px(v.padding.right))
+            .saturating_add(gutters(v)),
     )
 }
 
@@ -88,8 +95,22 @@ fn intrinsic_width(v: &visual::Visual, b: &Box, avail: i64) -> Option<i64> {
     }
 }
 
-/// The intrinsic size of image `node`, in 1/64 pixels.
+/// The intrinsic size of image `node`, in 1/64 pixels, zoomed with it (a control's own text
+/// is already).
 fn picture(d: &Doc, node: usize) -> Option<(i64, i64)> {
+    let v = visual_of(d, node);
+    if v.contain & visual::contain::SIZE != 0 && crate::control::widget(d, node).is_none() {
+        return Some((crate::contain::size(&v, 0), crate::contain::size(&v, 1)));
+    }
+    let z = visual_of(d, node).zoom;
+    match natural(d, node) {
+        Some((w, h)) => Some((visual::zoom::times(w, z), visual::zoom::times(h, z))),
+        None => crate::control_text::content_size(d, node),
+    }
+}
+
+/// `picture` without zoom, but for a control.
+fn natural(d: &Doc, node: usize) -> Option<(i64, i64)> {
     for p in d.pictures {
         if p.node == node {
             return Some((clamp(p.width.max(0).saturating_mul(64)), clamp(p.height.max(0).saturating_mul(64))));
@@ -101,10 +122,7 @@ fn picture(d: &Doc, node: usize) -> Option<(i64, i64)> {
     if let Some(size) = attribute_size(d, node) {
         return Some(size);
     }
-    if let Some(size) = media_size(d, node) {
-        return Some(size);
-    }
-    crate::control::content_size(d, node)
+    media_size(d, node)
 }
 
 /// The size a video, canvas, frame or audio player has before its `width` and `height` (from
@@ -178,7 +196,7 @@ fn attribute_size(d: &Doc, node: usize) -> Option<(i64, i64)> {
             return None;
         }
     }
-    let icon = if alt.is_none() { Some((ICON, ICON)) } else { None };
+    let icon = if alt.is_none() && named(d.dom, node) { Some((ICON, ICON)) } else { None };
     let (Some(w), Some(h)) = (d.dom.attribute(node, b"width"), d.dom.attribute(node, b"height")) else {
         return icon
     };
@@ -188,6 +206,11 @@ fn attribute_size(d: &Doc, node: usize) -> Option<(i64, i64)> {
         return icon;
     }
     Some((clamp(w.saturating_mul(64)), clamp(h.saturating_mul(64))))
+}
+
+/// Whether image `node` says which picture it shows: one that doesn't shows nothing.
+pub fn named(dom: &html::dom::Dom, node: usize) -> bool {
+    [&b"src"[..], &b"srcset"[..]].iter().any(|&name| dom.attribute(node, name).is_some_and(|v| v.len() > 0))
 }
 
 /// Whether video or canvas `node` has proportions from its `width` and `height` attributes.
@@ -243,7 +266,14 @@ fn broken(d: &Doc, node: usize) -> bool {
 pub fn icon_only(d: &Doc, node: usize) -> bool {
     d.dom.is_html(node, html::Tag::Img) && !picture_of(d, node) && !is_svg(d, node)
         && d.dom.attribute(node, b"alt").is_none()
+        && named(d.dom, node)
         && !(d.dom.attribute(node, b"width").is_some() && d.dom.attribute(node, b"height").is_some())
+}
+
+/// Whether `<img>` `node` names a picture and is given both a width and a height.
+fn icon_sized(d: &Doc, node: usize) -> bool {
+    let v = visual_of(d, node);
+    named(d.dom, node) && v.width != Len::Auto && v.height != Len::Auto
 }
 
 /// Whether image `node` is a block in flow: not floated, positioned out of flow, or a flex or
@@ -401,7 +431,8 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
     let icon = icon_only(d, node) && v.flow.ratio == 0;
     let control = crate::control::widget(d, node).is_some()
         || (media_size(d, node).is_some() && !picture_of(d, node) && !(sized_media(d, node)))
-        || icon;
+        || icon
+        || v.contain & visual::contain::SIZE != 0;
     let w = resolve(d, v.width, cw);
     // A broken-image box in flow as a block is as wide as one.
     let w = if w.is_none() && icon && block_in_flow(d, node, &v) {
@@ -433,7 +464,11 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
         Some(x) => Some(if v.border_box { sub(x, extra_h).max(0) } else { x }),
         None => None,
     };
-    let (iw, ih) = pic.unwrap_or((0, 0));
+    // Its proportions themselves, not those of a size rounded to 1/64 pixels.
+    let (iw, ih) = match d.dom.attribute(node, b"viewBox").and_then(|a| view_box(a)) {
+        Some((rw, rh)) if ratio_only && is_svg(d, node) => in_proportion(rw, rh),
+        _ => pic.unwrap_or((0, 0)),
+    };
     // `aspect-ratio` takes the place of the natural ratio (CSS Sizing 4 §5), unless it says
     // `auto` too and there is one: the height that the natural width would have at it.
     let ih = if v.flow.ratio > 0 && iw > 0 && !control && !(v.flow.ratio_auto && ih > 0) {
@@ -477,6 +512,12 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
         }
     };
     (w.max(0), h.max(0))
+}
+
+/// A size with the proportions `w` to `h` (above zero), small enough for `follow`.
+fn in_proportion(w: i64, h: i64) -> (i64, i64) {
+    let k = (w.max(h).max(1) / (1 << 29)).saturating_add(1);
+    ((w / k).max(1), (h / k).max(1))
 }
 
 /// The size `x * num / den` of the side that follows another `x` long, with bounded sides.
@@ -547,6 +588,14 @@ fn ifc_intrinsic(d: &Doc, boxes: &[Box], ifc: &Ifc) -> (i64, i64) {
     let mut trailing: i64 = 0;
     // The spaces at the end of `unit` (where spaces don't wrap): they hang at the end of a line.
     let mut unit_trailing: i64 = 0;
+    let (indent, first) = crate::inline::first_indent(d, boxes, ifc.owner, 0);
+    if first && visual_of(d, match get(boxes, ifc.owner) {
+        Some(b) => b.node,
+        None => return (0, 0),
+    }).indent_keys == 0 {
+        unit = indent;
+        line = indent;
+    }
     for f in ifc.frags.as_slice() {
         if f.kind == FragKind::Float && crate::position::is_out(boxes, f.node) {
             continue;
@@ -698,12 +747,16 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
             }
             (min, max.max(min))
         };
+        if k != Kind::Image && get(boxes.as_slice(), i).is_some_and(|b| crate::contain::held(d, b).0) {
+            min = crate::contain::size(&v, 0);
+            max = min;
+        }
         if i < boxes.len() {
             boxes[i].content_min = clamp(min);
         }
         if styled(k) && k != Kind::Image && k != Kind::Table {
             // With `box-sizing: border-box`, lengths include the borders and padding.
-            let extra = if v.border_box { sub(horizontal_px(&v, k), add(px(v.margin.left), px(v.margin.right))) } else { 0 };
+            let extra = if v.border_box { sub(horizontal_px(&v, k), add(px(v.margin.left), px(v.margin.right))) } else { gutters(&v) };
             if let Len::Px(w) = v.width {
                 let w = sub(w, extra).max(0);
                 if k == Kind::Cell {
@@ -804,27 +857,28 @@ fn aligned(d: &Doc, a: Align, v: &Visual, cw: i64, extra: i64, used: (i64, i64, 
 /// `width`, as a content width.
 pub fn specified_width(d: &Doc, v: &Visual, cw: i64, extra: i64) -> Option<i64> {
     let w = resolve(d, v.width, cw)?;
-    Some(if v.border_box { sub(w, extra).max(0) } else { w.max(0) })
+    // A scrollbar's room comes out of the content's width.
+    Some(sub(w, if v.border_box { extra } else { gutters(v) }).max(0))
 }
 
 pub fn limits(d: &Doc, v: &Visual, cw: i64, extra: i64) -> (i64, Option<i64>) {
     let min = or_zero(d, v.min_width, cw);
-    let min = if v.border_box { sub(min, extra).max(0) } else { min };
+    let min = sub(min, if v.border_box { extra } else { gutters(v) }).max(0);
     let max = match resolve(d, v.max_width, cw) {
-        Some(x) => Some(if v.border_box { sub(x, extra).max(0) } else { x }),
+        Some(x) => Some(sub(x, if v.border_box { extra } else { gutters(v) }).max(0)),
         None => None,
     };
     (min, max)
 }
 
-/// Sets a styled box's borders, padding and vertical margins for a containing block `cw` wide.
+/// Sets a styled box's borders, padding (with its scrollbars' room) and vertical margins for a containing block `cw` wide.
 pub fn edges(d: &Doc, b: &mut Box, v: &Visual, cw: i64) {
     b.border = [v.border_top.width, v.border_right.width, v.border_bottom.width, v.border_left.width];
     b.padding = [
         or_zero(d, v.padding.top, cw).max(0),
-        or_zero(d, v.padding.right, cw).max(0),
+        add(or_zero(d, v.padding.right, cw).max(0), v.gutter[1]),
         or_zero(d, v.padding.bottom, cw).max(0),
-        or_zero(d, v.padding.left, cw).max(0),
+        add(or_zero(d, v.padding.left, cw).max(0), v.gutter[0]),
     ];
     if b.kind != Kind::Cell {
         b.margin[0] = or_zero(d, v.margin.top, cw);
@@ -900,8 +954,9 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
             if boxes[i].last_baseline.is_none() && v.height == Len::Auto && broken_sized(d, node) {
                 let (a, _, _) = crate::text::metrics(d.fonts, crate::face_of(d, node), v.font_size);
                 boxes[i].last_baseline = Some(add(boxes[i].content_top(), a.max(0).min(h.max(0))));
-            } else if boxes[i].last_baseline.is_none() && broken(d, node) {
-                // A broken image's box sits on the bottom of its content box, not of its margins.
+            } else if boxes[i].last_baseline.is_none() && broken(d, node) && icon_sized(d, node) {
+                // A broken image's sized box sits on the bottom of its content box, not of its
+                // margins.
                 boxes[i].last_baseline = Some(add(boxes[i].content_top(), h.max(0)));
             }
             if boxes[i].atom || floats {
@@ -1023,7 +1078,10 @@ fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                 Some(h) => Some(if v.border_box { sub(h, vextra).max(0) } else { h.max(0) }),
                 None => match ratio_height(&v, boxes[i].w, boxes[i].w.saturating_sub(boxes[i].horizontal_extra()), vextra) {
                     Some(r) => Some(r),
-                    None => between_offsets(d, boxes.as_slice(), i, &v),
+                    None => match between_offsets(d, boxes.as_slice(), i, &v) {
+                        None if crate::contain::held(d, &boxes[i]).1 => Some(crate::contain::size(&v, 1)),
+                        h => h,
+                    },
                 },
             };
         }
@@ -1515,6 +1573,7 @@ fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
     }
     let k = boxes[i].kind;
     let v = sized_visual(d, boxes[i].node);
+    let content = if k != Kind::Image && crate::contain::held(d, &boxes[i]).1 { crate::contain::size(&v, 1) } else { content };
     // The height percentages of `min-height` and `max-height` are of: the containing block's,
     // where it is definite.
     let ph = if boxes[i].out {
@@ -1554,8 +1613,9 @@ fn finish(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) {
         b.bottom = pair(b.margin[2]);
         b.top = pair(b.margin[0]);
     }
+    // Nor do margins meet through a formatting context, however empty.
     if k == Kind::Image || k == Kind::InlineBlock || k == Kind::Table || k == Kind::Cell || b.flex || b.item
-        || b.float != visual::Float::None || b.out
+        || (styled(k) && v.flow.contain) || b.float != visual::Float::None || b.out
     {
         b.through = false;
         b.top = pair(b.margin[0]);

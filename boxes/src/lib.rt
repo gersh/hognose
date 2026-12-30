@@ -34,6 +34,8 @@ pub mod broken;
 pub mod build;
 pub mod button;
 pub mod control;
+mod control_text;
+mod contain;
 pub mod dash;
 pub mod dash_round;
 pub mod emoji;
@@ -95,6 +97,7 @@ pub mod svg_pattern;
 pub mod svg_text;
 pub mod svg_textpath;
 pub mod through;
+mod tiles;
 pub mod table;
 pub mod text;
 
@@ -183,6 +186,9 @@ pub struct Box {
     /// details' width but no height, a formatting context of its own, and drawn and hit nowhere
     /// (HTML §15.3.10; Chromium's `content-visibility: hidden` slot).
     pub slot: bool,
+    /// Whether its content is skipped as too far from the viewport (`content-visibility: auto`,
+    /// `contain`), so it is laid out as if empty.
+    pub away: bool,
     /// For a grid item: whether it is one, and the height of its grid area if every row it
     /// spans has a fixed size (what its percentage heights resolve against; with none, they
     /// count as `auto` while the rows are sized).
@@ -204,6 +210,7 @@ pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
         ifc: None,
         atom: false,
         slot: false,
+        away: false,
         in_grid: false,
         area_h: None,
         col_edges: Vec::new(),
@@ -534,7 +541,7 @@ fn fixed(d: &Doc, boxes: &[Box], i: usize) -> bool {
     let mut steps: usize = 0;
     while p > 0 && p < boxes.len() && steps < boxes.len() {
         let b = &boxes[p];
-        if b.out && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.position == visual::Position::Fixed {
+        if b.out && b.kind != Kind::Anonymous && visual_of(d, b.node).flow.position == visual::Position::Fixed && position::containing(d, boxes, p) == 0 {
             return true;
         }
         p = b.parent;
@@ -574,26 +581,64 @@ pub fn container_sizes(d: &Doc, l: &Layout) -> Vec<visual::container::Container>
     sizes
 }
 
-/// The width of a scrollbar's gutter, in pixels.
-pub const GUTTER: i64 = 15;
+/// How often a page with `content-visibility: auto` is laid out at most.
+const ROUNDS: usize = 4;
+
+/// Sizes the boxes and puts them on the page, transformed; also the row groups' places in their
+/// tables, and the boxes' maps and scales. The viewport's content starts at `left`.
+fn arrange(d: &Doc, left: i64, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) -> (Vec<Span>, (turned::Maps, Vec<(i64, i64)>)) {
+    block::intrinsic(d, boxes, ifcs);
+    block::widths(d, boxes, ifcs);
+    block::heights(d, boxes, ifcs);
+    block::place(boxes);
+    position::place(d, boxes);
+    if left > 0 {
+        for b in boxes.iter_mut() {
+            b.x = block::add(b.x, left);
+        }
+    }
+    let groups = groups(boxes);
+    (groups, turned::transform(d, boxes))
+}
 
 /// Lays out the document under `root` (its `html` element) at the viewport `d.width` ×
 /// `d.height` pixels.
 pub fn layout(d: &Doc, root: usize) -> Layout {
     let full = d.width;
-    // `scrollbar-gutter: stable` on the root keeps room for the viewport's scrollbar (15 px, as
-    // Chromium's), whether or not the page scrolls.
-    let narrowed = Doc { width: if visual_of(d, root).flow.gutter { d.width.saturating_sub(GUTTER).max(0) } else { d.width }, ..*d };
+    // `scrollbar-gutter: stable` on the root keeps room for the viewport's scrollbar, whether or
+    // not the page scrolls.
+    let frame = visual_of(d, root).frame;
+    let narrowed = Doc { width: d.width.saturating_sub(block::add(frame[0], frame[1]) / 64).max(0), ..*d };
     let d = &narrowed;
     let mut adv = text::Advances::new();
     let (mut boxes, mut ifcs) = build::build(d, root, &mut adv);
-    block::intrinsic(d, &mut boxes, &ifcs);
-    block::widths(d, &mut boxes, &ifcs);
-    block::heights(d, &mut boxes, &mut ifcs);
-    block::place(&mut boxes);
-    position::place(d, &mut boxes);
-    let groups = groups(&boxes);
-    let (maps, scales) = turned::transform(d, &mut boxes);
+    let (groups, (maps, scales)) = if contain::hide(d, &mut boxes) {
+        // First with the content of every `content-visibility: auto` box skipped, then again with
+        // that of the boxes this puts near the viewport, and of those in them.
+        let mut judged: Vec<bool> = Vec::new();
+        for _ in 0..boxes.len() {
+            judged.push(false);
+        }
+        let mut done = (Vec::new(), (turned::none(), Vec::new()));
+        for round in 0..ROUNDS {
+            let (mut b, mut f) = (boxes.clone(), ifcs.clone());
+            done = arrange(d, frame[0], &mut b, &mut f);
+            let shown = contain::near(d, b.as_slice(), &done.1.0, &mut judged);
+            if shown.len() == 0 || round == ROUNDS - 1 {
+                boxes = b;
+                ifcs = f;
+                break;
+            }
+            for &i in shown.as_slice() {
+                if let Some(b) = boxes.get_mut(i) {
+                    b.away = false;
+                }
+            }
+        }
+        done
+    } else {
+        arrange(d, frame[0], &mut boxes, &mut ifcs)
+    };
     let mut spans = inline::spans(d, &boxes, &ifcs);
     let culled = inline::culled_spans(d, spans.as_slice());
     spans.extend_from_slice(culled.as_slice());

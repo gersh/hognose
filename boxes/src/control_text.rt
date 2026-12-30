@@ -1,0 +1,254 @@
+//! The text of form controls and the sizes it gives them.
+//!
+//! A control's label is written with its own `text-transform` and `letter-spacing`; a menu's
+//! options are measured with the menu's, not their own.
+
+use crate::block::{add, clamp, sub};
+use crate::control::{PX, Widget, count, options, state, text_content, widget};
+use crate::paint::Item;
+use crate::text::{Advances, metrics, width};
+use crate::{Doc, face_of, style_of, visual_of};
+use html::Tag;
+
+/// `s` as control `n` shows it: in the case its `text-transform` asks for.
+pub fn cased(d: &Doc, n: usize, s: &[u8]) -> Vec<u8> {
+    let how = style_of(d, n).transform;
+    // Word by word, each of which `capitalize` starts with a capital.
+    let mut out: Vec<u8> = Vec::new();
+    for (i, word) in s.split(|&b| b == b' ').enumerate() {
+        if i > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(crate::build::transformed(how, word).as_slice());
+    }
+    out
+}
+
+/// How wide `s` is in control `n`, with its `letter-spacing` and `word-spacing`.
+pub fn wide(d: &Doc, n: usize, s: &[u8]) -> i64 {
+    let mut adv = Advances::new();
+    let v = visual_of(d, n);
+    let spaces = s.iter().filter(|&&b| b == b' ').count().min(1 << 20) as i64;
+    let spaced = add(crate::spacing::extra(s, v.letter, v.word), clamp(v.word.max(-(1 << 26)).min(1 << 26).saturating_mul(spaces)));
+    add(width(d.fonts, &mut adv, face_of(d, n), size(d, n), s), spaced)
+}
+
+/// Draws `s` in control `n` from `(x, base)`.
+pub fn say(d: &Doc, n: usize, s: Vec<u8>, x: i64, base: i64, argb: u32, out: &mut Vec<Item>) {
+    if s.len() == 0 {
+        return;
+    }
+    let (face, size) = (face_of(d, n), size(d, n));
+    if visual_of(d, n).letter == 0 && visual_of(d, n).word == 0 {
+        out.push(Item::Text { x, y: base, face, size, argb, text: s, italic: false });
+        return;
+    }
+    let mut x = x;
+    for (c, _) in crate::spacing::chunks(s.as_slice(), false, size, size, true) {
+        let w = wide(d, n, c.as_slice());
+        out.push(Item::Text { x, y: base, face, size, argb, text: c, italic: false });
+        x = add(x, w);
+    }
+}
+
+/// What option `o` reads: its `label`, or its text with white space collapsed.
+pub fn option_text(d: &Doc, o: usize) -> Vec<u8> {
+    if let Some(l) = d.dom.attribute(o, b"label") {
+        if l.len() > 0 {
+            return l.to_vec();
+        }
+    }
+    collapsed(text_content(d, o).as_slice())
+}
+
+/// `s` with each run of white space made one space, and none at its ends.
+fn collapsed(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut gap = false;
+    for &c in s {
+        if c == b' ' || (c >= 9 && c <= 13) {
+            gap = out.len() > 0;
+            continue;
+        }
+        if gap {
+            out.push(b' ');
+            gap = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Whether select `n` is a list of options rather than a menu, and how many rows it shows.
+pub fn rows(d: &Doc, n: usize) -> Option<i64> {
+    let many = d.dom.attribute(n, b"multiple").is_some();
+    let size = count(d, n, b"size", if many { 4 } else { 1 });
+    if many || size > 1 { Some(size) } else { None }
+}
+
+/// The room a menu keeps for its arrow beside its text, and above and below it, zoomed as
+/// Chromium rounds its parts.
+fn arrow_room(d: &Doc, n: usize) -> (i64, i64) {
+    if visual_of(d, n).flow.bare {
+        return (0, 0);
+    }
+    let z = visual_of(d, n).zoom.max(0).min(1 << 40);
+    let whole = |k: i64| k.max(0).min(16).saturating_mul(z) / visual::zoom::ONE;
+    (whole(4).saturating_add(whole(16).max(15)).saturating_mul(PX), whole(1).saturating_mul(2 * PX))
+}
+
+/// How wide the widest option of select `n` is.
+fn widest(d: &Doc, n: usize) -> i64 {
+    let mut most: i64 = 0;
+    if visual_of(d, n).contain & visual::contain::SIZE != 0 {
+        return 0;
+    }
+    for &o in options(d, n).as_slice() {
+        // One in a group is set in by four spaces.
+        let grouped = d.dom.parent(o).is_some_and(|p| d.dom.is_html(p, Tag::Optgroup));
+        let mut t: Vec<u8> = if grouped { b"    ".to_vec() } else { Vec::new() };
+        t.extend_from_slice(option_text(d, o).as_slice());
+        most = most.max(wide(d, n, cased(d, n, t.as_slice()).as_slice()));
+    }
+    most
+}
+
+/// Room for the arrow of select `n`, and the start of its text.
+pub fn arrow(d: &Doc, n: usize) -> (i64, i64) {
+    if visual_of(d, n).flow.bare { (0, 0) } else { (arrow_room(d, n).0, visual::zoom::times(4 * PX, visual_of(d, n).zoom)) }
+}
+
+/// The font size of `n`'s text, in 1/64 pixels.
+pub fn size(d: &Doc, n: usize) -> i64 {
+    visual_of(d, n).font_size.max(0).min(1 << 24)
+}
+
+/// The height of a line of `n`'s text with `line-height: normal`.
+fn line(d: &Doc, n: usize) -> i64 {
+    let (a, ds, gap) = metrics(d.fonts, face_of(d, n), size(d, n));
+    add(add(a, ds), gap)
+}
+
+/// The height of a line of `n`'s text with its own `line-height`.
+pub fn own_line(d: &Doc, n: usize) -> i64 {
+    let (a, ds, gap) = metrics(d.fonts, face_of(d, n), size(d, n));
+    let (up, down) = crate::inline::extent(&visual_of(d, n), a, ds, gap);
+    add(up, down).max(0)
+}
+
+/// The height of control `n`'s line. A text field's is no lower than its font's; a button and
+/// a menu take the font's too, unless `appearance: none` makes them plain boxes.
+fn row(d: &Doc, n: usize, w: Widget) -> i64 {
+    match w {
+        Widget::Field | Widget::Password => line(d, n).max(own_line(d, n)),
+        Widget::Area => own_line(d, n),
+        _ => if visual_of(d, n).flow.bare { own_line(d, n) } else { line(d, n) },
+    }
+}
+
+/// `units` font units at size `fs` in 1/64 pixels: exactly (to a 1/64), or rounded to a whole
+/// pixel.
+fn scaled(units: i64, upem: i64, fs: i64, whole: bool) -> i64 {
+    let v = units.max(0).min(1 << 20).saturating_mul(fs.max(0).min(1 << 24));
+    let unit = if whole { PX } else { 1 };
+    let d = upem.max(16).min(1 << 20).saturating_mul(unit);
+    (v.saturating_add(d / 2) / d).min(1 << 30) * unit
+}
+
+/// A text field's content width for `chars` characters, as Chromium sizes it (measured): the
+/// font's average character width (`OS/2`; its fraction rounded up from a half at a fractional font size) times
+/// `chars`, plus its glyph box's width (rounded to a pixel) less one average character; all
+/// rounded up to a pixel. With no average width, the width of `0` stands for both.
+fn field_width(d: &Doc, n: usize, chars: i64) -> i64 {
+    let (avg, widest) = char_widths(d, n);
+    let w = avg.saturating_mul(chars.max(1).min(100_000)).saturating_add(sub(widest, avg)).max(0);
+    clamp(w.saturating_add(PX - 1) / PX * PX)
+}
+
+/// A text area's content width for `cols` columns, as Chromium sizes it (measured): the font's
+/// average character width (`OS/2`, else the width of `0`), rounded up to a pixel where its
+/// fraction is half a pixel or more and kept exact otherwise, times `cols`, rounded up to a
+/// pixel, and a 15-pixel scroll bar.
+fn area_width(d: &Doc, n: usize, cols: i64) -> i64 {
+    let fs = size(d, n);
+    let face = face_of(d, n);
+    let cols = cols.max(1).min(100_000);
+    // The average width as a fraction (in 1/64 pixels): font units times size over units per em.
+    let (num, den) = match crate::text::face(d.fonts, face) {
+        Some(f) if f.average_width > 0 => {
+            // At the size kept finer (1/65536 pixels), as Chromium keeps it.
+            let fine = visual_of(d, n).fine.max(0).min(1 << 30);
+            ((f.average_width as i64).min(1 << 20).saturating_mul(fine), (f.units_per_em as i64).max(16).min(1 << 20).saturating_mul(1024))
+        }
+        _ => {
+            let mut adv = Advances::new();
+            (width(d.fonts, &mut adv, face, fs, b"0"), 1)
+        }
+    };
+    let exact = num / den;
+    let w = if exact % PX >= PX / 2 {
+        clamp(exact.saturating_add(PX - 1) / PX * PX).saturating_mul(cols)
+    } else {
+        // Exactly: the columns' width rounded up only at the end.
+        num.saturating_mul(cols).saturating_add(den - 1) / den
+    };
+    clamp(clamp(w.saturating_add(PX - 1) / PX * PX).saturating_add(15 * PX))
+}
+
+/// Control `n`'s average character width and its font's glyph box width, as `field_width`
+/// takes them.
+fn char_widths(d: &Doc, n: usize) -> (i64, i64) {
+    let fs = size(d, n);
+    let face = face_of(d, n);
+    let (avg, widest) = match crate::text::face(d.fonts, face) {
+        Some(f) if f.average_width > 0 => {
+            let upem = f.units_per_em as i64;
+            // At a size that isn't whole pixels, a fraction of half a pixel or more is rounded up.
+            let exact = scaled(f.average_width as i64, upem, fs, false);
+            (scaled(f.average_width as i64, upem, fs, fs % PX != 0 && exact % PX >= PX / 2), scaled(f.bbox_width as i64, upem, fs, true))
+        }
+        _ => {
+            let mut adv = Advances::new();
+            let zero = width(d.fonts, &mut adv, face, fs, b"0");
+            (zero, zero)
+        }
+    };
+    (avg, widest)
+}
+
+/// The content size of control `n`, in 1/64 pixels.
+pub fn content_size(d: &Doc, n: usize) -> Option<(i64, i64)> {
+    let w = widget(d, n)?;
+    let zoomed = |x: i64| visual::zoom::times(x, visual_of(d, n).zoom);
+    let lh = row(d, n, w);
+    Some(match w {
+        Widget::Field | Widget::Password => {
+            let chars = if crate::control::sized(d, n) { count(d, n, b"size", 20) } else { 20 };
+            (field_width(d, n, chars), lh)
+        }
+        // One without its native look is a plain empty box.
+        Widget::Check | Widget::Radio if visual_of(d, n).flow.bare => (0, 0),
+        Widget::Check | Widget::Radio => (zoomed(13 * PX), zoomed(13 * PX)),
+        Widget::Button => {
+            let (label, _) = state(d, n);
+            (wide(d, n, cased(d, n, label.as_slice()).as_slice()), lh)
+        }
+        Widget::Select => match rows(d, n) {
+            Some(rows) => {
+                // Its options' boxes: `padding: 0 2px 1px` and at least 1.2 times the font high.
+                let one = add(line(d, n).max(size(d, n).saturating_mul(6) / 5), zoomed(PX));
+                (add(widest(d, n), zoomed(4 * PX)), clamp(one.saturating_mul(rows)))
+            }
+            None => {
+                // The widest option, to a whole pixel.
+                let (right, tall) = arrow_room(d, n);
+                (add(add(sub(widest(d, n), 1).max(-1), PX).max(0) / PX * PX, right), add(lh, tall))
+            }
+        },
+        Widget::Area => {
+            let cols = count(d, n, b"cols", 20);
+            let rows = count(d, n, b"rows", 2);
+            (area_width(d, n, cols), clamp(lh.saturating_mul(rows)))
+        }
+    })
+}

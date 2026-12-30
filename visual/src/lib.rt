@@ -18,6 +18,7 @@
 pub mod animate;
 pub mod backdrop;
 mod between;
+pub mod contain;
 pub mod colors;
 pub mod container;
 pub mod decor;
@@ -32,6 +33,8 @@ pub mod origin;
 pub mod place;
 pub mod outline;
 pub mod textline;
+pub mod scrollbar;
+pub mod tiles;
 pub mod transform;
 pub mod turn;
 
@@ -63,6 +66,7 @@ fn cursor_of(v: &[Tok]) -> Option<i64> {
     last
 }
 mod hints;
+pub mod zoom;
 pub mod ua;
 pub mod values;
 
@@ -225,6 +229,31 @@ pub struct Visual {
     /// `align-content`: how a multi-line flex container's lines share its height, `None` for
     /// `normal`, which stretches them.
     pub align_content: Option<Justify>,
+    /// Its `zoom` times those around it, in millionths, which its lengths here are zoomed by;
+    /// and its own alone.
+    pub zoom: i64,
+    pub own_zoom: i64,
+    /// `contain`, and what `content-visibility` contains: parts of `contain`.
+    pub contain: u8,
+    /// `content-visibility`: `contain::AUTO`, `HIDDEN` or 0.
+    pub skips: u8,
+    /// `contain-intrinsic-width` and `-height`: `Unlimited` for none.
+    pub intrinsic: [Len; 2],
+    /// Whether `scrollbar-color` is set, and how thick its scrollbar is, by itself and by its
+    /// `::-webkit-scrollbar` rules alone (-1 without any).
+    pub colored: bool,
+    pub bars: [i64; 2],
+    /// The room `scrollbar-gutter` keeps at the left and right of its content, in 1/64 pixels.
+    pub gutter: [i64; 2],
+    /// For the root element, the room it keeps so in the viewport instead.
+    pub frame: [i64; 2],
+    /// Whether it is the containing block of the absolutely positioned boxes in it whatever its
+    /// `position` (1), and of the fixed ones too (2).
+    pub holds: u8,
+    /// Whether it is in an element whose content is skipped, so it isn't drawn.
+    pub unseen: bool,
+    /// `scrollbar-width`: 0 `auto`, 1 `thin`, 2 `none`.
+    pub scrollbar: u8,
 }
 
 pub const BREAK_NORMAL: u8 = 0;
@@ -338,7 +367,27 @@ const APPEARANCE: usize = 142;
 /// `perspective-origin`.
 const EYE_X: usize = 143;
 const EYE_Y: usize = 144;
-pub const PROPS: usize = 145;
+/// `zoom`, a number.
+const ZOOM: usize = 145;
+/// `contain`, `content-visibility` and `contain-intrinsic-width` and `-height` (`contain`).
+const CONTAIN: usize = 146;
+const CONTENT_VISIBILITY: usize = 147;
+const INTRINSIC_W: usize = 148;
+const INTRINSIC_H: usize = 149;
+/// `scrollbar-width`: `Key(1)` for `thin`, `Key(2)` for `none`.
+const SCROLLBAR_WIDTH: usize = 150;
+/// What `will-change`, `filter` and `backdrop-filter` make a containing block for (`contain`).
+const WILL_CHANGE: usize = 151;
+const FILTERED: usize = 152;
+const BACK_FILTER: usize = 153;
+/// `scrollbar-color`, and what `::-webkit-scrollbar` rules set (`scrollbar`).
+const SCROLLBAR_COLOR: usize = 154;
+const BAR_WIDTH: usize = 155;
+const BAR_MIN: usize = 156;
+const BAR_MAX: usize = 157;
+const BAR_SHOWN: usize = 158;
+const BAR_RULED: usize = 159;
+pub const PROPS: usize = 160;
 
 pub const INDENT_HANGING: u8 = 1;
 pub const INDENT_EACH_LINE: u8 = 2;
@@ -387,7 +436,22 @@ pub fn families_apart() -> bool
         && OVERFLOW_Y < APPEARANCE
         && APPEARANCE < EYE_X
         && EYE_X < EYE_Y
-        && EYE_Y < PROPS
+        && EYE_Y < ZOOM
+        && ZOOM < CONTAIN
+        && CONTAIN < CONTENT_VISIBILITY
+        && CONTENT_VISIBILITY < INTRINSIC_W
+        && INTRINSIC_W < INTRINSIC_H
+        && INTRINSIC_H < SCROLLBAR_WIDTH
+        && SCROLLBAR_WIDTH < WILL_CHANGE
+        && WILL_CHANGE < FILTERED
+        && FILTERED < BACK_FILTER
+        && BACK_FILTER < SCROLLBAR_COLOR
+        && SCROLLBAR_COLOR < BAR_WIDTH
+        && BAR_WIDTH < BAR_MIN
+        && BAR_MIN < BAR_MAX
+        && BAR_MAX < BAR_SHOWN
+        && BAR_SHOWN < BAR_RULED
+        && BAR_RULED < PROPS
 }
 
 
@@ -440,6 +504,18 @@ pub fn initial() -> Visual {
         origin: [Len::Pct(50_000_000, 0), Len::Pct(50_000_000, 0)],
         moves: 0,
         eye: [Len::Pct(50_000_000, 0), Len::Pct(50_000_000, 0)],
+        zoom: zoom::ONE,
+        own_zoom: zoom::ONE,
+        contain: 0,
+        skips: 0,
+        intrinsic: [Len::Unlimited, Len::Unlimited],
+        colored: false,
+        bars: [0, -1],
+        gutter: [0, 0],
+        frame: [0, 0],
+        holds: 0,
+        unseen: false,
+        scrollbar: 0,
         cursor: CURSOR_AUTO,
         web: 0,
         align_content: None,
@@ -450,7 +526,7 @@ fn inherited(p: usize) -> bool {
     p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == CAPTION_SIDE || p == BORDER_COLLAPSE
         || p == LETTER_SPACING || p == WORD_SPACING || p == SMALL_CAPS || p == DECOR + decor::TEXT_SHADOW
         || p == OVERFLOW_WRAP || p == WORD_BREAK || p == TEXT_LINE + textline::OFFSET || p == TEXT_INDENT
-        || p == TEXT_INDENT_KEYS || p == SKIP_INK
+        || p == TEXT_INDENT_KEYS || p == SKIP_INK || p == SCROLLBAR_COLOR
 }
 
 /// The value of a non-negative length or percentage.
@@ -596,8 +672,53 @@ fn longhand(p: usize, v: &[Tok], quirks: bool) -> Option<Spec> {
         return match w {
             b"auto" => Some(Spec::Key(0)),
             b"stable" => Some(Spec::Key(1)),
+            _ => match v {
+                [Tok::Ident(a), Tok::Whitespace, Tok::Ident(b)] | [Tok::Ident(a), Tok::Ident(b)] => {
+                    let (a, b) = (lower(a.as_slice()), lower(b.as_slice()));
+                    let (a, b) = (a.as_slice(), b.as_slice());
+                    if (a == b"stable" && b == b"both-edges") || (a == b"both-edges" && b == b"stable") { Some(Spec::Key(2)) } else { None }
+                }
+                _ => None,
+            },
+        };
+    }
+    if p == SCROLLBAR_WIDTH {
+        return match w {
+            b"auto" => Some(Spec::Key(0)),
+            b"thin" => Some(Spec::Key(1)),
+            b"none" => Some(Spec::Key(2)),
             _ => None,
         };
+    }
+    if p == ZOOM {
+        return zoom::parse(v);
+    }
+    if p == WILL_CHANGE {
+        return contain::will(v);
+    }
+    if p == SCROLLBAR_COLOR {
+        return scrollbar::colored(v);
+    }
+    if p == BAR_WIDTH || p == BAR_MIN {
+        return if w == b"auto" { Some(Spec::Auto) } else { non_negative(length_in(v, false)?) };
+    }
+    if p == BAR_MAX {
+        return if w == b"none" { Some(Spec::NoneValue) } else { non_negative(length_in(v, false)?) };
+    }
+    if p == BAR_SHOWN || p == BAR_RULED {
+        return Some(Spec::Key(if w == b"none" { 0 } else { 1 }));
+    }
+    if p == FILTERED || p == BACK_FILTER {
+        return contain::filters(v);
+    }
+    if p == CONTAIN {
+        return contain::parse(v);
+    }
+    if p == CONTENT_VISIBILITY {
+        return contain::visibility(w);
+    }
+    if p == INTRINSIC_W || p == INTRINSIC_H {
+        return contain::size(v);
     }
     if p == OVERFLOW_Y {
         return flow::overflow_word(w).map(|k| Spec::Key(k));
@@ -987,6 +1108,20 @@ fn index(name: &[u8]) -> Option<usize> {
         b"text-anchor" => TEXT_ANCHOR,
         b"text-decoration-skip-ink" => SKIP_INK,
         b"scrollbar-gutter" => SCROLLBAR_GUTTER,
+        b"scrollbar-width" => SCROLLBAR_WIDTH,
+        b"zoom" => ZOOM,
+        b"contain" => CONTAIN,
+        b"will-change" => WILL_CHANGE,
+        b"scrollbar-color" => SCROLLBAR_COLOR,
+        scrollbar::WIDTH => BAR_WIDTH,
+        scrollbar::MIN => BAR_MIN,
+        scrollbar::MAX => BAR_MAX,
+        scrollbar::SHOWN => BAR_SHOWN,
+        scrollbar::RULED => BAR_RULED,
+        b"backdrop-filter" | b"-webkit-backdrop-filter" => BACK_FILTER,
+        b"content-visibility" => CONTENT_VISIBILITY,
+        b"contain-intrinsic-width" | b"contain-intrinsic-inline-size" => INTRINSIC_W,
+        b"contain-intrinsic-height" | b"contain-intrinsic-block-size" => INTRINSIC_H,
         b"overflow-y" | b"overflow-block" => OVERFLOW_Y,
         b"appearance" | b"-webkit-appearance" => APPEARANCE,
         b"grid-auto-flow" => GRID_FLOW,
@@ -1067,6 +1202,8 @@ fn longhands_one(name: &[u8]) -> Vec<usize> {
         b"transform-origin" | b"-webkit-transform-origin" => [ORIGIN_X, ORIGIN_Y, FLOW + flow::ORIGIN_Z].to_vec(),
         b"perspective-origin" | b"-webkit-perspective-origin" => [EYE_X, EYE_Y].to_vec(),
         b"text-indent" => [TEXT_INDENT, TEXT_INDENT_KEYS].to_vec(),
+        b"filter" | b"-webkit-filter" => [FLOW + flow::BLUR, FILTERED].to_vec(),
+        b"contain-intrinsic-size" => [INTRINSIC_W, INTRINSIC_H].to_vec(),
         b"place-content" => [ALIGN_CONTENT, FLOW + flow::JUSTIFY].to_vec(),
         b"place-items" => [FLOW + flow::ALIGN_ITEMS, GRID + grid::JUSTIFY_ITEMS].to_vec(),
         b"place-self" => [FLOW + flow::ALIGN_SELF, GRID + grid::JUSTIFY_SELF].to_vec(),
@@ -1189,6 +1326,20 @@ fn expand_one(name: &[u8], v: &[Tok], quirks: bool, table: &mut Vec<grid::Raw>, 
         if let Some((x, y, _)) = origin::parse(v, quirks) {
             out.push((EYE_X, x));
             out.push((EYE_Y, y));
+        }
+        return;
+    }
+    if name == b"filter" || name == b"-webkit-filter" {
+        if let (Some(a), Some(b)) = (longhand(FLOW + flow::BLUR, v, quirks), contain::filters(v)) {
+            out.push((FLOW + flow::BLUR, a));
+            out.push((FILTERED, b));
+        }
+        return;
+    }
+    if name == b"contain-intrinsic-size" {
+        if let Some((w, h)) = contain::sizes(v) {
+            out.push((INTRINSIC_W, w));
+            out.push((INTRINSIC_H, h));
         }
         return;
     }
@@ -1595,27 +1746,59 @@ fn apply_sheet(dom: &Dom, t: &Tree, css: &[u8], ua: bool, quirks: bool, screen: 
     // A shadow tree's sheet reaches only its own tree; the document's, none of them.
     let outside = css::cascade::shadow_sheet(css);
     for rule in rules {
-        let Some(selectors) = parse_list(rule.prelude.as_slice()) else {
-            continue
-        };
-        let (sets, customs) = settings(rule.decls.as_slice(), quirks, c);
-        if sets.len() == 0 && customs.len() == 0 {
-            continue;
-        }
-        for sel in selectors.as_slice() {
-            let marked = select(dom, t, sel);
-            for &e in t.order.as_slice() {
-                let held = rule.queries.len() == 0 || container::holds(dom, sizes, rule.queries.as_slice(), e);
-                let reaches = ua || outside || !css::cascade::in_shadow(dom, e);
-                if e < marked.len() && marked[e] && held && reaches {
-                    for &(p, s, important, sided) in sets.as_slice() {
-                        c.offer_sided(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s }, sided);
+        let apply = |prelude: &[Tok], decls: &[Decl], c: &mut Cascade| {
+            let Some(selectors) = parse_list(prelude) else {
+                return
+            };
+            let (sets, customs) = settings(decls, quirks, c);
+            if sets.len() == 0 && customs.len() == 0 {
+                return;
+            }
+            for sel in selectors.as_slice() {
+                let marked = select(dom, t, sel);
+                for &e in t.order.as_slice() {
+                    let held = rule.queries.len() == 0 || container::holds(dom, sizes, rule.queries.as_slice(), e);
+                    let reaches = ua || outside || !css::cascade::in_shadow(dom, e);
+                    if e < marked.len() && marked[e] && held && reaches {
+                        for &(p, s, important, sided) in sets.as_slice() {
+                            c.offer_sided(e, p, Win { rank: rank(ua, important, sel.specificity), spec: s }, sided);
+                        }
+                        c.offer_customs(e, customs.as_slice(), ua, sel.specificity);
                     }
-                    c.offer_customs(e, customs.as_slice(), ua, sel.specificity);
                 }
             }
+        };
+        apply(rule.prelude.as_slice(), rule.decls.as_slice(), c);
+        let bars = scrollbar::owners(rule.prelude.as_slice());
+        if bars.len() > 0 {
+            apply(bars.as_slice(), scrollbar::renamed(rule.decls.as_slice()).as_slice(), c);
         }
     }
+}
+
+/// Whether `e` is a form control, whose own sizes are for its text.
+fn control(dom: &Dom, e: usize) -> bool {
+    dom.is_html(e, Tag::Input) || dom.is_html(e, Tag::Textarea) || dom.is_html(e, Tag::Select) || dom.is_html(e, Tag::Button)
+}
+
+/// How thick the scrollbar of element `e` with `v` is, and how thick its `::-webkit-scrollbar`
+/// rules alone make it (-1 if it has none).
+fn bars_of(c: &Cascade, e: usize, v: &Visual, b: &Basis) -> [i64; 2] {
+    let size = |p: usize| -> Option<i64> {
+        match c.get(e, p) {
+            Spec::Length(x, u) => Some(zoom::times(to_px(x, u, b), v.zoom)),
+            Spec::Calc(x, _) => Some(zoom::times(calc_px(x, b), v.zoom)),
+            Spec::Percent(_) => Some(0),
+            _ => None,
+        }
+    };
+    let sizes = (size(BAR_WIDTH), size(BAR_MIN).unwrap_or(0), size(BAR_MAX));
+    let shown = c.get(e, BAR_SHOWN) != Spec::Key(0);
+    let ruled = c.get(e, BAR_RULED) != Spec::Unset;
+    [
+        scrollbar::thickness(v.scrollbar, v.colored, sizes, shown),
+        if ruled { scrollbar::thickness(scrollbar::AUTO, false, sizes, shown) } else { -1 },
+    ]
 }
 
 /// A border width as Chromium draws it: whole pixels, at least one if it isn't zero.
@@ -1675,6 +1858,12 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     let init = initial();
     let mut v = init;
     let spec = |p: usize| c.get(e, p);
+    v.own_zoom = match spec(ZOOM) {
+        Spec::Number(x) => x,
+        Spec::Inherit => parent.own_zoom,
+        _ => zoom::ONE,
+    };
+    v.zoom = zoom::both(parent.zoom, v.own_zoom);
     // Font family first: a `monospace` font changes what a keyword size means.
     let fs = spec(FONT_FAMILY);
     match source(fs, FONT_FAMILY) {
@@ -1831,11 +2020,17 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         From::Init => LineHeight::Normal,
         From::Own => match lh {
             Spec::Number(x) => LineHeight::Number(x.max(0).min(1 << 40)),
-            Spec::Length(x, u) => LineHeight::Px(to_px(x, u, &b)),
-            Spec::Percent(x) => LineHeight::Px(v.font_size.saturating_mul(x.max(0).min(1 << 30)) / (100 * MICRO)),
+            Spec::Length(x, u) => LineHeight::Px(values::rounded(values::finely(x, u, &b, v.fine))),
+            Spec::Percent(x) => LineHeight::Px(values::rounded(values::finely(x.max(0).min(1 << 40) / 100, Unit::Em, &b, v.fine))),
             Spec::Calc(c, _) => {
-                let pct = c.v[css::calc::PCT].max(0).min(1 << 30);
-                LineHeight::Px(calc_px(c, &b).saturating_add(v.font_size.saturating_mul(pct) / (100 * MICRO)).max(0))
+                let mut sum = values::finely(c.v[css::calc::PCT] / 100, Unit::Em, &b, v.fine);
+                for (k, &x) in c.v.iter().enumerate() {
+                    if let Some(u) = values::unit_of(k) {
+                        sum = sum.saturating_add(values::finely(x, u, &b, v.fine));
+                    }
+                }
+                // Chromium cuts one with a percentage in it, and rounds any other.
+                LineHeight::Px((if c.v[css::calc::PCT] != 0 { sum / 16 } else { values::rounded(sum) }).max(0).min(MAX_LENGTH))
             }
             _ => LineHeight::Normal,
         },
@@ -1864,22 +2059,33 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     };
     let side = |k: usize| -> Border {
         let k = k.min(3);
-        let style = match own(BORDER_STYLE + k) {
+        let theirs = match k {
+            0 => parent.border_top,
+            1 => parent.border_right,
+            2 => parent.border_bottom,
+            _ => parent.border_left,
+        };
+        let style = match spec(BORDER_STYLE + k) {
             Spec::Border(s) => s,
+            Spec::Inherit => theirs.style,
             _ => BorderStyle::None,
         };
-        let w = match own(BORDER_WIDTH + k) {
+        let w = match spec(BORDER_WIDTH + k) {
+            Spec::Inherit => zoom::undone(theirs.width, parent.zoom),
             Spec::Length(x, u) => to_px(x, u, &b),
             Spec::Calc(c, _) => calc_px(c, &b).max(0),
             _ => 3 * 64,
         };
         let visible = style != BorderStyle::None && style != BorderStyle::Hidden;
-        let c = own(BORDER_COLOR + k);
+        let c = match spec(BORDER_COLOR + k) {
+            Spec::Inherit if !theirs.current => Spec::Color(theirs.color),
+            c => if source(c, BORDER_COLOR + k) == From::Own { c } else { Spec::Initial },
+        };
         let current = match c {
             Spec::Color(_) => false,
             _ => true,
         };
-        Border { width: if visible { snap(w) } else { 0 }, style, color: col(c, v.color), current }
+        Border { width: if visible { snap(zoom::times(w, v.zoom)) } else { 0 }, style, color: col(c, v.color), current }
     };
     v.border_top = side(0);
     v.border_right = side(1);
@@ -2169,6 +2375,12 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     v.decor = decor::resolve(ds.as_slice(), &b, c.table.as_slice(), v.color);
     let d = |k: usize| if k < ds.len() { ds[k] } else { Spec::Initial };
     v.decor.back = backdrop::resolve_in(d(decor::IMAGE), d(decor::REPEAT), d(decor::POSITION), d(decor::SIZE), d(decor::CLIP), d(decor::ORIGIN), c.table.as_slice(), &b, &mut out.urls);
+    if v.decor.gradient.is_some() {
+        if let Some(t) = tiles::resolve(&v.decor.layers, d(decor::REPEAT), d(decor::POSITION), d(decor::SIZE), c.table.as_slice(), &b) {
+            out.tiles.push(t);
+            v.decor.tiles = out.tiles.len().min(u32::MAX as usize) as u32;
+        }
+    }
     v.decor.mask = backdrop::resolve(d(decor::MASK), d(decor::MASK_REPEAT), d(decor::MASK_POSITION), d(decor::MASK_SIZE), c.table.as_slice(), &b, &mut out.urls);
     if v.decor.mask.url.is_some() {
         // Drawn through its mask instead.
@@ -2184,9 +2396,31 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     v.grid.dense = dense;
     v.flow.bare = own(APPEARANCE) == Spec::Key(1);
     v.flow.gutter = match (source(spec(SCROLLBAR_GUTTER), SCROLLBAR_GUTTER), spec(SCROLLBAR_GUTTER)) {
-        (From::Own, Spec::Key(k)) => k == 1,
-        _ => false,
+        (From::Own, Spec::Key(k)) => k,
+        (From::Parent, _) => parent.flow.gutter,
+        _ => 0,
     };
+    v.scrollbar = match spec(SCROLLBAR_WIDTH) {
+        Spec::Key(k) => k,
+        Spec::Inherit => parent.scrollbar,
+        _ => 0,
+    };
+    v.colored = match spec(SCROLLBAR_COLOR) {
+        Spec::Key(k) => k > 0,
+        s => source(s, SCROLLBAR_COLOR) == From::Parent && parent.colored,
+    };
+    v.bars = bars_of(c, e, &v, &b);
+    v.contain = match spec(CONTAIN) {
+        Spec::Key(k) => k,
+        Spec::Inherit => parent.contain,
+        _ => 0,
+    };
+    v.skips = match spec(CONTENT_VISIBILITY) {
+        Spec::Key(k) => k,
+        Spec::Inherit => parent.skips,
+        _ => 0,
+    };
+    v.intrinsic = [length(INTRINSIC_W, parent.intrinsic[0], Len::Unlimited), length(INTRINSIC_H, parent.intrinsic[1], Len::Unlimited)];
     v.decor.line.skip = match (source(spec(SKIP_INK), SKIP_INK), spec(SKIP_INK)) {
         (From::Own, Spec::Key(k)) => k != 0,
         (From::Parent, _) => parent.decor.line.skip,
@@ -2449,6 +2683,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
             v
         } else {
             let mut v = initial();
+            v.zoom = parent.zoom;
             v.color = parent.color;
             v.font_size = parent.font_size;
             v.fine = parent.fine;
@@ -2471,14 +2706,38 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
         // The size the `cq` units inside it are of: its own if it is a container laid out
         // already (`sizes`), else its parent's.
         let mut v = v;
+        let mut held: u8 = 0;
+        for p in [WILL_CHANGE, FILTERED, BACK_FILTER] {
+            if let Spec::Key(k) = c.get(e, p) {
+                held = held.max(k);
+            }
+        }
+        contain::settle(&mut v, &parent, held);
+        let top = match dom.parent(e) {
+            Some(p) => dom.element(p).is_none(),
+            None => true,
+        };
+        if top {
+            v.frame = scrollbar::room(v.flow.gutter, v.bars[0], false);
+        } else if v.flow.scrolls && !control(dom, e) && !tables.get(e).copied().unwrap_or(false) {
+            v.gutter = scrollbar::room(v.flow.gutter, v.bars[0], c.rtl.get(e).copied().unwrap_or(false));
+        }
+        // The body's `::-webkit-scrollbar` rules are the viewport's before the root's.
+        if v.bars[1] >= 0 && dom.is_html(e, Tag::Body) {
+            if let Some(root) = dom.parent(e).and_then(|p| styles.get_mut(p)) {
+                if root.scrollbar == scrollbar::AUTO && !root.colored && dom.parent(e) != Some(e) {
+                    root.frame = scrollbar::room(root.flow.gutter, v.bars[1], false);
+                }
+            }
+        }
         v.cq = parent.cq;
         if v.flow.container > 0 {
             if let Some(k) = sizes.get(e) {
                 if k.w >= 0 {
-                    v.cq[0] = k.w.min(MAX_LENGTH);
+                    v.cq[0] = zoom::undone(k.w, v.zoom);
                 }
                 if k.h >= 0 && v.flow.container == 2 {
-                    v.cq[1] = k.h.min(MAX_LENGTH);
+                    v.cq[1] = zoom::undone(k.h, v.zoom);
                 }
             }
         }
@@ -2492,6 +2751,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i6
         }
     }
     grids.math = core::mem::take(&mut c.math);
+    zoom::apply(dom, &mut styles, &mut grids);
     (styles, grids)
 }
 

@@ -79,7 +79,22 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 - A shorthand's values may touch where the syntax lets them (`calc(3px)4px`,
   `1px solid rgb(0,0,0)`).
 - `appearance: none` (and `-webkit-appearance`), which leaves a checkbox or radio button a plain
-  empty box; without it they have no borders or padding, as in Chromium.
+  empty box; without it they have no borders or padding, as in Chromium. Without it a select has
+  its arrow, too, and takes its font's line height instead of its own.
+- `zoom` (`zoom.rt`): a number or percentage, multiplied down the tree. Values are computed and
+  inherited without it, and the lengths of the element's final style are multiplied by it at the
+  end; percentages aren't. `zoom: reset` and `document`, which Chromium doesn't have, aren't read.
+- Containment (`contain.rt`): `contain`, `content-visibility` and `contain-intrinsic-width`,
+  `-height`, `-size` and their logical names (`auto` keeps no last size: a page is laid out
+  once). It also says which boxes contain the absolutely positioned and fixed boxes in them:
+  those with a transform, a perspective, a filter or a `backdrop-filter`, paint or layout
+  containment, or a `will-change` that names one of these.
+- Scrollbars' room (`scrollbar.rt`): `scrollbar-gutter`, `scrollbar-width`, `scrollbar-color` (only
+  whether it is set) and the `width`, `min-width`, `max-width` and `display` of
+  `::-webkit-scrollbar` rules, which count for an element while the other two are `auto`. The
+  root's gutter is the viewport's, by the body's `::-webkit-scrollbar` rules before its own. A
+  percentage width counts as 0. Rules for the scrollbar's parts and states do nothing.
+- A `line-height` in a length, a percentage or `calc()` is rounded to the nearest 1/64 pixel.
 - Transforms (`transform.rt`): the functions of `transform` in order, 2D and 3D, with `calc()`,
   math functions and percentages in their arguments, and the `translate`, `rotate` and `scale`
   properties, kept apart from it. Each element's are steps in `Grids::moves`, which boxes makes

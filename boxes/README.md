@@ -220,8 +220,27 @@ control with the keyboard.
   `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
   children's margins inside it. The body's `overflow` goes to the viewport when the root's is
   `visible`, so then the body is not one.
-- `scrollbar-gutter: stable` on the root narrows the page by a scrollbar's 15 px, as Chromium
-  keeps room for one whether or not the page scrolls.
+- `scrollbar-gutter: stable` on the root narrows the page by a scrollbar's width, as Chromium
+  keeps room for one whether or not the page scrolls: 15 px, 10 if it is `thin`, or what
+  `::-webkit-scrollbar` rules say (`scrollbar-gutter-root.html`, `scrollbar-gutter-webkit.html`),
+  on both sides with `both-edges`. A box whose `overflow` isn't `visible` or `clip` keeps it
+  beside its content (`scrollbar-gutter.html`). Scrollbars take no room without it. Not yet: a
+  gutter wider than the box, one on a button, and one along the bottom in vertical text.
+- Margins don't collapse through an empty box that starts a formatting context
+  (`margins-through-empty.html`).
+- Containment (`contain.rt`): a box with `contain: size` or `inline-size` is as large as its
+  `contain-intrinsic-size` or as if it were empty, whatever it holds (`contain-size.html`). The
+  content of a `content-visibility: hidden` box isn't drawn but has boxes. A
+  `content-visibility: auto` box is laid out like that too, except when it is near the viewport: the page is laid out with all of them
+  at their placeholders' size, then again with those found within one and a half viewports of it
+  at their own, up to four times (`content-visibility-auto.html`, `content-visibility-list.html`).
+  Not yet: the margins of a child of a size-contained box of no set height, which Chromium lets
+  through its bottom.
+- Transformed and filtered boxes, and those with layout or paint containment, are the containing
+  block of the fixed and absolutely positioned boxes in them (`contain-positioned.html`).
+- `zoom` scales a box and what it holds, with its room in the layout: lengths, text, borders,
+  form controls, images and `<svg>` (`zoom-lengths.html`, `zoom-text.html`, `zoom-layouts.html`,
+  `zoom-replaced.html`).
 - An inline element that holds a block is laid out as a block; when nothing in it has height,
   `boxdump` measures it as `getBoundingClientRect` does, by its first, empty line box (zero
   wide). Its text beside an empty block still measures the block's full width.
@@ -378,7 +397,10 @@ control with the keyboard.
   drawn (`gradient-layers.html`, 99.8% of pixels), bottom layer first (`paint::layered`); the image takes the other lists' entries for
   its layer. `background-clip` and `-origin` (`backdrop::area_of`): the color and images
   drawn inside the clip box, placed in the origin box; a gradient is a tile the origin box's
-  size, repeated into the rest of the clip box. `background-clip: text` (`through.rt`): the
+  size, repeated into the rest of the clip box. Each gradient takes its layer's own
+  `background-size`, `-position` and `-repeat`, `round` and `space` included (`tiles.rt`;
+  `gradient-tiles.html`: 99.9% of pixels); at most 16384 tiles of one layer are drawn, from
+  the top. A `url()` image takes `round` and `space` as `repeat`. `background-clip: text` (`through.rt`): the
   background is drawn over the border box between `Item::Knock` and `Stencil`, then the glyphs
   of the box and the boxes in it are drawn again in white as its mask, and at `Unknock` each
   pixel is the canvas before mixed with the background by the mask (`raster`'s `knock.rt`);
@@ -461,8 +483,9 @@ control with the keyboard.
   block of that size); a block in flow is as wide as a block, and one that shrinks to fit (a
   float, a flex item, an absolutely positioned one) as wide as the icon, both 16 pixels tall,
   unless their `width` and `height` say otherwise (`broken-icon-only.html`). With an
-  `aspect-ratio` the icon's size stays its natural one. Not yet: `zoom`, which Chromium
-  applies to the icon too.
+  `aspect-ratio` the icon's size stays its natural one. An `<img>` with neither a `src` nor a
+  `srcset` has no icon, and is as large as its `width` and `height` say, 0 for want of one
+  (`image-no-source.html`).
 - `<picture>` (`picture_src.rt`): the layout takes the first `<source>` before the `<img>`
   whose `type` is a format it decodes (or none) and whose `media` matches the viewport, by
   its first `srcset` candidate, else the image's `src` (`picture-source.html`). Not yet: the
@@ -578,7 +601,11 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
 - a text field's width from `size` (20) and the font's average character width and bounding box,
   as Chromium measures them (exact at whole-pixel sizes);
 - checkboxes and radio buttons 13×13 with their margins; buttons from their label; a select from
-  its widest option plus the arrow; a textarea from `cols` and `rows` in the monospace face;
+  its widest option (in its `text-transform`, `letter-spacing` and `word-spacing`; by its `label`;
+  set in by four spaces in an `<optgroup>`) plus the arrow, which `appearance: none` leaves out
+  (`select-sizes.html`); a textarea from `cols` and `rows` in the monospace face;
+- a line of its own `line-height` in a field, a textarea and a select without an appearance, no
+  lower than the font's in a field; the font's in a button and a menu (`control-line-height.html`);
 - baselines where Chromium puts them (a text field's in its middle, a checkbox's at its bottom);
 - stretched in grid areas and flex lines as blocks are, though laid out as atoms: a text field,
   select, textarea or checkbox fills its area (an image button doesn't), and a checkbox bigger
