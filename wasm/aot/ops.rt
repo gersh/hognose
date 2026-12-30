@@ -1,0 +1,239 @@
+//! What translated code runs on: the rest of the machine (`Ctx`), and one helper for each instruction.
+#![targets("x86_64-linux")]
+#![total]
+
+use wasm::num;
+use core::num::MaybeNan;
+
+pub const PAUSE: u8 = 0;
+pub const RETRY: u8 = 1;
+pub const TRAP: u8 = 2;
+pub const UNREACHABLE: u8 = 1;
+pub const OOB: u8 = 2;
+pub const DIV: u8 = 3;
+pub const CONV: u8 = 4;
+
+#[derive(Drop)]
+pub struct Ctx {
+    pub fuel: u64,
+    pub g0: u32,
+    pub g1: u32,
+    pub why: u8,
+    pub what: u8,
+    pub spilled: Vec<u64>,
+}
+
+#[inline(never)]
+pub fn trap(c: &mut Ctx, what: u8) { c.why = TRAP; c.what = what; }
+
+/// Keeps a frame for the interpreter: its values, how many, its function and where it goes on.
+#[inline(never)]
+pub fn spill(c: &mut Ctx, f: u32, at: u32, v: &[u64]) {
+    c.why = PAUSE;
+    c.spilled.extend_from_slice(v);
+    c.spilled.push(v.len() as u64);
+    c.spilled.push(f as u64);
+    c.spilled.push(at as u64);
+}
+/// The same, at a call whose last `n` values are its operands: done again if it never began.
+#[inline(never)]
+pub fn spill_call(c: &mut Ctx, f: u32, at: u32, after: u32, n: usize, v: &[u64]) {
+    if c.why == TRAP { return; }
+    if c.why == RETRY { spill(c, f, at, v); return; }
+    if n <= v.len() { spill(c, f, after, &v[..v.len() - n]); }
+}
+#[inline(always)]
+pub fn flag(b: bool) -> u32 { if b { 1 } else { 0 } }
+#[inline(always)]
+pub fn pages(m: &[u8]) -> u32 { ((m.len() / 65536) % 65536) as u32 }
+
+macro_rules! ints { ($($name:ident $T:ident |$x:ident, $y:ident| $e:expr;)*) => { $(#[inline(always)] pub fn $name($x: $T, $y: $T) -> $T { $e })* } }
+macro_rules! cmps { ($($name:ident $T:ident |$x:ident, $y:ident| $e:expr;)*) => { $(#[inline(always)] pub fn $name($x: $T, $y: $T) -> bool { $e })* } }
+const S32: u32 = 0x8000_0000;
+const S64: u64 = 0x8000_0000_0000_0000;
+ints! {
+    i32_add u32 |x, y| x.wrapping_add(y);
+    i32_sub u32 |x, y| x.wrapping_sub(y);
+    i32_mul u32 |x, y| x.wrapping_mul(y);
+    i32_and u32 |x, y| x & y;
+    i32_or u32 |x, y| x | y;
+    i32_xor u32 |x, y| x ^ y;
+    i32_shl u32 |x, y| x << (y % 32);
+    i32_shr_u u32 |x, y| x >> (y % 32);
+    i32_shr_s u32 |x, y| (x.cast_signed() >> (y % 32)).cast_unsigned();
+    i32_rotl u32 |x, y| x.rotate_left(y % 32);
+    i32_rotr u32 |x, y| x.rotate_right(y % 32);
+    i64_add u64 |x, y| x.wrapping_add(y);
+    i64_sub u64 |x, y| x.wrapping_sub(y);
+    i64_mul u64 |x, y| x.wrapping_mul(y);
+    i64_and u64 |x, y| x & y;
+    i64_or u64 |x, y| x | y;
+    i64_xor u64 |x, y| x ^ y;
+    i64_shl u64 |x, y| x << (y % 64);
+    i64_shr_u u64 |x, y| x >> (y % 64);
+    i64_shr_s u64 |x, y| (x.cast_signed() >> (y % 64)).cast_unsigned();
+    i64_rotl u64 |x, y| x.rotate_left((y % 64) as u32);
+    i64_rotr u64 |x, y| x.rotate_right((y % 64) as u32);
+}
+cmps! {
+    i32_eq u32 |x, y| x == y;
+    i32_ne u32 |x, y| x != y;
+    i32_lt_s u32 |x, y| x.cast_signed() < y.cast_signed();
+    i32_lt_u u32 |x, y| x < y;
+    i32_gt_s u32 |x, y| x.cast_signed() > y.cast_signed();
+    i32_gt_u u32 |x, y| x > y;
+    i32_le_s u32 |x, y| x.cast_signed() <= y.cast_signed();
+    i32_le_u u32 |x, y| x <= y;
+    i32_ge_s u32 |x, y| x.cast_signed() >= y.cast_signed();
+    i32_ge_u u32 |x, y| x >= y;
+    i64_eq u64 |x, y| x == y;
+    i64_ne u64 |x, y| x != y;
+    i64_lt_s u64 |x, y| x.cast_signed() < y.cast_signed();
+    i64_lt_u u64 |x, y| x < y;
+    i64_gt_s u64 |x, y| x.cast_signed() > y.cast_signed();
+    i64_gt_u u64 |x, y| x > y;
+    i64_le_s u64 |x, y| x.cast_signed() <= y.cast_signed();
+    i64_le_u u64 |x, y| x <= y;
+    i64_ge_s u64 |x, y| x.cast_signed() >= y.cast_signed();
+    i64_ge_u u64 |x, y| x >= y;
+    f64_eq u64 |x, y| fl(x) == fl(y);
+    f64_ne u64 |x, y| fl(x) != fl(y);
+    f64_lt u64 |x, y| fl(x) < fl(y);
+    f64_gt u64 |x, y| fl(x) > fl(y);
+    f64_le u64 |x, y| fl(x) <= fl(y);
+    f64_ge u64 |x, y| fl(x) >= fl(y);
+}
+#[inline(always)]
+fn fl(x: u64) -> MaybeNan<f64> { MaybeNan::<f64>::new(f64::from_bits(x)) }
+#[inline(always)]
+fn bits(v: MaybeNan<f64>) -> u64 { if v.is_nan() { 0x7ff8_0000_0000_0000 } else { v.to_bits() } }
+fn pick(op: u32, x: u64, y: u64) -> u64 { match num::binary(op, x, y) { Ok(r) => r, Err(_) => 0 } }
+ints! {
+    f64_add u64 |x, y| bits(fl(x) + fl(y));
+    f64_sub u64 |x, y| bits(fl(x) - fl(y));
+    f64_mul u64 |x, y| bits(fl(x) * fl(y));
+    f64_div u64 |x, y| bits(fl(x) / fl(y));
+    f64_min u64 |x, y| pick(0xa4, x, y);
+    f64_max u64 |x, y| pick(0xa5, x, y);
+    f64_copysign u64 |x, y| (x & 0x7fff_ffff_ffff_ffff) | (y & S64);
+}
+macro_rules! f32s { ($($name:ident $op:literal;)*) => { $(pub fn $name(x: u32, y: u32) -> u32 { match num::binary($op, x as u64, y as u64) { Ok(r) => num::lo(r), Err(_) => 0 } })* } }
+macro_rules! f32c { ($($name:ident $op:literal;)*) => { $(pub fn $name(x: u32, y: u32) -> bool { match num::binary($op, x as u64, y as u64) { Ok(r) => r != 0, Err(_) => false } })* } }
+f32s! { f32_add 0x92; f32_sub 0x93; f32_mul 0x94; f32_div 0x95; f32_min 0x96; f32_max 0x97; f32_copysign 0x98; }
+f32c! { f32_eq 0x5b; f32_ne 0x5c; f32_lt 0x5d; f32_gt 0x5e; f32_le 0x5f; f32_ge 0x60; }
+macro_rules! divs { ($($name:ident $T:ident $low:path, $op:literal;)*) => { $(pub fn $name(x: $T, y: $T) -> Result<$T, ()> { match num::binary($op, x as u64, y as u64) { Ok(r) => Ok($low(r)), Err(_) => Err(()) } })* } }
+divs! { i32_div_s u32 num::lo, 0x6d; i32_rem_s u32 num::lo, 0x6f; i64_div_s u64 same64, 0x7f; i64_rem_s u64 same64, 0x81; }
+macro_rules! divu { ($($name:ident $T:ident $o:tt;)*) => { $(#[inline(always)] pub fn $name(x: $T, y: $T) -> Result<$T, ()> { if y == 0 { Err(()) } else { Ok(x $o y) } })* } }
+divu! { i32_div_u u32 /; i32_rem_u u32 %; i64_div_u u64 /; i64_rem_u u64 %; }
+#[inline(always)] pub fn wrap(x: u64) -> u32 { (x % 0x1_0000_0000) as u32 }
+#[inline(always)] pub fn ext_u(x: u32) -> u64 { x as u64 }
+#[inline(always)] pub fn ext_s(x: u32) -> u64 { (x.cast_signed() as i64).cast_unsigned() }
+#[inline(always)] pub fn same32(x: u32) -> u32 { x }
+#[inline(always)] pub fn same64(x: u64) -> u64 { x }
+#[inline(always)] pub fn i32_ext8(x: u32) -> u32 { let b = x % 0x100; if b >= 0x80 { b | 0xffff_ff00 } else { b } }
+#[inline(always)] pub fn i32_ext16(x: u32) -> u32 { let b = x % 0x1_0000; if b >= 0x8000 { b | 0xffff_0000 } else { b } }
+#[inline(always)] pub fn i64_ext32(x: u64) -> u64 { ext_s(wrap(x)) }
+#[inline(always)] pub fn i32_clz(x: u32) -> u32 { x.leading_zeros() }
+#[inline(always)] pub fn i32_ctz(x: u32) -> u32 { x.trailing_zeros() }
+#[inline(always)] pub fn i64_clz(x: u64) -> u64 { x.leading_zeros() as u64 }
+#[inline(always)] pub fn i64_ctz(x: u64) -> u64 { x.trailing_zeros() as u64 }
+#[inline(always)] pub fn f64_abs(x: u64) -> u64 { x & 0x7fff_ffff_ffff_ffff }
+#[inline(always)] pub fn f64_neg(x: u64) -> u64 { x ^ S64 }
+use core::num::casts::FloatCast;
+#[inline(always)] pub fn f64_from_i32(x: u32) -> u64 { let v: MaybeNan<f64> = x.cast_signed().cast(); bits(v) }
+#[inline(always)] pub fn f64_from_u32(x: u32) -> u64 { let v: MaybeNan<f64> = x.cast(); bits(v) }
+#[inline(always)] pub fn f64_from_i64(x: u64) -> u64 { let v: MaybeNan<f64> = x.cast_signed().cast(); bits(v) }
+
+#[inline(always)]
+pub fn ld8(m: &[u8], a: u32, off: u32) -> Option<u32> { let i = a as usize + off as usize; if i >= m.len() { return None; } Some(m[i] as u32) }
+#[inline(always)]
+pub fn ld16(m: &[u8], a: u32, off: u32) -> Option<u32> { let i = a as usize + off as usize; if i + 2 > m.len() { return None; } Some(u16::from_le_bytes([m[i], m[i + 1]]) as u32) }
+#[inline(always)]
+pub fn ld32(m: &[u8], a: u32, off: u32) -> Option<u32> { let i = a as usize + off as usize; if i + 4 > m.len() { return None; } Some(u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]])) }
+#[inline(always)]
+pub fn ld64(m: &[u8], a: u32, off: u32) -> Option<u64> { let i = a as usize + off as usize; if i + 8 > m.len() { return None; } Some(u64::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3], m[i + 4], m[i + 5], m[i + 6], m[i + 7]])) }
+#[inline(always)] pub fn ld8s(m: &[u8], a: u32, off: u32) -> Option<u32> { match ld8(m, a, off) { Some(x) => Some(i32_ext8(x)), None => None } }
+#[inline(always)] pub fn ld16s(m: &[u8], a: u32, off: u32) -> Option<u32> { match ld16(m, a, off) { Some(x) => Some(i32_ext16(x)), None => None } }
+#[inline(always)] pub fn ld8u64(m: &[u8], a: u32, off: u32) -> Option<u64> { match ld8(m, a, off) { Some(x) => Some(x as u64), None => None } }
+#[inline(always)] pub fn ld16u64(m: &[u8], a: u32, off: u32) -> Option<u64> { match ld16(m, a, off) { Some(x) => Some(x as u64), None => None } }
+#[inline(always)] pub fn ld32u64(m: &[u8], a: u32, off: u32) -> Option<u64> { match ld32(m, a, off) { Some(x) => Some(x as u64), None => None } }
+#[inline(always)] pub fn ld8s64(m: &[u8], a: u32, off: u32) -> Option<u64> { match ld8s(m, a, off) { Some(x) => Some(ext_s(x)), None => None } }
+#[inline(always)] pub fn ld16s64(m: &[u8], a: u32, off: u32) -> Option<u64> { match ld16s(m, a, off) { Some(x) => Some(ext_s(x)), None => None } }
+#[inline(always)] pub fn ld32s64(m: &[u8], a: u32, off: u32) -> Option<u64> { match ld32(m, a, off) { Some(x) => Some(ext_s(x)), None => None } }
+#[inline(always)]
+pub fn st8(m: &mut [u8], a: u32, off: u32, v: u32) -> bool { let i = a as usize + off as usize; if i >= m.len() { return false; } m[i] = (v % 256) as u8; true }
+#[inline(always)]
+pub fn st16(m: &mut [u8], a: u32, off: u32, v: u32) -> bool { let i = a as usize + off as usize; if i + 2 > m.len() { return false; } m[i] = (v % 256) as u8; m[i + 1] = ((v >> 8) % 256) as u8; true }
+#[inline(always)]
+pub fn st32(m: &mut [u8], a: u32, off: u32, v: u32) -> bool { let i = a as usize + off as usize; if i + 4 > m.len() { return false; }
+    m[i] = (v % 256) as u8; m[i + 1] = ((v >> 8) % 256) as u8; m[i + 2] = ((v >> 16) % 256) as u8; m[i + 3] = ((v >> 24) % 256) as u8; true }
+#[inline(always)]
+pub fn st64(m: &mut [u8], a: u32, off: u32, v: u64) -> bool { let i = a as usize + off as usize; if i + 8 > m.len() { return false; }
+    m[i] = (v % 256) as u8; m[i + 1] = ((v >> 8) % 256) as u8; m[i + 2] = ((v >> 16) % 256) as u8; m[i + 3] = ((v >> 24) % 256) as u8;
+    m[i + 4] = ((v >> 32) % 256) as u8; m[i + 5] = ((v >> 40) % 256) as u8; m[i + 6] = ((v >> 48) % 256) as u8; m[i + 7] = ((v >> 56) % 256) as u8; true }
+#[inline(always)] pub fn st8w(m: &mut [u8], a: u32, off: u32, v: u64) -> bool { st8(m, a, off, wrap(v)) }
+#[inline(always)] pub fn st16w(m: &mut [u8], a: u32, off: u32, v: u64) -> bool { st16(m, a, off, wrap(v)) }
+#[inline(always)] pub fn st32w(m: &mut [u8], a: u32, off: u32, v: u64) -> bool { st32(m, a, off, wrap(v)) }
+pub fn copy(m: &mut [u8], x: u32, src: u32, n: u32) -> bool {
+    let (x, s, n) = (x as usize, src as usize, n as usize);
+    if x + n > m.len() || s + n > m.len() { return false; }
+    if x + n <= s {
+        let (low, high) = m.split_at_mut(s);
+        low.split_at_mut(x).1.split_at_mut(n).0.copy_from_slice(high.split_at(n).0);
+    } else if s + n <= x {
+        let (low, high) = m.split_at_mut(x);
+        high.split_at_mut(n).0.copy_from_slice(low.split_at(s).1.split_at(n).0);
+    } else if x <= s {
+        for k in 0..n { m[x + k] = m[s + k]; }
+    } else {
+        for k in 0..n { let j = n - 1 - k; m[x + j] = m[s + j]; }
+    }
+    true
+}
+pub fn fill(m: &mut [u8], x: u32, v: u32, n: u32) -> bool {
+    let (x, n) = (x as usize, n as usize);
+    if x + n > m.len() { return false; }
+    m.split_at_mut(x).1.split_at_mut(n).0.fill((v % 256) as u8);
+    true
+}
+
+/// Takes one unit of fuel, or says that none is left.
+#[inline(always)]
+pub fn tick(c: &mut Ctx) -> bool { if c.fuel == 0 { return false; } c.fuel -= 1; true }
+
+/// Keeps a frame of which only the locals in `live` are read again: the others are kept as 0.
+#[inline(never)]
+pub fn spill_live(c: &mut Ctx, f: u32, at: u32, n: u32, live: u64, v: &[u64]) {
+    c.why = PAUSE;
+    let mut k: usize = 0;
+    for i in 0..n {
+        if i < 64 && (live >> i) & 1 != 0 {
+            c.spilled.push(if k < v.len() { v[k] } else { 0 });
+            k = k.saturating_add(1);
+        } else {
+            c.spilled.push(0);
+        }
+    }
+    let rest = v.len().saturating_sub(k);
+    if k <= v.len() { c.spilled.extend_from_slice(&v[k..]); }
+    c.spilled.push((n as usize).saturating_add(rest) as u64);
+    c.spilled.push(f as u64);
+    c.spilled.push(at as u64);
+}
+/// `spill_call` with only the live locals.
+#[inline(never)]
+pub fn spill_call_live(c: &mut Ctx, f: u32, at: u32, after: u32, args: usize, n: u32, live: u64, v: &[u64]) {
+    if c.why == TRAP { return; }
+    if c.why == RETRY { spill_live(c, f, at, n, live, v); return; }
+    if args <= v.len() { spill_live(c, f, after, n, live, &v[..v.len() - args]); }
+}
+/// Keeps a frame's locals and then its operands.
+#[inline(never)]
+pub fn spill_all(c: &mut Ctx, f: u32, at: u32, l: &[u64], v: &[u64]) {
+    c.why = PAUSE;
+    c.spilled.extend_from_slice(l);
+    c.spilled.extend_from_slice(v);
+    c.spilled.push(l.len().saturating_add(v.len()) as u64);
+    c.spilled.push(f as u64);
+    c.spilled.push(at as u64);
+}

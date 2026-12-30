@@ -199,3 +199,21 @@ values per instruction (a register-based code) or compiled code; the roadmap has
   slots, writing straight into a local when `local.set` or `local.tee` followed. QuickJS ran
   6% fewer instructions, but each was heavier: at O3, `fib(25)` was 6% faster and the rest
   within 3% either way, which was not worth the code.
+
+## Ahead-of-time translation (not used yet)
+
+`wasm/aot/translate.py MODULE.wasm OUT` writes Rattle crates that run a module's functions, for the
+compiler to make native code of. It is the first step of a plan to run scripts at least 5 times
+faster; no binary uses it so far, and the crates it writes aren't kept here.
+
+- Each function becomes a Rattle function on the memory and a small context (`wasm/aot/ops.rt`).
+  A trap is a value. When fuel or depth runs out, or a call needs the host, each running function
+  writes its frame down, for the interpreter to go on from.
+- **The proofs need nothing by hand.** All of `jsdom/engine/engine.wasm` but `sbrk` (1,327 functions
+  in nine crates, 300,000 lines) was proved to end, never to panic and to stay within its memory,
+  with the default tactic: 1 to 3 minutes and at most 5.3 GB for each crate. That holds whatever
+  the translator writes, since the proof is of its output.
+- **That the output does what the module does isn't proved.** It rests on the translator and on
+  tests: with an interpreter patched to use the crates, 126 of 126 of QuickJS-ng's test files and
+  21 page tests gave the interpreter's output. That patch isn't here.
+- `sbrk` is left to the interpreter, since `memory.grow` replaces the memory.

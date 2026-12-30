@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **A translator from WebAssembly to Rattle, not used yet.** `wasm/aot/translate.py` writes the
+  script engine's functions as Rattle code, which is proved to end, never to panic and to stay
+  within its memory with no proof written by hand. It is the first step to scripts that run as
+  native code; that the code does what the module does is tested, not proved.
 - **Runaway scripts are stopped, and the window answers meanwhile.** A page's scripts get a
   quarter of a second at a time in the window; those that never wait are stopped, with a notice,
   and the page's links go on working. A new tab opens at once while a page loads (it used to wait
