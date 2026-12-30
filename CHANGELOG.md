@@ -5,6 +5,10 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Text fields with a percentage height.** A field whose percentage height is of nothing is as
+  high as its font's own line, whatever its `line-height`, as in Chromium (jsr.io).
+- **Snapshots through Chromium.** `tools/top100.py --chromium` asks again for the top sites that
+  refuse a script, through an automated Chromium that says what it is.
 - **Fixes where features meet.** Multi-column boxes and buttons have their columns' baselines
   and room for the first box's margin; percentages in cloned decorations and in inline boxes in
   columns are of the right width; SVG lengths in font units are zoomed once; an absolutely
