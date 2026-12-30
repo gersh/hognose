@@ -22,7 +22,8 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
 - `Fetcher` holds the cookie jar and the file it is kept in (`save_cookies`).
 - The page itself asks for its parts (`policy::page_of`): the policy, the cookies sent
   (`SameSite`) and CORS go by its URL, never by the base URL that `<base href>` or an
-  importing sheet sets. One fetcher serves every tab and frame, so a page keeps its URL and
+  importing sheet sets. Of a frame's requests, `SameSite` goes by the documents around it too, up
+  to the window's. One fetcher serves every tab and frame, so a page keeps its URL and
   policies (`policy::Kept`) and gives them back to the fetcher before parts load for it.
   `run_cookie_live_tests` checks both.
 

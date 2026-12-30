@@ -49,7 +49,9 @@ fails the fetch with `Failure::Coding`.
 and where the request comes from (`Origin`: the page that started it, if any, and whether it is a
 top-level navigation). On each hop, including after a redirect, it sends the `Cookie` header that
 `cookie::cookie_string` builds for that URL. It stores every `Set-Cookie` in the response with
-`cookie::store`. A hop is same-site if there is no initiator or the initiator is same-site with
+`cookie::store`. A request made in a frame says which documents the frame is in, and is
+same-site only if every one of them is too (`cookie::same_site_as_all`, the cookie draft's "site for
+cookies"); a frame's own navigation, with the documents above it. A hop is same-site if there is no initiator or the initiator is same-site with
 it, and it counts as a safe top-level navigation if it is top-level and uses `GET` or `HEAD`.
 `fetch(url)` is `send` with a fresh jar and pool, for the user's own requests.
 

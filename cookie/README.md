@@ -11,6 +11,7 @@ context(url, http, same_site, top_level_safe, now) -> Context   // a script's (d
 request_context(url, initiator, top_level, method, now) -> Context   // a request's, flags worked out
 for_request(jar, url, initiator, top_level, method, now, credentials) -> Sending
 same_site(a, b) -> bool             // schemeful same-site, by registrable domain
+same_site_as_all(within, url) -> bool // with every document a frame is in
 to_text(jar, now) / from_text(text, now)   // the cookie file
 ```
 
