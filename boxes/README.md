@@ -172,7 +172,8 @@ control with the keyboard.
   its widest item, placed or widened by `align-content` (`flex-column-wrap.html`).
   Replaced items stretch both ways, their other side following their ratio
   (`flex-images.html`); they shrink to the lesser of their size and their natural one, and a
-  control whose width is a percentage to nothing (`flex-replaced-min.html`). Not done: `start` and `end` where they aren't `flex-start` and
+  control whose width is a percentage to nothing; a broken image without alternative text whose
+  two sides are set keeps them (`flex-replaced-min.html`). Not done: `start` and `end` where they aren't `flex-start` and
   `flex-end` (`wrap-reverse` and the reversed directions) and baselines in a column. A box that
   shrinks to fit a wrapping column is as wide as its columns together, which takes a second
   layout of the page (`flex-column-wrap-fit.html`).
@@ -336,7 +337,8 @@ control with the keyboard.
   ancestor's padding box, or the viewport; `left`/`right`/`top`/`bottom` and `inset`,
   stretching between two offsets, percentage heights, `auto` margins centring between offsets,
   and the static place, inline or block, when there are none); a shrink-to-fit width, in the
-  room left from the static place where there are no offsets (`position-static-fit.html`; not in
+  room left from the static place where there are no offsets (`position-static-fit.html`), an
+  inline one's place being that of an empty line, by `text-align` and `text-indent` (not in
   a grid container's own absolute children, nor where a transform or a scroll moves the place). `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
 - `transform` and `translate` as a translation (`translate`, `translate3d`, `translateX`/`Y`,
   `matrix`'s), percentages of the box's own size, scaled by the scalings before it.
