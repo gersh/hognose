@@ -12,6 +12,7 @@ font.kerning(left, right) -> i32            // kern format 0, else GPOS, in font
 font.attachment(prev, mark, to_mark)        // GPOS mark-to-base/mark-to-mark offset, font units
 outline(font, glyph, scale) -> Outline      // glyf: simple and composite glyphs
 render(font, glyph, size, shift) -> Bitmap  // coverage bytes, as FreeType draws it unhinted
+glyph_skia(font, glyph, size, shift, italic) -> Bitmap  // the same, by Skia's edges
 Cache::new().glyph(font, glyph, size, shift) -> &Bitmap
 ```
 
@@ -99,6 +100,10 @@ What isn't proved is that the bitmaps are the right ones. The tests check that, 
     (`gray_render_line`, the 64-bit version), and the sweep with the non-zero rule;
   - a glyph whose flags say its contours overlap drawn at 4× and averaged down, as
     `ft_smooth_raster_overlap` does (up to 262,144 pixels; a larger one is drawn at 1×).
+- **Rendering as Skia does** (`edges.rt`, `render_skia`), which is how Chromium draws text and what
+  `raster` uses: the curves are cut into lines at Skia's steps, ending at whole quarters of a
+  pixel vertically, and the area they close off is added up by the same sweep. Within a few levels in
+  255 of Skia's own.
 - **Cache.** 1,024 slots, direct mapped by glyph, size and shift.
 
 Hinting (the bytecode interpreter and the CFF hinter), variable fonts (`gvar`, CFF2) and color glyphs are not done.
