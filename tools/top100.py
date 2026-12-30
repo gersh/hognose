@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Moz's top 100 sites, from snapshots: how close hognose comes to Chromium on each.
 
-    python3 tools/top100.py [--refresh] [-k DOMAIN] [--report FILE]
+    python3 tools/top100.py [--refresh] [-k DOMAIN] [--report FILE] [--actions FILE]
 
 The sites are tests/top100.json (Moz's Top 500, the first 100 root domains). Each is fetched
 once from https://DOMAIN/ as tests/run_site_tests.py does it (the page as served, its style
@@ -16,7 +16,9 @@ tests/sites/cache/top100/ (not in git). Each snapshot is laid out by `boxdump` a
   channel) of Chromium's.
 
 A site passes at 95% of boxes and 97% of pixels. The report (TOP100.md by default) has every
-site's scores, and says which snapshots could not be taken.
+site's scores, and says which snapshots could not be taken. Its last column says whether the
+site's main action and its scrolling work, from the results of tools/top100_actions.py (--actions;
+TOP100_ACTIONS.json by default): blank for a site that isn't in them, or without the file.
 """
 import argparse, json, os, shutil, subprocess, sys, tempfile, time
 
@@ -108,12 +110,22 @@ def scores(html, images):
         shutil.rmtree(tmp)
 
 
+def action(r):
+    """The report's cell for a site's entry in tools/top100_actions.py's results."""
+    if r is None:
+        return ''
+    said = {'pass': f"{r['kind']} works", 'FAIL': f"{r['kind']} fails", 'none': 'none without scripts'}[r['action']]
+    return said + ('' if r['scroll'] == 'pass' else '; scrolling fails')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--refresh', action='store_true')
     ap.add_argument('-k')
     ap.add_argument('--report', default=os.path.join(ROOT, 'TOP100.md'))
+    ap.add_argument('--actions', default=os.path.join(ROOT, 'TOP100_ACTIONS.json'))
     a = ap.parse_args()
+    actions = json.load(open(a.actions)) if os.path.exists(a.actions) else {}
     rows = []
     for site in json.load(open(LIST)):
         d = site['domain']
@@ -140,13 +152,13 @@ def main():
                 f'pixels within {PIXEL}/255 of Chromium\'s in each channel. A site passes at '
                 f'{BOXES_NEEDED:.0%} of boxes and {PIXELS_NEEDED:.0%} of pixels.\n\n')
         f.write(f'**{passed} of {len(rows)} pass.**\n\n')
-        f.write('| Rank | Site | Boxes | Pixels | Elements | Layout and paint | Pass | Note |\n|---|---|---|---|---|---|---|---|\n')
+        f.write('| Rank | Site | Boxes | Pixels | Elements | Layout and paint | Pass | Note | Main action |\n|---|---|---|---|---|---|---|---|---|\n')
         for rank, d, b, p, n, took, note in rows:
             if b is None:
-                f.write(f'| {rank} | {d} | | | | | no | no snapshot: {note} |\n')
+                f.write(f'| {rank} | {d} | | | | | no | no snapshot: {note} | |\n')
             else:
                 ok = b >= BOXES_NEEDED and p >= PIXELS_NEEDED
-                f.write(f'| {rank} | {d} | {b:.1%} | {p:.1%} | {n} | {took:.1f} s | {"yes" if ok else "no"} | {note} |\n')
+                f.write(f'| {rank} | {d} | {b:.1%} | {p:.1%} | {n} | {took:.1f} s | {"yes" if ok else "no"} | {note} | {action(actions.get(d))} |\n')
     print(f'{passed} of {len(rows)} pass; report in {a.report}')
 
 
