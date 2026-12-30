@@ -109,6 +109,11 @@ new; the README has what is verified and how it is tested.
   accounts, sites) went from 8% to 89% of boxes within 1 px of Chromium's.
 - **`tools/top100.py`** saves Moz's top 100 sites and scores each against Chromium: boxes within
   1 px and pixels of the first screen.
+- **`tools/top100_actions.py`** does each of those sites' main action in the real window, with the
+  pointer and the keys: its search box, menu, link or form (`tests/top100_actions.json`), and
+  scrolling to its end and back. The request sent, or what shows, must be what Chromium's is on
+  the same snapshot. It runs in a network namespace with only the loopback, so nothing goes out;
+  `--teeth` breaks pages to see the checks fail. `tools/top100.py`'s report has a column for it.
 - **The math under TLS is proved.** P-256's and P-384's field primes and group orders, and
   2^255 − 19, are proved prime inside the proofs (Pocklington certificates checked by
   computation, over Fermat's little theorem and Pocklington's criterion proved from scratch,

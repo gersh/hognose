@@ -631,7 +631,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `docs/` | The README's screenshot |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |
-| `tools/` | The table generators, and `pagecheck.py`, which compares a page's layout with Chromium's |
+| `tools/` | The table generators, `pagecheck.py`, which compares a page's layout with Chromium's, and `top100.py` and `top100_actions.py`, which check the top sites' looks and main actions |
 | `RESULTS.md`, `WRITEUP.md` | Test results, and what writing the proofs was like |
 | `notes/` | Working notes: learning Rattle (`RATTLE_NOTES.md`), the build log (`PROGRESS.md`), and the first learning crate (`probe/`) |
 
