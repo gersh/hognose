@@ -1,0 +1,226 @@
+//! Scroll snapping (CSS Scroll Snap 1): `scroll-snap-type`, `scroll-snap-align`,
+//! `scroll-padding` and `scroll-margin`, for horizontal text. `scroll-snap-stop` isn't kept: it
+//! only matters to scrolling.
+
+use css::syntax::Tok;
+use crate::grid::Grids;
+use crate::Len;
+use crate::values::{Basis, Spec, components, ident, len_of, length_in};
+
+/// The numbers of the properties: the type, the alignment, then the four paddings and the four
+/// margins, from the top clockwise.
+pub const TYPE: usize = 0;
+pub const ALIGN: usize = 1;
+pub const PADDING: usize = 2;
+pub const MARGIN: usize = 6;
+pub const COUNT: usize = 10;
+
+/// Alignments of a snap area in the snapport.
+pub const START: u8 = 1;
+pub const END: u8 = 2;
+pub const CENTER: u8 = 3;
+
+/// An element's values, where any is set.
+#[derive(Clone, Copy, Drop)]
+pub struct Snap {
+    /// Whether it snaps across and down, and whether always (`mandatory`).
+    pub across: bool,
+    pub down: bool,
+    pub mandatory: bool,
+    /// How it aligns as a snap area, down and across; 0 for `none`.
+    pub align: (u8, u8),
+    /// Top, right, bottom, left; `Auto` is none.
+    pub padding: [Len; 4],
+    pub margin: [i64; 4],
+}
+
+pub fn initial() -> Snap {
+    Snap { across: false, down: false, mandatory: false, align: (0, 0), padding: [Len::Auto, Len::Auto, Len::Auto, Len::Auto], margin: [0, 0, 0, 0] }
+}
+
+/// The numbers of the properties `name` sets; none for another property.
+pub fn longhands(name: &[u8]) -> Vec<usize> {
+    match name {
+        b"scroll-snap-type" => [0].to_vec(),
+        b"scroll-snap-align" => [1].to_vec(),
+        b"scroll-padding" => [2, 3, 4, 5].to_vec(),
+        b"scroll-padding-top" | b"scroll-padding-block-start" => [2].to_vec(),
+        b"scroll-padding-right" | b"scroll-padding-inline-end" => [3].to_vec(),
+        b"scroll-padding-bottom" | b"scroll-padding-block-end" => [4].to_vec(),
+        b"scroll-padding-left" | b"scroll-padding-inline-start" => [5].to_vec(),
+        b"scroll-padding-block" => [2, 4].to_vec(),
+        b"scroll-padding-inline" => [5, 3].to_vec(),
+        b"scroll-margin" => [6, 7, 8, 9].to_vec(),
+        b"scroll-margin-top" | b"scroll-margin-block-start" => [6].to_vec(),
+        b"scroll-margin-right" | b"scroll-margin-inline-end" => [7].to_vec(),
+        b"scroll-margin-bottom" | b"scroll-margin-block-end" => [8].to_vec(),
+        b"scroll-margin-left" | b"scroll-margin-inline-start" => [9].to_vec(),
+        b"scroll-margin-block" => [6, 8].to_vec(),
+        b"scroll-margin-inline" => [9, 7].to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// `scroll-snap-type`: the axes as bits (1 across, 2 down), plus 4 for `mandatory`.
+fn kind(c: &[Vec<Tok>]) -> Option<u8> {
+    let axis = match ident(c.get(0)?.as_slice())?.as_slice() {
+        b"none" => return if c.len() == 1 { Some(0) } else { None },
+        b"x" | b"inline" => 1,
+        b"y" | b"block" => 2,
+        b"both" => 3,
+        _ => return None,
+    };
+    match c.get(1) {
+        None => Some(axis),
+        Some(w) if c.len() == 2 => match ident(w.as_slice())?.as_slice() {
+            b"mandatory" => Some(axis + 4),
+            b"proximity" => Some(axis),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn alignment(v: &[Tok]) -> Option<u8> {
+    match ident(v)?.as_slice() {
+        b"none" => Some(0),
+        b"start" => Some(START),
+        b"end" => Some(END),
+        b"center" => Some(CENTER),
+        _ => None,
+    }
+}
+
+/// One side of `scroll-padding` or, if `margin`, `scroll-margin`.
+fn side(v: &[Tok], margin: bool, quirks: bool) -> Option<Spec> {
+    if !margin {
+        if let Some(w) = ident(v) {
+            return if w.as_slice() == b"auto" { Some(Spec::Auto) } else { None };
+        }
+    }
+    match length_in(v, quirks)? {
+        Spec::Length(x, u) if margin || x >= 0 => Some(Spec::Length(x, u)),
+        Spec::Percent(x) if !margin && x >= 0 => Some(Spec::Percent(x)),
+        Spec::Calc(c, _) => Some(Spec::Calc(c, !margin)),
+        Spec::Math(k, _, zero) if !margin => Some(Spec::Math(k, true, zero)),
+        _ => None,
+    }
+}
+
+/// The values the declaration of `name` sets, the properties numbered from `base`: nothing if
+/// it is invalid.
+pub fn expand(name: &[u8], v: &[Tok], quirks: bool, base: usize, out: &mut Vec<(usize, Spec)>) {
+    let to = longhands(name);
+    let c = components(v);
+    let first = match to.get(0) {
+        Some(&p) => p,
+        None => return,
+    };
+    if first == TYPE {
+        if let Some(k) = kind(c.as_slice()) {
+            out.push((base.saturating_add(TYPE), Spec::Key(k)));
+        }
+        return;
+    }
+    if first == ALIGN {
+        let one = match c.get(0) {
+            Some(w) => alignment(w.as_slice()),
+            None => None,
+        };
+        let two = match c.get(1) {
+            Some(w) => alignment(w.as_slice()),
+            None => one,
+        };
+        if let (Some(a), Some(b), true) = (one, two, c.len() <= 2) {
+            out.push((base.saturating_add(ALIGN), Spec::Key(a.min(3) + 4 * b.min(3))));
+        }
+        return;
+    }
+    if c.len() == 0 || c.len() > to.len() {
+        return;
+    }
+    let mut got: Vec<(usize, Spec)> = Vec::new();
+    for (k, &p) in to.iter().enumerate() {
+        // A side left out is as the one across from it, or else the first.
+        let from = if k < c.len() { k } else if k == 3 && c.len() > 1 { 1 } else { 0 };
+        let Some(w) = c.get(from) else {
+            return
+        };
+        match side(w.as_slice(), first >= MARGIN, quirks) {
+            Some(s) => got.push((base.saturating_add(p), s)),
+            None => return,
+        }
+    }
+    out.extend_from_slice(got.as_slice());
+}
+
+fn is_set(s: Spec) -> bool {
+    match s {
+        Spec::Initial | Spec::Unset => false,
+        _ => true,
+    }
+}
+
+/// The computed values of an element with the values `specs`, as a number in `out` (0 where none
+/// is set); its parent's is `parent`.
+pub fn resolve(specs: &[Spec], b: &Basis, parent: u32, out: &mut Grids) -> u32 {
+    let mut any = false;
+    for s in specs {
+        any = any || is_set(*s);
+    }
+    if !any {
+        return 0;
+    }
+    let up = numbered(out, parent);
+    let mut v = initial();
+    match specs.get(TYPE) {
+        Some(Spec::Key(k)) => {
+            v.across = k & 1 != 0;
+            v.down = k & 2 != 0;
+            v.mandatory = k & 4 != 0;
+        }
+        Some(Spec::Inherit) => {
+            v.across = up.across;
+            v.down = up.down;
+            v.mandatory = up.mandatory;
+        }
+        _ => {}
+    }
+    match specs.get(ALIGN) {
+        Some(Spec::Key(k)) => v.align = (k & 3, (k >> 2) & 3),
+        Some(Spec::Inherit) => v.align = up.align,
+        _ => {}
+    }
+    for k in 0..4 {
+        match specs.get(PADDING + k) {
+            Some(Spec::Inherit) => v.padding[k] = up.padding[k],
+            Some(s) => v.padding[k] = len_of(*s, b, Len::Auto),
+            None => {}
+        }
+        match specs.get(MARGIN + k) {
+            Some(Spec::Inherit) => v.margin[k] = up.margin[k],
+            Some(s) => {
+                if let Len::Px(x) = len_of(*s, b, Len::Px(0)) {
+                    v.margin[k] = x;
+                }
+            }
+            None => {}
+        }
+    }
+    if out.snaps.len() >= 1 << 30 {
+        return 0;
+    }
+    out.snaps.push(v);
+    out.snaps.len() as u32
+}
+
+/// The values numbered `k`.
+pub fn numbered(grids: &Grids, k: u32) -> Snap {
+    if k == 0 {
+        return initial();
+    }
+    match grids.snaps.get((k - 1) as usize) {
+        Some(s) => *s,
+        None => initial(),
+    }
+}

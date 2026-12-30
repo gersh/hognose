@@ -42,8 +42,21 @@ fn natural(d: &Doc, node: usize) -> Option<(i64, i64)> {
 /// a frame's page) isn't shown. (`<embed>` and `<object>` aren't sized this way.)
 pub fn media_size(d: &Doc, node: usize) -> Option<(i64, i64)> {
     let dom = &d.dom;
-    if dom.is_html(node, html::Tag::Video) || dom.is_html(node, html::Tag::Canvas) {
-        // HTML maps a video's or canvas's `width` and `height` to its aspect ratio, as an
+    if dom.is_html(node, html::Tag::Canvas) {
+        // A canvas's `width` and `height` are its natural size.
+        let side = |name: &[u8], or: i64| -> i64 {
+            match dom.attribute(node, name) {
+                Some(v) => {
+                    let n = crate::build::small_number(v).min(1_000_000) as i64;
+                    if n > 0 { clamp(n.saturating_mul(64)) } else { or }
+                }
+                None => or,
+            }
+        };
+        return Some((side(b"width", 300 * 64), side(b"height", 150 * 64)));
+    }
+    if dom.is_html(node, html::Tag::Video) {
+        // HTML maps a video's `width` and `height` to its aspect ratio, as an
         // image's: with both, `height: auto` follows the width in that proportion.
         if let Some(size) = attribute_pair(d, node) {
             return Some(size);
@@ -114,9 +127,9 @@ pub fn named(dom: &html::dom::Dom, node: usize) -> bool {
     [&b"src"[..], &b"srcset"[..]].iter().any(|&name| dom.attribute(node, name).is_some_and(|v| v.len() > 0))
 }
 
-/// Whether video or canvas `node` has proportions from its `width` and `height` attributes.
+/// Whether `node` is a canvas, or a video with proportions from its `width` and `height`.
 fn sized_media(d: &Doc, node: usize) -> bool {
-    (d.dom.is_html(node, html::Tag::Video) || d.dom.is_html(node, html::Tag::Canvas)) && attribute_pair(d, node).is_some()
+    d.dom.is_html(node, html::Tag::Canvas) || (d.dom.is_html(node, html::Tag::Video) && attribute_pair(d, node).is_some())
 }
 
 /// The size element `node`'s `width` and `height` attributes give, with both there and positive.
@@ -348,13 +361,7 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
         (Len::Pct(_, _) | Len::Math(_, _), Some(c)) => resolve(d, v.height, c),
         _ => None,
     };
-    // An `<svg>` with proportions but no size fills its containing block's width.
-    let ratio_only = (is_svg(d, node) && proportions_only(d, node)) || !picture_sized(d, node);
-    let w = if w.is_none() && h.is_none() && ratio_only {
-        Some(sub(cw, add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)))).max(0))
-    } else {
-        w
-    };
+    let ratio_only = ratio_alone(d, node);
     let extra_w = add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)));
     let extra_h = add(add(v.border_top.width, v.border_bottom.width), add(px(v.padding.top), px(v.padding.bottom)));
     let w = match w {
@@ -376,6 +383,16 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
         clamp(iw.min(1 << 40).saturating_mul(1_000_000) / v.flow.ratio)
     } else {
         ih
+    };
+    // An `<svg>` with proportions but no size fills its containing block's width, within its
+    // limits.
+    let fill = sub(cw, extra_w).max(0);
+    let (w, iw, ih) = match (w, h) {
+        (None, None) if ratio_only => {
+            let tall = follow(fill, ih, iw);
+            if iw > 0 && ih > 0 && tall > 0 { (None, fill, tall) } else { (Some(fill), iw, ih) }
+        }
+        _ => (w, iw, ih),
     };
     // The limits are of the border box with `box-sizing: border-box`.
     let less = |x: i64, extra: i64| if v.border_box { sub(x, extra).max(0) } else { x };
@@ -413,6 +430,97 @@ fn image_with(d: &Doc, node: usize, v: Visual, cw: i64, ch: Option<i64>) -> (i64
         }
     };
     (w.max(0), h.max(0))
+}
+
+/// Whether image `node` has proportions but no size of its own.
+pub fn ratio_alone(d: &Doc, node: usize) -> bool {
+    (is_svg(d, node) && proportions_only(d, node)) || !picture_sized(d, node)
+}
+
+/// `image_in` for an image whose content width is `w`, which its container gave it: its
+/// height follows unless it is set.
+pub fn image_across(d: &Doc, node: usize, cw: i64, ch: Option<i64>, w: i64) -> (i64, i64) {
+    let mut v = visual_of(d, node);
+    v.width = Len::Px(add(w, if v.border_box { horizontal_edges(&v) } else { 0 }));
+    v.min_width = Len::Px(0);
+    v.max_width = Len::Unlimited;
+    image_with(d, node, v, cw, ch)
+}
+
+/// The content width an image's ratio gives it where its container makes its content `h`
+/// high.
+pub fn image_down(d: &Doc, node: usize, cw: i64, h: i64) -> i64 {
+    let mut v = visual_of(d, node);
+    let edges = add(add(v.border_top.width, v.border_bottom.width), add(px(v.padding.top), px(v.padding.bottom)));
+    v.height = Len::Px(add(h, if v.border_box { edges } else { 0 }));
+    v.min_height = Len::Auto;
+    v.max_height = Len::Unlimited;
+    image_with(d, node, v, cw, None).0
+}
+
+/// The least side of a broken image with no alternative text whose two sides are set, `side` and
+/// `other`, as a flex item (measured): what is set, or for a percentage the room its icon takes
+/// unless the other side is too short for that.
+fn broken_least(d: &Doc, node: usize, side: Len, other: Len) -> Option<i64> {
+    if !broken(d, node) || side == Len::Auto {
+        return None;
+    }
+    // One with no source at all isn't broken, but nothing.
+    if d.dom.attribute(node, b"src").is_none() && d.dom.attribute(node, b"srcset").is_none() {
+        return Some(0);
+    }
+    match (side, other) {
+        (_, Len::Auto) => None,
+        (Len::Pct(_, _) | Len::Math(_, _), Len::Px(o)) => Some(if o < 20 * 64 { 0 } else { 20 * 64 }),
+        (Len::Pct(_, _) | Len::Math(_, _), _) => Some(20 * 64),
+        _ => Some(i64::MAX),
+    }
+}
+
+/// The least content width of an image that is a flex item with `min-width: auto`, whatever its
+/// `width` (Flexbox §4.5): its natural one, or what its height gives it through its ratio.
+pub(crate) fn image_least(d: &Doc, node: usize, cw: i64, ch: Option<i64>) -> i64 {
+    let mut v = visual_of(d, node);
+    if let Some(w) = broken_least(d, node, v.width, v.height) {
+        return w;
+    }
+    // A control whose width is a percentage can be squeezed whole (CSS Sizing 3 §5.2.2).
+    let squeezed = match v.width {
+        Len::Pct(_, _) | Len::Math(_, _) => crate::control::widget(d, node).is_some(),
+        _ => false,
+    };
+    if squeezed || d.dom.is_html(node, html::Tag::Textarea) || ratio_alone(d, node) {
+        return 0;
+    }
+    v.width = Len::Auto;
+    v.min_width = Len::Auto;
+    v.max_width = Len::Unlimited;
+    image_with(d, node, v, cw, ch).0
+}
+
+/// The same for the content height of one in a column, `w` wide if its width doesn't follow
+/// from its height.
+pub(crate) fn image_least_down(d: &Doc, node: usize, cw: i64, w: Option<i64>) -> i64 {
+    let mut v = visual_of(d, node);
+    if let Some(h) = broken_least(d, node, v.height, v.width) {
+        return h;
+    }
+    if d.dom.is_html(node, html::Tag::Textarea) || ratio_alone(d, node) {
+        return 0;
+    }
+    v.height = Len::Auto;
+    v.min_height = Len::Auto;
+    v.max_height = Len::Unlimited;
+    if let Some(w) = w {
+        v.width = Len::Px(add(w, if v.border_box { horizontal_edges(&v) } else { 0 }));
+        v.min_width = Len::Auto;
+        v.max_width = Len::Unlimited;
+    }
+    image_with(d, node, v, cw, None).1
+}
+
+fn horizontal_edges(v: &Visual) -> i64 {
+    add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)))
 }
 
 /// A size with the proportions `w` to `h` (above zero), small enough for `follow`.

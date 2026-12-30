@@ -19,7 +19,7 @@
 //! Positioned boxes (`position`) are laid out where they would be in flow, taking no room
 //! there, then moved to their offsets in their containing blocks (`position`).
 //!
-//! Not done: `position: sticky` (laid out as `relative` with no offsets), logical properties in right-to-left
+//! Not done: logical properties in right-to-left
 //! blocks (`direction` and bidi are in `bidi`), writing modes,
 //! automatic hyphenation, row spans, fixed table layout, grid.
 
@@ -56,7 +56,8 @@ pub mod find;
 pub mod first_letter;
 pub mod zoom;
 pub mod flex;
-pub mod flex_grow;
+pub mod column;
+pub mod definite;
 pub mod case;
 pub mod multicol;
 pub mod table_absent;
@@ -70,11 +71,12 @@ pub mod grid_out;
 pub mod place;
 pub mod placeholder;
 pub mod styled;
-pub mod grid_stretch;
-pub mod refit;
 pub mod replaced;
-pub mod stretch_pct;
+pub mod snap;
+pub mod sticky;
 pub mod subgrid;
+pub mod tracks;
+pub mod want;
 pub mod position;
 pub mod round;
 pub mod spacing;
@@ -155,6 +157,13 @@ pub struct Box {
     pub max_content: i64,
     /// A content height the box must take, if its `height` resolves.
     pub fixed_height: Option<i64>,
+    /// How tall its content is by itself, and the border box width it was laid out at.
+    pub content_h: i64,
+    pub laid: i64,
+    /// The width a column flex container that wrapped wants for its columns.
+    pub columns_w: i64,
+    /// Whether `definite::settle` is done with it, so its height is its last.
+    pub settled: bool,
     /// The collapsed margins at the box's top and bottom, as their largest positive and most
     /// negative parts, and whether the two collapse through it (it is empty).
     pub top: (i64, i64),
@@ -231,6 +240,10 @@ pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
         content_min: 0,
         max_content: 0,
         fixed_height: None,
+        content_h: 0,
+        laid: 0,
+        columns_w: 0,
+        settled: false,
         top: (0, 0),
         bottom: (0, 0),
         through: false,
@@ -592,10 +605,24 @@ const ROUNDS: usize = 4;
 
 /// Sizes the boxes and puts them on the page, transformed; also the row groups' places in their
 /// tables, and the boxes' maps and scales. The viewport's content starts at `left`.
-fn arrange(d: &Doc, left: i64, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) -> (Vec<Span>, (turned::Maps, Vec<(i64, i64)>)) {
-    block::intrinsic(d, boxes, ifcs);
-    block::widths(d, boxes, ifcs);
-    block::heights(d, boxes, ifcs);
+fn arrange(d: &Doc, root: usize, adv: &mut text::Advances, left: i64, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) -> (Vec<Span>, (turned::Maps, Vec<(i64, i64)>)) {
+    sized(d, boxes, ifcs);
+    let wider = column::wider(boxes.as_slice());
+    if wider.len() > 0 {
+        // Containers that shrink to fit columns, known only now: once more with their widths.
+        let (mut again, lines) = build::build(d, root, adv);
+        for (b, old) in again.iter_mut().zip(boxes.iter()) {
+            b.away = old.away;
+        }
+        for &(i, w) in wider.as_slice() {
+            if let Some(b) = again.get_mut(i) {
+                b.columns_w = w;
+            }
+        }
+        *boxes = again;
+        *ifcs = lines;
+        sized(d, boxes, ifcs);
+    }
     block::place(boxes);
     position::place(d, boxes);
     if left > 0 {
@@ -605,6 +632,14 @@ fn arrange(d: &Doc, left: i64, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) -> (Ve
     }
     let groups = groups(boxes);
     (groups, turned::transform(d, boxes))
+}
+
+/// Gives the boxes their widths and heights.
+fn sized(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
+    block::intrinsic(d, boxes, ifcs);
+    block::widths(d, boxes, ifcs);
+    block::heights(d, boxes, ifcs);
+    definite::settle(d, boxes, ifcs);
 }
 
 /// Lays out the document under `root` (its `html` element) at the viewport `d.width` ×
@@ -628,7 +663,7 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
         let mut done = (Vec::new(), (turned::none(), Vec::new()));
         for round in 0..ROUNDS {
             let (mut b, mut f) = (boxes.clone(), ifcs.clone());
-            done = arrange(d, frame[0], &mut b, &mut f);
+            done = arrange(d, root, &mut adv, frame[0], &mut b, &mut f);
             let shown = contain::near(d, b.as_slice(), &done.1.0, &mut judged);
             if shown.len() == 0 || round == ROUNDS - 1 {
                 boxes = b;
@@ -643,7 +678,7 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
         }
         done
     } else {
-        arrange(d, frame[0], &mut boxes, &mut ifcs)
+        arrange(d, root, &mut adv, frame[0], &mut boxes, &mut ifcs)
     };
     let mut spans = inline::spans(d, &boxes, &ifcs);
     let culled = inline::culled_spans(d, spans.as_slice());

@@ -17,7 +17,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   `row-gap`, `order` (an integer, for flex and grid items), `overflow-x` and `overflow-y` (one of them that scrolls makes the other's `visible` `auto`), and whether they make a box hold its floats; and for grid (`grid.rt`):
   `display: grid`/`inline-grid`, `grid-template-columns`/`-rows`/`-areas`,
   `grid-auto-columns`/`-rows`, `grid-auto-flow` (`row` or `column`, and `dense`), `grid-row-start`/`-end`, `grid-column-start`/`-end`,
-  `justify-items`, `justify-self` (a track list may be `subgrid`, its own line names dropped); the shorthands are in `grid_template.rt`, `grid: auto-flow / ...` among them. Track lists and area maps don't fit in a `Visual` (it is
+  `justify-items`, `justify-self` (a track list may be `subgrid`, its own line names dropped); the shorthands are in `grid_template.rt`, `grid: auto-flow / ...` among them. `scroll-snap-type`, `scroll-snap-align`, `scroll-padding` and `scroll-margin` with their longhands (`scroll_snap.rt`), kept in the same side table. Track lists and area maps don't fit in a `Visual` (it is
   `Copy`), so `compute_grids` returns them in a side table that `Visual.grid` points into.
   And for decorations (`decor.rt`): `border-top-left-radius` and the other three corners, each
   a horizontal and a vertical radius; and `background-image` when it is a `linear-gradient`
