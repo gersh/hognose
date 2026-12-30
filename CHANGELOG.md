@@ -26,7 +26,8 @@ new; the README has what is verified and how it is tested.
   absolutely positioned block at the start of a line is at the line's top, not below it; a box
   that `min-height` makes taller keeps its last child's bottom margin inside; a float with no
   width stays beside one that is wider than their block, and none goes above an earlier one
-  that reaches out of a short box. A visible shape in a hidden `<svg>` is drawn.
+  that reaches out of a short box; one with no width takes no room from lines, and
+  blocks nested more than three deep keep clear of floats too. A visible shape in a hidden `<svg>` is drawn.
 - **Fixes where features meet.** Multi-column boxes and buttons have their columns' baselines
   and room for the first box's margin; percentages in cloned decorations and in inline boxes in
   columns are of the right width; SVG lengths in font units are zoomed once; an absolutely

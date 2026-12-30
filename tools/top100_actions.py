@@ -281,13 +281,14 @@ class Window:
         return bool((self.c.fb[BAR - 3:BAR] == STRIP).any())
 
     def settle(self, limit=LOAD_SECONDS):
-        """Waits until nothing is loading, and two frames running are the same. (The loading strip
-        is out of sight for a moment at each turn.)"""
-        until, last = time.time() + limit, None
+        """Waits until nothing is loading, and five frames running are the same. (The loading strip
+        is out of sight for a moment at each turn, a longer one on a busy machine.)"""
+        until, last, same = time.time() + limit, None, 0
         while True:
             self.look()
             calm = not self.loading() and self.web.busy == 0
-            if calm and last is not None and (self.c.fb == last).all():
+            same = same + 1 if calm and last is not None and (self.c.fb == last).all() else 0
+            if same == 4:
                 return
             last = self.c.fb.copy() if calm else None
             if time.time() > until:
