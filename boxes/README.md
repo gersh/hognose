@@ -173,8 +173,10 @@ control with the keyboard.
   Replaced items stretch both ways, their other side following their ratio
   (`flex-images.html`); they shrink to the lesser of their size and their natural one, and a
   control whose width is a percentage to nothing; a broken image without alternative text whose
-  two sides are set keeps them (`flex-replaced-min.html`). Not done: `start` and `end` where they aren't `flex-start` and
-  `flex-end` (`wrap-reverse` and the reversed directions) and baselines in a column. A box that
+  two sides are set keeps them (`flex-replaced-min.html`). `start`, `end`, `left`
+  and `right` go by the box where the direction or the wrapping is reversed
+  (`flex-start-end.html`). Not done: `self-start` and `self-end` by the item's own direction, and
+  text on both sides of a `display: contents` element's edge as one item. A box that
   shrinks to fit a wrapping column is as wide as its columns together, which takes a second
   layout of the page (`flex-column-wrap-fit.html`).
 - Definite heights (`definite.rt`): a box whose height is settled after its content was laid out
