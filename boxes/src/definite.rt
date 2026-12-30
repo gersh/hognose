@@ -58,7 +58,7 @@ fn followed(d: &Doc, boxes: &[Box]) -> Vec<bool> {
             if p < out.len() {
                 out[p] = true;
             }
-            if !passed(d, boxes, x) {
+            if !passed(d, boxes, p) {
                 break;
             }
             p = x.parent;
@@ -94,13 +94,58 @@ pub fn settle(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
             None => Kind::Root,
         };
         if kind == Kind::Block || kind == Kind::InlineBlock || kind == Kind::Table || kind == Kind::Image {
-            sized_out(d, boxes, ifcs, i, on);
-            fitted(d, boxes, ifcs, i);
-            again(d, boxes, ifcs, i, on);
-            placed_out(d, boxes, i);
+            settle_one(d, boxes, ifcs, i, on);
         }
         if let Some(b) = boxes.get_mut(i) {
             b.settled = true;
+        }
+    }
+}
+
+/// `settle` for box `i`, a block, a table or an image.
+fn settle_one(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, on: bool) {
+    let Some(b) = boxes.get_mut(i) else {
+        return
+    };
+    // One in columns stays in them where it is (`multicol::home`), and one broken across them
+    // as it is.
+    let home = b.home.take();
+    let broken = b.pieces.len() > 0;
+    if broken {
+        b.home = home;
+        return;
+    }
+    let out = b.out;
+    // How far its column is from the first.
+    let (dx, dy) = match home {
+        Some([x, y, _, _]) => (sub(b.x, x), sub(b.y, y)),
+        None => (0, 0),
+    };
+    sized_out(d, boxes, ifcs, i, on);
+    fitted(d, boxes, ifcs, i, dx);
+    again(d, boxes, ifcs, i, on);
+    placed_out(d, boxes, i);
+    if let Some(b) = boxes.get_mut(i) {
+        b.home = match home {
+            Some(_) if out => Some([sub(b.x, dx), sub(b.y, dy), b.w, b.h]),
+            _ => home,
+        };
+    }
+}
+
+/// `settle` once more for box `i`, laid out again, and what is in it.
+pub(crate) fn redo(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize) {
+    let follow = followed(d, boxes.as_slice());
+    let mut inside: Vec<bool> = Vec::new();
+    for j in 0..boxes.len() {
+        let (kind, parent) = match get(boxes.as_slice(), j) {
+            Some(b) => (b.kind, b.parent),
+            None => (Kind::Root, 0),
+        };
+        let yes = j == i || (j > i && parent < j && inside.get(parent).copied().unwrap_or(false));
+        inside.push(yes);
+        if yes && (kind == Kind::Block || kind == Kind::InlineBlock || kind == Kind::Table || kind == Kind::Image) {
+            settle_one(d, boxes, ifcs, j, follow.get(j).copied().unwrap_or(false));
         }
     }
 }
@@ -278,11 +323,15 @@ fn on_line(d: &Doc, b: &Box) -> bool {
 }
 
 /// The place across in box `p` where its absolutely positioned child `c` would be in flow, and
-/// what part of the child's margin box goes there.
-fn held(d: &Doc, boxes: &[Box], p: &Box, c: usize) -> Option<(i64, Held)> {
+/// what part of the child's margin box goes there; `dx` is how far its column is from the first.
+fn held(d: &Doc, boxes: &[Box], p: &Box, c: usize, dx: i64) -> Option<(i64, Held)> {
     let b = get(boxes, c)?;
     let rtl = style_of(d, p.node).rtl;
-    let (left, w) = (p.content_left(), p.content_width());
+    let left = add(p.content_left(), dx);
+    let w = match crate::multicol::columns(d, p) {
+        Some((_, w, _)) => w,
+        None => p.content_width(),
+    };
     if p.grid || p.kind == Kind::Row {
         return None;
     }
@@ -335,8 +384,8 @@ fn held(d: &Doc, boxes: &[Box], p: &Box, c: usize) -> Option<(i64, Held)> {
 
 /// Shrinks absolutely positioned box `i`, with neither `left` nor `right`, to the room its
 /// containing block has from its static position (CSS Positioned Layout 3 §4.1), and in a
-/// right-to-left block puts it at the right.
-fn fitted(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize) {
+/// right-to-left block puts it at the right. `dx` is how far its column is from the first.
+fn fitted(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, dx: i64) {
     let Some(b) = get(boxes.as_slice(), i) else {
         return
     };
@@ -350,7 +399,7 @@ fn fitted(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize) {
     let Some(p) = get(boxes.as_slice(), b.parent) else {
         return
     };
-    let Some((at, side)) = held(d, boxes.as_slice(), p, i) else {
+    let Some((at, side)) = held(d, boxes.as_slice(), p, i, dx) else {
         return
     };
     let extra = b.horizontal_extra();
@@ -375,7 +424,11 @@ fn fitted(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize) {
             k = q.parent;
         }
         let (room, _) = crate::position::block_size(d, boxes.as_slice(), i);
-        let x = if c == 0 { x } else { sub(x, cb.border[3]) };
+        let x = match b.held {
+            // From an inline element's own box.
+            Some((left, _, _, _)) => sub(x, crate::relative::held_left(boxes.as_slice(), c, left)),
+            None => if c == 0 { x } else { sub(x, cb.border[3]) },
+        };
         let avail = match side {
             Held::Left => sub(room, x),
             Held::Middle => clamp(x.min(sub(room, x)).saturating_mul(2)),

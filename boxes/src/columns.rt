@@ -1,0 +1,478 @@
+//! A table's columns as its `<col>` and `<colgroup>` elements describe them (CSS Tables 3 §3.4):
+//! widths, spans, `visibility: collapse`, and the rectangles they have; and fixed table layout,
+//! where the columns and the first row's cells alone say how wide the columns are.
+
+use crate::block::{add, clamp, get, sub};
+use crate::build::px;
+use crate::{Box, Doc, Kind, Span, style_of, visual_of};
+use css::cascade::Display;
+use visual::Len;
+
+/// Columns past this many are dropped.
+pub const MOST: usize = 1000;
+
+/// A column as its elements describe it, and in fixed layout its cell of the first row.
+#[derive(Clone, Copy, Drop)]
+pub struct Col {
+    /// Its width, if it has one: in pixels, or a percentage and pixels added to it.
+    pub width: Len,
+    /// Its `min-width`.
+    pub min: i64,
+    /// `visibility: collapse`.
+    pub gone: bool,
+}
+
+/// A `<col>` or `<colgroup>`: the columns `from..to` it is for, and where they are, from the
+/// table's border box's left.
+#[derive(Clone, Copy, Drop)]
+pub struct Part {
+    pub node: usize,
+    pub from: usize,
+    pub to: usize,
+    pub x: i64,
+    pub w: i64,
+}
+
+/// What is known of a table's columns once its cells are numbered.
+#[derive(Clone, Drop)]
+pub struct Grid {
+    pub done: bool,
+    pub fixed: bool,
+    pub cols: Vec<Col>,
+    /// Groups before the columns in them.
+    pub parts: Vec<Part>,
+    /// Whether the first row's cells have been asked for their widths, in fixed layout.
+    pub asked: bool,
+    /// The lines between columns, from the table's border box's left, the first column's start
+    /// first; and the collapsed borders along the lines, and the row boxes.
+    pub lines: Vec<i64>,
+    pub edges: crate::collapse::Edges,
+    pub rows: Vec<usize>,
+}
+
+pub fn none() -> Grid {
+    Grid { done: false, fixed: false, cols: Vec::new(), parts: Vec::new(), asked: false, lines: Vec::new(), edges: crate::collapse::none(), rows: Vec::new() }
+}
+
+const PLAIN: Col = Col { width: Len::Auto, min: 0, gone: false };
+
+/// How many columns element `n`'s `span` says it is for.
+fn span_of(d: &Doc, n: usize) -> usize {
+    match d.dom.attribute(n, b"span") {
+        Some(v) => crate::build::small_number(v).max(1).min(MOST),
+        None => 1,
+    }
+}
+
+/// The column element `n` describes, its width that of its group where it has none.
+fn described(d: &Doc, n: usize, group: Len) -> Col {
+    let v = visual_of(d, n);
+    let width = match v.width {
+        Len::Px(x) => Len::Px(clamp(x)),
+        // (A percentage with a length added counts as `auto`, as in Chromium.)
+        Len::Pct(p, 0) if p > 0 => Len::Pct(p, 0),
+        _ => group,
+    };
+    let min = match v.min_width {
+        Len::Px(x) => clamp(x).max(0),
+        _ => 0,
+    };
+    Col { width, min, gone: v.flow.collapsed }
+}
+
+fn push(out: &mut Grid, c: Col, n: usize) {
+    for _ in 0..n {
+        if out.cols.len() < MOST {
+            out.cols.push(c);
+        }
+    }
+}
+
+/// The columns that table `t`'s elements describe.
+fn listed(d: &Doc, boxes: &[Box], t: usize) -> Grid {
+    let mut out = none();
+    let Some(b) = get(boxes, t) else {
+        return out
+    };
+    if b.anon.is_some() || d.dom.element(b.node).is_none() {
+        return out;
+    }
+    let v = visual_of(d, b.node);
+    out.fixed = v.fixed_columns && match v.width {
+        Len::Px(_) | Len::Pct(_, _) | Len::Math(_, _) => true,
+        _ => false,
+    };
+    for &c in crate::split::flat_children(d, b.node).as_slice() {
+        if d.dom.element(c).is_none() {
+            continue;
+        }
+        let display = style_of(d, c).display;
+        let from = out.cols.len();
+        if display == Display::TableColumn {
+            push(&mut out, described(d, c, Len::Auto), span_of(d, c));
+            let to = out.cols.len();
+            out.parts.push(Part { node: c, from, to, x: 0, w: 0 });
+        } else if display == Display::TableColumnGroup {
+            let at = out.parts.len();
+            out.parts.push(Part { node: c, from, to: from, x: 0, w: 0 });
+            let own = described(d, c, Len::Auto);
+            // In fixed layout only a group with no columns in it gives them its width.
+            let width = if out.fixed { Len::Auto } else { own.width };
+            let mut any = false;
+            for &k in crate::split::flat_children(d, c).as_slice() {
+                if d.dom.element(k).is_some() && style_of(d, k).display == Display::TableColumn {
+                    any = true;
+                    let first = out.cols.len();
+                    push(&mut out, described(d, k, width), span_of(d, k));
+                    let to = out.cols.len();
+                    out.parts.push(Part { node: k, from: first, to, x: 0, w: 0 });
+                }
+            }
+            if !any {
+                push(&mut out, own, span_of(d, c));
+            }
+            let to = out.cols.len();
+            if let Some(p) = out.parts.get_mut(at) {
+                p.to = to;
+            }
+        }
+    }
+    out
+}
+
+/// In fixed layout of table `t`, gives the columns no element gives a width that of their cell in the first
+/// row, `r`; the cell's borders and padding, `extra`, are added to a percentage.
+pub fn first_row(d: &Doc, boxes: &mut Vec<Box>, t: usize, r: Option<usize>, sp: i64) {
+    let mut grid = match get(boxes.as_slice(), t) {
+        Some(b) if b.columns.fixed && !b.columns.asked => b.columns.clone(),
+        _ => return,
+    };
+    grid.asked = true;
+    if let Some(r) = r {
+        ask(d, boxes.as_slice(), &mut grid, r, sp);
+    }
+    if let Some(b) = boxes.get_mut(t) {
+        b.columns = grid;
+    }
+}
+
+fn ask(d: &Doc, boxes: &[Box], grid: &mut Grid, r: usize, sp: i64) {
+    let Some(rb) = get(boxes, r) else {
+        return
+    };
+    for &c in rb.children.as_slice() {
+        let Some(cb) = get(boxes, c) else {
+            continue
+        };
+        if cb.kind == Kind::Anonymous {
+            continue;
+        }
+        let v = visual_of(d, cb.node);
+        let count = cb.span.max(1).min(MOST) as i64;
+        let extra = add(add(v.border_left.width, v.border_right.width), add(px(v.padding.left), px(v.padding.right)));
+        let gaps = clamp(sp.max(0).saturating_mul(count - 1));
+        let own = match v.width {
+            Len::Px(w) => {
+                let w = if v.border_box { clamp(w).max(extra) } else { add(w, extra) };
+                Len::Px(sub(w, gaps).max(0) / count)
+            }
+            Len::Pct(p, 0) if p > 0 => Len::Pct(p / count, if v.border_box { 0 } else { extra / count }),
+            _ => Len::Auto,
+        };
+        let min = match v.min_width {
+            Len::Px(w) if !v.border_box => sub(add(w, extra), gaps).max(0) / count,
+            Len::Px(w) => sub(w, gaps).max(0) / count,
+            _ => 0,
+        };
+        for k in cb.column..cb.column.saturating_add(cb.span.max(1)).min(MOST) {
+            if let Some(col) = grid.cols.get_mut(k) {
+                if col.width == Len::Auto {
+                    col.width = own;
+                    col.min = col.min.max(min);
+                }
+            }
+        }
+    }
+}
+
+/// Finds out about table `t`'s columns, its cells in rows `rs` numbered over `n` of them:
+/// columns with no cell go (`table_absent`) unless they have a width, or the layout is fixed.
+pub fn found(d: &Doc, boxes: &mut Vec<Box>, t: usize, rs: &[usize], n: usize) {
+    let mut grid = listed(d, boxes.as_slice(), t);
+    let n = if rs.len() == 0 { 0 } else { n.max(grid.cols.len()).min(MOST) };
+    fill_up(&mut grid.cols, n);
+    let mut keep: Vec<bool> = Vec::new();
+    for c in grid.cols.as_slice() {
+        keep.push(grid.fixed || c.width != Len::Auto);
+    }
+    let before = crate::table_absent::drop(boxes, rs, keep.as_slice());
+    let place = |k: usize| before.get(k).copied().unwrap_or(0);
+    let mut cols: Vec<Col> = Vec::new();
+    for k in 0..grid.cols.len().min(n) {
+        if place(k.saturating_add(1)) > place(k) {
+            cols.push(grid.cols.get(k).copied().unwrap_or(PLAIN));
+        }
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    for p in grid.parts.as_slice() {
+        let (from, to) = (place(p.from.min(n)), place(p.to.min(n)));
+        parts.push(Part { node: p.node, from, to: to.max(from), x: 0, w: 0 });
+    }
+    grid.cols = cols;
+    grid.parts = parts;
+    grid.done = true;
+    if let Some(b) = boxes.get_mut(t) {
+        b.columns = grid;
+    }
+}
+
+/// Makes `cols` `n` long.
+fn fill_up(cols: &mut Vec<Col>, n: usize) {
+    for _ in cols.len().min(n)..n {
+        cols.push(PLAIN);
+    }
+}
+
+/// The columns as fixed layout spreads the table's width over them: those without a width get
+/// what the others leave, evenly.
+pub fn spread_fixed(grid: &Grid, avail: i64) -> Vec<i64> {
+    let mut cols: Vec<crate::spread::Column> = Vec::new();
+    for c in grid.cols.as_slice() {
+        cols.push(match c.width {
+            Len::Px(w) => {
+                let w = clamp(w).max(0);
+                crate::spread::Column { min: w, max: w, pct: 0, pad: 0, fixed: true }
+            }
+            Len::Pct(p, x) => crate::spread::Column { min: 0, max: 0, pct: p, pad: x.max(0), fixed: false },
+            _ => crate::spread::Column { min: 0, max: 0, pct: 0, pad: 0, fixed: false },
+        });
+    }
+    // The percentages' sum stays within 100%.
+    let mut left: i64 = 100_000_000;
+    for c in cols.iter_mut() {
+        c.pct = c.pct.max(0).min(left);
+        left = sub(left, c.pct).max(0);
+    }
+    crate::spread::spread(avail, cols.as_slice(), true)
+}
+
+/// The columns' narrowest and widest in fixed layout.
+pub fn fixed_widths(grid: &Grid) -> (Vec<i64>, Vec<i64>) {
+    let mut out: Vec<i64> = Vec::new();
+    for c in grid.cols.as_slice() {
+        out.push(match c.width {
+            Len::Px(w) => clamp(w).max(c.min),
+            Len::Pct(_, x) => clamp(x).max(c.min),
+            _ => c.min,
+        });
+    }
+    (out.clone(), out)
+}
+
+/// Where columns of widths `w` start, `sp` apart, from the table's content box's left (or in a
+/// right-to-left table, right); and how much narrower the table is without the collapsed ones,
+/// whose widths become 0. A collapsed column is where the one before it ends.
+pub fn starts(grid: &Grid, w: &mut Vec<i64>, sp: i64) -> (Vec<i64>, i64) {
+    let mut out: Vec<i64> = Vec::new();
+    let mut less: i64 = 0;
+    let mut x = sp;
+    let mut any = false;
+    for k in 0..w.len() {
+        let own = w.get(k).copied().unwrap_or(0);
+        if grid.cols.get(k).map(|c| c.gone).unwrap_or(false) {
+            out.push(if any { sub(x, sp) } else { x });
+            less = add(less, add(own, sp));
+            if let Some(q) = w.get_mut(k) {
+                *q = 0;
+            }
+        } else {
+            out.push(x);
+            x = add(x, add(own, sp));
+            any = true;
+        }
+    }
+    (out, less)
+}
+
+/// How wide columns `from..to` are together, with the spacing between those not collapsed.
+pub fn across(grid: &Grid, w: &[i64], from: usize, to: usize, sp: i64) -> i64 {
+    let mut out: i64 = 0;
+    let mut any = false;
+    for k in from..to.min(w.len()) {
+        if grid.cols.get(k).map(|c| c.gone).unwrap_or(false) {
+            continue;
+        }
+        out = add(out, w.get(k).copied().unwrap_or(0));
+        if any {
+            out = add(out, sp);
+        }
+        any = true;
+    }
+    out
+}
+
+/// Places table `t`'s column elements across, its columns `w` wide and starting at `xs`, in a
+/// grid `width` wide whose content starts at `left`.
+pub fn place(boxes: &mut Vec<Box>, t: usize, w: &[i64], xs: &[i64], sp: i64, left: i64, width: i64, rtl: bool) {
+    let Some(b) = boxes.get_mut(t) else {
+        return
+    };
+    let mut parts = b.columns.parts.clone();
+    for p in parts.iter_mut() {
+        let wide = across(&b.columns, w, p.from, p.to, sp);
+        // One whose columns all went is where the next column starts, or at the first.
+        let x = xs.get(p.from).copied().unwrap_or(sp);
+        p.w = wide;
+        p.x = add(left, if rtl { sub(sub(width, x), wide) } else { x });
+    }
+    b.columns.parts = parts;
+    let mut lines: Vec<i64> = Vec::new();
+    let mut end = left;
+    for k in 0..w.len().min(xs.len()) {
+        let x = xs.get(k).copied().unwrap_or(0);
+        lines.push(add(left, if rtl { sub(width, x) } else { x }));
+        end = add(x, w.get(k).copied().unwrap_or(0));
+    }
+    lines.push(add(left, if rtl { sub(width, end) } else { end }));
+    b.columns.lines = lines;
+}
+
+/// The rows of table `b` from the first's top to the last's bottom, on the page.
+fn down(boxes: &[Box], b: &Box) -> Option<(i64, i64)> {
+    let mut out: Option<(i64, i64)> = None;
+    for &c in b.children.as_slice() {
+        if let Some(r) = get(boxes, c) {
+            if r.kind == Kind::Row {
+                let end = add(r.y, r.h);
+                out = match out {
+                    Some((a, z)) => Some((a.min(r.y), z.max(end))),
+                    None => Some((r.y, end)),
+                };
+            }
+        }
+    }
+    out
+}
+
+/// The rectangles of the column elements: as tall as the table's rows, or no height if they
+/// have no width. A group without a width, and the columns in it, are above the spacing over
+/// the rows, as in Chromium.
+pub fn spans(d: &Doc, boxes: &[Box], out: &mut Vec<Span>) {
+    for t in 0..boxes.len() {
+        let Some(b) = get(boxes, t) else {
+            break
+        };
+        if b.columns.parts.len() == 0 {
+            continue;
+        }
+        let rows = down(boxes, b);
+        // The group (or a column in none), and whether it has no width.
+        let mut group: (usize, bool) = (0, false);
+        for p in b.columns.parts.as_slice() {
+            let (x, y, h) = match rows {
+                Some((a, z)) => (add(b.x, p.x), a, sub(z, a)),
+                None => (b.x, b.y, 0),
+            };
+            let w = if rows.is_some() { p.w } else { 0 };
+            if d.dom.parent(p.node) != Some(group.0) {
+                group = (p.node, w == 0);
+            }
+            let y = if group.1 && rows.is_some() { sub(y, crate::table::spacing_down(d, boxes, t)) } else { y };
+            out.push(Span { node: p.node, x, y, w, h: if w > 0 { h } else { 0 }, first: true, last: true, ended: true, owner: t });
+        }
+    }
+}
+
+/// The elements whose backgrounds are drawn behind cell `i`, the furthest behind first (CSS 2.1
+/// §17.5.1): its column group, its column, its row group and its row; each with its area.
+pub fn behind(d: &Doc, boxes: &[Box], i: usize) -> Vec<(usize, i64, i64, i64, i64)> {
+    let mut out: Vec<(usize, i64, i64, i64, i64)> = Vec::new();
+    let Some(b) = get(boxes, i) else {
+        return out
+    };
+    let Some(r) = get(boxes, b.parent) else {
+        return out
+    };
+    if r.kind != Kind::Row {
+        return out;
+    }
+    let Some(t) = get(boxes, r.parent) else {
+        return out
+    };
+    if t.kind != Kind::Table {
+        return out;
+    }
+    for p in t.columns.parts.as_slice() {
+        if b.column >= p.from && b.column < p.to && painted(d, p.node) {
+            let (a, z) = down(boxes, t).unwrap_or((r.y, r.y));
+            out.push((p.node, add(t.x, p.x), a, p.w, sub(z, a)));
+        }
+    }
+    if let Some(g) = r.group {
+        if painted(d, g) {
+            let (a, z) = group_area(boxes, r.parent, g).unwrap_or((r.y, r.y));
+            out.push((g, r.x, a, r.w, sub(z, a)));
+        }
+    }
+    if r.node != t.node && r.group != Some(r.node) && painted(d, r.node) {
+        out.push((r.node, r.x, r.y, r.w, r.h));
+    }
+    out
+}
+
+/// Whether element `n` has a background to draw.
+fn painted(d: &Doc, n: usize) -> bool {
+    let v = visual_of(d, n);
+    v.flow.visible && (v.background >> 24 != 0 || v.decor.gradient.is_some() || v.decor.back.url.is_some())
+}
+
+/// The rows of row group `g` in table `t`, from the first's top to the last's bottom.
+fn group_area(boxes: &[Box], t: usize, g: usize) -> Option<(i64, i64)> {
+    let mut out: Option<(i64, i64)> = None;
+    for &c in get(boxes, t)?.children.as_slice() {
+        if let Some(r) = get(boxes, c) {
+            if r.kind == Kind::Row && r.group == Some(g) {
+                let end = add(r.y, r.h);
+                out = match out {
+                    Some((a, z)) => Some((a.min(r.y), z.max(end))),
+                    None => Some((r.y, end)),
+                };
+            }
+        }
+    }
+    out
+}
+
+/// A collapsed row; one in a row group that is collapsed whole, and the last in such a group,
+/// after which the table keeps its spacing.
+pub const GONE: u8 = 1;
+const GROUP_GONE: u8 = 2;
+pub const LAST_GONE: u8 = 3;
+
+/// Which of rows `rs` of a table are collapsed (`visibility: collapse`), and how; 0 for others.
+pub fn gone(d: &Doc, boxes: &[Box], rs: &[usize]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut from: usize = 0;
+    let mut all = true;
+    for k in 0..rs.len() {
+        let row = rs.get(k).and_then(|&r| get(boxes, r));
+        let one = row.map(|b| visual_of(d, b.node).flow.collapsed).unwrap_or(false);
+        out.push(if one { GONE } else { 0 });
+        all = all && one;
+        let next = k.saturating_add(1);
+        let group = row.and_then(|b| b.group);
+        if next < rs.len() && rs.get(next).and_then(|&r| get(boxes, r)).and_then(|b| b.group) == group {
+            continue;
+        }
+        if all {
+            for j in from..next {
+                if let Some(x) = out.get_mut(j) {
+                    *x = if j == k { LAST_GONE } else { GROUP_GONE };
+                }
+            }
+        }
+        from = next;
+        all = true;
+    }
+    out
+}

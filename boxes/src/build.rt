@@ -1,6 +1,7 @@
 //! The box tree: which elements make which boxes, and the pieces of each inline formatting
 //! context.
 
+use crate::split::{Edge, Step};
 use crate::text::{Advances, FINE, width, width_fine};
 use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, face_of, new_box, style_of, visual_of};
 use css::cascade::{Display, ListStyle, Transform, WhiteSpace};
@@ -9,10 +10,14 @@ use visual::Len;
 
 /// How a node takes part in layout.
 #[derive(Clone, Copy, Drop, PartialEq)]
-enum Level {
+pub enum Level {
     Hidden,
     Text,
     Inline,
+    /// An element that `split` takes apart: its children are among blocks.
+    Split,
+    /// A part of a table, outside one unless its table takes it.
+    Part,
     Block,
     Table,
     /// An inline table: a table that is an atom on its line.
@@ -49,11 +54,11 @@ fn text_of<'a>(d: &Doc<'a>, n: usize) -> &'a [u8] {
     }
 }
 
-fn flag(v: &[bool], n: usize) -> bool {
+pub fn flag(v: &[bool], n: usize) -> bool {
     n < v.len() && v[n]
 }
 
-fn block_display(s: Display) -> bool {
+pub fn block_display(s: Display) -> bool {
     match s {
         Display::Inline | Display::InlineBlock | Display::InlineTable | Display::Contents | Display::None => false,
         _ => true,
@@ -79,7 +84,7 @@ fn empty_element(d: &Doc, n: usize) -> bool {
     }
 }
 
-fn level(d: &Doc, blocky: &[bool], n: usize) -> Level {
+pub fn level(d: &Doc, split: &[bool], n: usize) -> Level {
     // A closed details' first summary is built apart from the rest of its children (and its
     // slot), by `details_content`.
     if let Some(p) = d.dom.parent(n) {
@@ -90,7 +95,7 @@ fn level(d: &Doc, blocky: &[bool], n: usize) -> Level {
             return Level::Hidden;
         }
     }
-    level_shown(d, blocky, n)
+    level_shown(d, split, n)
 }
 
 /// The first `<summary>` child of element `p`.
@@ -104,7 +109,7 @@ fn first_summary(d: &Doc, p: usize) -> Option<usize> {
 }
 
 /// Node `n`'s level, as `level` gives it, for a closed details' first summary too.
-fn level_shown(d: &Doc, blocky: &[bool], n: usize) -> Level {
+fn level_shown(d: &Doc, split: &[bool], n: usize) -> Level {
     let Some(e) = d.dom.element(n) else {
         return if is_text(d, n) && !in_table_part(d, n) { Level::Text } else { Level::Hidden }
     };
@@ -145,19 +150,36 @@ fn level_shown(d: &Doc, blocky: &[bool], n: usize) -> Level {
     }
     match s.display {
         Display::Inline | Display::Contents => {
-            if flag(blocky, n) { Level::Block } else { Level::Inline }
+            if flag(split, n) { Level::Split } else { Level::Inline }
         }
         Display::InlineBlock => Level::Atom,
         Display::Table => Level::Table,
         Display::InlineTable => Level::InlineTable,
-        Display::TableColumn | Display::TableColumnGroup => Level::Hidden,
-        _ => Level::Block,
+        _ => if part_display(s.display) { Level::Part } else { Level::Block },
     }
+}
+
+fn part_display(s: Display) -> bool {
+    match s {
+        Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup
+        | Display::TableFooterGroup | Display::TableCaption | Display::TableColumn | Display::TableColumnGroup => true,
+        _ => false,
+    }
+}
+
+/// Whether element `n` is a part of a table: a replaced one isn't, whatever its `display`.
+pub fn table_part(d: &Doc, n: usize) -> bool {
+    part_display(style_of(d, n).display) && !opaque(d, n)
+}
+
+/// Whether element `n` is drawn as one thing, its children not laid out as the page's are.
+pub fn opaque(d: &Doc, n: usize) -> bool {
+    replaced(d, n) || empty_element(d, n) || d.dom.is_html(n, Tag::Br)
 }
 
 /// Whether element `n` floats, or is absolutely positioned: either way it is out of the flow,
 /// with a box of its own as a block.
-fn floated(d: &Doc, n: usize) -> bool {
+pub fn floated(d: &Doc, n: usize) -> bool {
     d.dom.element(n).is_some() && (visual_of(d, n).flow.float != visual::Float::None || out_of_flow(d, n))
 }
 
@@ -196,7 +218,7 @@ fn blockified(d: &Doc, n: usize) -> Level {
     }
 }
 
-fn block_level(l: Level) -> bool {
+pub fn block_level(l: Level) -> bool {
     l == Level::Block || l == Level::Table || l == Level::BlockImage
 }
 
@@ -224,45 +246,7 @@ pub fn preorder(d: &Doc, root: usize) -> Vec<usize> {
     out
 }
 
-/// Which inline elements hold a block: they are laid out as blocks.
-fn blocky(d: &Doc, order: &[usize]) -> Vec<bool> {
-    let mut b: Vec<bool> = Vec::new();
-    let n = d.dom.len();
-    let mut i: usize = 0;
-    while i < n {
-        b.push(false);
-        i += 1;
-    }
-    let mut k = order.len();
-    while k > 0 {
-        k -= 1;
-        if k >= order.len() {
-            break;
-        }
-        let n = order[k];
-        let mut has = false;
-        for &c in d.dom.children(n) {
-            if d.dom.element(c).is_some() {
-                // A block child, or an inline one that holds a block; not a float, and not an
-                // inline-block, whose blocks are inside its own box.
-                let s = style_of(d, c);
-                let inline = s.display == Display::Inline || s.display == Display::Contents;
-                if s.display != Display::None
-                    && !floated(d, c)
-                    && (block_display(s.display) || (inline && flag(b.as_slice(), c)))
-                {
-                    has = true;
-                }
-            }
-        }
-        if n < b.len() {
-            b[n] = has;
-        }
-    }
-    b
-}
-
-fn push_box(boxes: &mut Vec<Box>, kind: Kind, node: usize, parent: usize) -> usize {
+pub fn push_box(boxes: &mut Vec<Box>, kind: Kind, node: usize, parent: usize) -> usize {
     let at = boxes.len();
     boxes.push(new_box(kind, node, parent));
     if parent < boxes.len() {
@@ -271,35 +255,42 @@ fn push_box(boxes: &mut Vec<Box>, kind: Kind, node: usize, parent: usize) -> usi
     at
 }
 
-/// Work left: a box, and the element and range of its children that make its content.
+/// Work left: a box, and the element and range of its children that make its content, or the
+/// list of steps that do.
 #[derive(Clone, Copy, Drop)]
-struct Work {
-    b: usize,
-    node: usize,
-    from: usize,
-    to: usize,
+pub struct Work {
+    pub b: usize,
+    pub node: usize,
+    pub from: usize,
+    pub to: usize,
+    /// Its number in the builder's `lists`.
+    pub list: Option<usize>,
 }
 
 /// The state of building.
-struct Builder<'a, 'b> {
-    d: &'b Doc<'a>,
-    blocky: Vec<bool>,
-    boxes: Vec<Box>,
-    ifcs: Vec<Ifc>,
-    work: Vec<Work>,
+pub struct Builder<'a, 'b> {
+    pub d: &'b Doc<'a>,
+    /// The elements taken apart among blocks (`split::holders`).
+    pub split: Vec<bool>,
+    pub boxes: Vec<Box>,
+    pub ifcs: Vec<Ifc>,
+    pub work: Vec<Work>,
+    /// The steps of the boxes whose content isn't a range of an element's children.
+    pub lists: Vec<Vec<Step>>,
     /// Inside list markers, each with the box whose first line it starts.
-    inside: Vec<(usize, Frag)>,
+    pub inside: Vec<(usize, Frag)>,
 }
 
 pub fn build(d: &Doc, root: usize, adv: &mut Advances) -> (Vec<Box>, Vec<Ifc>) {
     let order = preorder(d, root);
-    let mut st = Builder { d, blocky: blocky(d, order.as_slice()), boxes: Vec::new(), ifcs: Vec::new(), work: Vec::new(), inside: Vec::new() };
+    let split = crate::split::holders(d, order.as_slice()).1;
+    let mut st = Builder { d, split, boxes: Vec::new(), ifcs: Vec::new(), work: Vec::new(), lists: Vec::new(), inside: Vec::new() };
     st.boxes.push(new_box(Kind::Root, root, 0));
     if style_of(d, root).display == Display::None || d.dom.element(root).is_none() {
         return (st.boxes, st.ifcs);
     }
     let b = push_box(&mut st.boxes, Kind::Block, root, 0);
-    st.work.push(Work { b, node: root, from: 0, to: d.dom.children(root).len() });
+    st.work.push(Work { b, node: root, from: 0, to: d.dom.children(root).len(), list: None });
     let mut budget = d.dom.len().saturating_mul(4).saturating_add(16);
     while budget > 0 {
         budget -= 1;
@@ -310,34 +301,13 @@ pub fn build(d: &Doc, root: usize, adv: &mut Advances) -> (Vec<Box>, Vec<Ifc>) {
     }
     crate::order::reorder(d, &mut st.boxes);
     crate::wrap::anywhere(d, &mut st.ifcs);
+    crate::relative::layers(d, &mut st.boxes);
     (st.boxes, st.ifcs)
 }
 
 fn child(d: &Doc, node: usize, i: usize) -> usize {
     let kids = d.dom.children(node);
     if i < kids.len() { kids[i] } else { usize::MAX }
-}
-
-/// Whether children `from..to` of `node` show anything on a line.
-fn has_inline_content(st: &Builder, node: usize, from: usize, to: usize) -> bool {
-    let mut i = from;
-    while i < to {
-        let c = child(st.d, node, i);
-        let l = level(st.d, st.blocky.as_slice(), c);
-        if l == Level::Text {
-            let ws = style_of(st.d, c).white_space;
-            let keep = ws == WhiteSpace::Pre || ws == WhiteSpace::PreWrap;
-            for &b in text_of(st.d, c) {
-                if keep || !(b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 12) {
-                    return true;
-                }
-            }
-        } else if l != Level::Hidden && l != Level::Float {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 fn content(st: &mut Builder, adv: &mut Advances, w: Work) {
@@ -351,56 +321,29 @@ fn content(st: &mut Builder, adv: &mut Advances, w: Work) {
         flex_items(st, w, to);
         return;
     }
-    let mut any_block = false;
-    let mut i = w.from;
-    while i < to {
-        if block_level(level(st.d, st.blocky.as_slice(), child(st.d, w.node, i))) {
-            any_block = true;
-        }
-        i += 1;
-    }
-    if !any_block {
-        let ifc = flatten(st, adv, w.b, w.node, w.from, to);
-        if w.b < st.boxes.len() {
-            st.boxes[w.b].ifc = Some(st.ifcs.len());
-        }
-        st.ifcs.push(ifc);
+    let steps = match w.list {
+        Some(k) => match st.lists.get_mut(k) {
+            Some(list) => core::mem::take(list),
+            None => Vec::new(),
+        },
+        None => range(st.d, w.node, w.from, to),
+    };
+    if crate::split::divided(st, steps.as_slice()) {
+        crate::split::blocks(st, w, steps.as_slice());
         return;
     }
-    // An inside marker goes on the line of what comes before the first block, or on a line
-    // of its own before it.
-    let mut lead = take_inside(st, w.b);
-    let mut run: Option<usize> = None;
-    let mut i = w.from;
-    while i < to {
-        let c = child(st.d, w.node, i);
-        let l = level(st.d, st.blocky.as_slice(), c);
-        if block_level(l) {
-            let first = match run {
-                Some(s) => anonymous(st, w.b, w.node, s, i),
-                None => None,
-            };
-            run = None;
-            if let Some(m) = lead {
-                match first {
-                    Some(a) => st.inside.push((a, m)),
-                    None => {
-                        let a = push_box(&mut st.boxes, Kind::Anonymous, w.node, w.b);
-                        st.inside.push((a, m));
-                        st.work.push(Work { b: a, node: w.node, from: i, to: i });
-                    }
-                }
-                lead = None;
-            }
-            block_box(st, w.b, c, l);
-        } else if l != Level::Hidden && run.is_none() {
-            run = Some(i);
-        }
-        i += 1;
+    let ifc = flatten(st, adv, w.b, w.node, steps.as_slice());
+    if w.b < st.boxes.len() {
+        st.boxes[w.b].ifc = Some(st.ifcs.len());
     }
-    if let Some(s) = run {
-        let _ = anonymous(st, w.b, w.node, s, to);
-    }
+    st.ifcs.push(ifc);
+}
+
+/// Children `from..to` of `node`, as steps.
+fn range(d: &Doc, node: usize, from: usize, to: usize) -> Vec<Step> {
+    let kids = d.dom.children(node);
+    let to = to.min(kids.len());
+    if from < to { crate::split::children(&kids[from..to]) } else { Vec::new() }
 }
 
 /// Whether element `n` is a `<details>` without `open`.
@@ -421,7 +364,7 @@ fn details_content(st: &mut Builder, w: Work, to: usize) {
     }
     if let Some(s) = summary {
         let c = child(st.d, w.node, s);
-        let l = level_shown(st.d, st.blocky.as_slice(), c);
+        let l = level_shown(st.d, st.split.as_slice(), c);
         if l != Level::Hidden {
             block_box(st, w.b, c, if block_level(l) { l } else { Level::Block });
         }
@@ -432,11 +375,11 @@ fn details_content(st: &mut Builder, w: Work, to: usize) {
     }
     // (`content` takes it as a box of the details' children, not as the details again: the
     // slot isn't a block.)
-    st.work.push(Work { b: slot, node: w.node, from: 0, to });
+    st.work.push(Work { b: slot, node: w.node, from: 0, to, list: None });
 }
 
 /// The inside marker that starts box `b`'s first line, taken from the builder's list.
-fn take_inside(st: &mut Builder, b: usize) -> Option<Frag> {
+pub fn take_inside(st: &mut Builder, b: usize) -> Option<Frag> {
     let n = st.inside.len();
     for k in 0..n {
         if st.inside[k].0 == b {
@@ -447,27 +390,8 @@ fn take_inside(st: &mut Builder, b: usize) -> Option<Frag> {
     None
 }
 
-/// The anonymous box for children `from..to` of `node`, if they show anything on a line.
-fn anonymous(st: &mut Builder, parent: usize, node: usize, from: usize, to: usize) -> Option<usize> {
-    if has_inline_content(st, node, from, to) {
-        let a = push_box(&mut st.boxes, Kind::Anonymous, node, parent);
-        st.work.push(Work { b: a, node, from, to });
-        return Some(a);
-    }
-    // Floats with nothing on a line beside them are blocks among blocks.
-    let mut i = from;
-    while i < to {
-        let c = child(st.d, node, i);
-        if level(st.d, st.blocky.as_slice(), c) == Level::Float {
-            float_box(st, parent, c);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// The box of floated element `c`, a child of box `parent`.
-fn float_box(st: &mut Builder, parent: usize, c: usize) -> usize {
+pub fn float_box(st: &mut Builder, parent: usize, c: usize) -> usize {
     let at = st.boxes.len();
     let l = blockified(st.d, c);
     if l == Level::Empty {
@@ -493,7 +417,7 @@ fn flex_items(st: &mut Builder, w: Work, to: usize) {
     // The elements whose children are being taken, innermost last, each with the next child
     // and the end of its range.
     let mut todo: Vec<Work> = Vec::new();
-    todo.push(Work { b: w.b, node: w.node, from: w.from, to });
+    todo.push(Work { b: w.b, node: w.node, from: w.from, to, list: None });
     let mut run: Option<usize> = None;
     let budget = st.d.dom.len().saturating_mul(2).saturating_add(4);
     for _ in 0..budget {
@@ -515,14 +439,14 @@ fn flex_items(st: &mut Builder, w: Work, to: usize) {
 /// Takes the next child of `top`, the innermost element in `todo` whose children are items of
 /// flex container box `fb`, with `run` the start of the run of text before it.
 fn flex_child(st: &mut Builder, fb: usize, todo: &mut Vec<Work>, run: &mut Option<usize>, top: Work) {
-    let w = Work { b: fb, node: top.node, from: top.from, to: top.to };
+    let w = Work { b: fb, node: top.node, from: top.from, to: top.to, list: None };
     {
         let i = top.from;
         if let Some(t) = todo.last_mut() {
             t.from = i.saturating_add(1);
         }
         let c = child(st.d, top.node, i);
-        let l = level(st.d, st.blocky.as_slice(), c);
+        let l = level(st.d, st.split.as_slice(), c);
         let contents = st.d.dom.element(c).is_some() && style_of(st.d, c).display == Display::Contents;
         let texts = contents && only_text(st, c).is_some();
         if contents && !texts && l != Level::Hidden {
@@ -530,7 +454,7 @@ fn flex_child(st: &mut Builder, fb: usize, todo: &mut Vec<Work>, run: &mut Optio
                 text_item(st, top, s, i);
                 *run = None;
             }
-            todo.push(Work { b: w.b, node: c, from: 0, to: st.d.dom.children(c).len() });
+            todo.push(Work { b: w.b, node: c, from: 0, to: st.d.dom.children(c).len(), list: None });
         } else if l == Level::Text || l == Level::Break || texts || (legacy_box(st, top.node) && on_line(st.d, c, l)) {
             // (A `<br>` is text too, and a `display: contents` child of nothing but text goes on
             // with the text around it. The children of a `-webkit-box` aren't made blocks.)
@@ -588,7 +512,7 @@ fn only_text(st: &Builder, c: usize) -> Option<bool> {
         if k == 0 {
             continue;
         }
-        match level(st.d, st.blocky.as_slice(), n) {
+        match level(st.d, st.split.as_slice(), n) {
             Level::Text => some = some || !blank(st.d, n),
             Level::Break => some = true,
             _ => if !(st.d.dom.element(n).is_some() && style_of(st.d, n).display == Display::Contents) {
@@ -607,7 +531,7 @@ fn text_item(st: &mut Builder, w: Work, from: usize, to: usize) {
     let mut blank_only = true;
     while i < to {
         let c = child(st.d, w.node, i);
-        let white = if level(st.d, st.blocky.as_slice(), c) == Level::Text { blank(st.d, c) } else { only_text_in(st, c) == Some(false) };
+        let white = if level(st.d, st.split.as_slice(), c) == Level::Text { blank(st.d, c) } else { only_text_in(st, c) == Some(false) };
         if !white {
             blank_only = false;
         }
@@ -617,7 +541,8 @@ fn text_item(st: &mut Builder, w: Work, from: usize, to: usize) {
         return;
     }
     let at = st.boxes.len();
-    let _ = anonymous(st, w.b, w.node, from, to);
+    let run = range(st.d, w.node, from, to);
+    let _ = crate::split::run_box(st, w.b, w.node, run);
     mark_item(st, at);
 }
 
@@ -629,13 +554,14 @@ fn mark_item(st: &mut Builder, at: usize) {
     }
 }
 
-fn block_box(st: &mut Builder, parent: usize, c: usize, l: Level) {
+pub fn block_box(st: &mut Builder, parent: usize, c: usize, l: Level) {
     if l == Level::BlockImage {
         push_box(&mut st.boxes, Kind::Image, c, parent);
         return;
     }
     if l == Level::Table {
-        table(st, parent, c);
+        let kids = crate::split::flat_children(st.d, c);
+        crate::table_tree::table(st, parent, c, kids.as_slice(), None);
         return;
     }
     let b = push_box(&mut st.boxes, Kind::Block, c, parent);
@@ -654,93 +580,7 @@ fn block_box(st: &mut Builder, parent: usize, c: usize, l: Level) {
             st.boxes[b].marker = Some(m);
         }
     }
-    st.work.push(Work { b, node: c, from: 0, to: st.d.dom.children(c).len() });
-}
-
-fn table(st: &mut Builder, parent: usize, t: usize) {
-    let tb = push_box(&mut st.boxes, Kind::Table, t, parent);
-    let d = st.d;
-    let kids = d.dom.children(t);
-    let n = kids.len();
-    // Where a run of children that aren't parts of a table starts: they go in an anonymous row
-    // (CSS 2.1 §17.2.1).
-    let mut run: Option<usize> = None;
-    for i in 0..n {
-        let c = kids[i];
-        let s = style_of(d, c);
-        if d.dom.element(c).is_none() {
-            if run.is_none() && !blank(d, c) {
-                run = Some(i);
-            }
-            continue;
-        }
-        if s.display == Display::None {
-            continue;
-        }
-        let part = match s.display {
-            Display::TableCaption | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
-            | Display::TableRow | Display::TableColumn | Display::TableColumnGroup => true,
-            _ => false,
-        };
-        if !part {
-            if run.is_none() {
-                run = Some(i);
-            }
-            continue;
-        }
-        if let Some(from) = run {
-            let _ = anonymous_row(st, tb, t, from, i);
-            run = None;
-        }
-        match s.display {
-            Display::TableCaption => {
-                let b = push_box(&mut st.boxes, Kind::Block, c, tb);
-                // An absolutely positioned caption is a block out of flow.
-                if b < st.boxes.len() {
-                    st.boxes[b].out = out_of_flow(d, c);
-                }
-                st.work.push(Work { b, node: c, from: 0, to: d.dom.children(c).len() });
-            }
-            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => group_rows(st, tb, c),
-            Display::TableRow => row(st, tb, c, None),
-            _ => {}
-        }
-    }
-    if let Some(from) = run {
-        let _ = anonymous_row(st, tb, t, from, n);
-    }
-}
-
-/// The rows of row group `g` in table box `tb`: each row among its children, and an anonymous
-/// row for each run of other content between them (CSS 2.1 §17.2.1).
-fn group_rows(st: &mut Builder, tb: usize, g: usize) {
-    let d = st.d;
-    let kids = d.dom.children(g);
-    let n = kids.len();
-    let mut run: Option<usize> = None;
-    for i in 0..n {
-        let c = kids[i];
-        let shown = d.dom.element(c).is_none() || style_of(d, c).display != Display::None;
-        let is_row = d.dom.element(c).is_some() && style_of(d, c).display == Display::TableRow;
-        if is_row {
-            if let Some(s) = run {
-                let a = anonymous_row(st, tb, g, s, i);
-                if a < st.boxes.len() {
-                    st.boxes[a].group = Some(g);
-                }
-                run = None;
-            }
-            row(st, tb, c, Some(g));
-        } else if run.is_none() && shown && !(d.dom.element(c).is_none() && blank(d, c)) {
-            run = Some(i);
-        }
-    }
-    if let Some(s) = run {
-        let a = anonymous_row(st, tb, g, s, n);
-        if a < st.boxes.len() {
-            st.boxes[a].group = Some(g);
-        }
-    }
+    st.work.push(Work { b, node: c, from: 0, to: st.d.dom.children(c).len(), list: None });
 }
 
 /// Whether text node `n` is white space only right in a table, a row group or a row, where
@@ -761,7 +601,7 @@ fn in_table_part(d: &Doc, n: usize) -> bool {
 }
 
 /// Whether node `n` is text of white space only.
-fn blank(d: &Doc, n: usize) -> bool {
+pub fn blank(d: &Doc, n: usize) -> bool {
     for &b in text_of(d, n) {
         if !(b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 12) {
             return false;
@@ -770,63 +610,13 @@ fn blank(d: &Doc, n: usize) -> bool {
     true
 }
 
-/// An anonymous row of table `t`'s children `from..to`: each cell among them, and an anonymous
-/// cell for each run of other content between them.
-fn anonymous_row(st: &mut Builder, table: usize, t: usize, from: usize, to: usize) -> usize {
-    let rb = push_box(&mut st.boxes, Kind::Row, t, table);
-    row_cells(st, rb, t, from, to);
-    rb
-}
-
-fn anonymous_cell(st: &mut Builder, rb: usize, t: usize, from: usize, to: usize) {
-    let a = push_box(&mut st.boxes, Kind::Anonymous, t, rb);
-    st.work.push(Work { b: a, node: t, from, to });
-}
-
-fn row(st: &mut Builder, table: usize, r: usize, group: Option<usize>) {
-    let rb = push_box(&mut st.boxes, Kind::Row, r, table);
-    if rb < st.boxes.len() {
-        st.boxes[rb].group = group;
-    }
-    let n = st.d.dom.children(r).len();
-    row_cells(st, rb, r, 0, n);
-}
-
-/// The cells of row box `rb` from children `from..to` of element `r`: each cell among them, and
-/// an anonymous cell for each run of other content between them (CSS 2.1 §17.2.1).
-fn row_cells(st: &mut Builder, rb: usize, r: usize, from: usize, to: usize) {
-    let d = st.d;
-    let kids = d.dom.children(r);
-    let to = to.min(kids.len());
-    let mut run: Option<usize> = None;
-    for i in from..to {
-        let c = kids[i];
-        let shown = d.dom.element(c).is_none() || style_of(d, c).display != Display::None;
-        // A replaced element isn't a cell, whatever its `display`: Chromium puts it in an
-        // anonymous cell, as other content, and lays it out as a block-level box.
-        let is_cell = d.dom.element(c).is_some() && style_of(d, c).display == Display::TableCell && !replaced(d, c);
-        if is_cell {
-            if let Some(s) = run {
-                anonymous_cell(st, rb, r, s, i);
-                run = None;
-            }
-            cell(st, rb, c);
-        } else if run.is_none() && shown && !(d.dom.element(c).is_none() && blank(d, c)) {
-            run = Some(i);
-        }
-    }
-    if let Some(s) = run {
-        anonymous_cell(st, rb, r, s, to);
-    }
-}
-
 /// Whether element `n` is a replaced element: an image, a form control drawn as a widget, an
 /// `<svg>`, or media with a size.
-fn replaced(d: &Doc, n: usize) -> bool {
+pub fn replaced(d: &Doc, n: usize) -> bool {
     visual::hints::image(d.dom, n) || crate::control::laid(d, n).is_some() || crate::replaced::is_svg(d, n) || crate::replaced::media(d, n) || crate::content_image::is(d, n)
 }
 
-fn cell(st: &mut Builder, rb: usize, c: usize) {
+pub fn cell(st: &mut Builder, rb: usize, c: usize) {
     let d = st.d;
     let cb = push_box(&mut st.boxes, Kind::Cell, c, rb);
     let span = match d.dom.attribute(c, b"colspan") {
@@ -848,7 +638,7 @@ fn cell(st: &mut Builder, rb: usize, c: usize) {
         st.boxes[cb].span = span;
         st.boxes[cb].row_span = rows;
     }
-    st.work.push(Work { b: cb, node: c, from: 0, to: d.dom.children(c).len() });
+    st.work.push(Work { b: cb, node: c, from: 0, to: d.dom.children(c).len(), list: None });
 }
 
 /// The leading digits of `v`, at most 1 000 000.
@@ -1016,15 +806,32 @@ struct Pieces {
 }
 
 fn piece(kind: FragKind, node: usize, text: Vec<u8>, width: i64, face: usize, size: i64, color: u32) -> Frag {
-    Frag { kind, node, text, width, face, size, color, wrap: false, x: 0, baseline: 0, shown: true, shift: 0, kern: 0, hyphen: 0 }
+    Frag { kind, node, text, width, face, size, color, wrap: false, x: 0, baseline: 0, shown: true, shift: 0, raise: 0, kern: 0, hyphen: 0, cut: false, extra: false }
 }
 
-fn wraps(ws: WhiteSpace) -> bool {
+pub fn wraps(ws: WhiteSpace) -> bool {
     ws == WhiteSpace::Normal || ws == WhiteSpace::PreWrap || ws == WhiteSpace::PreLine
 }
 
-/// The pieces of children `from..to` of `node`, the content of box `owner`.
-fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from: usize, to: usize) -> Ifc {
+/// The piece where inline element `n` opens, or ends (`FragKind::Close`), with its margin, border
+/// and padding on that side, or none where a block interrupts it (`cut`).
+pub fn edge_piece(d: &Doc, kind: FragKind, n: usize, shift: i64, cut: bool) -> Frag {
+    let v = visual_of(d, n);
+    let w = if cut {
+        0
+    } else if (kind == FragKind::Open) != style_of(d, n).rtl {
+        px(v.margin.left).saturating_add(v.border_left.width).saturating_add(px(v.padding.left))
+    } else {
+        px(v.margin.right).saturating_add(v.border_right.width).saturating_add(px(v.padding.right))
+    };
+    let mut f = piece(kind, n, Vec::new(), w, face_of(d, n), v.font_size, v.color);
+    f.shift = shift;
+    f.cut = cut;
+    f
+}
+
+/// The pieces of `steps`, in element `node`, the content of box `owner`.
+fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, steps: &[Step]) -> Ifc {
     let d = st.d;
     let mut p = Pieces { frags: Vec::new(), shift: 0, space: true, controls: Vec::new() };
     let owner_wraps = wraps(style_of(d, node).white_space);
@@ -1041,39 +848,43 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from
                 pieces_of(d, adv, &mut p, node, alt);
             }
         }
-        return Ifc { owner, frags: p.frags, lines: Vec::new() };
+        return Ifc { owner, frags: p.frags, lines: Vec::new(), raised: Vec::new(), moved: Vec::new(), dots: None };
     }
     if let Some(m) = take_inside(st, owner) {
         p.frags.push(m);
     }
-    // Elements open, with the next child to visit and the end of their children.
-    let mut stack: Vec<(usize, usize, usize, bool, i64)> = Vec::new();
-    stack.push((node, from, to, false, 0));
-    let mut budget = d.dom.len().saturating_mul(2).saturating_add(8);
+    // What is left to visit, the next last, and the inline elements open, each with its
+    // baseline shift.
+    let mut todo: Vec<Step> = Vec::new();
+    let count = steps.len();
+    for q in 0..count {
+        if let Some(s) = steps.get(count.saturating_sub(q).saturating_sub(1)) {
+            todo.push(*s);
+        }
+    }
+    let mut open: Vec<(usize, i64)> = Vec::new();
+    let mut budget = d.dom.len().saturating_mul(4).saturating_add(count).saturating_add(8);
     while budget > 0 {
         budget -= 1;
-        let k = stack.len();
-        if k == 0 {
-            break;
-        }
-        let (n, i, end, close, shift) = stack[k - 1];
+        let Some(s) = todo.pop() else {
+            break
+        };
+        let c = s.node;
+        let shift = match open.last() {
+            Some(o) => o.1,
+            None => 0,
+        };
         p.shift = shift;
-        if i >= end {
-            stack.pop();
-            if close {
-                let v = visual_of(d, n);
-                let w = px(v.margin.right).saturating_add(v.border_right.width).saturating_add(px(v.padding.right));
-                let mut f = piece(FragKind::Close, n, Vec::new(), w, face_of(d, n), v.font_size, v.color);
-                f.shift = shift;
-                p.frags.push(f);
-            }
+        let n = d.dom.parent(c).unwrap_or(node);
+        if s.edge == Edge::Close || s.edge == Edge::Cut {
+            p.frags.push(edge_piece(d, FragKind::Close, c, shift, s.edge == Edge::Cut));
+            let _ = open.pop();
             continue;
         }
-        stack[k - 1].1 = i + 1;
-        let c = child(d, n, i);
-        let l = level(d, st.blocky.as_slice(), c);
+        let l = if s.edge == Edge::Child { level(d, st.split.as_slice(), c) } else { Level::Inline };
         match l {
             Level::Text => text_pieces(d, adv, &mut p, c),
+            Level::Split => crate::split::push_children(&mut todo, d.dom.children(c)),
             Level::Inline => {
                 if crate::wbr::is_wbr(d, c) {
                     // A place the line may break, after what comes before it; no box.
@@ -1083,13 +894,17 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from
                     }
                     continue;
                 }
-                let v = visual_of(d, c);
-                let w = px(v.margin.left).saturating_add(v.border_left.width).saturating_add(px(v.padding.left));
+                if style_of(d, c).display == Display::Contents {
+                    crate::split::push_children(&mut todo, d.dom.children(c));
+                    continue;
+                }
                 let inner = shift.saturating_add(baseline_shift(d, c, n)).max(-(1 << 30)).min(1 << 30);
-                let mut f = piece(FragKind::Open, c, Vec::new(), w, face_of(d, c), v.font_size, v.color);
-                f.shift = inner;
-                p.frags.push(f);
-                stack.push((c, 0, d.dom.children(c).len(), true, inner));
+                p.frags.push(edge_piece(d, FragKind::Open, c, inner, s.edge == Edge::Reopen));
+                open.push((c, inner));
+                if s.edge == Edge::Child {
+                    todo.push(Step { node: c, edge: Edge::Close });
+                    crate::split::push_children(&mut todo, d.dom.children(c));
+                }
             }
             Level::Break => {
                 let v = visual_of(d, c);
@@ -1108,10 +923,18 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from
                 let kind = if l == Level::Image || l == Level::BlockImage { Kind::Image } else { Kind::InlineBlock };
                 // An inline table's own box is the atom; its rows and cells are built as a
                 // block-level table's are.
-                let table_atom = l == Level::InlineTable;
+                // So are an anonymous table's, around the table parts here.
+                let part = l == Level::Part;
+                let table_atom = l == Level::InlineTable || part;
                 let b = if table_atom {
                     let at = st.boxes.len();
-                    table(st, owner, c);
+                    if part {
+                        let parts = crate::split::gather(st, &mut todo, c);
+                        crate::table_tree::table(st, owner, crate::NOBODY, parts.as_slice(), Some(n));
+                    } else {
+                        let kids = crate::split::flat_children(d, c);
+                        crate::table_tree::table(st, owner, c, kids.as_slice(), None);
+                    }
                     at
                 } else {
                     push_box(&mut st.boxes, kind, c, owner)
@@ -1123,30 +946,52 @@ fn flatten(st: &mut Builder, adv: &mut Advances, owner: usize, node: usize, from
                     st.boxes[b].grid = !table_atom && kind == Kind::InlineBlock && f.grid;
                 }
                 if l == Level::Atom || l == Level::Block || l == Level::Table {
-                    st.work.push(Work { b, node: c, from: 0, to: d.dom.children(c).len() });
+                    st.work.push(Work { b, node: c, from: 0, to: d.dom.children(c).len(), list: None });
                 }
                 if owner_wraps {
                     // A line may break before an atom, outside the inline elements it starts.
-                    let mut j = p.frags.len();
-                    while j > 0 && j <= p.frags.len() && p.frags[j - 1].kind == FragKind::Open {
-                        j -= 1;
-                    }
+                    let j = before_opens(p.frags.as_slice());
                     if j > 0 && j <= p.frags.len() {
                         p.frags[j - 1].wrap = true;
                     }
                 }
-                let v = visual_of(d, c);
-                let mut f = piece(FragKind::Atom, b, Vec::new(), 0, face_of(d, c), v.font_size, v.color);
+                let styled = if part { n } else { c };
+                let v = visual_of(d, styled);
+                let mut f = piece(FragKind::Atom, b, Vec::new(), 0, face_of(d, styled), v.font_size, v.color);
                 // A line may break after it only where the inline element it is in wraps: not
                 // inside a `white-space: nowrap` span, whatever the block's own value.
                 f.wrap = wraps(style_of(d, n).white_space);
-                f.shift = shift.saturating_add(baseline_shift(d, c, n)).max(-(1 << 30)).min(1 << 30);
+                let own = if part { 0 } else { baseline_shift(d, c, n) };
+                f.shift = shift.saturating_add(own).max(-(1 << 30)).min(1 << 30);
                 p.frags.push(f);
                 p.space = false;
             }
         }
     }
-    Ifc { owner, frags: p.frags, lines: Vec::new() }
+    Ifc { owner, frags: p.frags, lines: Vec::new(), raised: Vec::new(), moved: Vec::new(), dots: None }
+}
+
+/// Where the inline elements still open at the end of `frags` with nothing before what comes next
+/// but empty elements start: a line may break there, not inside them.
+fn before_opens(frags: &[Frag]) -> usize {
+    let n = frags.len();
+    let mut at = n;
+    let mut closed: usize = 0;
+    for q in 0..n {
+        let i = n.saturating_sub(q).saturating_sub(1);
+        match frags.get(i).map(|f| f.kind) {
+            Some(FragKind::Close) => closed = closed.saturating_add(1),
+            Some(FragKind::Open) => {
+                if closed == 0 {
+                    at = i;
+                } else {
+                    closed -= 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    at
 }
 
 pub fn transformed(t: Transform, word: &[u8]) -> Vec<u8> {
@@ -1340,6 +1185,8 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
     let lines = keep || s.white_space == WhiteSpace::PreLine;
     let wrap = wraps(s.white_space);
     let space_fine = width_fine(d.fonts, face, size, b" ");
+    // Without kerning each letter is a piece of its own.
+    let kerned = crate::features::kerned(&v.typeset);
     // A space with `letter-spacing` and `word-spacing` added.
     let gap = space_fine.saturating_add(crate::spacing::extra(b" ", v.letter, v.word).saturating_add(v.word.max(-(1 << 26)).min(1 << 26)).saturating_mul(FINE));
     // The text's width so far, in `width_fine`'s units, and rounded up to 1/64 pixels: each
@@ -1383,7 +1230,8 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
                     let part = &word[from..to];
                     crate::bidi::track(&mut p.controls, part);
                     let w = crate::arabic::shape(transformed(s.transform, part).as_slice(), crate::bidi::force_of(d, t, p.controls.as_slice()));
-                    if v.letter == 0 && v.word == 0 && !v.small_caps {
+                    let w = if v.small_caps { w } else { crate::features::set(d.fonts, adv, face, &v.typeset, v.letter != 0, w) };
+                    if v.letter == 0 && v.word == 0 && !v.small_caps && kerned {
                         let wd = advance(&mut fine, &mut snapped, width_fine(d.fonts, face, size, w.as_slice()));
                         let mut f = piece(FragKind::Word, t, w, wd, face, size, v.color);
                         f.wrap = to < word.len() && soft.get(k).copied().unwrap_or(false);
@@ -1394,7 +1242,17 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
                     } else {
                         // Spaced or in small capitals: in chunks, each measured and drawn apart.
                         let small = crate::spacing::small_size(v.fine);
-                        let parts = crate::spacing::chunks(w.as_slice(), v.small_caps, size, small, v.letter != 0);
+                        let parts = if v.small_caps {
+                            crate::spacing::chunks(w.as_slice(), true, size, small, v.letter != 0 || !kerned)
+                        } else if v.letter != 0 || !kerned {
+                            let mut each: Vec<(Vec<u8>, i64)> = Vec::new();
+                            for u in crate::features::units(w.as_slice()) {
+                                each.push((u, size));
+                            }
+                            each
+                        } else {
+                            [(w, size)].to_vec()
+                        };
                         let count = parts.len();
                         for j in 0..count {
                             let Some((c, z)) = parts.get(j) else {
@@ -1405,7 +1263,7 @@ fn pieces_of(d: &Doc, adv: &mut Advances, p: &mut Pieces, t: usize, text: &[u8])
                             let wd = advance(&mut fine, &mut snapped, width_fine(d.fonts, face, z, c.as_slice()).saturating_add(more));
                             let mut f = piece(FragKind::Word, t, c, wd, face, z, v.color);
                             f.wrap = j.saturating_add(1) == count && to < word.len() && soft.get(k).copied().unwrap_or(false);
-                            if j > 0 || k > 0 || !p.space {
+                            if kerned && (j > 0 || k > 0 || !p.space) {
                                 kern_join(d, p, &f);
                             }
                             push_piece(p, f);

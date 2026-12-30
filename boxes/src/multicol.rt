@@ -1,17 +1,21 @@
-//! Multi-column layout (CSS Multi-column 1): a block container with `column-count` or
-//! `column-width` lays its children out in columns of one width, side by side, balanced to the
-//! least height that holds them. A child isn't broken across columns: each goes whole into one
-//! (a line box or a list item, as Chromium breaks the content, stays whole, but a paragraph
-//! of many lines does too, where Chromium carries its lines on into the next column).
+//! Multi-column layout (CSS Multi-column 1, with the breaks of CSS Fragmentation 3): a block
+//! container with `column-count` or `column-width` lays its content out in columns of one width,
+//! side by side. The content is stacked in one column first; then that is cut into pieces that
+//! stay whole (`gather`: lines, images, boxes that aren't broken) or can be cut anywhere (the
+//! room in a box taller than its content), the pieces are put in columns of the least height
+//! that holds them (`balanced`), and the boxes and lines are moved there (`settle`). A box broken
+//! across columns covers its fragments, which are kept (`Box::pieces`) to be drawn one by one.
 
 use crate::block::{add, clamp, get, or_zero, resolve, sub};
-use crate::{Box, Doc, Kind, visual_of};
-use visual::Float;
+use crate::paint::Item;
+use crate::{Box, Doc, FragKind, Ifc, Kind, visual_of};
+use visual::fragment::{AVOID, COLUMN};
+use visual::{Float, Len};
 
 /// The number of columns, their width and the gap between them, in a multi-column container
 /// whose content box is `avail` wide (§3.4, the pseudo-algorithm); none if `i` isn't one.
 pub fn columns(d: &Doc, b: &Box) -> Option<(i64, i64, i64)> {
-    if (b.kind != Kind::Block && b.kind != Kind::InlineBlock) || b.flex || b.grid || b.ifc.is_some() {
+    if (b.kind != Kind::Block && b.kind != Kind::InlineBlock) || b.flex || b.grid {
         return None;
     }
     let v = visual_of(d, b.node);
@@ -34,222 +38,738 @@ pub fn columns(d: &Doc, b: &Box) -> Option<(i64, i64, i64)> {
     Some((n, w, gap))
 }
 
-/// Whether box `c` is a plain block that holds blocks: its children go into the columns, and it
-/// is broken across them where they are.
-fn wraps(d: &Doc, boxes: &[Box], c: usize) -> bool {
-    match get(boxes, c) {
-        Some(x) => {
-            (x.kind == Kind::Block || x.kind == Kind::Anonymous)
-                && x.ifc.is_none()
-                && !x.flex
-                && !x.grid
-                && x.children.len() > 0
-                && columns(d, x).is_none()
-                && !crate::block::holds(d, boxes, c)
+/// The intrinsic widths of box `i`, whose content's are `inner`: a multi-column container's are
+/// its columns' (as Blink has them; the draft of CSS Sizing leaves them open).
+pub fn intrinsic(d: &Doc, boxes: &[Box], i: usize, inner: (i64, i64)) -> (i64, i64) {
+    let Some(b) = get(boxes, i) else {
+        return inner
+    };
+    if columns(d, b).is_none() {
+        return inner;
+    }
+    let v = visual_of(d, b.node);
+    let gap = if v.flow.gap_normal { v.font_size.max(0) } else { or_zero(d, v.flow.column_gap, 0).max(0) };
+    let n = v.flow.column_count.max(1).min(1000);
+    let (min, max) = inner;
+    let all = |w: i64| add(clamp(w.max(0).saturating_mul(n)), clamp(gap.saturating_mul(n.saturating_sub(1))));
+    match resolve(d, v.flow.column_width, 0) {
+        Some(w) if v.flow.column_width != Len::Auto => {
+            if v.flow.column_count == 0 { (min.min(w), w.max(min.min(w))) } else { (min.min(w), all(max.max(w))) }
         }
-        None => false,
+        _ => (all(min), all(max)),
     }
 }
 
-/// The boxes that go into the columns of container `i`, in document order, each with its place
-/// down from the container's border box; and the boxes broken across them that hold them.
-fn gather(d: &Doc, boxes: &[Box], i: usize) -> (Vec<(usize, i64)>, Vec<usize>) {
-    let mut units: Vec<(usize, i64)> = Vec::new();
-    let mut wrappers: Vec<usize> = Vec::new();
-    let mut stack: Vec<(usize, i64)> = Vec::new();
-    if let Some(b) = get(boxes, i) {
-        let mut k = b.children.len();
-        for _ in 0..b.children.len() {
-            if k == 0 {
-                break;
+/// Whether box `c`, in a multi-column container, spans its columns (`column-span: all`).
+pub fn spans(d: &Doc, c: &Box) -> bool {
+    c.kind != Kind::Anonymous && c.kind != Kind::Root && !c.out && c.float == Float::None && !c.atom
+        && visual_of(d, c.node).fragment.span
+}
+
+/// A piece of the content, by its place in the single column.
+#[derive(Clone, Copy, Drop)]
+struct Piece {
+    top: i64,
+    bottom: i64,
+    /// Where a column that starts with it starts: the top of the outermost box it is the first
+    /// piece of (its margin is cut).
+    start: i64,
+    /// Whether it stays whole; with `loose`, only in a column that has room for it.
+    solid: bool,
+    loose: bool,
+    /// A break before it: 0 may be, `AVOID` or `COLUMN`.
+    rule: u8,
+    /// For a line, how many of its block's are before it and from it on, and its block's
+    /// `orphans` and `widows`.
+    before: i64,
+    after: i64,
+    orphans: i64,
+    widows: i64,
+}
+
+/// A box in the columns: where its border box is in the single column, its pieces, and which of
+/// them are its own lines, from the first.
+#[derive(Clone, Copy, Drop)]
+struct Part {
+    c: usize,
+    x: i64,
+    y: i64,
+    from: usize,
+    to: usize,
+    lines: Option<usize>,
+    /// Where it is in the end.
+    at: (i64, i64),
+    parent: usize,
+}
+
+/// Where a piece goes: its column, and what is at the top of that column; and where it ends.
+#[derive(Clone, Copy, Drop)]
+struct Spot {
+    col: i64,
+    top: i64,
+    end_col: i64,
+    end_top: i64,
+}
+
+/// What is left to visit: a box whose parent's `Part` and border box are given, or the end of one.
+#[derive(Clone, Copy, Drop)]
+struct Visit {
+    c: usize,
+    parent: usize,
+    x: i64,
+    y: i64,
+    end: bool,
+}
+
+/// The pieces of a stretch of content as they are found, with the breaks before the next one.
+#[derive(Drop)]
+struct Found {
+    pieces: Vec<Piece>,
+    parts: Vec<Part>,
+    start: Option<i64>,
+    rule: u8,
+}
+
+fn emit(f: &mut Found, top: i64, bottom: i64, solid: bool, loose: bool) {
+    let start = f.start.unwrap_or(top);
+    f.pieces.push(Piece { top, bottom, start, solid, loose, rule: f.rule, before: 0, after: 0, orphans: 1, widows: 1 });
+    f.start = None;
+    f.rule = 0;
+}
+
+/// Whether the boxes in `c` in flow are one below the other: a flex or grid container's items
+/// may be side by side, and it stays whole then.
+fn stacked(boxes: &[Box], c: &Box) -> bool {
+    let mut below = i64::MIN;
+    for &k in c.children.as_slice() {
+        if let Some(b) = get(boxes, k) {
+            if b.out || b.kind == Kind::Row {
+                continue;
             }
-            k -= 1;
-            if let Some(&c) = b.children.get(k) {
-                stack.push((c, 0));
+            if b.y < below {
+                return false;
             }
+            below = add(b.y, b.h);
         }
     }
-    for _ in 0..boxes.len() {
-        let Some((c, above)) = stack.pop() else {
+    true
+}
+
+/// Whether box `c` stays whole: a replaced one, a row, a float, a scroll container, one with
+/// `break-inside: avoid`, a multi-column container, or a flex or grid container with items side
+/// by side.
+fn whole(d: &Doc, boxes: &[Box], c: &Box) -> bool {
+    if (c.flex || c.grid) && !stacked(boxes, c) {
+        return true;
+    }
+    if c.kind == Kind::Anonymous {
+        return false;
+    }
+    if (c.kind != Kind::Block && c.kind != Kind::Table) || c.float != Float::None || c.slot {
+        return true;
+    }
+    let v = visual_of(d, c.node);
+    v.flow.scrolls || v.flow.multicol || v.fragment.whole
+}
+
+/// The pieces of `kids`, boxes in container `i` (or of its own lines).
+fn gather(d: &Doc, boxes: &[Box], ifcs: &[Ifc], i: usize, kids: &[usize]) -> Found {
+    let mut f = Found { pieces: Vec::new(), parts: Vec::new(), start: None, rule: 0 };
+    let mut todo: Vec<Visit> = Vec::new();
+    f.parts.push(Part { c: i, x: 0, y: 0, from: 0, to: 0, lines: None, at: (0, 0), parent: 0 });
+    let Some(own) = get(boxes, i) else {
+        return f
+    };
+    if own.ifc.is_some() {
+        lines_of(d, own, ifcs, 0, &mut f);
+        return f;
+    }
+    for q in 0..kids.len() {
+        if let Some(&c) = kids.get(kids.len().saturating_sub(q).saturating_sub(1)) {
+            todo.push(Visit { c, parent: 0, x: 0, y: 0, end: false });
+        }
+    }
+    // Each box is visited as it starts and as it ends.
+    for _ in 0..boxes.len().saturating_mul(2) {
+        let Some(t) = todo.pop() else {
             break
         };
-        let Some(x) = get(boxes, c) else {
+        let Some(b) = get(boxes, t.c) else {
             continue
         };
-        if x.out || x.float != Float::None {
+        let own = if b.kind == Kind::Anonymous { visual::fragment::initial() } else { visual_of(d, b.node).fragment };
+        if t.end {
+            // The room below its content can be cut; its border and padding there can't.
+            let edge = add(b.border[2], b.padding[2]);
+            let bottom = add(t.y, b.h);
+            let from = f.parts.get(t.parent).map(|p| p.from).unwrap_or(0);
+            let mut reached = add(t.y, b.content_top());
+            for k in from..f.pieces.len() {
+                if let Some(p) = f.pieces.get(k) {
+                    reached = reached.max(p.bottom);
+                }
+            }
+            let inner = sub(bottom, edge);
+            if inner > reached || f.pieces.len() == from {
+                emit(&mut f, reached.min(inner), inner, inner <= reached, false);
+            }
+            if edge > 0 {
+                // Nor may a column end before them.
+                f.rule = f.rule.max(AVOID);
+                emit(&mut f, inner, bottom, true, false);
+            }
+            let to = f.pieces.len();
+            if let Some(p) = f.parts.get_mut(t.parent) {
+                p.to = to;
+            }
+            f.rule = f.rule.max(own.after);
             continue;
         }
-        let top = add(above, x.y);
-        if wraps(d, boxes, c) {
-            wrappers.push(c);
-            let mut k = x.children.len();
-            for _ in 0..x.children.len() {
-                if k == 0 {
-                    break;
-                }
-                k -= 1;
-                if let Some(&g) = x.children.get(k) {
-                    stack.push((g, top));
-                }
+        let (x, y) = (add(t.x, b.x), add(t.y, b.y));
+        let me = f.parts.len();
+        let from = f.pieces.len();
+        f.parts.push(Part { c: t.c, x, y, from, to: from.saturating_add(1), lines: None, at: (0, 0), parent: t.parent });
+        if b.out {
+            continue;
+        }
+        f.rule = f.rule.max(own.before);
+        if f.start.is_none() {
+            f.start = Some(y);
+        }
+        if whole(d, boxes, b) {
+            let (up, down) = if b.float != Float::None { (b.margin[0], b.margin[2]) } else { (0, 0) };
+            emit(&mut f, sub(y, up), add(add(y, b.h), down), true, own.whole);
+            f.rule = f.rule.max(own.after);
+            continue;
+        }
+        todo.push(Visit { c: t.c, parent: me, x, y, end: true });
+        if b.ifc.is_some() {
+            lines_of(d, b, ifcs, me, &mut f);
+            continue;
+        }
+        for q in 0..b.children.len() {
+            if let Some(&g) = b.children.get(b.children.len().saturating_sub(q).saturating_sub(1)) {
+                todo.push(Visit { c: g, parent: me, x, y, end: false });
             }
-        } else {
-            units.push((c, top));
         }
     }
-    (units, wrappers)
+    f
 }
 
-/// How many columns the boxes `units` take, each column no taller than `h`, starting each at
-/// the top `ct` of the content box.
-fn needed(boxes: &[Box], units: &[(usize, i64)], ct: i64, h: i64) -> i64 {
-    let mut cols: i64 = 1;
-    let mut shift: i64 = 0;
-    let mut first = true;
-    for &(c, top) in units {
-        if let Some(x) = get(boxes, c) {
-            let end = add(top, x.h);
-            if first {
-                shift = 0;
-                first = false;
-            } else if sub(sub(end, shift), ct) > h {
-                cols = cols.saturating_add(1);
-                shift = sub(top, ct);
-            }
+/// The lines of box `b`, part `me`.
+fn lines_of(d: &Doc, b: &Box, ifcs: &[Ifc], me: usize, f: &mut Found) {
+    let Some(ifc) = b.ifc.and_then(|k| ifcs.get(k)) else {
+        return
+    };
+    let own = visual_of(d, b.node).fragment;
+    let y = f.parts.get(me).map(|p| p.y).unwrap_or(0);
+    let first = f.pieces.len();
+    let n = ifc.lines.len();
+    for k in 0..n {
+        let Some(l) = ifc.lines.get(k) else {
+            break
+        };
+        let top = add(y, l.top);
+        emit(f, top, add(top, l.height), true, false);
+        if let Some(p) = f.pieces.last_mut() {
+            p.before = k.min(1 << 20) as i64;
+            p.after = n.saturating_sub(k).min(1 << 20) as i64;
+            p.orphans = own.orphans;
+            p.widows = own.widows;
         }
     }
-    cols
+    let to = f.pieces.len();
+    if let Some(p) = f.parts.get_mut(me) {
+        p.lines = if n > 0 { Some(first) } else { None };
+        p.to = to;
+    }
+}
+
+/// Whether a column that starts at piece `first` may end before piece `k`.
+fn may_break(pieces: &[Piece], first: usize, k: usize) -> bool {
+    let Some(p) = pieces.get(k) else {
+        return false
+    };
+    if p.rule == AVOID {
+        return false;
+    }
+    let here = p.before.min(k.saturating_sub(first).min(1 << 20) as i64);
+    p.before == 0 || (here >= p.orphans && p.after >= p.widows)
+}
+
+/// The pieces' places in columns `h` high, the first's top at `top`; how much taller the columns
+/// would have to be, at least, for a break to move; and whether a break is where it should be
+/// avoided (a line too few after one, `widows`, doesn't count).
+fn fill(pieces: &[Piece], top: i64, h: i64) -> (Vec<Spot>, Option<i64>, bool) {
+    let h = h.max(1);
+    let mut out: Vec<Spot> = Vec::new();
+    let mut short: Option<i64> = None;
+    let mut forced = false;
+    let mut col: i64 = 0;
+    let mut top = top;
+    let mut first: usize = 0;
+    let mut i: usize = 0;
+    // A break goes back over pieces of the column it ends, which each column has once.
+    for _ in 0..pieces.len().saturating_mul(4).saturating_add(4) {
+        let Some(p) = pieces.get(i) else {
+            break
+        };
+        if p.rule == COLUMN && i > first {
+            col = col.saturating_add(1);
+            top = p.start;
+            first = i;
+        }
+        let over = sub(sub(p.bottom, top), h);
+        let mut spot = Spot { col, top, end_col: col, end_top: top };
+        let solid = p.solid && !(p.loose && sub(p.bottom, p.top) > h);
+        // (One too tall for any column still goes to the next one's top before it is cut.)
+        if over > 0 && (p.solid || sub(p.top, top) >= h) && i > first {
+            // It doesn't fit: the last place before it where the column may end.
+            let mut at = i;
+            let mut found = false;
+            for q in 0..i.saturating_sub(first) {
+                let k = i.saturating_sub(q);
+                if may_break(pieces, first, k) {
+                    at = k;
+                    found = true;
+                    break;
+                }
+            }
+            let here = p.before.min(i.saturating_sub(first).min(1 << 20) as i64);
+            forced = forced || (!found && (p.rule == AVOID || (p.before > 0 && here < p.orphans)));
+            short = Some(short.unwrap_or(i64::MAX).min(over));
+            let start = match pieces.get(at) {
+                Some(s) => s.start,
+                None => p.start,
+            };
+            out.truncate(at);
+            col = col.saturating_add(1);
+            top = start;
+            first = at;
+            i = at;
+            continue;
+        }
+        if over > 0 && !solid {
+            // Cut where each column ends.
+            let more = (over.saturating_sub(1) / h).saturating_add(1);
+            short = Some(short.unwrap_or(i64::MAX).min(over));
+            col = col.saturating_add(more);
+            top = add(top, clamp(more.saturating_mul(h)));
+            first = i;
+            spot.end_col = col;
+            spot.end_top = top;
+        }
+        out.push(spot);
+        i = i.saturating_add(1);
+    }
+    (out, short, forced)
+}
+
+/// The least height that holds the pieces, `content` high from `top` on, in `n` columns: the
+/// content shared out, or its tallest piece, grown by the least that moves a break until they
+/// fit, as Blink finds it.
+fn balanced(pieces: &[Piece], top: i64, content: i64, n: i64) -> i64 {
+    let mut tallest: i64 = 0;
+    // The stretches between forced breaks, and the columns each is shared among.
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    let mut from = top;
+    for k in 0..pieces.len() {
+        let Some(p) = pieces.get(k) else {
+            break
+        };
+        if p.solid {
+            tallest = tallest.max(sub(p.bottom, p.top));
+        }
+        if p.rule == COLUMN && k > 0 {
+            runs.push((sub(p.start, from).max(0), 1));
+            from = p.start;
+        }
+    }
+    runs.push((sub(add(top, content), from).max(0), 1));
+    let share = |r: &(i64, i64)| -> i64 {
+        let c = r.1.max(1);
+        r.0 / c + if r.0 % c > 0 { 1 } else { 0 }
+    };
+    for _ in runs.len()..n.max(0).min(1000) as usize {
+        let mut most: usize = 0;
+        for k in 0..runs.len() {
+            if let (Some(a), Some(b)) = (runs.get(k), runs.get(most)) {
+                if share(a) > share(b) {
+                    most = k;
+                }
+            }
+        }
+        if let Some(r) = runs.get_mut(most) {
+            r.1 = r.1.saturating_add(1);
+        }
+    }
+    let mut h = tallest.max(1);
+    for r in runs.as_slice() {
+        h = h.max(share(r));
+    }
+    for _ in 0..pieces.len().saturating_add(8).min(1000) {
+        let (spots, short, forced) = fill(pieces, top, h);
+        let used = spots.last().map(|s| s.end_col.saturating_add(1)).unwrap_or(1);
+        if used <= n && !(forced && h < content) {
+            break;
+        }
+        match short {
+            Some(s) => h = add(h, s.max(1)),
+            None => break,
+        }
+    }
+    h
+}
+
+/// How the columns are: how many, how wide, how far apart, and the height they are kept to, if
+/// any, which they are filled to in turn or balanced within.
+#[derive(Clone, Copy, Drop)]
+struct Cols {
+    n: i64,
+    w: i64,
+    gap: i64,
+    most: Option<i64>,
+    fill: bool,
+    /// How wide the content box is, and whether its columns go from right to left.
+    avail: i64,
+    rtl: bool,
 }
 
 /// Lays the children of multi-column container `i`, already stacked in one column whose
-/// content is `content` high, out in its columns; returns the content height (the tallest
-/// column's).
-pub fn balance(d: &Doc, boxes: &mut Vec<Box>, i: usize, content: i64) -> i64 {
+/// content is `content` high, out in its columns; returns the content height.
+pub fn balance(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, content: i64) -> i64 {
     let Some(b) = get(boxes.as_slice(), i) else {
         return content
     };
     let Some((n, w, gap)) = columns(d, b) else {
         return content
     };
+    let v = visual_of(d, b.node);
+    let mut most = b.fixed_height;
+    if let Len::Px(m) = v.max_height {
+        let m = if v.border_box { sub(m, b.vertical_extra()).max(0) } else { m };
+        most = Some(most.unwrap_or(m).min(m));
+    }
+    let rtl = crate::style_of(d, b.node).rtl;
+    let cols = Cols { n, w, gap, most, fill: v.fragment.fill, avail: b.content_width(), rtl };
     let ct = b.content_top();
-    let (units, wrappers) = gather(d, boxes.as_slice(), i);
-    if n <= 1 || units.len() == 0 {
-        return content;
-    }
-    // The least height: the tallest box's; the most: all of them in one column.
-    let mut lo: i64 = 0;
-    for &(c, _) in units.as_slice() {
-        if let Some(x) = get(boxes.as_slice(), c) {
-            lo = lo.max(x.h);
-        }
-    }
-    let mut hi = content.max(lo);
-    // The least height that needs no more than `n` columns, found by halving.
-    for _ in 0..48 {
-        if lo >= hi {
-            break;
-        }
-        let mid = add(lo, sub(hi, lo) / 2);
-        if needed(boxes.as_slice(), units.as_slice(), ct, mid) <= n {
-            hi = mid;
-        } else {
-            lo = add(mid, 1);
-        }
-    }
-    let h = hi;
-    // Into the columns: each column's first box at the top, the rest below it as they were.
-    let mut col: i64 = 0;
-    let mut shift: i64 = 0;
-    let mut first = true;
-    let mut tallest: i64 = 0;
-    let mut moved: Vec<usize> = Vec::new();
-    for &(c, top) in units.as_slice() {
-        let end = match get(boxes.as_slice(), c) {
-            Some(x) => add(top, x.h),
-            None => continue,
+    let kids = b.children.clone();
+    restore(boxes, ifcs, i);
+    // The children between those that span the columns are columns of their own, one row of them
+    // below the other.
+    let mut row: Vec<usize> = Vec::new();
+    let mut y = ct;
+    // Where the row starts in the single column, and the margin above the next spanning child.
+    let mut from = ct;
+    let mut above: i64 = 0;
+    let mut spanned = false;
+    for k in 0..kids.len().saturating_add(1) {
+        let c = kids.get(k).copied();
+        let span = match c.and_then(|c| get(boxes.as_slice(), c)) {
+            Some(x) => spans(d, x),
+            None => false,
         };
-        if first {
-            // The first column's content stays where it flows (a negative margin may lift it
-            // above the top); each other column's starts at the top.
-            shift = 0;
-            first = false;
-        } else if sub(sub(end, shift), ct) > h && col < n.saturating_sub(1) {
-            col = col.saturating_add(1);
-            shift = sub(top, ct);
+        if c.is_some() && !span {
+            if let Some(c) = c {
+                row.push(c);
+            }
+            continue;
         }
-        tallest = tallest.max(sub(sub(end, shift), ct));
-        if col > 0 || shift != 0 {
-            moved.push(c);
+        if row.len() > 0 || (!spanned && c.is_none()) {
+            let end = if spanned || c.is_some() { row_bottom(boxes.as_slice(), row.as_slice(), from) } else { add(ct, content) };
+            let top = if spanned { row_top(boxes.as_slice(), row.as_slice(), from) } else { from };
+            y = add(y, above);
+            above = 0;
+            y = settle(d, boxes, ifcs, i, row.as_slice(), &cols, (top, sub(end, top).max(0)), y);
+            row = Vec::new();
         }
-        if let Some(x) = boxes.get_mut(c) {
-            x.x = clamp(x.x.saturating_add(col.saturating_mul(add(w, gap))));
-            x.y = sub(x.y, shift);
+        if let Some(c) = c {
+            if let Some(x) = boxes.get_mut(c) {
+                from = add(x.y, x.h);
+                y = add(y, above.max(x.margin[0]));
+                x.y = y;
+                y = add(y, x.h);
+                above = x.margin[2];
+                spanned = true;
+            }
         }
     }
-    // A box broken across columns covers its pieces, from the first's top left to the last's
-    // bottom right (as `getBoundingClientRect` gives it); its children keep their places.
-    let mut k = wrappers.len();
-    for _ in 0..wrappers.len() {
-        if k == 0 {
-            break;
-        }
-        k -= 1;
-        let Some(&p) = wrappers.get(k) else {
-            continue
-        };
-        cover(boxes, p, &mut moved);
-    }
-    tallest.max(0)
+    let end = add(y, above);
+    if spanned { sub(end, ct).max(0) } else { sub(y, ct).max(0) }
 }
 
-/// Box `p`, a wrapper broken across columns, made to cover its children in flow, if any of them
-/// moved (`moved`, to which it is added then).
-fn cover(boxes: &mut Vec<Box>, p: usize, moved: &mut Vec<usize>) {
-    let Some(b) = get(boxes.as_slice(), p) else {
+/// Puts box `c` back where it was before it went into a column, if it did.
+pub fn home(b: &mut Box) {
+    if let Some([x, y, w, h]) = b.home {
+        b.x = x;
+        b.y = y;
+        b.w = w;
+        b.h = h;
+        b.home = None;
+        b.pieces = Vec::new();
+    }
+}
+
+/// Puts what is in the columns of container `i` back in a single one, where it wasn't laid out
+/// again since, before it is laid out again itself.
+pub fn restore(boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize) {
+    let Some(b) = boxes.get_mut(i) else {
         return
     };
-    let kids = b.children.clone();
-    let mut any = false;
-    let mut left = i64::MAX;
-    let mut right = i64::MIN;
-    let mut top = i64::MAX;
-    let mut bottom = i64::MIN;
-    for &c in kids.as_slice() {
-        if let Some(x) = get(boxes.as_slice(), c) {
-            if x.out || x.float != Float::None {
-                continue;
-            }
-            if moved.contains(&c) {
-                any = true;
-            }
-            left = left.min(x.x);
-            right = right.max(add(x.x, x.w));
-            top = top.min(x.y);
-            bottom = bottom.max(add(x.y, x.h));
-        }
-    }
-    if !any || left > right || top > bottom {
+    if b.columned.len() == 0 {
         return;
     }
-    let (cl, ctop) = (b.content_left(), b.content_top());
-    let rest_w = sub(sub(b.w, cl), b.content_width()).max(0);
-    let rest_h = sub(b.vertical_extra(), ctop).max(0);
-    // In the box's own place: its content starts at (`cl`, `ctop`).
-    let new_left = sub(left, cl).min(0);
-    let new_top = sub(top, ctop).min(0);
-    let new_right = add(right, rest_w).max(b.w);
-    let new_bottom = add(bottom, rest_h);
-    let (dx, dy) = (new_left, new_top);
-    if let Some(x) = boxes.get_mut(p) {
-        x.x = add(x.x, dx);
-        x.y = add(x.y, dy);
-        x.w = sub(new_right, new_left).max(0);
-        x.h = sub(new_bottom, new_top).max(0);
-    }
-    for &c in kids.as_slice() {
-        if let Some(x) = boxes.get_mut(c) {
-            x.x = sub(x.x, dx);
-            x.y = sub(x.y, dy);
+    b.rules = Vec::new();
+    let parts = b.columned.clone();
+    b.columned = Vec::new();
+    for &c in parts.as_slice() {
+        let Some(b) = boxes.get_mut(c) else {
+            continue
+        };
+        if c != i {
+            home(b);
+        }
+        let Some(ifc) = b.ifc.and_then(|n| ifcs.get_mut(n)) else {
+            continue
+        };
+        let moved = ifc.moved.clone();
+        ifc.moved = Vec::new();
+        for j in 0..moved.len().min(ifc.lines.len()) {
+            let (Some(&(dx, dy)), Some(l)) = (moved.get(j), ifc.lines.get_mut(j)) else {
+                break
+            };
+            l.top = sub(l.top, dy);
+            l.baseline = sub(l.baseline, dy);
+            for g in l.start..l.end {
+                let Some(w) = ifc.frags.get_mut(g) else {
+                    break
+                };
+                w.x = sub(w.x, dx);
+                w.baseline = sub(w.baseline, dy);
+                if w.kind == FragKind::Atom || w.kind == FragKind::Float {
+                    if let Some(b) = boxes.get_mut(w.node) {
+                        b.x = sub(b.x, dx);
+                        b.y = sub(b.y, dy);
+                    }
+                }
+            }
         }
     }
-    moved.push(p);
+}
+
+/// How far line `j` of `ifc` is from where it would be in its block's first fragment.
+pub fn unmoved(boxes: &[Box], ifc: &Ifc, j: usize) -> (i64, i64) {
+    let (Some(&(dx, _)), Some(b)) = (ifc.moved.get(j), get(boxes, ifc.owner)) else {
+        return (0, 0)
+    };
+    let Some(first) = b.pieces.first() else {
+        return (0, 0)
+    };
+    for p in b.pieces.as_slice() {
+        if p[0] == dx {
+            return (sub(first[0], p[0]), sub(first[1], p[1]));
+        }
+    }
+    (0, 0)
+}
+
+/// Where the content of the boxes `row` starts in the single column, with the first's margin.
+fn row_top(boxes: &[Box], row: &[usize], from: i64) -> i64 {
+    for &c in row {
+        if let Some(b) = get(boxes, c) {
+            if !b.out && b.float == Float::None {
+                return sub(b.y, add(b.top.0, b.top.1));
+            }
+        }
+    }
+    from
+}
+
+/// Where it ends, with the last's margin.
+fn row_bottom(boxes: &[Box], row: &[usize], from: i64) -> i64 {
+    let mut end = from;
+    for &c in row {
+        if let Some(b) = get(boxes, c) {
+            if !b.out {
+                end = end.max(add(add(b.y, b.h), add(b.bottom.0, b.bottom.1)));
+            }
+        }
+    }
+    end
+}
+
+/// Lays the children `row` of container `i` (or its own lines), which take `room` (top and
+/// height) of the single column, out in columns that start at `y`; returns the columns' bottom.
+fn settle(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, row: &[usize], cols: &Cols, room: (i64, i64), y: i64) -> i64 {
+    let mut f = gather(d, boxes.as_slice(), ifcs.as_slice(), i, row);
+    let pieces = f.pieces.clone();
+    if pieces.len() == 0 {
+        return add(y, room.1);
+    }
+    let h = if cols.fill {
+        // With no height to keep to, one column holds it all.
+        cols.most.unwrap_or(room.1)
+    } else {
+        let h = balanced(pieces.as_slice(), room.0, room.1, cols.n);
+        match cols.most {
+            Some(m) => h.min(m),
+            None => h,
+        }
+    };
+    let (spots, _, _) = fill(pieces.as_slice(), room.0, h);
+    let step = add(cols.w, cols.gap);
+    let spot = |k: usize| -> Spot {
+        let last = spots.len().saturating_sub(1);
+        spots.get(k.min(last)).copied().unwrap_or(Spot { col: 0, top: room.0, end_col: 0, end_top: room.0 })
+    };
+    let used = spot(usize::MAX).end_col.saturating_add(1);
+    let along = |col: i64| -> i64 {
+        let x = clamp(col.max(0).min(1 << 20).saturating_mul(step));
+        if cols.rtl { sub(sub(cols.avail, cols.w), x) } else { x }
+    };
+    for k in 0..f.parts.len() {
+        let Some(&p) = f.parts.get(k) else {
+            break
+        };
+        let a = spot(p.from);
+        let z = spot(p.to.saturating_sub(1).max(p.from));
+        let holder = f.parts.get(p.parent).map(|q| q.at).unwrap_or((0, 0));
+        let mut at = (add(p.x, along(a.col)), add(sub(p.y, a.top), y));
+        let broken = k > 0 && z.end_col > a.col;
+        if k > 0 {
+            if let Some(b) = boxes.get_mut(p.c) {
+                b.home = Some([b.x, b.y, b.w, b.h]);
+            }
+        }
+        if broken {
+            // The first piece reaches the bottom of its column, the others start at the top.
+            let first = at.1;
+            at.1 = at.1.min(y);
+            let left = along(a.col).min(along(z.end_col));
+            at.0 = add(p.x, left);
+            let bottom = add(y, h);
+            if let Some(b) = boxes.get_mut(p.c) {
+                let end = add(sub(add(p.y, b.h), z.end_top), y);
+                let mut parts: Vec<[i64; 4]> = Vec::new();
+                for col in a.col..z.end_col.min(a.col.saturating_add(1000)).saturating_add(1) {
+                    let t = if col == a.col { first } else { y };
+                    let e = if col == z.end_col { end } else { bottom };
+                    parts.push([sub(along(col), left), sub(t, at.1), b.w, sub(e, t).max(0)]);
+                }
+                b.pieces = parts;
+                b.w = add(b.w, sub(along(a.col).max(along(z.end_col)), left));
+                b.h = sub(bottom.max(end), at.1).max(0);
+            }
+        }
+        if k > 0 {
+            if let Some(b) = boxes.get_mut(p.c) {
+                b.x = sub(at.0, holder.0);
+                b.y = sub(at.1, holder.1);
+            }
+        } else {
+            at = (0, 0);
+        }
+        if let Some(q) = f.parts.get_mut(k) {
+            q.at = at;
+        }
+        if let Some(from) = p.lines {
+            // Its lines, each to its column.
+            let ifc = get(boxes.as_slice(), p.c).and_then(|b| b.ifc);
+            let Some(ifc) = ifc.and_then(|n| ifcs.get_mut(n)) else {
+                continue
+            };
+            ifc.moved = Vec::new();
+            for j in 0..ifc.lines.len() {
+                let s = spot(from.saturating_add(j));
+                let dx = add(sub(p.x, at.0), along(s.col));
+                let dy = add(sub(p.y, s.top), sub(y, at.1));
+                let Some(l) = ifc.lines.get_mut(j) else {
+                    break
+                };
+                ifc.moved.push((dx, dy));
+                l.top = add(l.top, dy);
+                l.baseline = add(l.baseline, dy);
+                for g in l.start..l.end {
+                    let Some(w) = ifc.frags.get_mut(g) else {
+                        break
+                    };
+                    w.x = add(w.x, dx);
+                    w.baseline = add(w.baseline, dy);
+                    if w.kind == FragKind::Atom || w.kind == FragKind::Float {
+                        if let Some(b) = boxes.get_mut(w.node) {
+                            b.x = add(b.x, dx);
+                            b.y = add(b.y, dy);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let parts: Vec<usize> = f.parts.iter().map(|p| p.c).collect();
+    // The rules between the columns that have content.
+    if let Some(b) = boxes.get_mut(i) {
+        b.columned.extend_from_slice(parts.as_slice());
+        let left = b.content_left();
+        for col in 1..used.min(1000) {
+            let near = if cols.rtl { add(along(col), add(cols.w, cols.gap / 2)) } else { sub(along(col), cols.gap / 2) };
+            b.rules.push([add(left, near), y, h]);
+        }
+    }
+    add(y, h)
+}
+
+/// The fragments of box `b`, broken across columns, as boxes of their own: the first has its
+/// top border and padding, the last its bottom ones.
+pub fn fragments(b: &Box) -> Vec<Box> {
+    let mut out: Vec<Box> = Vec::new();
+    let n = b.pieces.len();
+    for k in 0..n {
+        let Some(&[x, y, w, h]) = b.pieces.get(k) else {
+            break
+        };
+        let mut q = crate::new_box(b.kind, b.node, b.parent);
+        q.x = add(b.x, x);
+        q.y = add(b.y, y);
+        q.w = w;
+        q.h = h;
+        q.border = b.border;
+        q.padding = b.padding;
+        if k > 0 {
+            q.border[0] = 0;
+            q.padding[0] = 0;
+        }
+        if k.saturating_add(1) < n {
+            q.border[2] = 0;
+            q.padding[2] = 0;
+        }
+        out.push(q);
+    }
+    out
+}
+
+/// Draws the rules between the columns of container `b` (`column-rule`), in the middle of the
+/// gaps, as a left border is drawn.
+pub fn rules(d: &Doc, out: &mut Vec<Item>, b: &Box) {
+    if b.rules.len() == 0 {
+        return;
+    }
+    let mut v = visual_of(d, b.node);
+    let side = v.fragment.rule;
+    if side.width <= 0 {
+        return;
+    }
+    v.border_left = side;
+    let half = side.width / 2;
+    let outer = [0, 0, 0, sub(side.width, half)];
+    for &[x, y, h] in b.rules.as_slice() {
+        let (x, y) = (sub(add(b.x, x), half), add(b.y, y));
+        if crate::dash::sides(out, &v, (x, y, side.width, h), [0, 0, 0, side.width])[3] {
+            continue;
+        }
+        let near = [0, 0, 0, crate::paint::side_color(&side, false)];
+        let far = [0, 0, 0, crate::paint::inner_color(&side, false)];
+        let (outer, inset, inner) = crate::double::bands([&v.border_top, &v.border_right, &v.border_bottom, &side], outer, [0, 0, 0, half]);
+        crate::paint::ring(out, x, y, side.width, h, outer, near, None);
+        crate::paint::ring(out, add(x, inset[3]), y, sub(side.width, inset[3]).max(0), h, inner, far, None);
+    }
 }

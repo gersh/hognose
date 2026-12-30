@@ -111,12 +111,52 @@ pub fn metrics(fonts: &[Font], face_id: usize, size: i64) -> (i64, i64, i64) {
     }
 }
 
+/// `units` of `face`'s design at `size` over `over`, in 1/64 pixels; none if it is 0.
+fn design(fonts: &[Font], face_id: usize, size: i64, units: i32, over: i64) -> Option<i64> {
+    let f = face(fonts, face_id)?;
+    if units <= 0 {
+        return None;
+    }
+    let em = (f.units_per_em as i64).max(1).min(1 << 20).saturating_mul(over.max(1).min(8)).max(1);
+    let v = size.max(0).min(MAX_SIZE as i64).saturating_mul((units as i64).min(1 << 20)).min(1 << 60);
+    Some((v + em / 2) / em)
+}
+
+/// The height of a lowercase x of `face` at `size` over `over`, in 1/64 pixels: that of its
+/// glyph for a font that doesn't say, as Skia takes it, or 0.56 of the ascent.
+fn x_over(fonts: &[Font], face_id: usize, size: i64, over: i64) -> i64 {
+    let units = face(fonts, face_id).map(|f| if f.x_height > 0 { f.x_height } else { f.top(0x78) }).unwrap_or(0);
+    match design(fonts, face_id, size, units, over) {
+        Some(x) => x,
+        None => metrics(fonts, face_id, size).0.max(0).min(1 << 40) * 56 / 100 / over.max(1),
+    }
+}
+
+pub fn half_x(fonts: &[Font], face_id: usize, size: i64) -> i64 {
+    x_over(fonts, face_id, size, 2)
+}
+
+pub fn x_height(fonts: &[Font], face_id: usize, size: i64) -> i64 {
+    x_over(fonts, face_id, size, 1)
+}
+
+/// The height of its capitals, or of its H if it doesn't say, or its ascent.
+pub fn cap_height(fonts: &[Font], face_id: usize, size: i64) -> i64 {
+    let units = face(fonts, face_id).map(|f| if f.cap_height > 0 { f.cap_height } else { f.top(0x48) }).unwrap_or(0);
+    match design(fonts, face_id, size, units, 1) {
+        Some(x) => x,
+        None => metrics(fonts, face_id, size).0,
+    }
+}
+
 /// Glyph advances by face, glyph and size: a direct-mapped cache in front of the outlines'
 /// phantom points.
 #[derive(Drop)]
 pub struct Advances {
     keys: Vec<u64>,
     values: Vec<i64>,
+    /// The fonts' features used so far.
+    pub plans: Vec<crate::features::Known>,
 }
 
 const SLOTS: usize = 4096;
@@ -131,7 +171,7 @@ impl Advances {
             values.push(0);
             i += 1;
         }
-        Advances { keys, values }
+        Advances { keys, values, plans: Vec::new() }
     }
 
     /// Glyph `g`'s advance in 26.6 at `size`, as the rasterizer gives it.
@@ -287,8 +327,15 @@ pub fn width_fine(fonts: &[Font], face_id: usize, size: i64, s: &[u8]) -> i64 {
     clamp(total.saturating_add(units.saturating_mul(size).saturating_mul(FINE) / upem.max(16)))
 }
 
-/// The last character of UTF-8 `s` (0 when it's empty).
+/// The last character of UTF-8 `s` (0 when it's empty), or the glyph that stands for its last
+/// letters.
 pub fn last_char(s: &[u8]) -> u32 {
+    if crate::features::shaped(s) {
+        return match crate::features::units(s).last() {
+            Some(u) => next_char(u.as_slice(), 0).0,
+            None => 0,
+        };
+    }
     let mut i = s.len().saturating_sub(1);
     for _ in 0..3 {
         if i > 0 && i < s.len() && s[i] >= 0x80 && s[i] < 0xc0 {

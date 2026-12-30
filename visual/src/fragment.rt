@@ -1,0 +1,317 @@
+//! How a box is broken across columns and lines, and trimmed: `break-before`, `-after` and
+//! `-inside`, `orphans` and `widows` (CSS Fragmentation 3 §3), `column-span`, `column-fill` and
+//! `column-rule` (CSS Multi-column 1 §4–§7), `box-decoration-break` (CSS Fragmentation 3 §5.4),
+//! and `text-box-trim` and `text-box-edge` (CSS Inline 3 §5).
+
+use css::syntax::Tok;
+use crate::{Border, BorderStyle, Len};
+use crate::grid::Raw;
+use crate::values::{Basis, MICRO, Spec, border_style, color, components, ident, len_of, length_in, number};
+
+/// The longhands, numbered from `lib`'s `FRAGMENT`.
+pub const BEFORE: usize = 0;
+pub const AFTER: usize = 1;
+pub const INSIDE: usize = 2;
+/// Inherited, as `WIDOWS` and `EDGE` are.
+pub const ORPHANS: usize = 3;
+pub const WIDOWS: usize = 4;
+pub const SPAN: usize = 5;
+pub const FILL: usize = 6;
+pub const RULE_WIDTH: usize = 7;
+pub const RULE_STYLE: usize = 8;
+pub const RULE_COLOR: usize = 9;
+pub const CLONE: usize = 10;
+pub const TRIM: usize = 11;
+pub const EDGE: usize = 12;
+pub const COUNT: usize = 13;
+
+/// `Fragment::before` and `after`: a break there is kept from, or made in the columns.
+pub const AVOID: u8 = 1;
+pub const COLUMN: u8 = 2;
+
+/// `Fragment::trim`: the sides trimmed.
+pub const TRIM_START: u8 = 1;
+pub const TRIM_END: u8 = 2;
+
+/// `Fragment::over`: the line over the text a box is trimmed to, its font's ascent unless one
+/// of these; and `under`, its descent unless the baseline.
+pub const CAP: u8 = 1;
+pub const EX: u8 = 2;
+pub const ALPHABETIC: u8 = 1;
+
+/// An element's own values. `text-box-edge` is only read where `trim` is set.
+#[derive(Clone, Copy, Drop)]
+pub struct Fragment {
+    pub before: u8,
+    pub after: u8,
+    /// `break-inside: avoid` (or `avoid-column`).
+    pub whole: bool,
+    pub orphans: i64,
+    pub widows: i64,
+    /// `column-span: all`.
+    pub span: bool,
+    /// `column-fill: auto`: the columns are filled in turn, not balanced.
+    pub fill: bool,
+    pub rule: Border,
+    /// `box-decoration-break: clone`.
+    pub clone: bool,
+    pub trim: u8,
+    pub over: u8,
+    pub under: u8,
+}
+
+pub fn initial() -> Fragment {
+    Fragment {
+        before: 0,
+        after: 0,
+        whole: false,
+        orphans: 2,
+        widows: 2,
+        span: false,
+        fill: false,
+        rule: Border { width: 0, style: BorderStyle::None, color: 0, current: true },
+        clone: false,
+        trim: 0,
+        over: 0,
+        under: 0,
+    }
+}
+
+/// The longhand `name` is, by number.
+pub fn part(name: &[u8]) -> Option<usize> {
+    match name {
+        b"break-before" | b"page-break-before" | b"-webkit-column-break-before" => Some(BEFORE),
+        b"break-after" | b"page-break-after" | b"-webkit-column-break-after" => Some(AFTER),
+        b"break-inside" | b"page-break-inside" | b"-webkit-column-break-inside" => Some(INSIDE),
+        b"orphans" => Some(ORPHANS),
+        b"widows" => Some(WIDOWS),
+        b"column-span" | b"-webkit-column-span" => Some(SPAN),
+        b"column-fill" => Some(FILL),
+        b"column-rule-width" | b"-webkit-column-rule-width" => Some(RULE_WIDTH),
+        b"column-rule-style" | b"-webkit-column-rule-style" => Some(RULE_STYLE),
+        b"column-rule-color" | b"-webkit-column-rule-color" => Some(RULE_COLOR),
+        b"box-decoration-break" | b"-webkit-box-decoration-break" => Some(CLONE),
+        b"text-box-trim" => Some(TRIM),
+        b"text-box-edge" => Some(EDGE),
+        _ => None,
+    }
+}
+
+/// The longhands a property sets, for the CSS-wide keywords.
+pub fn longhands(name: &[u8]) -> Option<Vec<usize>> {
+    match name {
+        b"column-rule" | b"-webkit-column-rule" => Some([RULE_WIDTH, RULE_STYLE, RULE_COLOR].to_vec()),
+        b"text-box" => Some([TRIM, EDGE].to_vec()),
+        _ => part(name).map(|k| [k].to_vec()),
+    }
+}
+
+fn trim_word(w: &[u8]) -> Option<u8> {
+    match w {
+        b"none" => Some(0),
+        b"trim-start" => Some(TRIM_START),
+        b"trim-end" => Some(TRIM_END),
+        b"trim-both" => Some(TRIM_START + TRIM_END),
+        _ => None,
+    }
+}
+
+/// `text-box-edge`: `auto`, or an edge over the text and one under it, `text` the one left out;
+/// as `over` plus 4 for the baseline under it.
+fn edge_words(v: &[Tok]) -> Option<u8> {
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    for c in components(v).as_slice() {
+        words.push(ident(c.as_slice())?);
+    }
+    let first = words.first()?;
+    let over = match first.as_slice() {
+        b"auto" => return if words.len() == 1 { Some(0) } else { None },
+        b"text" => 0,
+        b"cap" => CAP,
+        b"ex" => EX,
+        _ => return None,
+    };
+    let under = match words.get(1) {
+        None => return if over == 0 { Some(0) } else { None },
+        Some(w) => match w.as_slice() {
+            b"text" => 0,
+            b"alphabetic" => 4,
+            _ => return None,
+        },
+    };
+    if words.len() > 2 { None } else { Some(over + under) }
+}
+
+/// Longhand `k`'s value; lengths, styles and colors are kept as they are (`Rule`'s).
+pub fn longhand(name: &[u8], k: usize, v: &[Tok]) -> Option<Spec> {
+    if k == EDGE {
+        return edge_words(v).map(|e| Spec::Key(e));
+    }
+    if k == RULE_COLOR {
+        return color(v);
+    }
+    let word = ident(v).unwrap_or(Vec::new());
+    let w = word.as_slice();
+    if k == RULE_WIDTH {
+        return match w {
+            b"thin" => Some(Spec::Length(MICRO, crate::values::Unit::Px)),
+            b"medium" => Some(Spec::Length(3 * MICRO, crate::values::Unit::Px)),
+            b"thick" => Some(Spec::Length(5 * MICRO, crate::values::Unit::Px)),
+            _ => match length_in(v, false)? {
+                Spec::Length(x, u) => if x >= 0 { Some(Spec::Length(x, u)) } else { None },
+                Spec::Calc(c, _) => Some(Spec::Calc(c, true)),
+                _ => None,
+            },
+        };
+    }
+    if k == RULE_STYLE {
+        return border_style(w).map(|s| Spec::Border(s));
+    }
+    if k == ORPHANS || k == WIDOWS {
+        if let [Tok::Number(n)] = v {
+            let x = number(n.as_slice())?;
+            if x >= MICRO && x % MICRO == 0 {
+                return Some(Spec::Number(x / MICRO));
+            }
+        }
+        return None;
+    }
+    let old = name.starts_with(b"-webkit-column");
+    let page = name.starts_with(b"page-");
+    let key = match (k, w) {
+        (BEFORE, b"auto") | (AFTER, b"auto") | (INSIDE, b"auto") => 0,
+        (BEFORE, b"avoid") | (AFTER, b"avoid") | (INSIDE, b"avoid") => AVOID,
+        (BEFORE, b"avoid-column") | (AFTER, b"avoid-column") | (INSIDE, b"avoid-column") => if old || page { return None } else { AVOID },
+        (BEFORE, b"column") | (AFTER, b"column") => if old || page { return None } else { COLUMN },
+        (BEFORE, b"always") | (AFTER, b"always") => if old { COLUMN } else if page { 0 } else { return None },
+        // Breaks of pages, which there are none of on a screen.
+        (BEFORE, b"page") | (AFTER, b"page") | (BEFORE, b"left") | (AFTER, b"left") | (BEFORE, b"right") | (AFTER, b"right")
+        | (BEFORE, b"recto") | (AFTER, b"recto") | (BEFORE, b"verso") | (AFTER, b"verso") | (BEFORE, b"avoid-page")
+        | (AFTER, b"avoid-page") | (INSIDE, b"avoid-page") => 0,
+        (SPAN, b"none") | (FILL, b"balance") | (CLONE, b"slice") => 0,
+        (SPAN, b"all") | (FILL, b"auto") | (CLONE, b"clone") => 1,
+        (TRIM, _) => trim_word(w)?,
+        _ => return None,
+    };
+    Some(Spec::Key(key))
+}
+
+/// Shorthand `name`'s longhands, added to `out` with `base` added to their numbers; whether it
+/// is one of these shorthands.
+pub fn shorthand(name: &[u8], v: &[Tok], base: usize, out: &mut Vec<(usize, Spec)>) -> bool {
+    let base = base.min(1 << 20);
+    if name == b"column-rule" || name == b"-webkit-column-rule" {
+        // A width, a style and a color in any order, each at most once.
+        let mut got: [Option<Spec>; 3] = [None, None, None];
+        for c in components(v).as_slice() {
+            let mut found = false;
+            for k in 0..3usize {
+                if found {
+                    continue;
+                }
+                if let Some(s) = longhand(name, RULE_WIDTH + k, c.as_slice()) {
+                    if got[k].is_none() {
+                        got[k] = Some(s);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return true;
+            }
+        }
+        if got[0].is_some() || got[1].is_some() || got[2].is_some() {
+            for k in 0..3usize {
+                out.push((base + RULE_WIDTH + k, got[k].unwrap_or(Spec::Initial)));
+            }
+        }
+        return true;
+    }
+    if name == b"text-box" {
+        let cs = components(v);
+        let mut trim: Option<u8> = None;
+        let mut edge: Vec<Tok> = Vec::new();
+        if ident(v).unwrap_or(Vec::new()).as_slice() == b"normal" {
+            out.push((base + TRIM, Spec::Key(0)));
+            out.push((base + EDGE, Spec::Key(0)));
+            return true;
+        }
+        for c in cs.as_slice() {
+            match ident(c.as_slice()).and_then(|w| trim_word(w.as_slice())) {
+                Some(t) if trim.is_none() => trim = Some(t),
+                _ => {
+                    edge.extend_from_slice(c.as_slice());
+                    edge.push(Tok::Whitespace);
+                }
+            }
+        }
+        let e = if edge.len() == 0 { Some(0) } else { edge_words(edge.as_slice()) };
+        if let Some(e) = e {
+            if cs.len() > 0 {
+                out.push((base + TRIM, Spec::Key(trim.unwrap_or(TRIM_START + TRIM_END))));
+                out.push((base + EDGE, Spec::Key(e)));
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// The element's values from its cascaded longhands `specs`, with `current` its color.
+pub fn resolve(specs: &[Spec], parent: &Fragment, b: &Basis, current: u32) -> Fragment {
+    let init = initial();
+    let get = |k: usize| specs.get(k).copied().unwrap_or(Spec::Unset);
+    let key = |k: usize, up: u8| -> u8 {
+        match get(k) {
+            Spec::Key(x) => x,
+            Spec::Inherit => up,
+            _ => 0,
+        }
+    };
+    let lines = |k: usize, up: i64| -> i64 {
+        match get(k) {
+            Spec::Number(x) => x.max(1).min(1000),
+            Spec::Initial => 2,
+            _ => up,
+        }
+    };
+    let edge = match get(EDGE) {
+        Spec::Key(x) => x,
+        Spec::Initial => 0,
+        _ => parent.over.min(3) + parent.under.min(1) * 4,
+    };
+    let style = match get(RULE_STYLE) {
+        Spec::Border(s) => s,
+        Spec::Inherit => parent.rule.style,
+        _ => init.rule.style,
+    };
+    let width = match get(RULE_WIDTH) {
+        Spec::Inherit => parent.rule.width,
+        Spec::Length(_, _) | Spec::Calc(_, _) => match len_of(get(RULE_WIDTH), b, Len::Px(0)) {
+            // A width is whole pixels, and one if it is less, as a border's.
+            Len::Px(x) => if x <= 0 { 0 } else { (x / 64 * 64).max(64) },
+            _ => 0,
+        },
+        _ => 192,
+    };
+    let (argb, plain) = match get(RULE_COLOR) {
+        Spec::Color(c) => (c, false),
+        Spec::Inherit => (parent.rule.color, parent.rule.current),
+        _ => (current, true),
+    };
+    let none = style == BorderStyle::None || style == BorderStyle::Hidden;
+    Fragment {
+        before: key(BEFORE, parent.before),
+        after: key(AFTER, parent.after),
+        whole: key(INSIDE, if parent.whole { 1 } else { 0 }) == 1,
+        orphans: lines(ORPHANS, parent.orphans),
+        widows: lines(WIDOWS, parent.widows),
+        span: key(SPAN, if parent.span { 1 } else { 0 }) == 1,
+        fill: key(FILL, if parent.fill { 1 } else { 0 }) == 1,
+        rule: Border { width: if none { 0 } else { width }, style, color: argb, current: plain },
+        clone: key(CLONE, if parent.clone { 1 } else { 0 }) == 1,
+        trim: key(TRIM, parent.trim),
+        over: edge % 4,
+        under: edge / 4 % 2,
+    }
+}

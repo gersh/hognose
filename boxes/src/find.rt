@@ -87,6 +87,20 @@ struct Hay {
     starts: Vec<usize>,
 }
 
+impl Hay {
+    /// Where byte `k` of run `r`, which starts at `start`, is in the text.
+    fn position(&self, r: usize, k: usize, start: usize) -> usize {
+        let mut n = start;
+        for j in start..self.at.len() {
+            match self.at.get(j) {
+                Some(&(q, at)) if q == r && at < k => n = j.saturating_add(1),
+                _ => break,
+            }
+        }
+        n
+    }
+}
+
 /// The page's text: its runs, with a space between those that don't join.
 fn haystack(fonts: &[Font], adv: &mut Advances, rs: &[Run]) -> Hay {
     let mut text: Vec<u8> = Vec::new();
@@ -110,11 +124,23 @@ fn haystack(fonts: &[Font], adv: &mut Advances, rs: &[Run]) -> Hay {
         }
         starts.push(text.len());
         let mut k: usize = 0;
-        for &c in r.text.as_slice() {
-            text.push(if space(c) { b' ' } else { lower(c) });
-            copy.push(c);
-            at.push((i, k));
-            k = k.saturating_add(1);
+        for u in crate::features::units(r.text.as_slice()) {
+            // Of a glyph put in place of letters, the letters, each where its own mark starts.
+            let letters = crate::features::shaped(u.as_slice());
+            let said = if letters { crate::features::plain(u.as_slice()) } else { u.clone() };
+            let mut to = k;
+            for &c in said.as_slice() {
+                if letters && c & 0xc0 != 0x80 {
+                    to = to.saturating_add(4);
+                }
+                text.push(if space(c) { b' ' } else { lower(c) });
+                copy.push(c);
+                at.push((i, to));
+                if !letters {
+                    to = to.saturating_add(1);
+                }
+            }
+            k = k.saturating_add(u.len());
         }
         end = Some((add(r.x, width(fonts, adv, r.face, r.size, r.text.as_slice())), r.y));
         i = i.saturating_add(1);
@@ -135,16 +161,27 @@ fn occurs(h: &[u8], n: &[u8], s: usize) -> bool {
     true
 }
 
-/// The box of bytes `a..b` of run `r`.
-fn piece(fonts: &[Font], adv: &mut Advances, r: &Run, a: usize, b: usize) -> Mark {
-    let before = match r.text.get(0..a) {
+/// How far into run `r` its byte `k` is: a glyph put in place of letters is shared evenly among
+/// them.
+fn reach(fonts: &[Font], adv: &mut Advances, r: &Run, k: usize) -> i64 {
+    let to = |adv: &mut Advances, k: usize| match r.text.get(0..k) {
         Some(p) => width(fonts, adv, r.face, r.size, p),
         None => 0,
     };
-    let through = match r.text.get(0..b) {
-        Some(p) => width(fonts, adv, r.face, r.size, p),
-        None => before,
-    };
+    match crate::features::within(r.text.as_slice(), k) {
+        Some((from, end, n, all)) => {
+            let a = to(adv, from);
+            let w = sub(to(adv, end), a).max(0).min(1 << 40);
+            add(a, w.saturating_mul(n.max(0).min(1 << 12)) / all.max(1))
+        }
+        None => to(adv, k),
+    }
+}
+
+/// The box of bytes `a..b` of run `r`.
+fn piece(fonts: &[Font], adv: &mut Advances, r: &Run, a: usize, b: usize) -> Mark {
+    let before = reach(fonts, adv, r, a);
+    let through = reach(fonts, adv, r, b);
     let (up, down) = match fonts.get(r.face) {
         Some(f) => {
             let em = (f.units_per_em as i64).max(16);
@@ -265,21 +302,18 @@ fn spot(fonts: &[Font], adv: &mut Advances, rs: &[Run], hay: &Hay, x: i64, y: i6
         if !lead || c == 0 {
             continue;
         }
-        let edge = add(run.x, match run.text.get(0..c) {
-            Some(p) => width(fonts, adv, run.face, run.size, p),
-            None => 0,
-        });
+        let edge = add(run.x, reach(fonts, adv, run, c));
         if add(before, edge) / 2 > x {
-            return start.saturating_add(k);
+            return hay.position(r, k, start);
         }
         before = edge;
         k = c;
     }
     let end = add(run.x, width(fonts, adv, run.face, run.size, run.text.as_slice()));
     if add(before, end) / 2 > x {
-        return start.saturating_add(k);
+        return hay.position(r, k, start);
     }
-    start.saturating_add(run.text.len())
+    hay.position(r, run.text.len(), start)
 }
 
 /// A selection made by dragging from `from` to `to` (points on the page, 1/64 pixels): its

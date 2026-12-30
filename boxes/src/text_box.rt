@@ -1,0 +1,113 @@
+//! `text-box-trim` and `text-box-edge` (CSS Inline 3 §5): a block's content starts at its first
+//! line's text and ends at its last one's, at the edges `text-box-edge` names, instead of at the
+//! edges of the lines. Everything on the lines moves up with the first. As in Chromium, a block's
+//! first (last) line may be in its first (last) block in flow, where no border or padding of
+//! that block's is in between, and the edges are then that block's own.
+
+use crate::block::{add, get, sub};
+use crate::text::{cap_height, metrics, x_height};
+use crate::{Box, Doc, FragKind, Ifc, Kind, face_of, visual_of};
+use visual::fragment::{ALPHABETIC, CAP, EX, TRIM_END, TRIM_START};
+
+/// Whether block `i`'s first line is trimmed at its top, or with `end` its last at its bottom.
+fn trimmed(d: &Doc, boxes: &[Box], i: usize, end: bool) -> bool {
+    let side = if end { TRIM_END } else { TRIM_START };
+    let mut c = i;
+    for _ in 0..boxes.len() {
+        let Some(b) = get(boxes, c) else {
+            return false
+        };
+        if b.flex || b.grid || !(b.kind == Kind::Block || b.kind == Kind::InlineBlock || b.kind == Kind::Cell || b.kind == Kind::Anonymous) {
+            return false;
+        }
+        if b.kind != Kind::Anonymous {
+            let t = visual_of(d, b.node).fragment.trim;
+            if t == side || t == TRIM_START + TRIM_END {
+                return true;
+            }
+        }
+        // The block it is in, if it is the first (last) in it.
+        let edge = if end { add(b.border[2], b.padding[2]) } else { add(b.border[0], b.padding[0]) };
+        if edge != 0 || b.out || b.atom || b.item || b.float != visual::Float::None {
+            return false;
+        }
+        if b.kind != Kind::Block && b.kind != Kind::Anonymous {
+            return false;
+        }
+        let Some(p) = get(boxes, b.parent) else {
+            return false
+        };
+        let mut outer: Option<usize> = None;
+        for &k in p.children.as_slice() {
+            if let Some(q) = get(boxes, k) {
+                if !q.out && q.float == visual::Float::None && (end || outer.is_none()) {
+                    outer = Some(k);
+                }
+            }
+        }
+        if outer != Some(c) || b.parent >= c {
+            return false;
+        }
+        c = b.parent;
+    }
+    false
+}
+
+/// How far over and under the baseline element `node`'s text reaches, to the edges of its
+/// `text-box-edge`.
+pub fn reach(d: &Doc, node: usize) -> (i64, i64) {
+    let v = visual_of(d, node);
+    let face = face_of(d, node);
+    let (a, ds, _) = metrics(d.fonts, face, v.font_size);
+    let over = if v.fragment.over == CAP {
+        cap_height(d.fonts, face, v.font_size)
+    } else if v.fragment.over == EX {
+        x_height(d.fonts, face, v.font_size)
+    } else {
+        a
+    };
+    (over, if v.fragment.under == ALPHABETIC { 0 } else { ds })
+}
+
+/// Trims the lines of block `i`, whose content is `h` high; its new height.
+pub fn trim(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, h: i64) -> i64 {
+    let (start, end) = (trimmed(d, boxes.as_slice(), i, false), trimmed(d, boxes.as_slice(), i, true));
+    if !start && !end {
+        return h;
+    }
+    let Some(b) = get(boxes.as_slice(), i) else {
+        return h
+    };
+    let node = b.node;
+    let Some(ifc) = b.ifc.and_then(|k| ifcs.get_mut(k)) else {
+        return h
+    };
+    let (over, under) = reach(d, node);
+    let mut h = h;
+    if end {
+        if let Some(l) = ifc.lines.last() {
+            h = sub(h, sub(add(l.top, l.height), add(l.baseline, under)));
+        }
+    }
+    let up = match ifc.lines.first() {
+        Some(l) if start => sub(sub(l.baseline, l.top), over),
+        _ => 0,
+    };
+    for l in ifc.lines.iter_mut() {
+        l.top = sub(l.top, up);
+        l.baseline = sub(l.baseline, up);
+    }
+    for f in ifc.frags.iter_mut() {
+        f.baseline = sub(f.baseline, up);
+        if f.kind == FragKind::Atom || f.kind == FragKind::Float {
+            if let Some(x) = boxes.get_mut(f.node) {
+                x.y = sub(x.y, up);
+            }
+        }
+    }
+    if let Some(b) = boxes.get_mut(i) {
+        b.first_baseline = b.first_baseline.map(|y| sub(y, up));
+        b.last_baseline = b.last_baseline.map(|y| sub(y, up));
+    }
+    sub(h, up).max(0)
+}

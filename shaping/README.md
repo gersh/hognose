@@ -5,6 +5,10 @@ OpenType shaping with a font's `GSUB`, for Devanagari (`deva.rt`) over a small l
 `boxes` (layout, painting, find, hit testing) gets conjuncts, the reph and the pre-base matra.
 Canvas text (`fillText`) lays characters out on its own and isn't shaped yet.
 
+`simple.rt` shapes a word of any other left-to-right font text with the features asked for
+(`liga`, `dlig`, the figure features and so on), each lookup in lookup order; `boxes::features`
+calls it and keeps the glyphs that result as private-use characters from U+100000.
+
 ## What it does
 
 - **Script and features.** The font's `dev2` script (the new Indic model), else `deva` (the

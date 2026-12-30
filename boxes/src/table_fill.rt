@@ -1,20 +1,139 @@
-//! A table taller than its rows: a `height` or `min-height` past them makes its rows taller,
-//! each by its share of the rest in proportion to its height (equal shares if they are all
-//! empty), as Chromium deals it out (CSS Tables 3 §3.10.3).
+//! Rows taller than their cells need: a table's `height` or `min-height` past its rows, or a row
+//! group's `height` past its own, is dealt out as Chromium does it (CSS Tables 3 §3.10.3): over
+//! the table's bodies (its other row groups only where it has no body), then over each group's
+//! rows; to percentages up to theirs first, then to what has no height set.
 
 use crate::block::{add, clamp, get, sub};
 use crate::sizes::limit;
-use crate::{Box, Doc, visual_of};
+use crate::spread::mul_div;
+use crate::{Box, Doc, style_of, visual_of};
+use css::cascade::Display;
+use visual::Len;
 
-/// Row heights `hs` of table `t`, with spacing `sp` around them, grown to fill the height the
-/// table is given (its grid's: captions come on top of it).
-pub fn fill(d: &Doc, boxes: &[Box], t: usize, hs: Vec<i64>, sp: i64) -> Vec<i64> {
-    let Some(b) = get(boxes, t) else {
-        return hs
-    };
-    if hs.len() == 0 {
-        return hs;
+/// All of it, as percentages are kept.
+const HUNDRED: i64 = 100_000_000;
+
+/// A row or a row group: its height so far, whether a length sets it, and its percentage.
+#[derive(Clone, Copy, Drop)]
+struct Share {
+    h: i64,
+    set: bool,
+    pct: i64,
+}
+
+/// Row group `node` (None for rows in no group): its rows `from..to` of the table's.
+#[derive(Clone, Copy, Drop)]
+struct Group {
+    node: Option<usize>,
+    from: usize,
+    to: usize,
+}
+
+fn total(v: &[Share]) -> i64 {
+    let mut out: i64 = 0;
+    for s in v {
+        out = add(out, s.h);
     }
+    out
+}
+
+/// The heights of `parts` grown to `target` together, percentages being of `base`.
+fn grow(parts: &[Share], target: i64, base: i64) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for s in parts {
+        out.push(s.h);
+    }
+    let extra = sub(target, total(parts));
+    if extra <= 0 {
+        return out;
+    }
+    // Percentages past 100% together are cut.
+    let mut left = HUNDRED;
+    let mut wants: Vec<i64> = Vec::new();
+    let mut wanted: i64 = 0;
+    for s in parts {
+        let pct = s.pct.max(0).min(left);
+        left = sub(left, pct);
+        let want = sub(mul_div(base, pct, HUNDRED), s.h).max(0);
+        wants.push(want);
+        wanted = add(wanted, want);
+    }
+    let give = extra.min(wanted);
+    let mut rest = extra;
+    for k in 0..out.len().min(wants.len()) {
+        if let (Some(h), Some(&w)) = (out.get_mut(k), wants.get(k)) {
+            let more = mul_div(give, w, wanted);
+            *h = add(*h, more);
+            rest = sub(rest, more);
+        }
+    }
+    if give == extra {
+        return out;
+    }
+    // The rest by height over what has no height set; or evenly over what is empty; or by
+    // height over all.
+    let free = |s: &Share| !s.set && s.pct <= 0;
+    let tall = parts.iter().any(|s| free(s) && s.h > 0);
+    let empty = parts.iter().any(|s| free(s) && s.h <= 0);
+    let mut weights: Vec<i64> = Vec::new();
+    let mut sum: i64 = 0;
+    for k in 0..parts.len().min(out.len()) {
+        let (Some(s), Some(&h)) = (parts.get(k), out.get(k)) else {
+            break
+        };
+        let w = if tall { if free(s) { s.h } else { 0 } } else if empty { if free(s) { 1 } else { 0 } } else { h };
+        weights.push(w.max(0));
+        sum = add(sum, w.max(0));
+    }
+    let mut last: Option<usize> = None;
+    let room = rest;
+    for k in 0..weights.len().min(out.len()) {
+        if let (Some(h), Some(&w)) = (out.get_mut(k), weights.get(k)) {
+            let w = if sum > 0 { w } else { 1 };
+            if w > 0 {
+                let more = mul_div(room, w, if sum > 0 { sum } else { parts.len().min(1 << 20) as i64 });
+                *h = add(*h, more);
+                rest = sub(rest, more);
+                last = Some(k);
+            }
+        }
+    }
+    // The last takes what rounding leaves.
+    if let Some(h) = last.and_then(|k| out.get_mut(k)) {
+        *h = add(*h, rest.max(0));
+    }
+    out
+}
+
+/// What a `height` says of a row or a group `h` high.
+fn share(h: i64, height: Len) -> Share {
+    match height {
+        Len::Px(_) => Share { h, set: true, pct: 0 },
+        Len::Pct(p, _) => Share { h, set: false, pct: p.max(0) },
+        _ => Share { h, set: false, pct: 0 },
+    }
+}
+
+/// Row `r`, `h` high: set by its own height or by that of a cell of one row.
+fn row_share(d: &Doc, boxes: &[Box], r: usize, table: usize, h: i64) -> Share {
+    let Some(rb) = get(boxes, r) else {
+        return Share { h, set: false, pct: 0 }
+    };
+    let mut out = if rb.node == table || rb.group == Some(rb.node) { share(h, Len::Auto) } else { share(h, visual_of(d, rb.node).height) };
+    for &c in rb.children.as_slice() {
+        if let Some(cb) = get(boxes, c) {
+            if cb.row_span <= 1 && cb.kind == crate::Kind::Cell {
+                let s = share(h, visual_of(d, cb.node).height);
+                out.set = out.set || s.set;
+                out.pct = out.pct.max(s.pct);
+            }
+        }
+    }
+    out
+}
+
+/// The height table `b`'s grid is given, if any.
+fn wanted(d: &Doc, boxes: &[Box], b: &Box) -> Option<i64> {
     let v = visual_of(d, b.node);
     let vextra = b.vertical_extra();
     let parent = match get(boxes, b.parent) {
@@ -25,34 +144,116 @@ pub fn fill(d: &Doc, boxes: &[Box], t: usize, hs: Vec<i64>, sp: i64) -> Vec<i64>
         Some(m) => Some(if v.border_box { sub(m, vextra).max(0) } else { m.max(0) }),
         None => None,
     };
-    let want = match (b.fixed_height, min) {
-        (Some(h), Some(m)) => h.max(m),
-        (Some(h), None) => h,
-        (None, Some(m)) => m,
-        (None, None) => return hs,
-    };
-    let n = hs.len();
-    let mut rows: i64 = 0;
-    for k in 0..n {
-        rows = add(rows, hs[k].max(0));
+    match (b.fixed_height, min) {
+        (Some(h), Some(m)) => Some(h.max(m)),
+        (Some(h), None) => Some(h),
+        (None, m) => m,
     }
-    let gaps = clamp(sp.max(0).saturating_mul(n.min(1 << 20) as i64 + 1));
-    let extra = sub(want, add(rows, gaps));
-    if extra <= 0 {
+}
+
+/// The spacing between `n` things.
+fn gaps(n: usize, sp: i64) -> i64 {
+    clamp(sp.max(0).saturating_mul(n.saturating_sub(1).min(1 << 20) as i64))
+}
+
+/// Row heights `hs` of table `t`'s rows `rs`, with spacing `sp` around them, grown to fill the
+/// heights their groups and the table (its grid: captions come on top of it) are given.
+pub fn fill(d: &Doc, boxes: &[Box], t: usize, rs: &[usize], hs: Vec<i64>, sp: i64) -> Vec<i64> {
+    let Some(b) = get(boxes, t) else {
+        return hs
+    };
+    if hs.len() == 0 || hs.len() != rs.len() {
         return hs;
     }
-    let mut out: Vec<i64> = Vec::new();
-    let mut given: i64 = 0;
-    for k in 0..n {
-        let share = if k + 1 == n {
-            sub(extra, given)
-        } else if rows > 0 {
-            clamp(extra.min(1 << 40).saturating_mul(hs[k].max(0).min(1 << 20)) / rows.max(1))
+    let mut rows: Vec<Share> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    for k in 0..hs.len() {
+        let r = rs.get(k).copied().unwrap_or(0);
+        rows.push(row_share(d, boxes, r, b.node, hs.get(k).copied().unwrap_or(0).max(0)));
+        let node = get(boxes, r).and_then(|x| x.group);
+        let next = k.saturating_add(1);
+        if groups.last().map(|g| g.node == node).unwrap_or(false) {
+            if let Some(g) = groups.last_mut() {
+                g.to = next;
+            }
         } else {
-            extra / (n as i64).max(1)
+            groups.push(Group { node, from: k, to: next });
+        }
+    }
+    let want = wanted(d, boxes, b);
+    // Each group with its own height.
+    let mut heights: Vec<Vec<Share>> = Vec::new();
+    let mut shares: Vec<Share> = Vec::new();
+    let mut bodies = false;
+    let body = |g: &Group| match g.node {
+        Some(n) => {
+            let x = style_of(d, n).display;
+            x != Display::TableHeaderGroup && x != Display::TableFooterGroup
+        }
+        None => true,
+    };
+    let mut changed = want.is_some();
+    for g in groups.as_slice() {
+        let own = if g.from < g.to && g.to <= rows.len() { rows[g.from..g.to].to_vec() } else { Vec::new() };
+        let height = match g.node {
+            Some(n) => visual_of(d, n).height,
+            None => Len::Auto,
         };
-        given = add(given, share);
-        out.push(add(hs[k], share.max(0)));
+        let between = gaps(own.len(), sp);
+        let own = match height {
+            Len::Px(h) => {
+                changed = true;
+                let h = clamp(h);
+                grown(own.as_slice(), sub(h, between), h)
+            }
+            _ => own,
+        };
+        shares.push(share(add(total(own.as_slice()), between), height));
+        heights.push(own);
+        bodies = bodies || body(g);
+    }
+    if !changed {
+        return hs;
+    }
+    if let Some(want) = want {
+        let inner = sub(want, add(gaps(groups.len(), sp), clamp(sp.max(0).saturating_mul(2))));
+        let mut some: Vec<Share> = Vec::new();
+        let mut others: i64 = 0;
+        for k in 0..groups.len().min(shares.len()) {
+            if let (Some(g), Some(&s)) = (groups.get(k), shares.get(k)) {
+                if !bodies || body(g) { some.push(s) } else { others = add(others, s.h) }
+            }
+        }
+        let tall = grow(some.as_slice(), sub(inner, others), inner);
+        let mut j: usize = 0;
+        for k in 0..groups.len().min(heights.len()) {
+            if let (Some(g), Some(own)) = (groups.get(k), heights.get_mut(k)) {
+                if !bodies || body(g) {
+                    let h = tall.get(j).copied().unwrap_or(0);
+                    j = j.saturating_add(1);
+                    let more = grown(own.as_slice(), sub(h, gaps(own.len(), sp)), h);
+                    *own = more;
+                }
+            }
+        }
+    }
+    let mut out: Vec<i64> = Vec::new();
+    for own in heights.as_slice() {
+        for s in own.as_slice() {
+            out.push(s.h);
+        }
+    }
+    out
+}
+
+/// `rows` with the heights `grow` gives them.
+fn grown(rows: &[Share], target: i64, base: i64) -> Vec<Share> {
+    let hs = grow(rows, target, base);
+    let mut out: Vec<Share> = Vec::new();
+    for k in 0..rows.len().min(hs.len()) {
+        if let (Some(&s), Some(&h)) = (rows.get(k), hs.get(k)) {
+            out.push(Share { h, set: s.set, pct: s.pct });
+        }
     }
     out
 }

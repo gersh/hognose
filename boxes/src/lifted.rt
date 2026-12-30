@@ -1,0 +1,207 @@
+//! Inline elements that are drawn apart from the lines they are on: positioned ones, and partly
+//! transparent ones (CSS 2.1 §E.2, step 8; Color 4 §14.1). Their pieces, backgrounds and text
+//! are left out of their block's inline content and drawn among the positioned boxes of the
+//! stacking context, by `z-index`. The boxes in them are drawn as positioned (`Box::layer`).
+
+use crate::block::{clamp, get};
+use crate::paint::{Item, clip_around, corners_around, inline_content, open_clip};
+use crate::text::Advances;
+use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, Layout, visual_of};
+use visual::Position;
+
+/// Such an element, the outermost on its line, and the box whose lines it is on.
+#[derive(Clone, Copy, Drop)]
+pub struct Lifted {
+    pub owner: usize,
+    pub node: usize,
+}
+
+/// Whether inline element `n` is drawn apart.
+fn lifts(d: &Doc, n: usize) -> bool {
+    let f = visual_of(d, n).flow;
+    f.position != Position::Static || f.alpha < 255 || f.faded
+}
+
+/// The elements drawn apart, by box; each box gets the range of its own.
+pub fn find(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) -> Vec<Lifted> {
+    let mut out: Vec<Lifted> = Vec::new();
+    for i in 0..boxes.len() {
+        let Some(b) = boxes.get_mut(i) else {
+            continue
+        };
+        let from = out.len();
+        if let Some(ifc) = b.ifc.and_then(|k| ifcs.get(k)) {
+            let mut depth: usize = 0;
+            for f in ifc.frags.as_slice() {
+                if f.kind == FragKind::Open && (depth > 0 || lifts(d, f.node)) {
+                    if depth == 0 {
+                        out.push(Lifted { owner: i, node: f.node });
+                    }
+                    depth = depth.saturating_add(1);
+                } else if f.kind == FragKind::Close {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        }
+        b.lifted = (from, out.len());
+    }
+    out
+}
+
+/// For each piece, the element drawn apart that it is in.
+pub fn holders(d: &Doc, frags: &[Frag]) -> Vec<Option<usize>> {
+    let mut out: Vec<Option<usize>> = Vec::new();
+    let mut depth: usize = 0;
+    let mut node: Option<usize> = None;
+    for f in frags {
+        if f.kind == FragKind::Open && (depth > 0 || lifts(d, f.node)) {
+            if depth == 0 {
+                node = Some(f.node);
+            }
+            depth = depth.saturating_add(1);
+        }
+        out.push(node);
+        if f.kind == FragKind::Close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                node = None;
+            }
+        }
+    }
+    out
+}
+
+/// The entry of `l.lifted` that `i` numbers in a list of things to draw, where boxes come
+/// first.
+pub fn entry(l: &Layout, i: usize) -> Option<Lifted> {
+    if i < l.boxes.len() {
+        return None;
+    }
+    l.lifted.get(i - l.boxes.len()).copied()
+}
+
+/// Adds box `b`'s elements drawn apart to the things to draw.
+pub fn push(l: &Layout, b: &Box, out: &mut Vec<usize>) {
+    for k in b.lifted.0..b.lifted.1 {
+        out.push(l.boxes.len().saturating_add(k));
+    }
+}
+
+/// A box's place in tree order. One with a negative `z-index` in an element that makes a
+/// stacking context is as if at the element's start, so its text is drawn over it.
+fn rank(d: &Doc, l: &Layout, i: usize) -> usize {
+    let Some(b) = get(l.boxes.as_slice(), i) else {
+        return 0
+    };
+    let around = b.layer.and_then(|n| l.ranks.get(n)).copied();
+    if let (Some(n), Some(r)) = (b.layer, around) {
+        if n != b.node && b.node != crate::NOBODY && !visual_of(d, n).flow.z_auto {
+            let f = visual_of(d, b.node).flow;
+            if f.position != Position::Static && f.z < 0 {
+                return r;
+            }
+        }
+    }
+    match l.ranks.get(b.node) {
+        Some(&r) => r,
+        None => around.unwrap_or(0).saturating_add(1),
+    }
+}
+
+/// The things to draw `found`, the elements drawn apart in their places among the boxes in
+/// tree order.
+pub fn in_order(d: &Doc, l: &Layout, found: Vec<usize>) -> Vec<usize> {
+    let mut apart: Vec<(usize, usize)> = Vec::new();
+    for &i in found.as_slice() {
+        if let Some(e) = entry(l, i) {
+            apart.push((i, l.ranks.get(e.node).copied().unwrap_or(0)));
+        }
+    }
+    if apart.len() == 0 {
+        return found;
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut next: usize = 0;
+    for &i in found.as_slice() {
+        if entry(l, i).is_some() {
+            continue;
+        }
+        let r = rank(d, l, i);
+        for k in next..apart.len() {
+            let Some(&(j, at)) = apart.get(k) else {
+                break
+            };
+            if at >= r {
+                break;
+            }
+            out.push(j);
+            next = k.saturating_add(1);
+        }
+        out.push(i);
+    }
+    for k in next..apart.len() {
+        if let Some(&(j, _)) = apart.get(k) {
+            out.push(j);
+        }
+    }
+    out
+}
+
+/// Draws the pieces of `e`, inside what clips them.
+pub fn draw(d: &Doc, l: &Layout, out: &mut Vec<Item>, e: Lifted, adv: &mut Advances) {
+    let Some(b) = get(l.boxes.as_slice(), e.owner) else {
+        return
+    };
+    let f = visual_of(d, e.node).flow;
+    if f.faded {
+        return;
+    }
+    let mut opened: usize = 0;
+    if let Some((x, y, w, h)) = clip_around(d, l.boxes.as_slice(), &l.maps, e.owner) {
+        out.push(Item::Clip { x, y, w, h });
+        corners_around(d, l.boxes.as_slice(), &l.maps, e.owner, out);
+        opened = opened.saturating_add(1);
+    }
+    if b.kind != Kind::Anonymous && b.kind != Kind::Root && visual_of(d, b.node).flow.clips {
+        open_clip(d, out, b);
+        opened = opened.saturating_add(1);
+    }
+    let alpha = f.alpha;
+    if alpha < 255 {
+        out.push(Item::Fade { alpha: alpha as u32 });
+    }
+    inline_content(d, l, out, e.owner, adv, Some(Some(e.node)));
+    if alpha < 255 {
+        out.push(Item::Unfade);
+    }
+    for _ in 0..opened {
+        out.push(Item::Unclip);
+    }
+}
+
+/// The element drawn apart that inline element `n` is in, or is.
+pub fn around(d: &Doc, l: &Layout, n: usize) -> Option<usize> {
+    if l.lifted.len() == 0 {
+        return None;
+    }
+    let mut at = Some(n);
+    for _ in 0..512 {
+        let m = at?;
+        for e in l.lifted.as_slice() {
+            if e.node == m {
+                return Some(m);
+            }
+        }
+        // Not past the element's block.
+        if crate::style_of(d, m).display != css::cascade::Display::Inline {
+            return None;
+        }
+        at = d.dom.parent(m);
+    }
+    None
+}
+
+/// The `z-index` element `n` is drawn at.
+pub fn level(d: &Doc, n: usize) -> i64 {
+    clamp(visual_of(d, n).flow.z)
+}

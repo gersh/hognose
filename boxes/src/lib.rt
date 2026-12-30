@@ -51,6 +51,11 @@ pub mod order;
 pub mod wbr;
 pub mod wrap;
 pub mod line_clamp;
+pub mod cloned;
+pub mod collapse;
+pub mod columns;
+pub mod features;
+pub mod text_box;
 pub mod text_shadow;
 pub mod ellipsis;
 pub mod fieldset;
@@ -81,6 +86,7 @@ pub mod want;
 pub mod position;
 pub mod round;
 pub mod spacing;
+pub mod spans;
 pub mod spread;
 pub mod backdrop;
 pub mod balance;
@@ -92,6 +98,12 @@ pub mod svg_css;
 mod matrix;
 pub mod turned;
 mod window;
+pub mod valign;
+pub mod hit_parts;
+pub mod lifted;
+pub mod relative;
+pub mod split;
+pub mod table_tree;
 pub mod svg_file;
 pub mod svg_grad;
 pub mod svg_image;
@@ -132,6 +144,9 @@ pub enum Kind {
     Row,
     Cell,
 }
+
+/// The element of a box that has none: past every element, so its styles are the initial ones.
+pub const NOBODY: usize = usize::MAX;
 
 /// A box. Its rectangle is its border box: relative to its parent's border box until layout
 /// finishes, then on the page.
@@ -189,6 +204,16 @@ pub struct Box {
     pub row_span: usize,
     /// A list item's marker.
     pub marker: Option<Vec<u8>>,
+    /// For an anonymous table, the element it is in: its own `node` is `NOBODY`.
+    pub anon: Option<usize>,
+    /// The outermost inline element around the box, inside its parent box's element, that is
+    /// positioned or partly transparent, so the box is drawn as a positioned one is.
+    pub layer: Option<usize>,
+    /// Which of the layout's `lifted` are on its lines: the first, and the end.
+    pub lifted: (usize, usize),
+    /// For an absolutely positioned box whose containing block is an inline element: that
+    /// block's left, top, width and height, from the border box of the block it is in.
+    pub held: Option<(i64, i64, i64, i64)>,
     /// A row's row group (`tbody`, `thead`, `tfoot`), which has no box of its own.
     pub group: Option<usize>,
     /// Whether the box floats, and to which side.
@@ -199,8 +224,6 @@ pub struct Box {
     /// Whether the box is a grid container (`flex` is set too).
     pub grid: bool,
     pub item: bool,
-    /// Whether the box is absolutely positioned (`absolute` or `fixed`): out of the flow, placed
-    /// by `position::place` once the boxes in flow are.
     /// A closed `<details>`'s slot for its content (all but its first summary): laid out at the
     /// details' width but no height, a formatting context of its own, and drawn and hit nowhere
     /// (HTML §15.3.10; Chromium's `content-visibility: hidden` slot).
@@ -217,7 +240,24 @@ pub struct Box {
     /// edge (the right one, for columns right to left), once they are sized.
     pub col_edges: Vec<(i64, i64)>,
     pub row_edges: Vec<(i64, i64)>,
+    /// Whether the box is absolutely positioned (`absolute` or `fixed`): out of the flow, placed
+    /// by `position::place` once the boxes in flow are.
     pub out: bool,
+    /// In the columns of a multi-column container: its place and size in their single column,
+    /// and, where it is broken across columns, its fragments' (left, top, width, height) from
+    /// its own top left, in order.
+    pub home: Option<[i64; 4]>,
+    pub pieces: Vec<[i64; 4]>,
+    /// For a multi-column container: the boxes that went into its columns, and where the rules
+    /// between them are drawn (middle, top, height), from its top left.
+    pub columned: Vec<usize>,
+    pub rules: Vec<[i64; 3]>,
+    /// For a table: what is known of its columns.
+    pub columns: columns::Grid,
+    /// For a table and its cells: whether their borders collapse; and the row a cell starts in,
+    /// known in such a table only.
+    pub collapsed: bool,
+    pub row: usize,
 }
 
 pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
@@ -234,6 +274,13 @@ pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
         area_h: None,
         col_edges: Vec::new(),
         row_edges: Vec::new(),
+        home: None,
+        pieces: Vec::new(),
+        columned: Vec::new(),
+        rules: Vec::new(),
+        columns: columns::none(),
+        collapsed: false,
+        row: 0,
         x: 0,
         y: 0,
         w: 0,
@@ -260,6 +307,10 @@ pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
         span: 1,
         row_span: 1,
         marker: None,
+        anon: None,
+        layer: None,
+        lifted: (0, 0),
+        held: None,
         group: None,
         float: visual::Float::None,
         flex: false,
@@ -329,12 +380,19 @@ pub struct Frag {
     pub shown: bool,
     /// How far its baseline is below the line's, from `vertical-align: sub` and `super`.
     pub shift: i64,
+    /// How far its baseline is below the line's in all, on the line it is on.
+    pub raise: i64,
     /// The kerning with the next word added to its width, which bidi takes back if they are
     /// drawn apart.
     pub kern: i64,
     /// The width of the hyphen shown at the end of the piece, which ends in a soft hyphen where
     /// its line breaks (in `width` too); 0 for none.
     pub hyphen: i64,
+    /// For an inline element's edge: whether a block interrupts it there, so it has no margin,
+    /// border or padding.
+    pub cut: bool,
+    /// Whether it was added at a line's end (`cloned`).
+    pub extra: bool,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -354,6 +412,13 @@ pub struct Ifc {
     pub owner: usize,
     pub frags: Vec<Frag>,
     pub lines: Vec<Line>,
+    /// For each line in turn, how far below its baseline those of the inline elements open from
+    /// earlier lines are, the outermost first.
+    pub raised: Vec<i64>,
+    /// How far each line was moved into its column, in a multi-column container.
+    pub moved: Vec<(i64, i64)>,
+    /// The mark that ends its last line shown, with `-webkit-line-clamp`.
+    pub dots: Option<line_clamp::Dots>,
 }
 
 /// An inline element's border box on one line, on the page.
@@ -364,10 +429,12 @@ pub struct Span {
     pub y: i64,
     pub w: i64,
     pub h: i64,
-    /// Whether the element starts and ends on this line, so this piece has its left and
-    /// right borders.
+    /// Whether this piece has the element's left and right borders: it starts and ends on this
+    /// line (ends and starts, right to left).
     pub first: bool,
     pub last: bool,
+    /// Whether the element ends on this line.
+    pub ended: bool,
     /// The box whose lines it is on, or that it is in.
     pub owner: usize,
 }
@@ -393,6 +460,13 @@ pub struct Layout {
     pub boxes: Vec<Box>,
     pub ifcs: Vec<Ifc>,
     pub spans: Vec<Span>,
+    /// The parts of inline elements that the blocks in them take, each as wide as the block the
+    /// element is in. They count toward the element's rectangle and draw nothing.
+    pub wraps: Vec<Span>,
+    /// The inline elements drawn apart from their lines, by box.
+    pub lifted: Vec<lifted::Lifted>,
+    /// Each node's place in tree order, if any element is drawn apart.
+    pub ranks: Vec<usize>,
     /// The page's width and height, in 1/64 pixels.
     pub width: i64,
     pub height: i64,
@@ -508,7 +582,7 @@ pub fn face_of(d: &Doc, n: usize) -> usize {
     family + if s.bold { 1 } else { 0 }
 }
 
-/// The row groups' boxes as laid out: each the union of its rows, from its table's corner.
+/// The row groups' boxes as laid out: each the union of its rows.
 fn groups(boxes: &[Box]) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
     for (i, b) in boxes.iter().enumerate() {
@@ -522,19 +596,13 @@ fn groups(boxes: &[Box]) -> Vec<Span> {
                 let y0 = s.y.min(b.y);
                 let x1 = block::add(s.x, s.w).max(block::add(b.x, b.w));
                 let y1 = block::add(s.y, s.h).max(block::add(b.y, b.h));
-                *s = Span { node: g, x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), first: true, last: true, owner: s.owner };
+                *s = Span { x: x0, y: y0, w: block::sub(x1, x0), h: block::sub(y1, y0), ..*s };
                 found = true;
                 break;
             }
         }
         if !found {
-            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true, owner: b.parent });
-        }
-    }
-    for s in out.iter_mut() {
-        if let Some(b) = boxes.get(s.owner) {
-            s.x = block::sub(s.x, b.x);
-            s.y = block::sub(s.y, b.y);
+            out.push(Span { node: g, x: b.x, y: b.y, w: b.w, h: b.h, first: true, last: true, ended: true, owner: b.parent });
         }
     }
     out
@@ -613,10 +681,25 @@ pub fn container_sizes(d: &Doc, l: &Layout) -> Vec<css::container::Container> {
 /// How often a page with `content-visibility: auto` is laid out at most.
 const ROUNDS: usize = 4;
 
-/// Sizes the boxes and puts them on the page, transformed; also the row groups' places in their
-/// tables, and the boxes' maps and scales. The viewport's content starts at `left`.
-fn arrange(d: &Doc, root: usize, adv: &mut text::Advances, left: i64, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) -> (Vec<Span>, (turned::Maps, Vec<(i64, i64)>)) {
-    sized(d, boxes, ifcs);
+/// What `arrange` finds besides the boxes' places: the pieces of the inline elements on lines,
+/// the parts of tables with no box (row groups and columns), the parts of inline elements that
+/// blocks take, and the boxes' maps and scales.
+#[derive(Drop)]
+struct Placed {
+    spans: Vec<Span>,
+    parts: Vec<Span>,
+    wraps: Vec<Span>,
+    maps: turned::Maps,
+    scales: Vec<(i64, i64)>,
+}
+
+/// Sizes the boxes and puts them on the page, transformed. The viewport's content starts at
+/// `left`.
+fn arrange(d: &Doc, root: usize, adv: &mut text::Advances, left: i64, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) -> Placed {
+    // Collapsed borders have the widths the tables settle on.
+    let first = collapse::settle(d, boxes);
+    let flat = Doc { visuals: if first.len() > 0 { first.as_slice() } else { d.visuals }, ..*d };
+    sized(&flat, boxes, ifcs);
     let wider = column::wider(boxes.as_slice());
     if wider.len() > 0 {
         // Containers that shrink to fit columns, known only now: once more with their widths.
@@ -631,8 +714,12 @@ fn arrange(d: &Doc, root: usize, adv: &mut text::Advances, left: i64, boxes: &mu
         }
         *boxes = again;
         *ifcs = lines;
-        sized(d, boxes, ifcs);
+        // (The styles are those found before: the tables are the same.)
+        let _ = collapse::settle(d, boxes);
+        sized(&flat, boxes, ifcs);
     }
+    let d = &flat;
+    let wraps = relative::wraps(d, boxes.as_slice());
     block::place(boxes);
     position::place(d, boxes);
     if left > 0 {
@@ -640,8 +727,18 @@ fn arrange(d: &Doc, root: usize, adv: &mut text::Advances, left: i64, boxes: &mu
             b.x = block::add(b.x, left);
         }
     }
-    let groups = groups(boxes);
-    (groups, turned::transform(d, boxes))
+    let mut spans = spans::spans(d, boxes, ifcs);
+    let mut wraps = relative::placed(d, boxes.as_slice(), spans.as_slice(), wraps);
+    relative::move_lines(d, boxes.as_slice(), ifcs);
+    let mut parts = groups(boxes);
+    columns::spans(d, boxes.as_slice(), &mut parts);
+    // The transforms move and scale these with the boxes they are in.
+    let laid: Vec<(i64, i64)> = boxes.iter().map(|b| (b.x, b.y)).collect();
+    let (maps, scales) = turned::transform(d, boxes);
+    for v in [&mut spans, &mut parts, &mut wraps] {
+        turned::follow(boxes.as_slice(), laid.as_slice(), scales.as_slice(), v);
+    }
+    Placed { spans, parts, wraps, maps, scales }
 }
 
 /// Gives the boxes their widths and heights.
@@ -650,6 +747,7 @@ fn sized(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
     block::widths(d, boxes, ifcs);
     block::heights(d, boxes, ifcs);
     definite::settle(d, boxes, ifcs);
+    relative::settle(d, boxes, ifcs);
 }
 
 /// Lays out the document under `root` (its `html` element) at the viewport `d.width` ×
@@ -663,18 +761,18 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
     let d = &narrowed;
     let mut adv = text::Advances::new();
     let (mut boxes, mut ifcs) = build::build(d, root, &mut adv);
-    let (groups, (maps, scales)) = if contain::hide(d, &mut boxes) {
+    let placed = if contain::hide(d, &mut boxes) {
         // First with the content of every `content-visibility: auto` box skipped, then again with
         // that of the boxes this puts near the viewport, and of those in them.
         let mut judged: Vec<bool> = Vec::new();
         for _ in 0..boxes.len() {
             judged.push(false);
         }
-        let mut done = (Vec::new(), (turned::none(), Vec::new()));
+        let mut done = Placed { spans: Vec::new(), parts: Vec::new(), wraps: Vec::new(), maps: turned::none(), scales: Vec::new() };
         for round in 0..ROUNDS {
             let (mut b, mut f) = (boxes.clone(), ifcs.clone());
             done = arrange(d, root, &mut adv, frame[0], &mut b, &mut f);
-            let shown = contain::near(d, b.as_slice(), &done.1.0, &mut judged);
+            let shown = contain::near(d, b.as_slice(), &done.maps, &mut judged);
             if shown.len() == 0 || round == ROUNDS - 1 {
                 boxes = b;
                 ifcs = f;
@@ -690,15 +788,13 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
     } else {
         arrange(d, root, &mut adv, frame[0], &mut boxes, &mut ifcs)
     };
-    let mut spans = inline::spans(d, &boxes, &ifcs);
-    let culled = inline::culled_spans(d, spans.as_slice());
+    let Placed { spans, parts, wraps, maps, scales } = placed;
+    let mut spans = spans;
+    let lifted = lifted::find(d, &mut boxes, ifcs.as_slice());
+    let ranks = if lifted.len() > 0 { control::tree_rank(d) } else { Vec::new() };
+    let culled = spans::culled_spans(d, spans.as_slice());
     spans.extend_from_slice(culled.as_slice());
-    for s in groups.as_slice() {
-        if let Some(b) = boxes.get(s.owner) {
-            spans.push(Span { x: block::add(b.x, s.x), y: block::add(b.y, s.y), ..*s });
-        }
-    }
-    turned::scale_spans(boxes.as_slice(), scales.as_slice(), &mut spans);
+    spans.extend_from_slice(parts.as_slice());
     let width = full.max(0).min(1 << 20) * 64;
     let mut height = d.height.max(0).min(1 << 20) * 64;
     if boxes.len() > 0 {
@@ -715,5 +811,5 @@ pub fn layout(d: &Doc, root: usize) -> Layout {
             shapes.append(&mut svg_box::boxes(d, b.node, area, maps.over(i)));
         }
     }
-    Layout { boxes, ifcs, spans, width, height, canvas, shapes, maps, scales }
+    Layout { boxes, ifcs, spans, wraps, lifted, ranks, width, height, canvas, shapes, maps, scales }
 }

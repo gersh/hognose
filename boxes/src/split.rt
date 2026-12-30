@@ -1,0 +1,334 @@
+//! Blocks inside inline elements (CSS 2.1 §9.2.1.1) and table parts outside tables (§17.2.1).
+//!
+//! A block container's content is taken as a list of steps: its children, and the edges of the
+//! inline elements among them that hold a block, whose own children are steps in their place. The
+//! blocks divide the list into runs of inline content, each in an anonymous block. An inline
+//! element that a block divides is closed at the end of one run and opened again in the next,
+//! with no margin, border or padding where it is cut. A run of table parts among blocks goes in
+//! an anonymous table of its own.
+
+use crate::build::{Builder, Level, Work, block_box, block_display, block_level, float_box, floated, flag, level, opaque, push_box, table_part, take_inside};
+use crate::{Doc, Kind, style_of, visual_of};
+use css::cascade::{Display, WhiteSpace};
+
+/// What a step is.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Edge {
+    /// A child, with all that is in it.
+    Child,
+    /// Where an inline element starts, and where it goes on after a block.
+    Open,
+    Reopen,
+    /// Where it ends, and where a block interrupts it.
+    Close,
+    Cut,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Step {
+    pub node: usize,
+    pub edge: Edge,
+}
+
+/// Which elements hold a block outside any box between (`deep`), and which are taken apart
+/// into steps among blocks (`split`): those inline ones that do, and those with `display:
+/// contents` that hold a block or a table part.
+pub fn holders(d: &Doc, order: &[usize]) -> (Vec<bool>, Vec<bool>) {
+    let mut deep: Vec<bool> = Vec::new();
+    let mut split: Vec<bool> = Vec::new();
+    for _ in 0..d.dom.len() {
+        deep.push(false);
+        split.push(false);
+    }
+    let count = order.len();
+    for j in 0..count {
+        let Some(&n) = order.get(count.saturating_sub(j).saturating_sub(1)) else {
+            continue
+        };
+        let mut block = false;
+        let mut part = false;
+        for &c in d.dom.children(n) {
+            if d.dom.element(c).is_none() {
+                continue;
+            }
+            let s = style_of(d, c).display;
+            if s == Display::None || floated(d, c) || crate::object::absent(d.dom, c) {
+                continue;
+            }
+            if s == Display::Inline || s == Display::Contents {
+                if flag(deep.as_slice(), c) && !opaque(d, c) {
+                    block = true;
+                }
+                if s == Display::Contents && flag(split.as_slice(), c) {
+                    part = true;
+                }
+            } else if table_part(d, c) {
+                part = true;
+            } else if block_display(s) {
+                block = true;
+            }
+        }
+        if n < deep.len() && n < split.len() {
+            deep[n] = block;
+            split[n] = block || (part && d.dom.element(n).is_some() && style_of(d, n).display == Display::Contents);
+        }
+    }
+    (deep, split)
+}
+
+/// `nodes` as steps.
+pub fn children(nodes: &[usize]) -> Vec<Step> {
+    let mut out: Vec<Step> = Vec::new();
+    for &n in nodes {
+        out.push(Step { node: n, edge: Edge::Child });
+    }
+    out
+}
+
+/// Puts `nodes` on the stack `todo`, the first on top.
+pub fn push_children(todo: &mut Vec<Step>, nodes: &[usize]) {
+    let count = nodes.len();
+    for j in 0..count {
+        if let Some(&n) = nodes.get(count.saturating_sub(j).saturating_sub(1)) {
+            todo.push(Step { node: n, edge: Edge::Child });
+        }
+    }
+}
+
+/// Element `n`'s children, those of a `display: contents` child in its place.
+pub fn flat_children(d: &Doc, n: usize) -> Vec<usize> {
+    let mut todo: Vec<Step> = Vec::new();
+    push_children(&mut todo, d.dom.children(n));
+    let mut out: Vec<usize> = Vec::new();
+    for _ in 0..d.dom.len().saturating_add(1) {
+        let Some(s) = todo.pop() else {
+            break
+        };
+        if d.dom.element(s.node).is_some() && style_of(d, s.node).display == Display::Contents {
+            push_children(&mut todo, d.dom.children(s.node));
+        } else {
+            out.push(s.node);
+        }
+    }
+    out
+}
+
+/// Whether the steps hold a block or a table part, so they aren't all on lines.
+pub fn divided(st: &Builder, steps: &[Step]) -> bool {
+    // In an inline element, table parts make an inline table.
+    let mut inside: usize = 0;
+    for s in steps {
+        match s.edge {
+            Edge::Child => {
+                let l = level(st.d, st.split.as_slice(), s.node);
+                if block_level(l) || (inside == 0 && (l == Level::Split || l == Level::Part)) {
+                    return true;
+                }
+            }
+            Edge::Open | Edge::Reopen => inside = inside.saturating_add(1),
+            Edge::Close | Edge::Cut => inside = inside.saturating_sub(1),
+        }
+    }
+    false
+}
+
+/// `steps` with the elements that hold a block taken apart.
+fn expanded(st: &Builder, steps: &[Step]) -> Vec<Step> {
+    let mut todo: Vec<Step> = Vec::new();
+    let count = steps.len();
+    for j in 0..count {
+        if let Some(s) = steps.get(count.saturating_sub(j).saturating_sub(1)) {
+            todo.push(*s);
+        }
+    }
+    let mut out: Vec<Step> = Vec::new();
+    for _ in 0..st.d.dom.len().saturating_mul(2).saturating_add(count).saturating_add(8) {
+        let Some(s) = todo.pop() else {
+            break
+        };
+        if s.edge != Edge::Child || level(st.d, st.split.as_slice(), s.node) != Level::Split {
+            out.push(s);
+            continue;
+        }
+        if style_of(st.d, s.node).display != Display::Contents {
+            out.push(Step { node: s.node, edge: Edge::Open });
+            todo.push(Step { node: s.node, edge: Edge::Close });
+        }
+        push_children(&mut todo, st.d.dom.children(s.node));
+    }
+    out
+}
+
+/// Whether inline element `n`'s edge (its start one with `start`) keeps the line it is on from
+/// being empty: it has a border or padding, or a margin outside quirks mode (as Chromium has
+/// it; CSS 2.1 §9.4.2 counts any).
+pub fn edge_shows(d: &Doc, n: usize, start: bool) -> bool {
+    let v = visual_of(d, n);
+    let (margin, border, padding) = if start != style_of(d, n).rtl {
+        (v.margin.left, v.border_left.width, v.padding.left)
+    } else {
+        (v.margin.right, v.border_right.width, v.padding.right)
+    };
+    border != 0 || crate::spans::pads(padding) || (crate::spans::pads(margin) && d.dom.quirks == html::Quirks::No)
+}
+
+/// Whether text node `n` is white space that isn't kept.
+pub fn collapses(d: &Doc, n: usize) -> bool {
+    let ws = style_of(d, n).white_space;
+    ws != WhiteSpace::Pre && ws != WhiteSpace::PreWrap && crate::build::blank(d, n)
+}
+
+/// Whether a run shows anything on a line.
+fn shows(st: &Builder, run: &[Step]) -> bool {
+    for s in run {
+        let yes = match s.edge {
+            Edge::Open => edge_shows(st.d, s.node, true),
+            Edge::Close => edge_shows(st.d, s.node, false),
+            Edge::Reopen | Edge::Cut => false,
+            Edge::Child => match level(st.d, st.split.as_slice(), s.node) {
+                Level::Text => !collapses(st.d, s.node),
+                Level::Hidden | Level::Float => false,
+                _ => true,
+            },
+        };
+        if yes {
+            return true;
+        }
+    }
+    false
+}
+
+/// The anonymous box in `parent` for `run`, in element `node`, if it shows anything on a line.
+/// If not, its floats are blocks among blocks.
+pub fn run_box(st: &mut Builder, parent: usize, node: usize, run: Vec<Step>) -> Option<usize> {
+    if shows(st, run.as_slice()) {
+        let a = push_box(&mut st.boxes, Kind::Anonymous, node, parent);
+        let list = st.lists.len();
+        st.lists.push(run);
+        st.work.push(Work { b: a, node, from: 0, to: 0, list: Some(list) });
+        return Some(a);
+    }
+    for s in run.as_slice() {
+        if s.edge == Edge::Child && level(st.d, st.split.as_slice(), s.node) == Level::Float {
+            float_box(st, parent, s.node);
+        }
+    }
+    None
+}
+
+/// The run so far ends at a block: its box, if it has one, with the elements in `open`
+/// interrupted there and open again in the next run. An inside list marker in `lead` goes on
+/// its line, or on one of its own.
+fn end_run(st: &mut Builder, w: Work, run: &mut Vec<Step>, open: &[usize], lead: &mut Option<crate::Frag>) {
+    let mut ended = run.clone();
+    let count = open.len();
+    run.clear();
+    for j in 0..count {
+        if let Some(&n) = open.get(count.saturating_sub(j).saturating_sub(1)) {
+            ended.push(Step { node: n, edge: Edge::Cut });
+        }
+        if let Some(&n) = open.get(j) {
+            run.push(Step { node: n, edge: Edge::Reopen });
+        }
+    }
+    let first = run_box(st, w.b, w.node, ended);
+    if let Some(m) = lead.take() {
+        let a = match first {
+            Some(a) => a,
+            None => {
+                let a = push_box(&mut st.boxes, Kind::Anonymous, w.node, w.b);
+                st.work.push(Work { b: a, node: w.node, from: 0, to: 0, list: None });
+                a
+            }
+        };
+        st.inside.push((a, m));
+    }
+}
+
+/// The boxes of `steps`, some of them blocks, in box `w.b`.
+pub fn blocks(st: &mut Builder, w: Work, steps: &[Step]) {
+    // An inside marker goes on the line of what comes before the first block, or on a line of
+    // its own before it.
+    let mut lead = take_inside(st, w.b);
+    let all = expanded(st, steps);
+    let mut run: Vec<Step> = Vec::new();
+    // The inline elements open.
+    let mut open: Vec<usize> = Vec::new();
+    // Table parts in a row, and what comes after them that isn't shown between two.
+    let mut parts: Vec<usize> = Vec::new();
+    let mut held: Vec<Step> = Vec::new();
+    for &s in all.as_slice() {
+        let l = if s.edge == Edge::Child { level(st.d, st.split.as_slice(), s.node) } else { Level::Inline };
+        if s.edge == Edge::Child && open.len() == 0 {
+            if l == Level::Part {
+                if parts.len() == 0 {
+                    end_run(st, w, &mut run, open.as_slice(), &mut lead);
+                }
+                held.clear();
+                parts.push(s.node);
+                continue;
+            }
+            if parts.len() > 0 && (l == Level::Hidden || (l == Level::Text && collapses(st.d, s.node))) {
+                held.push(s);
+                continue;
+            }
+        }
+        if parts.len() > 0 {
+            crate::table_tree::table(st, w.b, crate::NOBODY, parts.as_slice(), Some(w.node));
+            parts.clear();
+            run.extend_from_slice(held.as_slice());
+            held.clear();
+        }
+        if s.edge == Edge::Child && block_level(l) {
+            end_run(st, w, &mut run, open.as_slice(), &mut lead);
+            block_box(st, w.b, s.node, l);
+            continue;
+        }
+        if s.edge == Edge::Open {
+            open.push(s.node);
+        } else if s.edge == Edge::Close {
+            let _ = open.pop();
+        }
+        run.push(s);
+    }
+    if parts.len() > 0 {
+        crate::table_tree::table(st, w.b, crate::NOBODY, parts.as_slice(), Some(w.node));
+    }
+    let _ = run_box(st, w.b, w.node, run);
+}
+
+/// The table parts in a row inside an inline element, from `first`: those next on the stack
+/// `todo`, less what isn't shown between two (CSS 2.1 §17.2.1).
+pub fn gather(st: &Builder, todo: &mut Vec<Step>, first: usize) -> Vec<usize> {
+    let mut parts: Vec<usize> = Vec::new();
+    parts.push(first);
+    let mut held: Vec<Step> = Vec::new();
+    for _ in 0..st.d.dom.len().saturating_add(1) {
+        let Some(s) = todo.last().copied() else {
+            break
+        };
+        if s.edge != Edge::Child {
+            break;
+        }
+        let l = level(st.d, st.split.as_slice(), s.node);
+        if l == Level::Part {
+            parts.push(s.node);
+            held.clear();
+        } else if l == Level::Hidden || (l == Level::Text && collapses(st.d, s.node)) {
+            held.push(s);
+        } else if l != Level::Split {
+            break;
+        }
+        let _ = todo.pop();
+        if l == Level::Split {
+            push_children(todo, st.d.dom.children(s.node));
+        }
+    }
+    let count = held.len();
+    for j in 0..count {
+        if let Some(s) = held.get(count.saturating_sub(j).saturating_sub(1)) {
+            todo.push(*s);
+        }
+    }
+    parts
+}

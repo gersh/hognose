@@ -25,6 +25,7 @@ mod declared;
 pub mod decor;
 mod ease;
 pub mod flow;
+pub mod fragment;
 pub mod grid;
 pub mod grid_template;
 pub mod legacy_box;
@@ -42,6 +43,7 @@ pub mod scrollbar;
 pub mod tiles;
 pub mod transform;
 pub mod turn;
+pub mod typeset;
 
 /// The pointer shapes `cursor` names: `auto`; `default` and the other arrows; `pointer`; and
 /// `text` (with `vertical-text`).
@@ -141,6 +143,10 @@ pub struct Border {
 /// An element's computed box properties.
 #[derive(Clone, Copy, Drop)]
 pub struct Visual {
+    /// How the box is broken across columns and lines, and trimmed (`fragment`).
+    pub fragment: fragment::Fragment,
+    /// The font features its text is set with (`typeset`).
+    pub typeset: typeset::Typeset,
     pub color: u32,
     pub background: u32,
     /// In 1/64 pixels.
@@ -179,8 +185,11 @@ pub struct Visual {
     pub max_width: Len,
     pub max_height: Len,
     pub border_box: bool,
-    /// `border-spacing`, in 1/64 pixels.
+    /// `border-spacing`, in 1/64 pixels: between columns, and between rows.
     pub spacing: i64,
+    pub spacing_down: i64,
+    /// `table-layout: fixed`.
+    pub fixed_columns: bool,
     pub valign: VAlign,
     /// Floats, clearance, flex layout and formatting contexts.
     pub flow: Flow,
@@ -419,7 +428,14 @@ const SNAP: usize = 166;
 const TRANSFORM_BOX: usize = 176;
 /// `content`, when it is an image.
 const CONTENT: usize = 177;
-pub const PROPS: usize = 178;
+/// How boxes break across columns and lines, and are trimmed (`fragment::COUNT` of them).
+const FRAGMENT: usize = 178;
+/// The font features of text (`typeset::COUNT` of them).
+const TYPESET: usize = 191;
+/// `border-spacing` between rows (`SPACING` is between columns), and `table-layout`.
+const SPACING_DOWN: usize = 195;
+const TABLE_LAYOUT: usize = 196;
+pub const PROPS: usize = 197;
 /// SVG's geometry properties (`motion::geometry`) come after them: so few elements have one that
 /// they are kept in a list of their own.
 pub(crate) const SHAPED: usize = PROPS;
@@ -491,7 +507,11 @@ pub fn families_apart() -> bool
         && LEGACY_BOX + legacy_box::COUNT <= SNAP
         && SNAP + scroll_snap::COUNT <= TRANSFORM_BOX
         && TRANSFORM_BOX < CONTENT
-        && CONTENT < PROPS
+        && CONTENT < FRAGMENT
+        && FRAGMENT + fragment::COUNT <= TYPESET
+        && TYPESET + typeset::COUNT <= SPACING_DOWN
+        && SPACING_DOWN < TABLE_LAYOUT
+        && TABLE_LAYOUT < PROPS
 }
 
 const MEDIUM: i64 = 16 * 64;
@@ -500,6 +520,8 @@ pub fn initial() -> Visual {
     let none = Border { width: 0, style: BorderStyle::None, color: 0xff000000, current: true };
     let zero = Sides { top: Len::Px(0), right: Len::Px(0), bottom: Len::Px(0), left: Len::Px(0) };
     Visual {
+        fragment: fragment::initial(),
+        typeset: typeset::initial(),
         color: 0xff000000,
         background: 0,
         font_size: MEDIUM,
@@ -526,6 +548,8 @@ pub fn initial() -> Visual {
         max_height: Len::Unlimited,
         border_box: false,
         spacing: 0,
+        spacing_down: 0,
+        fixed_columns: false,
         valign: VAlign::Baseline,
         flow: flow::initial(),
         cq: [-1, -1],
@@ -567,10 +591,12 @@ pub fn initial() -> Visual {
 }
 
 fn inherited(p: usize) -> bool {
-    p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == CAPTION_SIDE || p == BORDER_COLLAPSE
+    p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == SPACING_DOWN || p == CAPTION_SIDE || p == BORDER_COLLAPSE
         || p == LETTER_SPACING || p == WORD_SPACING || p == SMALL_CAPS || p == DECOR + decor::TEXT_SHADOW
         || p == OVERFLOW_WRAP || p == WORD_BREAK || p == TEXT_LINE + textline::OFFSET || p == TEXT_INDENT
         || p == TEXT_INDENT_KEYS || p == SKIP_INK || p == SCROLLBAR_COLOR || p == ACCENT
+        || p == FRAGMENT + fragment::ORPHANS || p == FRAGMENT + fragment::WIDOWS
+        || p == FRAGMENT + fragment::EDGE || (p >= TYPESET && p < TYPESET + typeset::COUNT)
 }
 
 /// The property that is number `p` in `transform`.
@@ -917,6 +943,20 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             _ => 0,
         },
     };
+    let down = spec(SPACING_DOWN);
+    v.spacing_down = match source(down, SPACING_DOWN) {
+        From::Parent => parent.spacing_down,
+        From::Init => 0,
+        From::Own => match down {
+            Spec::Length(x, u) => to_px(x, u, &b).max(0),
+            _ => 0,
+        },
+    };
+    v.fixed_columns = match spec(TABLE_LAYOUT) {
+        Spec::Key(k) => k == 1,
+        Spec::Inherit => parent.fixed_columns,
+        _ => false,
+    };
     // Spacing is a length (`em` of the element's own size), positive or negative.
     let spacing_of = |p: usize, inherited: i64| -> i64 {
         let sp = spec(p);
@@ -1215,6 +1255,16 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         // Drawn through its mask instead.
         v.flow.masked = false;
     }
+    let mut fs: Vec<Spec> = Vec::new();
+    for k in 0..fragment::COUNT {
+        fs.push(spec(FRAGMENT + k));
+    }
+    v.fragment = fragment::resolve(fs.as_slice(), &parent.fragment, &b, v.color);
+    let mut ts: Vec<Spec> = Vec::new();
+    for k in 0..typeset::COUNT {
+        ts.push(spec(TYPESET + k));
+    }
+    v.typeset = typeset::resolve(ts.as_slice(), &parent.typeset, c.table.as_slice());
     let mut ls: Vec<Spec> = Vec::new();
     for k in 0..textline::COUNT {
         ls.push(spec(TEXT_LINE + k));
@@ -1376,6 +1426,8 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
     let mut root_size = MEDIUM;
     let mut root_lh = line_height(&initial());
     let mut first = true;
+    // Whether the root's `overflow` clips, for the viewport.
+    let mut root_clips = false;
     // Each element's custom properties, by number in `maps`: an element that declares none
     // shares its parent's.
     let mut maps: Vec<Vars> = [Vars::new()].to_vec();
@@ -1469,25 +1521,6 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             if matches!(dom.element(e), Some(x) if x.name.starts_with(b"::")) {
                 v.content = 0;
             }
-            // Collapsed borders: a table and its cells each own half of the borders they share,
-            // and the table has no spacing. (Each takes half its own border: the collapsed
-            // border where neighbours' widths are equal, as they usually are.)
-            let cell = dom.is_html(e, Tag::Td) || dom.is_html(e, Tag::Th);
-            if v.collapse && (cell || dom.is_html(e, Tag::Table)) {
-                v.border_top.width = v.border_top.width / 2;
-                v.border_right.width = v.border_right.width / 2;
-                v.border_bottom.width = v.border_bottom.width / 2;
-                v.border_left.width = v.border_left.width / 2;
-                if !cell {
-                    v.spacing = 0;
-                }
-            }
-            // Any other table box (`display: table`) has no spacing either. Its cells are
-            // mostly anonymous, so it keeps its whole border: half its own and the half its
-            // edge cells would take of it, where they have none of their own.
-            if v.collapse && !dom.is_html(e, Tag::Table) && tables.get(e).copied().unwrap_or(false) {
-                v.spacing = 0;
-            }
             // A native checkbox or radio button has no borders or padding, as in Chromium.
             if !v.flow.bare && hints::ticks(dom, e) {
                 let i = initial();
@@ -1509,21 +1542,22 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                 v.border_left = i.border_left;
                 v.background = i.background;
             }
-            // The body's `overflow` is the viewport's when the root's is `visible` (CSS Overflow
-            // 3 §3.3): it neither clips the body nor makes it a formatting context.
-            if dom.is_html(e, Tag::Body) && !parent.flow.clips && v.flow.clips {
+            // The root's `overflow` is the viewport's (CSS Overflow 3 §3.3): it doesn't clip the
+            // root's own box. `first` is still set for the root alone.
+            if first && v.flow.clips {
+                root_clips = true;
+                v.flow.unclip();
+            }
+            // The body's is, when the root's is `visible`: it neither clips the body nor makes it
+            // a formatting context.
+            if dom.is_html(e, Tag::Body) && !root_clips && v.flow.clips {
                 if let Some(p) = dom.parent(e) {
                     let root = match dom.parent(p) {
                         Some(q) => dom.element(q).is_none(),
                         None => true,
                     };
                     if dom.is_html(p, Tag::Html) && root {
-                        let out = v.flow.position == Position::Absolute || v.flow.position == Position::Fixed;
-                        v.flow.clips = false;
-                        v.flow.clip_x = false;
-                        v.flow.clip_y = false;
-                        v.flow.scrolls = false;
-                        v.flow.contain = v.flow.flow_root || out;
+                        v.flow.unclip();
                     }
                 }
             }
@@ -1545,9 +1579,11 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             v.mono_generic = parent.mono_generic;
             v.line_height = parent.line_height;
             v.spacing = parent.spacing;
+            v.spacing_down = parent.spacing_down;
             v.letter = parent.letter;
             v.word = parent.word;
             v.small_caps = parent.small_caps;
+            v.typeset = parent.typeset;
             v.breaks = parent.breaks;
             v.collapse = parent.collapse;
             v.flow.visible = parent.flow.visible;
@@ -1597,11 +1633,6 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             styles[e] = v;
         }
     }
-    for k in 0..t.order.len() {
-        if let Some(&e) = t.order.get(k) {
-            collapse_table(dom, e, &mut styles);
-        }
-    }
     grids.math = core::mem::take(&mut c.math);
     zoom::apply(dom, &mut styles, &mut grids);
     (styles, grids)
@@ -1623,58 +1654,6 @@ fn contents_boxes(styles: &[css::cascade::Style]) -> Vec<bool> {
         out.push(s.display == css::cascade::Display::Contents);
     }
     out
-}
-
-/// A collapsed table's border, each side the widest of its own half and its cells' halves there
-/// (their color and style with it): the table and the cells along its edge share the border
-/// between them, the wider winning.
-/// (Every cell is taken for every side: the same where the edge cells' borders are alike.)
-fn collapse_table(dom: &Dom, e: usize, styles: &mut Vec<Visual>) {
-    if e >= styles.len() || !styles[e].collapse || !dom.is_html(e, Tag::Table) {
-        return;
-    }
-    let t = styles[e];
-    let mut sides = [t.border_top, t.border_right, t.border_bottom, t.border_left];
-    let kids = dom.children(e);
-    for i in 0..kids.len() {
-        let Some(&k) = kids.get(i) else {
-            break;
-        };
-        let rows: Vec<usize> = if dom.is_html(k, Tag::Tr) { [k].to_vec() } else { dom.children(k).to_vec() };
-        for j in 0..rows.len() {
-            let Some(&r) = rows.get(j) else {
-                break;
-            };
-            if !dom.is_html(r, Tag::Tr) {
-                continue;
-            }
-            let cells = dom.children(r);
-            for c in 0..cells.len() {
-                let Some(&x) = cells.get(c) else {
-                    break;
-                };
-                if x < styles.len() && (dom.is_html(x, Tag::Td) || dom.is_html(x, Tag::Th)) {
-                    let v = styles[x];
-                    let theirs = [v.border_top, v.border_right, v.border_bottom, v.border_left];
-                    for s in 0..4 {
-                        if let (Some(a), Some(b)) = (sides.get(s).copied(), theirs.get(s).copied()) {
-                            if b.width > a.width {
-                                sides[s] = b;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if e < styles.len() {
-        let mut v = styles[e];
-        v.border_top = sides[0];
-        v.border_right = sides[1];
-        v.border_bottom = sides[2];
-        v.border_left = sides[3];
-        styles[e] = v;
-    }
 }
 
 /// `v` without white space at either end.
