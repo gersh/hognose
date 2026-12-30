@@ -1,0 +1,164 @@
+//! Where scroll containers are scrolled to before anything scrolls them (CSS Scroll Snap 1 §6):
+//! one with a `scroll-snap-type` starts at the nearest position that a snap area in it aligns
+//! at, always (`mandatory`) or if that is close by (`proximity`). What is in it is moved.
+//!
+//! Not done: the page's own snapping, and inline boxes as snap areas.
+
+use crate::block::{add, get, or_zero, sub};
+use crate::sticky::{holder, scroller, shift};
+use crate::{Box, Doc, Kind, style_of, visual_of};
+use visual::scroll_snap::{CENTER, END, START, Snap, numbered};
+
+/// A scroll container that snaps.
+#[derive(Clone, Copy, Drop)]
+struct Port {
+    i: usize,
+    snap: Snap,
+    /// Its snapport's left, top, right and bottom on the page.
+    sides: [i64; 4],
+    /// How far it scrolls, to the left, up, right and down.
+    range: [i64; 4],
+    /// The nearest position found, across and down.
+    to: [Option<i64>; 2],
+}
+
+/// Box `i`'s padding box.
+fn padding_box(b: &Box) -> [i64; 4] {
+    [add(b.x, b.border[3]), add(b.y, b.border[0]), sub(add(b.x, b.w), b.border[1]), sub(add(b.y, b.h), b.border[2])]
+}
+
+/// Scroll container `i`, which snaps as `snap` says.
+fn port(d: &Doc, boxes: &[Box], i: usize, snap: Snap) -> Option<Port> {
+    let b = get(boxes, i)?;
+    let p = padding_box(b);
+    let mut far = p;
+    // What is in it, if nothing between clips it: 1, or 2 if something does.
+    let mut inside: Vec<u8> = Vec::new();
+    inside.push(1);
+    for j in i.saturating_add(1)..boxes.len() {
+        let Some(x) = get(boxes, j) else {
+            break
+        };
+        let h = holder(d, boxes, j);
+        let mut state: u8 = if h >= i && h - i < inside.len() { inside[h - i] } else { 0 };
+        if state == 1 {
+            let (mut r, mut e) = (add(x.x, x.w), add(x.y, x.h));
+            if h == i && !x.out {
+                r = add(r, add(x.margin[1], b.padding[1]));
+                e = add(e, add(x.margin[2], b.padding[2]));
+            }
+            far = [far[0].min(x.x), far[1].min(x.y), far[2].max(r), far[3].max(e)];
+            if x.kind != Kind::Anonymous && visual_of(d, x.node).flow.clips {
+                state = 2;
+            }
+        }
+        inside.push(state);
+    }
+    // Content on the start side isn't scrolled to.
+    let rtl = style_of(d, b.node).rtl;
+    let range = [if rtl { sub(far[0], p[0]) } else { 0 }, 0, if rtl { 0 } else { sub(far[2], p[2]) }, sub(far[3], p[3])];
+    let (w, h) = (sub(p[2], p[0]), sub(p[3], p[1]));
+    let q = snap.padding;
+    let sides = [
+        add(p[0], or_zero(q[3], w).max(0)),
+        add(p[1], or_zero(q[0], h).max(0)),
+        sub(p[2], or_zero(q[1], w).max(0)),
+        sub(p[3], or_zero(q[2], h).max(0)),
+    ];
+    Some(Port { i, snap, sides, range, to: [None, None] })
+}
+
+/// How far a port `[a, b]` scrolls for an area `[s, e]` to align in it as `how` says. One larger
+/// than the port may be anywhere that it covers it.
+fn align(how: u8, a: i64, b: i64, s: i64, e: i64, rtl: bool) -> i64 {
+    let (near, far) = (sub(s, a), sub(e, b));
+    if sub(e, s) > sub(b, a) {
+        return if near <= 0 && far >= 0 { 0 } else if near > 0 { near } else { far };
+    }
+    match how {
+        CENTER => add(near, far) / 2,
+        START => if rtl { far } else { near },
+        END => if rtl { near } else { far },
+        _ => 0,
+    }
+}
+
+/// Scrolls the containers that snap.
+pub fn place(d: &Doc, boxes: &mut Vec<Box>) {
+    if d.grids.snaps.len() == 0 {
+        return;
+    }
+    let mut ports: Vec<Port> = Vec::new();
+    for i in 1..boxes.len() {
+        let Some(b) = get(boxes.as_slice(), i) else {
+            break
+        };
+        let v = visual_of(d, b.node);
+        if v.snap == 0 || b.kind == Kind::Anonymous || !v.flow.scrolls || b.parent == 0 {
+            continue;
+        }
+        let snap = numbered(d.grids, v.snap);
+        if snap.across || snap.down {
+            if let Some(p) = port(d, boxes.as_slice(), i, snap) {
+                ports.push(p);
+            }
+        }
+    }
+    if ports.len() == 0 {
+        return;
+    }
+    for j in 1..boxes.len() {
+        let Some(b) = get(boxes.as_slice(), j) else {
+            break
+        };
+        let v = visual_of(d, b.node);
+        if v.snap == 0 || b.kind == Kind::Anonymous {
+            continue;
+        }
+        let own = numbered(d.grids, v.snap);
+        if own.align == (0, 0) {
+            continue;
+        }
+        let s = scroller(d, boxes.as_slice(), j);
+        let m = own.margin;
+        let r = [sub(b.x, m[3]), sub(b.y, m[0]), add(add(b.x, b.w), m[1]), add(add(b.y, b.h), m[2])];
+        for p in ports.iter_mut() {
+            if p.i != s {
+                continue;
+            }
+            let rtl = match get(boxes.as_slice(), s) {
+                Some(c) => style_of(d, c.node).rtl,
+                None => false,
+            };
+            if p.snap.across && own.align.1 != 0 {
+                let x = align(own.align.1, p.sides[0], p.sides[2], r[0], r[2], rtl);
+                p.to[0] = nearer(p.to[0], x.max(p.range[0]).min(p.range[2]));
+            }
+            if p.snap.down && own.align.0 != 0 {
+                let y = align(own.align.0, p.sides[1], p.sides[3], r[1], r[3], false);
+                p.to[1] = nearer(p.to[1], y.max(p.range[1]).min(p.range[3]));
+            }
+        }
+    }
+    for p in ports.as_slice() {
+        // `proximity` snaps from no further than a third of the snapport.
+        let by = |to: Option<i64>, room: i64| -> i64 {
+            match to {
+                Some(x) if p.snap.mandatory || x.saturating_abs() <= room / 3 => x,
+                _ => 0,
+            }
+        };
+        let (x, y) = (by(p.to[0], sub(p.sides[2], p.sides[0])), by(p.to[1], sub(p.sides[3], p.sides[1])));
+        if x != 0 || y != 0 {
+            shift(d, boxes, p.i, sub(0, x), sub(0, y), false);
+        }
+    }
+}
+
+/// The nearer of two positions to where it is.
+fn nearer(a: Option<i64>, b: i64) -> Option<i64> {
+    match a {
+        Some(a) if a.saturating_abs() <= b.saturating_abs() => Some(a),
+        _ => Some(b),
+    }
+}

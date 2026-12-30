@@ -1,16 +1,13 @@
 //! Grid layout (CSS Grid 1): items placed in the container's rows and columns (`place`), on tracks
-//! sized by the track sizing algorithm (§12): fixed sizes and percentages, `min-content`,
-//! `max-content`, `auto`, `fit-content()`, `minmax()` and `fr`, with intrinsic contributions from
-//! the items, free space shared up to the tracks' limits, flexible tracks, and `auto` tracks
-//! stretched (or else the columns placed by `justify-content`, §10.5). Items are aligned in their areas by `justify-self`/`justify-items` and
+//! sized by the track sizing algorithm (`tracks`) and placed by `justify-content` and
+//! `align-content` (§10.5). Items are aligned in their areas by `justify-self`/`justify-items` and
 //! `align-self`/`align-items` (stretch, start, end, center).
 //!
-//! Not done: baselines, `align-content` other than `normal` (and `justify-content: start` is taken for
-//! `normal`), column subgrids (rows
-//! are in `subgrid`).
+//! Not done: baselines, column subgrids (rows are in `subgrid`).
 
 use crate::block::{add, clamp, edges, get, limits, or_zero, own_height, resolve, specified_width, styled, sub};
 use crate::place::{self, Cell};
+use crate::tracks::{fixed, sizes};
 use crate::want::{Want, down, widths_wanted};
 use crate::{Box, Doc, Kind, visual_of};
 use visual::{Area, Justify, Len, Place, Size, Track, Visual};
@@ -18,8 +15,6 @@ use visual::{Area, Justify, Len, Place, Size, Track, Visual};
 /// The most tracks on an axis, and the most items placed.
 const MAX_TRACKS: usize = 1000;
 const MAX_ITEMS: usize = 10000;
-/// Larger than any length.
-const HUGE: i64 = 1 << 50;
 
 /// A container's grid: its columns and rows (explicit and implicit), which repeated columns
 /// `auto-fit` drops, and its items' areas.
@@ -94,18 +89,6 @@ fn areas(d: &Doc, k: u32) -> (Vec<Area>, usize, usize) {
     match d.grids.areas.get((k - 1) as usize) {
         Some(a) => (a.list.clone(), a.rows as usize, a.cols as usize),
         None => (Vec::new(), 0, 0),
-    }
-}
-
-/// A track size's length, if it has one that resolves against `base`.
-fn fixed(s: Size, base: Option<i64>) -> Option<i64> {
-    match s {
-        Size::Len(Len::Px(v)) => Some(clamp(v).max(0)),
-        Size::Len(Len::Pct(_, _)) => match base {
-            Some(b) => Some(resolve(match s { Size::Len(l) => l, _ => Len::Auto }, b)?.max(0)),
-            None => None,
-        },
-        _ => None,
     }
 }
 
@@ -299,359 +282,6 @@ pub fn plan(d: &Doc, boxes: &[Box], i: usize, width: Option<i64>, height: Option
         }
     }
     out
-}
-
-fn intrinsic_min(s: Size) -> bool {
-    match s {
-        Size::Auto | Size::MinContent | Size::MaxContent => true,
-        _ => false,
-    }
-}
-
-fn flexible(s: Size) -> Option<i64> {
-    match s {
-        Size::Fr(f) => Some(f.max(0)),
-        _ => None,
-    }
-}
-
-/// One track while it is sized: its sizing functions, its base size and growth limit (§12.4).
-#[derive(Clone, Copy, Drop)]
-struct Sizing {
-    min: Size,
-    max: Size,
-    base: i64,
-    limit: i64,
-    /// Dropped by `auto-fit`: no size and no gap.
-    gone: bool,
-    /// Whether an item in it alone has set its limit.
-    touched: bool,
-    /// Its `fr` in millionths, if its maximum is flexible.
-    fr: Option<i64>,
-    /// Still flexible while the size of one `fr` is found.
-    flex: bool,
-}
-
-/// The largest size of one `fr` that the items crossing flexible tracks in `ts` ask for: each
-/// one's max-content contribution less the other tracks' sizes and the gaps it spans, over the
-/// sum of the `fr`s it crosses (at least one).
-fn item_unit(ts: &[Sizing], wants: &[Want], gap: i64) -> i64 {
-    let mut unit: i64 = 0;
-    for w in wants {
-        let end = w.end.min(ts.len());
-        if w.start >= end {
-            continue;
-        }
-        let mut sum: i64 = 0;
-        let mut rest = w.max;
-        for k in w.start..end {
-            let Some(t) = ts.get(k) else {
-                continue
-            };
-            match t.fr {
-                Some(f) => sum = add(sum, f),
-                None => rest = sub(rest, t.base),
-            }
-            if k + 1 < end {
-                rest = sub(rest, gap);
-            }
-        }
-        if sum == 0 {
-            continue;
-        }
-        let sum = sum.max(1_000_000);
-        unit = unit.max(clamp(rest.max(0).min(HUGE).saturating_mul(1000) / (sum / 1000).max(1)));
-    }
-    unit
-}
-
-/// The intrinsic part of an item's wish for room: what it needs at least (`min`) or most.
-fn wish(s: Size, w: &Want, avail: Option<i64>) -> Option<i64> {
-    match s {
-        Size::MinContent => Some(w.min),
-        Size::Auto | Size::MaxContent => Some(w.max),
-        Size::Fit(l) => {
-            let cap = match fixed(Size::Len(l), avail) {
-                Some(c) => c,
-                None => w.max,
-            };
-            Some(w.max.min(cap).max(w.floor))
-        }
-        Size::Len(Len::Pct(_, _)) if avail.is_none() => Some(w.max),
-        _ => None,
-    }
-}
-
-fn intrinsic_max(s: Size) -> bool {
-    match s {
-        Size::Auto | Size::MaxContent | Size::MinContent | Size::Fit(_) => true,
-        Size::Len(_) | Size::Fr(_) => false,
-    }
-}
-
-/// The room tracks `a..b` and the gaps between them take.
-fn taken(ts: &[Sizing], a: usize, b: usize, gap: i64, limits: bool) -> i64 {
-    let mut total: i64 = 0;
-    let mut n: i64 = 0;
-    for (k, t) in ts.iter().enumerate() {
-        if k >= a && k < b {
-            total = add(total, if limits { t.limit } else { t.base });
-            if !t.gone {
-                n = n.saturating_add(1);
-            }
-        }
-    }
-    add(total, clamp(gap.saturating_mul(n.saturating_sub(1).max(0))))
-}
-
-/// Track sizes (§12.3–12.7) for room `avail` (or, if it is unknown, as their content wants:
-/// at their widest if `widest`, else at their narrowest), with `gap` between tracks; `auto`
-/// tracks share the room left if `stretch` (`justify-content` or `align-content` `normal`). If
-/// `whole`, the room comes from the container's limits alone, and only flexible tracks and
-/// the room left over follow from it: the others are as large as their content.
-fn sizes(tracks: &[Track], collapsed: &[bool], wants: &[Want], avail: Option<i64>, gap: i64, widest: bool, stretch: bool, whole: bool) -> Vec<i64> {
-    let mut ts: Vec<Sizing> = Vec::new();
-    for (k, t) in tracks.iter().enumerate() {
-        let gone = k < collapsed.len() && collapsed[k];
-        // A percentage of an unknown size is `auto`.
-        let min = match t.min {
-            Size::Len(Len::Pct(_, _)) if avail.is_none() => Size::Auto,
-            s => s,
-        };
-        let base = if gone { 0 } else { fixed(min, avail).unwrap_or(0) };
-        let fr = flexible(t.max);
-        let limit = if gone || fr.is_some() {
-            base
-        } else {
-            match fixed(t.max, avail) {
-                Some(v) => v.max(base),
-                None => HUGE,
-            }
-        };
-        ts.push(Sizing { min, max: t.max, base, limit, gone, touched: false, fr: if gone { None } else { fr }, flex: !gone && fr.is_some() });
-    }
-    // Items in one track (§12.5.1).
-    for w in wants {
-        if w.end != w.start.saturating_add(1) {
-            continue;
-        }
-        let Some(t) = ts.get_mut(w.start) else {
-            continue
-        };
-        if t.gone {
-            continue;
-        }
-        match t.min {
-            // An item's minimum contribution, also under a min- or max-content constraint, as
-            // Chromium sizes it: 0 for a scroll container, so a grid of clipped items can
-            // be narrower than their text.
-            Size::Auto => t.base = t.base.max(w.floor),
-            Size::MinContent => t.base = t.base.max(w.min),
-            Size::MaxContent => t.base = t.base.max(w.max),
-            _ => {}
-        }
-        if let Some(x) = wish(t.max, w, avail) {
-            t.limit = if t.touched { t.limit.max(x) } else { x };
-            t.touched = true;
-        }
-    }
-    for t in ts.iter_mut() {
-        if !t.touched && t.limit >= HUGE {
-            t.limit = t.base;
-        }
-        t.limit = t.limit.max(t.base);
-    }
-    // Items across several tracks (§12.5.2–12.5.4), the narrowest spans first: what they want
-    // more than the tracks have goes equally to the tracks with intrinsic sizes.
-    let n = ts.len();
-    for span in 2..n.saturating_add(1) {
-        for w in wants {
-            if w.end.saturating_sub(w.start) != span || w.end > n {
-                continue;
-            }
-            let mut crosses_flex = false;
-            for (k, t) in ts.iter().enumerate() {
-                if k >= w.start && k < w.end && t.fr.is_some() {
-                    crosses_flex = true;
-                }
-            }
-            let mut grow: i64 = 0;
-            for (k, t) in ts.iter().enumerate() {
-                if k >= w.start && k < w.end && intrinsic_min(t.min) && !t.gone && (t.fr.is_some() || !crosses_flex) {
-                    grow = grow.saturating_add(1);
-                }
-            }
-            // Minimum contributions, unless a track asks for its content's.
-            let content = ts.iter().enumerate().any(|(k, t)| {
-                k >= w.start && k < w.end && !t.gone && (t.fr.is_some() || !crosses_flex) && (t.min == Size::MinContent || t.min == Size::MaxContent)
-            });
-            let want = if content || (crosses_flex && avail.is_none()) {
-                w.min
-            } else if crosses_flex {
-                w.across
-            } else {
-                w.floor
-            };
-            let more = sub(want, taken(ts.as_slice(), w.start, w.end, gap, false));
-            if more > 0 && grow > 0 {
-                let each = more / grow;
-                let mut left = more;
-                let mut seen: i64 = 0;
-                for (k, t) in ts.iter_mut().enumerate() {
-                    if k >= w.start && k < w.end && intrinsic_min(t.min) && !t.gone && (t.fr.is_some() || !crosses_flex) {
-                        seen = seen.saturating_add(1);
-                        let x = if seen == grow { left } else { each };
-                        t.base = add(t.base, x);
-                        left = sub(left, x);
-                        t.limit = t.limit.max(t.base);
-                    }
-                }
-            }
-            if !crosses_flex {
-                let mut grow2: i64 = 0;
-                for (k, t) in ts.iter().enumerate() {
-                    if k >= w.start && k < w.end && intrinsic_max(t.max) {
-                        grow2 = grow2.saturating_add(1);
-                    }
-                }
-                let more = sub(w.max, taken(ts.as_slice(), w.start, w.end, gap, true));
-                if more > 0 && grow2 > 0 {
-                    let each = more / grow2;
-                    for (k, t) in ts.iter_mut().enumerate() {
-                        if k >= w.start && k < w.end && intrinsic_max(t.max) {
-                            t.limit = add(t.limit, each);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let gaps = sub(taken(ts.as_slice(), 0, n, gap, false), taken_sizes(ts.as_slice()));
-    // Free room goes to the tracks up to their limits (§12.6).
-    match if whole { None } else { avail } {
-        Some(room) => {
-            for _ in 0..n.saturating_add(1) {
-                let free = sub(room, taken(ts.as_slice(), 0, n, gap, false));
-                if free <= 0 {
-                    break;
-                }
-                let mut open: i64 = 0;
-                for t in ts.as_slice() {
-                    if t.base < t.limit && t.fr.is_none() {
-                        open = open.saturating_add(1);
-                    }
-                }
-                if open == 0 {
-                    break;
-                }
-                let each = (free / open).max(1);
-                for t in ts.iter_mut() {
-                    if t.base < t.limit && t.fr.is_none() {
-                        t.base = t.base.saturating_add(each).min(t.limit);
-                    }
-                }
-            }
-        }
-        None => {
-            if widest {
-                for t in ts.iter_mut() {
-                    if t.fr.is_none() {
-                        t.base = t.limit;
-                    }
-                }
-            }
-        }
-    }
-    // Flexible tracks (§12.7).
-    let mut any_flex = false;
-    for t in ts.as_slice() {
-        if t.fr.is_some() {
-            any_flex = true;
-        }
-    }
-    if any_flex {
-        let unit: i64 = match avail {
-            Some(room) => {
-                let mut unit: i64 = 0;
-                for _ in 0..n.saturating_add(1) {
-                    let mut left = sub(room, gaps);
-                    let mut sum: i64 = 0;
-                    for t in ts.as_slice() {
-                        if t.flex {
-                            sum = add(sum, t.fr.unwrap_or(0));
-                        } else {
-                            left = sub(left, t.base);
-                        }
-                    }
-                    // A sum of less than one `fr` counts as one.
-                    let sum = sum.max(1_000_000);
-                    unit = clamp(left.max(0).min(HUGE).saturating_mul(1000) / (sum / 1000).max(1));
-                    let mut again = false;
-                    for t in ts.iter_mut() {
-                        if t.flex && t.base > clamp(unit.saturating_mul(t.fr.unwrap_or(0)) / 1_000_000) {
-                            t.flex = false;
-                            again = true;
-                        }
-                    }
-                    if !again {
-                        break;
-                    }
-                }
-                unit
-            }
-            None => {
-                let mut unit: i64 = 0;
-                for t in ts.as_slice() {
-                    if let Some(f) = t.fr {
-                        let share = if f > 1_000_000 { clamp(t.base.saturating_mul(1_000_000) / f.max(1)) } else { t.base };
-                        unit = unit.max(share);
-                    }
-                }
-                // At its max-content size, each item that crosses a flexible track asks for an
-                // `fr` that gives it its max-content width (§12.7.1), whatever the tracks' minimums.
-                if widest {
-                    unit = unit.max(item_unit(ts.as_slice(), wants, gap));
-                }
-                unit
-            }
-        };
-        for t in ts.iter_mut() {
-            if let Some(f) = t.fr {
-                t.base = t.base.max(clamp(unit.saturating_mul(f) / 1_000_000));
-            }
-        }
-    } else if let (Some(room), true) = (avail, stretch) {
-        // `auto` tracks take what is left (`justify-content: normal`, §12.8).
-        let free = sub(room, taken(ts.as_slice(), 0, n, gap, false));
-        let mut autos: i64 = 0;
-        for t in ts.as_slice() {
-            if t.max == Size::Auto && !t.gone {
-                autos = autos.saturating_add(1);
-            }
-        }
-        if free > 0 && autos > 0 {
-            let each = free / autos;
-            for t in ts.iter_mut() {
-                if t.max == Size::Auto && !t.gone {
-                    t.base = add(t.base, each);
-                }
-            }
-        }
-    }
-    let mut out: Vec<i64> = Vec::new();
-    for t in ts.as_slice() {
-        out.push(t.base);
-    }
-    out
-}
-
-/// The tracks' sizes alone.
-fn taken_sizes(ts: &[Sizing]) -> i64 {
-    let mut total: i64 = 0;
-    for t in ts {
-        total = add(total, t.base);
-    }
-    total
 }
 
 /// Where each track starts, from 0, with `gap` after every track but the last that isn't
@@ -903,10 +533,18 @@ pub(crate) fn arrange(d: &Doc, boxes: &mut Vec<Box>, i: usize, fixed_h: Option<i
             wants.push(w);
         }
     }
-    crate::subgrid::wants(d, boxes, p.cells.as_slice(), &mut wants);
+    crate::subgrid::wants(d, boxes, p.cells.as_slice(), rg, &mut wants);
     let s = sizes(p.rows.as_slice(), p.collapsed_rows.as_slice(), wants.as_slice(), fixed_h, rg, true, v.align_content.is_none(), whole);
     let mut at = starts(s.as_slice(), p.collapsed_rows.as_slice(), rg);
     let rows_total = if at.len() > 0 { at[at.len() - 1].max(0) } else { 0 };
+    // Rows whose `fr`s are less than one in all don't fill the height they made.
+    let s = if fixed_h.is_none() && under_one(p.rows.as_slice()) {
+        let s = sizes(p.rows.as_slice(), p.collapsed_rows.as_slice(), wants.as_slice(), Some(rows_total), rg, true, v.align_content.is_none(), whole);
+        at = starts(s.as_slice(), p.collapsed_rows.as_slice(), rg);
+        s
+    } else {
+        s
+    };
     // `align-content` places the rows in a height given (§10.5).
     if let (Some(h), Some(a)) = (fixed_h, v.align_content) {
         spread_tracks(&mut at, p.collapsed_rows.as_slice(), h, a);
@@ -933,7 +571,7 @@ pub(crate) fn arrange(d: &Doc, boxes: &mut Vec<Box>, i: usize, fixed_h: Option<i
             first = Some(add(by, boxes[k].first_baseline.unwrap_or(boxes[k].h)));
         }
     }
-    crate::subgrid::place(d, boxes, p.cells.as_slice(), at.as_slice(), s.as_slice(), top0);
+    crate::subgrid::place(d, boxes, p.cells.as_slice(), at.as_slice(), s.as_slice(), rg, top0);
     if i < boxes.len() {
         boxes[i].row_edges = edges_of(at.as_slice(), s.as_slice());
         boxes[i].first_baseline = first;
@@ -943,6 +581,19 @@ pub(crate) fn arrange(d: &Doc, boxes: &mut Vec<Box>, i: usize, fixed_h: Option<i
         boxes[i].through = false;
     }
     rows_total
+}
+
+/// Whether tracks `list` have `fr`s of less than one in all.
+fn under_one(list: &[Track]) -> bool {
+    let mut sum: i64 = 0;
+    let mut any = false;
+    for t in list {
+        if let Size::Fr(f) = t.max {
+            sum = add(sum, f);
+            any = true;
+        }
+    }
+    any && sum < 1_000_000
 }
 
 /// Whether any of grid container `b`'s rows, or the gap between them, is a percentage of its

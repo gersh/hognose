@@ -225,8 +225,13 @@ control with the keyboard.
   rows shares the room among its `auto` and `fr` rows. Row
   subgrids (`subgrid.rt`, CSS Grid 2 §9): `grid-template-rows: subgrid` gives an item its
   parent's rows; its items size them (those on its edge rows with its margin, border and padding
-  added) and sit in them, nested subgrids too, and the subgrid is stretched over them. Not yet:
-  column subgrids, a subgrid's own `row-gap`, items past a subgrid's last row.
+  added) and sit in them, nested subgrids too, and the subgrid is stretched over them. A subgrid's own
+  `row-gap` takes half its difference from the grid's from the items at each side of a gap
+  (`subgrid-row-gap.html`). Not yet: column subgrids, items past a subgrid's last row.
+  Tracks are sized by §12 (`tracks.rt`): items across several tracks by how many they span,
+  those across `fr` tracks last and by the tracks' factors, `fr` sums under 1, growth limits and
+  `fit-content()` (`grid-spans-tracks.html`, `grid-row-sizes.html`, `grid-spans-flexible.html`,
+  `grid-tracks-empty.html`).
 - A box that starts a formatting context (the root, floats, inline-blocks, cells, `overflow`
   other than `visible` or `clip` (CSS Overflow 3 §3.1: `clip` makes no scroll container),
   `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
@@ -341,7 +346,14 @@ control with the keyboard.
   and the static place, inline or block, when there are none); a shrink-to-fit width, in the
   room left from the static place where there are no offsets (`position-static-fit.html`), an
   inline one's place being that of an empty line, by `text-align` and `text-indent` (not in
-  a grid container's own absolute children, nor where a transform or a scroll moves the place). `sticky` is laid out as `relative`, and `fixed` boxes don't follow scrolling.
+  a grid container's own absolute children, nor where a transform or a scroll moves the place). `fixed` boxes don't follow scrolling.
+- `position: sticky` (`sticky.rt`) where nothing has scrolled: the box moves to keep its offsets
+  from its scroll container's edges (or the viewport's), within its containing block; rows,
+  cells and row groups too (`position-sticky.html`). Not done: inline boxes, following
+  scrolling, and a row group's own box staying where it is when one of its rows moves.
+- Scroll snapping (`snap.rt`): a scroll container starts scrolled to where `scroll-snap-type`,
+  `scroll-snap-align`, `scroll-padding` and `scroll-margin` put it (`scroll-snap.html`). Not
+  done: the page's own snapping, and inline boxes as snap areas.
 - `transform` and `translate` as a translation (`translate`, `translate3d`, `translateX`/`Y`,
   `matrix`'s), percentages of the box's own size, scaled by the scalings before it.
 - `transform`'s scalings (`scale`, `scale3d`, `scaleX`/`Y`) and the `scale` property: the box
@@ -618,7 +630,7 @@ text) and table cells'.
 
 Not done: in grid, column subgrids, baselines shared across a row, `calc()` as a line
 number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, anti-aliased turned edges, a `matrix`'s rotation, skewing, glyphs stretched by a scaling that differs across and down, a negative
-`z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` following
+`z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` boxes following
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a

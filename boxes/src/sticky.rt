@@ -1,0 +1,214 @@
+//! `position: sticky` (CSS Positioned Layout 3 §6.3), where nothing has scrolled: a sticky box is
+//! laid out in flow, then moved to keep its `top`, `right`, `bottom` and `left` away from the
+//! edges of the nearest scroll container around it (its content box) or of the viewport, as far
+//! as it stays in its containing block.
+//!
+//! Not done: sticky inline boxes.
+
+use crate::block::{add, clamp, get, or_zero, resolve, sub};
+use crate::{Box, Doc, Kind, visual_of};
+use visual::{Len, Position};
+
+/// The sides of a rectangle on the page: left, top, right and bottom.
+type Sides = [i64; 4];
+
+fn sides(b: &Box) -> Sides {
+    [b.x, b.y, add(b.x, b.w), add(b.y, b.h)]
+}
+
+fn content(b: &Box) -> Sides {
+    [
+        add(b.x, b.content_left()),
+        add(b.y, b.content_top()),
+        sub(add(b.x, b.w), add(b.border[1], b.padding[1])),
+        sub(add(b.y, b.h), add(b.border[2], b.padding[2])),
+    ]
+}
+
+fn is_sticky(d: &Doc, node: usize) -> bool {
+    let f = visual_of(d, node).flow;
+    f.position == Position::Sticky && (f.inset[0] != Len::Auto || f.inset[1] != Len::Auto || f.inset[2] != Len::Auto || f.inset[3] != Len::Auto)
+}
+
+/// The box that box `i` moves with: its parent, or an absolutely positioned one's containing
+/// block.
+pub fn holder(d: &Doc, boxes: &[Box], i: usize) -> usize {
+    match get(boxes, i) {
+        Some(b) => if b.out { crate::position::containing(d, boxes, i) } else { b.parent },
+        None => 0,
+    }
+}
+
+/// The nearest scroll container around box `i`: 0 for the viewport.
+pub fn scroller(d: &Doc, boxes: &[Box], i: usize) -> usize {
+    let mut p = i;
+    for _ in 0..boxes.len() {
+        p = holder(d, boxes, p);
+        match get(boxes, p) {
+            // (The root element's `overflow` is the viewport's.)
+            Some(q) if p > 0 && q.parent > 0 => {
+                if q.kind != Kind::Anonymous && visual_of(d, q.node).flow.scrolls {
+                    return p;
+                }
+            }
+            _ => return 0,
+        }
+    }
+    0
+}
+
+/// The box of the containing block of box `i`, which is in flow: an anonymous block is none, and
+/// the parts of a table are in the table.
+fn block_of(boxes: &[Box], i: usize) -> usize {
+    let part = |k: Kind| -> bool { k == Kind::Row || k == Kind::Cell };
+    let of_table = match get(boxes, i) {
+        Some(b) => part(b.kind),
+        None => false,
+    };
+    let mut p = i;
+    for _ in 0..boxes.len() {
+        let Some(b) = get(boxes, p) else {
+            return 0
+        };
+        p = b.parent;
+        let Some(q) = get(boxes, p) else {
+            return 0
+        };
+        if p == 0 || (q.kind != Kind::Anonymous && !(of_table && part(q.kind))) {
+            return p;
+        }
+    }
+    0
+}
+
+/// How far the sides `r` of a box move for offsets `inset` from the sides of `port`, within
+/// `block`.
+fn moves(r: Sides, inset: [Len; 4], port: Sides, block: Sides) -> (i64, i64) {
+    let axis = |near: Len, far: Len, a: usize, b: usize| -> i64 {
+        if a > 3 || b > 3 {
+            return 0;
+        }
+        let room = sub(port[b], port[a]).max(0);
+        let mut by: i64 = 0;
+        if let Some(x) = resolve(far, room) {
+            let most = sub(block[a], r[a]).min(0);
+            by = sub(sub(port[b], x), r[b]).min(0).max(most);
+        }
+        if let Some(x) = resolve(near, room) {
+            let most = sub(block[b], add(r[b], by)).max(0);
+            by = add(by, sub(add(port[a], x), add(r[a], by)).max(0).min(most));
+        }
+        by
+    };
+    (axis(inset[3], inset[1], 0, 2), axis(inset[0], inset[2], 1, 3))
+}
+
+/// Moves everything whose containing block is box `i` or in it, and if `whole` the box itself.
+pub fn shift(d: &Doc, boxes: &mut Vec<Box>, i: usize, dx: i64, dy: i64, whole: bool) {
+    let mut inside: Vec<bool> = Vec::new();
+    for j in i..boxes.len() {
+        let h = holder(d, boxes.as_slice(), j);
+        let yes = j == i || (h >= i && h - i < inside.len() && inside[h - i]);
+        inside.push(yes);
+        if yes && (whole || j != i) {
+            if let Some(b) = boxes.get_mut(j) {
+                b.x = add(b.x, dx);
+                b.y = add(b.y, dy);
+            }
+        }
+    }
+}
+
+/// Where a sticky box with the style of `node`, its sides `r` where it is in flow, moves: `i` is
+/// the box, or the first of the rows of its group.
+fn stuck(d: &Doc, boxes: &[Box], i: usize, node: usize, r: Sides) -> (i64, i64) {
+    let v = visual_of(d, node);
+    let s = scroller(d, boxes, i);
+    let port = match get(boxes, s) {
+        Some(q) if s > 0 => content(q),
+        _ => [0, 0, clamp(d.width.max(0).saturating_mul(64)), clamp(d.height.max(0).saturating_mul(64))],
+    };
+    let c = block_of(boxes, i);
+    let Some(b) = get(boxes, c) else {
+        return (0, 0)
+    };
+    let mut block = content(b);
+    // A scroll container's own content reaches as far as it scrolls.
+    if c == s {
+        for j in c.saturating_add(1)..boxes.len() {
+            let Some(x) = get(boxes, j) else {
+                break
+            };
+            if x.parent == c && !x.out {
+                block[2] = block[2].max(add(add(x.x, x.w), x.margin[1].max(0)));
+                block[3] = block[3].max(add(add(x.y, x.h), x.margin[2].max(0)));
+            }
+        }
+    }
+    // (Its margins as given: the used ones of a block fill its container.)
+    let m = match get(boxes, i) {
+        Some(x) if x.kind != Kind::Row && x.kind != Kind::Cell => {
+            [x.margin[0], or_zero(v.margin.right, b.w), x.margin[2], or_zero(v.margin.left, b.w)]
+        }
+        _ => [0, 0, 0, 0],
+    };
+    let block = [add(block[0], m[3]), add(block[1], m[0]), sub(block[2], m[1]), sub(block[3], m[2])];
+    moves(r, v.flow.inset, port, block)
+}
+
+/// Moves the sticky boxes, the outer ones first.
+pub fn place(d: &Doc, boxes: &mut Vec<Box>) {
+    // The sticky row groups met, and how far they move.
+    let mut groups: Vec<(usize, i64, i64)> = Vec::new();
+    for i in 1..boxes.len() {
+        let Some(b) = get(boxes.as_slice(), i) else {
+            break
+        };
+        if b.kind == Kind::Row {
+            // The rows of a sticky row group move together.
+            let mut by = (0, 0);
+            if let Some(g) = b.group {
+                if is_sticky(d, g) {
+                    let mut known = false;
+                    for &(k, x, y) in groups.as_slice() {
+                        if k == g {
+                            by = (x, y);
+                            known = true;
+                        }
+                    }
+                    if !known {
+                        let mut r = sides(b);
+                        for j in i..boxes.len() {
+                            let Some(x) = get(boxes.as_slice(), j) else {
+                                break
+                            };
+                            if x.kind == Kind::Row && x.group == Some(g) {
+                                r[3] = r[3].max(add(x.y, x.h));
+                            }
+                        }
+                        by = stuck(d, boxes.as_slice(), i, g, r);
+                        groups.push((g, by.0, by.1));
+                    }
+                }
+            }
+            if by != (0, 0) {
+                shift(d, boxes, i, by.0, by.1, true);
+            }
+        }
+        let Some(b) = get(boxes.as_slice(), i) else {
+            break
+        };
+        if b.out || b.kind == Kind::Anonymous || b.kind == Kind::Root || !is_sticky(d, b.node) {
+            continue;
+        }
+        let node = b.node;
+        // Where it would be without its own `transform`.
+        let (tx, ty) = crate::position::translated(d, boxes.as_slice(), i);
+        let s = sides(b);
+        let r = [sub(s[0], tx), sub(s[1], ty), sub(s[2], tx), sub(s[3], ty)];
+        let (dx, dy) = stuck(d, boxes.as_slice(), i, node, r);
+        if dx != 0 || dy != 0 {
+            shift(d, boxes, i, dx, dy, true);
+        }
+    }
+}

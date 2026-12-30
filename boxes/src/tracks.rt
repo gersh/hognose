@@ -1,0 +1,610 @@
+//! The sizes of a grid's tracks on one axis (CSS Grid 1 §12.3 to 12.8): items in one track first,
+//! then those across several, the narrowest spans first and those that cross a flexible track
+//! last, then the free room up to the tracks' limits, the flexible tracks, and `auto` tracks
+//! stretched. What an item wants more than its tracks have is shared equally up to their limits,
+//! then past them; between flexible tracks, by their factors.
+
+use crate::block::{add, clamp, resolve, sub};
+use crate::want::Want;
+use visual::{Len, Size, Track};
+
+/// Larger than any length.
+const HUGE: i64 = 1 << 50;
+/// `fr` factors and the size of one `fr` are kept in millionths and thousandths.
+const PER_FR: i64 = 1_000_000_000;
+
+/// A track size's length, if it has one that resolves against `base`.
+pub fn fixed(s: Size, base: Option<i64>) -> Option<i64> {
+    match s {
+        Size::Len(Len::Px(v)) => Some(clamp(v).max(0)),
+        Size::Len(l) => match (l, base) {
+            (Len::Pct(_, _), Some(b)) => Some(resolve(l, b)?.max(0)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// One track while it is sized: its sizing functions, its base size and growth limit (§12.4).
+#[derive(Clone, Copy, Drop)]
+struct Sizing {
+    min: Size,
+    max: Size,
+    base: i64,
+    limit: i64,
+    /// The argument of `fit-content()`, or `HUGE`.
+    fit: i64,
+    /// Dropped by `auto-fit`: no size and no gap.
+    gone: bool,
+    /// Its `fr` in millionths, if its maximum is flexible.
+    fr: Option<i64>,
+    /// Still flexible while the size of one `fr` is found.
+    flex: bool,
+    /// While an item's room is shared: whether it takes more, what it has got, and the most any
+    /// item of the step gave it.
+    open: bool,
+    got: i64,
+    planned: i64,
+    /// Whether an item of the step is in it, and whether its limit was endless until the step
+    /// before ("infinitely growable").
+    met: bool,
+    grows: bool,
+}
+
+/// The steps of §12.5.3: which size grows, for which contribution.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Step {
+    /// Base sizes of tracks with an intrinsic minimum, for minimum contributions.
+    Least,
+    /// Base sizes for min-content contributions, and for max-content ones.
+    Content,
+    Most,
+    /// Growth limits for min-content contributions, and for max-content ones.
+    LimitContent,
+    LimitMost,
+}
+
+impl Step {
+    fn limits(self) -> bool {
+        match self {
+            Step::LimitContent | Step::LimitMost => true,
+            _ => false,
+        }
+    }
+}
+
+/// How far tracks grow: to their limits, not at all if their limit has an end, to the argument of
+/// `fit-content()`, or without end.
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum Cap {
+    Limit,
+    Endless,
+    Fit,
+    None,
+}
+
+/// Whether step `s` changes track `t`.
+fn affected(t: &Sizing, s: Step) -> bool {
+    if t.gone {
+        return false;
+    }
+    match s {
+        Step::Least => match t.min { Size::Auto | Size::MinContent | Size::MaxContent => true, _ => false },
+        Step::Content => match t.min { Size::MinContent | Size::MaxContent => true, _ => false },
+        Step::Most => t.min == Size::MaxContent,
+        Step::LimitContent => match t.max { Size::Auto | Size::MinContent | Size::MaxContent | Size::Fit(_) => true, _ => false },
+        Step::LimitMost => match t.max { Size::Auto | Size::MaxContent | Size::Fit(_) => true, _ => false },
+    }
+}
+
+/// Track `t`'s growth limit, or its base size if it has none yet.
+fn limited(t: &Sizing) -> i64 {
+    if t.limit >= HUGE { t.base } else { t.limit }
+}
+
+/// How much more track `t` takes.
+fn room(t: &Sizing, to: Cap) -> i64 {
+    match to {
+        Cap::Limit => sub(t.limit, add(t.base, t.got)).max(0),
+        Cap::Endless if !t.grows && t.limit < HUGE => 0,
+        Cap::Endless | Cap::Fit => {
+            let at = limited(t);
+            sub(t.fit.max(at), add(at, t.got)).max(0)
+        }
+        Cap::None => HUGE,
+    }
+}
+
+/// Shares `space` equally between the open tracks of `a..b`, none past `to`, and returns what no
+/// track takes.
+fn equal(ts: &mut Vec<Sizing>, a: usize, b: usize, space: i64, to: Cap) -> i64 {
+    let mut left = space.max(0);
+    for _ in a..b.saturating_add(1) {
+        let mut n: i64 = 0;
+        for k in a..b {
+            if let Some(t) = ts.get(k) {
+                if t.open {
+                    n = n.saturating_add(1);
+                }
+            }
+        }
+        if n <= 0 || left <= 0 {
+            break;
+        }
+        let each = left / n;
+        let mut full = false;
+        for k in a..b {
+            if let Some(t) = ts.get_mut(k) {
+                if t.open && room(t, to) <= each {
+                    let x = room(t, to);
+                    t.got = add(t.got, x);
+                    t.open = false;
+                    left = sub(left, x);
+                    full = true;
+                }
+            }
+        }
+        if full {
+            continue;
+        }
+        for k in a..b {
+            if let Some(t) = ts.get_mut(k) {
+                if t.open && n > 0 {
+                    let x = left / n;
+                    t.got = add(t.got, x);
+                    left = sub(left, x);
+                    n = n.saturating_sub(1);
+                }
+            }
+        }
+        return 0;
+    }
+    left
+}
+
+/// Opens the tracks of `a..b` that step `s` changes (of the flexible ones only, if `flexible`),
+/// and returns how many they are.
+fn open(ts: &mut Vec<Sizing>, a: usize, b: usize, s: Step, flexible: bool) -> usize {
+    let mut n: usize = 0;
+    for k in a..b {
+        if let Some(t) = ts.get_mut(k) {
+            t.open = affected(t, s) && (!flexible || t.fr.is_some());
+            t.got = 0;
+            if t.open {
+                n = n.saturating_add(1);
+            }
+        }
+    }
+    n
+}
+
+/// Opens those of the tracks of `a..b` step `s` changes that grow past their limits (§12.5.1's
+/// "beyond limits"): the ones with an intrinsic maximum, or else all.
+fn open_beyond(ts: &mut Vec<Sizing>, a: usize, b: usize, s: Step) {
+    let max = if s == Step::Most { Step::LimitMost } else { Step::LimitContent };
+    let mut any = false;
+    for k in a..b {
+        if let Some(t) = ts.get_mut(k) {
+            t.open = affected(t, s) && affected(t, max);
+            any = any || t.open;
+        }
+    }
+    if any {
+        return;
+    }
+    for k in a..b {
+        if let Some(t) = ts.get_mut(k) {
+            t.open = affected(t, s);
+        }
+    }
+}
+
+/// Splits `want`, less the gaps and the other tracks, between the open tracks of `a..b` by their
+/// `fr`s (equally if those are all 0): each gets what it is short of its part.
+fn by_factors(ts: &mut Vec<Sizing>, a: usize, b: usize, want: i64, gap: i64) {
+    let mut space = sub(want, taken(ts.as_slice(), a, b, gap, false));
+    let mut sum: i64 = 0;
+    let mut n: i64 = 0;
+    for k in a..b {
+        if let Some(t) = ts.get(k) {
+            if t.open {
+                space = add(space, t.base);
+                sum = add(sum, t.fr.unwrap_or(0));
+                n = n.saturating_add(1);
+            }
+        }
+    }
+    if space <= 0 {
+        return;
+    }
+    let mut seen: i64 = 0;
+    let mut given: i64 = 0;
+    for k in a..b {
+        if let Some(t) = ts.get_mut(k) {
+            if t.open {
+                seen = add(seen, if sum > 0 { t.fr.unwrap_or(0) } else { 1 });
+                let upto = (space.saturating_mul(seen) / (if sum > 0 { sum } else { n }).max(1)).min(space);
+                t.got = sub(sub(upto, given), t.base).max(0);
+                given = upto;
+            }
+        }
+    }
+}
+
+/// What item `w` wants in step `s` more than its tracks have, shared between them.
+fn distribute(ts: &mut Vec<Sizing>, w: &Want, s: Step, flexible: bool, gap: i64) {
+    let (a, b) = (w.start, w.end.min(ts.len()));
+    if a >= b || open(ts, a, b, s, flexible) == 0 {
+        return;
+    }
+    let want = match s {
+        Step::Least => if flexible { w.across } else { w.floor },
+        Step::Content | Step::LimitContent => w.min,
+        Step::Most | Step::LimitMost => w.max,
+    };
+    if flexible {
+        // Flexible tracks grow to their shares of it, whatever they have, as in Chromium.
+        by_factors(ts, a, b, want, gap);
+    } else {
+        let space = sub(want, taken(ts.as_slice(), a, b, gap, s.limits()));
+        if s.limits() {
+            for k in a..b {
+                if let Some(t) = ts.get_mut(k) {
+                    t.met = t.met || t.open;
+                }
+            }
+        }
+        if space <= 0 {
+            return;
+        }
+        if s.limits() {
+            let left = equal(ts, a, b, space, Cap::Endless);
+            if left > 0 {
+                for k in a..b {
+                    if let Some(t) = ts.get_mut(k) {
+                        t.open = affected(t, s);
+                    }
+                }
+                let _ = equal(ts, a, b, left, Cap::Fit);
+            }
+        } else {
+            let left = equal(ts, a, b, space, Cap::Limit);
+            if left > 0 {
+                open_beyond(ts, a, b, s);
+                let _ = equal(ts, a, b, left, Cap::None);
+            }
+        }
+    }
+    for k in a..b {
+        if let Some(t) = ts.get_mut(k) {
+            t.planned = t.planned.max(t.got);
+        }
+    }
+}
+
+/// The items across `span` tracks, none of them flexible; or if `span` is 0, those across
+/// several, one or more of them flexible (§12.5.3, §12.5.4).
+fn spanning(ts: &mut Vec<Sizing>, wants: &[Want], span: usize, gap: i64) {
+    let flexible = span == 0;
+    for s in [Step::Least, Step::Content, Step::Most, Step::LimitContent, Step::LimitMost] {
+        if s.limits() && flexible {
+            break;
+        }
+        if s == Step::LimitContent {
+            raise(ts);
+        }
+        let mut any = false;
+        for t in ts.iter_mut() {
+            any = any || affected(t, s);
+            if s == Step::LimitContent {
+                t.grows = false;
+            }
+        }
+        if !any {
+            continue;
+        }
+        for w in wants {
+            let n = w.end.saturating_sub(w.start);
+            if n < 2 || (!flexible && n != span) || crosses(ts.as_slice(), w) != flexible {
+                continue;
+            }
+            distribute(ts, w, s, flexible, gap);
+        }
+        for t in ts.iter_mut() {
+            if s.limits() {
+                t.grows = s == Step::LimitContent && t.met && t.limit >= HUGE;
+                if t.met {
+                    t.limit = add(limited(t), t.planned);
+                }
+                t.met = false;
+            } else {
+                t.base = add(t.base, t.planned);
+            }
+            t.planned = 0;
+        }
+    }
+    raise(ts);
+}
+
+/// Growth limits are never under base sizes.
+fn raise(ts: &mut Vec<Sizing>) {
+    for t in ts.iter_mut() {
+        t.limit = t.limit.max(t.base);
+    }
+}
+
+/// Whether item `w` crosses a flexible track.
+fn crosses(ts: &[Sizing], w: &Want) -> bool {
+    for k in w.start..w.end.min(ts.len()) {
+        if let Some(t) = ts.get(k) {
+            if t.fr.is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The room tracks `a..b` and the gaps between them take.
+fn taken(ts: &[Sizing], a: usize, b: usize, gap: i64, limits: bool) -> i64 {
+    let mut total: i64 = 0;
+    let mut n: i64 = 0;
+    for k in a..b.min(ts.len()) {
+        if let Some(t) = ts.get(k) {
+            if !t.gone {
+                total = add(total, if limits { limited(t) } else { t.base });
+                n = n.saturating_add(1);
+            }
+        }
+    }
+    add(total, clamp(gap.saturating_mul(n.saturating_sub(1).max(0))))
+}
+
+/// `factor` millionths of an `fr` that is `unit` thousandths of a unit large. (Rounded so that
+/// the shares of a room split into `fr`s add up to it.)
+fn share(unit: i64, factor: i64) -> i64 {
+    clamp(unit.saturating_add(1).saturating_mul(factor) / PER_FR)
+}
+
+/// The size of one `fr` that makes tracks `a..b` fill `space` (§12.7.1), in thousandths; tracks
+/// larger than their share are left as they are, and no longer `flex`.
+fn find_fr(ts: &mut Vec<Sizing>, a: usize, b: usize, space: i64, gap: i64) -> i64 {
+    for k in a..b {
+        if let Some(t) = ts.get_mut(k) {
+            t.flex = t.fr.is_some();
+        }
+    }
+    let mut unit: i64 = 0;
+    for _ in a..b.saturating_add(1) {
+        let mut left = sub(space, taken(ts.as_slice(), a, b, gap, false));
+        let mut sum: i64 = 0;
+        for k in a..b {
+            if let Some(t) = ts.get(k) {
+                if t.flex {
+                    left = add(left, t.base);
+                    sum = add(sum, t.fr.unwrap_or(0));
+                }
+            }
+        }
+        // A sum of less than one `fr` counts as one.
+        unit = left.max(0).saturating_mul(PER_FR) / sum.max(1_000_000);
+        let mut again = false;
+        for k in a..b {
+            if let Some(t) = ts.get_mut(k) {
+                if t.flex && t.base > share(unit, t.fr.unwrap_or(0)) {
+                    t.flex = false;
+                    again = true;
+                }
+            }
+        }
+        if !again {
+            break;
+        }
+    }
+    unit
+}
+
+/// Sizes the flexible tracks (§12.7).
+fn flexible(ts: &mut Vec<Sizing>, wants: &[Want], avail: Option<i64>, gap: i64, widest: bool) {
+    let n = ts.len();
+    let mut unit: i64 = 0;
+    match avail {
+        Some(space) => unit = find_fr(ts, 0, n, space, gap),
+        None => {
+            if !widest {
+                return;
+            }
+            for t in ts.as_slice() {
+                if let Some(f) = t.fr {
+                    unit = unit.max(t.base.saturating_mul(PER_FR) / f.max(1_000_000));
+                }
+            }
+            for w in wants {
+                if crosses(ts.as_slice(), w) {
+                    unit = unit.max(find_fr(ts, w.start, w.end.min(n), w.max, gap));
+                }
+            }
+            for t in ts.iter_mut() {
+                t.flex = t.fr.is_some();
+            }
+        }
+    }
+    let mut seen: i64 = 0;
+    let mut given: i64 = 0;
+    for t in ts.iter_mut() {
+        if let (Some(f), true) = (t.fr, t.flex) {
+            seen = add(seen, f);
+            let upto = share(unit, seen);
+            t.base = t.base.max(sub(upto, given));
+            given = upto;
+        }
+    }
+}
+
+/// The tracks before any item: fixed sizes and percentages (§12.4). A percentage of an unknown
+/// size is `auto`.
+fn initial(tracks: &[Track], collapsed: &[bool], avail: Option<i64>) -> Vec<Sizing> {
+    let known = |s: Size| -> Size {
+        match s {
+            Size::Len(Len::Pct(_, _)) if avail.is_none() => Size::Auto,
+            s => s,
+        }
+    };
+    let mut ts: Vec<Sizing> = Vec::new();
+    for (k, t) in tracks.iter().enumerate() {
+        let gone = k < collapsed.len() && collapsed[k];
+        let (min, max) = (known(t.min), known(t.max));
+        let base = if gone { 0 } else { fixed(min, avail).unwrap_or(0) };
+        let fr = match max {
+            Size::Fr(f) if !gone => Some(f.max(0)),
+            _ => None,
+        };
+        // Without end for an intrinsic maximum, until an item sets it.
+        let limit = if gone { 0 } else if fr.is_some() { base } else { fixed(max, avail).unwrap_or(HUGE).max(base) };
+        let fit = match max {
+            Size::Fit(l) => fixed(Size::Len(l), avail).unwrap_or(HUGE),
+            _ => HUGE,
+        };
+        ts.push(Sizing { min, max, base, limit, fit, gone, fr, flex: false, open: false, got: 0, planned: 0, met: false, grows: false });
+    }
+    ts
+}
+
+/// Item `w`'s minimum contribution, its automatic minimum size no larger than the tracks it is
+/// in if all have a fixed maximum (§6.6).
+fn floor_in(ts: &[Sizing], w: &Want, avail: Option<i64>, gap: i64) -> i64 {
+    if !w.automatic {
+        return w.floor;
+    }
+    let mut total: i64 = 0;
+    for k in w.start..w.end.min(ts.len()) {
+        let Some(t) = ts.get(k) else {
+            return w.floor
+        };
+        if t.gone {
+            continue;
+        }
+        match fixed(t.max, avail) {
+            Some(x) => total = add(total, if total > 0 { add(gap, x) } else { x }),
+            None => return w.floor,
+        }
+    }
+    w.floor.min(total).max(w.edges)
+}
+
+/// Track sizes for room `avail` (or, if it is unknown, as their content wants: at their widest if
+/// `widest`, else at their narrowest), with `gap` between tracks; `auto` tracks share the room
+/// left if `stretch` (`justify-content` or `align-content` `normal`). If `whole`, the room comes
+/// from the container's limits alone, and only flexible tracks and the room left over follow
+/// from it: the others are as large as their content.
+pub fn sizes(tracks: &[Track], collapsed: &[bool], items: &[Want], avail: Option<i64>, gap: i64, widest: bool, stretch: bool, whole: bool) -> Vec<i64> {
+    let mut ts = initial(tracks, collapsed, avail);
+    let n = ts.len();
+    let mut wants: Vec<Want> = Vec::new();
+    let mut spans: Vec<usize> = Vec::new();
+    let mut widest_span: usize = 1;
+    let mut crossed = false;
+    let mut any_flex = false;
+    for t in ts.as_slice() {
+        any_flex = any_flex || t.fr.is_some();
+    }
+    // Items in one track (§12.5.2).
+    for w in items {
+        if w.end > n || w.start >= w.end {
+            continue;
+        }
+        let mut w = *w;
+        w.floor = floor_in(ts.as_slice(), &w, avail, gap);
+        wants.push(w);
+        let span = w.end - w.start;
+        if span > 1 {
+            if any_flex && crosses(ts.as_slice(), &w) {
+                crossed = true;
+            } else if !spans.contains(&span) {
+                spans.push(span);
+                widest_span = widest_span.max(span);
+            }
+            continue;
+        }
+        let Some(t) = ts.get_mut(w.start) else {
+            continue
+        };
+        if t.gone {
+            continue;
+        }
+        // A minimum contribution, also under a min- or max-content constraint, as Chromium
+        // sizes it: 0 for a scroll container, so a grid of clipped items can be narrower than
+        // their text.
+        match t.min {
+            Size::Auto => t.base = t.base.max(w.floor),
+            Size::MinContent => t.base = t.base.max(w.min),
+            Size::MaxContent => t.base = t.base.max(w.max),
+            _ => {}
+        }
+        let old = if t.limit >= HUGE { 0 } else { t.limit };
+        match t.max {
+            Size::MinContent => t.limit = old.max(w.min),
+            Size::Auto | Size::MaxContent => t.limit = old.max(w.max),
+            Size::Fit(_) => t.limit = old.max(w.max.min(t.fit).max(w.floor)),
+            _ => {}
+        }
+    }
+    raise(&mut ts);
+    for span in 2..widest_span.saturating_add(1) {
+        if spans.contains(&span) {
+            spanning(&mut ts, wants.as_slice(), span, gap);
+        }
+    }
+    if crossed {
+        spanning(&mut ts, wants.as_slice(), 0, gap);
+    }
+    for t in ts.iter_mut() {
+        t.limit = limited(t);
+    }
+    // Free room goes to the tracks up to their limits (§12.6).
+    // (Those of a container that only limits make as large grow all the way first.)
+    match if whole { None } else { avail } {
+        Some(space) => {
+            let free = sub(space, taken(ts.as_slice(), 0, n, gap, false));
+            if free > 0 {
+                for t in ts.iter_mut() {
+                    t.open = !t.gone && t.fr.is_none();
+                    t.got = 0;
+                }
+                let _ = equal(&mut ts, 0, n, free, Cap::Limit);
+                for t in ts.iter_mut() {
+                    t.base = add(t.base, t.got);
+                }
+            }
+        }
+        None => {
+            if widest || whole {
+                for t in ts.iter_mut() {
+                    if t.fr.is_none() {
+                        t.base = t.limit;
+                    }
+                }
+            }
+        }
+    }
+    if any_flex {
+        flexible(&mut ts, wants.as_slice(), avail, gap, widest);
+    }
+    if let (Some(space), true) = (avail, stretch) {
+        // `auto` tracks take what is left (§12.8).
+        let free = sub(space, taken(ts.as_slice(), 0, n, gap, false));
+        for t in ts.iter_mut() {
+            t.open = t.max == Size::Auto && !t.gone;
+            t.got = 0;
+        }
+        let _ = equal(&mut ts, 0, n, free, Cap::None);
+        for t in ts.iter_mut() {
+            t.base = add(t.base, t.got);
+        }
+    }
+    let mut out: Vec<i64> = Vec::new();
+    for t in ts.as_slice() {
+        out.push(t.base);
+    }
+    out
+}
