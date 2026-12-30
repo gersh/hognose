@@ -3,7 +3,7 @@
 //! An `input` (but a hidden one), `select` or `textarea` is a replaced element: a box with a size
 //! of its own, measured as Chromium measures it (a text field is wide enough for its `size`
 //! characters of the font's average width; a button for its label; a text area for `cols` × `rows`
-//! of monospace), and drawn by this module with the value it holds: the value a page's scripts
+//! of monospace; the rest have a fixed size), and drawn by this module with the value it holds: the value a page's scripts
 //! left it with (`Doc::controls`), else its markup's. The focused control draws a caret.
 //!
 //! `hit` finds the element at a point of the page: the deepest box or inline element there.
@@ -34,6 +34,10 @@ pub enum Widget {
     Button,
     Area,
     Select,
+    Range,
+    Color,
+    /// `<progress>` or `<meter>`.
+    Gauge,
 }
 
 const PX: i64 = 64;
@@ -69,12 +73,15 @@ pub fn widget(d: &Doc, n: usize) -> Option<Widget> {
     match e.tag {
         Tag::Select => Some(Widget::Select),
         Tag::Textarea => Some(Widget::Area),
+        Tag::Progress | Tag::Meter => Some(Widget::Gauge),
         Tag::Input => {
             let t = input_type(d, n);
             match t.as_slice() {
                 b"hidden" => None,
                 b"checkbox" => Some(Widget::Check),
                 b"radio" => Some(Widget::Radio),
+                b"range" => Some(Widget::Range),
+                b"color" => Some(Widget::Color),
                 b"password" => Some(Widget::Password),
                 b"submit" | b"button" | b"reset" | b"image" => Some(Widget::Button),
                 _ => Some(Widget::Field),
@@ -95,12 +102,9 @@ pub fn stretches(d: &Doc, n: usize) -> bool {
     laid(d, n).is_some()
 }
 
-/// Whether `n` is a check box or a radio button.
+/// Whether `n` is a check box or a radio button with its own look.
 pub fn ticks(d: &Doc, n: usize) -> bool {
-    match widget(d, n) {
-        Some(Widget::Check) | Some(Widget::Radio) => true,
-        _ => false,
-    }
+    visual::hints::ticks(d.dom, n) && !visual_of(d, n).bare
 }
 
 /// The text of the nodes under `n`.
@@ -331,7 +335,12 @@ pub fn content_size(d: &Doc, n: usize) -> Option<(i64, i64)> {
         Widget::Field | Widget::Password => {
             (field_width(d, n, count(d, n, b"size", 20)), lh)
         }
-        Widget::Check | Widget::Radio => (13 * PX, 13 * PX),
+        // Without its look it has nothing in it.
+        Widget::Check | Widget::Radio => if visual_of(d, n).bare { (0, 0) } else { (13 * PX, 13 * PX) },
+        Widget::Range => (129 * PX, 16 * PX),
+        // The style sheet sizes these: of itself a swatch has only its edges.
+        Widget::Color => (6 * PX, 10 * PX),
+        Widget::Gauge => (0, 0),
         Widget::Button => {
             let (label, _) = state(d, n);
             (width(d.fonts, &mut adv, face_of(d, n), fs, label.as_slice()), lh)
@@ -343,7 +352,8 @@ pub fn content_size(d: &Doc, n: usize) -> Option<(i64, i64)> {
                 widest = widest.max(width(d.fonts, &mut adv, face_of(d, n), fs, t.as_slice()));
             }
             // The widest option, to a whole pixel, and room for the arrow.
-            (add(add(sub(widest, 1).max(0) / PX * PX, PX), 20 * PX), add(lh, 2 * PX))
+            let w = add(sub(widest, 1).max(0) / PX * PX, PX);
+            if visual_of(d, n).bare { (w, lh) } else { (add(w, 20 * PX), add(lh, 2 * PX)) }
         }
         Widget::Area => {
             let cols = count(d, n, b"cols", 20);
@@ -360,11 +370,22 @@ pub fn baseline(d: &Doc, n: usize, b: &Box, h: i64) -> Option<i64> {
     let top = b.content_top();
     match w {
         // The bottom of its margin box.
-        Widget::Area => None,
-        Widget::Check | Widget::Radio => Some(add(add(top, h), add(b.padding[2], b.border[2]))),
+        Widget::Area | Widget::Gauge => None,
+        Widget::Check | Widget::Radio if visual_of(d, n).bare => None,
+        // Its swatch, 2 pixels high at least, has 4 pixels over and under it.
+        Widget::Color => Some(add(top, sub(h, 4 * PX).max(6 * PX))),
+        Widget::Check | Widget::Radio | Widget::Range => Some(add(add(top, h), add(b.padding[2], b.border[2]))),
         _ => {
             let (a, ds, _) = metrics(d.fonts, face_of(d, n), size(d, n));
-            Some(add(top, add(sub(h, add(a, ds)) / 2, a)))
+            let above = sub(h, add(a, ds)) / 2;
+            // A label starts at the top of a box too low for it, a list's option a pixel down.
+            let above = match w {
+                Widget::Button => above.max(0),
+                Widget::Select if !visual_of(d, n).bare => above.max(PX),
+                Widget::Select => above.max(0),
+                _ => above,
+            };
+            Some(add(top, add(above, a)))
         }
     }
 }
@@ -379,7 +400,7 @@ pub fn first_baseline(d: &Doc, n: usize, b: &Box, h: i64) -> Option<i64> {
     baseline(d, n, b, h)
 }
 
-fn fill(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32) {
+pub fn fill(out: &mut Vec<Item>, x: i64, y: i64, w: i64, h: i64, argb: u32) {
     out.push(Item::Fill { x, y, w, h, argb });
 }
 
@@ -464,7 +485,13 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
     let (a, ds, _) = metrics(d.fonts, face, fs);
     let base = add(y, add(sub(ch, add(a, ds)) / 2, a));
     let focused = d.focus == n;
-    flat_border(d, b, out);
+    // (The theme draws a slider without its borders.)
+    if w != Widget::Range || visual_of(d, n).bare {
+        flat_border(d, b, out);
+    }
+    if visual_of(d, n).bare && (w == Widget::Check || w == Widget::Radio) {
+        return;
+    }
     let (value, checked) = state(d, n);
     let mut adv = Advances::new();
     match w {
@@ -527,9 +554,13 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
                 disc(out, cx, cy, DOT.as_slice(), BLUE);
             }
         }
+        Widget::Range | Widget::Color | Widget::Gauge => crate::gauge::items(d, n, w, (x, y, cw, ch), out),
         Widget::Select => {
-            let text = fit(d, face, fs, value.as_slice(), sub(cw, 20 * PX).max(0), false);
-            out.push(Item::Text { x: add(x, 4 * PX), y: base, face, size: fs, argb: color, text, italic: false });
+            let text = fit(d, face, fs, value.as_slice(), if visual_of(d, n).bare { cw } else { sub(cw, 20 * PX).max(0) }, false);
+            out.push(Item::Text { x: add(x, if visual_of(d, n).bare { 0 } else { 4 * PX }), y: base, face, size: fs, argb: color, text, italic: false });
+            if visual_of(d, n).bare {
+                return;
+            }
             // A small triangle pointing down, near the right edge.
             let cx = sub(add(x, cw), 9 * PX);
             let cy = add(y, ch / 2);
@@ -803,4 +834,9 @@ pub fn hit(d: &Doc, l: &Layout, x: i64, y: i64) -> Option<usize> {
         (None, Some(s)) => Some(s),
         (f, None) => f,
     }
+}
+
+/// A round knob in `argb`, its middle at `(cx, cy)`.
+pub fn knob(out: &mut Vec<Item>, cx: i64, cy: i64, argb: u32) {
+    disc(out, cx, cy, &RING, argb);
 }

@@ -67,6 +67,9 @@ fn natural(d: &Doc, node: usize) -> Natural {
         // (The style sheet sizes Chromium's player.)
         return Natural { w: Some(0), h: Some(0), ratio: (0, 0) };
     }
+    if crate::object::unknown(d, node) {
+        return whole(0, 0);
+    }
     if media(d, node) {
         return Natural { w: None, h: None, ratio: (0, 0) };
     }
@@ -76,14 +79,13 @@ fn natural(d: &Doc, node: usize) -> Natural {
     }
 }
 
-/// Whether `node` is a video, canvas, frame or audio player: a box of its own size whether or
+/// Whether `node` is a video, canvas, frame, audio player, `<object>` or `<embed>`: a box of its own size whether or
 /// not its content (a video's frames, a canvas's drawing, a frame's page) is shown.
-/// (`<embed>` and `<object>` aren't sized this way.)
 pub fn media(d: &Doc, node: usize) -> bool {
     match d.dom.element(node) {
         Some(e) => {
             e.ns == html::Ns::Html
-                && (e.tag == html::Tag::Video || e.tag == html::Tag::Canvas || e.tag == html::Tag::Iframe || e.tag == html::Tag::Audio)
+                && (e.tag == html::Tag::Video || e.tag == html::Tag::Canvas || e.tag == html::Tag::Iframe || e.tag == html::Tag::Audio || crate::object::boxed(d, node))
         }
         None => false,
     }
@@ -241,11 +243,7 @@ pub fn size(d: &Doc, node: usize, v: &Visual, room: Room) -> (i64, i64) {
     // there are some. It is of the box that `box-sizing` names, but with `auto` always of the
     // content box.
     let has = nat.ratio.0 > 0 && nat.ratio.1 > 0;
-    // (A check box or radio button has a theme's size, whatever its ratio, with neither side set.)
-    let themed = nat.w == nat.h && v.width == Len::Auto && v.height == Len::Auto && crate::control::ticks(d, node);
-    let shape = if themed {
-        None
-    } else if v.flow.ratio > 0 && !(v.flow.ratio_auto && has) {
+    let shape = if v.flow.ratio > 0 && !(v.flow.ratio_auto && has) {
         let of_border = v.border_box && !v.flow.ratio_auto;
         Some(Shape { w: v.flow.ratio, h: 1_000_000, ew: if of_border { ew } else { 0 }, eh: if of_border { eh } else { 0 } })
     } else if has {
@@ -265,9 +263,13 @@ pub fn size(d: &Doc, node: usize, v: &Visual, room: Room) -> (i64, i64) {
     let max_w = resolve(v.max_width, cw).map(|x| less(x, ew));
     let max_h = down(v.max_height);
     let min_w = less(or_zero(v.min_width, cw), ew);
+    let control = crate::control::laid(d, node).is_some();
     // A control's height is its content's at least when it comes of `aspect-ratio` (CSS Sizing
-    // 4 §5.1: it isn't a replaced element).
-    let least = if v.min_height == Len::Auto && h.is_none() && v.flow.ratio > 0 && crate::control::laid(d, node).is_some() && !clips(d, node) { nat.h.unwrap_or(0) } else { 0 };
+    // 4 §5.1: it isn't a replaced element), but no more than its maximum.
+    let least = if v.min_height == Len::Auto && h.is_none() && v.flow.ratio > 0 && control && !clips(d, node) { nat.h.unwrap_or(0) } else { 0 };
+    let least = least.min(max_h.unwrap_or(least));
+    // Its width likewise.
+    let floor = if control && crate::control_ratio::floors(d, node, v) { nat.w.unwrap_or(0) } else { 0 };
     let min_h = down(v.min_height).unwrap_or(least);
     let (w, h) = match (w, h, shape) {
         (Some(w), Some(h), _) => (clamp_size(w, min_w, max_w), clamp_size(h, min_h, max_h)),
@@ -286,12 +288,18 @@ pub fn size(d: &Doc, node: usize, v: &Visual, room: Room) -> (i64, i64) {
                 Some(s) => s.width(h),
                 None => nat.w.unwrap_or(DEFAULT_W),
             };
-            (clamp_size(w, min_w, max_w), h)
+            let w = clamp_size(w.max(floor), min_w, max_w);
+            // (A height that is only the room there is follows a width that is more.)
+            let h = match shape {
+                Some(s) if w == floor && crate::build::out_of_flow(d, node) && room.h.is_some() => clamp_size(s.height(w), min_h, max_h),
+                _ => h,
+            };
+            (w, h)
         }
         (None, None, None) => {
             (clamp_size(nat.w.unwrap_or(DEFAULT_W), min_w, max_w), clamp_size(nat.h.unwrap_or(DEFAULT_H), min_h, max_h))
         }
-        (None, None, Some(s)) if crate::control::laid(d, node).is_some() => {
+        (None, None, Some(s)) if control => {
             // A control is as wide as its content, within the limits on its height too, which
             // its proportions take across.
             let w = clamp_size(nat.w.unwrap_or(0), down(v.min_height).map(|m| s.width(m)).unwrap_or(0), max_h.map(|m| s.width(m)));

@@ -427,8 +427,8 @@ control with the keyboard.
   of its own; `container_sizes` reads their content sizes from a layout, for the container
   units in them (see `visual`).
 - `aspect-ratio`: a box whose height is `auto` gets it from its width (in the box `box-sizing`
-  names), in the flow and when absolutely positioned (where it isn't stretched between `top`
-  and `bottom`). On images and SVG it takes the place of the natural ratio (unless it says
+  names), in the flow and when absolutely positioned (between `top` and `bottom`
+  alone, with an `auto` width, it is stretched and its width follows, `absolute-ratio.html`). On images and SVG it takes the place of the natural ratio (unless it says
   `auto` too and there is one), so a width follows a height there. Any other box whose width
   is `auto` and whose height is definite takes its width from the height, in the flow, as a
   float or inline-block, and in its container's intrinsic widths (it grows to its content's
@@ -436,13 +436,13 @@ control with the keyboard.
   `height` attributes has `aspect-ratio: auto w / h` (HTML's presentational hint), except one
   showing its alternative text inline, which has no ratio. Replaced elements of every kind
   take it (`replaced.rt`), with their limits carried over by it, as flex and grid items too
-  (`replaced-aspect-ratio.html`, `replaced-aspect-ratio-items.html`). Not yet: absolutely
-  positioned form controls with a ratio and a set or limited height.
+  (`replaced-aspect-ratio.html`, `replaced-aspect-ratio-items.html`).
 - A percentage `max-width` lets a replaced element that loaded shrink to nothing in its
   container's intrinsic widths, down to a `min-width` in pixels
   (`replaced-max-width-percent.html`).
 - Absolutely positioned boxes with both offsets on an axis and `auto` margins are centred in the
-  room their size leaves, whether the size is given or comes from a limit, an image or a ratio.
+  room their size leaves, whether the size is given or comes from a limit, an image or a ratio;
+  one too high for it sticks out as far above as below.
 - Mask images (`backdrop.rt`): a box with a `mask-image` shows its background color through
   the image's alpha, placed, sized and repeated as a background image is but in the border box
   (CSS Masking §6–7), and none of its other decorations; with no picture for the mask, none at
@@ -606,8 +606,14 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
   select, textarea or checkbox fills its area (an image button doesn't), and a checkbox bigger
   than 13×13 is drawn as a square of its shorter side (`control-stretch.html`). An explicit
   `stretch` also stretches images and other replaced elements in a grid area, as `normal`
-  doesn't (`grid-stretch-images.html`). Author padding and borders on a checkbox or radio
-  button are laid out, though Chromium ignores them;
+  doesn't (`grid-stretch-images.html`). A checkbox or radio button has
+  no room for author padding or borders unless its `appearance` is `none`, when it is an
+  empty box (and a select has no arrow);
+- `<progress>`, `<meter>` and the `range` and `color` inputs (`gauge.rt`) at their Chromium
+  sizes and baselines, drawn plainly with their values (`control-kinds.html`);
+- with `aspect-ratio` (`control_ratio.rt`, `control-ratio.html`) a control is no narrower or
+  lower than its content where its proportions make that side, unless it scrolls. Not yet: the
+  `date` and `time` kinds and `file`, which are text fields here;
 - as flex and grid items their baselines are Chromium's (`control-baselines.html`), and an
   inline block whose last child is a flex, grid or table container sits on that one's
   (`inline-block-last-child.html`).
@@ -755,7 +761,10 @@ has a `poster`, a gradient up from the bottom, and the buttons that fit its size
 pixels across, mute from 170, fullscreen from 197, the time from 245; under 72 pixels high the
 buttons take the timeline's place), the play and menu buttons dimmed when there is nothing to
 play. An audio player is a light bar with a play mark. Nothing plays, a canvas isn't drawn on
-and a frame's page isn't loaded. `<embed>` and `<object>` aren't sized this way.
+and a frame's page isn't loaded. `<object>` and `<embed>` (`object.rt`,
+`objects.html`) have such a box when they show an image or a page (an `<object>` that names
+nothing and has no fallback too); an `<object>` that can't show its `data` is its fallback, an
+ordinary inline element, and an `<embed>` without a `src` has no box.
 
 An inline element with no border, padding or background is culled, as Chromium culls it: its
 rectangle (in boxdump and the inspector) is its own text at its own font's height, with the
