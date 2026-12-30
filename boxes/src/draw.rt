@@ -4,6 +4,7 @@ use crate::block::{add, clamp, sub};
 use crate::paint::Item;
 use crate::text::FONTS;
 use font::{Cache, Font};
+use raster::kept::{self, Kept};
 use raster::warp::Warp;
 use raster::{Canvas, Rect, Shape};
 
@@ -74,7 +75,7 @@ fn off(c: &Canvas, y: i64, size: i64, sigma: i64) -> bool {
 
 /// Ends the rounded clips opened inside the innermost clip, the `depth`th: what was drawn in
 /// each outside its corners is taken away.
-fn unround(c: &mut Canvas, rounds: &mut Vec<(usize, Shape, Vec<u32>)>, depth: usize) {
+fn unround(c: &mut Canvas, rounds: &mut Vec<(usize, Shape, Kept)>, depth: usize) {
     for _ in 0..MAX_FADES {
         let Some(last) = rounds.last() else {
             break
@@ -83,8 +84,23 @@ fn unround(c: &mut Canvas, rounds: &mut Vec<(usize, Shape, Vec<u32>)>, depth: us
             break;
         }
         if let Some((_, shape, before)) = rounds.pop() {
-            c.unround(before.as_slice(), shape);
+            c.unround(&before, shape);
         }
+    }
+}
+
+/// Draws `Item::Mask` or `Item::Shaded`, the canvas `dy` down the page.
+fn masked(c: &mut Canvas, item: &Item, dy: i64) {
+    match item {
+        Item::Mask { x, y, w, h, cov, argb } => {
+            c.glyph(cov.as_slice(), *w, *h, *x / 64, sub(*y, dy) / 64, *argb);
+        }
+        Item::Shaded { x, y, w, h, cov, shade } => {
+            let mut s = shade.clone();
+            s.f = sub(s.f, dy);
+            c.shaded(cov.as_slice(), *w, *h, *x / 64, sub(*y, dy) / 64, &s);
+        }
+        _ => {}
     }
 }
 
@@ -107,12 +123,12 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
     let mut clips: Vec<Rect> = Vec::new();
     // The open rounded clips: how many clips were open at each, its shape and the canvas
     // before it.
-    let mut rounds: Vec<(usize, Shape, Vec<u32>)> = Vec::new();
+    let mut rounds: Vec<(usize, Shape, Kept)> = Vec::new();
     // The open opacity groups: each one's opacity and the canvas before it.
-    let mut fades: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut fades: Vec<(u32, Kept)> = Vec::new();
     // The open turned groups: each one's map and what undoes it, the canvas before it, and
     // where the canvas was.
-    let mut turns: Vec<(Option<(Warp, Warp)>, Vec<u32>, (i64, i64))> = Vec::new();
+    let mut turns: Vec<(Option<(Warp, Warp)>, Kept, (i64, i64))> = Vec::new();
     // The open backgrounds drawn through text: the canvas before each, and with it.
     let mut knocks: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
     for item in items {
@@ -144,7 +160,7 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                     fades.push((*alpha, c.snapshot()));
                 } else {
                     // Too deep: drawn opaque, and its end is matched to nothing.
-                    fades.push((255, Vec::new()));
+                    fades.push((255, kept::nothing()));
                 }
             }
             Item::Turn { map, area } => {
@@ -160,16 +176,16 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                         (dx, dy) = (sub(o.0, left), sub(o.1, top));
                         turns.push((Some((to.seen((dx, dy), around), back.seen(around, (dx, dy)))), c.snapshot(), around));
                     }
-                    _ => turns.push((None, Vec::new(), (dx, dy))),
+                    _ => turns.push((None, kept::nothing(), (dx, dy))),
                 }
             }
             Item::Knock => {
-                knocks.push((if knocks.len() < MAX_FADES { c.snapshot() } else { Vec::new() }, Vec::new()));
+                knocks.push((if knocks.len() < MAX_FADES { c.whole() } else { Vec::new() }, Vec::new()));
             }
             Item::Stencil => {
                 if let Some(last) = knocks.last_mut() {
                     if !last.0.is_empty() {
-                        last.1 = c.snapshot();
+                        last.1 = c.whole();
                         c.stencil();
                     }
                 }
@@ -187,7 +203,7 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                 c.clip(if clips.len() > 0 { clips[clips.len() - 1] } else { base });
                 if let Some((map, before, around)) = turns.pop() {
                     if let Some((to, back)) = map {
-                        c.warp(before.as_slice(), &to, &back);
+                        c.warp(&before, &to, &back);
                     }
                     (dx, dy) = around;
                 }
@@ -195,7 +211,7 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
             Item::Unfade => {
                 if let Some((alpha, before)) = fades.pop() {
                     if alpha < 255 {
-                        c.fade(before.as_slice(), alpha);
+                        c.fade(&before, alpha);
                     }
                 }
             }
@@ -251,14 +267,18 @@ pub fn paint(items: &[Item], c: &mut Canvas, fonts: &[Font], caches: &mut Vec<Ca
                 let side = crate::broken::SIDE as i64;
                 c.image(&crate::broken::ICON, crate::broken::SIDE, crate::broken::SIDE, Rect { x: round_px(*x), y: round_px(sub(*y, dy)), w: side, h: side });
             }
-            Item::Mask { x, y, w, h, cov, argb } => {
-                c.glyph(cov.as_slice(), *w, *h, *x / 64, sub(*y, dy) / 64, *argb);
+            Item::Form { x, y, w, h, aside, form } => {
+                let r = c.clip_rect();
+                let (left, top) = (*x, sub(*y, dy));
+                let across = left < add(r.x, r.w).saturating_mul(64) && add(left, *w) > r.x.saturating_mul(64);
+                let down = top < add(r.y, r.h).saturating_mul(64) && add(top, *h) > r.y.saturating_mul(64);
+                if across && down {
+                    if let Some(m) = crate::svg_form::made(form, *aside) {
+                        masked(c, &m, dy);
+                    }
+                }
             }
-            Item::Shaded { x, y, w, h, cov, shade } => {
-                let mut s = shade.clone();
-                s.f = sub(s.f, dy);
-                c.shaded(cov.as_slice(), *w, *h, *x / 64, sub(*y, dy) / 64, &s);
-            }
+            Item::Mask { .. } | Item::Shaded { .. } => masked(c, item, dy),
             Item::Tiles { node, x, y, w, h, area, repeat, tint } => {
                 tiles(c, images, *node, (*x, sub(*y, dy), *w, *h), Shape { y: sub(area.y, dy), ..*area }, *repeat, *tint);
             }

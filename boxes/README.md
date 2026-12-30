@@ -99,7 +99,8 @@ control with the keyboard.
   too, and `hanging` indents the other lines instead (`text-indent-keywords.html`: every box
   within 1 px, 100.0% of Chromium's pixels). In a box as wide as its content, what `hanging`
   takes of lines that wrap isn't counted, as in Chromium (`text-indent-intrinsic.html`)
-- `letter-spacing` after every character and `word-spacing` on every space and no-break space
+- `letter-spacing` after every character (not in a cursive script, Arabic say, nor between a
+  letter and its marks, `letter-spacing-scripts.html`) and `word-spacing` on every space and no-break space
   (lengths, negative ones too), and `font-variant: small-caps` synthesized as Chromium
   synthesizes it for fonts without small capitals: runs of lowercase letters drawn as capitals
   at 0.7 of the size (`spacing.rt`), the line still as tall as the element's own font makes it.
@@ -121,7 +122,8 @@ control with the keyboard.
   it is given, on its text's first line, as in Chromium), an inline flex or grid
   container on its first (its first item's, or that item's bottom when it has no line, in a
   row or a column alike).
-- Lists: markers (disc, circle, square, decimal, alpha, roman, the disclosure triangles),
+- Lists: markers (disc, circle, square, decimal, decimal-leading-zero, alpha, roman, the
+  disclosure triangles, a string, which wraps as text when it is inside, `list-inside-string.html`),
   `start`, `list-style: none`. `list-style-position: inside` makes the marker the first word of
   the item's first line, as wide as Chromium makes it (a number's text; a symbol's width and
   margins from `ListMarker::InlineMarginsForInside`), or a line of its own where the item starts
@@ -189,7 +191,8 @@ control with the keyboard.
 - Flexbox (`flex.rt`, `column.rt`, CSS Flexbox 1 §9): `display: flex`, `flex-direction`,
   `flex-wrap` (`wrap-reverse` too), `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's
   freezing loop and automatic minimum sizes, `justify-content`, `align-items`/`align-self`
-  (stretch, start, end, center, baseline), `align-content`, the `place-content`/`-items`/`-self`
+  (stretch, start, end, center, first and last baseline, `baseline-first-last.html`),
+  `align-content`, the `place-content`/`-items`/`-self`
   shorthands, auto margins, `gap`; a flex container's intrinsic widths; absolutely
   positioned children start where its only item would (§4.1). Text of white space only between
   a flex or grid container's children makes no item, whatever `white-space` says.
@@ -461,7 +464,8 @@ control with the keyboard.
   through a line of text); flex and grid items are drawn whole too, one after another, and one
   with a `z-index` as if positioned (CSS Flexbox 1 §5.4, `flex-paint-order.html`); positioned
   boxes after the flow, sorted by `z-index` (stable, tree order for
-  ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
+  ties; those of a negative one over their context's own background and
+  under the rest of it, `z-index-negative.html`), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
   partial opacity keeps its positioned descendants to itself, drawn after it; one with
   `z-index: auto` makes none, so the positioned boxes in it are sorted among those of the
   context around it (CSS 2.1 §9.9.1); `overflow` other than `visible` clips its
@@ -524,8 +528,8 @@ control with the keyboard.
   pseudo-element's image isn't shown.
 - Containers (`container-type`) have layout containment, so each is a formatting context
   of its own; `container_sizes` reads their content sizes from a layout. `styled::settle` styles
-  and lays out a page with containers in turn until those sizes stay the same, at most four
-  times, so `@container` rules and container units see them, nested containers too
+  and lays out a page with containers in turn until those sizes stay the same, or change no
+  rule's answer and no length in `cq` units (`css::container::alike`), at most seven times, so `@container` rules and container units see them, nested containers too
   (`container-display.html`, `container-generated.html`).
 - `aspect-ratio`: a box whose height is `auto` gets it from its width (in the box `box-sizing`
   names), in the flow and when absolutely positioned (between `top` and `bottom`
@@ -597,7 +601,12 @@ control with the keyboard.
   one Chromium picks for a device pixel ratio of 1, its natural size divided by its density.
   The `width` and `height` of the `<source>` used give the image's size and ratio. The window's
   loader picks the same way (`picture-source.html`, `srcset.html`). Not yet: `sizes=auto`.
-- Quirks mode (a page without a DOCTYPE): the line height quirk, for the block's strut and
+- Quirks mode (a page without a DOCTYPE; `quirks.rt`): percentage heights in a box of an `auto`
+  height are of the nearest box around with one, or of the window (`quirks-percent-height.html`);
+  the browser's own margins are dropped at the top of the body and at the ends of table cells
+  (`quirks-margin-body-1.html` to `-6`); tables don't take their surroundings' font size, weight,
+  style and color (`quirks-tables.html`). A frame's `srcdoc` document is never in it
+  (`frame-srcdoc-quirks.html`). And the line height quirk, for the block's strut and
   for inline boxes without text of their own or vertical borders and padding, in limited
   quirks mode too; the root element and body fill the viewport (quirks mode only).
 - Anonymous table parts: a table's children that aren't rows, row groups, columns or captions
@@ -718,6 +727,8 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
   background, a border or `appearance: none` is a plain green and gray one; a meter so
   styled, or a range with `appearance: none`, draws no bar. `::-webkit-progress-*`, `::-webkit-meter-*` and `::-webkit-slider-*`
   rules aren't read, and a progress bar without a value is an empty one, not an animated one;
+- labels and values in the order they are read in, Arabic joined (`label.rt`,
+  `select-right-to-left.html`);
 - checkboxes and radio buttons 13×13 with their margins; buttons from their label; a select from
   its widest option (in its `text-transform`, `letter-spacing` and `word-spacing`; by its `label`;
   set in by four spaces in an `<optgroup>`) plus the arrow, which `appearance: none` leaves out
@@ -760,9 +771,8 @@ don't are near edges: inline elements' (whose boxes Chromium makes from the glyp
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
 
-Not done: in grid, column subgrids, baselines shared across a row, `calc()` as a line
-number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, 3D boxes sorted by depth, glyphs stretched by a scaling that differs across and down, a negative
-`z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` boxes following
+Not done: in grid, column subgrids, `calc()` as a line
+number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, 3D boxes sorted by depth, glyphs stretched by a scaling that differs across and down,  `fixed` and `sticky` boxes following
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a

@@ -240,6 +240,10 @@ pub struct Tree {
     pub classes: Index,
     pub ids: Index,
     pub types: Index,
+    /// The elements by the names of their attributes, in lowercase.
+    pub attributes: Index,
+    /// Those that `:root` matches.
+    pub roots: Vec<usize>,
 }
 
 /// Names, sorted, and for each the elements that have it.
@@ -283,16 +287,20 @@ pub fn posts<'a>(index: &'a Index, key: &[u8]) -> Option<&'a [usize]> {
     index.posts.get(k).map(|p| p.as_slice())
 }
 
-/// The class names, ids and lowercase type names of the elements in `order`.
-fn names(dom: &Dom, order: &[usize]) -> (Index, Index, Index) {
+/// The class names, ids, lowercase type names and lowercase attribute names of the elements in `order`.
+fn names(dom: &Dom, order: &[usize]) -> (Index, Index, Index, Index) {
     let mut classes: Vec<(Vec<u8>, usize)> = Vec::new();
     let mut ids: Vec<(Vec<u8>, usize)> = Vec::new();
     let mut types: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut attributes: Vec<(Vec<u8>, usize)> = Vec::new();
     for &e in order {
         let Some(el) = dom.element(e) else {
             continue
         };
         types.push((lower(type_name(el)), e));
+        for a in el.attrs.as_slice() {
+            attributes.push((lower(a.name.as_slice()), e));
+        }
         if let Some(v) = attribute_value(dom, e, b"id") {
             ids.push((v.to_vec(), e));
         }
@@ -305,26 +313,32 @@ fn names(dom: &Dom, order: &[usize]) -> (Index, Index, Index) {
             }
         }
     }
-    (index(classes), index(ids), index(types))
+    (index(classes), index(ids), index(types), index(attributes))
 }
 
-/// The smallest posting list among `simples`' types, ids and classes (all elements if none).
-pub fn smallest<'a>(tree: &'a Tree, simples: &[Simple]) -> &'a [usize] {
+/// The smallest posting list among `simples`' types, ids, classes and attributes, and the root
+/// for `:root` (all elements if none); and the place of the simple selector that all the elements
+/// on it match, by being there, or `usize::MAX`.
+pub fn smallest<'a>(tree: &'a Tree, simples: &[Simple]) -> (&'a [usize], usize) {
     let mut best: &'a [usize] = tree.elements.as_slice();
-    for s in simples {
-        let p = match s {
-            Simple::Type(name) => posts(&tree.types, name.as_slice()),
-            Simple::Id(id) => posts(&tree.ids, id.as_slice()),
-            Simple::Class(c) => posts(&tree.classes, c.as_slice()),
-            _ => None,
+    let mut sure = usize::MAX;
+    for (k, s) in simples.iter().enumerate() {
+        let (p, all) = match s {
+            Simple::Type(name) => (posts(&tree.types, name.as_slice()), true),
+            Simple::Id(id) => (posts(&tree.ids, id.as_slice()), true),
+            Simple::Class(c) => (posts(&tree.classes, c.as_slice()), true),
+            Simple::Attr(name, _, _, _) => (posts(&tree.attributes, name.as_slice()), false),
+            Simple::Pseudo(Pseudo::Root) => (Some(tree.roots.as_slice()), false),
+            _ => (None, false),
         };
         if let Some(p) = p {
             if p.len() < best.len() {
                 best = p;
+                sure = if all { k } else { usize::MAX };
             }
         }
     }
-    best
+    (best, sure)
 }
 
 fn nones(n: usize) -> Vec<Option<usize>> {
@@ -385,14 +399,18 @@ pub fn tree(dom: &Dom, root: usize) -> Tree {
             }
         }
     }
-    let (classes, ids, types) = names(dom, order.as_slice());
+    let (classes, ids, types, attributes) = names(dom, order.as_slice());
     let mut elements: Vec<usize> = Vec::new();
+    let mut roots: Vec<usize> = Vec::new();
     for &e in order.as_slice() {
         if is_element(dom, e) {
             elements.push(e);
+            if is_root(dom, e) {
+                roots.push(e);
+            }
         }
     }
-    Tree { order, elements, prev, next, scope: None, classes, ids, types }
+    Tree { order, elements, prev, next, scope: None, classes, ids, types, attributes, roots }
 }
 
 pub fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
@@ -720,9 +738,10 @@ fn matches_simple(dom: &Dom, tree: &Tree, s: &Simple, e: usize) -> bool {
     }
 }
 
-pub fn matches_all(dom: &Dom, tree: &Tree, simples: &[Simple], e: usize) -> bool {
-    for s in simples {
-        if !matches_simple(dom, tree, s, e) {
+/// Whether `e` matches all of `simples`, but for the one at `sure`, which it is known to.
+pub fn matches_all(dom: &Dom, tree: &Tree, simples: &[Simple], sure: usize, e: usize) -> bool {
+    for (k, s) in simples.iter().enumerate() {
+        if k != sure && !matches_simple(dom, tree, s, e) {
             return false;
         }
     }

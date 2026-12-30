@@ -51,6 +51,7 @@ pub mod media;
 pub mod order;
 pub mod wbr;
 pub mod wrap;
+pub mod label;
 pub mod line_clamp;
 pub mod cloned;
 pub mod collapse;
@@ -76,6 +77,7 @@ pub mod draw;
 pub mod paint;
 pub mod gradient;
 pub mod grid;
+pub mod grid_base;
 pub mod grid_out;
 pub mod place;
 pub mod placeholder;
@@ -88,6 +90,7 @@ pub mod want;
 pub mod position;
 pub mod round;
 pub mod spacing;
+pub mod stack;
 pub mod spans;
 pub mod spread;
 pub mod backdrop;
@@ -103,10 +106,12 @@ mod window;
 pub mod valign;
 pub mod hit_parts;
 pub mod lifted;
+pub mod quirks;
 pub mod relative;
 pub mod split;
 pub mod table_tree;
 pub mod svg_file;
+pub mod svg_form;
 pub mod svg_grad;
 pub mod svg_image;
 pub mod svg_len;
@@ -259,6 +264,8 @@ pub struct Box {
     /// For a table and its cells: whether their borders collapse; and the row a cell starts in,
     /// known in such a table only.
     pub collapsed: bool,
+    /// Which of its margins quirks mode drops: 1 the top one, 2 the bottom one (`quirks::mark`).
+    pub dropped: u8,
     pub row: usize,
 }
 
@@ -282,6 +289,7 @@ pub fn new_box(kind: Kind, node: usize, parent: usize) -> Box {
         rules: Vec::new(),
         columns: columns::none(),
         collapsed: false,
+        dropped: 0,
         row: 0,
         x: 0,
         y: 0,
@@ -517,32 +525,35 @@ pub fn visual_of(d: &Doc, n: usize) -> Visual {
     if n < d.visuals.len() { d.visuals[n] } else { visual::initial() }
 }
 
-/// A web font a page loaded: its family's hash (`css::faces::hash`), whether it is bold and
+/// A web font a page loaded: its family's hash (`css::faces::hash`), the weights it is for, whether it is
 /// italic, and its place in `Doc::fonts`.
 #[derive(Clone, Copy, Drop)]
 pub struct WebFace {
     pub family: u32,
-    pub bold: bool,
+    pub weight: (u16, u16),
     pub italic: bool,
     pub font: usize,
 }
 
 /// The web font for family hash `h`, as CSS Fonts matches faces: the style first (an italic
-/// face for italic text, an upright one for upright text, before the other), then the weight;
+/// face for italic text, an upright one for upright text, before the other), then the weight
+/// (`css::weight::distance`);
 /// the first face listed of the best.
-fn web_face(faces: &[WebFace], h: u32, bold: bool, italic: bool) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut best_score: u8 = 0;
+fn web_face(faces: &[WebFace], h: u32, weight: u16, italic: bool) -> Option<usize> {
+    let mut best: Option<(usize, u16)> = None;
     for f in faces {
         if f.family == h {
-            let score = 1 + if f.italic == italic { 2 } else { 0 } + if f.bold == bold { 1 } else { 0 };
-            if score > best_score {
-                best = Some(f.font);
-                best_score = score;
+            let far = css::weight::distance(f.weight, weight).saturating_add(if f.italic == italic { 0 } else { 10_000 });
+            let nearer = match best {
+                Some((_, least)) => far < least,
+                None => true,
+            };
+            if nearer {
+                best = Some((f.font, far));
             }
         }
     }
-    best
+    best.map(|b| b.0)
 }
 
 /// Whether text of node `n` in face `face` is slanted as a synthetic italic: italic text in a
@@ -567,11 +578,11 @@ pub fn face_of(d: &Doc, n: usize) -> usize {
     if v.web != 0 && d.faces.len() > 0 {
         let first = (v.web & 0x7fff_ffff) as u32;
         let second = ((v.web >> 31) & 0x7fff_ffff) as u32;
-        if let Some(f) = web_face(d.faces, first, s.bold, s.italic) {
+        if let Some(f) = web_face(d.faces, first, s.weight, s.italic) {
             return f;
         }
         if second != 0 {
-            if let Some(f) = web_face(d.faces, second, s.bold, s.italic) {
+            if let Some(f) = web_face(d.faces, second, s.weight, s.italic) {
                 return f;
             }
         }
@@ -745,6 +756,7 @@ fn arrange(d: &Doc, root: usize, adv: &mut text::Advances, left: i64, boxes: &mu
 
 /// Gives the boxes their widths and heights.
 fn sized(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>) {
+    quirks::mark(d, boxes, ifcs.as_slice());
     block::intrinsic(d, boxes, ifcs);
     block::widths(d, boxes, ifcs);
     block::heights(d, boxes, ifcs);

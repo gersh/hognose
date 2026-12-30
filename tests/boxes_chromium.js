@@ -38,11 +38,39 @@ const fs = require('fs');
     // Animations that end are measured at their end, as a reader sees the page a moment after
     // it loads (hognose draws that frame: a box's own values, or the last keyframe's where the
     // animation fills forwards). Endless ones are measured at their start, as hognose draws
-    // them: left running, they would be wherever they had got to by chance.
+    // them: left running, they would be wherever they had got to by chance. One that a scroll
+    // position drives (`animation-timeline`) stays where that puts it: nothing has scrolled.
     await page.evaluate(() => {
       for (const a of document.getAnimations()) {
+        if (!(a.timeline instanceof DocumentTimeline)) continue;
         try { a.finish(); } catch (e) { a.pause(); a.currentTime = 0; }
       }
+      // SVG's own animations (`<animate>`, `<animateTransform>`) at their start too.
+      for (const svg of document.querySelectorAll('svg')) {
+        if (svg.ownerSVGElement) continue;
+        svg.pauseAnimations();
+        svg.setCurrentTime(0);
+      }
+    });
+    // A scroller that snaps with `scroll-behavior: smooth` glides, over the first few hundred
+    // milliseconds, to where it had to snap when the page was first laid out, half read:
+    // Chromium leaves it there until something is laid out again (CSS Scroll Snap 1 §6.2 has it
+    // snap again whenever that changes). It is put back at its start to snap to the page as it is.
+    await page.evaluate(async () => {
+      const frames = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      const gliding = [...document.querySelectorAll('*')].filter(e => {
+        const s = getComputedStyle(e);
+        return s.scrollBehavior === 'smooth' && s.scrollSnapType !== 'none';
+      });
+      if (gliding.length === 0) return;
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync('* { scroll-behavior: auto !important; scroll-snap-type: none !important }');
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      await frames();
+      for (const e of gliding) e.scrollTo(0, 0);
+      await frames();
+      sheet.replaceSync('* { scroll-behavior: auto !important }');
+      await frames();
     });
     out.push(await page.evaluate(() => {
       const rects = [...document.getElementsByTagName('*')].map(e => {

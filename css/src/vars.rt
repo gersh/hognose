@@ -6,6 +6,7 @@
 //! them) runs out of passes and is invalid, as a cycle is in browsers. A value that grows past
 //! `MAX_TOKENS` is invalid too, which bounds what nested references can build.
 
+use std::rc::Rc;
 use crate::syntax::Tok;
 use crate::parse::lower;
 
@@ -14,53 +15,111 @@ pub const MAX_PASSES: usize = 64;
 /// The longest value substitution may build.
 pub const MAX_TOKENS: usize = 4096;
 
-/// Custom properties by name: each one's tokens, or `None` for the guaranteed-invalid value.
+/// A custom property an element has; the elements that have it share its name and value.
+#[derive(Clone, Drop)]
+struct Entry {
+    /// Its name's hash.
+    hash: u32,
+    name: Rc<Vec<u8>>,
+    /// `None` for the guaranteed-invalid value.
+    value: Option<Rc<Vec<Tok>>>,
+    /// The declaration this is just the value of: one more than its number, or 0.
+    from: usize,
+}
+
+/// Custom properties by name.
 #[derive(Clone, Drop)]
 pub struct Vars {
-    names: Vec<Vec<u8>>,
-    values: Vec<Option<Vec<Tok>>>,
+    list: Vec<Entry>,
+    /// Their names' hashes, to look through.
+    hashes: Vec<u32>,
+}
+
+/// A custom property's declaration.
+#[derive(Clone, Drop)]
+pub struct Custom {
+    hash: u32,
+    name: Rc<Vec<u8>>,
+    value: Rc<Vec<Tok>>,
+}
+
+impl Custom {
+    pub fn new(name: &[u8], value: &[Tok]) -> Custom {
+        Custom { hash: hash(name), name: Rc::new(name.to_vec()), value: Rc::new(value.to_vec()) }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        self.name.as_slice()
+    }
+
+    pub fn value(&self) -> &[Tok] {
+        self.value.as_slice()
+    }
+
+    fn named(&self, other: &Custom) -> bool {
+        self.hash == other.hash && self.name.as_slice() == other.name.as_slice()
+    }
+}
+
+fn hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &c in name {
+        h = (h ^ c as u32).wrapping_mul(0x0100_0193);
+    }
+    h
 }
 
 impl Vars {
     pub fn new() -> Vars {
-        Vars { names: Vec::new(), values: Vec::new() }
+        Vars { list: Vec::new(), hashes: Vec::new() }
     }
 
-    fn find(&self, name: &[u8]) -> Option<usize> {
-        for (k, n) in self.names.iter().enumerate() {
-            if n.as_slice() == name {
+    fn at(&self, hash: u32, name: &[u8]) -> Option<usize> {
+        for (k, h) in self.hashes.iter().enumerate() {
+            if *h == hash && self.list.get(k).is_some_and(|e| e.name.as_slice() == name) {
                 return Some(k);
             }
         }
         None
     }
 
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        self.at(hash(name), name)
+    }
+
     /// The value of `name`, if it has a valid one.
     pub fn get(&self, name: &[u8]) -> Option<&Vec<Tok>> {
-        let k = self.find(name)?;
-        match self.values.get(k)? {
-            Some(v) => Some(v),
+        match self.entry(name)? {
+            Some(v) => Some(v.as_ref()),
             None => None,
         }
     }
 
     pub fn set(&mut self, name: &[u8], value: Option<Vec<Tok>>) {
-        if let Some(k) = self.find(name) {
-            if let Some(slot) = self.values.get_mut(k) {
-                *slot = value;
+        self.put(Entry { hash: hash(name), name: Rc::new(name.to_vec()), value: value.map(|v| Rc::new(v)), from: 0 });
+    }
+
+    fn put(&mut self, e: Entry) {
+        if let Some(k) = self.at(e.hash, e.name.as_slice()) {
+            if let Some(slot) = self.list.get_mut(k) {
+                slot.value = e.value;
+                slot.from = e.from;
                 return;
             }
         }
-        self.names.push(name.to_vec());
-        self.values.push(value);
+        self.hashes.push(e.hash);
+        self.list.push(e);
     }
 
     pub fn len(&self) -> usize {
-        self.names.len()
+        self.list.len()
     }
 
-    fn entry(&self, name: &[u8]) -> Option<&Option<Vec<Tok>>> {
-        self.values.get(self.find(name)?)
+    fn entry(&self, name: &[u8]) -> Option<&Option<Rc<Vec<Tok>>>> {
+        match self.list.get(self.find(name)?) {
+            Some(e) => Some(&e.value),
+            None => None,
+        }
     }
 
     /// The custom properties that substituting in `value` needs, each from the first of
@@ -81,7 +140,7 @@ impl Vars {
                     if let Some(toks) = v {
                         name_all(toks.as_slice(), &mut todo);
                     }
-                    out.set(n.as_slice(), v.clone());
+                    out.put(Entry { hash: hash(n.as_slice()), name: Rc::new(n.clone()), value: v.clone(), from: 0 });
                     break;
                 }
             }
@@ -322,116 +381,147 @@ fn over(b: (usize, usize), a: (usize, usize)) -> bool {
 
 /// The winning custom declarations among `m` (rank and number in `customs`): for each name the
 /// one with the highest rank, the later on a tie, or what it rolls back to if it says `revert`
-/// or `revert-layer`; as name and tokens, in the order of `m`.
-pub fn winners(m: &[(usize, usize)], customs: &[(Vec<u8>, Vec<Tok>)]) -> Vec<(Vec<u8>, Vec<Tok>)> {
-    let mut own: Vec<(Vec<u8>, Vec<Tok>)> = Vec::new();
-    for &(r, k) in m {
-        let Some((name, value)) = customs.get(k) else {
+/// or `revert-layer`; as numbers in `customs`, in the order of `m`.
+fn winners(m: &[(usize, usize)], customs: &[Custom]) -> Vec<usize> {
+    // Each name's best so far, by its place in `m`.
+    let mut best: Vec<(u32, usize)> = Vec::new();
+    for (i, &(r, k)) in m.iter().enumerate() {
+        let Some(c) = customs.get(k) else {
             continue
         };
-        let mut beaten = false;
-        for &(r2, k2) in m {
-            if over((r2, k2), (r, k)) {
-                if let Some((n2, _)) = customs.get(k2) {
-                    if n2.as_slice() == name.as_slice() {
-                        beaten = true;
-                        break;
-                    }
-                }
+        let mut known = false;
+        for b in best.iter_mut() {
+            if b.0 != c.hash {
+                continue;
             }
-        }
-        if beaten {
-            continue;
-        }
-        let mut won: Option<&Vec<Tok>> = Some(value);
-        let mut rank = r;
-        for _ in 0..m.len() {
-            let layer = match won {
-                Some(v) => match crate::layers::rolls(v.as_slice()) {
-                    Some(layer) => layer,
-                    None => break,
-                },
-                None => break,
+            let Some(&(r2, k2)) = m.get(b.1) else {
+                continue
             };
-            let mut best: Option<(usize, usize)> = None;
-            for &(r2, k2) in m {
-                let first = match best {
-                    Some(b) => over((r2, k2), b),
-                    None => true,
-                };
-                if first && crate::layers::below(r2, rank, layer) {
-                    if let Some((n2, _)) = customs.get(k2) {
-                        if n2.as_slice() == name.as_slice() {
-                            best = Some((r2, k2));
-                        }
-                    }
+            if customs.get(k2).is_some_and(|x| x.named(c)) {
+                known = true;
+                if over((r, k), (r2, k2)) {
+                    b.1 = i;
                 }
-            }
-            won = None;
-            if let Some((r2, k2)) = best {
-                rank = r2;
-                if let Some((_, v)) = customs.get(k2) {
-                    won = Some(v);
-                }
+                break;
             }
         }
-        if let Some(v) = won {
-            own.push((name.clone(), v.clone()));
+        if !known {
+            best.push((c.hash, i));
+        }
+    }
+    let mut won: Vec<bool> = Vec::zeroed(m.len());
+    for &(_, i) in best.as_slice() {
+        if let Some(w) = won.get_mut(i) {
+            *w = true;
+        }
+    }
+    let mut own: Vec<usize> = Vec::new();
+    for (&(r, k), &w) in m.iter().zip(won.iter()) {
+        if w {
+            if let Some(k) = settled(m, customs, r, k) {
+                own.push(k);
+            }
         }
     }
     own
 }
 
+/// The declaration that the winner `k`, of rank `r`, ends at: itself, but for one that rolls
+/// back.
+fn settled(m: &[(usize, usize)], customs: &[Custom], r: usize, k: usize) -> Option<usize> {
+    let c = customs.get(k)?;
+    let mut won = k;
+    let mut rank = r;
+    for _ in 0..m.len() {
+        let Some(layer) = crate::layers::rolls(customs.get(won)?.value()) else {
+            break
+        };
+        let mut best: Option<(usize, usize)> = None;
+        for &(r2, k2) in m {
+            let first = match best {
+                Some(b) => over((r2, k2), b),
+                None => true,
+            };
+            if first && crate::layers::below(r2, rank, layer) && customs.get(k2).is_some_and(|x| x.named(c)) {
+                best = Some((r2, k2));
+            }
+        }
+        let (r2, k2) = best?;
+        rank = r2;
+        won = k2;
+    }
+    Some(won)
+}
+
 /// Whether an element with the custom declarations `own` has just what its parent has, `parent`.
-fn unchanged(parent: &Vars, own: &[(Vec<u8>, Vec<Tok>)]) -> bool {
-    own.iter().all(|(n, v)| {
-        let has = parent.get(n.as_slice());
-        if let [Tok::Ident(w)] = v.as_slice() {
+fn unchanged(parent: &Vars, own: &[usize], customs: &[Custom]) -> bool {
+    own.iter().all(|&k| {
+        let Some(c) = customs.get(k) else {
+            return true
+        };
+        let has = match parent.at(c.hash, c.name()) {
+            Some(i) => parent.list.get(i),
+            None => None,
+        };
+        if has.is_some_and(|e| e.from == k.saturating_add(1)) {
+            return true;
+        }
+        if let [Tok::Ident(w)] = c.value() {
             match lower(w.as_slice()).as_slice() {
-                b"initial" => return has.is_none(),
+                b"initial" => return !has.is_some_and(|e| e.value.is_some()),
                 b"inherit" | b"unset" | b"revert" | b"revert-layer" => return true,
                 _ => {}
             }
         }
-        has == Some(v) && !has_var(v.as_slice())
+        !has_var(c.value()) && match has {
+            Some(Entry { value: Some(v), .. }) => v.as_slice() == c.value(),
+            _ => false,
+        }
     })
 }
 
 /// The custom properties of an element whose declarations are `m` (rank and number in
 /// `customs`) and whose parent's are `parent`: none if they are its parent's.
-pub fn declared(parent: &Vars, m: &[(usize, usize)], customs: &[(Vec<u8>, Vec<Tok>)]) -> Option<Vars> {
+pub fn declared(parent: &Vars, m: &[(usize, usize)], customs: &[Custom]) -> Option<Vars> {
     let own = winners(m, customs);
-    if unchanged(parent, own.as_slice()) { None } else { Some(cascade(parent, own.as_slice())) }
+    if unchanged(parent, own.as_slice(), customs) { None } else { Some(cascade(parent, own.as_slice(), customs)) }
 }
 
 /// The custom properties an element ends with: `parent`'s, then `own`, the winning custom
-/// declarations in cascade order (name and raw tokens), set and then resolved against each
+/// declarations in cascade order (numbers in `customs`), set and then resolved against each
 /// other. `inherit` and `unset` keep the parent's value; `initial` and a cycle make it invalid.
-pub fn cascade(parent: &Vars, own: &[(Vec<u8>, Vec<Tok>)]) -> Vars {
+fn cascade(parent: &Vars, own: &[usize], customs: &[Custom]) -> Vars {
     let mut out = parent.clone();
-    for (n, v) in own {
-        let word = match v.as_slice() {
+    for &k in own {
+        let Some(c) = customs.get(k) else {
+            continue
+        };
+        let word = match c.value() {
             [Tok::Ident(w)] => lower(w.as_slice()),
             _ => Vec::new(),
         };
         match word.as_slice() {
-            b"inherit" | b"unset" | b"revert" | b"revert-layer" => {
-                let keep = parent.get(n.as_slice()).cloned();
-                out.set(n.as_slice(), keep);
+            // It has its parent's already.
+            b"inherit" | b"unset" | b"revert" | b"revert-layer" => {}
+            b"initial" => out.put(Entry { hash: c.hash, name: c.name.clone(), value: None, from: 0 }),
+            _ => {
+                let from = if has_var(c.value()) { 0 } else { k.saturating_add(1) };
+                out.put(Entry { hash: c.hash, name: c.name.clone(), value: Some(c.value.clone()), from });
             }
-            b"initial" => out.set(n.as_slice(), None),
-            _ => out.set(n.as_slice(), Some(v.clone())),
         }
     }
     // Resolve the element's own values, each against the others as they stand.
-    for (n, _) in own {
-        let raw = match out.get(n.as_slice()) {
-            Some(v) => v.clone(),
-            None => continue,
+    for &k in own {
+        let Some(c) = customs.get(k) else {
+            continue
+        };
+        let raw = match out.entry(c.name()) {
+            Some(Some(v)) => v.clone(),
+            _ => continue,
         };
         if has_var(raw.as_slice()) {
             let r = substitute(raw.as_slice(), &out);
-            out.set(n.as_slice(), r);
+            out.set(c.name(), r);
         }
     }
     out

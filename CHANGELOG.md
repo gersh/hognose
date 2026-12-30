@@ -5,6 +5,36 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **The top sites that still failed pass.** shopify.com, files.wordpress.com, slideshare.net and
+  uol.com.br. For them and the others: WebP pictures (a new crate, lossy and lossless, with alpha);
+  numeric font weights with `bolder` and `lighter`, faces chosen by the spec's order;
+  `@property`'s syntaxes checked and its lengths computed; grid items with an `aspect-ratio`
+  stretched or not as the spec says; no `letter-spacing` in cursive scripts or before marks;
+  right-to-left labels in menus; a broken image's `title`; `padding-inline-start` in
+  the browser's own sheet, so lists follow the CSS `direction`.
+- **Baselines.** `align-items: baseline` across a grid's rows, and `last baseline` in grids and
+  flex containers.
+- **Quirks mode.** Percentage heights in boxes of an automatic height, the browser's margins
+  dropped at the top of the body and in table cells, tables' own text style. A `srcdoc`
+  document never has quirks.
+- **Negative `z-index`.** Boxes with one are drawn over their stacking context's own background
+  and under everything else in it, as the spec has it; they were drawn over the text.
+- **Rows with negative margins beside floats** go below a float that fills the line.
+  `<b>` and `<strong>` are `bolder` than what is around them, not always bold.
+- **`z-index: auto`** said outright makes no stacking context (it did, as 0). In a block with no
+  width, lines stay beside its floats, as in Chromium.
+- **List markers.** Strings, inside and outside, and `decimal-leading-zero`; a line may break
+  after or in a marker inside its item.
+- **Blocks positioned absolutely among text**, without `top`, are on the line they are in if
+  nothing is before them there (they were on the next).
+- **Text drawn by Skia's edges.** Glyphs' curves are cut where Chromium cuts them, so that text
+  is within a few levels of its on nearly every pixel.
+- **Faster layout.** Custom properties are shared and hashed, cascade winners kept sparsely,
+  selectors looked up by attribute, the document's tree and its rules' matches found once a
+  styling pass, and groups' canvases kept only where they draw. A page with containers is styled
+  again only if that changes a rule or a length, its pseudo-elements made again only if their
+  rules say otherwise, and SVG shapes are rasterized only where they are seen. The slowest of the
+  top sites, cnn.com and files.wordpress.com, are laid out and painted in about half the time.
 - **Fixes where features meet.** Multi-column boxes and buttons have their columns' baselines
   and room for the first box's margin; percentages in cloned decorations and in inline boxes in
   columns are of the right width; SVG lengths in font units are zoomed once; an absolutely

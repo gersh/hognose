@@ -1,0 +1,112 @@
+//! Layout in quirks mode (Quirks Mode §3): the browser's own margins dropped at the top of the
+//! body and at the ends of table cells, and percentage heights in boxes of an `auto` height.
+
+use crate::block::{MAX_CONTENTS, get, sub};
+use crate::{Box, Doc, Ifc, Kind, visual_of};
+use visual::{Len, Visual};
+
+/// Whether box `b` has nothing between its children and its top edge (or with `end`, its bottom
+/// one), so that their margins meet its own.
+fn open(d: &Doc, b: &Box, v: &Visual, end: bool) -> bool {
+    let (border, padding) = if end { (v.border_bottom.width, v.padding.bottom) } else { (v.border_top.width, v.padding.top) };
+    b.kind == Kind::Block && !b.flex && !b.grid && !v.flow.contain && border == 0 && !crate::spans::pads(padding)
+        && !(end && v.height != Len::Auto) && d.dom.element(b.node).is_some()
+}
+
+/// Drops the margins that quirks mode takes away: down from each cell and the body, those of
+/// the browser's style sheet that are at its top; at a cell's bottom, a paragraph's.
+pub fn mark(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
+    if d.dom.quirks != html::Quirks::Quirks {
+        return;
+    }
+    for i in 0..boxes.len() {
+        let Some(b) = get(boxes.as_slice(), i) else {
+            break
+        };
+        // (Or an anonymous one, in a row.)
+        let cell = b.kind == Kind::Cell
+            || (b.kind == Kind::Anonymous && get(boxes.as_slice(), b.parent).map(|p| p.kind) == Some(Kind::Row));
+        if !cell && !(b.kind == Kind::Block && d.dom.is_html(b.node, html::Tag::Body)) {
+            continue;
+        }
+        drop_from(d, boxes, ifcs, i, false);
+        if cell {
+            drop_from(d, boxes, ifcs, i, true);
+        }
+    }
+}
+
+/// `mark` for one end of box `i`.
+fn drop_from(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc], i: usize, end: bool) {
+    let bit: u8 = if end { 2 } else { 1 };
+    let mut at = i;
+    for _ in 0..MAX_CONTENTS {
+        let Some(b) = get(boxes.as_slice(), at) else {
+            return
+        };
+        let mut next: Option<usize> = None;
+        for &c in b.children.as_slice() {
+            if let Some(x) = get(boxes.as_slice(), c) {
+                if !x.out && x.float == visual::Float::None && (end || next.is_none()) {
+                    next = Some(c);
+                }
+            }
+        }
+        let Some(c) = next else {
+            return
+        };
+        let Some(x) = boxes.get_mut(c) else {
+            return
+        };
+        if x.kind != Kind::Block {
+            return;
+        }
+        let v = visual_of(d, x.node);
+        if v.quirky & bit != 0 {
+            x.dropped |= bit;
+            // Both margins of an empty one are there.
+            if !end && x.children.len() == 0 && x.ifc.and_then(|k| ifcs.get(k)).map_or(true, |f| f.frags.len() == 0) {
+                x.dropped |= v.quirky;
+            }
+        }
+        if !open(d, x, &v, end) {
+            return;
+        }
+        at = c;
+    }
+}
+
+/// The height that percentages in box `p`, whose own height isn't definite, are of in quirks
+/// mode (Quirks Mode §3.5): that of the nearest box around it with a definite one, past boxes
+/// whose height is `auto`, the body filling the root element and that the viewport. None in
+/// standards mode, a table cell, a flex container or an absolutely positioned box.
+pub fn height(d: &Doc, boxes: &[Box], p: usize) -> Option<i64> {
+    if d.dom.quirks != html::Quirks::Quirks {
+        return None;
+    }
+    let mut at = p;
+    // What the margins and edges of the body and the root element take.
+    let mut less: i64 = 0;
+    for _ in 0..MAX_CONTENTS {
+        let b = get(boxes, at)?;
+        if let Some(h) = b.fixed_height {
+            return Some(sub(h, less).max(0));
+        }
+        if b.out || b.kind == Kind::Cell || b.kind == Kind::Table || b.kind == Kind::Row || (b.flex && !b.grid) {
+            return None;
+        }
+        if b.kind != Kind::Anonymous {
+            if visual_of(d, b.node).height != Len::Auto {
+                return None;
+            }
+            if d.dom.is_html(b.node, html::Tag::Body) || at == 1 {
+                less = crate::block::add(less, crate::block::add(b.vertical_extra(), crate::block::add(b.margin[0], b.margin[2])));
+            }
+        }
+        if at == 0 {
+            return None;
+        }
+        at = b.parent;
+    }
+    None
+}

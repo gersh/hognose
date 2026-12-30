@@ -135,7 +135,9 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 - `cursor` (inherited): its last keyword it knows, as `pointer`, `text`, an arrow, or `auto`.
 - Cascade layers, nested rules, `revert` and `revert-layer` (in `css`, whose ranks and rules this
   cascade shares), and registered custom properties: `@property`'s `initial-value` is declared on every
-  element (or on the root, if the property inherits) below every author rule.
+  element (or on the root, if the property inherits) below every author rule. What an element computes for
+  one (`registered.rt`) is its inherited or initial value if its own isn't of the property's
+  syntax, and lengths in pixels, which its children inherit.
 - `mask-image` (and `-webkit-mask-image`, `mask`): masks aren't applied, so a box with one
   doesn't paint its background (usually an icon's colour, which the mask would cut to shape).
 - `inherit` on a property that isn't inherited (margins, padding, sizes, their limits and

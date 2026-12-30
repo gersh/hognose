@@ -15,7 +15,7 @@ use crate::{Box, Doc, Kind, visual_of};
 use visual::{Area, Justify, Len, Place, Size, Track, Visual};
 
 /// The most tracks on an axis, and the most items placed.
-const MAX_TRACKS: usize = 1000;
+pub(crate) const MAX_TRACKS: usize = 1000;
 const MAX_ITEMS: usize = 10000;
 
 /// A container's grid: its columns and rows (explicit and implicit), which repeated columns
@@ -441,6 +441,9 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         let auto_margins = iv.margin.left == Len::Auto || iv.margin.right == Len::Auto;
         let area_h = fixed_rows(d, p.rows.as_slice(), c.r0, c.r1, b_h, rg);
         let control = kind == Kind::Image && crate::control::stretches(d, boxes[k].node);
+        // One with a ratio that asks to be stretched across.
+        let filled = kind == Kind::Block && iv.flow.ratio > 0 && !auto_margins && iv.fit == 0
+            && (iv.grid.justify_self == Place::Stretch || (iv.grid.justify_self == Place::Auto && v.grid.stretch_items));
         // Laid out at its own size: a replaced item, or a control with a width of its own by a
         // keyword or by its height.
         let kept = kind == Kind::Image && (!control || iv.fit != 0 || (iv.flow.ratio > 0 && iv.height != Len::Auto));
@@ -460,7 +463,10 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                     };
                     let room = Room { cw: area, ch: area_h, avail: Some(sub(area, add(ml, mr))), w: if wide { Some(avail) } else { None }, h: tall };
                     size(d, boxes[k].node, &iv, room).0
-                } else if let (Some(w), true) = (ratio_width(d, &iv, area_h, extra), kind == Kind::Block) {
+                } else if filled {
+                    // (Whatever its height.)
+                    avail
+                } else if let (Some(w), true) = (ratio_width(d, &tallest(&boxes[k], &iv, area_h, v.flow.stretch_items), area_h, extra), kind == Kind::Block) {
                     if iv.min_width == Len::Auto && !iv.flow.scrolls { w.max(boxes[k].content_min) } else { w }
                 } else if let (Some(w), true) = (intrinsic_width(&iv, &boxes[k], avail), kind == Kind::Block) {
                     w
@@ -471,7 +477,12 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
                 }
             }
         };
-        let (min, max) = limits(d, &if kept { across(&iv, kind) } else { iv }, area, extra);
+        let mut own = if kept { across(&iv, kind) } else { iv };
+        if filled && iv.width == Len::Auto {
+            // The limits on its height aren't on the width it is stretched to.
+            own.flow.ratio = 0;
+        }
+        let (min, max) = limits(d, &own, area, extra);
         let w = match max {
             Some(m) => w.min(m),
             None => w,
@@ -501,6 +512,20 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
         boxes[k].margin[1] = sub(area, add(box_w, add(ml, shift)));
         boxes[k].x = clamp(cl.saturating_add(left).saturating_add(ml).saturating_add(shift));
     }
+}
+
+/// An item with visual `iv` as it is once stretched down its area, `area_h` high, if it has a
+/// ratio and is asked to be: its width then follows (CSS Grid 1 §6.2).
+fn tallest(b: &Box, iv: &Visual, area_h: Option<i64>, items: bool) -> Visual {
+    let asked = iv.flow.align_self == Place::Stretch || (iv.flow.align_self == Place::Auto && items);
+    let mut out = *iv;
+    if let (Some(h), true) = (area_h, asked && iv.flow.ratio > 0 && iv.height == Len::Auto && !iv.fit_height) {
+        if iv.margin.top != Len::Auto && iv.margin.bottom != Len::Auto {
+            let border = sub(h, add(b.margin[0], b.margin[2])).max(0);
+            out.height = Len::Px(if iv.border_box { border } else { sub(border, b.vertical_extra()).max(0) });
+        }
+    }
+    out
 }
 
 /// The height of rows `r0..r1` of `rows`, with the gaps `gap` between them, if each has a fixed
@@ -549,14 +574,19 @@ pub(crate) fn arrange(d: &Doc, boxes: &mut Vec<Box>, i: usize, fixed_h: Option<i
     let cg = gap_of(d, v.flow.column_gap, cw);
     let p = plan(d, boxes.as_slice(), i, Some(cw), fixed_h);
     let _ = cg;
+    for c in p.cells.as_slice() {
+        // As tall as it is by itself, before it is fitted to its area.
+        if !crate::subgrid::rows_subgrid(d, boxes.as_slice(), c.item) {
+            reset(d, boxes, c.item);
+        }
+    }
+    let bases = crate::grid_base::find(d, boxes.as_slice(), p.cells.as_slice(), v.flow.align_items);
     let mut wants: Vec<Want> = Vec::new();
     for c in p.cells.as_slice() {
         if crate::subgrid::rows_subgrid(d, boxes.as_slice(), c.item) {
             continue;
         }
-        // As tall as it is by itself, before it is fitted to its area.
-        reset(d, boxes, c.item);
-        if let Some(w) = down(d, boxes.as_slice(), c.item, c.r0, c.r1, 0) {
+        if let Some(w) = down(d, boxes.as_slice(), c.item, c.r0, c.r1, bases.shim(c.item)) {
             wants.push(w);
         }
     }
@@ -577,7 +607,10 @@ pub(crate) fn arrange(d: &Doc, boxes: &mut Vec<Box>, i: usize, fixed_h: Option<i
         spread_tracks(&mut at, p.collapsed_rows.as_slice(), h, a);
     }
     let mut first: Option<i64> = None;
+    // The container's baseline: in its first row, that of its first item aligned by its own, else
+    // of its first item (CSS Grid 1 §10.6).
     let mut first_row = usize::MAX;
+    let mut shared = false;
     for c in p.cells.as_slice() {
         let k = c.item;
         if k >= boxes.len() {
@@ -586,15 +619,17 @@ pub(crate) fn arrange(d: &Doc, boxes: &mut Vec<Box>, i: usize, fixed_h: Option<i
         let area = span_size(at.as_slice(), s.as_slice(), c.r0, c.r1);
         let top = if c.r0 < at.len() { at[c.r0] } else { 0 };
         percent_in_area(d, boxes, k, area);
-        let off = fit(d, boxes, k, area, v.flow.align_items, v.flow.stretch_items);
+        let off = bases.moved(k, fit(d, boxes, k, area, v.flow.align_items, v.flow.stretch_items));
         if k >= boxes.len() {
             continue;
         }
         let mt = boxes[k].margin[0];
         boxes[k].y = clamp(top0.saturating_add(top).saturating_add(off).saturating_add(mt));
         let by = boxes[k].y;
-        if c.r0 < first_row {
+        let by_own = bases.shares(k);
+        if c.r0 < first_row || (c.r0 == first_row && by_own && !shared) {
             first_row = c.r0;
+            shared = by_own;
             first = Some(add(by, boxes[k].first_baseline.unwrap_or(boxes[k].h)));
         }
     }
@@ -770,7 +805,7 @@ pub fn fit(d: &Doc, boxes: &mut Vec<Box>, k: usize, area: i64, items: Place, ask
     } else {
         match a {
             Place::Center => room / 2,
-            Place::End => room,
+            Place::End | Place::Last => room,
             _ => 0,
         }
     }
