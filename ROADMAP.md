@@ -261,6 +261,10 @@ suite is twice as fast as today.
   script-heavy page, `fib` unchanged (`wasm/README.md`, Tuning).
 - Research: a verified compiler from WebAssembly to x86-64, so that compiled code inherits the
   sandbox proof. This is a big project and what it would take for heavy apps.
+  Done another way: the engine's WebAssembly is translated to Rattle, whose compiler is verified,
+  and each build proves the result safe. The five QuickJS benchmarks run 6–36× faster, 2–4× slower
+  than native. The translator itself isn't verified; 80 of the engine's 1,328 functions are proved to
+  compute what their WebAssembly does (`wasm/README.md`, Ahead-of-time translation).
 
 **Done when** the W0 benchmarks run within 20× of native QuickJS, and the page tests run twice as
 fast.

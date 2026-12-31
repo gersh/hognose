@@ -92,11 +92,11 @@ the page the last one left.
   them, so `preventDefault()` works. Their timers keep running while nobody types: the server
   waits on the socket only until the next timer is due, and an update the viewer asked for is
   sent when the scripts change the page. `fetch` and `XMLHttpRequest` go to the page's origin.
-- **Scripts that run on:** the window gives its page's scripts a quarter of a second at a time
-  (`loader::WINDOW_FUEL`, counted in engine instructions) and answers the user in between; what
+- **Scripts that run on:** the window gives its page's scripts about 60 ms at a time (`STEP_MS`, in steps
+  of `loader::WINDOW_FUEL`, counted in engine instructions; one is a quarter of a second on the interpreter alone) and answers the user in between; what
   they are in the middle of isn't drawn until they wait. Scripts that never wait are stopped,
-  after a minute or two while the page loads (`SCRIPT_FUEL`) and about a quarter of that later
-  (`RUNAWAY_FUEL`): a notice along the lower edge says so, the engine's memory is freed, and the
+  after about two seconds while the page loads (`SCRIPT_FUEL`: a minute or two on the interpreter alone)
+  and about a third of that later (`RUNAWAY_FUEL`): a notice along the lower edge says so, the engine's memory is freed, and the
   page stays, its links and fields working as on a page without scripts (`stopped.rt`). Timers
   that keep firing are not stopped.
 - Without scripts (`--no-js`, or no engine), links are followed and fields can be typed in, but

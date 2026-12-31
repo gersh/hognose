@@ -158,6 +158,21 @@ CONTROL = r'''
 (func (export "typed") (param f64 f64 i32) (result f64) (select (result f64) (local.get 0) (local.get 1) (local.get 2)))
 (func (export "tee") (param $a i32) (param $b i32) (result i32)
   (i32.add (local.get $a) (i32.mul (local.tee $a (i32.add (local.get $a) (local.get $b))) (local.get $a))))
+(func (export "tees") (param $a i32) (param $b i32) (result i32) (local $n i32)
+  (local.set $n (i32.const 2))
+  (loop $l (local.set $b (i32.sub (local.get $a) (i32.mul (local.tee $a (i32.add (local.get $a) (local.get $b))) (local.get $b))))
+    (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+  (local.get $b))
+;; These three are proved to compute what they say, as exact.py claims: branches, both ways of an `if`, and calls.
+(func $clamp (export "clamp") (param $x i32) (param $most i32) (result i32)
+  (block $b (br_if $b (i32.le_u (local.get $x) (local.get $most))) (local.set $x (local.get $most))) (local.get $x))
+(func $larger (export "larger") (param $a i64) (param $b i64) (result i64)
+  (block $b (result i64)
+    (if (result i64) (i64.lt_s (local.get $a) (local.get $b)) (then (br $b (local.get $b))) (else (local.get $a)))))
+(func (export "kept") (param $at i32) (param $x i32) (param $most i32) (result i64)
+  (i32.store offset=8 (local.get $at) (call $clamp (local.get $x) (local.get $most)))
+  (if (i32.eqz (local.get $x)) (then (return (i64.const -1))))
+  (call $larger (i64.load32_u offset=8 (local.get $at)) (i64.extend_i32_s (i32.load8_s offset=8 (local.get $at)))))
 (func (export "globals") (param i32) (result i32)
   (global.set $g0 (i32.sub (global.get $g0) (local.get 0)))
   (global.set $g1 (call $h (global.get $g0)))
@@ -274,6 +289,19 @@ def main():
 (br_if $turns (local.tee {0} (i32.sub (local.get {0}) (i32.const 1)))))
 (local.set 1 (i32.xor (local.get 1) (local.get {1})))""".format(turns, sum_, last)]
     functions.append(big.text('big'))
+    # Three loops that can be entered, one in another, and a pause may come where the innermost is entered: what the
+    # others have before it must not run again.
+    both = Random(101, 75, 4)
+    first, outer, inner, sum_ = (len(both.types) + both.loops + i for i in range(4))
+    both.loops += 4
+    head, foot = """(local.set {0} (i32.const {2})) (loop
+(local.set {1} (i32.add (i32.mul (local.get {1}) (i32.const 31)) (i32.add (local.get 0) (i32.const {2}))))""", """
+(local.set {1} (i32.add (i32.mul (local.get {1}) (i32.const 17)) (i32.xor (local.get 0) (local.get 1))))
+(br_if 0 (local.tee {0} (i32.sub (local.get {0}) (i32.const 1)))))"""
+    loops = [(first, 2), (outer, 3), (inner, 4)]
+    both.body = [head.format(i, sum_, n) for i, n in loops] + both.body + [foot.format(i, sum_) for i, _ in loops[::-1]]
+    both.body.append('(local.set 1 (i32.xor (local.get 1) (local.get %d)))' % sum_)
+    functions.append(both.text('both'))
     text = '''(module
 (type $one (func (param i32) (result i32)))
 (type $one64 (func (param i64) (result i64)))

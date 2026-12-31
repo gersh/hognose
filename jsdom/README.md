@@ -1,7 +1,9 @@
 # jsdom: the DOM for page scripts
 
 W4 and W5 of [JS_PLAN.md](../JS_PLAN.md). Page scripts run in QuickJS-ng, compiled to WebAssembly, on the
-verified interpreter ([`wasm`](../wasm/README.md), with [`wasi`](../wasi/README.md)'s calls). This
+verified interpreter ([`wasm`](../wasm/README.md), with [`wasi`](../wasi/README.md)'s calls). Most of
+the engine runs as [Rattle code translated from it](../wasm/README.md#ahead-of-time-translation), if
+`engine.wasm` is the file that the build translated; another engine runs on the interpreter alone. This
 crate is the other side of the DOM bindings. The document stays in the browser, as the `html`
 crate's `Dom`. The engine only ever holds node numbers. Each read or change of the page is one
 call of the engine's import `dom.call`, which this crate answers.
@@ -112,9 +114,9 @@ time is set then too.
 
 `jspage`, `browse` and `gui` use `ENGINE.snap` when it is beside the engine. The test runners
 make it first (`tests/snapshot.py`), and the installers and the Docker image ship it. A
-snapshot names its engine and the compiled code that its frames run in by a digest. A snapshot
-of another engine, or of another build of the interpreter, is not used, and neither is one that
-is damaged. `jspage` says so on standard error. The digest guards against stale files, not
+snapshot names its engine, and the compiled code that the interpreter's own frames run in, by a
+digest. A snapshot of another engine, or one whose frames don't fit this build's code, is not
+used, and neither is one that is damaged. `jspage` says so on standard error. The digest guards against stale files, not
 forged ones: it is FNV-1a, not a cryptographic hash, and a snapshot is trusted as much as the
 engine file beside it. Even so, it is only data to the interpreter, which checks every access
 in a snapshot as it does in any engine.

@@ -10,6 +10,11 @@ bazel build //jsrun
 bazel-bin/jsrun/jsrun qjs.wasm hello.js -- hello.js
 ```
 
+`jsrun/engine/qjs.wasm` is QuickJS-ng's `qjs` (© its authors, MIT: `jsrun/engine/LICENSE`), built as
+the head of `jsdom/engine/build.sh` says. `jsrun` runs that file, or a copy of it, mostly as
+[Rattle code translated from it](../wasm/README.md#ahead-of-time-translation), and any other
+on the interpreter alone. `--slice N` stops the program after every N units of fuel and goes on, for tests.
+
 `jsrun` (in [`jsrun/`](../jsrun/src/main.rt)) reads the files it is given and writes what the
 program wrote; everything between is this crate.
 

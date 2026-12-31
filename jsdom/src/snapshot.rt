@@ -9,28 +9,27 @@
 //! access, so a wrong one can't do harm, only start the engine somewhere wrong. It names the
 //! engine and the compiled code its frames run in by a digest, and one that doesn't match is not
 //! used.
+//!
+//! A frame that native code wrote down (`wasm::native`) is at a place in the module until it runs
+//! again, and that place is right for any run of the same module. The other frames are at a place
+//! in the interpreter's code, which is compiled a little differently where native code can take
+//! over. The digest takes in that code, so a snapshot made with native code and one made without
+//! are told apart where that matters, and otherwise each works for the other.
 
 use crate::Live;
 use wasm::exec::{self, Frame, STACK};
+use wasm::lazy;
+use wasm::native::{PLACE, sum};
 use wasm::runtime::{Func, MAX_PAGES, MAX_TABLE, PAGE};
 
-const MAGIC: &'static [u8] = b"hgsnap01";
+const MAGIC: &'static [u8] = b"hgsnap02";
 /// Memory is saved in chunks of this many bytes, leaving out those that are all zero.
 const CHUNK: usize = 4096;
 /// The most calls a saved thread may be inside.
 const MAX_FRAMES: usize = 20_000;
 
-/// FNV-1a over bytes, as a digest that tells snapshots of different engines apart. (It guards
+/// FNV-1a over words, as a digest that tells snapshots of different engines apart. (It guards
 /// against a stale snapshot, not a forged one: a snapshot is trusted as the engine is.)
-#[total]
-fn fnv(h: u64, b: &[u8]) -> u64 {
-    let mut h = h;
-    for i in 0..b.len() {
-        h = (h ^ b[i] as u64).wrapping_mul(0x100_0000_01b3);
-    }
-    h
-}
-
 #[total]
 fn fnv_words(h: u64, w: &[u32]) -> u64 {
     let mut h = h;
@@ -40,18 +39,18 @@ fn fnv_words(h: u64, w: &[u32]) -> u64 {
     h
 }
 
-/// The digest of engine `b` and of the compiled code of function `func` and those `frames` are
-/// in: what a thread stopped there needs to be the same to go on.
+/// The digest of engine `b` and of the compiled code of function `func`, which is at `pc`, and
+/// those `frames` are in: what a thread stopped there needs to be the same to go on.
 #[total]
-fn digest(b: &[u8], funcs: &Vec<Func>, func: u32, frames: &[Frame]) -> u64 {
-    let mut h = fnv(0xcbf2_9ce4_8422_2325, b);
+fn digest(b: &[u8], funcs: &Vec<Func>, func: u32, pc: usize, frames: &[Frame]) -> u64 {
+    let mut h = sum(b);
     let f = func as usize;
-    if f < funcs.len() {
+    if f < funcs.len() && pc < PLACE {
         h = fnv_words(h, funcs[f].code.as_slice());
     }
     for i in 0..frames.len() {
         let g = frames[i].func as usize;
-        if g < funcs.len() {
+        if g < funcs.len() && frames[i].pc < PLACE {
             h = fnv_words(h, funcs[g].code.as_slice());
         }
     }
@@ -121,7 +120,7 @@ pub fn make(engine: &[u8]) -> Option<Vec<u8>> {
 fn save(engine: &[u8], live: &Live) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(MAGIC);
-    put64(&mut out, digest(engine, &live.store.funcs, live.thread.func, live.thread.frames.as_slice()));
+    put64(&mut out, digest(engine, &live.store.funcs, live.thread.func, live.thread.pc, live.thread.frames.as_slice()));
     put32(&mut out, count(live.params));
     let st = &live.store.state;
     put32(&mut out, count(st.globals.len()));
@@ -255,7 +254,7 @@ fn small(v: u64, max: usize) -> Option<usize>
 /// Reads snapshot `b` for `live` (started from `engine`, not yet run): `None` if it isn't one,
 /// is for another engine, or doesn't fit `live`'s store.
 #[total]
-fn read(engine: &[u8], b: &[u8], live: &Live) -> Option<Saved> {
+fn read(engine: &[u8], b: &[u8], live: &mut Live) -> Option<Saved> {
     if b.len() < MAGIC.len() || &b[..MAGIC.len()] != MAGIC {
         return None;
     }
@@ -372,7 +371,16 @@ fn read(engine: &[u8], b: &[u8], live: &Live) -> Option<Saved> {
     if r.at != r.b.len() {
         return None;
     }
-    if digest(engine, &live.store.funcs, func, frames.as_slice()) != want {
+    // The functions that the frames are in are compiled only now, as nothing has run yet.
+    if pc < PLACE {
+        lazy::ready(&mut live.store, func);
+    }
+    for i in 0..frames.len() {
+        if frames[i].pc < PLACE {
+            lazy::ready(&mut live.store, frames[i].func);
+        }
+    }
+    if digest(engine, &live.store.funcs, func, pc, frames.as_slice()) != want {
         return None;
     }
     Some(Saved { params, globals, mems, tables, elems, datas, func, pc, fp, base, sp, frames, stack })

@@ -70,13 +70,8 @@ def same_message(want, got):
     return got.startswith(want) or want.startswith(got)
 
 
-def main():
-    root = sys.argv[1]
-    verbose = '-v' in sys.argv
-    only = [a for a in sys.argv[2:] if a != '-v']
-    total = collections.Counter()
-    passed = collections.Counter()
-    failures = []
+def scripts(root, only=()):
+    """For each .wast file: its name, a wasmspec script of it, and the command of the JSON behind each line."""
     for f in sorted(glob.glob(os.path.join(root, '*', '*.json'))):
         test = os.path.basename(f)[:-5]
         if only and test not in only:
@@ -98,32 +93,50 @@ def main():
             else:
                 continue
             checks.append(c)
-        script = ''.join(l + '\n' for l in lines)
-        run = subprocess.run([SPEC], input=script.encode(), capture_output=True)
+        yield test, lines, checks
+
+
+def right(c, got):
+    """Whether `got` is what command `c` must answer."""
+    t = c['type']
+    if t == 'module' or t == 'register' or t == 'action':
+        return got.startswith('ok')
+    if t == 'assert_return':
+        words = got.split()
+        want = c['expected']
+        return words[:1] == ['ok'] and len(words) == 1 + len(want) and all(
+            matches(v, int(w, 16)) for v, w in zip(want, words[1:]))
+    if t == 'assert_exhaustion':
+        return got == 'exhausted'
+    if t == 'assert_unlinkable':
+        return got.startswith('unlinkable')
+    # assert_trap and assert_uninstantiable
+    return got.startswith('trap: ') and same_message(c['text'], got[6:])
+
+
+def failure(test, c, got):
+    what = c.get('expected', c.get('text', ''))
+    return '%s:%d %s %s: want %s, got %s' % (
+        test, c['line'], c['type'], c.get('action', {}).get('field', c.get('filename', '')), what, got[:200])
+
+
+def main():
+    root = sys.argv[1]
+    verbose = '-v' in sys.argv
+    only = [a for a in sys.argv[2:] if a != '-v']
+    total = collections.Counter()
+    passed = collections.Counter()
+    failures = []
+    for test, lines, checks in scripts(root, only):
+        run = subprocess.run([SPEC], input=''.join(l + '\n' for l in lines).encode(), capture_output=True)
         answers = run.stdout.decode(errors='replace').split('\n')
         for i, c in enumerate(checks):
             got = answers[i] if i < len(answers) else '(no answer: exit %d %s)' % (run.returncode, run.stderr[-200:])
-            t = c['type']
-            if t == 'module' or t == 'register' or t == 'action':
-                ok = got.startswith('ok')
-            elif t == 'assert_return':
-                words = got.split()
-                want = c['expected']
-                ok = words[:1] == ['ok'] and len(words) == 1 + len(want) and all(
-                    matches(v, int(w, 16)) for v, w in zip(want, words[1:]))
-            elif t == 'assert_exhaustion':
-                ok = got == 'exhausted'
-            elif t == 'assert_unlinkable':
-                ok = got.startswith('unlinkable')
+            total[c['type']] += 1
+            if right(c, got):
+                passed[c['type']] += 1
             else:
-                # assert_trap and assert_uninstantiable
-                ok = got.startswith('trap: ') and same_message(c['text'], got[6:])
-            total[t] += 1
-            if ok:
-                passed[t] += 1
-            else:
-                what = c.get('expected', c.get('text', ''))
-                failures.append('%s:%d %s %s: want %s, got %s' % (test, c['line'], t, c.get('action', {}).get('field', c.get('filename', '')), what, got[:200]))
+                failures.append(failure(test, c, got))
     for x in failures if verbose else failures[:60]:
         print(x)
     print()
@@ -133,4 +146,5 @@ def main():
     sys.exit(0 if not failures else 1)
 
 
-main()
+if __name__ == '__main__':
+    main()

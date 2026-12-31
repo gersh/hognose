@@ -83,11 +83,20 @@ class Module:
                 for _ in range(2):
                     n, k = leb(b, k)
                     k += n
-                if b[k] != 0:
-                    raise ValueError('only functions may be imported')
-                t, k = leb(b, k + 1)
-                self.funcs.append(t)
-                self.imported += 1
+                what, k = b[k], k + 1
+                if what == 0:
+                    t, k = leb(b, k)
+                    self.funcs.append(t)
+                    self.imported += 1
+                elif what == 3:
+                    self.globals.append((b[k], b[k + 1] == 1))
+                    k += 2
+                else:
+                    if what == 1:                   # and others may change that table
+                        self.table, k = None, k + 1
+                    has_most, k = b[k] & 1, k + 1
+                    for _ in range(1 + has_most):
+                        k = leb(b, k)[1]
             elif kind == 3:
                 t, k = leb(b, k)
                 self.funcs.append(t)

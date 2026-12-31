@@ -14,9 +14,10 @@
 #![targets("x86_64-linux")]
 #![total]
 
-use wasm::decode;
 use wasm::exec::{self, HOST_CALL, RETURNED};
+use wasm::lazy;
 use wasm::module::{I32, I64, KIND_FUNC, KIND_MEMORY, Module};
+use wasm::native::{self, Native};
 use wasm::runtime::{self, Extern, NONE, Store};
 
 pub const SUCCESS: u64 = 0;
@@ -752,10 +753,13 @@ pub fn ran(how: u8, code: u32, what: &'static [u8]) -> Ran {
 }
 
 /// Runs the command module `b` (its `_start`) with `w` for its world, for at most `fuel`
-/// instructions.
+/// instructions, as native code where `n` has it (`wasm::native`).
+///
+/// With a `slice` that isn't 0, it runs for a random number of instructions of at most `slice` at
+/// a time. That changes nothing in what it does, which the tests of native code check.
 #[total]
-pub fn run(b: &[u8], w: &mut Wasi, fuel: u64) -> Ran {
-    let m = match decode(b) {
+pub fn run<N: Native>(n: &N, b: &[u8], w: &mut Wasi, fuel: u64, slice: u64) -> Ran {
+    let m = match wasm::outline(b) {
         Ok(m) => m,
         Err(e) => return ran(FAILED, 0, e.what),
     };
@@ -764,7 +768,7 @@ pub fn run(b: &[u8], w: &mut Wasi, fuel: u64) -> Ran {
         Ok(i) => i,
         Err(what) => return ran(FAILED, 0, what),
     };
-    let started = match runtime::instantiate(&mut store, b, &m, &imports) {
+    let started = match lazy::instantiate(n, &mut store, b, &m, &imports) {
         Ok(s) => s,
         Err(f) => return ran(if f.trapped { TRAPPED } else { FAILED }, 0, f.what),
     };
@@ -780,10 +784,14 @@ pub fn run(b: &[u8], w: &mut Wasi, fuel: u64) -> Ran {
         return ran(FAILED, 0, b"_start takes arguments");
     }
     let mut left = fuel;
+    let mut random = slice;
     while left > 0 {
-        let r = exec::run(&mut store, &mut thread, left);
+        random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        let given = if slice == 0 { left } else { left.min((random >> 32) % slice + 1) };
+        let r = native::run(n, &mut store, &mut thread, given);
         // Each host call costs one unit too, so that the loop ends.
-        left = if r.left < left { r.left } else { left - 1 };
+        let spent = if r.left < given { given - r.left } else { 1 };
+        left = left.saturating_sub(spent);
         if r.how == RETURNED {
             return ran(EXITED, 0, b"");
         } else if r.how == exec::OUT_OF_FUEL {

@@ -2,13 +2,16 @@
 """Checks that page scripts stay in their box, as far as the build's shape shows it.
 
 Scripts run only in QuickJS compiled to WebAssembly (jsdom/engine/engine.wasm), on the proved
-interpreter (wasm), over an in-memory WASI world (wasi). What Rattle proves of those crates holds
+interpreter (wasm) and in the Rattle code that wasm/aot translates that module to, over an
+in-memory WASI world (wasi). What Rattle proves of those crates holds
 only while they stay total: a total function makes no system call, so whatever a script does is
 a change to the jsdom::Page it was given, and its requests are data that the loader sends
 through csp::gate. This checks what keeps that so:
 
 - the crates a script's reach goes through are `#![total]`, with no `#[unconfined]` function;
-- the repository builds no native code (no C or C++ rule), so there is no other JavaScript
+- so are the crates that wasm/aot/translate.py writes, and it writes no attribute that sets a
+  function free of that or takes it on trust;
+- the repository builds no C or C++ (no rule for it), so there is no other JavaScript
   engine to run a script in;
 - the engine's only import beside WASI is `dom.call`;
 - every script request the loader sends carries its gate (`origin.gate = Some(...)`).
@@ -23,7 +26,7 @@ import shutil
 import sys
 import tempfile
 
-BOXED = ["wasm", "wasi", "jsdom", "csp", "cors", "cookie", "storage"]
+BOXED = ["wasm", "wasm/aot/ops", "wasm/aot/exact", "wasi", "jsdom", "csp", "cors", "cookie", "storage"]
 
 
 def problems(root):
@@ -36,6 +39,9 @@ def problems(root):
         for f in sorted((root / crate / "src").rglob("*.rt")):
             if "#[unconfined]" in f.read_text():
                 out.append(f"{f.relative_to(root)} has an #[unconfined] function")
+    translate = (root / "wasm" / "aot" / "translate.py").read_text()
+    if translate.count("#![total]") != 2 or re.search(r"unconfined|trusted|\bunsafe\b", translate):
+        out.append("wasm/aot/translate.py writes crates that aren't total, or trusts some of their code")
     for f in sorted(root.rglob("BUILD*")):
         rel = f.relative_to(root)
         if rel.parts[0].startswith("bazel-"):
@@ -61,6 +67,7 @@ PLANTS = [
     ("a boxed crate stops being total", "wasi/src/lib.rt", "#![total]", "#![partial]"),
     ("the interpreter gets an unconfined function", "wasm/src/lib.rt", "#![total]",
      "#![total]\n\n#[unconfined]\nfn leak() {}"),
+    ("the translated engine stops being total", "wasm/aot/translate.py", "#![total]", "#![never_panics]"),
     ("a native JavaScript engine is built", "jsdom/BUILD.bazel", "load(", 'cc_library(name = "qjs")\nload('),
     ("the engine gets a second import", "jsdom/src/lib.rt", "pub const IMPORTS: [Import; 1]", "pub const IMPORTS: [Import; 2]"),
     ("a script's request goes out with no gate", "loader/src/lib.rt",
@@ -75,7 +82,7 @@ def plants(root):
     failed = 0
     for what, path, old, new in PLANTS:
         with tempfile.TemporaryDirectory() as tmp:
-            for crate in set(BOXED + ["loader", "net", "jsdom"]):
+            for crate in {c.split("/")[0] for c in BOXED} | {"loader", "net"}:
                 shutil.copytree(pathlib.Path(root) / crate, pathlib.Path(tmp) / crate,
                                 ignore=shutil.ignore_patterns("engine*", "*.wasm", "*.snap"))
             f = pathlib.Path(tmp) / path

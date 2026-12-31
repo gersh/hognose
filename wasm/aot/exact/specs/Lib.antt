@@ -1,0 +1,269 @@
+-- What a function of Wasm computes, from its instructions: those on integers and memory, blocks, branches and calls,
+-- without loops and floats. `translate.py` claims of the functions that have only these that their Rattle code
+-- computes the same, and the prover checks it. All follows section 4 of the WebAssembly specification.
+--
+-- An i32 is a number below 2 ^ 32, an i64 one below 2 ^ 64, and memory a list of bytes. The numeric instructions are
+-- `unfoldable`, so that a proof about a function never looks into them.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, ltb, not, true,
+    ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌
+from native.List use get_or, set
+
+-- ---- Numbers, of `bits` bits
+
+unfoldable pub add : (bits x y : ℕ) → ℕ
+add bits x y = (x + y) % 2 ^ bits
+
+unfoldable pub sub : (bits x y : ℕ) → ℕ
+sub bits x y = (x + 2 ^ bits - y) % 2 ^ bits
+
+unfoldable pub mul : (bits x y : ℕ) → ℕ
+mul bits x y = (x * y) % 2 ^ bits
+
+unfoldable pub and : (x y : ℕ) → ℕ
+and x y = bit_and x y
+
+unfoldable pub or : (x y : ℕ) → ℕ
+or x y = bit_or x y
+
+unfoldable pub xor : (x y : ℕ) → ℕ
+xor x y = bit_xor x y
+
+unfoldable pub shl : (bits x y : ℕ) → ℕ
+shl bits x y = (x * 2 ^ (y % bits)) % 2 ^ bits
+
+unfoldable pub shr_u : (bits x y : ℕ) → ℕ
+shr_u bits x y = x / 2 ^ (y % bits)
+
+unfoldable pub is_negative : (bits x : ℕ) → Bool
+is_negative bits x = leb (2 ^ (bits - 1)) x
+
+-- With the sign's bit coming in from the left: a negative number's complement shifts as a positive number does.
+unfoldable pub shr_s : (bits x y : ℕ) → ℕ
+shr_s bits x y =
+    cond (is_negative bits x) (2 ^ bits - 1 - (2 ^ bits - 1 - x) / 2 ^ (y % bits)) (x / 2 ^ (y % bits))
+
+-- The `from` low bits of `x`, whose highest is the sign, as a number of `to` bits.
+unfoldable pub sign_extend : (from to x : ℕ) → ℕ
+sign_extend from to x =
+    let low = x % 2 ^ from in cond (is_negative from low) (low + (2 ^ to - 2 ^ from)) low
+
+unfoldable pub wrap : (x : ℕ) → ℕ
+wrap x = x % 2 ^ 32
+
+unfoldable pub same : (x y : ℕ) → Bool
+same x y = eqb x y
+
+unfoldable pub lt_u : (x y : ℕ) → Bool
+lt_u x y = ltb x y
+
+-- With both moved up by half the range, from -2 ^ (bits - 1) to 0.
+unfoldable pub lt_s : (bits x y : ℕ) → Bool
+lt_s bits x y = ltb ((x + 2 ^ (bits - 1)) % 2 ^ bits) ((y + 2 ^ (bits - 1)) % 2 ^ bits)
+
+abbrev pub flag : Bool → ℕ
+flag b = cond b 1 0
+
+-- `why` in what native code runs on, if it trapped: `wasm::native::TRAP`.
+abbrev pub trap : ℕ
+trap = 2
+
+-- ---- Memory
+
+abbrev pub of_little_endian : List ℕ → ℕ
+of_little_endian [] = 0
+of_little_endian (byte ∷ rest) = byte + 256 * of_little_endian rest
+
+abbrev pub bytes_at : (count at : ℕ) → List ℕ → List ℕ
+bytes_at zero _ _ = []
+bytes_at (suc n) at m = get_or m at 0 ∷ bytes_at n (at + 1) m
+
+-- The memory with `count` bytes of `v` written at `at`, the lowest first.
+abbrev pub put_bytes : (count at v : ℕ) → List ℕ → List ℕ
+put_bytes zero _ _ m = m
+put_bytes (suc n) at v m = put_bytes n (at + 1) (v / 256) (set m at (v % 256))
+
+-- None is a trap: the bytes aren't all in memory.
+unfoldable pub load : (count at : ℕ) → List ℕ → Option ℕ
+load count at m = cond (leb (at + count) (length m)) (Some (of_little_endian (bytes_at count at m))) None
+
+unfoldable pub store : (count at v : ℕ) → List ℕ → Option (List ℕ)
+store count at v m = cond (leb (at + count) (length m)) (Some (put_bytes count at v m)) None
+
+-- ---- Code
+
+pub data Unary : Type 0 where
+  i32-eqz i64-eqz i32-wrap i64-extend-u i64-extend-s i32-extend8-s i32-extend16-s i64-extend32-s : Unary
+
+pub data Binary : Type 0 where
+  i32-add i32-sub i32-mul i32-and i32-or i32-xor i32-shl i32-shr-u i32-shr-s : Binary
+  i64-add i64-sub i64-mul i64-and i64-or i64-xor i64-shl i64-shr-u i64-shr-s : Binary
+  i32-eq i32-ne i32-lt-s i32-lt-u i32-gt-s i32-gt-u i32-le-s i32-le-u i32-ge-s i32-ge-u : Binary
+  i64-eq i64-ne i64-lt-s i64-lt-u i64-gt-s i64-gt-u i64-le-s i64-le-u i64-ge-s i64-ge-u : Binary
+
+abbrev pub unary : Unary → ℕ → ℕ
+unary i32-eqz x = flag (eqb x 0)
+unary i64-eqz x = flag (eqb x 0)
+unary i32-wrap x = wrap x
+unary i64-extend-u x = x
+unary i64-extend-s x = sign_extend 32 64 x
+unary i32-extend8-s x = sign_extend 8 32 x
+unary i32-extend16-s x = sign_extend 16 32 x
+unary i64-extend32-s x = sign_extend 32 64 x
+
+abbrev pub binary : Binary → (x y : ℕ) → ℕ
+binary i32-add x y = add 32 x y
+binary i32-sub x y = sub 32 x y
+binary i32-mul x y = mul 32 x y
+binary i32-and x y = and x y
+binary i32-or x y = or x y
+binary i32-xor x y = xor x y
+binary i32-shl x y = shl 32 x y
+binary i32-shr-u x y = shr_u 32 x y
+binary i32-shr-s x y = shr_s 32 x y
+binary i64-add x y = add 64 x y
+binary i64-sub x y = sub 64 x y
+binary i64-mul x y = mul 64 x y
+binary i64-and x y = and x y
+binary i64-or x y = or x y
+binary i64-xor x y = xor x y
+binary i64-shl x y = shl 64 x y
+binary i64-shr-u x y = shr_u 64 x y
+binary i64-shr-s x y = shr_s 64 x y
+binary i32-eq x y = flag (same x y)
+binary i32-ne x y = flag (not (same x y))
+binary i32-lt-s x y = flag (lt_s 32 x y)
+binary i32-lt-u x y = flag (lt_u x y)
+binary i32-gt-s x y = flag (lt_s 32 y x)
+binary i32-gt-u x y = flag (lt_u y x)
+binary i32-le-s x y = flag (not (lt_s 32 y x))
+binary i32-le-u x y = flag (not (lt_u y x))
+binary i32-ge-s x y = flag (not (lt_s 32 x y))
+binary i32-ge-u x y = flag (not (lt_u x y))
+binary i64-eq x y = flag (same x y)
+binary i64-ne x y = flag (not (same x y))
+binary i64-lt-s x y = flag (lt_s 64 x y)
+binary i64-lt-u x y = flag (lt_u x y)
+binary i64-gt-s x y = flag (lt_s 64 y x)
+binary i64-gt-u x y = flag (lt_u y x)
+binary i64-le-s x y = flag (not (lt_s 64 y x))
+binary i64-le-u x y = flag (not (lt_u y x))
+binary i64-ge-s x y = flag (not (lt_s 64 x y))
+binary i64-ge-u x y = flag (not (lt_u x y))
+
+-- How a function ends: with its results, the last one first, or in a trap, and with memory and the globals.
+pub data Outcome : Type 0 where
+  returned : (results memory globals : List ℕ) → Outcome
+  trapped : (memory globals : List ℕ) → Outcome
+  invalid : Outcome
+
+-- An instruction, and the code after it.
+pub data Code : Type 0 where
+  end : Code
+  const : (value : ℕ) → Code → Code
+  local-get local-set local-tee global-get global-set : (index : ℕ) → Code → Code
+  unary-op : Unary → Code → Code
+  binary-op : Binary → Code → Code
+  -- `count` bytes, where the loaded number may have a sign and be extended to `to` bits.
+  load-op load32-s load64-s store-op : (count offset : ℕ) → Code → Code
+  drop-op select-op nop : Code → Code
+  block : (results : ℕ) (body : Code) → Code → Code
+  if-op : (results : ℕ) (then else : Code) → Code → Code
+  br br-if : (depth : ℕ) → Code → Code
+  return unreachable : Code → Code
+  -- A call of a function that is given by what it computes from its arguments, the last one first.
+  call-op : (arguments : ℕ) (callee : (operands memory globals : List ℕ) → Outcome) → Code → Code
+
+-- What is left to do, from the locals, the operands (the last one first), the memory and the globals.
+abbrev pub Rest : Type 0
+Rest = (locals operands memory globals : List ℕ) → Outcome
+
+abbrev pub label : List Rest → ℕ → Rest
+label [] _ = λ _ _ _ _. invalid
+label (k ∷ _) zero = k
+label (_ ∷ ks) (suc n) = label ks n
+
+abbrev pub nth : List ℕ → ℕ → ℕ
+nth [] _ = 0
+nth (x ∷ _) zero = x
+nth (_ ∷ xs) (suc n) = nth xs n
+
+abbrev pub with_nth : List ℕ → ℕ → ℕ → List ℕ
+with_nth [] _ _ = []
+with_nth (_ ∷ xs) zero v = v ∷ xs
+with_nth (x ∷ xs) (suc n) v = x ∷ with_nth xs n v
+
+abbrev pub first : ℕ → List ℕ → List ℕ
+first zero _ = []
+first (suc _) [] = []
+first (suc n) (x ∷ xs) = x ∷ first n xs
+
+abbrev pub without : ℕ → List ℕ → List ℕ
+without zero xs = xs
+without (suc _) [] = []
+without (suc n) (_ ∷ xs) = without n xs
+
+abbrev pub join : List ℕ → List ℕ → List ℕ
+join [] ys = ys
+join (x ∷ xs) ys = x ∷ join xs ys
+
+abbrev pub one : List ℕ → (ℕ → List ℕ → Outcome) → Outcome
+one [] _ = invalid
+one (x ∷ s) k = k x s
+
+abbrev pub two : List ℕ → (ℕ → ℕ → List ℕ → Outcome) → Outcome
+two s k = one s (λ y s. one s (λ x s. k x y s))
+
+-- Goes on with what was loaded or stored, or traps with memory as it was.
+abbrev pub loaded : List ℕ → List ℕ → Option ℕ → (ℕ → Outcome) → Outcome
+loaded m g None _ = trapped m g
+loaded _ _ (Some v) k = k v
+
+abbrev pub stored : List ℕ → List ℕ → Option (List ℕ) → (List ℕ → Outcome) → Outcome
+stored m g None _ = trapped m g
+stored _ _ (Some m) k = k m
+
+abbrev pub continued : Outcome → ((results memory globals : List ℕ) → Outcome) → Outcome
+continued (returned r m g) k = k r m g
+continued (trapped m g) _ = trapped m g
+continued invalid _ = invalid
+
+-- What code computes, where `ks` says what a branch goes on with, that out of the innermost block first, `r` what
+-- `return` does, and `k` what the end of the code does.
+abbrev pub eval : Code → (ks : List Rest) (r k : Rest) → Rest
+eval end _ _ k = k
+eval (const v c) ks r k = λ l s m g. eval c ks r k l (v ∷ s) m g
+eval (local-get i c) ks r k = λ l s m g. eval c ks r k l (nth l i ∷ s) m g
+eval (local-set i c) ks r k = λ l s m g. one s (λ x s. eval c ks r k (with_nth l i x) s m g)
+eval (local-tee i c) ks r k = λ l s m g. one s (λ x s. eval c ks r k (with_nth l i x) (x ∷ s) m g)
+eval (global-get i c) ks r k = λ l s m g. eval c ks r k l (nth g i ∷ s) m g
+eval (global-set i c) ks r k = λ l s m g. one s (λ x s. eval c ks r k l s m (with_nth g i x))
+eval (unary-op o c) ks r k = λ l s m g. one s (λ x s. eval c ks r k l (unary o x ∷ s) m g)
+eval (binary-op o c) ks r k = λ l s m g. two s (λ x y s. eval c ks r k l (binary o x y ∷ s) m g)
+eval (load-op n at c) ks r k = λ l s m g.
+    one s (λ a s. loaded m g (load n (a + at) m) (λ v. eval c ks r k l (v ∷ s) m g))
+eval (load32-s n at c) ks r k = λ l s m g.
+    one s (λ a s. loaded m g (load n (a + at) m) (λ v. eval c ks r k l (sign_extend (8 * n) 32 v ∷ s) m g))
+eval (load64-s n at c) ks r k = λ l s m g.
+    one s (λ a s. loaded m g (load n (a + at) m) (λ v. eval c ks r k l (sign_extend (8 * n) 64 v ∷ s) m g))
+eval (store-op n at c) ks r k = λ l s m g.
+    two s (λ a v s. stored m g (store n (a + at) v m) (λ m. eval c ks r k l s m g))
+eval (drop-op c) ks r k = λ l s m g. one s (λ _ s. eval c ks r k l s m g)
+eval (select-op c) ks r k = λ l s m g. one s (λ t s. two s (λ x y s. eval c ks r k l (cond (eqb t 0) y x ∷ s) m g))
+eval (nop c) ks r k = eval c ks r k
+eval (block n b c) ks r k = λ l s m g.
+    let after : Rest = λ l t m g. eval c ks r k l (join (first n t) s) m g in eval b (after ∷ ks) r after l [] m g
+eval (if-op n a b c) ks r k = λ l s m g. one s (λ t s.
+    let after : Rest = λ l t m g. eval c ks r k l (join (first n t) s) m g in
+    cond (eqb t 0) (eval b (after ∷ ks) r after l [] m g) (eval a (after ∷ ks) r after l [] m g))
+eval (br n _) ks _ _ = label ks n
+eval (br-if n c) ks r k = λ l s m g. one s (λ t s. cond (eqb t 0) (eval c ks r k l s m g) (label ks n l s m g))
+eval (return _) _ r _ = r
+eval (unreachable _) _ _ _ = λ _ _ m g. trapped m g
+eval (call-op n f c) ks r k = λ l s m g.
+    continued (f (first n s) m g) (λ t m g. eval c ks r k l (join t (without n s)) m g)
+
+-- What a function with `results` results does, whose locals start as `l`.
+abbrev pub run : (results : ℕ) → Code → (l memory globals : List ℕ) → Outcome
+run n code l m g = let leave : Rest = λ _ s m g. returned (first n s) m g in eval code [] leave leave l [] m g

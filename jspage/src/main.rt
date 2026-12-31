@@ -1,12 +1,13 @@
-//! `jspage [--fuel N] [--url URL] [--root DIR] [--storage FILE] [--tree] [--composed] [--do ACTIONS] [--fonts DIR] ENGINE.wasm
+//! `jspage [--fuel N] [--slice N] [--url URL] [--root DIR] [--storage FILE] [--tree] [--composed] [--do ACTIONS] [--fonts DIR] ENGINE.wasm
 //! PAGE.html` parses
-//! PAGE, runs its scripts in ENGINE (`jsdom/engine/engine.wasm`, QuickJS-ng with the DOM) on the
-//! verified interpreter, then prints what the scripts printed and the document as they left it:
+//! PAGE, runs its scripts in ENGINE (`jsdom/engine/engine.wasm`, QuickJS-ng with the DOM) as the
+//! `jsdom` crate does, then prints what the scripts printed and the document as they left it:
 //! as markup (with `--composed`, the tree the browser lays out, with the shadow trees in it), or with `--tree` in html5lib-tests' tree format. A script's `src` is read as a file,
 //! relative to PAGE's folder, or to DIR if it starts with `/`. The page's URL is URL (`file:///`
 //! plus PAGE's name by default). With `--storage`, `localStorage` is FILE's (the `storage`
 //! crate's text), and FILE is written again at the end. With `--fonts DIR`, canvases draw text in
-//! the DejaVu faces in DIR (without it, they draw none).
+//! the DejaVu faces in DIR (without it, they draw none). With `--slice`, the engine stops after a
+//! random number of instructions of at most N, again and again, and goes on.
 //!
 //! The clock is virtual. After the load events, the ACTIONS file's lines happen, in order:
 //! `click SELECTOR`, `type SELECTOR TEXT` (the pager's typing: a whole value; the selector is one
@@ -48,6 +49,7 @@ fn main() -> u8 {
     let mut arguments = std::env::args();
     let _path = arguments.next_bytes();
     let mut fuel: u64 = 20_000_000_000;
+    let mut slice: u64 = 0;
     let mut url: Option<Vec<u8>> = None;
     let mut tree = false;
     let mut storage_file: Option<Vec<u8>> = None;
@@ -64,7 +66,11 @@ fn main() -> u8 {
         let Some(a) = arguments.next_bytes() else {
             break
         };
-        if a == b"--fuel" {
+        if a == b"--slice" {
+            if let Some(n) = arguments.next_bytes() {
+                slice = number(n);
+            }
+        } else if a == b"--fuel" {
             if let Some(n) = arguments.next_bytes() {
                 fuel = number(n);
             }
@@ -119,7 +125,7 @@ fn main() -> u8 {
         return 0;
     }
     if paths.len() != 2 {
-        complain(b"jspage: usage: jspage [--fuel N] [--url URL] [--root DIR] [--storage FILE] [--tree] [--composed] [--do ACTIONS] [--fonts DIR] [--no-snapshot] ENGINE.wasm PAGE.html | jspage --snapshot ENGINE.wasm");
+        complain(b"jspage: usage: jspage [--fuel N] [--slice N] [--url URL] [--root DIR] [--storage FILE] [--tree] [--composed] [--do ACTIONS] [--fonts DIR] [--no-snapshot] ENGINE.wasm PAGE.html | jspage --snapshot ENGINE.wasm");
         return 126;
     }
     let Some(engine) = read(paths[0].as_slice()) else {
@@ -213,8 +219,8 @@ fn main() -> u8 {
     if snap.len() > 0 && !s.from_snapshot {
         complain(b"jspage: the snapshot isn't of this engine; it starts without it");
     }
-    let mut left = jsdom::settle(&mut s, 0, fuel);
-    left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
+    let mut left = settle(&mut s, 0, fuel, slice);
+    left = serve(&mut s, page_url.as_slice(), files.as_slice(), left, slice);
     for line in lines(script.as_slice()).as_slice() {
         let (word, rest) = word_of(line.as_slice());
         if word == b"click" || word == b"type" || word == b"edit" || word == b"enter" {
@@ -236,7 +242,7 @@ fn main() -> u8 {
                     };
                     jsdom::push_event(&mut s.page, kind, n, text.to_vec());
                     let now = s.clock;
-                    left = jsdom::settle(&mut s, now, left);
+                    left = settle(&mut s, now, left, slice);
                 }
                 None => {
                     let mut m = b"jspage: nothing matches ".to_vec();
@@ -250,10 +256,10 @@ fn main() -> u8 {
             while k < jsdom::MAX_WAITS && s.how == jsdom::WAITING && s.due != jsdom::NO_DUE && s.due <= end && left > 0 {
                 k += 1;
                 let due = s.due;
-                left = jsdom::settle(&mut s, due, left);
-                left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
+                left = settle(&mut s, due, left, slice);
+                left = serve(&mut s, page_url.as_slice(), files.as_slice(), left, slice);
             }
-            left = jsdom::settle(&mut s, end, left);
+            left = settle(&mut s, end, left, slice);
         } else if word == b"show" {
             print_output(&mut s);
             let _ = std::io::stdout().write_all(document(if composed { jsdom::view(&s.page) } else { &s.page.dom }, tree).as_slice());
@@ -262,7 +268,7 @@ fn main() -> u8 {
             m.extend_from_slice(word);
             complain(m.as_slice());
         }
-        left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
+        left = serve(&mut s, page_url.as_slice(), files.as_slice(), left, slice);
     }
     // The rest of the timers, for up to a minute.
     let end = s.clock.saturating_add(jsdom::MAX_CLOCK);
@@ -270,8 +276,8 @@ fn main() -> u8 {
     while k < jsdom::MAX_WAITS && s.how == jsdom::WAITING && s.due != jsdom::NO_DUE && s.due <= end && left > 0 {
         k += 1;
         let due = s.due;
-        left = jsdom::settle(&mut s, due, left);
-        left = serve(&mut s, page_url.as_slice(), files.as_slice(), left);
+        left = settle(&mut s, due, left, slice);
+        left = serve(&mut s, page_url.as_slice(), files.as_slice(), left, slice);
     }
     jsdom::close(&mut s, left);
     print_output(&mut s);
@@ -472,11 +478,32 @@ fn content_type(path: &[u8]) -> &'static [u8] {
     }
 }
 
+/// `jsdom::settle`. With a `slice` that isn't 0, the engine gets a random amount of fuel of at most
+/// `slice` at a time, which changes nothing in what it does.
+#[total]
+fn settle(s: &mut jsdom::Session, t: u64, fuel: u64, slice: u64) -> u64 {
+    if slice == 0 {
+        return jsdom::settle(s, t, fuel);
+    }
+    let mut left = fuel;
+    let mut random = fuel ^ t;
+    while left > 0 {
+        random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        let given = left.min((random >> 32) % slice + 1);
+        let unspent = jsdom::settle(s, t, given);
+        left = left.saturating_sub(if unspent < given { given - unspent } else { 1 });
+        if s.how != jsdom::BUSY {
+            return left;
+        }
+    }
+    0
+}
+
 /// Answers the requests the scripts made, from files under `files`, and prints them and where the
 /// scripts asked to go. Returns the fuel not spent.
 #[partial]
 #[unconfined]
-fn serve(s: &mut jsdom::Session, page_url: &[u8], files: &[u8], fuel: u64) -> u64 {
+fn serve(s: &mut jsdom::Session, page_url: &[u8], files: &[u8], fuel: u64, slice: u64) -> u64 {
     let mut left = fuel;
     let o = origin_end(page_url);
     let origin = if o <= page_url.len() { &page_url[..o] } else { page_url };
@@ -575,7 +602,7 @@ fn serve(s: &mut jsdom::Session, page_url: &[u8], files: &[u8], fuel: u64) -> u6
             jsdom::respond(&mut s.page, r.id, answer.unwrap_or(cors::refused()));
         }
         let now = s.clock;
-        left = jsdom::settle(s, now, left);
+        left = settle(s, now, left, slice);
     }
     left
 }

@@ -9,7 +9,7 @@ that Bazel proves one or two at once on a machine with 16 GB.
 
 def _native_repository_impl(ctx):
     # All that the crates are made from: Bazel records only what is watched, and would keep crates of an older module.
-    for file in [ctx.attr.wasm, ctx.attr._reader, ctx.attr._translate]:
+    for file in [ctx.attr.wasm, ctx.attr._cost, ctx.attr._exact, ctx.attr._reader, ctx.attr._translate]:
         ctx.watch(file)
     command = ["python3", "-B", ctx.path(ctx.attr._translate), ctx.path(ctx.attr.wasm), ctx.path("."), "--name", ctx.attr.crate]
     command += ["--bytes", str(ctx.attr.bytes)] if ctx.attr.bytes else []
@@ -25,6 +25,8 @@ _native_repository = repository_rule(
         "bytes": attr.int(doc = "About how much Wasm goes in each crate, or 0 for the translator's default."),
         "crate": attr.string(doc = "The crate's name, and with a number after it that of each part."),
         "wasm": attr.label(doc = "The module."),
+        "_cost": attr.label(default = "//wasm/aot:cost.py"),
+        "_exact": attr.label(default = "//wasm/aot:exact.py"),
         "_reader": attr.label(default = "//wasm/aot:reader.py"),
         "_translate": attr.label(default = "//wasm/aot:translate.py"),
     },

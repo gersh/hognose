@@ -5,15 +5,17 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
-- **WebAssembly as native code, not used by the browser yet.** `wasm/aot/translate.py` writes a
-  module's functions as Rattle code, which is proved to end, never to panic and to stay within its
-  memory with no proof written by hand. The build now does that by itself (`wasm/aot/defs.bzl`),
-  and the interpreter calls the functions, enters large loops, and goes on from their frames when
-  they pause or need the host; it checks those frames as it checks anything else. Functions that
-  only the interpreter runs are validated and compiled when they first run. That native code does
-  what the module does is tested (`tests/run_aot_tests.py`), not proved.
-- **Runaway scripts are stopped, and the window answers meanwhile.** A page's scripts get a
-  quarter of a second at a time in the window; those that never wait are stopped, with a notice,
+- **Scripts run as native code, 6 to 36 times faster.** The script engine's WebAssembly is translated
+  to Rattle when the browser is built (`wasm/aot/translate.py`), and the prover checks that the result ends,
+  never panics and stays within the engine's memory, with no proof written by hand. The interpreter
+  runs the rest and goes on when native code pauses or needs the browser. **That native code computes the same
+  as the module is proved for 80 of the engine's 1,328 functions, small ones, and tested for the
+  others**: the spec tests, random modules against wasmtime, QuickJS-ng's tests and the page tests go through the
+  translator. The README's Assumptions say what that means. Only the engine that was translated runs so;
+  `--define=native=off` builds without. A script's time limits count about the same work as before, and
+  snapshots go on working.
+- **Runaway scripts are stopped, and the window answers meanwhile.** A page's scripts get
+  60 ms at a time in the window; those that never wait are stopped, with a notice,
   and the page's links go on working. A new tab opens at once while a page loads (it used to wait
   for the load to end), a load goes on behind another tab, and Escape or closing the tab ends the
   load's scripts. A click that comes while the scripts are busy is heard after.

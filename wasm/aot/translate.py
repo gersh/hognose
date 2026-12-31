@@ -23,10 +23,12 @@ import os
 import re
 import struct
 
+from cost import costs
+from exact import Exact
 from reader import F32, F64, I32, I64, Module, big_loops, ends, f32_bits, f64_bits, leb, live, skip, sleb
 
 # The crates that the written ones need, as a repository of Bazel's names those of this one.
-OPS, WASM = '@@//wasm/aot/ops:aot_ops', '@@//wasm'
+OPS, EXACT, WASM = '@@//wasm/aot/ops:aot_ops', '@@//wasm/aot/exact:aot_exact', '@@//wasm'
 WORD = {I32: 'u32', I64: 'u64', F32: 'u32', F64: 'u64'}
 BIG, LOOP = 8000, 4000          # bytes: a function that is split, and a loop that can be entered
 LARGE = 20000                   # bytes: a crate whose proof is given the memory of a large one
@@ -94,11 +96,16 @@ def narrowed(text, t):
     return 'num::lo(%s)' % text if t in (I32, F32) else text
 
 
-def signature(name, params, result):
-    """The head of a function that may call up. Its clauses are the same for all of them (`SPECS`)."""
+# In a function that is proved to compute what its Wasm does, a load that extends is two steps.
+EXTENDING = {'ld8s': ('ld8', 'i32_ext8'), 'ld16s': ('ld16', 'i32_ext16'), 'ld8s64': ('ld8', 'i64_ext8'), 'ld8u64': ('ld8', 'ext_u'),
+             'ld16s64': ('ld16', 'i64_ext16'), 'ld16u64': ('ld16', 'ext_u'), 'ld32s64': ('ld32', 'ext_s'), 'ld32u64': ('ld32', 'ext_u')}
+
+
+def signature(name, params, result, claims=()):
+    """The head of a function that may call up. Its clauses are the same for all of them (`SPECS`), but for `claims`."""
     return ('pub fn %s<U: Up>(u: &U, m: &mut [u8], c: &mut Ctx, d: u32%s) -> Option<%s>\n'
-            '    total_if { specs.Below U-Up this-call u d }\n    panics_only_if { specs.Panics U-Up this-call u d }\n{'
-            % (name, ''.join(', ' + p for p in params), result))
+            '    total_if { specs.Below U-Up this-call u d }\n    panics_only_if { specs.Panics U-Up this-call u d }\n%s{'
+            % (name, ''.join(', ' + p for p in params), result, ''.join('    %s\n' % x for x in claims)))
 
 
 def plain(params, results):
@@ -133,7 +140,7 @@ class Function:
         self.result = plain(self.locals, results)
         self.big = self.end - self.p > BIG
         self.live = {} if self.big or len(self.locals) > 64 else live(self.b, self.p, self.end)
-        self.close = ends(self.b, self.p, self.end)
+        self.close, self.cost = ends(self.b, self.p, self.end), costs(self.b, self.p, self.end)
         self.loops = crates.loops.get(f, {})
         self.chain = self.loops[entry] if entry is not None else []
         self.top = self.out = []
@@ -280,7 +287,7 @@ class Function:
             for i, t in enumerate(self.locals):
                 self.write('let mut l%d: %s = %s;' % (i, WORD[t], values[i]))
         if self.entry is None:
-            self.write('if d == 0 || !o::tick(c) { %s; return None; }' % self.spill(self.p))
+            self.write('if d == 0 || !o::tick(c, %d) { %s; return None; }' % (self.cost[self.p], self.spill(self.p)))
         self.frames.append(Frame('function', None, 0, self.result, None))
 
     def translate(self):
@@ -339,7 +346,11 @@ class Function:
             self.write('let mut r%d: %s = 0;' % (x.label, WORD[t]))
         if op == 3:
             self.write("'b%d: for _ in 0..u64::MAX {" % x.label)
-            self.write('if !o::tick(c) { %s; return None; }' % self.spill(at))
+            # On the way to the loop that is entered, this one's turn has begun, and a frame can't say that it goes on there.
+            tick = 'o::tick(c, %d)' % self.cost[at]
+            if at in self.chain and at != self.entry:
+                tick = '(entering || %s)' % tick
+            self.write('if !%s { %s; return None; }' % (tick, self.spill(at)))
         else:
             self.write("'b%d: {%s" % (x.label, ' if %s {' % test if op == 4 else ''))
         self.frames.append(x)
@@ -478,7 +489,9 @@ class Function:
         elif op in LOAD:
             off = leb(b, leb(b, at + 1)[1])[0]
             t, name = LOAD[op]
-            st.append(self.let_or('Some', 'o::%s(m, %s, %d)' % (name, st.pop().word(), off), t, trap % 'OOB'))
+            name, then = EXTENDING.get(name, (name, None)) if self.f in self.crates.exact.functions else (name, None)
+            v = self.let_or('Some', 'o::%s(m, %s, %d)' % (name, st.pop().word(), off), t, trap % 'OOB')
+            st.append(self.let('o::%s(%s)' % (then, v.text), t) if then else v)
         elif op in STORE:
             off = leb(b, leb(b, at + 1)[1])[0]
             v, a = st.pop(), st.pop()
@@ -539,6 +552,11 @@ mod _ {𝓁} {U : Type 0} (up : Up-Members {𝓁} U) (this : ThisCall) (u : RefV
   -- Not every call up at a smaller depth is free of panics.
   abbrev pub Panics : Type 𝓁
   Panics = ((m : _) (c : _) (e f : ℕ) (a : _) → e < d → up.up-allows this u m c e f a panic → ⊥) → ⊥
+'''
+# In front of what the functions compute, as their Wasm has it (`exact.py`).
+EXACTLY = '''from RattleGenerated.Prelude use List, [], ◌∷◌
+from Rattle.aot_exact.specs use %s
+
 '''
 # The one place that calls up: in a large function the prover may not find that a call at `d - 1` is one below `d`.
 UP = '#[inline(always)]\n' + signature('up', ['f: u32', 'a: &[u64]'], 'u64') + '''
@@ -615,7 +633,7 @@ fn sc{f}(c: &mut Ctx, at: u32, after: u32, n: usize, l: &L{f}, v: &[u64]) {{
 class Crates:
     """Which crate each function is in, and what is written of each."""
     def __init__(self, m, fs, bytes_, prefix):
-        self.m, self.of, self.prefix = m, {}, prefix
+        self.m, self.of, self.prefix, self.exact = m, {}, prefix, Exact(m, fs)
         self.order(fs, bytes_)
         self.loops = {f: big_loops(m.b, *m.body(f)[1:], LOOP) for f in fs if m.size(f) > BIG}
         self.parts, self.levels, self.indirect = {}, {}, set()
@@ -640,9 +658,11 @@ class Crates:
                 else:
                     waiting.discard(k)
                     path.append((k, iter(self.callees(k))))
+        # Those that are proved to compute what their Wasm does have the first crate, since they call only each other.
+        exact = self.exact.functions
         crate = size = 0
-        for f in done:
-            if size and size + self.m.size(f) > bytes_:
+        for f in sorted(done, key=lambda f: f not in exact):
+            if size and size + self.m.size(f) > bytes_ or f not in exact and crate == 0 and exact:
                 crate, size = crate + 1, 0
             self.of[f] = crate
             size += self.m.size(f)
@@ -658,6 +678,10 @@ class Crates:
         return found
 
     def add(self, f, name, params, result, lines):
+        if f in self.exact.functions:
+            lines = [re.sub(r'\bo::(?=\w+\()', 'x::', line) for line in lines]
+            self.text[self.of[f]].append((name, signature(name, params, result, self.exact.claims(f)) + '\n' + '\n'.join(lines) + '\n}\n'))
+            return
         self.text[self.of[f]].append((name, signature(name, params, result) + '\n' + '\n'.join(lines) + '\n}\n'))
 
     def call(self, crate, k, depth, args, wide):
@@ -777,6 +801,25 @@ class Crates:
                       arms(loops, 'resume(&Translated, m, c, DEPTH, at, v)').replace('        ', '            '),
                       arms([(k, k) for k in range(self.count)], 'enter(&Translated, m, c, d, f, a)'))
 
+    def crate_text(self, k):
+        """The Rattle code of crate `k`."""
+        body = ('//! Written by `wasm/aot/translate.py`.\n#![targets("x86_64-linux")]\n#![total]\n\n'
+                'use aot_ops::{self as o, Ctx, Up};\nuse wasm::num;\n\n')
+        mine = [f for f in sorted(self.of) if self.of[f] == k]
+        if any(f in self.exact.functions for f in mine):
+            body = body.replace('use wasm::num;\n', 'use aot_exact as x;\nuse wasm::num;\n\n'
+                                'ghost { from Rattle.aot_exact.specs use returned, trap, trapped };\n')
+        for f in mine:
+            if self.m.size(f) > BIG:
+                types = self.m.type(f)[0] + self.m.body(f)[0]
+                body += STRUCT.format(f=f, fields=', '.join('pub l%d: %s' % (i, WORD[t]) for i, t in enumerate(types)),
+                                      words=', '.join(Value('l.l%d' % i, t).wide() for i, t in enumerate(types))) + '\n'
+        if any(' up(u, ' in t for _, t in self.text[k]):
+            body += UP
+        # A module's names are whatever it says.
+        named = {'f%d' % f: '// %s\n' % self.m.names[f] for f in mine if re.fullmatch(r'[\w.$-]+', self.m.names.get(f, ''))}
+        return body + '\n'.join(named.get(n, '') + t for n, t in self.text[k])
+
     def write(self, out):
         def crate(name, deps, files, large=False):
             for path, text in files.items():
@@ -790,18 +833,12 @@ class Crates:
                         % (name, '    large = True,\n' if large else '', ''.join('        "%s",\n' % d for d in deps)))
         below = []
         for k in range(self.count):
-            body = '//! Written by `wasm/aot/translate.py`.\n#![targets("x86_64-linux")]\n#![total]\n\nuse aot_ops::{self as o, Ctx, Up};\nuse wasm::num;\n\n'
-            for f in sorted(self.of):
-                if self.of[f] == k and self.m.size(f) > BIG:
-                    types = self.m.type(f)[0] + self.m.body(f)[0]
-                    body += STRUCT.format(f=f, fields=', '.join('pub l%d: %s' % (i, WORD[t]) for i, t in enumerate(types)),
-                                          words=', '.join(Value('l.l%d' % i, t).wide() for i, t in enumerate(types))) + '\n'
-            if any(' up(u, ' in t for _, t in self.text[k]):
-                body += UP
-            body += '\n'.join(('// %s\n' % self.m.names[int(n[1:])] if n[0] == 'f' and int(n[1:]) in self.m.names else '') + t
-                              for n, t in self.text[k])
-            crate('%s%d' % (self.prefix, k), [OPS] + below + [WASM],
-                  {'src/lib.rt': body, 'specs/Lib.antt': SPECS, 'proofs/Lib.antt': PROOFS, 'proofs/Invariants.antt': self.sizes(k)},
+            exact, specs = sorted(f for f in self.exact.functions if self.of[f] == k), SPECS
+            if exact:
+                text = '\n'.join(self.exact.text(f) for f in self.exact.in_order(exact))
+                specs = SPECS.replace('\nmod _', '\n' + EXACTLY % ', '.join(self.exact.names(text)) + 'mod _', 1) + '\n' + text
+            crate('%s%d' % (self.prefix, k), [OPS] + ([EXACT] if exact else []) + below + [WASM],
+                  {'src/lib.rt': self.crate_text(k), 'specs/Lib.antt': specs, 'proofs/Lib.antt': PROOFS, 'proofs/Invariants.antt': self.sizes(k)},
                   sum(self.m.size(f) for f in self.of if self.of[f] == k) > LARGE)
             below.append('//%s%d' % (self.prefix, k))
         crate(self.prefix, [OPS] + below + [WASM], {

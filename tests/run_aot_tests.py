@@ -7,8 +7,10 @@ little at a time. All must give the same results and traps, the same memory and 
 interpreter is compared with wasmtime by run_wasm_diff.py. Then come modules that native code must not run, or that
 must trap: a changed module, and one with an invalid function.
 
-The proofs say nothing of what native code computes. So `--planted BAZEL` puts bugs in the translator that the proofs
-rightly accept, one at a time, builds `aotcheck` with BAZEL, and checks that these tests fail. Run it on a clean tree.
+Of most functions the proofs don't say what they compute. So `--planted BAZEL` puts bugs in the translator that the proofs
+rightly accept, one at a time, builds `aotcheck` with BAZEL, and checks that these tests fail. Then come bugs in the
+functions of `exact.py`, which are proved to compute what their Wasm does: those builds must fail. BAZEL may be a program that
+takes its place. Run it on a clean tree.
 """
 import os
 import random
@@ -22,16 +24,30 @@ sys.dont_write_bytecode = True
 from reader import F32, F64, I32, I64, Module, leb
 
 MODULE = ROOT + '/wasm/aot/tests/small.wasm'
-CHECK = ROOT + '/bazel-bin/aotcheck/aotcheck'
-WAYS = [('alone', 1 << 40), ('lazy', 1 << 40), ('lazy', 97), ('native', 1 << 40), ('native', 1000), ('native', 97), ('native', 23)]
+CHECK = os.environ.get("CHECK", ROOT + "/bazel-bin/aotcheck/aotcheck")
+WAYS = [('alone', 1 << 40), ('lazy', 1 << 40), ('lazy', 97), ('native', 1 << 40), ('native', 1000), ('native', 97), ('native', 23), ('native', 1)]
 
+# Those that the proofs accept, for the tests to catch. The first two spare the functions that are proved to compute what
+# their Wasm does.
+SPARED = 'self.f in self.crates.exact.functions'
 PLANTED = [
-    ('unsigned less and greater are swapped', "'eq ne lt_s lt_u gt_s gt_u le_s", "'eq ne lt_s gt_u gt_s lt_u le_s"),
-    ('an operand is not copied before its local is set', '                self.settle(i)\n', ''),
+    ('unsigned less is greater', '            t, name = BINARY[op]\n',
+     "            t, name = BINARY[op]\n            name = name if %s else name.replace('lt_u', 'gt_u')\n" % SPARED),
+    ('an operand is not copied before its local is set', '                self.settle(i)\n',
+     '                if %s:\n                    self.settle(i)\n' % SPARED),
     ('a saved frame loses a local', '        bits = self.live.get(at, -1)\n',
      '        bits = self.live.get(at, -1)\n        bits = bits & ~4 if bits > 0 else bits\n'),
     ('a call that has begun is made again after a pause', '% (at, after, args)', '% (at, at, args)'),
     ('a loop that is entered after a pause gets a wrong local', "'v[%d]' % i", "'v[%d]' % (i - (i > 0 and i == len(self.locals) - 1))"),
+    ('a pause on the way to a loop that is entered', "tick = '(entering || %s)' % tick", 'pass'),
+]
+# And those that the proofs refuse, in the functions with a claim.
+REFUSED = [
+    ('unsigned less and greater are swapped', "'eq ne lt_s lt_u gt_s gt_u le_s", "'eq ne lt_s gt_u gt_s lt_u le_s"),
+    ('an operand is not copied before its local is set, anywhere', '                self.settle(i)\n', ''),
+    ('the sign of a byte is taken from 16 bits', "'ld8s': ('ld8', 'i32_ext8')", "'ld8s': ('ld8', 'i32_ext16')"),
+    ('a value is stored 4 bytes off', "STORE[op], a.word(), off,", "STORE[op], a.word(), off + 4,"),
+    ('a branch is taken when its condition is 0', "'if %s { %s }' % (test, self.branch(", "'if !(%s) { %s }' % (test, self.branch("),
 ]
 
 INTS = [0, 1, 2, 3, 7, 8, 31, 32, 33, 63, 64, 100, 255, 256, 0x7fff, 0x8000, 0xffff, 0x10000]
@@ -117,13 +133,20 @@ def calls(m, names, r, cases):
         call('dead', k)
         call('globals', 17 + k)
     call('tee', 3, 2 ** 32 - 1)
+    call('tees', 3, 11)
+    for x, most in [(0, 5), (5, 5), (6, 5), (300, 200), (2 ** 32 - 1, 2 ** 31)]:
+        call('clamp', x, most)
+        call('larger', x, 2 ** 64 - most)
+        call('larger', most, x)
+        call('kept', 30000, x, most)
+        call('kept', 2 ** 32 - 9, x, most)
     for x in VALUES[F64]:
         call('saturate', x)
     for x in VALUES[F32]:
         call('saturate64', x)
     for _ in range(cases):
         for name in names:
-            if name == 'big' or name[0] == 'r' and name[1:].isdigit():
+            if name in ('big', 'both') or name[0] == 'r' and name[1:].isdigit():
                 call('budget', r.choice([0, 0, 1, 3]))
                 call(name, r.getrandbits(32), r.choice(VALUES[I32]))
     return out
@@ -148,7 +171,7 @@ def planted(bazel):
     path, missed = ROOT + '/wasm/aot/translate.py', 0
     with open(path) as f:
         text = f.read()
-    for what, old, new in PLANTED:
+    for what, old, new in PLANTED + REFUSED:
         assert text.count(old) == 1, old
         try:
             with open(path, 'w') as f:
@@ -157,10 +180,13 @@ def planted(bazel):
         finally:
             with open(path, 'w') as f:
                 f.write(text)
-        found = built.returncode == 0 and subprocess.run([sys.executable, __file__], capture_output=True, text=True)
-        ok = found and found.returncode == 1 and 'FAIL' in found.stdout
-        missed += not ok
-        print('CAUGHT' if ok else 'NOT BUILT' if not found else 'MISSED', what, flush=True)
+        if built.returncode != 0:
+            verdict = 'REFUSED' if b"goals that its tactic doesn't prove" in built.stdout + built.stderr else 'NOT BUILT'
+        else:
+            found = subprocess.run([sys.executable, __file__], capture_output=True, text=True)
+            verdict = 'CAUGHT' if found.returncode == 1 and 'FAIL' in found.stdout else 'MISSED'
+        missed += verdict != ('REFUSED' if (what, old, new) in REFUSED else 'CAUGHT')
+        print(verdict, what, flush=True)
     print('build //aotcheck again: it still has the last bug')
     sys.exit(missed > 0)
 
