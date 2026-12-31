@@ -33,6 +33,8 @@ pub struct Setting<'a> {
     pub height: i64,
     /// For the page's transitions; `None` to draw it as if nothing had changed.
     pub clock: Option<visual::transition::Clock<'a>>,
+    /// What tells the styling and the layout to end early (`css::stop`).
+    pub stop: Option<&'a std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Drop)]
@@ -101,6 +103,17 @@ fn lettered(dom: &mut Dom, root: usize, s: &Setting, sheets: &mut Sheets, styles
 /// Adds to `dom` the stand-ins for its pseudo-elements (`css::generated`), and styles it.
 pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
     let mut sheets = Sheets::new(s.sheets, Some(Screen { width: s.width, height: s.height }));
+    settle_read(dom, root, s, &mut sheets)
+}
+
+/// `settle`, with the style sheets read already, for this viewport (`Sheets::of`), perhaps for
+/// another document or an earlier layout of this one: `Setting::sheets` isn't looked at.
+pub fn settle_read(dom: &mut Dom, root: usize, s: &Setting, sheets: &mut Sheets) -> Styled {
+    sheets.forget();
+    sheets.stop = match s.stop {
+        Some(f) => Some(f.clone()),
+        None => None,
+    };
     let nodes = dom.len();
     let clock = match s.clock {
         Some(c) => Some(visual::transition::Clock { count: nodes, ..c }),
@@ -109,17 +122,20 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
     let s = &Setting { clock, ..*s };
     // The document without stand-ins, if other sizes may give it others.
     let clean = if sheets.regenerates { Some(dom.copy()) } else { None };
-    css::generated::generate_sized(dom, root, &sheets, &[]);
+    css::generated::generate_sized(dom, root, sheets, &[]);
     sheets.look(dom, root);
-    let first = css::cascade::compute_sized(dom, root, &sheets, &[]);
+    let first = css::cascade::compute_sized(dom, root, sheets, &[]);
     let mut split = false;
-    let mut out = lettered(dom, root, s, &mut sheets, first, &[], &mut split);
+    let mut out = lettered(dom, root, s, sheets, first, &[], &mut split);
     if sheets.asked.len() == 0 && !visual::has_containers(out.visuals.as_slice()) {
         return out;
     }
     let mut last: Vec<Container> = Vec::new();
     let measured = sheets.measured || measured(dom);
     for _ in 0..PASSES {
+        if sheets.halted() {
+            break;
+        }
         let mut sizes: Vec<Container> = Vec::new();
         let mut laid: Option<Layout> = None;
         if visual::has_containers(out.visuals.as_slice()) {
@@ -135,6 +151,7 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
                 focus: s.focus,
                 width: s.width,
                 height: s.height,
+                stop: s.stop,
             };
             let l = layout(&d, root);
             sizes = container_sizes(&d, &l);
@@ -147,20 +164,20 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
             for v in out.visuals.iter().take(nodes) {
                 names.push(v.flow.container_name);
             }
-            css::asked::answer(dom, root, &sheets, last.as_slice(), names.as_slice(), &mut sizes);
+            css::asked::answer(dom, root, sheets, last.as_slice(), names.as_slice(), &mut sizes);
         }
         if same(sizes.as_slice(), last.as_slice())
-            || ((!measured || same_units(last.as_slice(), sizes.as_slice())) && alike(dom, root, &sheets, last.as_slice(), sizes.as_slice(), false))
+            || ((!measured || same_units(last.as_slice(), sizes.as_slice())) && alike(dom, root, sheets, last.as_slice(), sizes.as_slice(), false))
         {
             out.layout = laid;
             break;
         }
         // The stand-ins stay as they are if the rules that make them do.
-        let kept = !split && alike(dom, root, &sheets, last.as_slice(), sizes.as_slice(), true);
+        let kept = !split && alike(dom, root, sheets, last.as_slice(), sizes.as_slice(), true);
         last = sizes;
         if let (Some(c), false) = (&clean, kept) {
             let mut next = c.copy();
-            css::generated::generate_sized(&mut next, root, &sheets, last.as_slice());
+            css::generated::generate_sized(&mut next, root, sheets, last.as_slice());
             // The same ones again have the same matches.
             let again = !split && same_stand_ins(dom, &next, nodes);
             *dom = next;
@@ -170,7 +187,7 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
             }
         }
         let styles = if sheets.queried {
-            css::cascade::compute_sized(dom, root, &sheets, last.as_slice())
+            css::cascade::compute_sized(dom, root, sheets, last.as_slice())
         } else {
             let mut styles = out.styles.clone();
             for &(e, display) in out.computed.as_slice() {
@@ -180,7 +197,7 @@ pub fn settle(dom: &mut Dom, root: usize, s: &Setting) -> Styled {
             }
             styles
         };
-        out = lettered(dom, root, s, &mut sheets, styles, last.as_slice(), &mut split);
+        out = lettered(dom, root, s, sheets, styles, last.as_slice(), &mut split);
     }
     out
 }

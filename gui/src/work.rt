@@ -1,0 +1,674 @@
+//! A page's work, done away from the window's thread (`turn`): its scripts, its layout, what its
+//! layout and its scripts fetch. `Work` is all that takes: the document and its engine, its
+//! fetcher, its style sheets, its images. The window hands it over with what is asked (`Ask`), and
+//! gets it back with what was made (`Done`); meanwhile it draws, scrolls and hit-tests the last
+//! layout (`Arranged`), which nothing changes.
+
+use boxes::control::{Control, Widget};
+use boxes::paint::{Bitmap, Item, display_list};
+use boxes::{Doc as Boxes, Picture, layout};
+use font::Font;
+use html::Dom;
+use loader::{Fetcher, Next, Pictures};
+use web::url::{Url, serialize};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use crate::acts::Acts;
+use crate::framelink::{Target, Where};
+use crate::page::{Arranged, Going, Source, root_of};
+
+#[derive(Drop)]
+pub struct Work {
+    pub source: Source,
+    /// What starts the engine of a page that sleeps (`load::wake`): how it was fetched, but for
+    /// its body, and the style sheets fetched for it.
+    pub asleep: Option<(net::Fetched, Vec<(Vec<u8>, Option<Vec<u8>>)>)>,
+    pub root: usize,
+    pub sheets: Arc<Vec<Vec<u8>>>,
+    /// The sheets as last read, for a viewport of this size, and which `sheets` those were.
+    pub read: Option<(Arc<Vec<Vec<u8>>>, i64, i64, css::rules::Sheets)>,
+    pub images: Pictures,
+    pub url: Option<Url>,
+    /// The page as the fetcher knows it, with its policies.
+    pub own: loader::policy::Kept,
+    /// With web fonts (`@font-face`): the browser's fonts and then its own, and the faces that
+    /// name them.
+    pub fonts: Option<Arc<Vec<Font>>>,
+    pub faces: Arc<Vec<boxes::WebFace>>,
+    /// The documents of its frames that have a `src`, and of those in frames, by path
+    /// (`boxes::frame::Page::path`, `loader::frames`).
+    pub frames: Vec<boxes::frame::Page>,
+    /// Its CSS transitions under way (`moving`).
+    pub moving: crate::moving::Moving,
+    /// Its fetcher: none for a page made here, and for one still loading (the load has it).
+    /// Without it, the page's scripts wait and nothing is fetched.
+    pub f: Option<Fetcher>,
+    /// The size its images were last chosen for (`srcset`).
+    pub screen: Option<css::media::Screen>,
+}
+
+/// What the load of the page shown brought last.
+#[derive(Drop)]
+pub struct Arrived {
+    pub f: Fetcher,
+    pub pictures: Option<(Pictures, Vec<boxes::frame::Page>)>,
+}
+
+/// A point in a frame, to find the link there: the frame, and the point in its document (1/64
+/// pixels), and whether the link opens in a tab behind.
+#[derive(Clone, Copy, Drop)]
+pub struct Point {
+    pub node: usize,
+    pub x: i64,
+    pub y: i64,
+    pub behind: bool,
+}
+
+/// What is asked of a page's work.
+#[derive(Drop)]
+pub struct Ask {
+    /// What the user did, for the page's scripts (`jsdom::push_event`).
+    pub events: Vec<(u64, usize, Vec<u8>)>,
+    /// Whether its scripts are to run up to now.
+    pub run: bool,
+    pub lay: bool,
+    /// Whether to draw its controls again, on the layout it has.
+    pub paint: bool,
+    /// The frames to draw again, scrolled.
+    pub frames: Vec<usize>,
+    pub point: Option<Point>,
+    /// A frame's navigation.
+    pub follow: Option<(Going, Target)>,
+    pub arrived: Option<Arrived>,
+}
+
+#[total]
+pub fn nothing() -> Ask {
+    Ask { events: Vec::new(), run: false, lay: false, paint: false, frames: Vec::new(), point: None, follow: None, arrived: None }
+}
+
+#[total]
+pub fn is_nothing(a: &Ask) -> bool {
+    a.events.len() == 0 && !a.run && !a.lay && !a.paint && a.frames.len() == 0 && a.point.is_none() && a.follow.is_none() && a.arrived.is_none()
+}
+
+/// How the window is, for laying the page out.
+#[derive(Drop)]
+pub struct Setting {
+    /// The controls' values typed into a page without scripts, and those its scripts haven't
+    /// heard of yet, which it shows whatever they say.
+    pub typed: Vec<Control>,
+    pub edits: Vec<Control>,
+    pub focus: usize,
+    pub acts: Acts,
+    pub frame_scroll: Vec<(usize, i64)>,
+    pub zoom: i64,
+    pub width: i64,
+    pub height: i64,
+    pub engine: Option<Arc<Vec<u8>>>,
+    pub fonts: Arc<Vec<Font>>,
+    /// The page as last laid out.
+    pub arranged: Option<Arranged>,
+    /// Whether the page may still get style sheets: what it shows meanwhile is no state for a
+    /// transition to change from.
+    pub coming: bool,
+    /// Whether its layout was stopped: it isn't laid out again.
+    pub given_up: bool,
+    pub trace: bool,
+    pub watch: crate::watch::Watch,
+    /// Set when the layout has taken too long, and when nobody wants the page any more.
+    pub stop: Arc<AtomicBool>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Drop)]
+pub struct Done {
+    pub work: Work,
+    /// The page laid out or painted again, and whether it was laid out.
+    pub arranged: Option<Arranged>,
+    pub laid: bool,
+    /// Whether it is to be laid out once its scripts are done with what they are in the middle of.
+    pub owed: bool,
+    pub uses: Option<u8>,
+    pub next: Next,
+    pub link: Option<(Where, bool)>,
+    /// Whether the page's scripts have heard what was asked: they wait, or are no more.
+    pub heard: bool,
+    /// Whether the layout was stopped.
+    pub gave_up: bool,
+    /// The processor time it took, in microseconds.
+    pub micros: u64,
+}
+
+/// Does what is asked of the page.
+#[partial]
+#[unconfined]
+pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
+    let effort = loader::effort::begin();
+    let Ask { events, run, lay, paint, frames, point, follow, arrived } = ask;
+    let mut lay = lay;
+    let mut paint = paint;
+    if let Some(a) = arrived {
+        w.f = Some(a.f);
+        if let Some((pictures, frames)) = a.pictures {
+            w.frames = frames;
+            let (urls, pictures) = pictures.into_parts();
+            for (url, picture) in urls.into_iter().zip(pictures.into_iter()) {
+                let _ = w.images.add(url, picture);
+            }
+            lay = true;
+        }
+    }
+    if let Some(f) = &mut w.f {
+        f.cancel = Some(s.cancel.clone());
+    }
+    let mut events = events;
+    if events.len() > 0 && w.asleep.is_some() && w.f.is_some() {
+        crate::load::wake(&mut w, &s.engine);
+        // What was typed while the engine slept, first.
+        let mut all: Vec<(u64, usize, Vec<u8>)> = Vec::new();
+        for c in s.typed.as_slice() {
+            if c.checked == 0 {
+                all.push((jsdom::EDIT, c.node, c.value.clone()));
+            }
+        }
+        all.extend(events);
+        events = all;
+    }
+    let heard_all = events.len() > 0;
+    let came = lay;
+    let mut next = Next::Stay;
+    let mut heard = true;
+    if let Source::Live(d) = &mut w.source {
+        for (kind, node, text) in events {
+            jsdom::push_event(&mut d.session.page, kind, node, text);
+        }
+        if run || heard_all {
+            match &mut w.f {
+                Some(f) => {
+                    loader::pump(d, f, loader::WINDOW_FUEL);
+                    next = loader::navigation(d);
+                }
+                // The loading thread has the fetcher: they run once the load is done.
+                None => heard = false,
+            }
+        }
+        if came && w.f.is_some() && !run && !heard_all {
+            // Where its scripts went as it loaded.
+            next = loader::navigation(d);
+        }
+        if d.session.how == jsdom::BUSY {
+            heard = false;
+        }
+    }
+    let going = match &next {
+        Next::Stay => false,
+        Next::Go(_, _) => true,
+    };
+    if let (Source::Live(d), false) = (&mut w.source, going) {
+        // What the scripts are in the middle of isn't shown.
+        if d.session.how != jsdom::BUSY {
+            let changed = d.session.page.changed || (jsdom::ended(&d.session) && run);
+            let moved = d.session.page.moved || (jsdom::ended(&d.session) && run);
+            d.session.page.changed = false;
+            d.session.page.moved = false;
+            if changed && moved {
+                lay = true;
+            } else if changed {
+                // Only values and checks of controls.
+                paint = true;
+            }
+        }
+    }
+    if let Some((going, target)) = follow {
+        lay = navigate(&mut w, going, target) || lay;
+    }
+    let mut out: Option<Arranged> = None;
+    let mut uses: Option<u8> = None;
+    let mut gave_up = false;
+    let mut laid = false;
+    // The page isn't shown as its scripts have it half done, but for a window of another size.
+    let halfway = match (&w.source, &s.arranged) {
+        (Source::Live(d), Some(a)) => d.session.how == jsdom::BUSY && a.width == s.width && a.height == s.height && a.zoom == s.zoom,
+        _ => false,
+    };
+    let owed = lay && halfway;
+    lay = lay && !halfway && !s.given_up;
+    paint = paint && !s.given_up;
+    if !lay && paint {
+        match &s.arranged {
+            Some(a) if fixed_controls(&w, &s, a) => out = Some(repaint(&w, &s, a)),
+            _ => lay = true,
+        }
+    }
+    if lay && !going {
+        let thread = crate::watch::enter(&s.watch, &s.stop);
+        let (a, u) = arrange(&mut w, &s);
+        crate::watch::leave(&s.watch, thread);
+        gave_up = css::stop::stopped(Some(&s.stop));
+        if !gave_up {
+            out = Some(a);
+            uses = Some(u);
+            laid = true;
+        }
+    } else if frames.len() > 0 {
+        let from = match out.take() {
+            Some(a) => Some(a),
+            None => s.arranged.clone(),
+        };
+        if let Some(mut a) = from {
+            for n in frames {
+                crate::frame_scroll::redraw(&w, &s, &mut a, n);
+            }
+            out = Some(a);
+        }
+    }
+    let link = match (point, &s.arranged) {
+        (Some(p), Some(a)) => crate::framelink::link_in_frame(&w, a, fonts_of(&w, &s), &s.stop, p.node, p.x, p.y).map(|x| (x, p.behind)),
+        _ => None,
+    };
+    let micros = loader::effort::micros(&effort);
+    Done { work: w, arranged: out, laid, owed, uses, next, link, heard, gave_up, micros }
+}
+
+/// Fetches the new document of a frame, and those of the frames in it, in place of the old ones;
+/// false without a fetcher.
+#[partial]
+#[unconfined]
+fn navigate(w: &mut Work, going: Going, target: Target) -> bool {
+    let Some(f) = &mut w.f else {
+        return false
+    };
+    let Target { path, ancestors, policy } = target;
+    loader::policy::restore(f, &w.own);
+    let docs = loader::frames::navigate_frame(path.clone(), &going.url, going.origin.initiator.clone(), ancestors, policy, f);
+    // The frame's old document and those of the frames in it (paths that start with its)
+    // give way to the new ones, the frame's own first.
+    let old = core::mem::replace(&mut w.frames, Vec::new());
+    for p in old {
+        if !p.path.starts_with(path.as_slice()) {
+            w.frames.push(p);
+        }
+    }
+    for p in docs {
+        if w.frames.len() < boxes::frame::MAX_FRAMES {
+            w.frames.push(p);
+        }
+    }
+    if let Some(c) = &f.common {
+        let _ = loader::shared::save(c);
+    }
+    true
+}
+
+/// The document `w`'s layouts are of, as its scripts have it.
+#[total]
+pub fn dom_of(w: &Work) -> &Dom {
+    match &w.source {
+        Source::Live(d) => jsdom::view(&d.session.page),
+        Source::Still(dom) => dom,
+    }
+}
+
+/// The fonts the page is drawn with.
+#[total]
+pub fn fonts_of<'a>(w: &'a Work, s: &'a Setting) -> &'a [Font] {
+    match &w.fonts {
+        Some(a) => a.as_slice(),
+        None => s.fonts.as_slice(),
+    }
+}
+
+/// The background images `grids` names, as absolute URLs, by their numbers.
+#[partial]
+#[unconfined]
+fn background_urls(grids: &visual::Grids, base: &Url) -> Vec<(usize, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (k, u) in grids.urls.iter().enumerate() {
+        if u.first() == Some(&b'#') {
+            // A paint server or clipping path in this page (SVG `fill: url(#id)`), not an image.
+            continue;
+        }
+        if boxes::data_url::is_data(u.as_slice()) {
+            // Kept as written: the loader reads its image from it.
+            out.push((k, u.clone()));
+        } else if let Some(abs) = web::url::parse(u.as_slice(), Some(base)) {
+            out.push((k, serialize(&abs, false)));
+        }
+    }
+    out
+}
+
+/// Lays the page out: its styles, its images, its controls' values. Images and background images
+/// its styles name that aren't fetched yet are fetched, and it is laid out once more with them.
+/// With it, the pseudo-classes its sheets name (`css::state::uses`).
+#[partial]
+#[unconfined]
+fn arrange(w: &mut Work, s: &Setting) -> (Arranged, u8) {
+    let screen = css::media::Screen { width: s.width, height: s.height };
+    if let Some(f) = &mut w.f {
+        loader::policy::restore(f, &w.own);
+        f.screen = Some(screen);
+        // A live page's scripts may have added or changed style sheets, and images. (A window of
+        // another size may show others of a `srcset`.)
+        if let Source::Live(d) = &mut w.source {
+            if loader::refresh_sheets(d, f) {
+                w.sheets = Arc::new(crate::load::with_noscript(d.sheets.as_slice()));
+            }
+        }
+        let (dom, live) = match &w.source {
+            Source::Live(d) => (jsdom::view(&d.session.page), true),
+            Source::Still(d) => (d, false),
+        };
+        if let (Some(u), true) = (&w.url, live || w.screen != Some(screen)) {
+            let base = loader::base_url(dom, u);
+            let sources = loader::image_sources(dom, w.root, &base, loader::SEEN_PIXELS, Some(screen));
+            loader::fetch_pictures(sources.as_slice(), &base, f, &mut w.images);
+        }
+        w.screen = Some(screen);
+    }
+    let (a, uses) = arrange_once(w, s);
+    let wanted = match &w.url {
+        Some(u) => {
+            let base = loader::base_url(&a.dom, u);
+            let mut v = Vec::new();
+            for (k, url) in background_urls(&a.grids, &base) {
+                if !w.images.contains(url.as_slice()) {
+                    v.push((k, url));
+                }
+            }
+            Some((base, v))
+        }
+        None => None,
+    };
+    if let (Some((base, v)), Some(f)) = (wanted, &mut w.f) {
+        if v.len() > 0 && w.images.len() < loader::MAX_IMAGES {
+            loader::fetch_pictures(v.as_slice(), &base, f, &mut w.images);
+            return arrange_once(w, s);
+        }
+    }
+    (a, uses)
+}
+
+/// The values and checks of the page's controls: as its scripts keep them, or as typed.
+#[partial]
+#[unconfined]
+fn controls_of(w: &Work, s: &Setting) -> Vec<Control> {
+    let mut v = Vec::new();
+    match &w.source {
+        Source::Live(d) => {
+            for c in d.session.page.controls.as_slice() {
+                v.push(Control { node: c.node, value: c.value.clone(), checked: c.checked });
+            }
+            // Typed before the scripts ran, and not yet reported by them (or after they were
+            // stopped, when they report nothing).
+            if jsdom::ended(&d.session) {
+                v.retain(|c: &Control| !s.typed.iter().any(|t| t.node == c.node));
+            }
+            for t in s.typed.as_slice() {
+                if !v.iter().any(|c| c.node == t.node) {
+                    v.push(t.clone());
+                }
+            }
+            if d.session.how == jsdom::BUSY || w.f.is_none() {
+                // Typed, and not heard of yet.
+                for t in s.edits.as_slice() {
+                    let checked = match v.iter().find(|c| c.node == t.node) {
+                        Some(c) => c.checked,
+                        None => 0,
+                    };
+                    v.retain(|c: &Control| c.node != t.node);
+                    v.push(Control { node: t.node, value: t.value.clone(), checked });
+                }
+            }
+        }
+        Source::Still(_) => {
+            v = s.typed.clone();
+        }
+    }
+    v
+}
+
+/// The document of `a`, with controls `controls`, for `boxes`.
+#[total]
+fn boxes_with<'a>(w: &'a Work, s: &'a Setting, a: &'a Arranged, controls: &'a [Control]) -> Boxes<'a> {
+    Boxes {
+        dom: &a.dom,
+        styles: a.styles.as_slice(),
+        visuals: a.visuals.as_slice(),
+        grids: &a.grids,
+        fonts: fonts_of(w, s),
+        faces: w.faces.as_slice(),
+        pictures: a.pictures.as_slice(),
+        controls,
+        focus: s.focus,
+        width: a.width,
+        height: a.height,
+        stop: None,
+    }
+}
+
+/// Whether the page can be drawn again on the layout `a`: every control whose value or check
+/// differs from what was laid out is one whose size doesn't depend on it, a text field, password,
+/// text area, checkbox or radio button.
+#[partial]
+#[unconfined]
+fn fixed_controls(w: &Work, s: &Setting, a: &Arranged) -> bool {
+    let now = controls_of(w, s);
+    let d = boxes_with(w, s, a, a.controls.as_slice());
+    let uses = s.acts.uses;
+    for c in now.as_slice() {
+        if a.controls.iter().any(|o| o.node == c.node && o.value == c.value && o.checked == c.checked) {
+            continue;
+        }
+        // A check the style sheets see (`:checked`) styles the page again.
+        if uses & css::state::USES_CHECKED != 0 && c.checked != 0 {
+            return false;
+        }
+        // So does a value they see (`:placeholder-shown`, `:valid`).
+        if uses & css::state::USES_VALUE != 0 {
+            return false;
+        }
+        match boxes::control::widget(&d, c.node) {
+            Some(Widget::Field) | Some(Widget::Password) | Some(Widget::Area) | Some(Widget::Check) | Some(Widget::Radio) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `a` with its controls' values as they are now, on the layout it has: for a change that moves
+/// nothing, such as text typed into a field.
+#[partial]
+#[unconfined]
+fn repaint(w: &Work, s: &Setting, a: &Arranged) -> Arranged {
+    let controls = controls_of(w, s);
+    let items = {
+        let d = boxes_with(w, s, a, controls.as_slice());
+        boxes::zoom::scale(display_list(&d, &a.layout, root_of(&a.dom)).as_slice(), a.zoom)
+    };
+    let mut b = a.clone();
+    b.controls = Arc::new(controls);
+    b.items = Arc::new(items);
+    b
+}
+
+/// The sheets read for this viewport: as the last layout read them, if they are the same.
+#[partial]
+#[unconfined]
+fn read(w: &mut Work, width: i64, height: i64) -> css::rules::Sheets {
+    if let Some((of, rw, rh, sheets)) = w.read.take() {
+        if rw == width && rh == height && Arc::ptr_eq(&of, &w.sheets) {
+            return sheets;
+        }
+    }
+    css::rules::Sheets::of(w.sheets.clone(), Some(css::media::Screen { width, height }))
+}
+
+#[partial]
+#[unconfined]
+fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
+    let screen = Some(css::media::Screen { width: s.width, height: s.height });
+    let mut sheets = read(w, s.width, s.height);
+    let now = crate::moving::now(&mut w.moving);
+    let mut drawn = dom_of(w).copy();
+    let total = drawn.len();
+    // The document's element: what `boxes` lays out (scripts may have replaced it).
+    let root = root_of(&drawn);
+    // What the user is doing, for the pseudo-classes the style sheets name (`acts`).
+    let uses = css::state::uses(w.sheets.as_slice());
+    let controls = controls_of(w, s);
+    crate::acts::mark(&mut drawn, s.acts, s.focus, controls.as_slice(), uses);
+    let scripted = match &w.source {
+        Source::Live(_) => true,
+        Source::Still(_) => w.asleep.is_some(),
+    };
+    if scripted && uses & css::state::USES_DEFINED != 0 {
+        css::state::define_all(&mut drawn);
+    }
+    let mut pictures: Vec<Picture> = Vec::new();
+    let mut bitmaps: Vec<Bitmap> = Vec::new();
+    if let Some(u) = &w.url {
+        let base = loader::base_url(&drawn, u);
+        let sources = loader::image_sources(&drawn, root, &base, loader::SEEN_PIXELS, screen);
+        for (node, k) in loader::uses_of(sources.as_slice(), &w.images) {
+            if let Some(im) = w.images.pictures().get(k) {
+                if im.width > 0 && im.height > 0 {
+                    let density = match visual::picture_src::chosen(&drawn, node, screen) {
+                        Some(c) => c.density,
+                        None => 1_000_000,
+                    };
+                    pictures.push(Picture { node, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized, loose: im.loose, density });
+                    bitmaps.push(Bitmap { node, width: im.width, height: im.height, rgba: im.rgba.clone() });
+                }
+            }
+        }
+    }
+    // What the scripts drew on their canvases, as those elements' pictures.
+    if let Source::Live(d) = &w.source {
+        for c in d.session.page.canvases.as_slice() {
+            if c.width > 0 && c.height > 0 {
+                pictures.push(Picture { node: c.node, width: c.width.min(1_048_576) as i64, height: c.height.min(1_048_576) as i64, sized: true, loose: false, density: 1_000_000 });
+                bitmaps.push(Bitmap { node: c.node, width: c.width, height: c.height, rgba: c.rgba.clone() });
+            }
+        }
+    }
+    let styled = boxes::styled::settle_read(&mut drawn, root, &boxes::styled::Setting {
+        sheets: w.sheets.as_slice(),
+        fonts: fonts_of(w, s),
+        faces: w.faces.as_slice(),
+        pictures: pictures.as_slice(),
+        controls: controls.as_slice(),
+        focus: s.focus,
+        width: s.width,
+        height: s.height,
+        clock: if s.coming { None } else { Some(crate::moving::clock(&w.moving, now)) },
+        stop: Some(&s.stop),
+    }, &mut sheets);
+    w.read = Some((w.sheets.clone(), s.width, s.height, sheets));
+    let past = styled.past;
+    let (styles, mut visuals, grids) = (styled.styles, styled.visuals, styled.grids);
+    let dom = &drawn;
+    // Background images, by their URL's number.
+    if let Some(u) = &w.url {
+        let base = loader::base_url(dom, u);
+        for (k, url) in background_urls(&grids, &base) {
+            if let Some(at) = w.images.index(url.as_slice()) {
+                if let Some(im) = w.images.pictures().get(at) {
+                    if im.width > 0 && im.height > 0 {
+                        let key = boxes::backdrop::KEY.saturating_add(k);
+                        pictures.push(Picture { node: key, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized, loose: im.loose, density: 1_000_000 });
+                        bitmaps.push(Bitmap { node: key, width: im.width, height: im.height, rgba: im.rgba.clone() });
+                    }
+                }
+            }
+        }
+    }
+    let placed = boxes::content_image::place(dom, styles.as_slice(), &mut visuals, &mut pictures, &mut bitmaps);
+    let (l, items, shown, frame_sizes) = {
+        let d = Boxes {
+            dom,
+            styles: styles.as_slice(),
+            visuals: visuals.as_slice(),
+            grids: &grids,
+            fonts: fonts_of(w, s),
+            faces: w.faces.as_slice(),
+            pictures: pictures.as_slice(),
+            controls: controls.as_slice(),
+            focus: s.focus,
+            width: s.width,
+            height: s.height,
+            stop: Some(&s.stop),
+        };
+        let l = match styled.layout {
+            Some(l) if !placed => l,
+            _ => layout(&d, root),
+        };
+        let items: Vec<Item> = boxes::zoom::scale(display_list(&d, &l, root).as_slice(), s.zoom);
+        // The frames' documents, drawn at the frames' sizes, as far down as they are scrolled,
+        // with the frames in them; all of them together at most MAX_FRAMES.
+        let mut left = boxes::frame::MAX_FRAMES;
+        let (shown, sizes) = boxes::frame::frames(&d, &l, w.frames.as_slice(), s.frame_scroll.as_slice(), &[], boxes::frame::MAX_DEPTH, &mut left);
+        (l, items, shown, sizes)
+    };
+    bitmaps.extend(shown);
+    if s.trace {
+        crate::complain(b"gui: laid out");
+    }
+    let title = title_of(&drawn);
+    w.moving.past = past;
+    w.moving.laid = now;
+    let a = Arranged {
+        dom: Arc::new(drawn),
+        total,
+        title,
+        styles: Arc::new(styles),
+        visuals: Arc::new(visuals),
+        grids: Arc::new(grids),
+        pictures: Arc::new(pictures),
+        bitmaps: Arc::new(bitmaps),
+        controls: Arc::new(controls),
+        layout: Arc::new(l),
+        items: Arc::new(items),
+        sheets: w.sheets.clone(),
+        zoom: s.zoom,
+        width: s.width,
+        height: s.height,
+        frame_sizes,
+    };
+    (a, uses)
+}
+
+/// The text of the document's `<title>`, white space collapsed; empty without one.
+#[total]
+fn title_of(dom: &Dom) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for n in 0..dom.len() {
+        if out.len() > 0 {
+            break;
+        }
+        if !dom.is_html(n, html::Tag::Title) {
+            continue;
+        }
+        let mut gap = false;
+        for &k in dom.children(n) {
+            let Some(node) = dom.node(k) else {
+                continue
+            };
+            if let html::Data::Text(t) = &node.data {
+                for &c in t.as_slice() {
+                    if c == b' ' || c == b'\n' || c == b'\t' || c == b'\r' {
+                        gap = out.len() > 0;
+                    } else {
+                        if gap {
+                            out.push(b' ');
+                            gap = false;
+                        }
+                        out.push(c);
+                    }
+                }
+            }
+        }
+    }
+    out
+}

@@ -13,6 +13,8 @@ use crate::selector::{FIRST_LETTER, PLACEHOLDER, Selector, Tree, matched, parse_
 use crate::parse::{Decl, declaration, item, lower, skip_value, trim};
 use crate::syntax::{Tok, tokenize};
 use html::Dom;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// A style rule: the selector's tokens and the declarations.
 #[derive(Drop)]
@@ -60,8 +62,8 @@ pub const BELOW: usize = usize::MAX;
 
 /// A document's style sheets read for a screen, once for all that applies them.
 #[derive(Drop)]
-pub struct Sheets<'a> {
-    pub text: &'a [Vec<u8>],
+pub struct Sheets {
+    pub text: Arc<Vec<Vec<u8>>>,
     pub screen: Option<Screen>,
     /// Each sheet's rules (`author`).
     pub rules: Vec<Vec<Rule>>,
@@ -84,6 +86,8 @@ pub struct Sheets<'a> {
     pub tree: Option<Tree>,
     /// The custom properties they register with types.
     pub registered: Vec<crate::property::Registered>,
+    /// What tells all that applies them to end early (`stop`).
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 /// Whether `rule` says something `generated` reads.
@@ -95,8 +99,31 @@ pub fn generates(rule: &Rule) -> bool {
     })
 }
 
-impl<'a> Sheets<'a> {
-    pub fn new(text: &'a [Vec<u8>], screen: Option<Screen>) -> Sheets<'a> {
+impl Sheets {
+    pub fn new(text: &[Vec<u8>], screen: Option<Screen>) -> Sheets {
+        Sheets::of(Arc::new(text.to_vec()), screen)
+    }
+
+    /// Whether what applies them is to end.
+    pub fn halted(&self) -> bool {
+        match &self.stop {
+            Some(f) => crate::stop::stopped(Some(f)),
+            None => false,
+        }
+    }
+
+    /// Forgets what the rules matched (`look`), for a document they haven't seen.
+    pub fn forget(&mut self) {
+        for sheet in self.rules.iter_mut() {
+            for r in sheet.iter_mut() {
+                r.found = None;
+            }
+        }
+        self.tree = None;
+    }
+
+    pub fn of(sheets: Arc<Vec<Vec<u8>>>, screen: Option<Screen>) -> Sheets {
+        let text = sheets.as_slice();
         let mut rules = author(text, screen);
         let asked = crate::asked::number(&mut rules);
         let reverts = crate::layers::reverts(rules.as_slice());
@@ -117,17 +144,23 @@ impl<'a> Sheets<'a> {
                 }
             }
         }
-        Sheets { text, screen, rules, frames, families, reverts, queried, asked, regenerates, measured, letters, tree: None, registered: crate::property::typed_in(text) }
+        let registered = crate::property::typed_in(text);
+        Sheets { text: sheets, screen, rules, frames, families, reverts, queried, asked, regenerates, measured, letters, tree: None, registered, stop: None }
     }
 
     /// Finds what the rules match in `dom`, for all that reads them until it changes.
     pub fn look(&mut self, dom: &Dom, root: usize) {
         let t = tree(dom, root);
+        let stop = self.stop.clone();
         for sheet in self.rules.iter_mut() {
             for r in sheet.iter_mut() {
                 let mut found: Vec<Vec<usize>> = Vec::new();
                 for sel in r.selectors.as_slice() {
-                    found.push(matched(dom, &t, sel));
+                    let halted = match &stop {
+                        Some(f) => crate::stop::stopped(Some(f)),
+                        None => false,
+                    };
+                    found.push(if halted { Vec::new() } else { matched(dom, &t, sel) });
                 }
                 r.found = Some(found);
             }

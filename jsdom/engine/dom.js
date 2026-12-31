@@ -51,8 +51,15 @@
   // data, as the HTML parser makes one (html/src/lib.rt) and the serializers print one. The
   // comments known not to be one: those looked at, and those of scripts that start with NUL.
   const plainComments = new Set(), nulComments = new Set();
+  // kinds[n]: the browser's type of node n, which never changes (asked once).
+  const kinds = [];
   function typeOf(n) {
-    const t = dom(TYPE, n);
+    let t = kinds[n];
+    if (t === undefined) {
+      t = dom(TYPE, n);
+      if (t > 0) kinds[n] = t;
+    }
+    if (t === 1 || t === 9 || t === 11) return t;
     if (t === 8 && piTargets.has(n)) return 7;
     if (t === 8 && !plainComments.has(n)) {
       const d = doms(DATA, n);
@@ -113,6 +120,9 @@
   const wrappers = [];
   const hostOf = new Map(), shadowOf = new Map(); // a shadow root's host, and a host's shadow root
   const owners = [];        // owners[n]: the document node that made node n, where it isn't its tree's
+  // Whether there has been a document other than the page's (made by a script, or a frame's):
+  // until then every node but it is its own.
+  let documents = false;
   const priv = new WeakMap();  // wrapper -> per-node JS state (listeners, caches)
 
   function state(o) {
@@ -141,7 +151,7 @@
       case 4: proto = CDATASection.prototype; break;
       case 7: proto = ProcessingInstruction.prototype; break;
       case 8: proto = Comment.prototype; break;
-      case 9: proto = n === 0 ? HTMLDocument.prototype : Document.prototype; break;
+      case 9: proto = n === 0 ? HTMLDocument.prototype : Document.prototype; if (n !== 0) documents = true; break;
       case 10: proto = DocumentType.prototype; break;
       case 11: proto = DocumentFragment.prototype; break;
       default: return null;
@@ -181,11 +191,13 @@
     return r;
   }
   function ownerOf(n) {
+    if (!documents) return n === 0 ? -1 : 0;
     const r = rootOf(n);
     if (typeOf(r) === 9 && r !== n) return r;
     if (typeOf(n) === 9) return -1;
     return owners[n] !== undefined ? owners[n] : (owners[r] !== undefined ? owners[r] : 0);
   }
+  const newDocument = (op, ...rest) => { documents = true; return dom(op, ...rest); };
   function adopt(n, doc) {
     // A node keeps a note of its document only while it is out of that document's tree.
     owners[n] = doc;
@@ -347,7 +359,7 @@
     if (r === -8) fail('NotFoundError', 'The reference node is not a child of this node');
     if (r < 0) fail('HierarchyRequestError');
     changed(parent);
-    const doc = ownerOf(parent) < 0 ? parent : ownerOf(parent);
+    const doc = docFor(parent);
     for (const m of moved) owners[m] = doc;
     if (isFrag && observers.length && moved.length) {
       record('childList', node, { removedNodes: makeStatic(moved.map(wrap)) });
@@ -406,8 +418,13 @@
   function connected(n) {
     if (!running || typeOf(n) !== 1) return;
     if (rootOf(n) !== 0) return;
-    frameLoaded(n);
-    const scripts = local(n) === 'script' && dom(NS, n) === 0 ? [n] : (doml(QUERY, n, 1, 0, 'script') || []);
+    // The scripts and frames in what was put in: one question to the browser for a whole subtree.
+    const name = local(n);
+    const inside = doml(QUERY, n, 1, 0, 'script,iframe,frame') || [];
+    if (name === 'iframe' || name === 'frame' || (inside.length && inside.some((x) => local(x) !== 'script'))) {
+      frameLoaded(n);
+    }
+    const scripts = name === 'script' && dom(NS, n) === 0 ? [n] : inside.filter((x) => local(x) === 'script');
     for (const s of scripts) {
       const w = wrap(s), st = state(w);
       if (st.started || doms(GET_ATTR, s, 0, 0, 'src') !== null) continue;
@@ -442,7 +459,7 @@
 
   // ---- Collections --------------------------------------------------------------------------
 
-  const isIndex = (k) => typeof k === 'string' && /^(0|[1-9][0-9]*)$/.test(k) && +k < 4294967295;
+  const isIndex = (k) => typeof k === 'string' && k.charCodeAt(0) < 58 && /^(0|[1-9][0-9]*)$/.test(k) && +k < 4294967295;
   function indexed(obj, get, names) {
     return new Proxy(obj, {
       get(t, k, r) {
@@ -814,7 +831,23 @@
   // Adds a listener without telling the browser (the handler properties' own listener).
   function addListener(t, type, callback) {
     const s = state(t);
-    (s.listeners || (s.listeners = [])).push({ type, callback, capture: false, once: false, passive: false, removed: false });
+    const l = { type, callback, capture: false, once: false, passive: false, removed: false };
+    (s.listeners || (s.listeners = [])).push(l);
+    if (s.byCallback) noteListener(s, l);
+  }
+  // Whether the list `ls` has a listener for `type` with this callback and phase. Once a target
+  // has many listeners, they are looked up by callback, so that adding n of them takes n steps.
+  const noteListener = (s, l) => {
+    const a = s.byCallback.get(l.callback);
+    if (a) a.push(l); else s.byCallback.set(l.callback, [l]);
+  };
+  function listening(s, ls, type, callback, capture) {
+    let near = ls;
+    if (ls.length > 16) {
+      if (!s.byCallback) { s.byCallback = new Map(); for (const l of ls) noteListener(s, l); }
+      near = s.byCallback.get(callback) || [];
+    }
+    return near.some((l) => l.type === type && l.callback === callback && l.capture === capture && !l.removed);
   }
   class EventTarget {
     constructor() { state(this).listeners = []; }
@@ -825,7 +858,7 @@
       const s = state(this);
       const ls = s.listeners || (s.listeners = []);
       type = String(type);
-      if (ls.some((l) => l.type === type && l.callback === callback && l.capture === o.capture && !l.removed)) return;
+      if (listening(s, ls, type, callback, o.capture)) return;
       // Touch and wheel listeners on the window, the document, its element and its body are
       // passive unless asked not to be.
       let passive = o.passive;
@@ -834,6 +867,7 @@
       }
       const l = { type, callback, capture: o.capture, once: o.once, passive, removed: false };
       ls.push(l);
+      if (s.byCallback) noteListener(s, l);
       if (type === 'click') markClickable(this);
       if (o.signal) o.signal.addEventListener('abort', () => this.removeEventListener(type, callback, o.capture));
     }
@@ -842,8 +876,13 @@
       const s = state(this);
       const ls = s.listeners || [];
       type = String(type);
-      const i = ls.findIndex((l) => l.type === type && l.callback === callback && l.capture === o.capture);
-      if (i >= 0) { ls[i].removed = true; ls.splice(i, 1); }
+      const near = s.byCallback ? s.byCallback.get(callback) || [] : ls;
+      const l = near.find((l) => l.type === type && l.callback === callback && l.capture === o.capture && !l.removed);
+      if (!l) return;
+      // It is passed over from here on, and taken out once half of them are such.
+      l.removed = true;
+      s.gone = (s.gone || 0) + 1;
+      if (s.gone > 16 && s.gone * 2 > ls.length) { s.listeners = ls.filter((x) => !x.removed); s.gone = 0; s.byCallback = null; }
     }
     dispatchEvent(event) {
       if (!(event instanceof Event)) throw new TypeError('Not an Event');
@@ -1159,7 +1198,7 @@
       const n = id(this), t = typeOf(n);
       if (t === 9 || t === 10) return;
       if (isCharData(t)) { setData(n, v === null ? '' : String(v)); return; }
-      replaceAll(n, v === null || v === '' ? -1 : createText(String(v), ownerOf(n) < 0 ? n : ownerOf(n)));
+      replaceAll(n, v === null || v === '' ? -1 : createText(String(v), docFor(n)));
     }
     appendChild(c) { return wrap(insert(id(this), nodeId(c, 'node'), -1)); }
     insertBefore(c, ref) {
@@ -1201,7 +1240,7 @@
         owners[c] = doc;
       }
       try { insert(p, nn, ref, true); } catch (e) { if (removedNodes.length) { dom(INSERT, p, c, ref); changed(); } throw e; }
-      record('childList', p, { addedNodes: makeStatic(added), removedNodes: makeStatic(removedNodes), previousSibling: wrap(prev), nextSibling: wrap(ref) });
+      if (observers.length) record('childList', p, { addedNodes: makeStatic(added), removedNodes: makeStatic(removedNodes), previousSibling: wrap(prev), nextSibling: wrap(ref) });
       return child;
     }
     cloneNode(deep = false) {
@@ -1356,7 +1395,7 @@
       if (t === 9 || (t === 10 && typeOf(n) !== 9)) fail('HierarchyRequestError');
       if (shadowIncludingAncestor(node, n)) fail('HierarchyRequestError');
     }
-    const doc = ownerOf(n) < 0 ? n : ownerOf(n);
+    const doc = docFor(n);
     for (const k of removed) { transient(k, n); dom(REMOVE, k); owners[k] = doc; }
     changed(n);
     if (node >= 0 && typeOf(node) === 11) for (const m of added) rangesRemove(m, node);
@@ -1368,7 +1407,7 @@
       for (const m of added) owners[m] = doc;
       if (obs && typeOf(node) === 11 && added.length) record('childList', node, { removedNodes: makeStatic(added) });
     }
-    if (removed.length || added.length) record('childList', n, { addedNodes: makeStatic(added), removedNodes: makeStatic(removed) });
+    if (observers.length && (removed.length || added.length)) record('childList', n, { addedNodes: makeStatic(added), removedNodes: makeStatic(removed) });
     for (const m of added) connected(m);
   }
   // A character data node's data, without a processing instruction's mark.
@@ -2309,7 +2348,7 @@
     if (rootOf(id(f)) !== 0) return null;
     const s = state(f);
     if (!s.doc) {
-      const d = dom(CREATE_DOCUMENT);
+      const d = newDocument(CREATE_DOCUMENT);
       const html = dom(CREATE_ELEMENT, 0, 0, 0, 'html'), head = dom(CREATE_ELEMENT, 0, 0, 0, 'head'), body = dom(CREATE_ELEMENT, 0, 0, 0, 'body');
       dom(INSERT, d, html, -1); dom(INSERT, html, head, -1); dom(INSERT, html, body, -1);
       changed();
@@ -2374,7 +2413,7 @@
       if (status >= 200 && status < 300) {
         const kind = String(type).split(';')[0].trim().toLowerCase();
         const xml = /^(text|application)\/xml$|\+xml$/.test(kind);
-        const d = xml ? id(xmlDocument(t.slice(i + 1), kind)) : dom(PARSE_DOCUMENT, 0, 0, 0, t.slice(i + 1));
+        const d = xml ? id(xmlDocument(t.slice(i + 1), kind)) : newDocument(PARSE_DOCUMENT, 0, 0, 0, t.slice(i + 1));
         changed();
         frameWindow(w, d, u, t.slice(0, i), xml ? kind : null);
         if (!xml) {
@@ -2570,7 +2609,7 @@
   let activeElement = null, currentScript = null, readyState = 'loading', running = false, loaded = false;
   class Document extends Node {
     constructor() {
-      const n = dom(CREATE_DOCUMENT);
+      const n = newDocument(CREATE_DOCUMENT);
       const w = wrap(n);
       Object.setPrototypeOf(w, new.target.prototype);
       xmlDocs.add(n);
@@ -2757,7 +2796,7 @@
   function makeImplementation(doc) {
     return {
       createHTMLDocument(title) {
-        const d = dom(CREATE_DOCUMENT);
+        const d = newDocument(CREATE_DOCUMENT);
         const dt = dom(CREATE_DOCTYPE, 0, 0, 0, 'html\0\0');
         dom(INSERT, d, dt, -1);
         const html = dom(CREATE_ELEMENT, 0, 0, 0, 'html'), head = dom(CREATE_ELEMENT, 0, 0, 0, 'head'), body = dom(CREATE_ELEMENT, 0, 0, 0, 'body');
@@ -2774,7 +2813,7 @@
         return w;
       },
       createDocument(ns, qname, doctype) {
-        const d = dom(CREATE_DOCUMENT);
+        const d = newDocument(CREATE_DOCUMENT);
         const w = wrap(d);
         Object.setPrototypeOf(w, XMLDocument.prototype);
         xmlDocs.add(d);
@@ -2799,7 +2838,7 @@
     parseFromString(s, type) {
       if (!['text/html', 'text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'].includes(type)) throw new TypeError('Unsupported type ' + type);
       if (type !== 'text/html') return xmlDocument(String(s), type);
-      const d = dom(PARSE_DOCUMENT, 0, 0, 0, String(s));
+      const d = newDocument(PARSE_DOCUMENT, 0, 0, 0, String(s));
       changed();
       return wrap(d);
     }
@@ -3039,37 +3078,7 @@
   const now = () => Date.now() - t0;
   const performance = { now, timeOrigin: t0, mark() {}, measure() {}, getEntriesByName() { return []; }, getEntriesByType() { return []; } };
 
-  // Timers, on the browser's clock: `clock` is the time since the page started, in milliseconds,
-  // as the browser last said. Each step of the engine's loop runs the timer due first, if it is
-  // due; when none is, the engine tells the browser when the next one is and waits.
-  const timers = new Map();
-  let timerSeq = 0, clock = 0;
-  // Whether the browser itself is running (a task of its own, no page script on the stack).
-  let browserTask = false;
-  // `page`: the timer runs the page's own code (setTimeout and the rest), not the browser's.
-  function setTimer(f, ms, args, repeat, page = false) {
-    const i = ++timerSeq;
-    ms = Math.max(0, +ms || 0);
-    timers.set(i, { f, at: clock + ms, ms, args, repeat, seq: i, page });
-    return i;
-  }
-  function nextTimer() {
-    let next = null, key = 0;
-    for (const [k, t] of timers) if (!next || t.at < next.at || (t.at === next.at && t.seq < next.seq)) { next = t; key = k; }
-    return [next, key];
-  }
-  function runTimer() {
-    const [next, key] = nextTimer();
-    if (!next || next.at > clock) return false;
-    if (next.repeat) { next.at = clock + Math.max(next.ms, 1); next.seq = ++timerSeq; } else timers.delete(key);
-    browserTask = !next.page;
-    try {
-      if (typeof next.f === 'function') next.f(...next.args); else if (evalAllowed) (0, realEval)(String(next.f));
-    } catch (e) { reportError(e); }
-    browserTask = false;
-    return true;
-  }
-  const dueTime = () => { const [next] = nextTimer(); return next ? Math.min(Math.ceil(next.at), 0x7fffffff) : -1; };
+  // @include timers.js
 
   // @include storage.js
 
@@ -3391,14 +3400,14 @@
     StorageEvent, DeviceMotionEvent, DeviceOrientationEvent, EventTarget, MutationObserver, MutationRecord, Range, AbstractRange, StaticRange, Selection, TreeWalker,
     NodeIterator, NodeFilter, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     XMLHttpRequest, IntersectionObserver, ResizeObserver, Window: function Window() { throw new TypeError('Illegal constructor'); },
-    setTimeout: (f, ms, ...args) => setTimer(f, ms, args, false, true),
-    setInterval: (f, ms, ...args) => setTimer(f, ms, args, true, true),
-    clearTimeout: (i) => { timers.delete(i); },
-    clearInterval: (i) => { timers.delete(i); },
+    setTimeout: (f, ms, ...args) => pageTimer(f, ms, args, false),
+    setInterval: (f, ms, ...args) => pageTimer(f, ms, args, true),
+    clearTimeout: clearTimer,
+    clearInterval: clearTimer,
     requestAnimationFrame: (f) => setTimer(() => f(now()), 16, [], false, true),
-    cancelAnimationFrame: (i) => { timers.delete(i); },
+    cancelAnimationFrame: clearTimer,
     requestIdleCallback: (f) => setTimer(() => f({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false, true),
-    cancelIdleCallback: (i) => { timers.delete(i); },
+    cancelIdleCallback: clearTimer,
     queueMicrotask: (f) => { Promise.resolve().then(f); },
     structuredClone: function structuredClone(x, options) { needArgs(arguments, 1); return cloneWithTransfer(x, options == null ? undefined : options.transfer, null).data; },
     reportError,
@@ -3618,6 +3627,7 @@
     const kind = r % 16, x = Math.floor(r / 16);
     const text = kind === 1 ? '' : doms(LAST);
     browserTask = true;
+    nesting = 0;
     try {
       if (kind === 1) activate(wrap(x));
       else if (kind === 2) typeInto(wrap(x), text);

@@ -1,0 +1,69 @@
+//! What stops a layout that takes too long: each turn's thread is on a list while it lays its page
+//! out, and a thread of its own looks at the list a few times a second. One that has taken
+//! `LAYOUT_MICROS` of processor time is told to stop (`boxes::Doc::stop`), and the page's layout
+//! ends with what it has.
+
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// The processor time one layout may take, in milliseconds.
+pub const LAYOUT_MILLIS: u64 = 8_000;
+
+#[derive(Drop)]
+pub struct Watched {
+    thread: u64,
+    from: u64,
+    stop: Arc<AtomicBool>,
+}
+
+pub type Watch = Arc<Mutex<Vec<Watched>>>;
+
+/// The list, watched by a thread that never ends.
+#[partial]
+#[unconfined]
+pub fn start() -> Watch {
+    let list: Watch = Arc::new(Mutex::new(Vec::new()));
+    let theirs = list.clone();
+    std::thread::spawn_detached(move || look(theirs));
+    list
+}
+
+#[partial]
+#[unconfined]
+fn look(list: Watch) {
+    loop {
+        let none = {
+            let g = list.lock();
+            for w in g.iter() {
+                if let Some(now) = loader::effort::of(w.thread) {
+                    if now.saturating_sub(w.from) > LAYOUT_MILLIS {
+                        w.stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            g.len() == 0
+        };
+        let _ = std::thread::try_sleep(Duration::from_millis(if none { 1000 } else { 200 }));
+    }
+}
+
+/// Watches this thread until `leave`.
+#[partial]
+#[unconfined]
+pub fn enter(list: &Watch, stop: &Arc<AtomicBool>) -> Option<u64> {
+    let thread = loader::effort::thread()?;
+    let from = loader::effort::of(thread)?;
+    let mut g = list.lock();
+    g.push(Watched { thread, from, stop: stop.clone() });
+    Some(thread)
+}
+
+#[partial]
+#[unconfined]
+pub fn leave(list: &Watch, thread: Option<u64>) {
+    if let Some(t) = thread {
+        let mut g = list.lock();
+        g.retain(|w: &Watched| w.thread != t);
+    }
+}

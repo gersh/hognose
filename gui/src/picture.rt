@@ -1,0 +1,281 @@
+//! The window's picture. The page's part is drawn by a thread of its own, for one scroll of one
+//! layout at a time (`Shot`), from a layout nothing changes (`Arranged`); the window waits a moment
+//! for it, and otherwise shows the last picture of the page, moved to where the page is scrolled
+//! now, until the new one is done. The bar, the panels, the highlights and the notices are drawn
+//! over it by the window's own thread, each time.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use boxes::paint::{Item, paint};
+use font::{Cache, Font};
+use raster::Canvas;
+use shell::BAR;
+use crate::ROW;
+use crate::page::*;
+
+/// What a picture is of: the page as it was laid out for the `serial`-th time, scrolled so far down,
+/// in a window of this size.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Shot {
+    serial: u64,
+    scroll: i64,
+    width: usize,
+    height: usize,
+}
+
+/// A drawn picture, and what it is of.
+#[derive(Drop)]
+struct Drawn {
+    of: Shot,
+    pixels: Vec<u32>,
+}
+
+/// The glyphs drawn before, and the `font_set` they are of.
+#[derive(Drop)]
+struct Glyphs {
+    caches: Vec<Cache>,
+    font_set: u64,
+}
+
+#[derive(Drop)]
+pub struct Painter {
+    last: Option<Drawn>,
+    glyphs: Option<Glyphs>,
+    away: Option<Arc<Mutex<Option<(Drawn, Glyphs, u64)>>>>,
+}
+
+#[total]
+pub fn painter() -> Painter {
+    Painter { last: None, glyphs: None, away: None }
+}
+
+/// Whether a picture is being drawn.
+#[total]
+pub fn away(b: &Browser) -> bool {
+    b.painter.away.is_some()
+}
+
+#[partial]
+#[unconfined]
+fn shoot(a: Arranged, fonts: Arc<Vec<Font>>, font_set: u64, glyphs: Option<Glyphs>, of: Shot) -> (Drawn, Glyphs, u64) {
+    let effort = loader::effort::begin();
+    let mut g = match glyphs {
+        Some(g) => g,
+        None => Glyphs { caches: Vec::new(), font_set },
+    };
+    if g.font_set != font_set {
+        // Another page's web fonts.
+        g.caches.truncate(boxes::text::FONTS);
+        g.font_set = font_set;
+    }
+    let pixels = match Canvas::new(of.width, of.height, a.layout.canvas & 0xffffff) {
+        Some(mut c) => {
+            paint(a.items.as_slice(), &mut c, fonts.as_slice(), &mut g.caches, a.bitmaps.as_slice(), of.scroll);
+            c.into_pixels()
+        }
+        None => Vec::new(),
+    };
+    (Drawn { of, pixels }, g, loader::effort::micros(&effort))
+}
+
+/// Takes the picture that is done, if one is.
+#[partial]
+#[unconfined]
+pub fn collect(b: &mut Browser) -> bool {
+    let done = match &b.painter.away {
+        Some(slot) => {
+            let mut g = slot.lock();
+            g.take()
+        }
+        None => return false,
+    };
+    let Some((drawn, glyphs, micros)) = done else {
+        return false
+    };
+    b.painter.away = None;
+    b.painter.last = Some(drawn);
+    b.painter.glyphs = Some(glyphs);
+    b.dirty = true;
+    if !b.page.urgent && !early_shown(b) && b.page.live.able {
+        crate::share::pay(&mut b.page.purse, micros);
+    }
+    true
+}
+
+/// Starts drawing the page as `of` has it.
+#[partial]
+#[unconfined]
+fn send(b: &mut Browser, of: Shot) {
+    let Some(a) = b.page.arranged.clone() else {
+        return
+    };
+    let fonts = match &b.page.fonts {
+        Some(x) => x.clone(),
+        None => b.fonts.clone(),
+    };
+    let glyphs = b.painter.glyphs.take();
+    let font_set = b.page.font_set;
+    let slot: Arc<Mutex<Option<(Drawn, Glyphs, u64)>>> = Arc::new(Mutex::new(None));
+    let theirs = slot.clone();
+    b.painter.away = Some(slot);
+    std::thread::spawn_detached_with_stack(crate::turn::STACK, move || {
+        let made = shoot(a, fonts, font_set, glyphs, of);
+        let mut g = theirs.lock();
+        *g = Some(made);
+    });
+}
+
+/// `pixels` (`width` by `height`) moved up by `d` rows (down, if it is less than 0), with `blank`
+/// where that uncovers.
+#[total]
+fn moved(pixels: &[u32], width: usize, height: usize, d: i64, blank: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for y in 0..height.min(4096) {
+        let from = (y as i64).saturating_add(d);
+        let row = if from >= 0 && from < 4096 {
+            let at = (from as usize).saturating_mul(width);
+            pixels.get(at..at.saturating_add(width))
+        } else {
+            None
+        };
+        match row {
+            Some(r) => out.extend_from_slice(r),
+            None => {
+                for _ in 0..width {
+                    out.push(blank);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The page's part of the window: the picture of it as it is, if that is done soon; else the last
+/// one moved to where it would be now, or nothing but the page's color.
+#[partial]
+#[unconfined]
+fn page_pixels(b: &mut Browser) -> Vec<u32> {
+    let (width, height) = (b.width, b.height);
+    let blank = match &b.page.arranged {
+        Some(a) => a.layout.canvas & 0xffffff,
+        None => 0xffffff,
+    };
+    let want = Shot { serial: b.page.serial, scroll: b.page.scroll.saturating_sub(crate::tabs::top(b)), width, height };
+    if b.page.arranged.is_some() {
+        for _ in 0..2usize {
+            collect(b);
+            let same = match &b.painter.last {
+                Some(d) => d.of == want,
+                None => false,
+            };
+            if same {
+                break;
+            }
+            if b.painter.away.is_none() {
+                send(b, want);
+            }
+            while b.patience > 0 && !collect(b) {
+                let _ = std::thread::try_sleep(Duration::from_millis(1));
+                b.patience = b.patience.saturating_sub(1);
+            }
+        }
+        if let Some(d) = &b.painter.last {
+            if d.of == want {
+                return d.pixels.clone();
+            }
+            // An older picture of this page.
+            if d.of.width == width && d.of.height == height && b.page.shown_from <= d.of.serial {
+                return moved(d.pixels.as_slice(), width, height, want.scroll.saturating_sub(d.of.scroll), blank);
+            }
+        }
+    }
+    vec![blank; width.min(4096) * height.min(4096)]
+}
+
+/// Where the loading strip is `ms` milliseconds in, in a window `w` wide: its left and length.
+fn strip_at(ms: u64, w: usize) -> (i64, i64) {
+    let span = w.min(65536).max(1) as i64;
+    let len = (span / 4).max(8);
+    let x = ((ms % 1200) as i64) * (span + len) / 1200 - len;
+    (x, len)
+}
+
+/// Paints the window: the page, the option list if one is open, and the bar over the top.
+#[partial]
+#[unconfined]
+pub fn draw(b: &mut Browser) -> Vec<u32> {
+    sync_fonts(b);
+    let w = b.width;
+    let h = b.height;
+    let pixels = page_pixels(b);
+    let Some(mut c) = Canvas::resumed(w, h, pixels) else {
+        return Vec::new()
+    };
+    let scroll = b.page.scroll.saturating_sub(crate::tabs::top(b));
+    crate::find::keep_up(b);
+    crate::select::keep_up(b);
+    let fonts = b.fonts.clone();
+    let mut lit = crate::find::highlights(b);
+    lit.extend(crate::select::highlights(b));
+    paint(lit.as_slice(), &mut c, fonts.as_slice(), &mut b.caches, &[], scroll);
+    let marks = crate::tools::highlight(b);
+    paint(marks.as_slice(), &mut c, fonts.as_slice(), &mut b.caches, &[], scroll);
+    if let Some(p) = &b.popup {
+        let items = list_items(p);
+        paint(items.as_slice(), &mut c, fonts.as_slice(), &mut b.caches, &[], scroll);
+    }
+    let panel = crate::tools::panel(b);
+    paint(panel.as_slice(), &mut c, fonts.as_slice(), &mut b.caches, &[], 0);
+    b.bar.can_back = b.at > 0;
+    b.bar.can_forward = b.at.saturating_add(1) < b.history.len();
+    if b.caches.len() == 0 {
+        b.caches.push(Cache::new());
+    }
+    if let Some(cache) = b.caches.get_mut(0) {
+        shell::draw(&mut c, fonts.as_slice(), cache, &mut b.adv, &b.bar);
+    }
+    let strip = crate::tabs::strip(b);
+    paint(strip.as_slice(), &mut c, fonts.as_slice(), &mut b.caches, &[], 0);
+    let mut field = crate::find::field(b);
+    field.extend(crate::marks::star(b));
+    field.extend(crate::find::zoom_label(b));
+    field.extend(crate::stopped::notice(b));
+    paint(field.as_slice(), &mut c, fonts.as_slice(), &mut b.caches, &[], 0);
+    if let Some(l) = &b.loading {
+        // While a page loads, a blue strip runs along the bar's lower edge.
+        let ms: u64 = match (l.started, std::time::Instant::try_now()) {
+            (Some(a), Ok(now)) => {
+                let d = now.duration_since(a);
+                d.as_secs().saturating_mul(1000).saturating_add(d.subsec_millis() as u64)
+            }
+            _ => 0,
+        };
+        let (x, len) = strip_at(ms, w);
+        c.fill(raster::Rect { x, y: BAR as i64 - 3, w: len, h: 3 }, 0xff1a73e8);
+    }
+    c.into_pixels()
+}
+
+/// The open option list's display list: a gray edge, a white inside, a row for each option,
+/// the lit one blue.
+#[total]
+pub fn list_items(p: &Popup) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    let rows = p.options.len().min(1000) as i64;
+    let x = p.x.max(-(1 << 30)).min(1 << 30) * 64;
+    let y = p.y.max(-(1 << 30)).min(1 << 30) * 64;
+    let wd = p.w.max(60).min(1 << 20) * 64;
+    items.push(Item::Fill { x, y, w: wd, h: (rows * ROW + 2) * 64, argb: 0xff767676 });
+    items.push(Item::Fill { x: x + 64, y: y + 64, w: wd - 128, h: rows * ROW * 64, argb: 0xffffffff });
+    let mut k: usize = 0;
+    while k < p.options.len() && k < 1000 {
+        let top = y + 64 + (k as i64) * ROW * 64;
+        let lit = k == p.lit;
+        if lit {
+            items.push(Item::Fill { x: x + 64, y: top, w: wd - 128, h: ROW * 64, argb: 0xff1a73e8 });
+        }
+        items.push(Item::Text { x: x + 5 * 64, y: top + 15 * 64, face: 0, size: 13 * 64, argb: if lit { 0xffffffff } else { 0xff000000 }, text: p.options[k].clone(), italic: false });
+        k += 1;
+    }
+    items
+}

@@ -9,11 +9,22 @@ new; the README has what is verified and how it is tested.
   script engine's functions as Rattle code, which is proved to end, never to panic and to stay
   within its memory with no proof written by hand. It is the first step to scripts that run as
   native code; that the code does what the module does is tested, not proved.
-- **Runaway scripts are stopped, and the window answers meanwhile.** A page's scripts get a
-  quarter of a second at a time in the window; those that never wait are stopped, with a notice,
-  and the page's links go on working. A new tab opens at once while a page loads (it used to wait
-  for the load to end), a load goes on behind another tab, and Escape or closing the tab ends the
-  load's scripts. A click that comes while the scripts are busy is heard after.
+- **The window always answers.** A page's scripts, its layout, its painting and the fetches after
+  its load run in threads of their own; the window goes on drawing, scrolling and switching tabs
+  over the page as it last was. Tabs load side by side: one load doesn't wait for another.
+- **Pages that never end are stopped,** with a notice that says what was: scripts (loops, promise
+  jobs, regular expressions, workers) after 8 s of processor time without a change to the page, a
+  layout or painting after 8 s, and a page that keeps sending the browser on after 20 loads. The
+  page's links go on working. Escape or closing the tab ends a load's scripts, and a click that
+  comes while the scripts are busy is heard after.
+- **A page at work by itself leaves the processor alone.** Once loaded, its timers, animations and
+  workers get about a fifth of a core together with the layouts and pictures they make, and a tab
+  behind another nearly nothing. Timers are kept in a heap, and those nested more than five deep
+  wait 4 ms at least, as the HTML standard says.
+- **Faster layout of boxes in boxes.** 200 nested `overflow: hidden` boxes with a float in each
+  took 9 s to lay out and take 0.1 s; a layout reads the page's style sheets once; adding 5,000
+  event listeners takes 2 s, not 90; a document nested 100,000 deep is parsed in proportion to its
+  size. The script engine starts only for pages that have scripts or event handlers.
 - **Less memory for pictures.** A decoded image is held once however often the page shows it, and
   a canvas's pixels aren't copied to be drawn. A page's canvases hold 256 MB at most.
 - **Large pages take a third of the memory and half the time.** The box properties' cascade kept

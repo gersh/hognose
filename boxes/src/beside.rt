@@ -1,0 +1,101 @@
+//! Boxes that hold their own floats beside floats outside them (CSS 2.1 §9.5): how wide each is
+//! there, found without laying the boxes in it out again and again.
+//!
+//! Heights are found from the innermost box out, and a box as wide as it can be is only known to
+//! be narrower once the floats beside it have their places: it is then laid out anew. Nested, every
+//! level would do that again for all the levels in it. So a box laid out anew first takes, for the
+//! boxes in it, as much off their widths as the floats beside them did the last time (`guess`), and
+//! `check` keeps the guess where it is what the floats leave now, whatever the box's height.
+
+use crate::block::{ANEW, add, clamp, get, relayout, resolve, sub};
+use crate::float::{Excl, place_beside};
+use crate::{Box, Doc, Ifc, Kind, visual_of};
+use visual::Len;
+
+/// Marks the boxes with floats in them, at any depth (`Box::floaty`): only those are looked
+/// through for floats that reach out of them.
+pub(crate) fn mark(boxes: &mut Vec<Box>) {
+    for f in 0..boxes.len() {
+        let Some(b) = get(boxes.as_slice(), f) else {
+            break
+        };
+        if b.float == visual::Float::None {
+            continue;
+        }
+        let mut p = b.parent;
+        for _ in 0..boxes.len() {
+            let Some(a) = boxes.get_mut(p) else {
+                break
+            };
+            if a.floaty {
+                break;
+            }
+            a.floaty = true;
+            p = a.parent;
+        }
+    }
+}
+
+/// How narrow box `c` can get, in room `room` wide: its border box's narrowest.
+pub(crate) fn least(d: &Doc, boxes: &[Box], c: usize, room: i64) -> i64 {
+    let Some(b) = get(boxes, c) else {
+        return 0
+    };
+    let v = visual_of(d, b.node);
+    let sides = b.horizontal_extra();
+    match resolve(d, v.min_width, room) {
+        Some(m) => sides.max(if v.border_box { m } else { add(m, sides) }),
+        None => sides,
+    }
+}
+
+/// Takes off box `i`'s width, just found anew, what the floats beside it took the last time;
+/// whether they took anything.
+pub(crate) fn guess(boxes: &mut Vec<Box>, i: usize) -> bool {
+    match boxes.get_mut(i) {
+        Some(b) if b.beside > 0 => {
+            b.guessed = Some(b.w);
+            b.w = sub(b.w, b.beside).max(0);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Taller than any box: `clamp`'s bound.
+const TALL: i64 = 1 << 40;
+
+/// Checks the width guessed for box `c`, which goes at `at` or below among floats `ex`, between
+/// `l` and `r`: if it isn't what the floats leave it there however tall it is, lays it out at that
+/// width, or at its full one if its height matters.
+pub(crate) fn check(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, c: usize, ex: &[Excl], l: i64, r: i64, rtl: bool, at: i64, fuel: usize) {
+    let Some(b) = get(boxes.as_slice(), c) else {
+        return
+    };
+    let Some(full) = b.guessed else {
+        return
+    };
+    let w = b.w;
+    let mut want = full;
+    if ex.len() > 0 && b.kind == Kind::Block {
+        let v = visual_of(d, b.node);
+        let room = sub(r, l);
+        let (ml, mr) = (resolve(d, v.margin.left, room).unwrap_or(0), resolve(d, v.margin.right, room).unwrap_or(0));
+        let need = least(d, boxes.as_slice(), c, room);
+        let low = place_beside(ex, l, r, ml, mr, rtl, need, v.width == Len::Auto, 1, at);
+        let tall = place_beside(ex, l, r, ml, mr, rtl, need, v.width == Len::Auto, TALL, at);
+        if low == tall {
+            if let Some((a, z)) = low.1 {
+                want = sub(z, a).max(need).min(full);
+            }
+        }
+    }
+    if let Some(b) = boxes.get_mut(c) {
+        b.guessed = None;
+        b.beside = clamp(sub(full, want));
+    }
+    // (A width is only guessed with the fuel for this: `block::relayout`.)
+    if want != w && fuel >= ANEW {
+        relayout(d, boxes, ifcs, c, want, fuel - ANEW);
+    }
+}

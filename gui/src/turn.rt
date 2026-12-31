@@ -1,0 +1,376 @@
+//! The page's turns. What takes a page long, its scripts and its layout (`work`), is done in a
+//! thread of its own, a turn at a time: the window hands the page's `Work` over with all that was
+//! asked since the last turn (`Page::ask`), and takes it back when the turn is done. It waits a
+//! moment for it, up to `Browser::patience`, so that most of what the user does shows at once;
+//! after that it goes on, drawing and scrolling the page as it was last laid out, answering the
+//! bar and the tabs, and looks for the turn's end every few milliseconds.
+//!
+//! What the page does on its own once it has loaded, its timers and animations, is paid for from
+//! its purse (`share`); what answers the user is not held up.
+
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use boxes::control::Control;
+use loader::Next;
+use crate::page::*;
+use crate::work::{Done, Setting, is_nothing, nothing};
+
+/// The stack of a thread that parses, lays out or runs the engine.
+pub const STACK: usize = 64 << 20;
+
+/// How long the window waits, in all, for what the events it just read asked for, in
+/// milliseconds.
+pub const PATIENCE: u64 = 120;
+
+/// How often the window looks whether a turn or a picture is done, in milliseconds.
+pub const LOOK: u64 = 5;
+
+/// A turn under way.
+#[derive(Drop)]
+pub struct Turn {
+    slot: Arc<Mutex<Option<Done>>>,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    /// Whether it answers the user.
+    urgent: bool,
+}
+
+/// The view, in the page's pixels.
+#[total]
+fn view(b: &Browser) -> (i64, i64) {
+    (boxes::zoom::unscale(b.width.min(4096) as i64, b.zoom).max(1), boxes::zoom::unscale(view_height(b), b.zoom).max(1))
+}
+
+/// Whether the page is laid out for the window as it is.
+#[total]
+pub fn fits(b: &Browser) -> bool {
+    match &b.page.arranged {
+        Some(a) => (a.width, a.height) == view(b) && a.zoom == b.zoom,
+        None => false,
+    }
+}
+
+/// Starts a turn, if something is asked and none is under way.
+#[partial]
+#[unconfined]
+fn begin(b: &mut Browser) {
+    if b.page.trouble == crate::stopped::LAYOUT {
+        // Its layout takes too long: no more of them.
+        b.page.ask.lay = false;
+        b.page.ask.paint = false;
+        b.page.ask.frames = Vec::new();
+    }
+    if b.page.turn.is_some() {
+        return;
+    }
+    // The events of a page whose engine sleeps wait for its fetcher, which starts it.
+    let held = if b.page.live.asleep && !b.page.live.able { core::mem::replace(&mut b.page.ask.events, Vec::new()) } else { Vec::new() };
+    if is_nothing(&b.page.ask) || b.page.work.is_none() {
+        b.page.ask.events = held;
+        return;
+    }
+    let Some(work) = b.page.work.take() else {
+        return
+    };
+    let (width, height) = view(b);
+    let ask = core::mem::replace(&mut b.page.ask, nothing());
+    b.page.ask.events = held;
+    b.page.turns = b.page.turns.saturating_add(1);
+    let mut edits: Vec<Control> = Vec::new();
+    for e in b.page.edits.as_slice() {
+        edits.push(e.0.clone());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let setting = Setting {
+        typed: b.page.typed.clone(),
+        edits,
+        focus: b.page.focus,
+        acts: b.page.acts,
+        frame_scroll: b.page.frame_scroll.clone(),
+        zoom: b.zoom,
+        width,
+        height,
+        engine: b.engine.clone(),
+        fonts: b.fonts.clone(),
+        arranged: b.page.arranged.clone(),
+        coming: early_shown(b),
+        given_up: b.page.trouble == crate::stopped::LAYOUT,
+        trace: b.trace,
+        watch: b.watch.clone(),
+        stop: stop.clone(),
+        cancel: cancel.clone(),
+    };
+    let slot: Arc<Mutex<Option<Done>>> = Arc::new(Mutex::new(None));
+    let theirs = slot.clone();
+    std::thread::spawn_detached_with_stack(STACK, move || {
+        let done = crate::work::run(work, ask, setting);
+        let mut g = theirs.lock();
+        *g = Some(done);
+    });
+    b.page.turn = Some(Turn { slot, stop, cancel, urgent: b.page.urgent });
+}
+
+/// Leaves page `p`: what its turn is doing ends soon, and is dropped.
+#[partial]
+#[unconfined]
+pub fn forsake(p: Page) {
+    if let Some(t) = &p.turn {
+        t.stop.store(true, Ordering::Relaxed);
+        t.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Has done what the page is asked, as far as the window's patience goes.
+#[partial]
+#[unconfined]
+pub fn drive(b: &mut Browser) {
+    // (A turn may ask for another: a page that laid out late has to be laid out again.)
+    for _ in 0..4usize {
+        // One that was under way before isn't waited for.
+        let ours = b.page.turn.is_none();
+        begin(b);
+        if b.page.turn.is_none() || !ours {
+            return;
+        }
+        while b.patience > 0 && !collect(b) {
+            let _ = std::thread::try_sleep(Duration::from_millis(1));
+            b.patience = b.patience.saturating_sub(1);
+        }
+        if b.page.turn.is_some() {
+            return;
+        }
+    }
+}
+
+/// Lays the page out again.
+#[partial]
+#[unconfined]
+pub fn arrange(b: &mut Browser) {
+    b.page.ask.lay = true;
+    b.dirty = true;
+    drive(b);
+}
+
+/// Lets the page's scripts hear that the user did `kind` to node `n`.
+#[partial]
+#[unconfined]
+pub fn tell(b: &mut Browser, kind: u64, n: usize, text: Vec<u8>) {
+    b.page.ask.events.push((kind, n, text));
+    crate::share::give(&mut b.page.purse);
+    b.page.urgent = true;
+    drive(b);
+}
+
+/// Takes the turn that is done, if one is: the page as it was laid out, and where it goes. Says
+/// whether there was one.
+#[partial]
+#[unconfined]
+pub fn collect(b: &mut Browser) -> bool {
+    let done = match &b.page.turn {
+        Some(t) => {
+            let mut g = t.slot.lock();
+            g.take()
+        }
+        None => return false,
+    };
+    let Some(done) = done else {
+        return false
+    };
+    let urgent = match b.page.turn.take() {
+        Some(t) => t.urgent,
+        None => false,
+    };
+    let Done { work, arranged, laid, owed, uses, next, link, heard, gave_up, micros } = done;
+    if !urgent && !early_shown(b) {
+        crate::share::pay(&mut b.page.purse, micros);
+        b.paid = b.paid.saturating_add(micros);
+    }
+    let halted = b.page.trouble == crate::stopped::HOPS;
+    b.page.live = life(&work.source, work.asleep.is_some(), work.f.is_some());
+    if halted {
+        b.page.live.how = jsdom::STOPPED;
+        b.page.live.queued = false;
+    }
+    b.page.moves = crate::moving::moves(&work.moving);
+    b.page.owed |= owed;
+    if b.page.owed && b.page.live.how != jsdom::BUSY {
+        b.page.owed = false;
+        b.page.ask.lay = true;
+    }
+    b.page.work = Some(work);
+    if heard {
+        b.page.urgent = b.page.ask.events.len() > 0;
+        let told = b.page.turns;
+        b.page.edits.retain(|e: &(Control, u64)| e.1 > told);
+    }
+    if gave_up {
+        b.page.trouble = crate::stopped::LAYOUT;
+        b.dirty = true;
+    }
+    if let Some(u) = uses {
+        b.page.acts.uses = u;
+    }
+    if let Some(a) = arranged {
+        // Zoomed, the same part of the page stays at the top.
+        if let Some(was) = &b.page.arranged {
+            if was.zoom != a.zoom {
+                b.page.scroll = boxes::zoom::len(boxes::zoom::unscale(b.page.scroll, was.zoom), a.zoom);
+            }
+        }
+        b.page.arranged = Some(a);
+        b.page.serial = b.page.serial.saturating_add(1);
+        b.dirty = true;
+        if laid {
+            settle_scroll(b);
+            if core::mem::replace(&mut b.page.fresh, false) {
+                crate::tools::reset(b);
+            }
+        }
+    }
+    if let Some((w, behind)) = link {
+        if behind {
+            crate::tabs::open_behind(b, w.going);
+        } else {
+            crate::framelink::follow(b, w);
+        }
+        return true;
+    }
+    if let Next::Go(url, form) = next {
+        let origin = match &b.page.url {
+            Some(u) => net::by_page(u, true),
+            None => net::by_user(),
+        };
+        hop(b, url, form, origin);
+    }
+    true
+}
+
+/// Scrolls to the element the address's fragment names, if that is still to be done and the page
+/// is laid out; keeps the scroll within the page.
+#[partial]
+#[unconfined]
+pub fn settle_scroll(b: &mut Browser) {
+    if b.page.to_anchor {
+        if let (Some(a), Some(u)) = (&b.page.arranged, &b.page.url) {
+            let to = anchor(a, u);
+            b.page.to_anchor = early_shown(b) && to.is_none();
+            if let Some(s) = to {
+                b.page.scroll = s;
+            }
+        }
+    }
+    clamp(b);
+}
+
+/// How long the window may sleep before there is something to do, in milliseconds: none if it
+/// waits for nothing but the user.
+#[partial]
+#[unconfined]
+pub fn wait(b: &mut Browser) -> Option<u64> {
+    let mut least: Option<u64> = None;
+    if b.page.turn.is_some() || crate::picture::away(b) {
+        least = Some(LOOK);
+    }
+    if b.loading.is_some() {
+        // For the page, and for the strip that runs meanwhile.
+        least = Some(least.unwrap_or(20).min(20));
+    }
+    if b.page.turn.is_some() {
+        return least;
+    }
+    let own = match (script_wait(b), crate::moving::wait(b)) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    };
+    let own = match (own, b.queued.is_some()) {
+        (None, false) => return least,
+        (None, true) => 0,
+        (Some(x), _) => x,
+    };
+    let due = if b.page.urgent { own } else { own.max(crate::share::wait(&mut b.page.purse)) };
+    Some(match least {
+        Some(x) => x.min(due),
+        None => due,
+    })
+}
+
+/// How long until the page's scripts next have something to do.
+#[partial]
+#[unconfined]
+fn script_wait(b: &Browser) -> Option<u64> {
+    let l = b.page.live;
+    if !l.able {
+        return None;
+    }
+    if l.how == jsdom::BUSY || (l.how == jsdom::WAITING && l.queued) {
+        // In the middle of something, or with events that came while the page loaded.
+        return Some(0);
+    }
+    if l.how == jsdom::WAITING && l.due != jsdom::NO_DUE {
+        return Some(l.due.saturating_sub(elapsed(l.started)));
+    }
+    None
+}
+
+#[partial]
+#[unconfined]
+pub fn elapsed(from: Option<std::time::Instant>) -> u64 {
+    match (from, std::time::Instant::try_now()) {
+        (Some(a), Ok(now)) => {
+            let d = now.duration_since(a);
+            d.as_secs().saturating_mul(1000).saturating_add(d.subsec_millis() as u64)
+        }
+        _ => 0,
+    }
+}
+
+/// Has the page pay for what the browser did besides its turns since this was last called:
+/// drawing them, sending the pictures, ending the threads. Not while the user does something or a
+/// page loads.
+#[partial]
+#[unconfined]
+fn charge(b: &mut Browser) {
+    let Some(now) = loader::effort::process() else {
+        return
+    };
+    let more = now.saturating_sub(b.spent).saturating_sub(b.paid);
+    let quiet = (b.acted.is_none() || elapsed(b.acted) > 500) && b.loading.is_none() && !b.tabs.iter().any(|t| t.loading.is_some());
+    if quiet && b.spent > 0 {
+        crate::share::pay(&mut b.page.purse, more);
+    }
+    b.spent = now;
+    b.paid = 0;
+}
+
+/// What there is to do between the user's acts: takes what the load and the turn made, runs the
+/// scripts' timers that are due and lays the page out for its transitions, if the page may.
+#[partial]
+#[unconfined]
+pub fn tick(b: &mut Browser) {
+    if collect(b) {
+        b.dirty = true;
+    }
+    if b.queued.is_some() && b.loading.is_none() && crate::page::hop_on(b) {
+        return;
+    }
+    if b.page.turn.is_some() {
+        return;
+    }
+    if !is_nothing(&b.page.ask) {
+        drive(b);
+        return;
+    }
+    charge(b);
+    if !b.page.urgent && crate::share::wait(&mut b.page.purse) > 0 {
+        return;
+    }
+    if let Some(0) = script_wait(b) {
+        b.page.ask.run = true;
+    }
+    if let Some(0) = crate::moving::wait(b) {
+        b.page.ask.lay = true;
+    }
+    drive(b);
+}

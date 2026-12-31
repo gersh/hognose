@@ -8,14 +8,13 @@
 //!
 //! While there are two tabs or more, a strip below the bar shows them, the shown one lit, each
 //! with its title (or address) and a close cross, then a `+` for a new tab. A tab behind is
-//! paused: its scripts' timers wait. Its load goes on, and shows when the tab does. There is one
-//! fetcher, so one load at a time: a tab that goes somewhere meanwhile waits for it (`begin`),
-//! and so do the scripts of the page shown. A closed tab's load is told to stop (`abandon`).
+//! paused: its scripts' timers wait. Its load goes on, beside the others' (each has a fetcher of
+//! its own, `loader::shared`), and shows when the tab does. A closed tab's load is told to stop.
 
 use boxes::paint::Item;
-use html::Dom;
 use shell::{BAR, Bar};
 use crate::page::*;
+use crate::turn::arrange;
 
 /// A tab not shown.
 #[derive(Drop)]
@@ -83,6 +82,9 @@ fn swap(b: &mut Browser, t: Tab) -> Tab {
         queued: core::mem::replace(&mut b.queued, t.queued),
         loading: core::mem::replace(&mut b.loading, t.loading),
     };
+    // No picture drawn for the other tab is one of this page.
+    b.page.serial = b.page.serial.max(old.page.serial).saturating_add(1);
+    b.page.shown_from = b.page.serial;
     b.popup = None;
     b.inspector = None;
     old
@@ -93,8 +95,12 @@ fn swap(b: &mut Browser, t: Tab) -> Tab {
 #[partial]
 #[unconfined]
 fn settle(b: &mut Browser) {
-    arrange(b);
+    b.hops = 0;
+    if !crate::turn::fits(b) || !crate::work::is_nothing(&b.page.ask) {
+        arrange(b);
+    }
     clamp(b);
+    b.dirty = true;
     if let Some(g) = b.queued.take() {
         go_view(b, g.url, g.form, &g.origin, g.push, g.view);
     }
@@ -176,43 +182,21 @@ pub fn close(b: &mut Browser) {
     let t = if next < b.tabs.len() { b.tabs.remove(next) } else { empty(100) };
     let mut closed = swap(b, t);
     if let Some(l) = closed.loading.take() {
-        abandon(b, l);
+        drop_load(l);
     }
+    crate::turn::forsake(closed.page);
     b.current = next;
     settle(b);
 }
 
 /// The title of the page shown in `page`: its `<title>`'s text, white space collapsed, or else
 /// its address.
-#[partial]
-#[unconfined]
+#[total]
 pub fn title_of(page: &Page, bar: &Bar) -> Vec<u8> {
-    let dom: &Dom = dom_of(page);
-    let mut out: Vec<u8> = Vec::new();
-    for n in 0..dom.len() {
-        if out.len() == 0 && dom.is_html(n, html::Tag::Title) {
-            let mut gap = false;
-            let mut text: Vec<u8> = Vec::new();
-            for &k in dom.children(n) {
-                if let Some(node) = dom.node(k) {
-                    if let html::Data::Text(t) = &node.data {
-                        text.extend_from_slice(t.as_slice());
-                    }
-                }
-            }
-            for &c in text.as_slice() {
-                if c == b' ' || c == b'\n' || c == b'\t' || c == b'\r' {
-                    gap = out.len() > 0;
-                } else {
-                    if gap {
-                        out.push(b' ');
-                        gap = false;
-                    }
-                    out.push(c);
-                }
-            }
-        }
-    }
+    let mut out: Vec<u8> = match &page.arranged {
+        Some(a) => a.title.clone(),
+        None => Vec::new(),
+    };
     if out.len() == 0 {
         out = bar.address.clone();
     }

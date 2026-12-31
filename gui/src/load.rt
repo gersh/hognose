@@ -1,0 +1,249 @@
+//! Loading a page, in a thread of its own with a fetcher of its own (`loader::shared`): the page as
+//! parsed goes to the window first, then the page as its scripts leave it, and its pictures and
+//! its frames' documents last, with the fetcher, which is the page's from then on.
+//!
+//! The page engine is started only for a page that has scripts, or attributes that are event
+//! handlers. Another sleeps: the engine is started when the user first does something its
+//! prelude answers (a click, a key in a field: links and forms are followed through it), on the
+//! document as it is (`wake`).
+
+use font::Font;
+use html::Dom;
+use loader::{Fetcher, Form};
+use web::url::{Url, serialize};
+use crate::page::{Early, Loaded, Opened, Page, Source, page_with, still};
+use crate::work::Work;
+use std::sync::Arc;
+
+/// With scripts on, `<noscript>` shows nothing.
+pub const NOSCRIPT: &[u8] = b"noscript { display: none }";
+
+/// What a load goes for, and with what.
+#[derive(Drop)]
+pub struct Errand {
+    pub url: Url,
+    pub form: Option<Form>,
+    pub origin: net::Origin,
+    pub view: bool,
+    pub engine: Option<Arc<Vec<u8>>>,
+    pub downloads: Option<Vec<u8>>,
+}
+
+/// Loads the page of `e`; what the window is given last.
+#[partial]
+#[unconfined]
+pub fn run(mut f: Fetcher, e: Errand, early: Early) -> Loaded {
+    let effort = loader::effort::begin();
+    let page = match open_page(&mut f, &e, &early) {
+        Ok((pictures, frames)) => Opened::Pictures(pictures, frames),
+        Err(page) => Opened::Page(page),
+    };
+    if let Some(c) = &f.common {
+        if !loader::shared::save(c) {
+            crate::complain(b"gui: can't write the cookie, storage or cache file");
+        }
+    }
+    let micros = loader::effort::micros(&effort);
+    match page {
+        Opened::Page(Ok(mut p)) => {
+            if let Some(w) = &mut p.work {
+                w.f = Some(f);
+            }
+            Loaded { f: None, page: Opened::Page(Ok(p)), micros }
+        }
+        other => Loaded { f: Some(f), page: other, micros },
+    }
+}
+
+/// Sends `page` ahead (to be shown before its pictures come), then fetches the pictures of
+/// `sources`.
+#[partial]
+#[unconfined]
+fn send_ahead(page: Page, sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher, early: &Early) -> (loader::Pictures, Vec<boxes::frame::Page>) {
+    // The frames' URLs, found before the page goes; their documents come with the pictures.
+    let frames = match &page.work {
+        Some(w) => match (&page.url, &w.source) {
+            (Some(u), Source::Live(d)) => loader::frames::frame_sources(jsdom::view(&d.session.page), w.root, base, u, f),
+            (Some(u), Source::Still(d)) => loader::frames::frame_sources(d, w.root, base, u, f),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let url = page.url.clone();
+    {
+        let mut g = early.lock();
+        *g = Some(page);
+    }
+    let mut pictures = loader::no_pictures();
+    loader::fetch_pictures(sources, base, f, &mut pictures);
+    let documents = match &url {
+        Some(u) => loader::frames::fetch_frames(frames.as_slice(), u, f),
+        None => Vec::new(),
+    };
+    (pictures, documents)
+}
+
+/// The document's style sheets, after the one for `<noscript>`.
+#[total]
+pub fn with_noscript(sheets: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    out.push(NOSCRIPT.to_vec());
+    out.extend_from_slice(sheets);
+    out
+}
+
+/// Whether a page has something for the engine to do before the user does: a script, an
+/// attribute that is an event handler, or a shadow tree written in its markup.
+#[total]
+pub fn scripted(dom: &Dom) -> bool {
+    if jsdom::scripts(dom).len() > 0 {
+        return true;
+    }
+    for n in 0..dom.len() {
+        if dom.is_html(n, html::Tag::Template) && dom.attribute(n, b"shadowrootmode").is_some() {
+            return true;
+        }
+        if let Some(e) = dom.element(n) {
+            for a in e.attrs.as_slice() {
+                if a.name.starts_with(b"on") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Loads the page: `Err` with it (or why there is none) when it is done, or `Ok` with the
+/// pictures of a page sent ahead.
+#[partial]
+#[unconfined]
+fn open_page(f: &mut Fetcher, e: &Errand, early: &Early) -> Result<(loader::Pictures, Vec<boxes::frame::Page>), Result<Page, Vec<u8>>> {
+    let fetched = match loader::fetch(&e.url, e.form.as_ref(), &e.origin, f) {
+        Ok(g) => g,
+        Err(why) => return Err(Err(net::describe(&why))),
+    };
+    if !e.view && crate::download::is_download(&fetched.content_type, fetched.disposition.as_slice()) {
+        let saved = match &e.downloads {
+            Some(dir) => {
+                let name = crate::download::file_name(fetched.disposition.as_slice(), &fetched.url);
+                crate::download::save(dir.as_slice(), name.as_slice(), fetched.body.as_slice())
+            }
+            None => Err(b"no folder for downloads was given (--downloads DIR)".to_vec()),
+        };
+        let html = crate::download::page(&fetched.url, fetched.body.len(), &saved);
+        return Err(Ok(still(html.as_slice(), Some(fetched.url.clone()))));
+    }
+    if e.view {
+        let ct = match &fetched.content_type {
+            Some(c) => Some(c.as_slice()),
+            None => None,
+        };
+        let text = web::encoding::decode(fetched.body.as_slice(), ct);
+        let shown = devtools::source::source_page(text.as_slice(), serialize(&fetched.url, false).as_slice());
+        return Err(Ok(still(shown.as_slice(), Some(fetched.url.clone()))));
+    }
+    let mut parsed = loader::parse_fetched(&fetched);
+    let root = parsed.root;
+    let address = Some(fetched.url.clone());
+    let base = loader::base_url(&parsed.dom, &fetched.url);
+    let engine = match &e.engine {
+        Some(x) if parsed.html => Some(x),
+        _ => None,
+    };
+    if let (Some(x), true) = (engine, scripted(&parsed.dom)) {
+        // First the page as parsed, with its style sheets, shown while its scripts run.
+        let mut fetched_sheets: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let first = loader::sheets_with(&parsed.dom, root, &base, f, &mut fetched_sheets);
+        // The scripts get the other copy.
+        let mut copy = parsed.dom.copy();
+        loader::policy::mark_styles(f, &mut copy);
+        let before = page_with(Source::Still(copy), root, with_noscript(first.as_slice()), address.clone(), loader::policy::keep(f));
+        {
+            let mut g = early.lock();
+            *g = Some(before);
+        }
+        // Then the page as its scripts leave it; its pictures come after it is shown.
+        let doc = loader::open(&fetched, parsed, f, x.as_slice(), false, fetched_sheets);
+        let base = loader::base_url(jsdom::view(&doc.session.page), &doc.url);
+        let sources = loader::image_sources(jsdom::view(&doc.session.page), root, &base, loader::SEEN_PIXELS, f.screen);
+        // Scripts run, so `<noscript>` shows nothing (the parser, scripting off, made
+        // elements of its content). A `<noscript>` in `<head>` is not covered: there the
+        // parser, scripting off, ends it at its first body element, which then shows.
+        let sheets = with_noscript(doc.sheets.as_slice());
+        let mut page = page_with(Source::Live(doc), root, sheets, address, loader::policy::keep(f));
+        attach_fonts(&mut page, &base, f);
+        return Ok(send_ahead(page, sources.as_slice(), &base, f, early));
+    }
+    let mut fetched_sheets: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let mut sheets = loader::sheets_with(&parsed.dom, root, &base, f, &mut fetched_sheets);
+    if engine.is_some() {
+        sheets = with_noscript(sheets.as_slice());
+    }
+    loader::policy::mark_styles(f, &mut parsed.dom);
+    let sources = loader::image_sources(&parsed.dom, root, &base, loader::SEEN_PIXELS, f.screen);
+    let mut page = page_with(Source::Still(parsed.dom), root, sheets, address, loader::policy::keep(f));
+    if engine.is_some() {
+        if let Some(w) = &mut page.work {
+            w.asleep = Some((net::Fetched { body: Vec::new(), ..fetched }, fetched_sheets));
+        }
+        page.live.asleep = true;
+    }
+    attach_fonts(&mut page, &base, f);
+    Ok(send_ahead(page, sources.as_slice(), &base, f, early))
+}
+
+/// Starts the engine on a page that slept, if it did: its prelude sees the document as it is.
+#[partial]
+#[unconfined]
+pub fn wake(w: &mut Work, engine: &Option<Arc<Vec<u8>>>) {
+    let (Some(x), Some(f)) = (engine, &mut w.f) else {
+        return
+    };
+    let Some((fetched, sheets)) = w.asleep.take() else {
+        return
+    };
+    let dom = match core::mem::replace(&mut w.source, Source::Still(html::Dom::new())) {
+        Source::Still(d) => d,
+        Source::Live(d) => {
+            w.source = Source::Live(d);
+            return
+        }
+    };
+    loader::policy::restore(f, &w.own);
+    let parsed = loader::Parsed { dom, root: w.root, html: true };
+    w.source = Source::Live(loader::open(&fetched, parsed, f, x.as_slice(), false, sheets));
+}
+
+/// Fetches the web fonts of `page`'s style sheets (`loader::webfonts`), and if any came, gives
+/// the page the browser's fonts followed by them.
+#[partial]
+#[unconfined]
+fn attach_fonts(page: &mut Page, base: &Url, f: &mut Fetcher) {
+    let Some(w) = &mut page.work else {
+        return
+    };
+    let web = loader::webfonts::fetch_fonts(w.sheets.as_slice(), base, f);
+    if web.len() == 0 {
+        return;
+    }
+    let Some(builtin) = &f.fonts else {
+        return
+    };
+    let mut all: Vec<Font> = Vec::new();
+    for g in builtin.iter() {
+        all.push(g.clone());
+    }
+    let mut faces: Vec<boxes::WebFace> = Vec::new();
+    for x in web {
+        faces.push(boxes::WebFace { family: x.family, weight: x.weight, italic: x.italic, font: all.len() });
+        all.push(x.font);
+    }
+    page.font_set = loader::shared::font_set(f);
+    let all = Arc::new(all);
+    let faces = Arc::new(faces);
+    w.fonts = Some(all.clone());
+    w.faces = faces.clone();
+    page.fonts = Some(all);
+    page.faces = faces;
+}

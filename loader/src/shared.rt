@@ -1,0 +1,245 @@
+//! What the pages of a browser share while each loads and runs in its own thread: the cookies,
+//! every origin's `localStorage`, and the HTTP cache, with the files they are kept in. Each page
+//! has a `Fetcher` of its own (its connections, its policy, its copy of the cookies), which keeps
+//! in step with these around each request and each turn of the page's scripts:
+//!
+//! - cookies (`sync`): what the page's copy gained, lost or changed since it was last in step is
+//!   done to the shared jar, and the copy is the shared jar again. Every cookie was let into a jar
+//!   by the `cookie` crate, for the response or script that set it; here they are only copied;
+//! - `localStorage` (`borrow`, `give_back`): an origin's area is lent to one page at a time, for a
+//!   step of its scripts. Another page of that origin waits for it (the HTML standard's storage
+//!   mutex); pages of other origins don't;
+//! - the HTTP cache (`enter`, `leave`): lent for a request. A request made meanwhile finds an
+//!   empty one, and what it stores is added when both are done (`absorb`).
+
+use std::sync::{Arc, Mutex};
+use crate::Fetcher;
+
+#[derive(Drop)]
+pub struct Shared {
+    jar: cookie::Jar,
+    /// How often the jar changed.
+    version: u64,
+    store: storage::Store,
+    /// The origins whose area is lent.
+    lent: Vec<Vec<u8>>,
+    /// The HTTP cache, unless a request has it.
+    cache: Option<cache::Cache>,
+    /// How many sets of web fonts were made (`Fetcher::font_sets`).
+    font_sets: u64,
+    cookie_file: Option<Vec<u8>>,
+    storage_file: Option<Vec<u8>>,
+    cache_file: Option<Vec<u8>>,
+}
+
+pub type Common = Arc<Mutex<Shared>>;
+
+/// `f`'s cookies, storage and cache, and their files, to be shared by it and the fetchers made
+/// from it (`another`).
+pub fn share(f: &mut Fetcher) -> Common {
+    let common = Arc::new(Mutex::new(Shared {
+        jar: f.jar.clone(),
+        version: 0,
+        store: core::mem::replace(&mut f.store, storage::new_store()),
+        lent: Vec::new(),
+        cache: Some(core::mem::replace(&mut f.pool.cache, cache::new_cache())),
+        font_sets: f.font_sets,
+        cookie_file: f.cookie_file.clone(),
+        storage_file: f.storage_file.clone(),
+        cache_file: f.cache_file.clone(),
+    }));
+    f.seen = f.jar.clone();
+    f.version = 0;
+    f.common = Some(common.clone());
+    common
+}
+
+/// A fetcher for another page, that shares what `common` has.
+#[partial]
+#[unconfined]
+pub fn another(common: &Common, snapshot: &Arc<Vec<u8>>, fonts: &Option<Arc<Vec<font::Font>>>) -> Fetcher {
+    let mut f = crate::new_fetcher(cookie::new_jar(), None);
+    f.common = Some(common.clone());
+    f.snapshot = snapshot.clone();
+    f.fonts = fonts.clone();
+    f.version = u64::MAX;
+    sync(&mut f);
+    f
+}
+
+fn same_cookie(a: &cookie::Cookie, b: &cookie::Cookie) -> bool {
+    a.host_only == b.host_only && a.name == b.name && a.domain == b.domain && a.path == b.path
+}
+
+fn equal(a: &cookie::Cookie, b: &cookie::Cookie) -> bool {
+    same_cookie(a, b) && a.value == b.value && a.expiry == b.expiry && a.persistent == b.persistent && a.secure == b.secure && a.http_only == b.http_only && a.same_site == b.same_site
+}
+
+fn unchanged(a: &cookie::Jar, b: &cookie::Jar) -> bool {
+    a.cookies.len() == b.cookies.len() && a.cookies.iter().zip(b.cookies.iter()).all(|(x, y)| equal(x, y))
+}
+
+/// Does to `jar` what was done to `base` to make it `mine`: the cookies gone from it are taken
+/// away, and those new or changed put in, each with the place in the order (`created`) of the one
+/// it replaces, or the next.
+pub fn merge(jar: &mut cookie::Jar, base: &cookie::Jar, mine: &cookie::Jar) {
+    for b in base.cookies.as_slice() {
+        if !mine.cookies.iter().any(|m| same_cookie(m, b)) {
+            jar.cookies.retain(|c| !same_cookie(c, b));
+        }
+    }
+    for m in mine.cookies.as_slice() {
+        if base.cookies.iter().any(|b| equal(b, m)) {
+            continue;
+        }
+        let mut c = m.clone();
+        match jar.cookies.iter().position(|o| same_cookie(o, m)) {
+            Some(k) => {
+                if let Some(o) = jar.cookies.get(k) {
+                    c.created = o.created;
+                }
+                jar.cookies.retain(|o| !same_cookie(o, m));
+            }
+            None => {
+                c.created = jar.next;
+                jar.next = jar.next.saturating_add(1);
+            }
+        }
+        jar.cookies.push(c);
+    }
+}
+
+/// Brings `f`'s cookies and the shared ones in step.
+#[partial]
+#[unconfined]
+pub fn sync(f: &mut Fetcher) {
+    let Some(common) = f.common.clone() else {
+        return
+    };
+    let changed = !unchanged(&f.jar, &f.seen);
+    let mut g = common.lock();
+    if !changed && g.version == f.version {
+        return;
+    }
+    if changed {
+        merge(&mut g.jar, &f.seen, &f.jar);
+        g.version = g.version.saturating_add(1);
+    }
+    f.jar = g.jar.clone();
+    f.seen = g.jar.clone();
+    f.version = g.version;
+}
+
+/// Before a request: the cookies in step, and the HTTP cache, if no other page's request has it.
+#[partial]
+#[unconfined]
+pub fn enter(f: &mut Fetcher) {
+    let Some(common) = f.common.clone() else {
+        return
+    };
+    sync(f);
+    let mut g = common.lock();
+    if let Some(c) = g.cache.take() {
+        f.pool.cache = c;
+    }
+}
+
+/// After a request: the cookies in step, and the HTTP cache back.
+#[partial]
+#[unconfined]
+pub fn leave(f: &mut Fetcher) {
+    let Some(common) = f.common.clone() else {
+        return
+    };
+    {
+        let mut g = common.lock();
+        let mine = core::mem::replace(&mut f.pool.cache, cache::new_cache());
+        let whole = match g.cache.take() {
+            Some(c) => absorb(c, mine),
+            None => mine,
+        };
+        g.cache = Some(whole);
+    }
+    sync(f);
+}
+
+/// The two caches as one: for a key both have, the entry stored last. Past the bounds
+/// (`cache::MAX_ENTRIES`, `cache::MAX_BYTES`) the smaller one's entries are left out.
+fn absorb(a: cache::Cache, b: cache::Cache) -> cache::Cache {
+    let (mut into, from) = if a.entries.len() >= b.entries.len() { (a, b) } else { (b, a) };
+    for e in from.entries {
+        let old = into.entries.iter().any(|o| o.key == e.key && o.stored >= e.stored);
+        if old {
+            continue;
+        }
+        cache::forget(&mut into, e.key.as_slice());
+        let size = e.response.body.len();
+        if into.entries.len() < cache::MAX_ENTRIES && into.bytes.saturating_add(size) <= cache::MAX_BYTES {
+            into.bytes = into.bytes.saturating_add(size);
+            into.entries.push(e);
+        }
+    }
+    into
+}
+
+/// Lends the area of `origin`, waiting while another page has it.
+#[partial]
+#[unconfined]
+pub fn borrow(common: &Common, origin: &[u8]) -> storage::Area {
+    loop {
+        {
+            let mut g = common.lock();
+            if !g.lent.iter().any(|o| o.as_slice() == origin) {
+                g.lent.push(origin.to_vec());
+                return storage::take(&mut g.store, origin);
+            }
+        }
+        let _ = std::thread::try_sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn give_back(common: &Common, a: storage::Area) {
+    let mut g = common.lock();
+    g.lent.retain(|o| o.as_slice() != a.origin.as_slice());
+    storage::put(&mut g.store, a);
+}
+
+/// A number for a new set of web fonts, given to no other page.
+#[partial]
+#[unconfined]
+pub fn font_set(f: &mut Fetcher) -> u64 {
+    if let Some(common) = &f.common {
+        let mut g = common.lock();
+        g.font_sets = g.font_sets.saturating_add(1);
+        return g.font_sets;
+    }
+    f.font_sets = f.font_sets.saturating_add(1);
+    f.font_sets
+}
+
+/// Writes the persistent cookies, the storage and the cache to their files, as
+/// `crate::save_cookies`; an area or a cache that is lent is written the next time.
+#[partial]
+#[unconfined]
+pub fn save(common: &Common) -> bool {
+    let g = common.lock();
+    let mut good = true;
+    if let Some(p) = &g.cookie_file {
+        good = write(p.as_slice(), cookie::to_text(&g.jar, net::now_seconds()).as_slice()) && good;
+    }
+    if let (Some(p), true) = (&g.storage_file, g.lent.len() == 0) {
+        good = write(p.as_slice(), storage::to_text(&g.store).as_slice()) && good;
+    }
+    if let (Some(p), Some(c)) = (&g.cache_file, &g.cache) {
+        good = write(p.as_slice(), cache::disk::save(c).as_slice()) && good;
+    }
+    good
+}
+
+#[partial]
+#[unconfined]
+fn write(path: &[u8], bytes: &[u8]) -> bool {
+    std::fs::write(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path)), bytes).is_ok()
+}

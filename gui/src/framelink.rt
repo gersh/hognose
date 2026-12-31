@@ -13,6 +13,9 @@ use boxes::control::hit;
 use html::{Dom, Tag};
 use crate::input::boxes_of;
 use crate::page::*;
+use crate::work::Work;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Where a link in a frame goes: the load to start, and the frame it is for (`None`: the
 /// window).
@@ -52,7 +55,7 @@ pub fn frame_at(b: &Browser, x: i64, y: i64) -> Option<(usize, i64, i64)> {
     let (px, py) = (boxes::zoom::unscale(x.saturating_mul(64), z), boxes::zoom::unscale(py.saturating_mul(64), z));
     let d = boxes_of(b, a);
     let n = hit(&d, &a.layout, px, py)?;
-    let n = page_node(a, dom_of(&b.page).len(), n);
+    let n = page_node(a, a.total, n);
     if !a.dom.is_html(n, Tag::Iframe) {
         return None;
     }
@@ -69,18 +72,18 @@ pub fn frame_at(b: &Browser, x: i64, y: i64) -> Option<(usize, i64, i64)> {
 /// The link is resolved against its document's base URL (its `<base href>`, against the URL it
 /// came from, or for a `srcdoc` its parent's base URL), and goes to the frame it is in, for no
 /// target, `_self` or that frame's name; to the frame that frame is in, for `_parent` from a
-/// frame in a frame; else to the window.
+/// frame in a frame; else to the window. The page is `w`, laid out as `a` in `fonts`; `stop` ends
+/// the frames' layouts.
 #[partial]
 #[unconfined]
-pub fn link_in_frame(b: &Browser, node: usize, fx: i64, fy: i64) -> Option<Where> {
-    let a = b.page.arranged.as_ref()?;
-    let here = b.page.url.as_ref()?;
+pub fn link_in_frame(w: &Work, a: &Arranged, fonts: &[font::Font], stop: &Arc<AtomicBool>, node: usize, fx: i64, fy: i64) -> Option<Where> {
+    let here = w.url.as_ref()?;
+    let within = w;
     let (_, _, cw, ch) = content_box(a, node)?;
     let (w, h) = boxes::frame::frame_size(cw, ch);
-    let pages = b.page.frames.as_slice();
+    let pages = within.frames.as_slice();
     let (page, parts) = boxes::frame::source_of(&a.dom, &[], node, pages)?;
-    let fonts = fonts_of(b);
-    let mut laid = boxes::frame::arrange(page, parts, fonts, w, h)?;
+    let mut laid = boxes::frame::arrange(page, parts, fonts, w, h, Some(stop))?;
     let mut parts = parts;
     // Each frame on the way down: where it is, the documents it is in and the policy it loads
     // under (its nearest fetched parent's), and its name.
@@ -91,7 +94,7 @@ pub fn link_in_frame(b: &Browser, node: usize, fx: i64, fy: i64) -> Option<Where
         None => Vec::new(),
     };
     // The base URL of the document the frame is in.
-    let mut parent_base = loader::base_url(dom_of(&b.page), here);
+    let mut parent_base = loader::base_url(crate::work::dom_of(within), here);
     let (mut x, mut y) = (fx, fy);
     let mut m: usize = 0;
     for _ in 0..boxes::frame::MAX_DEPTH {
@@ -117,9 +120,9 @@ pub fn link_in_frame(b: &Browser, node: usize, fx: i64, fy: i64) -> Option<Where
             }
         }
         let arranged = match pt {
-            Some(p) => boxes::frame::arrange(p.html.as_slice(), Some(p), fonts, w, h),
+            Some(p) => boxes::frame::arrange(p.html.as_slice(), Some(p), fonts, w, h, Some(stop)),
             None => match laid.dom.attribute(m, b"srcdoc") {
-                Some(src) => boxes::frame::arrange(src, None, fonts, w, h),
+                Some(src) => boxes::frame::arrange(src, None, fonts, w, h, Some(stop)),
                 None => None,
             },
         };
@@ -285,9 +288,8 @@ pub fn chooses_frame(target: &[u8], name: &[u8]) -> bool
 }
 
 /// Goes where a link in a frame says: the window as a link on the page goes (`page::go`), or
-/// the frame, whose new document replaces its old one, and the page is laid out again. Not
-/// while a page loads, here or in another tab: its thread has the fetcher (`page::start`), and the frames it brings
-/// replace the page's (`page::poll`).
+/// the frame, whose new document the page's next turn fetches and lays the page out with. Not
+/// while the page loads: the frames its load brings replace the page's.
 #[partial]
 #[unconfined]
 pub fn follow(b: &mut Browser, w: Where) {
@@ -296,32 +298,16 @@ pub fn follow(b: &mut Browser, w: Where) {
         go(b, going.url, going.form, &going.origin, going.push);
         return
     };
-    if is_loading(b) || b.lent {
+    if early_shown(b) {
         return;
-    }
-    let Target { path, ancestors, policy } = t;
-    loader::policy::restore(&mut b.f, &b.page.own);
-    let docs = loader::frames::navigate_frame(path.clone(), &going.url, going.origin.initiator.clone(), ancestors, policy, &mut b.f);
-    // The frame's old document and those of the frames in it (paths that start with its)
-    // give way to the new ones, the frame's own first.
-    let old = core::mem::replace(&mut b.page.frames, Vec::new());
-    for p in old {
-        if !p.path.starts_with(path.as_slice()) {
-            b.page.frames.push(p);
-        }
-    }
-    for p in docs {
-        if b.page.frames.len() < boxes::frame::MAX_FRAMES {
-            b.page.frames.push(p);
-        }
     }
     // A frame of the page shows its new document from the top; one in a frame is drawn at its
     // top already.
-    if path.len() == 1 {
-        if let Some(&node) = path.first() {
+    if t.path.len() == 1 {
+        if let Some(&node) = t.path.first() {
             b.page.frame_scroll = crate::frame_scroll::without(b.page.frame_scroll.as_slice(), node);
         }
     }
-    arrange(b);
-    crate::keep_cookies(&b.f);
+    b.page.ask.follow = Some((going, t));
+    crate::turn::drive(b);
 }

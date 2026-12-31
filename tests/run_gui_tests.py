@@ -1398,7 +1398,8 @@ def case_stop_load(base):
         go_to(c, base + '/slow.html')
         time.sleep(0.3)
         c.tap(0xff1b)
-        update(c, 'stopped')
+        # The window looks as it did before the address was typed, which is what the client has.
+        no_update(c)
         expect(c, 100, BAR + 20, RED, 'after Escape')
         assert not strip_shown(c), 'the strip stayed after Escape'
         time.sleep(SLOW)

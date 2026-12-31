@@ -164,9 +164,14 @@ class Session:
             except Exception:
                 pass
         for p in (self.g, self.x):
+            # (Told to end, Xvfb takes its socket and lock away, for the next one.)
             if p.poll() is None:
+                p.terminate()
+            try:
+                p.wait(10)
+            except subprocess.TimeoutExpired:
                 p.kill()
-            p.wait()
+                p.wait()
 
 
 def case_draws(s):

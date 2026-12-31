@@ -220,7 +220,7 @@ pub fn intrinsic(d: &Doc, boxes: &mut Vec<Box>, ifcs: &[Ifc]) {
     let mut i = boxes.len();
     while i > 0 {
         i -= 1;
-        if i >= boxes.len() {
+        if i >= boxes.len() || crate::stopped(d) {
             break;
         }
         let k = boxes[i].kind;
@@ -388,7 +388,7 @@ pub fn widths(d: &Doc, boxes: &mut Vec<Box>, _ifcs: &[Ifc]) {
 
 /// Box `i`'s width, margins and place across, from its parent's content box (CSS 2.1 §10.3).
 pub(crate) fn width_of(d: &Doc, boxes: &mut Vec<Box>, i: usize) {
-    if i >= boxes.len() {
+    if i >= boxes.len() || crate::stopped(d) {
         return;
     }
     {
@@ -714,7 +714,9 @@ fn escaping(d: &Doc, boxes: &[Box], c: usize, x: i64, y: i64, ex: &mut Vec<Excl>
     // Box `c`'s children, and those of the blocks in it that don't hold their own floats (they
     // are in the same formatting context), each with where its parent's border box is.
     let mut todo: Vec<(usize, i64, i64)> = Vec::new();
-    todo.push((c, x, y));
+    if get(boxes, c).map(|b| b.floaty) == Some(true) {
+        todo.push((c, x, y));
+    }
     let mut seen: usize = 0;
     while seen < MAX_ESCAPING {
         seen += 1;
@@ -728,7 +730,7 @@ fn escaping(d: &Doc, boxes: &[Box], c: usize, x: i64, y: i64, ex: &mut Vec<Excl>
             if let Some(e) = crate::float::margin_box(boxes, g) {
                 ex.push(Excl { left: e.left, x0: add(e.x0, nx), x1: add(e.x1, nx), y0: add(e.y0, ny), y1: add(e.y1, ny) });
             } else if let Some(k) = get(boxes, g) {
-                if k.kind == Kind::Block && !k.out && !holds(d, boxes, g) {
+                if k.floaty && k.kind == Kind::Block && !k.out && !holds(d, boxes, g) {
                     todo.push((g, add(nx, k.x), add(ny, k.y)));
                 }
             }
@@ -759,6 +761,31 @@ fn float_bottom(boxes: &[Box], i: usize) -> i64 {
         }
     }
     bottom
+}
+
+/// What `stack` places box `x` by: its height, its top and bottom margins and whether they
+/// collapse through it, and its first and last baselines. `cell_box`: whether it is in a cell.
+fn placing(d: &Doc, x: &Box, cell_box: bool) -> (i64, (i64, i64), (i64, i64), bool, Option<i64>, Option<i64>) {
+    // A block-level image shown by its alternative text is still a replaced box to
+    // Chromium when it is in a table cell: its text lines give the cell no baseline.
+    let replaced = x.kind == Kind::Block && cell_box && crate::broken::failed(d, x.node);
+    let shut = styled(x.kind) && visual_of(d, x.node).contain & visual::contain::LAYOUT != 0;
+    if replaced || shut {
+        (x.h, x.top, x.bottom, x.through, None, None)
+    } else if x.flex || x.grid {
+        // A flex or grid container has one baseline for the blocks around it, its
+        // first.
+        (x.h, x.top, x.bottom, x.through, x.first_baseline, x.first_baseline)
+    } else if x.kind == Kind::Table {
+        // An inline-block takes no baseline from a table in it, as in Chromium.
+        (x.h, x.top, x.bottom, x.through, x.first_baseline, None)
+    } else if scrolls(d, x) {
+        // The last baseline of one that scrolls is the bottom of its margin box (CSS
+        // Align 3 §9.1).
+        (x.h, x.top, x.bottom, x.through, x.first_baseline, Some(add(x.h, x.margin[2])))
+    } else {
+        (x.h, x.top, x.bottom, x.through, x.first_baseline, x.last_baseline)
+    }
 }
 
 /// Lays out the blocks in box `i` one below the other, collapsing margins (CSS 2.1 §8.3.1),
@@ -826,6 +853,14 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         } else {
             visual_of(d, boxes[c].node).flow.clear
         };
+        if boxes[c].guessed.is_some() {
+            let pos = clamp(y.saturating_add(sum(combine(pending, boxes[c].top))));
+            let at = if clear != visual::Clear::None { pos.max(crate::float::cleared(ex.as_slice(), clear, i64::MIN)) } else { pos };
+            crate::beside::check(d, boxes, ifcs, c, ex.as_slice(), cl, cr, rtl, at, fuel);
+            if c >= boxes.len() {
+                continue;
+            }
+        }
         // Lines beside the floats so far are shortened.
         if ex.len() > 0 && boxes[c].ifc.is_some() && !holds(d, boxes.as_slice(), c) {
             let pos = if !seen && open_top {
@@ -884,29 +919,7 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         if c >= boxes.len() {
             continue;
         }
-        let (h, top, bottom, through, fb, lb) = {
-            let x = &boxes[c];
-            // A block-level image shown by its alternative text is still a replaced box to
-            // Chromium when it is in a table cell: its text lines give the cell no baseline.
-            let replaced = x.kind == Kind::Block && cell_box && crate::broken::failed(d, x.node);
-            let shut = styled(x.kind) && visual_of(d, x.node).contain & visual::contain::LAYOUT != 0;
-            if replaced || shut {
-                (x.h, x.top, x.bottom, x.through, None, None)
-            } else if x.flex || x.grid {
-                // A flex or grid container has one baseline for the blocks around it, its
-                // first.
-                (x.h, x.top, x.bottom, x.through, x.first_baseline, x.first_baseline)
-            } else if x.kind == Kind::Table {
-                // An inline-block takes no baseline from a table in it, as in Chromium.
-                (x.h, x.top, x.bottom, x.through, x.first_baseline, None)
-            } else if scrolls(d, x) {
-                // The last baseline of one that scrolls is the bottom of its margin box (CSS
-                // Align 3 §9.1).
-                (x.h, x.top, x.bottom, x.through, x.first_baseline, Some(add(x.h, x.margin[2])))
-            } else {
-                (x.h, x.top, x.bottom, x.through, x.first_baseline, x.last_baseline)
-            }
-        };
+        let (h, top, bottom, through, fb, lb) = placing(d, &boxes[c], cell_box);
         // Clearance puts the box's border edge below the floats it clears.
         let below = crate::float::cleared(ex.as_slice(), clear, i64::MIN);
         let pos = clamp(y.saturating_add(sum(combine(pending, top))));
@@ -914,29 +927,27 @@ fn stack(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usi
         let at = if clear != visual::Clear::None { pos.max(below) } else { pos };
         // A box that holds its own floats goes beside the floats here, or below them.
         let mut avoid = i64::MIN;
-        let mut h = h;
+        let (mut h, mut fb, mut lb) = (h, fb, lb);
         if ex.len() > 0 && boxes[c].kind != Kind::Anonymous && holds(d, boxes.as_slice(), c) {
             let v = visual_of(d, boxes[c].node);
             let (ml, mr) = (or_zero(d, v.margin.left, sub(cr, cl)), or_zero(d, v.margin.right, sub(cr, cl)));
             // One as wide as it can be narrows to the room beside the floats, as Chromium's
             // does, even below its content's narrowest; others keep their widths.
             let auto = v.width == Len::Auto && boxes[c].kind == Kind::Block && boxes[c].float == visual::Float::None;
-            let sides = boxes[c].horizontal_extra();
-            let least = match resolve(d, v.min_width, sub(cr, cl)) {
-                Some(m) => sides.max(if v.border_box { m } else { add(m, sides) }),
-                None => sides,
-            };
+            let least = crate::beside::least(d, boxes.as_slice(), c, sub(cr, cl));
             let need = if auto { least } else { boxes[c].w };
             let (ny, edges) = crate::float::place_beside(ex.as_slice(), cl, cr, ml, mr, rtl, need, auto, h, at);
             if let Some((a, b)) = edges {
                 if auto {
                     let w = sub(b, a).max(least);
                     if w < boxes[c].w && fuel >= ANEW {
+                        boxes[c].beside = clamp(boxes[c].beside.saturating_add(sub(boxes[c].w, w)));
                         relayout(d, boxes, ifcs, c, w, fuel - ANEW);
                         if c >= boxes.len() {
                             continue;
                         }
-                        h = boxes[c].h;
+                        let anew = placing(d, &boxes[c], cell_box);
+                        (h, fb, lb) = (anew.0, anew.4, anew.5);
                     }
                 }
                 // What is left goes to its `auto` margins, or after it.
@@ -1275,12 +1286,12 @@ fn fill_viewport(d: &Doc, boxes: &mut Vec<Box>) {
 /// one from it, and a box laid out anew at another width, which repeats all the work in it,
 /// `ANEW`.
 pub(crate) const RELAYOUTS: usize = 192;
-const ANEW: usize = 64;
+pub(crate) const ANEW: usize = 64;
 
 /// Box `i`'s height and its content's places down, its children's being done. Boxes beside
 /// floats may be laid out again, `fuel` deep.
 pub(crate) fn height_of(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, fuel: usize) {
-    if i >= boxes.len() {
+    if i >= boxes.len() || crate::stopped(d) {
         return;
     }
     let none: Vec<Excl> = Vec::new();
@@ -1352,6 +1363,11 @@ pub(crate) fn relayout(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, c: us
             break
         };
         width_of(d, boxes, i);
+        if fuel >= ANEW {
+            if crate::beside::guess(boxes, i) {
+                width_after(d, boxes, i);
+            }
+        }
         if let Some(b) = get(boxes.as_slice(), i) {
             inside.extend_from_slice(b.children.as_slice());
         }

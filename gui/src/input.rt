@@ -1,17 +1,13 @@
 //! What the viewer's keys and pointer do.
 
 use boxes::control::{Control, Widget, hit, options, text_content, widget};
-use boxes::paint::{Bitmap, Item, display_list, paint};
-use boxes::{Doc as Boxes, Layout, Picture, layout};
-use font::{Cache, Font};
-use boxes::text::Advances;
-use html::Dom;
-use loader::{Doc, Fetcher, Form, Next, Pictures};
-use raster::Canvas;
-use shell::{BAR, Bar, Key, Part, key_of};
-use web::url::{Url, serialize};
+use boxes::Doc as Boxes;
+use shell::{BAR, Key, Part, key_of};
+use web::url::Url;
 use crate::page::*;
-use crate::{STEP, ROW, run_scripts, start_url};
+use crate::turn::{arrange, tell};
+use crate::work::Point;
+use crate::{STEP, ROW, start_url};
 
 pub const SHIFT: u8 = 1;
 pub const CONTROL: u8 = 2;
@@ -40,6 +36,7 @@ pub fn key(b: &mut Browser, down: bool, sym: u32) {
     if !down {
         return;
     }
+    b.hops = 0;
     let command = b.modifiers & (CONTROL | META) != 0;
     let alt = b.modifiers & ALT != 0;
     // The browser's own keys first.
@@ -360,13 +357,19 @@ pub fn boxes_of<'a>(b: &'a Browser, a: &'a Arranged) -> Boxes<'a> {
         focus: b.page.focus,
         width: boxes::zoom::unscale(b.width.min(4096) as i64, a.zoom).max(1),
         height: boxes::zoom::unscale(view_height(b), a.zoom).max(1),
+        stop: None,
     }
 }
 
-/// A control's value as it shows now.
+/// A control's value as it shows now, or will once what was typed is laid out.
 #[partial]
 #[unconfined]
 pub fn value_of(b: &Browser, n: usize) -> Vec<u8> {
+    for e in b.page.edits.as_slice() {
+        if e.0.node == n {
+            return e.0.value.clone();
+        }
+    }
     let Some(a) = &b.page.arranged else {
         return Vec::new()
     };
@@ -374,33 +377,23 @@ pub fn value_of(b: &Browser, n: usize) -> Vec<u8> {
     boxes::control::state(&d, n).0
 }
 
-/// Types `value` into control `n`: the page's scripts hear of it if it is live.
+/// Types `value` into control `n`: the page's scripts hear of it if it is live (one whose engine
+/// sleeps hears when it wakes, `work::run`).
 #[partial]
 #[unconfined]
 pub fn set_value(b: &mut Browser, n: usize, value: Vec<u8>) {
-    let runs = crate::stopped::runs(&b.page);
-    let live = match &mut b.page.source {
-        Source::Live(d) if runs => {
-            jsdom::push_event(&mut d.session.page, jsdom::EDIT, n, value.clone());
-            true
-        }
-        _ => false,
-    };
     // A field's size doesn't depend on its value: typing only draws it again. (The scripts may
-    // change the page as they hear of it; `run_scripts` lays it out again if they do.)
-    let fixed = match widget_of(b, n) {
-        Some(Widget::Field) | Some(Widget::Password) | Some(Widget::Area) => true,
-        _ => false,
-    };
-    if live {
-        run_scripts(b);
+    // change the page as they hear of it; it is laid out again if they do.)
+    b.page.ask.paint = true;
+    if crate::stopped::runs(&b.page) && !b.page.live.asleep {
+        // Heard at the next turn: the one after the one under way, if there is one.
+        let turn = b.page.turns.saturating_add(1);
+        b.page.edits.retain(|e: &(Control, u64)| e.0.node != n);
+        b.page.edits.push((Control { node: n, value: value.clone(), checked: 0 }, turn));
+        tell(b, jsdom::EDIT, n, value);
     } else {
         remember(&mut b.page.typed, n, value, 0);
-    }
-    if fixed {
-        repaint(b);
-    } else {
-        arrange(b);
+        crate::turn::drive(b);
     }
 }
 
@@ -422,16 +415,8 @@ pub fn remember(typed: &mut Vec<Control>, n: usize, value: Vec<u8>, checked: u8)
 #[partial]
 #[unconfined]
 pub fn enter(b: &mut Browser, n: usize) {
-    let runs = crate::stopped::runs(&b.page);
-    let live = match &mut b.page.source {
-        Source::Live(d) if runs => {
-            jsdom::push_event(&mut d.session.page, jsdom::ENTER, n, Vec::new());
-            true
-        }
-        _ => false,
-    };
-    if live {
-        run_scripts(b);
+    if crate::stopped::runs(&b.page) {
+        tell(b, jsdom::ENTER, n, Vec::new());
     }
 }
 
@@ -450,7 +435,10 @@ pub fn blur(b: &mut Browser) {
 #[unconfined]
 pub fn next_control(b: &mut Browser) {
     let from = b.page.focus;
-    let total = dom_of(&b.page).len();
+    let total = match &b.page.arranged {
+        Some(a) => a.total,
+        None => 0,
+    };
     let mut n = if from == usize::MAX { 0 } else { from.saturating_add(1) };
     while n < total {
         if widget_of(b, n).is_some() {
@@ -558,6 +546,9 @@ fn insert(b: &mut Browser, s: Vec<u8>) {
 pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
     let pressed = buttons & !b.buttons;
     b.buttons = buttons;
+    if pressed & 7 != 0 {
+        b.hops = 0;
+    }
     // `:hover` and `:active` (`acts`), before what the pointer does.
     crate::acts::track(b, buttons, pressed, x, y);
     if crate::tools::pointer(b, pressed, x, y) {
@@ -584,9 +575,7 @@ pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
     }
     // A middle click on a link opens it in a tab behind.
     if pressed & 2 != 0 && y >= crate::tabs::top(b) {
-        if let Some(g) = link_under(b, x, y) {
-            crate::tabs::open_behind(b, g);
-        }
+        open_link_behind(b, x, y);
         return;
     }
     if pressed & 1 == 0 {
@@ -632,8 +621,7 @@ pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
     }
     // A Ctrl+click on a link opens it in a tab behind.
     if b.modifiers & (CONTROL | META) != 0 {
-        if let Some(g) = link_under(b, x, y) {
-            crate::tabs::open_behind(b, g);
+        if open_link_behind(b, x, y) {
             return;
         }
     }
@@ -654,9 +642,8 @@ pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
     // A click in a frame is its document's: a link there goes where its target says.
     if let Some((node, fx, fy)) = crate::framelink::frame_at(b, x, y) {
         blur(b);
-        if let Some(w) = crate::framelink::link_in_frame(b, node, fx, fy) {
-            crate::framelink::follow(b, w);
-        }
+        b.page.ask.point = Some(Point { node, x: fx, y: fy, behind: false });
+        crate::turn::drive(b);
         return;
     }
     let target = match &b.page.arranged {
@@ -665,7 +652,7 @@ pub fn pointer(b: &mut Browser, buttons: u8, x: i64, y: i64) {
             let z = a.zoom;
             let n = hit(&d, &a.layout, boxes::zoom::unscale(px.saturating_mul(64), z), boxes::zoom::unscale(py.saturating_mul(64), z));
             match n {
-                Some(n) => Some(page_node(a, dom_of(&b.page).len(), n)),
+                Some(n) => Some(page_node(a, a.total, n)),
                 None => None,
             }
         }
@@ -766,16 +753,8 @@ pub fn activate(b: &mut Browser, n: usize) {
 #[partial]
 #[unconfined]
 pub fn click(b: &mut Browser, n: usize) {
-    let runs = crate::stopped::runs(&b.page);
-    let live = match &mut b.page.source {
-        Source::Live(d) if runs => {
-            jsdom::push_event(&mut d.session.page, jsdom::CLICK, n, Vec::new());
-            true
-        }
-        _ => false,
-    };
-    if live {
-        run_scripts(b);
+    if crate::stopped::runs(&b.page) {
+        tell(b, jsdom::CLICK, n, Vec::new());
         return;
     }
     if let Some(u) = link_of(b, n) {
@@ -791,7 +770,10 @@ pub fn click(b: &mut Browser, n: usize) {
 #[partial]
 #[unconfined]
 pub fn link_of(b: &Browser, n: usize) -> Option<Url> {
-    let dom = dom_of(&b.page);
+    let Some(a) = &b.page.arranged else {
+        return None
+    };
+    let dom: &html::Dom = &a.dom;
     let mut m = n;
     let mut href: Option<Vec<u8>> = None;
     let mut budget: usize = 4096;
@@ -844,7 +826,7 @@ pub fn shape_at(b: &Browser, x: i64, y: i64) -> u8 {
         visual::CURSOR_ARROW => return ARROW,
         _ => {}
     }
-    let n = page_node(a, dom_of(&b.page).len(), n);
+    let n = page_node(a, a.total, n);
     if link_of(b, n).is_some() {
         return HAND;
     }
@@ -859,22 +841,35 @@ pub const ARROW: u8 = 0;
 pub const HAND: u8 = 1;
 pub const TEXT_SHAPE: u8 = 2;
 
-/// The link under window point `(x, y)`, as a load to start.
+/// Opens the link under window point `(x, y)` in a tab behind this one; whether there may be one
+/// there. (In a frame, the page's next turn finds it.)
 #[partial]
 #[unconfined]
-pub fn link_under(b: &Browser, x: i64, y: i64) -> Option<Going> {
+pub fn open_link_behind(b: &mut Browser, x: i64, y: i64) -> bool {
     if let Some((node, fx, fy)) = crate::framelink::frame_at(b, x, y) {
-        return match crate::framelink::link_in_frame(b, node, fx, fy) {
-            Some(w) => Some(w.going),
-            None => None,
-        };
+        b.page.ask.point = Some(Point { node, x: fx, y: fy, behind: true });
+        crate::turn::drive(b);
+        return true;
     }
+    match link_under(b, x, y) {
+        Some(g) => {
+            crate::tabs::open_behind(b, g);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The page's link under window point `(x, y)`, as a load to start.
+#[partial]
+#[unconfined]
+fn link_under(b: &Browser, x: i64, y: i64) -> Option<Going> {
     let py = y.saturating_sub(crate::tabs::top(b)).saturating_add(b.page.scroll);
     let a = b.page.arranged.as_ref()?;
     let d = boxes_of(b, a);
     let z = a.zoom;
     let n = hit(&d, &a.layout, boxes::zoom::unscale(x.saturating_mul(64), z), boxes::zoom::unscale(py.saturating_mul(64), z))?;
-    let n = page_node(a, dom_of(&b.page).len(), n);
+    let n = page_node(a, a.total, n);
     let url = link_of(b, n)?;
     let origin = net::by_page(b.page.url.as_ref()?, true);
     Some(Going { url, form: None, origin, push: true, view: false })

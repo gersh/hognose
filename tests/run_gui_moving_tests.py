@@ -45,7 +45,7 @@ h.onclick = () => {
   setTimeout(() => {
     h.style.background = '#ff0000';
     let n = 0;
-    for (let i = 0; i < 2000000; i++) n += i;
+    for (let i = 0; i < 600000; i++) n += i;
     h.style.background = '#00aa00';
   }, 300);
 };

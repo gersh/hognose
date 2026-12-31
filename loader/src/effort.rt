@@ -1,0 +1,92 @@
+//! The processor time a thread has taken, which says how long a page has worked however busy the
+//! machine is: Linux's count (`/proc`, in nanoseconds), or where that can't be read, the time that
+//! has gone by.
+
+use std::time::Instant;
+
+#[partial]
+#[unconfined]
+fn read(path: &[u8]) -> Option<Vec<u8>> {
+    std::fs::read(std::path::RefPath::new(std::ffi::RefOsStr::from_bytes(path))).ok()
+}
+
+/// The number `s` starts with.
+#[total]
+fn number(s: &[u8]) -> Option<u64> {
+    let mut n: Option<u64> = None;
+    for &c in s {
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        n = Some(n.unwrap_or(0).saturating_mul(10).saturating_add((c - b'0') as u64));
+    }
+    n
+}
+
+/// This thread's number, for `of`.
+#[partial]
+#[unconfined]
+pub fn thread() -> Option<u64> {
+    number(read(b"/proc/thread-self/stat")?.as_slice())
+}
+
+/// The milliseconds of processor time thread `id` of this process has taken; none once it ended.
+#[partial]
+#[unconfined]
+pub fn of(id: u64) -> Option<u64> {
+    let mut p = b"/proc/self/task/".to_vec();
+    crate::push_number(&mut p, id as usize);
+    p.extend_from_slice(b"/schedstat");
+    Some(number(read(p.as_slice())?.as_slice())? / 1_000_000)
+}
+
+/// The microseconds of processor time this process has taken, its threads that ended too (in
+/// steps of 10 ms: fields 14 and 15 of proc(5)'s `stat`, whose field 2 may hold spaces).
+#[partial]
+#[unconfined]
+pub fn process() -> Option<u64> {
+    let s = read(b"/proc/self/stat")?;
+    let after = s.iter().rposition(|&c| c == b')')?;
+    let mut taken: u64 = 0;
+    for (k, w) in s.get(after..)?.split(|&c| c == b' ').enumerate() {
+        if k == 12 || k == 13 {
+            taken = taken.saturating_add(number(w)?);
+        }
+    }
+    Some(taken.saturating_mul(10_000))
+}
+
+/// A stretch of work by this thread, from `begin`.
+#[derive(Clone, Copy, Drop)]
+pub struct Effort {
+    taken: Option<u64>,
+    began: Option<Instant>,
+}
+
+#[partial]
+#[unconfined]
+fn own() -> Option<u64> {
+    number(read(b"/proc/thread-self/schedstat")?.as_slice())
+}
+
+#[partial]
+#[unconfined]
+pub fn begin() -> Effort {
+    Effort { taken: own(), began: Instant::try_now().ok() }
+}
+
+/// Microseconds of processor time since `e`, which this thread began.
+#[partial]
+#[unconfined]
+pub fn micros(e: &Effort) -> u64 {
+    if let (Some(a), Some(b)) = (e.taken, own()) {
+        return b.saturating_sub(a) / 1000;
+    }
+    match (e.began, Instant::try_now()) {
+        (Some(a), Ok(now)) => {
+            let d = now.duration_since(a);
+            d.as_secs().saturating_mul(1_000_000).saturating_add((d.subsec_nanos() / 1000) as u64)
+        }
+        _ => 0,
+    }
+}

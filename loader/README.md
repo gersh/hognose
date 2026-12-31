@@ -20,14 +20,18 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
   sheets the page has not fetched yet (`sheets_with`). Both browsers call it before they lay a
   live page out again; `run_live_tests`' `style.html` fails without it.
 - `settle`, `serve` and `pump` run a live page's scripts for the fuel they are given in all, and
-  stop scripts that take `Doc::most` without once waiting (`jsdom::halt`): `SCRIPT_FUEL` while
-  the page loads, `RUNAWAY_FUEL` after. `Fetcher::cancel` ends the scripts of a load nobody wants
-  any more, at the next step of `WINDOW_FUEL`.
+  stop scripts that never wait (`jsdom::halt`) by the processor time they take (`effort.rt`, so a
+  busy machine stops nobody): `STILL_MICROS` (8 s) without a change to the page, `BUSY_MICROS`
+  (30 s) in all. `Fetcher::cancel` ends the scripts of a load nobody wants any more, at the next
+  step of `WINDOW_FUEL`.
+- `shared.rt`: what the browser's fetchers have in common (cookies, storage, cache, connections),
+  behind one lock that is held for a moment and never during a fetch, so that pages load and
+  fetch side by side. `another` makes a fetcher for a load.
 - `Fetcher` holds the cookie jar and the file it is kept in (`save_cookies`).
 - The page itself asks for its parts (`policy::page_of`): the policy, the cookies sent
   (`SameSite`) and CORS go by its URL, never by the base URL that `<base href>` or an
   importing sheet sets. Of a frame's requests, `SameSite` goes by the documents around it too, up
-  to the window's. One fetcher serves every tab and frame, so a page keeps its URL and
+  to the window's. One fetcher serves a page and its frames, so each keeps its URL and
   policies (`policy::Kept`) and gives them back to the fetcher before parts load for it.
   `run_cookie_live_tests` checks both.
 

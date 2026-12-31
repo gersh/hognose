@@ -67,9 +67,9 @@ the page the last one left.
   in a tab behind this one, which loads when you first show it. With two tabs or more, a strip
   under the bar shows them with their titles: click one to show it, its × to close it, `+` for
   a new one. Each tab has its own history, find, selection and zoom. A tab behind is paused (its
-  scripts' timers wait), but its load goes on, and shows when the tab does. There is one
-  fetcher, so one load at a time: meanwhile a page asked for in another tab waits its turn, and
-  so do the scripts of the page shown. Closing a tab, or Escape, ends its load, scripts and all.
+  scripts' timers wait), but its load goes on, and shows when the tab does. Tabs load side by
+  side: each load has a fetcher of its own, over the same cookies, storage and cache
+  (`loader::shared`). Closing a tab, or Escape, ends its load, scripts and all.
 - **Find in page:** Ctrl+F (or Cmd+F) opens a field at the right of the bar. Type, and every
   match in the page's text is lit yellow and the current one orange, with "2 of 5" beside the
   query; Enter (or Ctrl+G) goes to the next, Shift+Enter (or Ctrl+Shift+G) to the one before,
@@ -92,13 +92,21 @@ the page the last one left.
   them, so `preventDefault()` works. Their timers keep running while nobody types: the server
   waits on the socket only until the next timer is due, and an update the viewer asked for is
   sent when the scripts change the page. `fetch` and `XMLHttpRequest` go to the page's origin.
-- **Scripts that run on:** the window gives its page's scripts a quarter of a second at a time
-  (`loader::WINDOW_FUEL`, counted in engine instructions) and answers the user in between; what
-  they are in the middle of isn't drawn until they wait. Scripts that never wait are stopped,
-  after a minute or two while the page loads (`SCRIPT_FUEL`) and about a quarter of that later
-  (`RUNAWAY_FUEL`): a notice along the lower edge says so, the engine's memory is freed, and the
-  page stays, its links and fields working as on a page without scripts (`stopped.rt`). Timers
-  that keep firing are not stopped.
+- **Pages that run on** are stopped, and a notice along the lower edge says what was
+  (`stopped.rt`):
+  - scripts that never wait (a loop, promises that queue themselves, a regular expression, a
+    worker): after 8 s of processor time that changes nothing on the page, or 30 s in all. The
+    engine's memory is freed, and the page stays, its links and fields working as on a page
+    without scripts;
+  - a layout, with its painting, that takes 8 s of processor time (`watch.rt`): the page stays as
+    it was last laid out, and is not laid out again until the window changes size;
+  - a page that sends the browser on, to itself or to others, 20 times in a row, each within 10 s
+    of the last and without the user doing anything.
+- **What a page does by itself once it has loaded** (timers, animation frames, workers, the
+  layouts and pictures they make, and loads it goes to) takes a share of the processor, about a
+  fifth of a core (`share.rt`): endless timers and animations are not stopped, they are shown
+  less often. What the user does is answered at once, at full speed, and so is what the page's
+  scripts do about it after, for the next 3 s of processor time.
 - Without scripts (`--no-js`, or no engine), links are followed and fields can be typed in, but
   forms are not sent: that is the scripts' job here.
 - **View source:** Ctrl+U, or an address that starts `view-source:`, fetches the page again and
@@ -136,16 +144,25 @@ Each step lays the page out as `boxdump` does: the `css` cascade, `visual`'s box
 the bar; the bar is drawn over the top 36 rows. Images come from the loader's cache, and the
 controls' values from the page's scripts (or what was typed, without them).
 
+**The window always answers.** What takes a page long, its scripts and its layout, is done in a
+thread of its own, a *turn* at a time (`turn.rt`, `work.rt`): the window hands the page's `Work`
+over (its document or engine, fetcher, images, fonts) with all that was asked of it since the last
+turn, and takes it back with the page as laid out. It waits up to 120 ms for that, so that most of
+what the user does shows at once; after that it goes on, and draws, scrolls and switches tabs over
+the page as last laid out. Pictures are drawn in a thread too (`picture.rt`); a scroll that comes
+before its picture shows the last one moved. Fetches after the load, a script's or a frame's, are in
+the turns. A page without scripts and event handlers starts no engine (`load.rt`), until a click
+or a key might matter to one.
+
 Pages load through `loader`, the crate `browse` uses too: it fetches, parses, runs the scripts
 until they wait, answers their requests, and fetches the style sheets and images.
 
-**Pages load in the background.** A navigation hands the fetcher (its connections, cache and
-cookies) to a new thread, which opens the page and puts it, with the fetcher, into a slot the
-window's loop looks at every 20 ms. Meanwhile the page shown stays and answers scrolling and the
+**Pages load in the background.** A navigation starts a thread with a fetcher of its own, which
+opens the page and puts it, with the fetcher, into a slot the window's loop looks at every
+20 ms. Meanwhile the page shown stays and answers scrolling and the
 keyboard, a blue strip runs along the bar's lower edge, and the reload button is a cross: it, or
 Escape, stops the load (what comes back is dropped). Going somewhere else while a page loads
-drops it too, and goes there once the thread has given the fetcher back. The page shown keeps
-its scripts paused until then.
+drops it too.
 
 What goes to the viewer is what changed. The server keeps the frame it last sent and compares the
 new one with it, row by row, and sends the bands of rows that differ, each as wide as its
@@ -164,10 +181,12 @@ hand-written pages, see `boxes`).
 - The RFB protocol (`vnc`), layout and painting (`boxes`, `raster`), the bar, keys, text editing
   and frame differences (`shell`) are `#![total]`.
 
-Four planted bugs check the new code: a scroll farther than the view that moves a negative
+Planted bugs check the code: a scroll farther than the view that moves a negative
 number of rows, taking a character off a field's text that never stops (both `shell`), a
 textarea's lines split one byte past its value (`boxes`), and trimming the typed address past
-its end (`gui`). All refused. The developer tools' own four are in `devtools`.
+its end (`gui`). Two more are in the share of the processor a page gets: its purse never holds
+more than its brim (`share::filled`), and a page with something in its purse isn't made to wait
+(`share::debt`). All refused. The developer tools' own four are in `devtools`.
 
 Not proved: that what is shown is what a browser would show, that the window answers in time,
 and that a page keeps within some amount of memory. The tests check those.

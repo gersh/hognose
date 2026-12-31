@@ -31,26 +31,26 @@ mod framelink;
 mod marks;
 mod moving;
 mod select;
+mod share;
 mod stopped;
 mod tabs;
 mod input;
+mod load;
 mod page;
+mod picture;
 mod tools;
+mod turn;
+mod watch;
+mod work;
 mod xwin;
 
-use boxes::control::{Control, Widget, hit, options, text_content, widget};
-use boxes::paint::{Bitmap, Item, display_list, paint};
 use boxes::text::Advances;
-use boxes::{Doc as Boxes, Layout, Picture, layout};
-use font::{Cache, Font};
-use html::Dom;
-use loader::{Doc, Fetcher, Form, Next, Pictures};
-use raster::Canvas;
-use shell::{BAR, Bar, Key, Part, key_of};
+use font::Font;
+use shell::Bar;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use vnc::proto::{Event, Server};
-use web::url::{Url, serialize};
+use web::url::Url;
 use input::*;
 use page::*;
 
@@ -188,11 +188,13 @@ fn main() -> u8 {
         None => Vec::new(),
     };
     let mut f = loader::new_fetcher(jar, cookie_file);
-    f.snapshot = snapshot;
-    f.fonts = Some(fonts.clone());
+    loader::load_storage(&mut f, storage_file);
+    loader::load_cache(&mut f, cache_file);
+    let common = loader::shared::share(&mut f);
     let mut b = Browser {
         trace: env(b"HOGNOSE_TRACE_LAYOUT").is_some(),
-        f,
+        common,
+        snapshot: std::sync::Arc::new(snapshot),
         engine: match engine {
             Some(e) => Some(std::sync::Arc::new(e)),
             None => None,
@@ -201,6 +203,14 @@ fn main() -> u8 {
         caches: Vec::new(),
         font_set: 0,
         adv: Advances::new(),
+        painter: picture::painter(),
+        dirty: true,
+        patience: 0,
+        watch: watch::start(),
+        hops: 0,
+        spent: 0,
+        paid: 0,
+        acted: None,
         width,
         height,
         history: Vec::new(),
@@ -228,19 +238,15 @@ fn main() -> u8 {
         current: 0,
         loading: None,
         queued: None,
-        lent: false,
-        behind: false,
-        orphan: None,
     };
-    loader::load_storage(&mut b.f, storage_file);
-    loader::load_cache(&mut b.f, cache_file);
+    turn::arrange(&mut b);
     if let Some(u) = start_url(target.as_slice()) {
         go(&mut b, u, None, &net::by_user(), true);
         page::wait(&mut b);
     }
     if let Some(d) = display {
         let status = xwin::run(&mut b, d.as_slice());
-        keep_cookies(&b.f);
+        keep_cookies(&b);
         return status;
     }
     let Ok(text) = core::str::from_utf8(listen.as_slice()) else {
@@ -259,7 +265,7 @@ fn main() -> u8 {
             continue
         };
         serve_client(&mut b, stream, password.as_slice());
-        keep_cookies(&b.f);
+        keep_cookies(&b);
     }
 }
 
@@ -291,8 +297,8 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
 
 #[partial]
 #[unconfined]
-fn keep_cookies(f: &Fetcher) {
-    if !loader::save_cookies(f) {
+fn keep_cookies(b: &Browser) {
+    if !loader::shared::save(&b.common) {
         complain(b"gui: can't write the cookie, storage or cache file");
     }
 }
@@ -402,7 +408,11 @@ fn resize(b: &mut Browser, w: usize, h: usize) {
     }
     b.width = w;
     b.height = h;
-    page::arrange(b);
+    if b.page.trouble == stopped::LAYOUT {
+        // It may go better at this size.
+        b.page.trouble = stopped::NONE;
+    }
+    turn::arrange(b);
     page::clamp(b);
     find::refresh(b);
     b.selection = None;
@@ -459,7 +469,7 @@ fn serve_client(b: &mut Browser, mut stream: TcpStream, password: &[u8]) {
     let mut screen = Screen { sent: Vec::new(), wanted: false, full: false, resized: false, scroll: 0, page: Vec::new() };
     let mut buffer: Vec<u8> = vec![0u8; 65536];
     loop {
-        let wait = timer_wait(b);
+        let wait = turn::wait(b);
         let timeout = match wait {
             Some(ms) => Some(std::time::Duration::from_millis(ms.max(1).min(3_600_000))),
             None => None,
@@ -486,7 +496,15 @@ fn serve_client(b: &mut Browser, mut stream: TcpStream, password: &[u8]) {
         if server.closed() {
             return;
         }
+        b.patience = turn::PATIENCE;
         for e in events {
+            match &e {
+                Event::Ready | Event::Update { .. } => {}
+                _ => {
+                    b.dirty = true;
+                    b.acted = std::time::Instant::try_now().ok();
+                }
+            }
             match e {
                 Event::Ready => {}
                 Event::Update { incremental, x: _, y: _, w: _, h: _ } => {
@@ -515,9 +533,16 @@ fn serve_client(b: &mut Browser, mut stream: TcpStream, password: &[u8]) {
         }
         if page::poll(b) {
             screen.full = true;
+            b.dirty = true;
         }
-        tick(b);
-        if screen.wanted && server.ready() {
+        turn::tick(b);
+        picture::collect(b);
+        if b.loading.is_some() {
+            // The strip that runs while a page loads.
+            b.dirty = true;
+        }
+        if screen.wanted && server.ready() && (b.dirty || screen.full) {
+            b.dirty = false;
             let mut update: Vec<u8> = Vec::new();
             if frame(b, &mut screen, &mut server, &mut update) && stream.write_all(update.as_slice()).is_err() {
                 return;
@@ -539,129 +564,12 @@ fn random(n: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// How long until the page's scripts next have something to do, or its transitions are to be
-/// drawn again, in milliseconds: none if they wait for nothing but the user.
-#[partial]
-#[unconfined]
-fn timer_wait(b: &Browser) -> Option<u64> {
-    match (script_wait(b), moving_wait(b)) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
-    }
-}
-
-/// How long until the page's transitions are to be drawn again. While its scripts are in the
-/// middle of something they stand still: the page is as the scripts have it half done.
-#[partial]
-#[unconfined]
-fn moving_wait(b: &Browser) -> Option<u64> {
-    if let Source::Live(d) = &b.page.source {
-        if d.session.how == jsdom::BUSY {
-            return None;
-        }
-    }
-    moving::wait(b)
-}
-
-/// How long until the page's scripts next have something to do.
-#[partial]
-#[unconfined]
-fn script_wait(b: &Browser) -> Option<u64> {
-    if page::is_loading(b) || b.lent {
-        // Look for the page every 20 ms; the page shown waits, its scripts too.
-        return Some(20);
-    }
-    let Source::Live(d) = &b.page.source else {
-        return None
-    };
-    if d.session.how == jsdom::BUSY || (d.session.how == jsdom::WAITING && jsdom::queued(&d.session.page)) {
-        // In the middle of something, or with events that came while another page loaded.
-        return Some(0);
-    }
-    if d.session.how == jsdom::WAITING && d.session.due != jsdom::NO_DUE {
-        let now = loader::elapsed(d);
-        return Some(if d.session.due > now { d.session.due - now } else { 0 });
-    }
-    None
-}
-
-/// Runs the scripts' timers that are due, and follows where they go; then lays the page out
-/// again if its transitions are to be drawn further on.
-#[partial]
-#[unconfined]
-fn tick(b: &mut Browser) {
-    if let Some(0) = script_wait(b) {
-        step_scripts(b);
-    }
-    if let Some(0) = moving_wait(b) {
-        arrange(b);
-        clamp(b);
-    }
-}
-
-/// Lets the scripts hear of what was queued for them. Scripts in the middle of something hear of
-/// it when they are done with that, which `tick` sees to, a step at a time between the user's
-/// events.
-#[partial]
-#[unconfined]
-fn run_scripts(b: &mut Browser) {
-    if let Source::Live(d) = &b.page.source {
-        if d.session.how == jsdom::BUSY {
-            return;
-        }
-    }
-    step_scripts(b);
-}
-
-/// Lets the live page's scripts run what is queued and due, for `WINDOW_FUEL`, then lays it out
-/// again if they changed it (once they wait: what they are in the middle of isn't shown), or goes
-/// where they asked.
-#[partial]
-#[unconfined]
-fn step_scripts(b: &mut Browser) {
-    if page::early_shown(b) || (b.lent && b.loading.is_none()) {
-        // The loading thread has the fetcher: what the page queued runs once the load is done.
-        return;
-    }
-    let mut next = Next::Stay;
-    let mut changed = false;
-    let mut moved = false;
-    if let Source::Live(d) = &mut b.page.source {
-        loader::pump(d, &mut b.f, loader::WINDOW_FUEL);
-        next = loader::navigation(d);
-        if d.session.how != jsdom::BUSY {
-            changed = d.session.page.changed || jsdom::ended(&d.session);
-            moved = d.session.page.moved || jsdom::ended(&d.session);
-            d.session.page.changed = false;
-            d.session.page.moved = false;
-        }
-    }
-    match next {
-        Next::Go(url, form) => {
-            let origin = match &b.page.url {
-                Some(u) => net::by_page(u, true),
-                None => net::by_user(),
-            };
-            go(b, url, form, &origin, true);
-        }
-        Next::Stay => {
-            if changed && !moved && page::fixed_controls(b) {
-                // Only values and checks of controls whose size doesn't depend on them.
-                page::repaint(b);
-            } else if changed {
-                arrange(b);
-                clamp(b);
-            }
-        }
-    }
-}
-
 /// Sends the client what changed since its last frame, if anything did (all of it, if it asked
 /// for all). Says whether it wrote an update into `out`.
 #[partial]
 #[unconfined]
 fn frame(b: &mut Browser, screen: &mut Screen, server: &mut Server, out: &mut Vec<u8>) -> bool {
-    let pixels = draw(b);
+    let pixels = picture::draw(b);
     let w = b.width;
     let h = b.height;
     if pixels.len() != w.saturating_mul(h) || pixels.len() == 0 {

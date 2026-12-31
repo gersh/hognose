@@ -105,8 +105,9 @@ fn channels(p: u32) -> [u32; 3] {
 /// The document `page` (a frame's `srcdoc`, or what its `src` gave) laid out at `w` × `h` CSS
 /// pixels (each kept within 1 to `MAX_SIDE`) in the browser's `fonts`; none if it has no root.
 /// Its style sheets, images, background images and web fonts are those of `parts` (what the
-/// loader fetched for its `src`); without it, only its `<style>` elements.
-pub fn arrange(page: &[u8], parts: Option<&Page>, fonts: &[Font], w: i64, h: i64) -> Option<Laid> {
+/// loader fetched for its `src`); without it, only its `<style>` elements. `stop` ends it early
+/// (`css::stop`).
+pub fn arrange(page: &[u8], parts: Option<&Page>, fonts: &[Font], w: i64, h: i64, stop: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Option<Laid> {
     let (sheets, pictures, bitmaps, backgrounds): (Option<&[Vec<u8>]>, &[Picture], &[Bitmap], &[(Vec<u8>, Picture, Bitmap)]) = match parts {
         Some(p) => (Some(p.sheets.as_slice()), p.pictures.as_slice(), p.bitmaps.as_slice(), p.backgrounds.as_slice()),
         None => (None, &[], &[], &[]),
@@ -149,6 +150,7 @@ pub fn arrange(page: &[u8], parts: Option<&Page>, fonts: &[Font], w: i64, h: i64
         width: w,
         height: h,
         clock: None,
+        stop,
     });
     let (styles, mut visuals, grids) = (styled.styles, styled.visuals, styled.grids);
     // The background images, under the numbers their URLs have here.
@@ -176,6 +178,7 @@ pub fn arrange(page: &[u8], parts: Option<&Page>, fonts: &[Font], w: i64, h: i64
             focus: usize::MAX,
             width: w,
             height: h,
+            stop,
         };
         layout(&d, root)
     };
@@ -197,6 +200,7 @@ pub fn doc_of<'a>(l: &'a Laid, fonts: &'a [Font]) -> Doc<'a> {
         focus: usize::MAX,
         width: l.w,
         height: l.h,
+        stop: None,
     }
 }
 
@@ -210,14 +214,14 @@ pub fn doc_of<'a>(l: &'a Laid, fonts: &'a [Font]) -> Doc<'a> {
 /// `<style>` elements. It is `depth` levels from the bottom (`MAX_DEPTH` for a frame of the
 /// page): above 1, its own frames are drawn into it first (`frames`, from `pages` by their
 /// paths, at their tops), each taking one of the `left` that may still be drawn.
-pub fn draw(page: &[u8], parts: Option<&Page>, pages: &[Page], fonts: &[Font], within: &[usize], node: usize, w: i64, h: i64, scroll: i64, depth: usize, left: &mut usize) -> Option<(Bitmap, i64)> {
-    let mut laid = arrange(page, parts, fonts, w, h)?;
+pub fn draw(page: &[u8], parts: Option<&Page>, pages: &[Page], fonts: &[Font], within: &[usize], node: usize, w: i64, h: i64, scroll: i64, depth: usize, left: &mut usize, stop: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Option<(Bitmap, i64)> {
+    let mut laid = arrange(page, parts, fonts, w, h, stop)?;
     // Its frames' pictures go with its images, as the page's frames' go with the page's.
     if depth > 1 {
         let mut path = within.to_vec();
         path.push(node);
         let shown = {
-            let d = doc_of(&laid, fonts);
+            let d = Doc { stop, ..doc_of(&laid, fonts) };
             frames(&d, &laid.layout, pages, &[], path.as_slice(), depth - 1, left).0
         };
         laid.bitmaps.extend(shown);
@@ -395,7 +399,7 @@ pub fn frames(d: &Doc, l: &Layout, pages: &[Page], scrolls: &[(usize, i64)], wit
         return (out, sizes);
     }
     for b in l.boxes.as_slice() {
-        if *left == 0 {
+        if *left == 0 || crate::stopped(d) {
             break;
         }
         if b.kind != Kind::Image || !d.dom.is_html(b.node, Tag::Iframe) || out.iter().any(|m| m.node == b.node) {
@@ -411,7 +415,7 @@ pub fn frames(d: &Doc, l: &Layout, pages: &[Page], scrolls: &[(usize, i64)], wit
         // Its own turn first, then its frames take theirs from what is left.
         *left = left.saturating_sub(1);
         let inner = *left;
-        match draw(page, parts, pages, d.fonts, within, b.node, w, h, scroll_of(scrolls, b.node), depth, left) {
+        match draw(page, parts, pages, d.fonts, within, b.node, w, h, scroll_of(scrolls, b.node), depth, left, d.stop) {
             Some((m, tall)) => {
                 out.push(m);
                 // The view as `arrange` keeps it (h > 0 here).

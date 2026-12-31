@@ -124,16 +124,16 @@
     });
     const timer = (repeat) => function (f, ms, ...args) {
       if (s.closing || s.terminated) return 0;
-      const i = setTimer(() => {
+      const i = pageTimer(() => {
         if (!repeat) s.timers.delete(i);
         if (s.closing || s.terminated) return;
         if (typeof f === 'function') runIn(w, () => f.apply(R, args));
         else runIn(w, () => { const r = __evalIn(R, String(f), url); if (r !== undefined) throw r; });
-      }, ms, [], repeat, true);
+      }, ms, [], repeat);
       s.timers.add(i);
       return i;
     };
-    const clear = (i) => { if (s.timers.delete(i)) timers.delete(i); };
+    const clear = (i) => { if (s.timers.delete(+i)) clearTimer(i); };
     def('setTimeout', timer(false));
     def('setInterval', timer(true));
     def('clearTimeout', clear);
@@ -151,7 +151,7 @@
   }
   const workerGlobals = new WeakSet();
   isGlobalScope = (v) => v === global || workerGlobals.has(v);
-  function clearTimers(s) { for (const i of s.timers) timers.delete(i); s.timers.clear(); }
+  function clearTimers(s) { for (const i of s.timers) clearTimer(i); s.timers.clear(); }
   // A script's text from a blob: or data: URL, or null.
   function scriptNow(u) {
     if (/^blob:/i.test(u)) { const b = blobOf(u); return b ? utf8Decode(state(b).bytes) : null; }
