@@ -25,7 +25,7 @@
     for (let x = b; x >= 0; x = shadowParent(x)) if (x === a) return true;
     return false;
   }
-  const inShadowTree = (n) => n >= 0 && hostOf.has(rootOf(n));
+  const inShadowTree = (n) => n >= 0 && hostOf.size > 0 && hostOf.has(rootOf(n));
   const shadowState = (r) => state(wrap(r)).shadow;
 
   function attachShadowTo(el, init) {
@@ -67,8 +67,8 @@
   // Declarative shadow roots (HTML §13.2.6.4.1, done after the parse here): each
   // <template shadowrootmode> under n whose parent can have a shadow root becomes its shadow root.
   function declarativeShadow(n) {
-    for (const t of descendantsAll(n)) {
-      if (typeOf(t) !== 1 || dom(NS, t) !== 0 || localName(t) !== 'template') continue;
+    for (const t of descendants(n, 'template[shadowrootmode]')) {
+      if (dom(NS, t) !== 0 || localName(t) !== 'template') continue;
       const mode = (doms(GET_ATTR, t, 0, 0, 'shadowrootmode') || '').toLowerCase();
       const h = parentOf(t);
       if ((mode !== 'open' && mode !== 'closed') || h < 0 || typeOf(h) !== 1 || dom(NS, h) !== 0 || shadowOf.has(h)) continue;
@@ -424,6 +424,12 @@
   function eventPath(target, event) {
     const es = state(event), related = es.related || null;
     const path = [];
+    if (hostOf.size === 0) {
+      // With no shadow trees it is the target and what is around it.
+      path.push({ item: target, target, related, closedRoot: false, closedSlot: false });
+      for (let p = eventParent(target, event); p; p = eventParent(p, event)) path.push({ item: p, target: null, related, closedRoot: false, closedSlot: false });
+      return path;
+    }
     let rel = retarget(related, target);
     if (target === rel && target !== related) return path;
     const closedRoot = (t) => t instanceof Node && hostOf.has(id(t)) && shadowState(id(t)).mode === 'closed';

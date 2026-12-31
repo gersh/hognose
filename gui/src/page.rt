@@ -281,7 +281,14 @@ pub struct Loading {
     /// Tells the loading thread to run the page's scripts no further.
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
     pub started: Option<std::time::Instant>,
+    /// Since when the page as its scripts leave it waits to take the place of the page as parsed.
+    pub waits: Option<std::time::Instant>,
 }
+
+/// How long it waits, in milliseconds, for its pictures to come. (They often have already, for the
+/// scripts or an earlier page: then it is laid out once, not twice; and the layout of the page as
+/// parsed goes on meanwhile, so that there is something to see.)
+const WAITS: u64 = 400;
 
 /// A page as it starts, before it is laid out.
 pub fn page_with(source: Source, root: usize, sheets: Vec<Vec<u8>>, url: Option<Url>, own: loader::policy::Kept) -> Page {
@@ -453,7 +460,7 @@ fn start(b: &mut Browser, going: Going) {
     b.bar.editing = false;
     b.bar.selected = false;
     b.bar.loading = true;
-    b.loading = Some(Loading { going, slot, early, shown_early: false, stopped: false, cancel, started: std::time::Instant::try_now().ok() });
+    b.loading = Some(Loading { going, slot, early, shown_early: false, stopped: false, cancel, started: std::time::Instant::try_now().ok(), waits: None });
 }
 
 /// Whether a page is loading, for the user to stop.
@@ -504,9 +511,22 @@ pub fn stop(b: &mut Browser) {
 pub fn poll(b: &mut Browser) -> bool {
     // The page sent ahead of its pictures: shown now, unless the load was stopped.
     // A page sent ahead again (the scripted page after the page as parsed) takes its place.
-    let ahead = match &b.loading {
+    let mut all = false;
+    let ahead = match &mut b.loading {
         Some(l) => {
+            all = {
+                let g = l.slot.lock();
+                g.is_some()
+            };
             let mut g = l.early.lock();
+            if g.is_some() && l.shown_early && !all {
+                if l.waits.is_none() {
+                    l.waits = std::time::Instant::try_now().ok();
+                }
+                if crate::turn::elapsed(l.waits) < WAITS {
+                    return false;
+                }
+            }
             g.take().map(|p| (p, l.shown_early, l.stopped))
         }
         None => return false,
@@ -517,19 +537,23 @@ pub fn poll(b: &mut Browser) -> bool {
                 return false;
             }
             replace(b, page);
-            return true;
-        }
-        let going = match &mut b.loading {
-            Some(l) => {
-                l.shown_early = true;
-                Some(l.going.clone())
+            if !all {
+                crate::turn::drive(b);
+                return true;
             }
-            None => None,
-        };
-        if let Some(g) = going {
-            show(b, g.url, g.form, g.push, g.view, Ok(page));
-            b.bar.loading = true;
-            return true;
+        } else {
+            let going = match &mut b.loading {
+                Some(l) => {
+                    l.shown_early = true;
+                    Some(l.going.clone())
+                }
+                None => None,
+            };
+            if let Some(g) = going {
+                show(b, g.url, g.form, g.push, g.view, Ok(page));
+                b.bar.loading = true;
+                return true;
+            }
         }
     }
     let done = match &b.loading {
@@ -679,7 +703,8 @@ fn replace(b: &mut Browser, mut page: Page) {
     crate::turn::forsake(old);
     b.popup = None;
     b.selection = None;
-    arrange(b);
+    b.page.ask.lay = true;
+    b.dirty = true;
 }
 
 /// Shows a page that was loaded (or the error page for why it couldn't be).

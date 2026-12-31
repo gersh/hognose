@@ -31,7 +31,16 @@ new; the README has what is verified and how it is tested.
 - **Faster changes by scripts.** `innerHTML` with 25,000 elements took over a minute and takes under
   a second, since the browser no longer goes through the whole document for each; adding 5,000
   event listeners takes 2 s, not 90. An attribute, text or field set to what it is already lays
-  nothing out. The script engine starts only for pages that have scripts or event handlers.
+  nothing out. A node's text, `getElementById` and most selectors no longer index the whole
+  document each time they are asked for, and the others keep the index until the document
+  changes; an event goes through the elements around its target once, not once for each of them.
+  The script engine starts only for pages that have scripts or event handlers. (A top site with
+  an event handler on each of its 145 pictures loaded in 12 s for that, and does in 4.) The engine
+  no longer looks at every element as it starts, for shadow trees in the markup.
+- **One layout less in a load.** The page as its scripts leave it waits up to 0.4 s for its
+  pictures, with the page as parsed on the screen, and is laid out with them.
+- **An event handler attribute's handler runs before listeners added later,** as in Chromium: it
+  ran after those added before the first event.
 - **Scripts in markup set by `innerHTML`, `outerHTML` or `insertAdjacentHTML` don't run,** as the
   HTML standard says.
 - **Less memory for pictures.** A decoded image is held once however often the page shows it, and

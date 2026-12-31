@@ -20,6 +20,7 @@ pub mod composed;
 pub mod composite;
 pub mod edit;
 pub mod encode;
+pub mod find;
 pub mod frame_text;
 pub mod gradient;
 pub mod images;
@@ -251,6 +252,8 @@ pub struct Page {
     /// The tree to lay out, with the shadow trees in it (`composed::composed`), made again after
     /// each `settle`; none while there are no shadow roots, when `dom` is that tree.
     pub composed: Option<Dom>,
+    /// The index the last query made, while the document stays as it was (`find`).
+    found: Option<find::Index>,
 }
 
 /// The tree the embedder lays out: the document, with its shadow trees in place.
@@ -294,6 +297,7 @@ pub fn new_page(dom: Dom) -> Page {
         assigned: Vec::new(),
         shadow_css: Vec::new(),
         composed: None,
+        found: None,
     }
 }
 
@@ -477,89 +481,6 @@ fn attrs_mut(dom: &mut Dom, n: usize) -> Option<&mut Vec<Attribute>> {
         if let Data::Element(e) = &mut x.data {
             return Some(&mut e.attrs);
         }
-    }
-    None
-}
-
-/// The text of the text nodes under `n`, in tree order.
-fn text_content(dom: &Dom, n: usize) -> Vec<u8> {
-    let t = selector::tree(dom, n);
-    let mut out: Vec<u8> = Vec::new();
-    for &x in t.order.as_slice() {
-        if let Some(node) = dom.node(x) {
-            if let Data::Text(s) = &node.data {
-                out.extend_from_slice(s.as_slice());
-            }
-        }
-    }
-    out
-}
-
-/// The elements under `root` that selector list `sel` matches, in tree order (only the first
-/// unless `all`); `None` if `sel` doesn't parse.
-/// The elements under `root` that match the selector list `sel` (all of them, or the first),
-/// in tree order; `None` if `sel` doesn't parse.
-pub fn query(dom: &Dom, root: usize, sel: &[u8], all: bool) -> Option<Vec<usize>> {
-    let list = selector::parse_text(sel)?;
-    let top = edit::root_of(dom, root);
-    let mut whole = selector::tree(dom, top);
-    whole.scope = Some(root);
-    let mut hit: Vec<bool> = Vec::new();
-    let n = dom.len();
-    let mut i: usize = 0;
-    while i < n {
-        hit.push(false);
-        i += 1;
-    }
-    for s in list.as_slice() {
-        let m = selector::select(dom, &whole, s);
-        let mut k: usize = 0;
-        while k < m.len() && k < hit.len() {
-            if m[k] {
-                hit[k] = true;
-            }
-            k += 1;
-        }
-    }
-    let under = selector::tree(dom, root);
-    let mut out: Vec<usize> = Vec::new();
-    let mut first = true;
-    for &x in under.order.as_slice() {
-        if !first && x < hit.len() && hit[x] && dom.element(x).is_some() {
-            out.push(x);
-            if !all {
-                break;
-            }
-        }
-        first = false;
-    }
-    Some(out)
-}
-
-fn matches(dom: &Dom, n: usize, sel: &[u8]) -> Option<bool> {
-    let list = selector::parse_text(sel)?;
-    let mut whole = selector::tree(dom, edit::root_of(dom, n));
-    whole.scope = Some(n);
-    for s in list.as_slice() {
-        let m = selector::select(dom, &whole, s);
-        if n < m.len() && m[n] {
-            return Some(true);
-        }
-    }
-    Some(false)
-}
-
-fn by_id(dom: &Dom, root: usize, id: &[u8]) -> Option<usize> {
-    if id.len() == 0 {
-        return None;
-    }
-    let t = selector::tree(dom, root);
-    let mut first = true;
-    for &x in t.order.as_slice() {
-        if !first && dom.attribute(x, b"id") == Some(id) {
-            return Some(x);
-        }
-        first = false;
     }
     None
 }
@@ -778,6 +699,9 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         }
         p.controls.push(Control { node: n, value: s, checked: checked as u8 });
         return 0;
+    }
+    if !find::reads(op) {
+        p.found = None;
     }
     let same = match a {
         Some(n) if op == SET_DATA => same::data(&p.dom, n, s.as_slice()),
@@ -1049,7 +973,7 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         return answer(p, m.as_slice());
     }
     if op == QUERY {
-        return match query(dom, n, s.as_slice(), arg(args, 2) != 0) {
+        return match find::query(dom, n, s.as_slice(), arg(args, 2) != 0, &mut p.found) {
             Some(list) => answer_list(p, list.as_slice()),
             None => NO,
         };
@@ -1059,14 +983,14 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         return answer_list(p, list.as_slice());
     }
     if op == MATCHES {
-        return match matches(dom, n, s.as_slice()) {
+        return match find::matches(dom, n, s.as_slice(), &mut p.found) {
             Some(true) => 1,
             Some(false) => 0,
             None => NO,
         };
     }
     if op == BY_ID {
-        return match by_id(dom, n, s.as_slice()) {
+        return match find::by_id(dom, n, s.as_slice()) {
             Some(x) => number(x),
             None => NO,
         };
@@ -1081,7 +1005,7 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         };
     }
     if op == TEXT_CONTENT {
-        let t = text_content(dom, n);
+        let t = find::text_content(dom, n);
         return answer(p, t.as_slice());
     }
     if op == PARSE_FRAGMENT {
@@ -1178,6 +1102,8 @@ pub fn start(b: &[u8], w: Wasi) -> Result<Live, Ran> {
 /// If it was waiting, `answer` is what `WAIT` returns: the time in milliseconds since the page
 /// started, or `NO` to end the page.
 pub fn resume(live: &mut Live, p: &mut Page, answer: u64, fuel: u64) -> Step {
+    // The embedder had the page meanwhile.
+    p.found = None;
     if let Some(r) = live.ended {
         return Step { how: r.how, due: NO_DUE, ran: r, left: fuel };
     }
@@ -1457,9 +1383,12 @@ fn classic(t: Option<&[u8]>) -> bool {
 
 /// The page's classic scripts, in document order. (Module scripts aren't run yet.)
 pub fn scripts(dom: &Dom) -> Vec<Script> {
-    let t = selector::tree(dom, 0);
     let mut out: Vec<Script> = Vec::new();
-    for &n in t.order.as_slice() {
+    let mut walk = find::from(0);
+    for _ in 0..dom.len() {
+        let Some(n) = walk.next(dom) else {
+            break
+        };
         if !dom.is_html(n, html::Tag::Script) || !classic(dom.attribute(n, b"type")) {
             continue;
         }
@@ -1467,7 +1396,7 @@ pub fn scripts(dom: &Dom) -> Vec<Script> {
             Some(s) => Some(s.to_vec()),
             None => None,
         };
-        out.push(Script { node: n, src, text: text_content(dom, n) });
+        out.push(Script { node: n, src, text: find::text_content(dom, n) });
     }
     out
 }

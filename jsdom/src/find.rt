@@ -1,0 +1,163 @@
+//! Finding nodes: `querySelector` and `matches`, `getElementById` and `textContent`.
+//!
+//! Most selectors that scripts ask with are one compound (`#menu`, `li.done`, `[id]`): each
+//! element is looked at by itself, and the search for the first ends there. The others need the
+//! document's index (`css::selector::Tree`), which takes a pass over all of it: it is kept for the
+//! next query until the scripts change the document.
+
+use html::{Data, Dom};
+use css::selector::{self, Selector, Tree};
+use crate::edit;
+
+/// The index of the tree with root `root`.
+#[derive(Drop)]
+pub struct Index {
+    root: usize,
+    tree: Tree,
+}
+
+/// Whether operation `op` leaves every tree there is as it was. (Those that make a node do: it is
+/// in none of them yet.)
+pub fn reads(op: u64) -> bool {
+    op == crate::TYPE || op == crate::PARENT || op == crate::CHILDREN || op == crate::NAME || op == crate::NS
+        || op == crate::DATA || op == crate::ATTR_COUNT || op == crate::ATTR_NAME || op == crate::ATTR_VALUE
+        || op == crate::GET_ATTR || op == crate::CREATE_ELEMENT || op == crate::CREATE_TEXT
+        || op == crate::CREATE_COMMENT || op == crate::CREATE_FRAGMENT || op == crate::INNER_HTML
+        || op == crate::OUTER_HTML || op == crate::QUERY || op == crate::MATCHES || op == crate::BY_ID
+        || op == crate::CONTENT || op == crate::TEXT_CONTENT || op == crate::SYSTEM_ID
+        || op == crate::PARSE_URL || op == crate::NS_URI || op == crate::ACTIVE
+}
+
+/// A walk in tree order.
+#[derive(Drop)]
+pub struct Walk {
+    stack: Vec<usize>,
+}
+
+/// The walk of `root` and what is under it.
+pub fn from(root: usize) -> Walk {
+    let mut stack: Vec<usize> = Vec::new();
+    stack.push(root);
+    Walk { stack }
+}
+
+/// The walk of what is under `root`.
+pub fn below(dom: &Dom, root: usize) -> Walk {
+    let mut w = from(root);
+    w.next(dom);
+    w
+}
+
+impl Walk {
+    pub fn next(&mut self, dom: &Dom) -> Option<usize> {
+        let n = self.stack.pop()?;
+        for &c in dom.children(n).iter().rev() {
+            self.stack.push(c);
+        }
+        Some(n)
+    }
+}
+
+/// The text of the text nodes under `n`, in tree order.
+pub fn text_content(dom: &Dom, n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut walk = from(n);
+    for _ in 0..dom.len() {
+        let Some(x) = walk.next(dom) else {
+            break
+        };
+        if let Some(node) = dom.node(x) {
+            if let Data::Text(s) = &node.data {
+                out.extend_from_slice(s.as_slice());
+            }
+        }
+    }
+    out
+}
+
+/// The first element under `root` with id `id`.
+pub fn by_id(dom: &Dom, root: usize, id: &[u8]) -> Option<usize> {
+    if id.len() == 0 {
+        return None;
+    }
+    let mut walk = below(dom, root);
+    for _ in 0..dom.len() {
+        let x = walk.next(dom)?;
+        if dom.attribute(x, b"id") == Some(id) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+/// The index of the tree with root `root`: the one kept, if it is that tree's.
+fn indexed<'a>(dom: &Dom, root: usize, kept: &'a mut Option<Index>) -> &'a mut Tree {
+    let known = match kept {
+        Some(k) => k.root == root,
+        None => false,
+    };
+    if !known {
+        *kept = None;
+    }
+    &mut kept.get_or_insert_with(|| Index { root, tree: selector::tree(dom, root) }).tree
+}
+
+/// The elements under `root` that match the selector list `sel` (all of them, or the first),
+/// in tree order; `None` if `sel` doesn't parse.
+pub fn query(dom: &Dom, root: usize, sel: &[u8], all: bool, kept: &mut Option<Index>) -> Option<Vec<usize>> {
+    let list = selector::parse_text(sel)?;
+    let alone = list.iter().all(|s| selector::alone(s));
+    let mut hit: Vec<bool> = Vec::new();
+    if !alone {
+        hit = Vec::zeroed(dom.len());
+        let whole = indexed(dom, edit::root_of(dom, root), kept);
+        whole.scope = Some(root);
+        for s in list.as_slice() {
+            for &e in selector::matched(dom, whole, s).as_slice() {
+                if e < hit.len() {
+                    hit[e] = true;
+                }
+            }
+        }
+    }
+    let bare = selector::bare();
+    let mut out: Vec<usize> = Vec::new();
+    let mut walk = below(dom, root);
+    for _ in 0..dom.len() {
+        let Some(x) = walk.next(dom) else {
+            break
+        };
+        if dom.element(x).is_none() {
+            continue;
+        }
+        let found = if alone { matches_one(dom, &bare, list.as_slice(), x) } else { hit.get(x) == Some(&true) };
+        if found {
+            out.push(x);
+            if !all {
+                break;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether element `e` matches one of `list`, whose selectors are all `alone`.
+fn matches_one(dom: &Dom, bare: &Tree, list: &[Selector], e: usize) -> bool {
+    selector::is_element(dom, e) && list.iter().any(|s| selector::matches_alone(dom, bare, s, e))
+}
+
+/// Whether element `n` matches the selector list `sel`; `None` if `sel` doesn't parse.
+pub fn matches(dom: &Dom, n: usize, sel: &[u8], kept: &mut Option<Index>) -> Option<bool> {
+    let list = selector::parse_text(sel)?;
+    if list.iter().all(|s| selector::alone(s)) {
+        return Some(matches_one(dom, &selector::bare(), list.as_slice(), n));
+    }
+    let whole = indexed(dom, edit::root_of(dom, n), kept);
+    whole.scope = Some(n);
+    for s in list.as_slice() {
+        if selector::matched(dom, whole, s).contains(&n) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}

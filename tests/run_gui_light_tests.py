@@ -74,6 +74,17 @@ SITE['/toomany.html'] = STYLE + block('#ff0000') + "<div id=d></div><script>for 
 SITE['/longpage.html'] = STYLE + block('#ff0000') + '<p>Some words in a <b>paragraph</b>.</p>' * 30000
 SITE['/longlayout.html'] = STYLE + block('#ff0000') + LINK + ''.join(f'<div style="float:left;width:{k % 7 + 1}px;height:{k % 900 + 1}px"></div>' for k in range(120000))
 # Deep in boxes that clip, many boxes over the others; and many inline elements drawn apart.
+SITE['/questions.html'] = STYLE + '<div id=box style="width:200px;height:200px;background:#ff0000">' + '<div>' * 30 + '<b id=deep>text</b>' + '</div>' * 31 + '<p><i>x</i></p>' * 10000 + '''<script>
+let right = 0;
+const deep = document.getElementById('deep');
+deep.addEventListener('near', () => right++);
+for (let i = 0; i < 300; i++) {
+  if (document.getElementById('deep').textContent === 'text') right++;
+  if (deep.matches('div > b') && document.querySelector('#box') && document.baseURI) right++;
+  deep.dispatchEvent(new Event('near'));
+}
+document.getElementById('box').style.background = right === 900 ? '#00aa00' : '#ff0000';
+</script>'''
 SITE['/clipped.html'] = STYLE + block('#ff0000') + '<div style="overflow:hidden;position:relative">' * 1500 + '<div style="position:absolute">x</div>' * 20000
 SITE['/apart.html'] = STYLE + block('#ff0000') + '<p>' + "<span style='position:relative'>x </span>" * 20000
 
@@ -489,6 +500,19 @@ def case_many_lines(base):
         finally:
             gui.close()
     assert took[1] < 8 * took[0], '%.2f s of CPU, then %.2f s' % tuple(took)
+
+def case_many_questions(base):
+    """A script that asks a large document small things (an element by its id, a node's text, whether
+    one matches, events in depth) goes through all of it for none of them."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/questions.html')
+        loads(c, 60)
+        assert near(at(c, 100, BAR + 20), GREEN), 'the script failed: %06x' % at(c, 100, BAR + 20)
+        assert cpu(gui) < 6, '%.2f s of CPU' % cpu(gui)
+    finally:
+        gui.close()
 
 def case_many_apart(base):
     """Pages with many boxes over the others are drawn in a moment."""

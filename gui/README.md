@@ -45,7 +45,8 @@ the page the last one left.
 - **Pages before their scripts and pictures:** a page shows as parsed as soon as its HTML and
   style sheets are in, while its scripts come and run (a `<noscript>` still shows nothing); then
   as the scripts leave it, at the same scroll; then its pictures (fetched six at a time) are
-  added as they come. The blue strip under the bar runs until the page is drawn with all of it. A
+  added as they come. The scripted page waits up to 0.4 s for them, the page as parsed still
+  showing, so that it is laid out once if they are quick. The blue strip under the bar runs until the page is drawn with all of it. A
   page that has neither pictures nor frames isn't laid out again for them. What is typed and checked meanwhile
   is kept: the scripted page shows it, and its scripts hear of it once the load is done.
 - **Resizing:** a viewer that takes ExtendedDesktopSize (TigerVNC, noVNC with "remote
@@ -195,7 +196,7 @@ and that a page keeps within some amount of memory. The tests check those.
 
 ## How it is tested
 
-`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 29 cases: scripts, promise
+`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 30 cases: scripts, promise
 jobs, regular expressions, workers, navigations and layouts that never end, at load and after it
 (the window must answer, stop them, say so and go on); endless timers and animations and busy
 workers, which must leave the processor alone; loads side by side and behind another tab; a fetch

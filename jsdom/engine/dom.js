@@ -865,6 +865,8 @@
       const ls = s.listeners || (s.listeners = []);
       type = String(type);
       if (listening(s, ls, type, callback, o.capture)) return;
+      // The handler its content attribute gives came first.
+      attributeHandler(this, s, type);
       // Touch and wheel listeners on the window, the document, its element and its body are
       // passive unless asked not to be.
       let passive = o.passive;
@@ -923,21 +925,23 @@
     es.path = path; es.structs = structs;
     const related = es.related;
     const undo = activation ? preActivate(activation) : null;
-    // Each struct's target (its own, or the nearest before it that has one) and related target.
-    const at = (i) => { let j = i; while (structs[j].target === null) j--; es.target = structs[j].target; es.related = structs[i].related; };
+    // Each struct's target is its own, or that of the nearest before it that has one.
+    const targets = [];
+    let last = null;
+    for (const x of structs) { if (x.target !== null) last = x; targets.push(last.target); }
+    const at = (i) => { es.target = targets[i]; es.related = structs[i].related; };
     for (let i = path.length - 1; i >= 0 && !es.stop; i--) {
+      // Nearly nothing around an image, say, listens for the `load` of what is in it.
+      if (!es.bubbles && structs[i].target === null && !(state(path[i]).listeners || []).length) continue;
       at(i); es.phase = structs[i].target !== null ? 2 : 1; invoke(path[i], event, 'capture');
     }
     for (let i = 0; i < path.length && !es.stop; i++) {
-      at(i);
-      if (structs[i].target !== null) es.phase = 2;
-      else if (!es.bubbles) continue;
-      else es.phase = 3;
+      if (structs[i].target === null && !es.bubbles) continue;
+      at(i); es.phase = structs[i].target !== null ? 2 : 3;
       invoke(path[i], event, 'bubble');
     }
     // The last struct with a target of its own; a target or related target of it in a shadow
     // tree is hidden afterwards ("clearTargets").
-    const last = structs.filter((x) => x.target !== null).pop();
     const hidden = (x) => x instanceof Node && inShadowTree(id(x));
     if (last) { es.target = last.target; es.related = last.related; } else es.related = related;
     if (last && (hidden(last.target) || hidden(last.related))) { es.target = null; es.related = null; }
@@ -1024,16 +1028,19 @@
     if ((n === 'a' || n === 'area') && x.hasAttribute('href')) return true;
     return false;
   }
+  // Listens for `type` with the handler content attribute of `t`, if it has one and doesn't yet.
+  function attributeHandler(t, ts, type) {
+    if ((ts.handlers && ts.handlers[type]) || !HANDLER_SET.has(type)) return;
+    const n = id(t);
+    if (n >= 0 && typeOf(n) === 1 && doms(GET_ATTR, n, 0, 0, 'on' + type) !== null) handlerFor(t, type);
+  }
   function invoke(t, event, phase) {
     const es = state(event);
     es.currentTarget = t;
     const ts = state(t);
     // An element's handler content attribute (`onload="..."` from the parser, say) listens
-    // from the first event it could answer.
-    if (!(ts.handlers && ts.handlers[es.type]) && HANDLER_SET.has(es.type)) {
-      const n = id(t);
-      if (n >= 0 && typeOf(n) === 1 && doms(GET_ATTR, n, 0, 0, 'on' + es.type) !== null) handlerFor(t, es.type);
-    }
+    // from the first event it could answer (none that passes by an ancestor and doesn't bubble).
+    if (es.phase !== 1 || es.bubbles) attributeHandler(t, ts, es.type);
     const ls = (ts.listeners || []).slice();
     for (const l of ls) {
       if (l.removed || l.type !== es.type) continue;
