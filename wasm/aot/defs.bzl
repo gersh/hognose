@@ -8,7 +8,8 @@ that Bazel proves one or two at once on a machine with 16 GB.
 """
 
 def _native_repository_impl(ctx):
-    for file in [ctx.attr._reader, ctx.attr._translate]:
+    # All that the crates are made from: Bazel records only what is watched, and would keep crates of an older module.
+    for file in [ctx.attr.wasm, ctx.attr._reader, ctx.attr._translate]:
         ctx.watch(file)
     command = ["python3", "-B", ctx.path(ctx.attr._translate), ctx.path(ctx.attr.wasm), ctx.path("."), "--name", ctx.attr.crate]
     command += ["--bytes", str(ctx.attr.bytes)] if ctx.attr.bytes else []

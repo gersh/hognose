@@ -263,13 +263,17 @@ def wrapped(text):
 def main():
     functions = list(plain_functions()) + [CONTROL]
     functions += [Random(seed, 6, 3).text('r%d' % seed) for seed in range(8)]
-    # One in a loop of its own, and large: it is split, and the loop can be entered after a pause.
+    # One in a loop of its own, and large: it is split, and the loop can be entered after a pause. Two locals live only
+    # from one turn to the next, so that entering it with a wrong one shows in the result.
     big = Random(100, 45, 4)
-    big.body = ['(local.set 2 (i32.const 9))\n(block $o (loop $big'] + big.body + [
-        '\n(br_if $big (local.tee %d (i32.sub (local.tee %d (i32.rem_u (local.get %d) (i32.const 6))) (i32.const 1))))))' % (
-            (len(big.types) + big.loops,) * 3)]
-    big.loops += 1
-    functions.append(big.text('big').replace('(local.set 2 (i32.const 9))', '(local.set %d (i32.const 5))' % (len(big.types) + big.loops - 1), 1))
+    turns, sum_, last = (len(big.types) + big.loops + i for i in range(3))
+    big.loops += 3
+    big.body = ['(local.set %d (i32.const 5)) (loop $turns' % turns, *big.body, """
+(local.set {1} (i32.add (i32.mul (local.get {1}) (i32.const 31)) (i32.xor (local.get 0) (local.get {2}))))
+(local.set {2} (i32.add (local.get {2}) (local.get {0})))
+(br_if $turns (local.tee {0} (i32.sub (local.get {0}) (i32.const 1)))))
+(local.set 1 (i32.xor (local.get 1) (local.get {1})))""".format(turns, sum_, last)]
+    functions.append(big.text('big'))
     text = '''(module
 (type $one (func (param i32) (result i32)))
 (type $one64 (func (param i64) (result i64)))

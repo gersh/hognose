@@ -31,7 +31,7 @@ PLANTED = [
     ('a saved frame loses a local', '        bits = self.live.get(at, -1)\n',
      '        bits = self.live.get(at, -1)\n        bits = bits & ~4 if bits > 0 else bits\n'),
     ('a call that has begun is made again after a pause', '% (at, after, args)', '% (at, at, args)'),
-    ('a loop that is entered after a pause gets a wrong local', "'v[%d]' % i", "'v[%d]' % (i ^ (i == 3))"),
+    ('a loop that is entered after a pause gets a wrong local', "'v[%d]' % i", "'v[%d]' % (i - (i > 0 and i == len(self.locals) - 1))"),
 ]
 
 INTS = [0, 1, 2, 3, 7, 8, 31, 32, 33, 63, 64, 100, 255, 256, 0x7fff, 0x8000, 0xffff, 0x10000]
@@ -131,11 +131,16 @@ def calls(m, names, r, cases):
 
 def run(how, slice_, module, script):
     text = '\n'.join(['start %s %x %s' % (how, slice_, module.hex())] + script + ['counts', ''])
-    done = subprocess.run([CHECK], input=text.encode(), capture_output=True, timeout=1800)
+    try:
+        done = subprocess.run([CHECK], input=text.encode(), capture_output=True, timeout=60 + len(script) / 100)
+    except subprocess.TimeoutExpired:
+        print('FAIL %s, %d fuel at a time: no end' % (how, slice_))
+        sys.exit(1)
     lines = done.stdout.decode().split('\n')[:-1]
     if done.returncode != 0 or len(lines) != len(script) + 2:
-        sys.exit('%s %d: aotcheck exits with %d after %d of %d lines %s' % (
+        print('FAIL %s %d: aotcheck exits with %d after %d of %d lines %s' % (
             how, slice_, done.returncode, len(lines), len(script) + 2, done.stderr.decode()[-300:]))
+        sys.exit(1)
     return lines
 
 
