@@ -7,7 +7,7 @@ pictures and canvases that would fill the memory.
 The window must answer the user meanwhile, stop what runs away, say so, and go on working; its
 memory must stay under what each case says. Uses run_gui_tests.py's site and client.
 """
-import argparse, http.server, sys, threading, time
+import argparse, http.server, os, sys, threading, time
 import run_gui_tests as g
 import snapshot
 from run_gui_tests import BAR, BLUE, ENGINE, GREEN, H, RED, SITE, STRIP, STYLE, W, Gui, at, block, ctrl, expect, go_to, near, png, requested, update
@@ -98,9 +98,14 @@ SITE['/hovered.html'] = (STYLE + '<style>a:hover {padding-left: 9px}</style>' + 
 SITE['/hovermenu.html'] = (STYLE + '<style>#m {height: 40px} #m div {height: 40px; background: #ff0000; transition: background-color 0.3s}'
     '#m:hover div {background: #00aa00}</style><div id=m><div></div></div>' + '<p><b>one</b> <i>two</i> three</p>' * 8000)
 
+g.FILES['/web.ttf'] = (open(os.path.join(g.ROOT, 'third_party/dejavu/DejaVuSans.ttf'), 'rb').read(), 'font/ttf')
+SITE['/webfont.html'] = "<style>@font-face { font-family: W; src: url(/web.ttf) } p { font-family: W }</style><p>words</p>"
 # Three of these together are more than the tabs behind may keep, as canvases are counted.
 HEAVY = ("<script>for (let i = 0; i < 4; i++) { const c = document.createElement('canvas'); c.width = c.height = 2048; c.style.display = 'none'; document.body.append(c); "
     "const x = c.getContext('2d'); x.fillStyle = '#0a0'; x.fillRect(0, 0, 2048, 2048); }</script>")
+SITE['/grows/generated.html'] = "<style>b::before { content: '" + 'some words here ' * 60 + "' }</style>" + '<b>x</b>' * 150000
+SITE['/grows/properties.html'] = '<style>b { ' + ' '.join(f'--v{k}: calc(1px + var(--w));' for k in range(300)) + ' --w: 3px; width: var(--v7) }</style>' + '<b>x</b>' * 60000
+SITE['/grows/attributes.html'] = '<script>setTimeout(() => { const a = window.a = []; try { for (;;) a.push(new Uint8Array(1 << 20).fill(1)) } catch (e) {} }, 0)</script>' + ('<b ' + ' '.join(f'a{k}' for k in range(50)) + '>x</b>') * 60000
 SITE['/heavy.html'] = STYLE + block('#0000ff') + HEAVY
 SITE['/resting.html'] = STYLE + block('#ff0000') + "<div style='height:1500px'></div>" + "<div style='height:1500px;background:#00aa00'></div>" + HEAVY
 SITE['/typedin.html'] = STYLE + block('#ff0000') + "<input id=i style='position:absolute;left:0;top:60px;width:200px;height:30px'>" + HEAVY
@@ -339,6 +344,22 @@ def loads_no_more(c, seconds=30):
             c.message()
         except TimeoutError:
             pass
+
+def case_fonts_shared(base):
+    """Tabs whose pages have a web font share the browser's own fonts, 20 MB of them."""
+    gui = Gui(None, ['--no-js'])
+    try:
+        c = gui.connect()
+        before = peak(gui)
+        for k in range(5):
+            go_to(c, base + '/webfont.html')
+            loads(c, 30)
+            ctrl(c, 't')
+            time.sleep(0.3)
+        assert len(requested('/web.ttf')) > 0, 'the font was not asked for'
+        assert peak(gui) < before + 100, f'{before:.0f} MB, then {peak(gui):.0f} MB'
+    finally:
+        gui.close()
 
 def case_script_out_of_memory(base):
     """A script that fills the document gets an out-of-memory error it can catch, and goes on."""
@@ -670,6 +691,18 @@ def case_too_many(base):
         idle(gui, 'given up')
     finally:
         gui.close()
+
+def case_small_pages_that_grow(base):
+    """What styling adds counts too: generated content, custom properties, the attributes copied."""
+    for name in ('generated', 'properties', 'attributes'):
+        gui = Gui(None, ['--engine', ENGINE])
+        try:
+            c = gui.connect()
+            go_to(c, f'{base}/grows/{name}.html')
+            comes(c, W - 5, H - 10, NOTICE, 60, f'the notice for {name}')
+            assert peak(gui) < 1000, f'{name}: {peak(gui):.0f} MB'
+        finally:
+            gui.close()
 
 def case_hover_is_answered(base):
     """What pointing at something starts (a transition) is shown to its end at once, whatever the

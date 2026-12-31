@@ -15,12 +15,14 @@ new; the README has what is verified and how it is tested.
   that the holders keep within theirs. When it runs low, the tabs not shown for the longest give
   back their pages and load again, at the same place, when they are shown. A script that fills
   the page gets an out-of-memory error, a picture there is no room for is shown as broken, and a
-  page that doesn't fit is shown in part, with a notice. Forty tabs that took 1.5 GB after twelve
+  page that doesn't fit is shown in part, with a notice. A layout counts what it makes as it goes:
+  a page of 1 MB whose style sheet gave 150,000 elements a paragraph each took 7.8 GB, and is
+  refused now. Forty tabs that took 1.5 GB after twelve
   stay under half a GB.
 - **Smaller pages.** Elements with equal computed styles share them, and only the declared
   properties of an element take room as the cascade runs. A page of 200,000 elements took 3 GB
   and takes 0.6; 8 MB of text in a paragraph 1.2 GB and now 0.8; both lay out in less than a third
-  of the time.
+  of the time. A page with web fonts no longer copies the browser's own, 20 MB of them.
 - **A page's canvases** may hold 80 MB of pixels, not 256.
 - **The window always answers.** A page's scripts, its layout, its painting and the fetches after
   its load run in threads of their own; the window goes on drawing, scrolling and switching tabs

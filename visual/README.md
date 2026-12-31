@@ -118,6 +118,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   is in side tables. With the layout's rows made smaller too, a page of 450,000 nodes (200,000
   elements and their text) takes 1.1 KB a node at the peak of its layout, everything included; it
   took 6.4 KB.
+- The cascade holds a value that a rule gives many elements once (`wins.rt`), and counts what it
+  holds against the memory the layout was given (`css::stop::Tally`).
 - Custom properties (`css::vars`). The cascade keeps each element's custom declarations, and a
   declaration whose value has a `var()` wins its longhands as `Spec::Pending`. Going down the
   tree, an element gets its custom properties (an element that declares none shares its

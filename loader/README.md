@@ -54,8 +54,8 @@ if `cors::admit` lets the page read it. A linked sheet's `url()`s are made absol
 the sheet's own URL when it is fetched (`rebase`), as the CSS spec resolves them, so that the
 page can resolve them later.
 
-In `gui`, a page with web fonts gets its own font list: the browser's 11 fonts, copied, and
-then its own (so about 20 MB more for such a page), with glyph caches for the web fonts'
+In `gui`, a page with web fonts gets its own font list: the browser's 11 fonts (their files are
+shared, 20 MB of them) and then its own, with glyph caches for the web fonts'
 places emptied when the page's fonts change. A page without scripts is shown once its fonts
 are in (Chromium also holds text back while a font loads, for up to 3 seconds; there is no
 such limit here). A page with scripts is shown first as parsed, in the fallback fonts, and

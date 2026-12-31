@@ -32,8 +32,12 @@ allocator beside them. Everything a page can make large holds a grant from it.
 ## What isn't proved, only measured
 
 - That the process stays under 1 GB. `tools/light.py` measures it.
-- **What a node, an attribute and a layout take** (`html::NODE`, `html::ATTRIBUTE`,
-  `gui::room`'s costs): estimates, set a little over what was measured. The bytes of a node's text
+- **What a layout takes.** Before it, an estimate for the document (`boxes::room::estimate`); as it
+  goes, what it makes besides is counted: generated content, declared properties, custom
+  properties, computed values that no other element has, what is drawn, frames
+  (`css::stop::Stop::take`). Without room for more it ends, as one that takes too long does.
+- **What a node, an attribute and those take** (`html::NODE`, `html::ATTRIBUTE`, `boxes::room`'s
+  costs and the like): estimates, set about what was measured. The bytes of a node's text
   are counted, what the allocator rounds them up to isn't.
 - **That a holder asks at all**: the glue in `loader::memory` and `gui::room` that hands rooms to
   the holders waits on locks and threads, so it is `#[unconfined]`, and only what is said above

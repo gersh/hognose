@@ -8,6 +8,7 @@ use html::Dom;
 use std::sync::Arc;
 use crate::page::{Arranged, Browser, Going, Page, still};
 use crate::tabs::Tab;
+use crate::work::Setting;
 
 /// What the pages take together at most. The goal is 1 GB (10^9 bytes) for the whole process: the
 /// rest is for the program, its fonts, the window's pictures, stacks and the allocator, which no
@@ -20,40 +21,41 @@ pub const LOW: usize = 128 << 20;
 pub const PAGE: usize = 448 << 20;
 pub const LAYOUT: usize = 512 << 20;
 
-/// What laying out takes for each node, each word and each byte of text, at most while it is done,
-/// and once it is.
-const DOING: [usize; 3] = [720, 480, 6];
-const DONE: [usize; 3] = [650, 400, 6];
+/// What a layout may take besides its estimate, if that is less.
+const BESIDES: usize = 192 << 20;
 
-/// The bytes that `dom` laid out takes, about, with `costs`.
-#[total]
-fn estimate(dom: &Dom, costs: [usize; 3]) -> usize {
-    let mut words: usize = 0;
-    let mut bytes: usize = 0;
-    let inside = dom.attached();
-    for (n, node) in dom.all().iter().enumerate() {
-        if let (html::Data::Text(t), Some(true)) = (&node.data, inside.get(n)) {
-            bytes = bytes.saturating_add(t.len());
-            let mut gap = true;
-            for &c in t.as_slice() {
-                let space = c == b' ' || (c >= b'\t' && c <= b'\r');
-                // A line may break at each letter of some scripts (those of three bytes or more).
-                if (gap && !space) || c >= 0xe3 {
-                    words = words.saturating_add(1);
-                }
-                gap = space;
-            }
-        }
-    }
-    dom.len().saturating_mul(costs[0]).saturating_add(words.saturating_mul(costs[1])).saturating_add(bytes.saturating_mul(costs[2]))
-}
+/// How often it looks for room that is only lent, every 20 ms.
+const PATIENCE: usize = 500;
 
-/// Room to lay `dom` out in; none if there isn't enough.
+/// Room to lay `dom` out in; none if there isn't enough. What it turns out to need besides (for its
+/// generated content, what it draws, its frames) it takes of what else there is, as `Setting::stop`
+/// counts.
 #[partial]
 #[unconfined]
-pub fn layout(dom: &Dom, memory: &budget::Memory) -> Option<budget::Room> {
-    let mut room = budget::Room::of(&Some(memory.clone()), usize::MAX);
-    if room.need(estimate(dom, DOING)) { Some(room) } else { None }
+pub fn layout(dom: &Dom, s: &Setting) -> Option<budget::Room> {
+    let mut room = budget::Room::of(&Some(s.memory.clone()), usize::MAX);
+    let first = boxes::room::estimate(dom, boxes::room::DOING);
+    // What is only lent, to a script's step or to another layout (of a page just left), comes back
+    // soon: this is the page's own thread, so it waits for that.
+    let mut turns = PATIENCE;
+    while !room.need(first) {
+        if turns == 0 || budget::spare(&s.memory) < first || s.stop.is_set() {
+            return None;
+        }
+        turns -= 1;
+        let _ = std::thread::try_sleep(std::time::Duration::from_millis(20));
+    }
+    let all = room.open(first, first.max(BESIDES));
+    s.stop.allow(all.saturating_sub(first));
+    Some(room)
+}
+
+/// Room for another copy of `dom`; none if there isn't enough.
+#[partial]
+#[unconfined]
+pub fn copy(dom: &Dom, memory: &Option<budget::Memory>) -> Option<budget::Room> {
+    let mut room = budget::Room::of(memory, usize::MAX);
+    if room.need(dom.bytes()) { Some(room) } else { None }
 }
 
 /// The room of the layout `a`, now that it is done.
@@ -62,7 +64,14 @@ pub fn layout(dom: &Dom, memory: &budget::Memory) -> Option<budget::Room> {
 pub fn keep(room: budget::Room, a: &Arranged) -> Arc<budget::Room> {
     let mut room = room;
     let all = room.bytes();
-    room.close(estimate(&a.dom, DONE).min(all));
+    let mut used = boxes::room::estimate(&a.dom, boxes::room::DONE).saturating_add(boxes::room::weigh(a.items.as_slice()));
+    // The pictures of its frames; the others' are the page's.
+    for b in a.bitmaps.iter() {
+        if a.frame_sizes.iter().any(|f| f.0 == b.node) {
+            used = used.saturating_add(b.rgba.len());
+        }
+    }
+    room.close(used.min(all));
     Arc::new(room)
 }
 

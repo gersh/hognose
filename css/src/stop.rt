@@ -1,13 +1,103 @@
 //! What tells the styling and the layout of a page to end early: a flag that another thread sets
-//! once they have taken too long. The loops over a page's elements, rules, boxes and lines look
-//! at it on each turn and leave the rest undone, so what they made is to be thrown away.
+//! once they have taken too long, or that they set themselves once they need more memory than they
+//! were given. The loops over a page's elements, rules, boxes and lines look at it on each turn and
+//! leave the rest undone, so what they made is to be thrown away.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[derive(Drop)]
+pub struct Stop {
+    on: AtomicBool,
+    /// Whether it was for want of memory.
+    short: AtomicBool,
+    /// The bytes that may still be taken.
+    left: AtomicUsize,
+}
+
+impl Stop {
+    /// Not set, with `bytes` to take.
+    pub fn new(bytes: usize) -> Stop {
+        Stop { on: AtomicBool::new(false), short: AtomicBool::new(false), left: AtomicUsize::new(bytes) }
+    }
+
+    pub fn set(&self) {
+        self.on.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
+    pub fn is_short(&self) -> bool {
+        self.short.load(Ordering::Relaxed)
+    }
+
+    /// Gives it `bytes` to take, in place of what it had left. Only one thread takes.
+    pub fn allow(&self, bytes: usize) {
+        self.left.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn left(&self) -> usize {
+        self.left.load(Ordering::Relaxed)
+    }
+
+    /// Gives back `bytes` that were taken.
+    pub fn give(&self, bytes: usize) {
+        self.left.store(self.left().saturating_add(bytes), Ordering::Relaxed);
+    }
+
+    /// Takes `bytes`; without so many left, sets the flag.
+    pub fn take(&self, bytes: usize) {
+        let left = self.left.load(Ordering::Relaxed);
+        if bytes <= left {
+            self.left.store(left - bytes, Ordering::Relaxed);
+        } else {
+            self.short.store(true, Ordering::Relaxed);
+            self.on.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What a cascade holds while it runs, counted against the memory it may use.
+#[derive(Drop)]
+pub struct Tally {
+    stop: Option<Arc<Stop>>,
+    held: usize,
+}
+
+impl Tally {
+    pub fn new(stop: &Option<Arc<Stop>>) -> Tally {
+        Tally { stop: stop.clone(), held: 0 }
+    }
+
+    pub fn take(&mut self, bytes: usize) {
+        if let Some(s) = &self.stop {
+            self.held = self.held.saturating_add(bytes);
+            s.take(bytes);
+        }
+    }
+
+    pub fn halted(&self) -> bool {
+        match &self.stop {
+            Some(s) => s.is_set(),
+            None => false,
+        }
+    }
+
+    /// Gives back what it took: what that was for is dropped.
+    pub fn done(&mut self) {
+        if let Some(s) = &self.stop {
+            s.give(self.held);
+        }
+        self.held = 0;
+    }
+}
 
 /// Whether `flag`, if there is one, is set.
-pub fn stopped(flag: Option<&AtomicBool>) -> bool {
+pub fn stopped(flag: Option<&Stop>) -> bool {
     match flag {
-        Some(f) => f.load(Ordering::Relaxed),
+        Some(f) => f.is_set(),
         None => false,
     }
 }

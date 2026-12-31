@@ -240,6 +240,7 @@ Ten planted bugs were refused by the prover:
 | `proofs/Invariants.antt` | loop invariants and termination measures |
 
 A cascade given a flag (`css::stop`) looks at it once for each rule and node, and ends early when it is set.
+The flag sets itself once what the cascade holds comes to more bytes than it was given (`Stop::take`).
 
 ## How matching works
 

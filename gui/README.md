@@ -205,14 +205,14 @@ Of memory, what is granted to the pages is proved to stay within its total
 
 ## How it is tested
 
-`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 35 cases: scripts, promise
+`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 37 cases: scripts, promise
 jobs, regular expressions, workers, navigations and layouts that never end, at load and after it
 (the window must answer, stop them, say so and go on); endless timers and animations and busy
 workers, which must leave the processor alone; loads side by side and behind another tab; a fetch
 and a scroll while the page is busy; Escape; a click while the scripts are busy; pages of many
 elements, whose time must grow with their size and not its square; and an image, canvases and
 nodes that would fill the memory; and tabs that need more together than there is (the oldest
-rests and comes back where it was; one typed in stays). `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
+rests and comes back where it was; one typed in stays, and all share the browser's fonts); small pages that grow as they are styled. `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
 heavy pages, forty tabs among them. A click that waits for a slow layout shows the strip meanwhile, and a transition
 that pointing at something starts is shown to its end at once.
 
