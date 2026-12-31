@@ -101,7 +101,8 @@ control with the keyboard.
   takes of lines that wrap isn't counted, as in Chromium (`text-indent-intrinsic.html`)
 - `letter-spacing` after every character (not in a cursive script, Arabic say, nor between a
   letter and its marks, `letter-spacing-scripts.html`) and `word-spacing` on every space and no-break space
-  (lengths, negative ones too), and `font-variant: small-caps` synthesized as Chromium
+  (lengths, negative ones too, kept to 1/65536 px as over a long line 1/64 px is too coarse,
+  `letter-spacing-fine.html`), and `font-variant: small-caps` synthesized as Chromium
   synthesizes it for fonts without small capitals: runs of lowercase letters drawn as capitals
   at 0.7 of the size (`spacing.rt`), the line still as tall as the element's own font makes it.
   Spaced text is measured and drawn a character at a time, kerned across them; a spaced word
@@ -121,7 +122,10 @@ control with the keyboard.
   edge if its `overflow` isn't `visible`; an image shown by its alternative text in the size
   it is given, on its text's first line, as in Chromium), an inline flex or grid
   container on its first (its first item's, or that item's bottom when it has no line, in a
-  row or a column alike).
+  row or a column alike). A box with layout containment gives no baseline (CSS Containment 2
+  §3.2), and a scroll container's is no further down than its border edge (CSS Align 3 §9.1),
+  to a line, a flex or grid line, a table row or the block it is in (`contain.rt`,
+  `contained-baselines.html`).
 - Lists: markers (disc, circle, square, decimal, decimal-leading-zero, alpha, roman, the
   disclosure triangles, a string, which wraps as text when it is inside, `list-inside-string.html`),
   `start`, `list-style: none`. `list-style-position: inside` makes the marker the first word of
@@ -129,6 +133,19 @@ control with the keyboard.
   margins from `ListMarker::InlineMarginsForInside`), or a line of its own where the item starts
   with a block. A `<details>`'s first `<summary>` is such an item, with a triangle pointing right
   or, when open, down (HTML §15.3.12). The symbols are drawn as glyphs, not shapes.
+  `list-style-image` (`marker_box.rt`, `list-style-image.html`): an image at its own size (what an
+  SVG file doesn't say of a square half the font's ascent wide), 7px from the item outside, or as
+  the first line's first thing inside; the type's marker if it doesn't load. Not done: a
+  gradient as the image, which leaves the type's marker.
+  An outside marker is beside its item's border edge, past the floats before the item that reach
+  into it there (`marker-floats.html`). It takes no room, but as in Chromium (`marker-room.html`) an
+  item of blocks that shrinks to fit is at least as wide as its marker, one without a line is as
+  tall as its marker's, and its first line goes down where the marker's baseline is lower. The
+  margins before an item that only its marker holds open go on after it, and where only inline
+  elements are in it, taken apart by blocks, the marker is beside those blocks as beside a line
+  (`marker-alone.html`). In quirks mode an item keeps its strut on every line, an `<li>` in no
+  list has its marker inside (`quirks-list-items.html`), and one that starts with a list has its
+  marker on a line of its own (`quirks-first-list.html`).
 - A closed `<details>` lays out its other children, as Chromium does, in an anonymous slot
   box after its first `<summary>`: as wide as the details' content box, of no height and no
   intrinsic width, a formatting context of its own and the containing block of positioned
@@ -142,7 +159,9 @@ control with the keyboard.
   percentage isn't shared out to its columns), the widths, spans and `min-width` of `<col>` and
   `<colgroup>` (`columns.rt`, `table-column-widths.html`, `table-columns.html`), `table-layout:
   fixed` (the columns' widths, then the first row's cells', the rest evenly,
-  `table-layout-fixed.html`), `visibility: collapse` on rows and columns, `rowspan` (cells below skip the columns a cell
+  `table-layout-fixed.html`), `visibility: collapse` on rows and columns (a
+  collapsed column takes its width and a spacing away, and rows stay as tall as they were without
+  it; a cell only in collapsed ones is drawn and hit nowhere, `collapsed-columns.html`), `rowspan` (cells below skip the columns a cell
   above spans down into; 0 spans to the table's last row; a spanning cell taller than its rows
   grows them as Blink does: the rows without a set height by their heights, else the empty ones
   evenly, else all; hit testing puts its rows under it),
@@ -254,8 +273,8 @@ control with the keyboard.
   implicit tracks before and after the explicit grid. Track sizing is §12's: base sizes
   and growth limits from single-span items, then from spanning ones, maximizing, `fr` with a
   definite and an indefinite size, and stretching `auto` tracks under `justify-content:
-  normal`, the columns placed by its other values (`end`, `center`, the `space-*` ones; `start`
-  is taken for `normal`); a scroll container's minimum
+  normal` or `stretch`, the columns placed by its other values (`start`, `end`, `center`, the
+  `space-*` ones, `grid-justify-start.html`); a scroll container's minimum
   contribution to an `auto` column is only its edges (§6.6), also when the grid's own
   intrinsic widths are found, as Chromium does (`grid-clipped-min.html`); a percentage `width`
   counts as `auto` there, and a set `min-width` is then the item's minimum contribution. A replaced flex item's percentage height is of its container's definite height, and its width

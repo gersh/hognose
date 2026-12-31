@@ -148,7 +148,7 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   border-box } *, ::before, ::after { box-sizing: inherit }` works; percentages stay
   percentages, of the element's own containing block.
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax` (and their `d`, `s` and `l` forms, the same on a desktop), `pt`, `pc`,
-  `in`, `cm`, `mm`, `q`, and the container units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax` (viewport and container units rounded to 1/64 pixel only after they are multiplied, `vw-precision.html`); `min-content`, `max-content` and `fit-content` for `width` and `height`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
+  `in`, `cm`, `mm`, `q`, and the container units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax` (viewport and container units rounded to 1/64 pixel only after they are multiplied, `vw-precision.html`); `min-content`, `max-content`, `fit-content` and `stretch` (also by its old name `-webkit-fill-available`; `stretch.rt`) for `width` and `height`, the last for their minimums and maximums too; `list-style-image`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
   `transparent`, `currentcolor`) and `color-mix()` (`mix.rt`: premultiplied, in sRGB whatever
   space is named, so exact only when one color is transparent or both are the same); `inherit`, `initial`, `unset`; `!important`; quirks-mode
   unitless lengths.

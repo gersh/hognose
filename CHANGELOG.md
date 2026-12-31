@@ -11,6 +11,35 @@ new; the README has what is verified and how it is tested.
   `tools/top100.py`, `tools/top100_actions.py` and `tools/light.py` do so by themselves. Before a
   page is packed, what its site wrote for the visitor who fetched it is taken out (IP address,
   guessed place, session tokens, keys), and nothing is packed if any is left. No score changed by it.
+- **A page keeps up to 1024 pictures, not 32.** What `Pictures::add` was proved to keep was: at
+  most 32 pictures (`length pictures ≤ 32` before, so after). It is now: at most 1024, and at
+  most 256 MiB of pixels together (`specs.held pictures ≤ 268435456` before, so after). The
+  bytes had only been checked by its code. Images are fetched 32 at a time. The background of
+  uol.com.br, a page with 169 images, never loaded.
+- **`width: stretch` and `height: stretch`**, with their minimums and maximums and the old name
+  `-webkit-fill-available`: the margin box fills the containing block, or what insets leave of it.
+- **`list-style-image`**, inside and outside, with the type's marker for an image that doesn't
+  load; `none` beside a type in `list-style` is the image's, and what is in `url("...")` there is
+  no longer taken for a string as the marker.
+- **List items by their markers.** An item with an outside marker and blocks in it is at least as
+  wide as the marker where it shrinks to fit, one without a line is as tall as its marker's
+  (with the margins before it going on after it, as on live.com), and its first line goes down to the
+  marker's baseline. In quirks mode an item keeps its strut on every line (imageshack.us), a line
+  break takes room on a line of its own only, an `<li>` in no list has its marker inside, and
+  one that starts with a list has it on a line of its own.
+- **List markers beside floats.** An item's outside marker is no longer under a float the item is
+  beside, and stands at the item's border edge, not inside its padding.
+- **`:defined` on a page without scripts** (or whose policy refuses them) no longer matches custom
+  elements in the window, as nothing can have defined them (live.com's header).
+- **Baselines from boxes.** Layout containment leaves a box without one (github.com), and that of
+  a scroll container is within its border box (mirror.co.uk).
+- **Collapsed table columns** keep their rows as tall as they were without the collapse, and
+  their cells are no longer drawn.
+- **Smaller layout fixes.** `letter-spacing` and `word-spacing` aren't rounded to 1/64 px; a box
+  whose negative `text-indent` is longer than its text shrinks to nothing; a grid with no track
+  has no size of its own, and `justify-content: start` keeps its auto columns narrow; a block with
+  a line of no height keeps the margins around it apart; a spanning cell that starts in a
+  collapsed column has the spacing before it.
 - **A translator from WebAssembly to Rattle, not used yet.** `wasm/aot/translate.py` writes the
   script engine's functions as Rattle code, which is proved to end, never to panic and to stay
   within its memory with no proof written by hand. It is the first step to scripts that run as

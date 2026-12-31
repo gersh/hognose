@@ -1,0 +1,223 @@
+//! The box of a list item's marker (CSS Lists 3 §3): the image `list-style-image` names, how far
+//! the marker's line reaches, and how an outside marker sizes and moves the item's content.
+//!
+//! An outside marker stands beside the first line in the item. As in Chromium, an item with no
+//! line in it is as tall as its marker's; where the marker's baseline is below the first
+//! line's, the content goes down until they meet; and an item sized by its content is at least
+//! as wide as its marker if it has blocks in it.
+
+use crate::block::{add, get, sub};
+use crate::float::Excl;
+use crate::inline::extent;
+use crate::text::metrics;
+use crate::{Box, Doc, Frag, FragKind, Ifc, Kind, face_of, visual_of};
+
+/// The room between a marker's image and the content (Chromium's `kCMarkerPaddingPx`).
+pub const IMAGE_GAP: i64 = 7 * 64;
+
+/// The image that marks list item `li`, if its `list-style-image` names one that loaded: its
+/// number among the pictures, and its size. What an SVG file doesn't say of its own is of a
+/// square half its font's ascent wide (its `default object size`, CSS Images 3 §5.1).
+pub fn picture(d: &Doc, li: usize) -> Option<(usize, i64, i64)> {
+    let v = visual_of(d, li);
+    if v.list_image == 0 {
+        return None;
+    }
+    let key = crate::backdrop::KEY.saturating_add((v.list_image as usize).saturating_sub(1));
+    let p = d.pictures.iter().find(|p| p.node == key && p.width > 0 && p.height > 0)?;
+    let (w, h) = (p.width.min(1 << 20).saturating_mul(64), p.height.min(1 << 20).saturating_mul(64));
+    let side = metrics(d.fonts, face_of(d, li), v.font_size).0.max(0).min(1 << 30) / 2;
+    if p.loose {
+        // A side it doesn't have is 300 or 150 pixels in `p` (`svg_file::size_of`).
+        return Some((key, if p.width == 300 { side } else { w }, if p.height == 150 { side } else { h }));
+    }
+    if p.sized {
+        return Some((key, w, h));
+    }
+    let (w, h) = crate::backdrop::tile_size(d, visual::backdrop::Size::Contain, w, h, side, side);
+    Some((key, w, h))
+}
+
+/// Whether piece `f` is an inside marker that is an image.
+pub fn pictured(d: &Doc, f: &Frag) -> bool {
+    f.kind == FragKind::Word && f.text.len() == 0 && picture(d, f.node).is_some()
+}
+
+/// How far the line of item `li`'s marker reaches above and below its baseline, on which an
+/// image stands.
+pub fn reach(d: &Doc, li: usize) -> (i64, i64) {
+    let v = visual_of(d, li);
+    let (a, ds, gap) = metrics(d.fonts, face_of(d, li), v.font_size);
+    let (up, down) = extent(&v, a, ds, gap);
+    match picture(d, li) {
+        Some((_, _, h)) => (up.max(h), down),
+        None => (up, down),
+    }
+}
+
+/// How wide item `li`'s outside marker `m` is, less its margins.
+pub fn wide(d: &Doc, li: usize, m: &[u8]) -> i64 {
+    if let Some((_, w, _)) = picture(d, li) {
+        return w;
+    }
+    let v = visual_of(d, li);
+    let f = face_of(d, li);
+    match crate::hit::symbol_box(m, metrics(d.fonts, f, v.font_size).0) {
+        Some((_, size)) => size,
+        None => crate::text::width_px(d.fonts, f, v.font_size, m),
+    }
+}
+
+/// The edge that box `b`'s outside marker is beside: as in Chromium its border edge, but past the
+/// floats there.
+pub fn edge(d: &Doc, b: &Box) -> i64 {
+    if crate::style_of(d, b.node).rtl { sub(add(b.x, b.w), b.aside) } else { add(b.x, b.aside) }
+}
+
+/// Finds how far floats `outer`, those before item `i`, go into its content where its outside
+/// marker's line starts: the marker is as much further in.
+pub fn beside(d: &Doc, boxes: &mut Vec<Box>, i: usize, outer: &[Excl]) {
+    let Some(b) = boxes.get_mut(i) else {
+        return
+    };
+    b.aside = 0;
+    if b.marker.is_none() || outer.len() == 0 {
+        return;
+    }
+    let up = reach(d, b.node).0;
+    let y = sub(b.first_baseline.or(b.stood).unwrap_or(up), up);
+    let (l, r) = (b.content_left(), add(b.content_left(), b.content_width()));
+    let (a, z) = crate::float::room(outer, l, r, y, y);
+    b.aside = if crate::style_of(d, b.node).rtl { sub(r, z) } else { sub(a, l) };
+}
+
+/// The baseline of box `b`'s outside marker, from the page's top: its content's first, or as
+/// high as it can be in it, borders and padding aside.
+pub fn base(d: &Doc, b: &Box) -> i64 {
+    add(b.y, match b.first_baseline.or(b.stood) {
+        Some(y) => y,
+        None => reach(d, b.node).0,
+    })
+}
+
+/// Where the image that is box `b`'s outside marker is drawn, if one is.
+pub fn image_of(d: &Doc, b: &Box) -> Option<(usize, i64, i64, i64, i64)> {
+    if b.marker.is_none() {
+        return None;
+    }
+    let (key, w, h) = picture(d, b.node)?;
+    let edge = edge(d, b);
+    let x = if crate::style_of(d, b.node).rtl { add(edge, IMAGE_GAP) } else { sub(sub(edge, IMAGE_GAP), w) };
+    Some((key, x, sub(base(d, b), h), w, h))
+}
+
+/// What the marker of box `i` gives its content's narrowest and widest: nothing unless a block
+/// is in it, those in inline elements aside.
+pub fn room(d: &Doc, boxes: &[Box], i: usize) -> i64 {
+    let Some(b) = get(boxes, i) else {
+        return 0
+    };
+    let Some(m) = &b.marker else {
+        return 0
+    };
+    if parted(d, boxes, i) {
+        return 0;
+    }
+    for &c in b.children.as_slice() {
+        if let Some(x) = get(boxes, c) {
+            if !x.out && x.float == visual::Float::None {
+                return wide(d, b.node, m.as_slice());
+            }
+        }
+    }
+    0
+}
+
+/// Whether box `i` is an item with an outside marker and nothing but inline elements in it, which
+/// blocks in those took apart. As in Chromium, the marker is then beside the first of those
+/// blocks as beside a line, though it has none in it.
+pub fn parted(d: &Doc, boxes: &[Box], i: usize) -> bool {
+    let Some(b) = get(boxes, i) else {
+        return false
+    };
+    if b.marker.is_none() || b.ifc.is_some() || b.flex || b.grid {
+        return false;
+    }
+    let mut any = false;
+    for &c in b.children.as_slice() {
+        let Some(x) = get(boxes, c) else {
+            continue
+        };
+        if x.out || x.float != visual::Float::None || x.kind == Kind::Anonymous {
+            continue;
+        }
+        // The element it is in, those with `display: contents` having no box.
+        let mut p = d.dom.parent(x.node);
+        for _ in 0..crate::block::MAX_CONTENTS {
+            match p {
+                Some(n) if n != b.node && crate::style_of(d, n).display == css::Display::Contents => p = d.dom.parent(n),
+                _ => break,
+            }
+        }
+        if p == Some(b.node) || p.is_none() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// How far down box `i`'s outside marker moves the first content with a line, whose baseline is
+/// `first` below its top.
+pub fn drop_of(d: &Doc, boxes: &[Box], i: usize, first: Option<i64>) -> i64 {
+    match (get(boxes, i), first) {
+        (Some(b), Some(f)) if b.marker.is_some() => sub(reach(d, b.node).0, f).max(0),
+        _ => 0,
+    }
+}
+
+/// Moves box `i`'s children `kids` before `c` down until its marker's baseline and that of the
+/// line they are on, `base` below its content's top, meet; how far.
+pub fn lower(d: &Doc, boxes: &mut Vec<Box>, i: usize, kids: &[usize], c: usize, base: i64) -> i64 {
+    let by = drop_of(d, boxes.as_slice(), i, Some(base));
+    if by <= 0 {
+        return 0;
+    }
+    for &k in kids {
+        if k == c {
+            break;
+        }
+        if let Some(b) = boxes.get_mut(k) {
+            if b.float == visual::Float::None {
+                b.y = add(b.y, by);
+            }
+        }
+    }
+    by
+}
+
+/// The least height of box `i`'s content, `lined` if it has a line: with an outside marker and no
+/// line, the marker's.
+pub fn least(d: &Doc, boxes: &[Box], i: usize, lined: bool) -> i64 {
+    match get(boxes, i) {
+        Some(b) if b.marker.is_some() && !lined => {
+            let (up, down) = reach(d, b.node);
+            add(up, down).max(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Moves the lines of block `i`, whose content is `h` high, down to where its outside marker's
+/// baseline is; its new height.
+pub fn push(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, i: usize, h: i64) -> i64 {
+    let first = match get(boxes.as_slice(), i) {
+        Some(b) if b.marker.is_some() => b.first_baseline.map(|y| sub(y, b.content_top())),
+        _ => return h,
+    };
+    let by = drop_of(d, boxes.as_slice(), i, first);
+    if by > 0 {
+        crate::text_box::raise(boxes, ifcs, i, sub(0, by));
+    }
+    add(h, by).max(least(d, boxes.as_slice(), i, first.is_some()))
+}
