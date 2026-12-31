@@ -353,6 +353,8 @@ The ground rules that keep the claims above true:
   under [Assumptions](#assumptions).
 - **Crates stay total.** The parsers and decoders stay `#![total]`. Code that does I/O can be
   `#![never_panics]`.
+- **Packages are audited.** What isn't Anthropic's own Rattle is read thoroughly, and pinned, before
+  it is used here ([AGENTS.md](AGENTS.md) has the rule).
 - **The build is the check.** `bazel build` of every target must succeed. Run the test scripts in
   `tests/` that cover what you changed; each crate's README says which. A bug fix should come
   with a test case.

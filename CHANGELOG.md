@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Checks on pull requests.** Each is compared with its base by `tests/check_contracts.py`: a new way
+  round the proofs is refused, and a contract that is gone or different has to be named, with the
+  reason. The workflow only reads, uses nobody else's actions and merges nothing.
 - **A translator from WebAssembly to Rattle, not used yet.** `wasm/aot/translate.py` writes the
   script engine's functions as Rattle code, which is proved to end, never to panic and to stay
   within its memory with no proof written by hand. It is the first step to scripts that run as
