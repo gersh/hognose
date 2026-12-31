@@ -16,6 +16,7 @@ allocator beside them. Everything a page can make large holds a grant from it.
 - **Grants and what is left add up to the total**, whatever is granted, settled and taken back:
   `Account::whole`, an invariant of every account, one behind the lock too. So no byte is granted
   twice or lost, and the grants together are never more than the total (`within`).
+- **Settling or closing one grant leaves every other as it was** (`settle`, `close`).
 - **A room is never of more than its grant** (`Room::granted`), and what `need` and `append` let
   a holder keep fits its room.
 - **Each holder's bytes are bounded by its room**, in the holder's crate:
@@ -39,6 +40,8 @@ allocator beside them. Everything a page can make large holds a grant from it.
 - **What a node, an attribute and those take** (`html::NODE`, `html::ATTRIBUTE`, `boxes::room`'s
   costs and the like): estimates, set about what was measured. The bytes of a node's text
   are counted, what the allocator rounds them up to isn't.
+- **That a share's own number is its grant's**: `Share` keeps what `settle` answered, and the
+  account is behind a lock, where no contract of a share can speak of it.
 - **That a holder asks at all**: the glue in `loader::memory` and `gui::room` that hands rooms to
   the holders waits on locks and threads, so it is `#[unconfined]`, and only what is said above
   is stated of it. A script's step runs in the proved interpreter, which asks no one: it is
@@ -62,6 +65,7 @@ Before that, tabs behind give back what they hold, the one shown the longest ago
 (`gui::room`, in [gui/README.md](../gui/README.md)).
 
 Planted bugs (`tests/planted_bugs.py`): a grant taken back that the account doesn't get, an
-account that grants a byte more than it has, a room of more than its grant, holders that ask for
+account that grants a byte more than it has, a grant settled that swaps the bytes of two others,
+a room of more than its grant, holders that ask for
 less than they keep (a response, a page's pictures), and one for each of the other holders above.
 All refused.
