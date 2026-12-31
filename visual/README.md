@@ -113,6 +113,11 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 - The cascade keeps the winner of each property an element has declared, a row an element
   (`wins.rt`), so a page's memory goes with what its sheets say, not with elements times
   properties.
+- Computed values are shared (`shared.rt`): elements whose box properties come out equal hold one
+  `Visual`, and most of a page's do. What few elements have (transforms, grid templates, filters)
+  is in side tables. With the layout's rows made smaller too, a page of 450,000 nodes (200,000
+  elements and their text) takes 1.1 KB a node at the peak of its layout, everything included; it
+  took 6.4 KB.
 - Custom properties (`css::vars`). The cascade keeps each element's custom declarations, and a
   declaration whose value has a `var()` wins its longhands as `Spec::Pending`. Going down the
   tree, an element gets its custom properties (an element that declares none shares its

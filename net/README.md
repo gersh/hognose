@@ -11,6 +11,10 @@ returns the final URL, status, `Content-Type` and body.
   timeout, up to 32 MiB.
 - **`https:`** goes over TLS 1.3 (below), on the same kind of connection, up to 64 MiB.
 
+**Room.** With an account (`Pool::memory`), a response takes a grant as it is read
+([budget](../budget/README.md)); without, the bounds above. Either way what is read is proved to
+fit its room, and a response that doesn't fails with `Failure::TooLarge`.
+
 **Connections are kept.** Requests say `Connection: keep-alive`. A `Pool` (`new_pool()`) keeps up
 to 8 open connections, the oldest closed first. A connection goes back to the pool when its
 response ended where `message_end` says (by `Content-Length` or the last chunk, or without a body)

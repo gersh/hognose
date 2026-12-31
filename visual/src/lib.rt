@@ -44,6 +44,7 @@ mod registered;
 mod viewport;
 pub mod outline;
 pub mod scroll_snap;
+pub mod shared;
 pub mod textline;
 pub mod scrollbar;
 pub mod tiles;
@@ -95,6 +96,7 @@ use css::selector::{Tree, parse_list};
 use css::syntax::{Tok, tokenize};
 use html::{Dom, Quirks, Tag};
 pub use decor::Decor;
+pub use shared::Visuals;
 pub use flow::{Clear, Float, Flow, Justify, Place, Position};
 pub use grid::{Area, Areas, Grid, Grids, Line, Size, Track, Tracks};
 pub use values::{BorderStyle, Family, VAlign};
@@ -127,7 +129,7 @@ pub enum LineHeight {
     Px(i64),
 }
 
-#[derive(Clone, Copy, Drop)]
+#[derive(Clone, Copy, Drop, PartialEq)]
 pub struct Sides {
     pub top: Len,
     pub right: Len,
@@ -137,7 +139,7 @@ pub struct Sides {
 
 /// A border side: its width in 1/64 pixels (0 unless it has a visible style), its style and its
 /// color.
-#[derive(Clone, Copy, Drop)]
+#[derive(Clone, Copy, Drop, PartialEq)]
 pub struct Border {
     pub width: i64,
     pub style: BorderStyle,
@@ -149,7 +151,7 @@ pub struct Border {
 }
 
 /// An element's computed box properties.
-#[derive(Clone, Copy, Drop)]
+#[derive(Clone, Copy, Drop, PartialEq)]
 pub struct Visual {
     /// How the box is broken across columns and lines, and trimmed (`fragment`).
     pub fragment: fragment::Fragment,
@@ -1270,13 +1272,12 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     for k in 0..decor::COUNT {
         ds.push(spec(DECOR + k));
     }
-    v.decor = decor::resolve(ds.as_slice(), &b, c.table.as_slice(), v.color);
+    v.decor = decor::resolve(ds.as_slice(), &b, c.table.as_slice(), v.color, &mut out.gradients);
     let d = |k: usize| if k < ds.len() { ds[k] } else { Spec::Initial };
     v.decor.back = backdrop::resolve_in(d(decor::IMAGE), d(decor::REPEAT), d(decor::POSITION), d(decor::SIZE), d(decor::CLIP), d(decor::ORIGIN), c.table.as_slice(), &b, &mut out.urls);
-    if v.decor.gradient.is_some() {
+    if v.decor.gradients != 0 {
         if let Some(t) = tiles::resolve(&v.decor.layers, d(decor::REPEAT), d(decor::POSITION), d(decor::SIZE), c.table.as_slice(), &b) {
-            out.tiles.push(t);
-            v.decor.tiles = out.tiles.len().min(u32::MAX as usize) as u32;
+            v.decor.tiles = shared::numbered(&mut out.tiles, t);
         }
     }
     v.decor.mask = backdrop::resolve(d(decor::MASK), d(decor::MASK_REPEAT), d(decor::MASK_POSITION), d(decor::MASK_SIZE), c.table.as_slice(), &b, &mut out.urls);
@@ -1369,19 +1370,19 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
 /// user-agent style sheet, the presentational attributes, the author style sheets `sheets` (in
 /// order) and the `style` attributes, for a viewport `vw` × `vh` pixels. A node that is not an
 /// element gets its parent's inherited values.
-pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> Vec<Visual> {
+pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> Visuals {
     compute_grids(dom, root, sheets, vw, vh, &[]).0
 }
 
 /// `compute`'s values, and the track lists and areas of the grid containers among them.
-pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, styles: &[css::cascade::Style]) -> (Vec<Visual>, Grids) {
+pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, styles: &[css::cascade::Style]) -> (Visuals, Grids) {
     compute_sized(dom, root, &Sheets::new(sheets, Some(Screen { width: vw, height: vh })), vw, vh, &[], styles)
 }
 
 /// Whether any element is a container (`container-type`), whose size the `cq` units in it are
 /// of: then a page is laid out once to know the containers' sizes, and again with them.
-pub fn has_containers(visuals: &[Visual]) -> bool {
-    for v in visuals {
+pub fn has_containers(visuals: &Visuals) -> bool {
+    for v in visuals.distinct() {
         if v.flow.container > 0 {
             return true;
         }
@@ -1401,7 +1402,7 @@ fn directions(styles: &[css::cascade::Style]) -> Vec<bool> {
 /// `compute_grids`, for sheets read already (for a screen `vw` × `vh`), with the content sizes
 /// of the containers (`container-type`) known from a layout, by node (1/64 pixels; -1 for not
 /// known), for the `cq` units in them and the rules in `@container` blocks.
-pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, sizes: &[container::Container], styles: &[css::cascade::Style]) -> (Vec<Visual>, Grids) {
+pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, sizes: &[container::Container], styles: &[css::cascade::Style]) -> (Visuals, Grids) {
     let c = compute_timed(dom, root, sheets, vw, vh, sizes, styles, None);
     (c.visuals, c.grids)
 }
@@ -1410,7 +1411,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
 /// the page has any), and what `display` is for the elements it changes for.
 #[derive(Drop)]
 pub struct Computed {
-    pub visuals: Vec<Visual>,
+    pub visuals: Visuals,
     pub grids: Grids,
     pub past: Option<transition::Past>,
     pub shown: Vec<(usize, css::cascade::Display)>,
@@ -1429,10 +1430,9 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
     let mut tables = table_boxes(styles);
     let mut contents = contents_boxes(styles);
     let displays: Vec<css::cascade::Display> = styles.iter().map(|s| s.display).collect();
-    let mut styles: Vec<Visual> = Vec::with_capacity(n);
+    let mut styles = Visuals::new(n);
     let mut map_of: Vec<usize> = Vec::new();
     for _ in 0..n {
-        styles.push(initial());
         c.matched.push(Vec::new());
         if reverts {
             c.log.push(Vec::new());
@@ -1491,7 +1491,7 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
         }
         let parent = match dom.parent(e) {
             Some(p) => {
-                if p < styles.len() && dom.element(p).is_some() { styles[p] } else { initial() }
+                if dom.element(p).is_some() { *styles.at(p) } else { initial() }
             }
             None => initial(),
         };
@@ -1644,8 +1644,10 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             if first {
                 viewport::of_root(&mut v);
             } else if dom.is_html(e, Tag::Body) {
-                if let Some(root) = dom.parent(e).filter(|&p| dom.is_html(p, Tag::Html) && top_of(dom, p)).and_then(|p| styles.get_mut(p)) {
-                    viewport::of_body(&mut v, root);
+                if let Some(p) = dom.parent(e).filter(|&p| dom.is_html(p, Tag::Html) && top_of(dom, p)) {
+                    let mut root = *styles.at(p);
+                    viewport::of_body(&mut v, &mut root);
+                    styles.set(p, root);
                 }
             }
             if first {
@@ -1696,9 +1698,11 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
         }
         // The body's `::-webkit-scrollbar` rules are the viewport's before the root's.
         if v.bars[1] >= 0 && dom.is_html(e, Tag::Body) {
-            if let Some(root) = dom.parent(e).and_then(|p| styles.get_mut(p)) {
-                if root.scrollbar == scrollbar::AUTO && !root.colored && dom.parent(e) != Some(e) {
+            if let Some(p) = dom.parent(e) {
+                let mut root = *styles.at(p);
+                if root.scrollbar == scrollbar::AUTO && !root.colored && p != e {
                     root.frame = scrollbar::room(root.flow.gutter, v.bars[1], false);
+                    styles.set(p, root);
                 }
             }
         }
@@ -1713,9 +1717,7 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                 }
             }
         }
-        if e < styles.len() {
-            styles[e] = v;
-        }
+        styles.set(e, v);
     }
     grids.math = core::mem::take(&mut c.math);
     zoom::apply(dom, &mut styles, &mut grids);

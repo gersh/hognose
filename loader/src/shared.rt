@@ -13,6 +13,7 @@
 //!   empty one, and what it stores is added when both are done (`absorb`).
 
 use std::sync::{Arc, Mutex};
+use budget::{Memory, Room};
 use crate::Fetcher;
 
 #[derive(Drop)]
@@ -30,13 +31,22 @@ pub struct Shared {
     cookie_file: Option<Vec<u8>>,
     storage_file: Option<Vec<u8>>,
     cache_file: Option<Vec<u8>>,
+    /// The account the pages take their memory from, if there is one, and the cache's room in it.
+    memory: Option<Memory>,
+    cache_room: Room,
 }
 
 pub type Common = Arc<Mutex<Shared>>;
 
 /// `f`'s cookies, storage and cache, and their files, to be shared by it and the fetchers made
-/// from it (`another`).
-pub fn share(f: &mut Fetcher) -> Common {
+/// from it (`another`), which all take their memory from `memory`, if it is one.
+#[partial]
+#[unconfined]
+pub fn share(f: &mut Fetcher, memory: Option<Memory>) -> Common {
+    let mut cache_room = Room::of(&memory, cache::MAX_BYTES);
+    f.pool.cache = fitted(core::mem::replace(&mut f.pool.cache, cache::new_cache()), &mut cache_room);
+    f.pool.memory = memory.clone();
+    f.rooms = crate::memory::rooms(&memory);
     let common = Arc::new(Mutex::new(Shared {
         jar: f.jar.clone(),
         version: 0,
@@ -47,6 +57,8 @@ pub fn share(f: &mut Fetcher) -> Common {
         cookie_file: f.cookie_file.clone(),
         storage_file: f.storage_file.clone(),
         cache_file: f.cache_file.clone(),
+        memory,
+        cache_room,
     }));
     f.seen = f.jar.clone();
     f.version = 0;
@@ -63,6 +75,12 @@ pub fn another(common: &Common, snapshot: &Arc<Vec<u8>>, fonts: &Option<Arc<Vec<
     f.snapshot = snapshot.clone();
     f.fonts = fonts.clone();
     f.version = u64::MAX;
+    let memory = {
+        let g = common.lock();
+        g.memory.clone()
+    };
+    f.pool.memory = memory.clone();
+    f.rooms = crate::memory::rooms(&memory);
     sync(&mut f);
     f
 }
@@ -158,9 +176,21 @@ pub fn leave(f: &mut Fetcher) {
             Some(c) => absorb(c, mine),
             None => mine,
         };
-        g.cache = Some(whole);
+        g.cache = Some(fitted(whole, &mut g.cache_room));
     }
     sync(f);
+}
+
+/// The cache `c` in `room`, or an empty one if the browser has no memory for it.
+#[partial]
+#[unconfined]
+fn fitted(c: cache::Cache, room: &mut Room) -> cache::Cache
+    ensures { result.bytes ≤ room.new.bytes }
+{
+    if room.need(c.bytes) {
+        return c;
+    }
+    cache::new_cache()
 }
 
 /// The two caches as one: for a key both have, the entry stored last. Past the bounds

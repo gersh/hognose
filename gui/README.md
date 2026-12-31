@@ -106,6 +106,13 @@ the page the last one left.
     it was last laid out, and is not laid out again until the window changes size;
   - a page that sends the browser on, to itself or to others, 20 times in a row, each within 10 s
     of the last and without the user doing anything.
+- **Memory** (`room.rt`). All pages together take at most 780 MiB of an account
+  ([budget](../budget/README.md)), so that the process stays under 1 GB. When what is left runs
+  low (128 MiB, or 448 MiB as a page is about to load), the tabs behind give theirs up, the one
+  shown the longest ago first: its page, engine, layout and pictures are dropped, its title,
+  address and history kept, and it loads again when it is shown, at the place it was scrolled to.
+  A tab still loading, one a form was sent for and one with something typed or chosen in it are
+  left alone. A page that still doesn't fit is shown in part or as it was, with a notice.
 - **What a page does by itself once it has loaded** (timers, animation frames, workers, the
   layouts and pictures they make, and loads it goes to) takes a share of the processor, about a
   fifth of a core (`share.rt`): endless timers and animations are not stopped, they are shown
@@ -192,19 +199,21 @@ its end (`gui`). Two more are in the share of the processor a page gets: its pur
 more than its brim (`share::filled`), and a page with something in its purse isn't made to wait
 (`share::debt`). All refused. The developer tools' own four are in `devtools`.
 
-Not proved: that what is shown is what a browser would show, that the window answers in time,
-and that a page keeps within some amount of memory. The tests check those.
+Not proved: that what is shown is what a browser would show, and that the window answers in time.
+Of memory, what is granted to the pages is proved to stay within its total
+([budget/README.md](../budget/README.md)); that the process stays under 1 GB is measured.
 
 ## How it is tested
 
-`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 32 cases: scripts, promise
+`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 35 cases: scripts, promise
 jobs, regular expressions, workers, navigations and layouts that never end, at load and after it
 (the window must answer, stop them, say so and go on); endless timers and animations and busy
 workers, which must leave the processor alone; loads side by side and behind another tab; a fetch
 and a scroll while the page is busy; Escape; a click while the scripts are busy; pages of many
 elements, whose time must grow with their size and not its square; and an image, canvases and
-nodes that would fill the memory. `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
-heavy pages. A click that waits for a slow layout shows the strip meanwhile, and a transition
+nodes that would fill the memory; and tabs that need more together than there is (the oldest
+rests and comes back where it was; one typed in stays). `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
+heavy pages, forty tabs among them. A click that waits for a slow layout shows the strip meanwhile, and a transition
 that pointing at something starts is shown to its end at once.
 
 `tests/run_gui_moving_tests.py` runs transitions in real time: a hovered box, a menu with a delay,

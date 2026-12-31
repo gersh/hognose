@@ -19,7 +19,7 @@ use boxes::paint::Bitmap;
 
 use crate::pictures::MAX_BYTES;
 use crate::webfonts::{MAX_FONTS, fetch_fonts};
-use crate::{Fetcher, Pictures, SEEN_PIXELS, base_url, decode, fetch_pictures, image_sources, is_html, is_text, no_pictures, plain_html, policy, same_origin, send_with, sheets_of, uses_of};
+use crate::{Fetcher, Pictures, SEEN_PIXELS, base_url, decode, fetch_pictures, image_sources, is_html, is_text, in_room, pictures_of, plain_html, policy, same_origin, send_with, sheets_of, uses_of};
 
 /// Whether `got`, fetched for a frame of the page at `page`, may be shown there: `may_frame_in`
 /// with the page alone.
@@ -138,10 +138,38 @@ pub fn fetch_frames(sources: &[(Vec<usize>, Url)], page: &Url, f: &mut Fetcher) 
         // A frame in a `srcdoc` frame is in documents of the page's origin alone.
         first.push(Wanted { path: path.clone(), url: url.clone(), ancestors: vec![page.clone()], by: None });
     }
-    let mut store = no_pictures();
+    let mut store = store_of(f);
     let mut bytes: usize = 0;
     let mut fonts: usize = 0;
-    descend(first, f, &mut store, &mut bytes, &mut fonts)
+    let docs = descend(first, f, &mut store, &mut bytes, &mut fonts);
+    f.rooms.frames = store.into_room();
+    docs
+}
+
+/// A store for the images of frames, in the page's room for them: they stay in it as long as the
+/// page does (`kept` says when some went).
+#[partial]
+#[unconfined]
+fn store_of(f: &mut Fetcher) -> Pictures {
+    in_room(core::mem::replace(&mut f.rooms.frames, budget::Room::fixed(0)))
+}
+
+/// Gives back the room of the images that no frame of `pages`, the page's now, has.
+#[partial]
+#[unconfined]
+pub fn kept(pages: &[Page], f: &mut Fetcher) {
+    let mut bytes: usize = 0;
+    for p in pages {
+        for b in p.bitmaps.as_slice() {
+            bytes = bytes.saturating_add(b.rgba.len());
+        }
+        for b in p.backgrounds.as_slice() {
+            bytes = bytes.saturating_add(b.2.rgba.len());
+        }
+    }
+    if bytes < f.rooms.frames.bytes() {
+        f.rooms.frames.close(bytes);
+    }
 }
 
 /// A frame's document to fetch: the frame's path (`Page::path`), the URL, the URLs of the documents
@@ -223,12 +251,15 @@ pub fn navigate_frame(path: Vec<usize>, url: &Url, by: Option<Url>, ancestors: V
         },
     };
     if fetchable && allowed && ancestors.len() > 0 {
-        let mut store = no_pictures();
+        // Beside the images of the page's other frames, which stay.
+        let held = f.rooms.frames.bytes();
+        let mut store = pictures_of(&f.rooms.memory);
         let mut bytes: usize = 0;
         let mut fonts: usize = 0;
         let first = vec![Wanted { path: path.clone(), url: url.clone(), ancestors, by }];
         // The frame's own document comes first: the others are found in it.
         let docs = descend(first, f, &mut store, &mut bytes, &mut fonts);
+        let _ = f.rooms.frames.need(held.saturating_add(store.bytes()));
         if docs.len() > 0 {
             return docs;
         }
@@ -266,6 +297,9 @@ fn fetch_frame(w: &Wanted, f: &mut Fetcher, store: &mut Pictures, bytes: &mut us
     } else {
         return None
     };
+    if !crate::memory::text(f, html.len()) {
+        return None;
+    }
     Some(page_of(w, html, &got, f, store, bytes, fonts, depth))
 }
 

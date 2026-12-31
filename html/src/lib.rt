@@ -11,7 +11,7 @@ pub mod serialize;
 pub mod tags;
 mod tree;
 
-pub use dom::{Attribute, Data, Dom, Element, Node, Ns, Quirks, MAX_NODES};
+pub use dom::{Attribute, Data, Dom, Element, Node, Ns, Quirks, ATTRIBUTE, MAX_NODES, NODE};
 pub use tags::Tag;
 
 use tags::tag_of;
@@ -134,11 +134,32 @@ impl Builder {
     }
 }
 
+/// What the nodes `token` makes hold (`Dom::weight`), about.
+fn weight(token: &Token) -> usize {
+    match token {
+        Token::Character(t) => t.len(),
+        Token::Comment(t) => t.len(),
+        Token::StartTag(name, attrs, _) => {
+            let mut sum = name.len();
+            for a in attrs.as_slice() {
+                sum = sum.saturating_add(ATTRIBUTE).saturating_add(a.name.len()).saturating_add(a.value.len());
+            }
+            sum
+        }
+        _ => 0,
+    }
+}
+
 impl Sink for Builder {
     fn process(&mut self, token: Token) -> Switch {
         self.switch = Switch::Stay;
         // A full document takes no more: the rest of the input is left out.
-        if self.dom.len() >= MAX_NODES {
+        if self.dom.full() || self.over {
+            return self.switch;
+        }
+        self.held = self.held.saturating_add(weight(&token));
+        if self.dom.len().saturating_mul(NODE).saturating_add(self.held) > self.room {
+            self.over = true;
             return self.switch;
         }
         self.token(token);
@@ -158,36 +179,57 @@ impl Sink for Builder {
 pub struct Parsed {
     pub dom: Dom,
     pub out_of_fuel: bool,
+    /// Whether the rest of the input was left out, for want of room.
+    pub cut: bool,
     /// The node whose children are what was parsed: the document, or the fragment's root.
     pub root: usize,
 }
 
 /// Parses a document. `input` should have had its newlines normalized.
 pub fn parse(input: &[u8]) -> Parsed {
+    parse_within(input, usize::MAX)
+}
+
+/// `parse`, for a document of about `room` bytes (`Dom::bytes`): once it takes them, the rest of
+/// the input is left out.
+pub fn parse_within(input: &[u8], room: usize) -> Parsed {
     let mut b = Builder::new();
+    b.room = room;
+    b.dom.limit(room / NODE);
     let _errors = tokenize_into(input, State::Data, &mut b);
     b.run(&Tok::Eof);
+    let cut = b.over || b.dom.full();
     let Builder { dom, out_of_fuel, .. } = b;
-    Parsed { dom, out_of_fuel, root: 0 }
+    Parsed { dom, out_of_fuel, cut, root: 0 }
 }
 
 /// Parses `input` as the contents of an element named `name` (lowercase) in `ns`: the HTML fragment
 /// parsing algorithm. The fragment is the children of `root` in the result.
 pub fn parse_fragment(input: &[u8], ns: Ns, name: &[u8]) -> Parsed {
+    parse_fragment_within(input, ns, name, usize::MAX)
+}
+
+/// `parse_fragment`, for a result of about `room` bytes, as `parse_within`.
+pub fn parse_fragment_within(input: &[u8], ns: Ns, name: &[u8], room: usize) -> Parsed {
     let mut b = Builder::new();
     let tag = tag_of(tree::lowercase(name).as_slice());
     // A new document has room for these two.
     let Some(context) = b.create(ns, tag, name, Vec::new()) else {
+        let cut = b.over || b.dom.full();
         let Builder { dom, out_of_fuel, .. } = b;
-        return Parsed { dom, out_of_fuel, root: 0 };
+        return Parsed { dom, out_of_fuel, cut, root: 0 };
     };
     b.context = Some(context);
     let Some(root) = b.create(Ns::Html, Tag::Html, b"html", Vec::new()) else {
+        let cut = b.over || b.dom.full();
         let Builder { dom, out_of_fuel, .. } = b;
-        return Parsed { dom, out_of_fuel, root: 0 };
+        return Parsed { dom, out_of_fuel, cut, root: 0 };
     };
     b.dom.append(0, root);
     b.open.push(root);
+    // (The two above don't count: a fragment has room for its root.)
+    b.room = room;
+    b.dom.limit((room / NODE).saturating_add(3));
     if ns == Ns::Html && tag == Tag::Template {
         b.templates.push(tree::Mode::InTemplate);
     }
@@ -205,6 +247,7 @@ pub fn parse_fragment(input: &[u8], ns: Ns, name: &[u8]) -> Parsed {
     };
     let _errors = tokenize_into(input, initial, &mut b);
     b.run(&Tok::Eof);
+    let cut = b.over || b.dom.full();
     let Builder { dom, out_of_fuel, .. } = b;
-    Parsed { dom, out_of_fuel, root }
+    Parsed { dom, out_of_fuel, cut, root }
 }

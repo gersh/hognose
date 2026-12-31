@@ -1,0 +1,151 @@
+//! What the scripts may keep in the page: `Page::room` bytes of nodes, text and attributes, as the
+//! embedder last set it, from the browser's account. Every call that would add some is charged
+//! for it first (`allows`), and one there is no room for is refused: the scripts get an
+//! out-of-memory error (`FULL`), and the page stays as it was.
+//!
+//! What a node is counted as is `html::Dom::bytes`'s estimate, not what the allocator gives it.
+//! Nodes are never given back (a script may hold any of them), but text and attributes written
+//! over or taken out are: `charged` counts all that was written, and once that comes to more than the
+//! room, what is there is weighed again if enough of it is gone (`freed`).
+
+use html::{ATTRIBUTE, NODE};
+use crate::Page;
+
+/// Charges the page `more` bytes; false, and nothing is charged, if it has no room for them.
+pub fn charge(p: &mut Page, more: usize) -> bool
+    ensures { p.old.charged ≤ p.old.room → p.new.charged ≤ p.new.room }
+    ensures { p.new.room ≡ p.old.room }
+    ensures { p.new.cookie_context ≡ p.old.cookie_context }
+    ensures { result ≡ true → more ≤ p.new.charged }
+{
+    if p.charged > p.room || more > p.room - p.charged {
+        // Weighed again only once a good deal is gone, so that filling it takes no longer.
+        if p.freed < p.room / 8 {
+            return false;
+        }
+        let now = p.dom.bytes();
+        p.weighed = now;
+        p.freed = 0;
+        p.charged = if now < p.room { now } else { p.room };
+        if more > p.room - p.charged {
+            return false;
+        }
+    }
+    p.charged += more;
+    true
+}
+
+/// The bytes there is room for still.
+pub fn left(p: &Page) -> usize {
+    p.room.saturating_sub(p.charged)
+}
+
+/// Weighs what is in the page, if it wasn't yet.
+pub fn weigh(p: &mut Page) {
+    if p.weighed == 0 {
+        let now = p.dom.bytes();
+        p.weighed = now;
+        p.charged = now;
+    }
+}
+
+/// The scripts' room from now on: `room` bytes.
+pub fn set(p: &mut Page, room: usize)
+    ensures { p.new.room ≡ room }
+    ensures { p.new.charged ≡ p.old.charged }
+{
+    p.room = room;
+    p.dom.limit(room / NODE);
+}
+
+/// The bytes the page keeps, about: its document, the images' and responses' text it holds for the
+/// scripts.
+pub fn held(p: &Page) -> usize {
+    let mut sum = p.charged.saturating_add(p.out.len()).saturating_add(p.last_response.len());
+    for e in p.events.as_slice() {
+        sum = sum.saturating_add(e.text.len());
+    }
+    if let Some(d) = &p.composed {
+        sum = sum.saturating_add(d.len().saturating_mul(NODE));
+    }
+    sum
+}
+
+/// The bytes of its canvases' and images' pixels: a canvas's twice, since the window keeps the
+/// picture of it that it last drew while the scripts draw on.
+pub fn pixels(p: &Page) -> usize
+    ensures { p.now.image_bytes ≤ result }
+{
+    let mut sum: usize = 0;
+    for s in p.canvases.as_slice() {
+        sum = sum.saturating_add(s.rgba.len().saturating_mul(2));
+    }
+    p.image_bytes.saturating_add(sum)
+}
+
+/// Whether call `op` on node `a` (and those under it, if `deep`), with text `s`, may go on: it is charged for what it adds. (What
+/// markup makes is known once it is parsed, within the room there is: `added`.)
+pub fn allows(p: &mut Page, op: u64, a: Option<usize>, deep: bool, s: &[u8]) -> bool
+    ensures { p.old.charged ≤ p.old.room → p.new.charged ≤ p.new.room }
+    ensures { p.new.cookie_context ≡ p.old.cookie_context }
+{
+    let creates = (op >= crate::CREATE_ELEMENT && op <= crate::CREATE_FRAGMENT) || op == crate::CREATE_DOCUMENT || op == crate::CREATE_DOCTYPE;
+    let parses = op == crate::PARSE_DOCUMENT || op == crate::PARSE_FRAGMENT || op == crate::PARSE_XML;
+    if (creates || parses || op == crate::CLONE) && p.dom.full() {
+        return false;
+    }
+    if creates {
+        return charge(p, NODE.saturating_add(s.len()));
+    }
+    if let Some(n) = a {
+        if op == crate::SET_DATA {
+            p.freed = p.freed.saturating_add(p.dom.weight(n));
+        } else if op == crate::REMOVE_ATTR {
+            if let Some(v) = p.dom.attribute(n, s) {
+                p.freed = p.freed.saturating_add(ATTRIBUTE).saturating_add(v.len());
+            }
+        } else if op == crate::SET_ATTR {
+            // (It may have been there, as long.)
+            p.freed = p.freed.saturating_add(s.len());
+        }
+    }
+    if op == crate::SET_DATA {
+        return charge(p, s.len());
+    }
+    if op == crate::SET_ATTR {
+        return charge(p, ATTRIBUTE.saturating_add(s.len()));
+    }
+    if op == crate::CLONE {
+        let more = match a {
+            Some(n) => crate::edit::weight(&p.dom, n, deep),
+            None => 0,
+        };
+        return charge(p, more);
+    }
+    if op == crate::PARSE_XML {
+        let mut more = s.len();
+        for &c in s {
+            if c == b'=' {
+                more = more.saturating_add(ATTRIBUTE);
+            } else if c == b'<' {
+                more = more.saturating_add(NODE);
+            }
+        }
+        return charge(p, more);
+    }
+    true
+}
+
+/// Charges for the nodes from `first` on, which a parse just added.
+pub fn added(p: &mut Page, first: usize)
+    ensures { p.old.charged ≤ p.old.room → p.new.charged ≤ p.new.room }
+    ensures { p.new.cookie_context ≡ p.old.cookie_context }
+{
+    let mut more: usize = 0;
+    for n in first..p.dom.len() {
+        more = more.saturating_add(NODE).saturating_add(p.dom.weight(n));
+    }
+    if !charge(p, more) && p.charged < p.room {
+        p.charged = p.room;
+    }
+}

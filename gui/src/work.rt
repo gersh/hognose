@@ -114,6 +114,8 @@ pub struct Setting {
     pub coming: bool,
     /// Whether its layout was stopped: it isn't laid out again.
     pub given_up: bool,
+    /// The account its layout takes its memory from.
+    pub memory: budget::Memory,
     pub trace: bool,
     pub watch: crate::watch::Watch,
     /// Set when the layout has taken too long, and when nobody wants the page any more.
@@ -136,6 +138,8 @@ pub struct Done {
     pub heard: bool,
     /// Whether the layout was stopped.
     pub gave_up: bool,
+    /// Whether there was no memory for it.
+    pub full: bool,
     /// The processor time it took, in microseconds.
     pub micros: u64,
 }
@@ -151,12 +155,10 @@ pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
     let come = arrived.is_some();
     if let Some(a) = arrived {
         w.f = Some(a.f);
-        if let Some((pictures, frames)) = a.pictures {
+        if let (Some((pictures, frames)), Some(f)) = (a.pictures, &mut w.f) {
             w.frames = frames;
-            let (urls, pictures) = pictures.into_parts();
-            for (url, picture) in urls.into_iter().zip(pictures.into_iter()) {
-                let _ = w.images.add(url, picture);
-            }
+            loader::frames::kept(w.frames.as_slice(), f);
+            w.images.join(pictures);
             lay = true;
         }
     }
@@ -227,6 +229,7 @@ pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
     let mut out: Option<Arranged> = None;
     let mut uses: Option<u8> = None;
     let mut gave_up = false;
+    let mut full = false;
     let mut laid = false;
     // The page isn't shown as its scripts have it half done, but for a window of another size.
     let halfway = match (&w.source, &s.arranged) {
@@ -245,14 +248,23 @@ pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
     if lay && !going && dom_of(&w).len() > crate::stopped::MOST_NODES {
         gave_up = true;
     } else if lay && !going {
-        let thread = crate::watch::enter(&s.watch, &s.stop);
-        let (a, u) = arrange(&mut w, &s);
-        crate::watch::leave(&s.watch, thread);
-        gave_up = css::stop::stopped(Some(&s.stop));
-        if !gave_up {
-            out = Some(a);
-            uses = Some(u);
-            laid = true;
+        match crate::room::layout(dom_of(&w), &s.memory) {
+            Some(room) => {
+                let thread = crate::watch::enter(&s.watch, &s.stop);
+                let (mut a, u) = arrange(&mut w, &s);
+                crate::watch::leave(&s.watch, thread);
+                gave_up = css::stop::stopped(Some(&s.stop));
+                if !gave_up {
+                    a.held = crate::room::keep(room, &a);
+                    if s.trace {
+                        crate::room::trace(&s.memory);
+                    }
+                    out = Some(a);
+                    uses = Some(u);
+                    laid = true;
+                }
+            }
+            None => full = true,
         }
     } else if frames.len() > 0 {
         let from = match out.take() {
@@ -271,7 +283,7 @@ pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
         _ => None,
     };
     let micros = loader::effort::micros(&effort);
-    Done { work: w, arranged: out, laid, owed, uses, next, link, heard, gave_up, micros }
+    Done { work: w, arranged: out, laid, owed, uses, next, link, heard, gave_up, full, micros }
 }
 
 /// Fetches the new document of a frame, and those of the frames in it, in place of the old ones;
@@ -298,6 +310,7 @@ fn navigate(w: &mut Work, going: Going, target: Target) -> bool {
             w.frames.push(p);
         }
     }
+    loader::frames::kept(w.frames.as_slice(), f);
     if let Some(c) = &f.common {
         let _ = loader::shared::save(c);
     }
@@ -438,7 +451,7 @@ fn boxes_with<'a>(w: &'a Work, s: &'a Setting, a: &'a Arranged, controls: &'a [C
     Boxes {
         dom: &a.dom,
         styles: a.styles.as_slice(),
-        visuals: a.visuals.as_slice(),
+        visuals: &a.visuals,
         grids: &a.grids,
         fonts: fonts_of(w, s),
         faces: w.faces.as_slice(),
@@ -514,7 +527,7 @@ fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
     let screen = Some(css::media::Screen { width: s.width, height: s.height });
     let mut sheets = read(w, s.width, s.height);
     let now = crate::moving::now(&mut w.moving);
-    let mut drawn = dom_of(w).copy();
+    let mut drawn = dom_of(w).copy_attached();
     let total = drawn.len();
     // The document's element: what `boxes` lays out (scripts may have replaced it).
     let root = root_of(&drawn);
@@ -592,7 +605,7 @@ fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
         let d = Boxes {
             dom,
             styles: styles.as_slice(),
-            visuals: visuals.as_slice(),
+            visuals: &visuals,
             grids: &grids,
             fonts: fonts_of(w, s),
             faces: w.faces.as_slice(),
@@ -638,6 +651,7 @@ fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
         width: s.width,
         height: s.height,
         frame_sizes,
+        held: Arc::new(budget::Room::fixed(0)),
     };
     (a, uses)
 }

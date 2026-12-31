@@ -1,0 +1,133 @@
+//! Grants held by the browser's threads, from one account behind a lock.
+
+use std::sync::{Arc, Mutex};
+use crate::account::{Account, Grant, open};
+
+pub type Memory = Arc<Mutex<Account>>;
+
+pub fn account_of(total: usize) -> Memory {
+    Arc::new(Mutex::new(open(total)))
+}
+
+/// A grant, given back when this is dropped.
+pub struct Share {
+    of: Memory,
+    grant: Option<Grant>,
+    bytes: usize,
+    /// Of them, those that are lent for a step.
+    lent: usize,
+}
+
+impl Share {
+    /// A share of `of`, of nothing yet.
+    #[partial]
+    #[unconfined]
+    pub fn new(of: &Memory) -> Share {
+        let grant = {
+            let mut a = of.lock();
+            a.grant()
+        };
+        Share { of: of.clone(), grant: Some(grant), bytes: 0, lent: 0 }
+    }
+
+    /// The bytes it is of.
+    #[total]
+    pub fn bytes(&self) -> usize
+        ensures { result ≡ self.now.bytes }
+    {
+        self.bytes
+    }
+
+    /// The account it is from.
+    #[total]
+    pub fn memory(&self) -> Memory {
+        self.of.clone()
+    }
+
+    /// Makes it one of `want` bytes, or of as many as there are: how many it is of now.
+    #[partial]
+    #[unconfined]
+    pub fn settle(&mut self, want: usize) -> usize
+        ensures { result ≡ self.new.bytes }
+        ensures { result ≤ want ⊎ result ≡ self.old.bytes }
+    {
+        if want == self.bytes && self.lent == 0 {
+            return want;
+        }
+        if let Some(g) = &self.grant {
+            let mut a = self.of.lock();
+            self.bytes = a.settle(g, want);
+            a.lend(self.lent, 0);
+            self.lent = 0;
+        }
+        self.bytes
+    }
+
+    /// Makes it one of `want` bytes, if there are as many; else it stays as it is.
+    #[partial]
+    #[unconfined]
+    pub fn reach(&mut self, want: usize) -> bool
+        ensures { result ≡ true → self.new.bytes ≡ want }
+        ensures { result ≡ false → self.new.bytes ≡ self.old.bytes }
+    {
+        let Some(g) = &self.grant else {
+            return false
+        };
+        let mut a = self.of.lock();
+        if a.settle(g, want) == want {
+            self.bytes = want;
+            a.lend(self.lent, 0);
+            self.lent = 0;
+            return true;
+        }
+        a.settle(g, self.bytes);
+        false
+    }
+
+    /// Makes it one of `used` bytes and of up to `more` besides, but no more than three quarters of
+    /// what is left, so that others find something too: how many it is of now.
+    #[partial]
+    #[unconfined]
+    pub fn spread(&mut self, used: usize, more: usize) -> usize
+        ensures { result ≡ self.new.bytes }
+    {
+        if let Some(g) = &self.grant {
+            let mut a = self.of.lock();
+            a.settle(g, used);
+            let left = a.left();
+            self.bytes = a.settle(g, used.saturating_add(more.min(left - left / 4)));
+            let lent = self.bytes.saturating_sub(used);
+            a.lend(self.lent, lent);
+            self.lent = lent;
+        }
+        self.bytes
+    }
+}
+
+impl Drop for Share {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Some(g) = self.grant.take() {
+            let mut a = self.of.lock();
+            a.close(g);
+            a.lend(self.lent, 0);
+        }
+    }
+}
+
+/// The bytes left in `m`.
+#[partial]
+#[unconfined]
+pub fn left(m: &Memory) -> usize {
+    let a = m.lock();
+    a.left()
+}
+
+/// The bytes left in `m`, once those lent for a step are back.
+#[partial]
+#[unconfined]
+pub fn spare(m: &Memory) -> usize {
+    let a = m.lock();
+    a.spare()
+}

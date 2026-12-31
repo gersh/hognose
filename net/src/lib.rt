@@ -12,6 +12,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::RefPath;
 use std::time::Duration;
 use std::sync::{Arc, Mutex};
+use budget::{Memory, Room};
 use cookie::Jar;
 use web::http::{self, Header, Response, header, is_method, message_end, parse_response, port_of, redirect};
 use web::url::{Url, percent_decode, path_text, serialize};
@@ -85,6 +86,8 @@ pub struct Fetched {
     /// The last response's `Content-Disposition` (empty if none): `attachment` asks for a
     /// download.
     pub disposition: Vec<u8>,
+    /// The browser's memory that the body has (`budget`), given back with the last copy of this.
+    pub held: Arc<Room>,
 }
 
 /// A response's CORS headers.
@@ -235,7 +238,7 @@ fn file_type(path: &[u8]) -> &'static [u8] {
 /// Reads a `file:` URL.
 #[partial]
 #[unconfined]
-fn read_file(url: &Url) -> Result<Fetched, Failure> {
+fn read_file(url: &Url, memory: &Option<Memory>) -> Result<Fetched, Failure> {
     match &url.host {
         Some(h) => {
             if h.len() > 0 {
@@ -248,6 +251,10 @@ fn read_file(url: &Url) -> Result<Fetched, Failure> {
     let Ok(body) = fs::read(RefPath::new(RefOsStr::from_bytes(path.as_slice()))) else {
         return Err(Failure::File)
     };
+    let mut room = Room::of(memory, usize::MAX);
+    if !room.need(body.len()) {
+        return Err(Failure::TooLarge);
+    }
     Ok(Fetched {
         url: url.clone(),
         status: 200,
@@ -259,25 +266,25 @@ fn read_file(url: &Url) -> Result<Fetched, Failure> {
         csp: Vec::new(),
         frame_options: Vec::new(),
         disposition: Vec::new(),
+        held: Arc::new(room),
     })
 }
 
 /// Reads a response from `from`: until `message_end` says it is whole (`head` for a `HEAD`
-/// request), or it ends, fails, or passes `MAX_RESPONSE`. Also says whether the connection can
+/// request), or it ends, fails, or has no more of `room`. Also says whether the connection can
 /// carry another request.
 #[partial]
 #[unconfined]
-fn read_response<R: Read>(from: &mut R, head: bool) -> Result<(Vec<u8>, bool), Failure> {
+fn read_response<R: Read>(from: &mut R, head: bool, room: &mut Room) -> Result<(Vec<u8>, bool), Failure>
+    ensures { elim result [ | Ok r ↦ length r.0 ≤ room.new.bytes | Err _ ↦ ⊤ ] }
+{
     let mut raw = Vec::new();
     let mut buffer = [0u8; 16384];
-    loop {
+    'more: loop {
         match from.read(&mut buffer) {
             Ok(0) => return Ok((raw, false)),
             Ok(n) => {
-                if n <= buffer.len() {
-                    raw.extend_from_slice(&buffer[..n]);
-                }
-                if raw.len() > MAX_RESPONSE {
+                if n <= buffer.len() && !room.append(&mut raw, &buffer[..n]) {
                     return Err(Failure::TooLarge);
                 }
                 if let Some((e, keep)) = message_end(raw.as_slice(), head) {
@@ -298,6 +305,8 @@ pub struct Pool {
     open: Vec<Kept>,
     /// Responses kept for reuse (see `cache`).
     pub cache: cache::Cache,
+    /// The account that responses take their room from, if there is one.
+    pub memory: Option<Memory>,
 }
 
 /// An open connection: over TLS for `https:`.
@@ -315,7 +324,7 @@ const MAX_KEPT: usize = 8;
 
 /// A pool with no connection in it.
 pub fn new_pool() -> Pool {
-    Pool { open: Vec::new(), cache: cache::new_cache() }
+    Pool { open: Vec::new(), cache: cache::new_cache(), memory: None }
 }
 
 /// Takes a kept connection to the origin out of the pool, if there is one.
@@ -343,17 +352,18 @@ fn put(pool: &mut Pool, k: Kept) {
 /// Sends a request over a connection and reads its response.
 #[partial]
 #[unconfined]
-fn attempt(k: &mut Kept, request: &[u8], head: bool) -> Result<(Vec<u8>, bool), Failure> {
+fn attempt(k: &mut Kept, request: &[u8], head: bool, room: &mut Room) -> Result<(Vec<u8>, bool), Failure> {
     match &mut k.tls {
-        Some(c) => match https::request(&mut k.stream, c, request, head) {
+        Some(c) => match https::request(&mut k.stream, c, request, head, room) {
             Ok(got) => Ok(got),
+            Err(https::TlsFailure::TooLarge) => Err(Failure::TooLarge),
             Err(e) => Err(Failure::Tls(e)),
         },
         None => {
             if k.stream.write_all(request).is_err() {
                 return Err(Failure::Send);
             }
-            read_response(&mut k.stream, head)
+            read_response(&mut k.stream, head, room)
         }
     }
 }
@@ -479,7 +489,7 @@ fn roots() -> Vec<Vec<u8>> {
 /// a new one.
 #[partial]
 #[unconfined]
-fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &cookie::Sending, tag: &[u8], modified: &[u8], extra: &[Header], pool: &mut Pool) -> Result<Vec<u8>, Failure> {
+fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: &cookie::Sending, tag: &[u8], modified: &[u8], extra: &[Header], pool: &mut Pool, room: &mut Room) -> Result<Vec<u8>, Failure> {
     let secure = url.scheme.as_slice() == b"https";
     let host = match &url.host {
         Some(h) => h.clone(),
@@ -489,7 +499,7 @@ fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: 
     let request = cookie::request(url, method, content_type, body, cookie, tag, modified, extra);
     let head = method == b"HEAD";
     if let Some(mut k) = take(pool, secure, host.as_slice(), port) {
-        if let Ok((raw, keep)) = attempt(&mut k, request.as_slice(), head) {
+        if let Ok((raw, keep)) = attempt(&mut k, request.as_slice(), head, room) {
             if raw.len() > 0 {
                 if keep {
                     put(pool, k);
@@ -506,7 +516,7 @@ fn exchange(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], cookie: 
             Err(e) => return Err(Failure::Tls(e)),
         }
     }
-    let (raw, keep) = attempt(&mut k, request.as_slice(), head)?;
+    let (raw, keep) = attempt(&mut k, request.as_slice(), head, room)?;
     if keep {
         put(pool, k);
     }
@@ -530,8 +540,8 @@ fn is_token(a: &[u8], b: &[u8]) -> bool {
 /// `x-gzip`) and `deflate` by the proved `gzip` crate, `br` by the `brotli` crate (total, its
 /// decoding tested rather than proved), `identity` as it is. The codings are listed
 /// in the order they were applied, so the last is undone first. An empty body, as `HEAD`, 204 and
-/// 304 have, stays empty.
-fn decoded(r: &Response) -> Result<Vec<u8>, Failure> {
+/// 304 have, stays empty. One of more than `most` bytes is too large.
+fn decoded(r: &Response, most: usize) -> Result<Vec<u8>, Failure> {
     let mut body = r.body.clone();
     let Some(list) = header(r, b"content-encoding") else {
         return Ok(body)
@@ -554,7 +564,7 @@ fn decoded(r: &Response) -> Result<Vec<u8>, Failure> {
             continue;
         }
         if is_token(c, b"br") {
-            body = match brotli::decompress(body.as_slice(), MAX_RESPONSE) {
+            body = match brotli::decompress(body.as_slice(), most) {
                 Some(b) => b,
                 None => return Err(Failure::Coding(c.to_vec())),
             };
@@ -564,7 +574,7 @@ fn decoded(r: &Response) -> Result<Vec<u8>, Failure> {
         if !deflate && !is_token(c, b"gzip") && !is_token(c, b"x-gzip") {
             return Err(Failure::Coding(c.to_vec()));
         }
-        body = match gzip::decode(body.as_slice(), deflate, MAX_RESPONSE) {
+        body = match gzip::decode(body.as_slice(), deflate, most) {
             Ok(b) => b,
             Err(gzip::Failure::TooLarge) => return Err(Failure::TooLarge),
             Err(gzip::Failure::Invalid) => return Err(Failure::Coding(c.to_vec())),
@@ -578,12 +588,12 @@ fn decoded(r: &Response) -> Result<Vec<u8>, Failure> {
 /// allows. Only responses from the network set cookies.
 #[partial]
 #[unconfined]
-fn cached_send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], sending: &cookie::Sending, jar: &mut Jar, r: &cookie::Context, origin: &Origin, pool: &mut Pool) -> Result<Response, Failure> {
+fn cached_send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], sending: &cookie::Sending, jar: &mut Jar, r: &cookie::Context, origin: &Origin, pool: &mut Pool, room: &mut Room) -> Result<Response, Failure> {
     let p = match prepare(url, method, pool) {
         Ok(fresh) => return Ok(fresh),
         Err(p) => p,
     };
-    let raw = exchange(url, method, content_type, body, sending, p.tag.as_slice(), p.modified.as_slice(), origin.extra.as_slice(), pool)?;
+    let raw = exchange(url, method, content_type, body, sending, p.tag.as_slice(), p.modified.as_slice(), origin.extra.as_slice(), pool, room)?;
     finish(url, method, raw.as_slice(), &p, jar, r, origin, pool)
 }
 
@@ -678,11 +688,16 @@ pub fn send(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mu
     send_after(url, method, content_type, body, jar, origin, pool, None)
 }
 
+/// The most bytes of response from `url`.
+fn most_of(url: &Url) -> usize {
+    if url.scheme.as_slice() == b"https" { https::MAX_RESPONSE } else { MAX_RESPONSE }
+}
+
 /// `send`, with the first hop's response (after the cache and cookies have seen it) already
 /// got, if `first` has it: `send_all` gets it in parallel.
 #[partial]
 #[unconfined]
-fn send_after(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mut Jar, origin: &Origin, pool: &mut Pool, first: Option<Result<Response, Failure>>) -> Result<Fetched, Failure> {
+fn send_after(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &mut Jar, origin: &Origin, pool: &mut Pool, first: Option<Result<(Response, Room), Failure>>) -> Result<Fetched, Failure> {
     let mut first = first;
     if !is_method(method) {
         return Err(Failure::Method);
@@ -709,16 +724,20 @@ fn send_after(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &
         }
         let scheme = current.scheme.as_slice();
         if scheme == b"file" {
-            return read_file(&current);
+            return read_file(&current, &pool.memory);
         }
         let r = cookie::request_context(&current, &origin.initiator, origin.within.as_slice(), origin.top_level, method.as_slice(), now_seconds());
         if scheme != b"http" && scheme != b"https" {
             return Err(Failure::Scheme(current.scheme.clone()));
         }
         let sending = cookie::for_request(jar, &current, &origin.initiator, origin.within.as_slice(), origin.top_level, method.as_slice(), now_seconds(), hop.credentials);
-        let response = match first.take() {
+        let (response, mut room) = match first.take() {
             Some(got) => got?,
-            None => cached_send(&current, method.as_slice(), content_type, body.as_slice(), &sending, jar, &r, &hop, pool)?,
+            None => {
+                let mut room = Room::of(&pool.memory, most_of(&current));
+                let got = cached_send(&current, method.as_slice(), content_type, body.as_slice(), &sending, jar, &r, &hop, pool, &mut room)?;
+                (got, room)
+            }
         };
         if let Some(next) = redirect(&response, &current) {
             if let Some(i) = &origin.initiator {
@@ -741,7 +760,14 @@ fn send_after(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &
             Some(v) => Some(v.to_vec()),
             None => None,
         };
-        let body = decoded(&response)?;
+        // Room for what it decodes to, beside itself: what it doesn't take goes back.
+        let got = room.open(response.body.len(), MAX_RESPONSE).saturating_sub(response.body.len()).min(MAX_RESPONSE);
+        let most = if pool.memory.is_some() { got } else { MAX_RESPONSE };
+        let body = decoded(&response, most)?;
+        if body.len() > most {
+            return Err(Failure::TooLarge);
+        }
+        room.close(body.len());
         return Ok(Fetched {
             url: current,
             status: response.status,
@@ -756,6 +782,7 @@ fn send_after(url: &Url, method: &[u8], content_type: &[u8], body: &[u8], jar: &
                 Some(v) => v.to_vec(),
                 None => Vec::new(),
             },
+            held: Arc::new(room),
         });
     }
 }
@@ -770,6 +797,7 @@ struct Job {
     url: Url,
     request: Vec<u8>,
     kept: Option<Kept>,
+    room: Room,
 }
 
 /// What a job got: the raw response, and the connection, if it can be kept.
@@ -777,16 +805,17 @@ struct Job {
 struct Done {
     raw: Result<Vec<u8>, Failure>,
     kept: Option<Kept>,
+    room: Room,
 }
 
 /// Sends a request over `kept`, or a new connection if it has none or that one fails.
 #[partial]
 #[unconfined]
-fn exchange_on(url: &Url, request: &[u8], kept: Option<Kept>) -> Done {
+fn exchange_on(url: &Url, request: &[u8], kept: Option<Kept>, mut room: Room) -> Done {
     if let Some(mut k) = kept {
-        if let Ok((raw, keep)) = attempt(&mut k, request, false) {
+        if let Ok((raw, keep)) = attempt(&mut k, request, false, &mut room) {
             if raw.len() > 0 {
-                return Done { raw: Ok(raw), kept: if keep { Some(k) } else { None } };
+                return Done { raw: Ok(raw), kept: if keep { Some(k) } else { None }, room };
             }
         }
     }
@@ -797,18 +826,18 @@ fn exchange_on(url: &Url, request: &[u8], kept: Option<Kept>) -> Done {
     };
     let stream = match connect(url) {
         Ok(s) => s,
-        Err(e) => return Done { raw: Err(e), kept: None },
+        Err(e) => return Done { raw: Err(e), kept: None, room },
     };
     let mut k = Kept { https: secure, host: host.clone(), port: port_of(url), stream, tls: None };
     if secure {
         match https::handshake(&mut k.stream, host.as_slice(), &roots(), now_seconds()) {
             Ok(c) => k.tls = Some(c),
-            Err(e) => return Done { raw: Err(Failure::Tls(e)), kept: None },
+            Err(e) => return Done { raw: Err(Failure::Tls(e)), kept: None, room },
         }
     }
-    match attempt(&mut k, request, false) {
-        Ok((raw, keep)) => Done { raw: Ok(raw), kept: if keep { Some(k) } else { None } },
-        Err(e) => Done { raw: Err(e), kept: None },
+    match attempt(&mut k, request, false, &mut room) {
+        Ok((raw, keep)) => Done { raw: Ok(raw), kept: if keep { Some(k) } else { None }, room },
+        Err(e) => Done { raw: Err(e), kept: None, room },
     }
 }
 
@@ -825,7 +854,7 @@ pub fn send_all(urls: &[Url], jar: &mut Jar, origin: &Origin, pool: &mut Pool) -
     while start < urls.len() {
         let end = start.saturating_add(PARALLEL).min(urls.len());
         // In order: what each needs, from the cache, the jar and the pool.
-        let mut firsts: Vec<Option<Result<Response, Failure>>> = Vec::new();
+        let mut firsts: Vec<Option<Result<(Response, Room), Failure>>> = Vec::new();
         let mut waiting: Vec<(usize, Prepared, cookie::Context, std::thread::JoinHandle<()>, Arc<Mutex<Option<Done>>>)> = Vec::new();
         for i in start..end {
             firsts.push(None);
@@ -846,7 +875,7 @@ pub fn send_all(urls: &[Url], jar: &mut Jar, origin: &Origin, pool: &mut Pool) -
             let p = match prepare(url, b"GET", pool) {
                 Ok(fresh) => {
                     if let Some(f) = firsts.last_mut() {
-                        *f = Some(Ok(fresh));
+                        *f = Some(Ok((fresh, Room::of(&pool.memory, most_of(url)))));
                     }
                     continue;
                 }
@@ -860,11 +889,11 @@ pub fn send_all(urls: &[Url], jar: &mut Jar, origin: &Origin, pool: &mut Pool) -
                 None => Vec::new(),
             };
             let kept = take(pool, scheme == b"https", host.as_slice(), port_of(url));
-            let job = Job { url: url.clone(), request, kept };
+            let job = Job { url: url.clone(), request, kept, room: Room::of(&pool.memory, most_of(url)) };
             let slot: Arc<Mutex<Option<Done>>> = Arc::new(Mutex::new(None));
             let theirs = slot.clone();
             let worker = std::thread::spawn(move || {
-                let done = exchange_on(&job.url, job.request.as_slice(), job.kept);
+                let done = exchange_on(&job.url, job.request.as_slice(), job.kept, job.room);
                 let mut g = theirs.lock();
                 *g = Some(done);
             });
@@ -874,13 +903,13 @@ pub fn send_all(urls: &[Url], jar: &mut Jar, origin: &Origin, pool: &mut Pool) -
         for (k, p, r, worker, slot) in waiting {
             worker.join();
             let done = slot.lock().take();
-            let got: Result<Response, Failure> = match done {
+            let got: Result<(Response, Room), Failure> = match done {
                 Some(d) => {
                     if let Some(kept) = d.kept {
                         put(pool, kept);
                     }
                     match (d.raw, urls.get(start.saturating_add(k))) {
-                        (Ok(raw), Some(u)) => finish(u, b"GET", raw.as_slice(), &p, jar, &r, origin, pool),
+                        (Ok(raw), Some(u)) => finish(u, b"GET", raw.as_slice(), &p, jar, &r, origin, pool).map(|x| (x, d.room)),
                         (Err(e), _) => Err(e),
                         (Ok(_), None) => Err(Failure::Lookup),
                     }

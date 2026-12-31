@@ -28,6 +28,8 @@ out (both from tools/top100_actions.py). For each page it records
 - answers: while it runs (a second after Enter if it is still loading then, in a window of its own,
   and after the 10 s), how long until a letter typed in the address bar shows, and until Ctrl+T
   shows another tab;
+- again, for a page opened in many tabs (each after the one before has loaded; its peak is that of
+  them all): the time until the first of them is shown and loaded, if its page had been let go;
 - stopped, for a page that runs away: how long after Enter the process takes under BUSY of a core
   again, all by itself.
 
@@ -200,7 +202,27 @@ class Window(act.Window):
 
     def tab(self):
         """How long another tab takes to show."""
-        return self.answer(lambda: self.command('t'), lambda: (self.c.fb[BAR + 4:BAR + 24] == TAB_ROW).mean() > 0.05)
+        before = self.c.fb[BAR + 4:BAR + 24].copy()
+        def shown():
+            row = self.c.fb[BAR + 4:BAR + 24]
+            return (row == TAB_ROW).mean() > 0.05 and (row != before).any()
+        return self.answer(lambda: self.command('t'), shown)
+
+
+def others(w, url, n, limit):
+    """Opens `url` in `n` tabs, each once the one before has loaded, and one more, empty: the most
+    memory the process had meanwhile."""
+    most = 0
+    for _ in range(n):
+        start = w.go(url)
+        if w.loaded(start, limit) is None:
+            raise RuntimeError('a tab did not load')
+        most = max(most, w.peak())
+        w.command('t')
+        time.sleep(0.3)
+        with w.lock:
+            w.strips, w.cleared = [], None
+    return most
 
 
 def answers(w):
@@ -208,13 +230,16 @@ def answers(w):
     return [a, None if a is None else w.tab()]
 
 
-def measure(gui, make_web, url, roots, cap, limit, runaway):
+def measure(gui, make_web, url, roots, cap, limit, runaway, tabs=1):
     """What one page does, as a row of the results."""
     row = {}
     web = make_web()
     w = Window(gui, web, roots, cap)
     try:
         row['before_mb'] = round(w.memory() / 1e6)
+        most = others(w, url, tabs - 1, limit)
+        with w.lock:
+            w.changes = []
         cpu, start = w.cpu(), w.go(url)
         end = w.loaded(start, limit)
         row['loaded'] = None if end is None else round(end - start, 2)
@@ -226,7 +251,7 @@ def measure(gui, make_web, url, roots, cap, limit, runaway):
         while w.alive() and time.time() < t + IDLE:
             time.sleep(0.05)
         row['cpu'] = round((w.cpu() - cpu) / (time.time() - t), 3) if w.alive() else None
-        row['settled_mb'], row['peak_mb'] = round(w.memory() / 1e6), round(w.peak() / 1e6)
+        row['settled_mb'], row['peak_mb'] = round(w.memory() / 1e6), round(max(most, w.peak()) / 1e6)
         if runaway:
             # Stopped: a second with little work in it, and the next two the same.
             calm, row['stopped'] = 0, None
@@ -239,6 +264,15 @@ def measure(gui, make_web, url, roots, cap, limit, runaway):
                     break
             row['peak_mb'] = max(row['peak_mb'], round(w.peak() / 1e6))
         row['answers_after'] = answers(w)
+        if tabs > 1:
+            # The first of them, whose page may have to load again.
+            with w.lock:
+                w.strips, w.cleared = [], None
+            start = time.time()
+            w.command('1')
+            end = w.loaded(start, limit)
+            row['again'] = None if end is None else round(end - start, 2)
+            row['peak_mb'] = max(row['peak_mb'], round(w.peak() / 1e6))
         if w.killed:
             row['peak_mb'] = round(cap / 1e6)
             row['error'] = f'killed at {cap / 1e6:.0f} MB'
@@ -270,12 +304,12 @@ def judge(row, kind, runaway):
         'cpu': (row.get('cpu') is not None and row['cpu'] < BUSY and not bad) if not runaway else None,
         'stopped': (row.get('stopped') is not None and not bad) if runaway else None,
         'load': None if kind == 'worst' else (row.get('loaded') is not None and row['loaded'] <= LOAD and (row['picture'] or 0) <= LOAD and not bad),
-        'answers': len(said) > 0 and all(a is not None and a <= ANSWER for a in said) and not bad,
+        'answers': len(said) > 0 and all(a is not None and a <= ANSWER for a in said) and row.get('again', 0) is not None and not bad,
     }
 
 
 def jobs(sets, key):
-    """(set, name, what, make_web, url, runaway, missing) of each page asked for."""
+    """(set, name, what, make_web, url, runaway, missing, tabs) of each page asked for."""
     out = []
     if 'sites' in sets:
         for s in json.load(open(top100.LIST)):
@@ -285,12 +319,12 @@ def jobs(sets, key):
             def make(certificates, d=d):
                 (html, images), _ = top100.snapshot(d, False)
                 return act.Web(d, html, images, certificates)
-            out.append(('sites', d, f'rank {s["rank"]}', make, f'https://{d}/', False, None))
+            out.append(('sites', d, f'rank {s["rank"]}', make, f'https://{d}/', False, None, 1))
     for kind, pages in (('scripted', light_pages.scripted), ('worst', light_pages.worst)):
         if kind in sets:
             for p in pages():
                 if not key or key in p.name:
-                    out.append((kind, p.name, p.what, lambda c, p=p: Web(p, c), 'https://light.test/', p.runaway, p.missing))
+                    out.append((kind, p.name, p.what, lambda c, p=p: Web(p, c), 'https://light.test/', p.runaway, p.missing, p.tabs))
     return out
 
 
@@ -341,14 +375,14 @@ def main():
     load = os.getloadavg()[0]
     try:
         certificates = act.Certificates(folder)
-        for kind, name, what, make, url, runaway, missing in jobs(a.set.split(','), a.k):
+        for kind, name, what, make, url, runaway, missing, tabs in jobs(a.set.split(','), a.k):
             if (kind, name) in done:
                 continue
             if missing:
                 print(f'{kind:8} {name:24} left out: {missing}', flush=True)
                 continue
             try:
-                row = measure(gui, lambda: make(certificates), url, certificates.roots, a.cap * 1e6, a.limit, runaway)
+                row = measure(gui, lambda: make(certificates), url, certificates.roots, a.cap * 1e6, a.limit, runaway, tabs)
             except Exception as e:
                 row = {'error': f'{type(e).__name__}: {e}'[:200]}
             row.update(set=kind, name=name, what=what, load_average=round(os.getloadavg()[0], 1))

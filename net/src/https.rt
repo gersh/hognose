@@ -7,6 +7,7 @@
 
 use std::io::{Read, Write};
 
+use budget::Room;
 use tls::stream::{self, Client, Open};
 use web::http::message_end;
 
@@ -29,10 +30,12 @@ pub enum TlsFailure {
     Authenticate,
     /// The server updated its keys, which this client does not follow.
     KeyUpdate,
+    /// The response is too large, or the browser has no room for it.
+    TooLarge,
 }
 
 /// The most bytes of response.
-const MAX_RESPONSE: usize = 64 << 20;
+pub const MAX_RESPONSE: usize = 64 << 20;
 
 pub fn describe(f: TlsFailure) -> &'static [u8] {
     match f {
@@ -44,6 +47,7 @@ pub fn describe(f: TlsFailure) -> &'static [u8] {
         TlsFailure::Decrypt => b"TLS: a record did not decrypt",
         TlsFailure::Authenticate => b"TLS: the server's certificate, signature or Finished did not check out",
         TlsFailure::KeyUpdate => b"TLS: the server updated its keys, which is not supported",
+        TlsFailure::TooLarge => b"the response is too large",
     }
 }
 
@@ -125,23 +129,24 @@ pub fn handshake<S: Read + Write>(s: &mut S, host: &[u8], roots: &[Vec<u8>], now
 
 /// Sends request over the connection, and reads the response: until `message_end` says it is
 /// whole (`head` for a `HEAD` request), or the server closes or says close_notify. Also says
-/// whether the connection can carry another request.
+/// whether the connection can carry another request. The response takes no more than `room`.
 #[partial]
 #[unconfined]
-pub fn request<S: Read + Write>(s: &mut S, c: &mut Connection, request: &[u8], head: bool) -> Result<(Vec<u8>, bool), TlsFailure> {
+pub fn request<S: Read + Write>(s: &mut S, c: &mut Connection, request: &[u8], head: bool, room: &mut Room) -> Result<(Vec<u8>, bool), TlsFailure>
+    ensures { elim result [ | Ok r ↦ length r.0 ≤ room.new.bytes | Err _ ↦ ⊤ ] }
+{
     c.open.send(request);
     if s.write_all(&c.open.output()).is_err() {
         return Err(TlsFailure::Closed);
     }
     let mut response = Vec::new();
     let mut buffer = [0u8; 16384];
-    loop {
+    'more: loop {
         match c.open.read() {
             Err(code) => return Err(failure(code)),
             Ok((stream::DATA, _, d)) => {
-                response.extend_from_slice(&d);
-                if response.len() > MAX_RESPONSE {
-                    return Err(TlsFailure::Unexpected);
+                if !room.append(&mut response, &d) {
+                    return Err(TlsFailure::TooLarge);
                 }
                 if let Some((n, keep)) = message_end(&response, head) {
                     // Anything past the response would be a reply to no request.
@@ -174,6 +179,6 @@ pub fn request<S: Read + Write>(s: &mut S, c: &mut Connection, request: &[u8], h
 #[unconfined]
 pub fn exchange<S: Read + Write>(s: &mut S, host: &[u8], request: &[u8], roots: &[Vec<u8>], now: u64) -> Result<Vec<u8>, TlsFailure> {
     let mut c = handshake(s, host, roots, now)?;
-    let (response, _) = self::request(s, &mut c, request, false)?;
+    let (response, _) = self::request(s, &mut c, request, false, &mut Room::fixed(MAX_RESPONSE))?;
     Ok(response)
 }

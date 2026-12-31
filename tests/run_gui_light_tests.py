@@ -38,8 +38,9 @@ for (let i = 0; i < 64; i++) {
   x.fillRect(0, 0, 1, 1);
   if (x.getImageData(0, 0, 1, 1).data[1] === 170) drawn++;
 }
-// 16 surfaces of 4 million pixels are what a page may hold; a small one more has no room.
-document.getElementById('b').style.background = drawn === 16 ? '#00aa00' : '#0000ff';
+// A page's scripts may hold 160 MB of pixels, a canvas's counted twice (the window keeps what it last
+// drew of it): five of 4 million, and a small one more has no room.
+document.getElementById('b').style.background = drawn === 5 ? '#00aa00' : '#0000ff';
 </script>"""
 
 SITE['/interval.html'] = STYLE + block('#ff0000', id='b') + ("<p id=p>0</p><script>let n = 0; setInterval(() => { p.textContent = ++n; if (n === 20) b.style.background = '#00aa00'; }, 0)</script>")
@@ -96,6 +97,21 @@ SITE['/hovered.html'] = (STYLE + '<style>a:hover {padding-left: 9px}</style>' + 
 # its share of the processor by the first frame.
 SITE['/hovermenu.html'] = (STYLE + '<style>#m {height: 40px} #m div {height: 40px; background: #ff0000; transition: background-color 0.3s}'
     '#m:hover div {background: #00aa00}</style><div id=m><div></div></div>' + '<p><b>one</b> <i>two</i> three</p>' * 8000)
+
+# Three of these together are more than the tabs behind may keep, as canvases are counted.
+HEAVY = ("<script>for (let i = 0; i < 4; i++) { const c = document.createElement('canvas'); c.width = c.height = 2048; c.style.display = 'none'; document.body.append(c); "
+    "const x = c.getContext('2d'); x.fillStyle = '#0a0'; x.fillRect(0, 0, 2048, 2048); }</script>")
+SITE['/heavy.html'] = STYLE + block('#0000ff') + HEAVY
+SITE['/resting.html'] = STYLE + block('#ff0000') + "<div style='height:1500px'></div>" + "<div style='height:1500px;background:#00aa00'></div>" + HEAVY
+SITE['/typedin.html'] = STYLE + block('#ff0000') + "<input id=i style='position:absolute;left:0;top:60px;width:200px;height:30px'>" + HEAVY
+# Text put in the document until it is refused: the script is told, and goes on.
+SITE['/fills.html'] = STYLE + block('#ff0000', id='b') + '''<div id=d hidden></div><script>
+let told = '', n = 0;
+const text = document.createTextNode('x'.repeat(8 << 20));
+try { for (; n < 200; n++) d.append(text.cloneNode()); } catch (e) { told = String(e); }
+d.textContent = '';
+if (/memory/.test(told) && n > 5) b.style.background = '#00aa00';
+</script>'''
 
 def wait_for(c, x, y, color, seconds, what):
     """Takes updates until the pixel is `color`; how long that took."""
@@ -246,12 +262,92 @@ def case_image_often(base):
         gui.close()
 
 def case_canvas_budget(base):
-    """64 canvases of 16 MB: a page holds 256 MB of them, and those past it draw nothing."""
+    """64 canvases of 16 MB: a page holds five of them, and those past it draw nothing."""
     gui = Gui(base + '/canvases.html', ['--engine', ENGINE])
     try:
         c = gui.connect()
-        expect(c, 100, BAR + 20, GREEN, 'sixteen canvases drawn')
-        assert peak(gui) < 700, f'{peak(gui):.0f} MB'
+        expect(c, 100, BAR + 20, GREEN, 'five canvases drawn')
+        assert peak(gui) < 400, f'{peak(gui):.0f} MB'
+    finally:
+        gui.close()
+
+def fill_tabs(c, base, n=3):
+    """Opens `n` more tabs that hold a lot each."""
+    for k in range(n):
+        ctrl(c, 't')
+        wait_for(c, 20, BAR + STRIP + 20, 0xffffff, 15, 'an empty tab')
+        go_to(c, base + '/heavy.html')
+        wait_for(c, 100, BAR + STRIP + 20, BLUE, 20, f'heavy tab {k}')
+        loads(c, 60)
+
+def case_tab_rests(base):
+    """A tab behind gives up its page when those after it need the memory, the oldest first; shown
+    again, it loads and is where it was scrolled to."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/resting.html')
+        loads(c, 60)
+        wheel(c, 16)
+        for _ in range(8):
+            wheel(c, 16)
+        comes(c, 100, BAR + 60, GREEN, 10, 'the page below')
+        n, m = len(requested('/resting.html')), len(requested('/heavy.html'))
+        fill_tabs(c, base)
+        assert peak(gui) < 900, f'{peak(gui):.0f} MB'
+        ctrl(c, '4')
+        assert len(requested('/heavy.html')) == m + 3, 'the last tab was let go'
+        assert len(requested('/resting.html')) == n, 'loaded while behind'
+        ctrl(c, '1')
+        wait_for(c, 100, BAR + STRIP + 60, GREEN, 20, 'the place it was scrolled to')
+        assert len(requested('/resting.html')) == n + 1, 'the first tab kept its page, or asked twice'
+        loads_no_more(c)
+        expect(c, 100, BAR + STRIP + 60, GREEN, 'the place, once loaded')
+        assert peak(gui) < 900, f'{peak(gui):.0f} MB'
+        idle(gui, 'afterwards')
+    finally:
+        gui.close()
+
+def case_typed_tab_stays(base):
+    """A tab with something typed in its page isn't let go."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/typedin.html')
+        loads(c, 60)
+        c.click(50, BAR + 75)
+        c.tap(ord('a'))
+        time.sleep(0.5)
+        n = len(requested('/typedin.html'))
+        fill_tabs(c, base)
+        ctrl(c, '1')
+        wait_for(c, 100, BAR + STRIP + 20, RED, 20, 'the first tab')
+        time.sleep(1)
+        assert len(requested('/typedin.html')) == n, 'it was loaded again'
+        assert peak(gui) < 1000, f'{peak(gui):.0f} MB'
+    finally:
+        gui.close()
+
+def loads_no_more(c, seconds=30):
+    """Waits until no loading strip is there."""
+    until = time.time() + seconds
+    while g.strip_shown(c):
+        assert time.time() < until, 'still loading'
+        c.request(True)
+        c.sock.settimeout(1)
+        try:
+            c.message()
+        except TimeoutError:
+            pass
+
+def case_script_out_of_memory(base):
+    """A script that fills the document gets an out-of-memory error it can catch, and goes on."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/fills.html')
+        comes(c, 100, BAR + 20, GREEN, 30, 'the script was told')
+        assert peak(gui) < 1000, f'{peak(gui):.0f} MB'
     finally:
         gui.close()
 
@@ -278,7 +374,7 @@ def case_many_siblings(base):
     """Laying out a page of paragraphs takes time in proportion to them: not four times as long
     for twice as many."""
     took = []
-    for n in (15000, 30000):
+    for n in (30000, 60000):
         SITE['/siblings.html'] = STYLE + '<p>x</p>' * n
         gui = Gui(base + '/siblings.html', ['--no-js'])
         try:

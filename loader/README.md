@@ -13,8 +13,12 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
   the scripts asked to go.
 - `sheets_of`, `image_sources`, `fetch_pictures`, `uses_of`: style sheets, and images by URL,
   cached and decoded (`pictures.rt`: at most `MAX_IMAGES`, 32, which `Pictures::add` is proved
-  to keep, the fields being private; and at most 256 MiB of pixels together, which `add` checks by
-  summing what it holds, held by that code and `tests/run_image_page_tests.py`'s `/budget`).
+  to keep, the fields being private; and at most 256 MiB of pixels together, within the room the
+  browser's memory has for them, which is proved too: an invariant of `Pictures`).
+- `memory.rt`: the rooms a page has in the browser's memory (`budget`): its engine (384 MiB at
+  most), its document (256), its scripts' canvases and images (160) and its style sheets and
+  scripts (64). The scripts are lent room before each step and what they didn't use is taken
+  back after it (`lend`, `settle`).
 - `refresh_sheets`: the style sheets read again as the scripts have left the document (a
   `<style>` added or changed, a shadow tree's sheet, a new `<link>`), fetching only linked
   sheets the page has not fetched yet (`sheets_with`). Both browsers call it before they lay a

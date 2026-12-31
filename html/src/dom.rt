@@ -67,11 +67,18 @@ pub enum Quirks {
 /// The most nodes a document holds: parsing stops there, and scripts can't add more.
 pub const MAX_NODES: usize = 1 << 22;
 
+/// What a node and an attribute are counted as taking, in bytes, besides their text: their places
+/// in their lists, and what the allocator rounds up to.
+pub const NODE: usize = 256;
+pub const ATTRIBUTE: usize = 96;
+
 /// A parsed document. Node 0 is the document. Its nodes are private, and only `new`, `try_add`
 /// and `copy` add any, so no document holds more than `MAX_NODES` (their contracts).
 #[derive(Drop)]
 pub struct Dom {
     nodes: Vec<Node>,
+    /// The most it may have now, `MAX_NODES` unless `limit` says less: `try_add` adds none past it.
+    most: usize,
     pub quirks: Quirks,
     /// Whether `style` attributes apply: false when the page's Content Security Policy blocks
     /// inline styles (`style-src-attr`), as the loader sets it.
@@ -136,20 +143,35 @@ pub fn inserted<T: Copy>(v: &[T], at: usize, x: T) -> Vec<T> {
 impl Dom {
     pub fn new() -> Dom
         ensures { length result.nodes ≤ 4194304 }
+        ensures { length result.nodes ≡ 1 }
     {
         let mut nodes = Vec::new();
         nodes.push(Node { data: Data::Document, parent: None, children: Vec::new() });
-        Dom { nodes, quirks: Quirks::No, inline_styles: true, cssom_styles: Vec::new() }
+        Dom { nodes, most: MAX_NODES, quirks: Quirks::No, inline_styles: true, cssom_styles: Vec::new() }
     }
 
-    /// Adds a node with no parent, and returns its index; none if the document has
-    /// `MAX_NODES` already.
+    /// Sets the most nodes the document may have from now on (never more than `MAX_NODES`). Those
+    /// it has stay.
+    pub fn limit(&mut self, most: usize)
+        ensures { self.new.nodes ≡ self.old.nodes }
+        ensures { self.new.most ≤ most }
+    {
+        self.most = if most < MAX_NODES { most } else { MAX_NODES };
+    }
+
+    /// Whether the document has all the nodes it may.
+    pub fn full(&self) -> bool {
+        self.nodes.len() >= self.most || self.nodes.len() >= MAX_NODES
+    }
+
+    /// Adds a node with no parent, and returns its index; none if the document is `full`.
     pub fn try_add(&mut self, data: Data) -> Option<usize>
         ensures { length self.new.nodes ≤ 4194304 ⊎ length self.new.nodes ≡ length self.old.nodes }
+        ensures { length self.new.nodes ≤ self.old.most ⊎ length self.new.nodes ≡ length self.old.nodes }
         ensures { (i : ℕ) → result ≡ Some i → i < length self.new.nodes }
     {
         let id = self.nodes.len();
-        if id >= MAX_NODES {
+        if id >= MAX_NODES || id >= self.most {
             return None;
         }
         self.nodes.push(Node { data, parent: None, children: Vec::new() });
@@ -161,6 +183,35 @@ impl Dom {
         if n < self.nodes.len() { Some(&mut self.nodes[n]) } else { None }
     }
 
+    /// About how many bytes node `n` takes, but for its place among the nodes (`NODE`): its text, or
+    /// its name and attributes.
+    pub fn weight(&self, n: usize) -> usize {
+        match self.node(n) {
+            Some(x) => match &x.data {
+                Data::Text(t) => t.len(),
+                Data::Comment(t) => t.len(),
+                Data::Element(e) => {
+                    let mut sum: usize = e.name.len();
+                    for a in e.attrs.as_slice() {
+                        sum = sum.saturating_add(ATTRIBUTE).saturating_add(a.name.len()).saturating_add(a.value.len());
+                    }
+                    sum
+                }
+                _ => 0,
+            },
+            None => 0,
+        }
+    }
+
+    /// About how many bytes the document takes: its nodes and what they hold.
+    pub fn bytes(&self) -> usize {
+        let mut sum: usize = self.nodes.len().saturating_mul(NODE);
+        for n in 0..self.nodes.len() {
+            sum = sum.saturating_add(self.weight(n));
+        }
+        sum
+    }
+
     /// All the nodes, in index order.
     pub fn all(&self) -> &[Node] {
         self.nodes.as_slice()
@@ -170,12 +221,52 @@ impl Dom {
         self.nodes.len()
     }
 
-    /// A copy of the document, with the same indices.
+    /// A copy of the document, with the same indices (and no `limit`).
     pub fn copy(&self) -> Dom
         ensures { length result.nodes ≤ 4194304 }
     {
+        self.copied(&[])
+    }
+
+    /// The nodes in the tree of the document: not those that scripts took out, nor a template's.
+    pub fn attached(&self) -> Vec<bool> {
+        let mut inside: Vec<bool> = Vec::new();
+        inside.resize(self.nodes.len(), false);
+        let mut next: Vec<usize> = Vec::new();
+        next.push(0);
+        for _ in 0..self.nodes.len() {
+            let Some(n) = next.pop() else {
+                break
+            };
+            if n < inside.len() && n < self.nodes.len() {
+                inside[n] = true;
+                for &c in self.nodes[n].children.as_slice() {
+                    next.push(c);
+                }
+            }
+        }
+        inside
+    }
+
+    /// A copy of the document to lay out, with the same indices: those not `attached` are empty.
+    pub fn copy_attached(&self) -> Dom
+        ensures { length result.nodes ≤ 4194304 }
+    {
+        self.copied(self.attached().as_slice())
+    }
+
+    /// A copy, with an empty text in place of each node that `inside` says isn't.
+    fn copied(&self, inside: &[bool]) -> Dom
+        ensures { length result.nodes ≤ 4194304 }
+    {
         let mut nodes = Vec::new();
-        for node in self.nodes.as_slice() {
+        for (n, node) in self.nodes.iter().enumerate() {
+            if n < inside.len() && !inside[n] {
+                if nodes.len() < MAX_NODES {
+                    nodes.push(Node { data: Data::Text(Vec::new()), parent: None, children: Vec::new() });
+                }
+                continue;
+            }
             let data = match &node.data {
                 Data::Document => Data::Document,
                 Data::Fragment => Data::Fragment,
@@ -195,7 +286,7 @@ impl Dom {
                 nodes.push(Node { data, parent: node.parent, children: node.children.clone() });
             }
         }
-        Dom { nodes, quirks: self.quirks, inline_styles: self.inline_styles, cssom_styles: self.cssom_styles.clone() }
+        Dom { nodes, most: MAX_NODES, quirks: self.quirks, inline_styles: self.inline_styles, cssom_styles: self.cssom_styles.clone() }
     }
 
     pub fn node(&self, n: usize) -> Option<&Node> {

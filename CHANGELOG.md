@@ -9,6 +9,19 @@ new; the README has what is verified and how it is tested.
   script engine's functions as Rattle code, which is proved to end, never to panic and to stay
   within its memory with no proof written by hand. It is the first step to scripts that run as
   native code; that the code does what the module does is tested, not proved.
+- **All pages together under 1 GB.** The graphical browser has one account for the memory its
+  pages take (`budget`): engines, documents, layouts, pictures, canvases, responses and the cache
+  each hold a grant, and it is proved that the grants and what is left add up to the total, and
+  that the holders keep within theirs. When it runs low, the tabs not shown for the longest give
+  back their pages and load again, at the same place, when they are shown. A script that fills
+  the page gets an out-of-memory error, a picture there is no room for is shown as broken, and a
+  page that doesn't fit is shown in part, with a notice. Forty tabs that took 1.5 GB after twelve
+  stay under half a GB.
+- **Smaller pages.** Elements with equal computed styles share them, and only the declared
+  properties of an element take room as the cascade runs. A page of 200,000 elements took 3 GB
+  and takes 0.6; 8 MB of text in a paragraph 1.2 GB and now 0.8; both lay out in less than a third
+  of the time.
+- **A page's canvases** may hold 80 MB of pixels, not 256.
 - **The window always answers.** A page's scripts, its layout, its painting and the fetches after
   its load run in threads of their own; the window goes on drawing, scrolling and switching tabs
   over the page as it last was. Tabs load side by side: one load doesn't wait for another. The
@@ -45,7 +58,7 @@ new; the README has what is verified and how it is tested.
 - **Scripts in markup set by `innerHTML`, `outerHTML` or `insertAdjacentHTML` don't run,** as the
   HTML standard says.
 - **Less memory for pictures.** A decoded image is held once however often the page shows it, and
-  a canvas's pixels aren't copied to be drawn. A page's canvases hold 256 MB at most.
+  a canvas's pixels aren't copied to be drawn.
 - **Large pages take a third of the memory and half the time.** The box properties' cascade kept
   a place for each of its 197 properties for every node, text included (12 KB a node); it keeps
   those declared now. Whether a block's last line is trimmed (`text-box-trim`) was found by going

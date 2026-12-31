@@ -17,8 +17,9 @@ KINDS = {'.js': 'text/javascript', '.html': 'text/html; charset=utf-8', '.png': 
 
 class Page:
     """A page to open. `runaway`: it never ends by itself, so the browser must stop it. `timed`:
-    it must load within the goal's 5 s."""
-    def __init__(self, name, what, html, files=None, runaway=False, timed=False, folder=None, missing=None):
+    it must load within the goal's 5 s. `tabs`: how many tabs it is opened in, one after the other."""
+    def __init__(self, name, what, html, files=None, runaway=False, timed=False, folder=None, missing=None, tabs=1):
+        self.tabs = tabs
         self.name, self.what, self.runaway, self.timed, self.folder, self.missing = name, what, runaway, timed, folder, missing
         self.files = {'/': (html if isinstance(html, bytes) else html.encode(), KINDS['.html'])}
         for k, v in (files or {}).items():
@@ -129,6 +130,9 @@ def worst():
     big = (png(4096, 4096, (0, 120, 200)), 'image/png')
     add('huge-images', '16 images of 4096 x 4096', page('Huge images', ''.join(f'<img src=/i{k}.png width=100 height=100>' for k in range(16))),
         files={f'/i{k}.png': big for k in range(16)})
+    add('forty-tabs', 'forty tabs, each with 5,000 elements, a script, a canvas and an image', page('One of forty', '<img src=/i.png width=100 height=100><canvas id=c width=1024 height=1024></canvas>' + '<div class=a><span>one</span> <b>two</b></div>' * 1700,
+        "const x = c.getContext('2d'); x.fillStyle = '#0a0'; x.fillRect(0, 0, 1024, 1024); const kept = []; for (let i = 0; i < 200000; i++) kept.push({ i }); p.textContent = kept.length;"),
+        files={'/i.png': (png(1024, 1024, (0, 120, 200)), 'image/png')}, tabs=40)
     add('one-image-often', 'one 4096 x 4096 image shown 40 times', page('One image, often', '<img src=/i.png width=100 height=100>' * 40), files={'/i.png': big})
     add('many-workers', '100 workers, each with a timer', page('Many workers', '', "const u = URL.createObjectURL(new Blob(['setInterval(() => postMessage(1), 10)'])); let n = 0; for (let i = 0; i < 100; i++) { const w = new Worker(u); w.onmessage = () => { n++; }; }"))
     add('worker-loops', 'a worker that never ends', page('A worker that loops', '', "new Worker(URL.createObjectURL(new Blob(['for (;;);'])));"), runaway=True)

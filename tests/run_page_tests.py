@@ -5,7 +5,8 @@ console output, then the document in html5lib-tests' tree format) with NAME.expe
 with NAME.actions is driven by it (`jspage --do`: clicks, typing, waiting); one with NAME.url
 is served from that URL, with the pages' folder as the server's files. One with NAME.storage
 starts with that localStorage file (`jspage --storage`), and the file as the page left it is
-printed after. One whose first line mentions `jspage --composed` prints the tree the browser
+printed after. One whose first line mentions `jspage --room N` gives its scripts room for N bytes of nodes and
+text; one whose first line mentions `jspage --composed` prints the tree the browser
 lays out, with the shadow trees in it; one whose first line mentions `cssdump` also prints the
 styles cssdump computes for that tree.
 
@@ -123,6 +124,8 @@ def main():
         first = open(os.path.join(PAGES, name), 'rb').readline()
         if b'jspage --composed' in first:
             more.append('--composed')
+        if b'jspage --room ' in first:
+            more += ['--room', re.search(rb'jspage --room (\d+)', first)[1].decode()]
         # A page with NAME.url is at that URL, its folder the server's root.
         url = os.path.join(PAGES, name[:-5] + '.url')
         if os.path.exists(url):

@@ -1,0 +1,165 @@
+//! The memory the browser's pages may take together, `TOTAL`, of which each holds what it was
+//! granted (`budget`, `loader::memory`): here, what a layout takes of it, and how the tabs behind
+//! give theirs back when the page shown needs it, or a page is about to load. The one shown the
+//! longest ago goes first. Its tab keeps its title, its address and its history, and its page is
+//! loaded again when the tab is shown, at the place it was scrolled to.
+
+use html::Dom;
+use std::sync::Arc;
+use crate::page::{Arranged, Browser, Going, Page, still};
+use crate::tabs::Tab;
+
+/// What the pages take together at most. The goal is 1 GB (10^9 bytes) for the whole process: the
+/// rest is for the program, its fonts, the window's pictures, stacks and the allocator, which no
+/// grant counts.
+pub const TOTAL: usize = 780 << 20;
+
+/// What is left for the page shown while it runs, before a page loads, and before a layout that was
+/// refused is tried again: with less, tabs behind give theirs back.
+pub const LOW: usize = 128 << 20;
+pub const PAGE: usize = 448 << 20;
+pub const LAYOUT: usize = 512 << 20;
+
+/// What laying out takes for each node, each word and each byte of text, at most while it is done,
+/// and once it is.
+const DOING: [usize; 3] = [720, 480, 6];
+const DONE: [usize; 3] = [650, 400, 6];
+
+/// The bytes that `dom` laid out takes, about, with `costs`.
+#[total]
+fn estimate(dom: &Dom, costs: [usize; 3]) -> usize {
+    let mut words: usize = 0;
+    let mut bytes: usize = 0;
+    let inside = dom.attached();
+    for (n, node) in dom.all().iter().enumerate() {
+        if let (html::Data::Text(t), Some(true)) = (&node.data, inside.get(n)) {
+            bytes = bytes.saturating_add(t.len());
+            let mut gap = true;
+            for &c in t.as_slice() {
+                let space = c == b' ' || (c >= b'\t' && c <= b'\r');
+                // A line may break at each letter of some scripts (those of three bytes or more).
+                if (gap && !space) || c >= 0xe3 {
+                    words = words.saturating_add(1);
+                }
+                gap = space;
+            }
+        }
+    }
+    dom.len().saturating_mul(costs[0]).saturating_add(words.saturating_mul(costs[1])).saturating_add(bytes.saturating_mul(costs[2]))
+}
+
+/// Room to lay `dom` out in; none if there isn't enough.
+#[partial]
+#[unconfined]
+pub fn layout(dom: &Dom, memory: &budget::Memory) -> Option<budget::Room> {
+    let mut room = budget::Room::of(&Some(memory.clone()), usize::MAX);
+    if room.need(estimate(dom, DOING)) { Some(room) } else { None }
+}
+
+/// The room of the layout `a`, now that it is done.
+#[partial]
+#[unconfined]
+pub fn keep(room: budget::Room, a: &Arranged) -> Arc<budget::Room> {
+    let mut room = room;
+    let all = room.bytes();
+    room.close(estimate(&a.dom, DONE).min(all));
+    Arc::new(room)
+}
+
+/// Has the tabs behind give back what they hold, the one shown the longest ago first, until `want`
+/// bytes are left (or will be, after the scripts' steps that are under way); says whether any did.
+#[partial]
+#[unconfined]
+pub fn make(b: &mut Browser, want: usize) -> bool {
+    let mut any = false;
+    for _ in 0..crate::tabs::MOST {
+        if budget::spare(&b.memory) >= want {
+            return any;
+        }
+        let mut oldest: Option<(usize, u64)> = None;
+        for (k, t) in b.tabs.iter().enumerate() {
+            let older = match oldest {
+                Some((_, shown)) => t.shown < shown,
+                None => true,
+            };
+            if older && may_rest(t) {
+                oldest = Some((k, t.shown));
+            }
+        }
+        let Some((k, _)) = oldest else {
+            return any
+        };
+        if let Some(t) = b.tabs.get_mut(k) {
+            rest(t);
+            any = true;
+        }
+    }
+    any
+}
+
+/// Whether a tab's page may go: one that was loaded from an address, and is not what a form was
+/// sent for (loading it again would send it again) nor one with something typed in it.
+#[total]
+fn may_rest(t: &Tab) -> bool {
+    let entry = match t.history.get(t.at) {
+        Some(e) => e.form.is_none(),
+        None => false,
+    };
+    entry && !t.page.resting && t.loading.is_none() && t.queued.is_none() && t.page.url.is_some() && !t.page.filled
+}
+
+/// Lets the page of a tab behind go.
+#[partial]
+#[unconfined]
+fn rest(t: &mut Tab) {
+    let scroll = t.page.scroll;
+    let going = match t.history.get_mut(t.at) {
+        Some(e) => {
+            e.scroll = scroll;
+            Going { url: e.url.clone(), form: None, origin: net::by_user(), push: false, view: e.view }
+        }
+        None => return,
+    };
+    let title = crate::tabs::title_of(&t.page, &t.bar);
+    let mut page: Page = still(b"", None);
+    page.resting = true;
+    page.title = title;
+    page.scroll = scroll;
+    page.serial = t.page.serial.saturating_add(1);
+    page.url = t.page.url.clone();
+    page.view = t.page.view;
+    let old = core::mem::replace(&mut t.page, page);
+    crate::turn::forsake(old);
+    t.find = None;
+    t.selection = None;
+    t.queued = Some(going);
+}
+
+/// Scrolls a page that loads again to where it was, as far down as it goes yet, unless the user
+/// scrolled it since.
+#[partial]
+#[unconfined]
+pub fn restore(b: &mut Browser) {
+    let Some((want, last)) = b.page.place else {
+        return
+    };
+    if b.page.scroll != last {
+        b.page.place = None;
+        return;
+    }
+    b.page.scroll = want;
+    crate::page::clamp(b);
+    let done = b.page.scroll == want || (b.loading.is_none() && !b.page.live.queued && b.page.settling.is_none());
+    b.page.place = if done { None } else { Some((want, b.page.scroll)) };
+}
+
+/// How much of the pages' memory is left, for `HOGNOSE_TRACE_LAYOUT`.
+#[partial]
+#[unconfined]
+pub fn trace(memory: &budget::Memory) {
+    let mut line = b"gui: ".to_vec();
+    loader::push_number(&mut line, budget::spare(memory) >> 20);
+    line.extend_from_slice(b" MB left of ");
+    loader::push_number(&mut line, TOTAL >> 20);
+    crate::complain(line.as_slice());
+}

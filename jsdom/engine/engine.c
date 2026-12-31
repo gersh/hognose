@@ -32,6 +32,9 @@ int64_t dom_call(int32_t op, int32_t a, int32_t b, int32_t c, const char *ptr, i
 /* Operation 49: the prelude has run and nothing yet is the page's. */
 #define READY 49
 
+/* What a call returns when the browser has no room for what it would add (`room.rt`). */
+#define FULL (-9)
+
 extern const uint8_t qjsc_dom[];
 extern const uint32_t qjsc_dom_size;
 
@@ -90,6 +93,14 @@ static int64_t call(JSContext *ctx, int argc, JSValueConst *argv, int *failed)
     }
     JS_FreeCString(ctx, s1);
     JS_FreeCString(ctx, s2);
+    if (r == FULL) {
+        /* The browser has no room for what this would add to the page. The engine has memory
+           still, so scripts may catch it (QuickJS-ng's own internal errors can't be caught). */
+        JS_ThrowOutOfMemory(ctx);
+        JS_ResetUncatchableError(ctx);
+        *failed = 1;
+        return 0;
+    }
     return r;
 }
 
@@ -378,7 +389,7 @@ int main(int argc, char **argv)
     int i;
     if (!rt)
         return 1;
-    JS_SetMemoryLimit(rt, (size_t)512 << 20);
+    JS_SetMemoryLimit(rt, (size_t)352 << 20);
     JS_SetMaxStackSize(rt, (size_t)1 << 20);
     ctx = JS_NewContext(rt);
     if (!ctx)

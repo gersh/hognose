@@ -1,0 +1,114 @@
+//! What a page takes of the browser's memory (`budget`), but for its pictures (`pictures`) and its
+//! layout (the window's): the page engine's memory, its document, the pixels of its scripts'
+//! canvases and images, and the text of its style sheets and scripts. Its fetcher holds the rooms,
+//! which are given back when the page is dropped with it.
+//!
+//! What the scripts take can't be known before they run, and they run in the proved interpreter,
+//! which asks no one: so before each step they are lent room (`lend`), that the step can't pass
+//! (`jsdom::Live::limit`, `jsdom::room`), and after it what they didn't use goes back (`settle`).
+
+use budget::{Memory, Room};
+use crate::{Doc, Fetcher};
+
+/// The most a page's engine, document, scripts' pixels and texts take: the rest is for the others'.
+pub const MAX_ENGINE: usize = 384 << 20;
+pub const MAX_DOCUMENT: usize = 256 << 20;
+pub const MAX_PIXELS: usize = 160 << 20;
+pub const MAX_TEXTS: usize = 64 << 20;
+/// What an engine takes besides its memory: its code as the interpreter has it.
+pub const ENGINE: usize = 24 << 20;
+/// The copies of a style sheet or script the page keeps, as it came and as it is read.
+const COPIES: usize = 3;
+
+#[derive(Drop)]
+pub struct Rooms {
+    pub memory: Option<Memory>,
+    pub engine: Room,
+    pub document: Room,
+    pub pixels: Room,
+    pub texts: Room,
+    /// The bytes of texts so far.
+    read: usize,
+    /// The pictures of its frames.
+    pub frames: Room,
+}
+
+/// A page's rooms in `memory`, nothing in them yet; without an account, only bounds.
+#[partial]
+#[unconfined]
+pub fn rooms(memory: &Option<Memory>) -> Rooms {
+    Rooms {
+        memory: memory.clone(),
+        engine: Room::of(memory, usize::MAX),
+        document: Room::of(memory, usize::MAX),
+        pixels: Room::of(memory, usize::MAX),
+        texts: Room::of(memory, usize::MAX),
+        read: 0,
+        frames: Room::of(memory, crate::pictures::MAX_BYTES),
+    }
+}
+
+/// Rooms of no account.
+#[total]
+pub fn unbounded() -> Rooms {
+    Rooms { memory: None, engine: Room::fixed(usize::MAX), document: Room::fixed(usize::MAX), pixels: Room::fixed(usize::MAX), texts: Room::fixed(usize::MAX), read: 0, frames: Room::fixed(crate::pictures::MAX_BYTES) }
+}
+
+/// Whether there is room for another style sheet, script or font of `bytes`.
+#[partial]
+#[unconfined]
+pub fn text(f: &mut Fetcher, bytes: usize) -> bool {
+    let all = f.rooms.read.saturating_add(bytes.saturating_mul(COPIES));
+    if all > MAX_TEXTS && f.rooms.memory.is_some() || !f.rooms.texts.need(all) {
+        return false;
+    }
+    f.rooms.read = all;
+    true
+}
+
+/// Whether there is room for an engine that has just started.
+#[partial]
+#[unconfined]
+pub fn engine(f: &mut Fetcher) -> bool {
+    f.rooms.engine.need(ENGINE + (8 << 20))
+}
+
+/// Lends the page's scripts room for a step.
+#[partial]
+#[unconfined]
+pub fn lend(doc: &mut Doc, f: &mut Fetcher) {
+    if f.rooms.memory.is_none() {
+        return;
+    }
+    let p = &mut doc.session.page;
+    jsdom::room::weigh(p);
+    let pixels = jsdom::room::pixels(p);
+    p.pixel_room = f.rooms.pixels.open(pixels, MAX_PIXELS.saturating_sub(pixels));
+    if let Some(l) = &mut doc.session.live {
+        let used = l.bytes().saturating_add(ENGINE);
+        let room = f.rooms.engine.open(used, MAX_ENGINE.saturating_sub(used));
+        l.limit(room.saturating_sub(ENGINE));
+    }
+    let held = jsdom::room::held(p);
+    let room = f.rooms.document.open(held, MAX_DOCUMENT.saturating_sub(held));
+    // What of it isn't the document's stays as it is meanwhile.
+    let other = held.saturating_sub(p.charged);
+    jsdom::room::set(p, room.saturating_sub(other));
+}
+
+/// Takes back what the step didn't use.
+#[partial]
+#[unconfined]
+pub fn settle(doc: &mut Doc, f: &mut Fetcher) {
+    if f.rooms.memory.is_none() {
+        return;
+    }
+    let p = &mut doc.session.page;
+    f.rooms.pixels.close(jsdom::room::pixels(p));
+    let engine = match &doc.session.live {
+        Some(l) => l.bytes().saturating_add(ENGINE),
+        None => 0,
+    };
+    f.rooms.engine.close(engine);
+    f.rooms.document.close(jsdom::room::held(p));
+}

@@ -26,6 +26,7 @@ pub mod gradient;
 pub mod images;
 pub mod local;
 pub mod markup;
+pub mod room;
 pub mod same;
 pub mod sample;
 pub mod shadow;
@@ -143,6 +144,9 @@ pub const ENTER: u64 = 5;
 
 /// -1 as an i64: no such node, or no answer.
 pub const NO: u64 = 0xffff_ffff_ffff_ffff;
+/// -9: there is no room for what the call would add (`room`): the engine throws an out-of-memory
+/// error.
+pub const FULL: u64 = 0xffff_ffff_ffff_fff7;
 /// -3: a HierarchyRequestError.
 pub const HIERARCHY: u64 = 0xffff_ffff_ffff_fffd;
 /// -8: a NotFoundError.
@@ -252,6 +256,15 @@ pub struct Page {
     /// The tree to lay out, with the shadow trees in it (`composed::composed`), made again after
     /// each `settle`; none while there are no shadow roots, when `dom` is that tree.
     pub composed: Option<Dom>,
+    /// What the scripts may keep in the page, in bytes, as the embedder last set it: its nodes
+    /// and what they hold, about (`room`), of which `charged` is taken, as `room::charge` counts
+    /// it; and the pixels of its canvases and images together.
+    pub room: usize,
+    pub charged: usize,
+    pub weighed: usize,
+    /// The bytes of text and attributes written over or taken out since then.
+    pub freed: usize,
+    pub pixel_room: usize,
     /// The index the last query made, while the document stays as it was (`find`).
     found: Option<find::Index>,
 }
@@ -297,6 +310,11 @@ pub fn new_page(dom: Dom) -> Page {
         assigned: Vec::new(),
         shadow_css: Vec::new(),
         composed: None,
+        room: usize::MAX,
+        charged: 0,
+        weighed: 0,
+        freed: 0,
+        pixel_room: usize::MAX,
         found: None,
     }
 }
@@ -486,8 +504,8 @@ fn attrs_mut(dom: &mut Dom, n: usize) -> Option<&mut Vec<Attribute>> {
 }
 
 /// Parses `s` as the contents of element `context` (a `body` if it isn't one) and brings the
-/// result in as a new fragment.
-fn parse_fragment(dom: &mut Dom, context: Option<usize>, s: &[u8]) -> Option<usize> {
+/// result in as a new fragment; none if it would take more than about `room` bytes.
+fn parse_fragment(dom: &mut Dom, context: Option<usize>, s: &[u8], room: usize) -> Option<usize> {
     let (ns, name) = match context {
         Some(c) => match dom.element(c) {
             Some(e) => if e.ns == Ns::Other { (Ns::Html, b"body".to_vec()) } else { (e.ns, e.name.clone()) },
@@ -496,7 +514,10 @@ fn parse_fragment(dom: &mut Dom, context: Option<usize>, s: &[u8]) -> Option<usi
         None => (Ns::Html, b"body".to_vec()),
     };
     let input = newlines(s);
-    let parsed = html::parse_fragment(input.as_slice(), ns, name.as_slice());
+    let parsed = html::parse_fragment_within(input.as_slice(), ns, name.as_slice(), room);
+    if parsed.cut {
+        return None;
+    }
     edit::graft(dom, &parsed.dom, parsed.root, true)
 }
 
@@ -622,6 +643,9 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         };
         // An entry for the same element replaces the last, so the list stays as long as the
         // number of style elements.
+        if !room::charge(p, s.len()) {
+            return FULL;
+        }
         let mut kept = composed::without(core::mem::replace(&mut p.shadow_css, Vec::new()), e);
         if kept.len() < MAX_SHADOWS {
             kept.push((e, s));
@@ -683,6 +707,9 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         if same::control(p.controls.as_slice(), n, s.as_slice(), checked as u8) {
             return 0;
         }
+        if !room::charge(p, s.len()) {
+            return FULL;
+        }
         p.changed = true;
         let count = p.controls.len();
         let mut i: usize = 0;
@@ -716,10 +743,14 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         // Nothing to lay out again.
         return 0;
     }
+    if !room::allows(p, op, a, arg(args, 2) != 0, s.as_slice()) {
+        return FULL;
+    }
     if op == SET_DATA || op == SET_ATTR || op == REMOVE_ATTR || op == INSERT || op == REMOVE {
         p.changed = true;
         p.moved = true;
     }
+    let room = room::left(p);
     let dom = &mut p.dom;
     if op == TYPE {
         return match a {
@@ -749,9 +780,6 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
     // The operations that take no node.
     if op == CREATE_ELEMENT {
         let Some(ns) = ns_of(arg(args, 1)) else { return NO };
-        if dom.len() >= MAX_NODES {
-            return NO;
-        }
         return match edit::create_element(dom, ns, s.as_slice()) {
             Some(n) => number(n),
             None => NO,
@@ -776,20 +804,20 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         return add(p, d);
     }
     if op == PARSE_DOCUMENT {
-        if dom.len() >= MAX_NODES {
-            return NO;
-        }
         let input = newlines(s.as_slice());
-        let parsed = html::parse(input.as_slice());
-        return match edit::graft(dom, &parsed.dom, 0, false) {
+        let parsed = html::parse_within(input.as_slice(), room);
+        if parsed.cut {
+            return FULL;
+        }
+        let first = dom.len();
+        let made = edit::graft(dom, &parsed.dom, 0, false);
+        room::added(p, first);
+        return match made {
             Some(d) => number(d),
-            None => NO,
+            None => FULL,
         };
     }
     if op == PARSE_XML {
-        if dom.len() >= MAX_NODES {
-            return NO;
-        }
         let parsed = xml::parse(newlines(s.as_slice()).as_slice());
         return match edit::graft(dom, &parsed.dom, 0, false) {
             Some(d) => number(d),
@@ -960,9 +988,6 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         return 0;
     }
     if op == CLONE {
-        if dom.len() >= MAX_NODES {
-            return NO;
-        }
         return match edit::clone(dom, n, arg(args, 2) != 0) {
             Some(c) => number(c),
             None => NO,
@@ -1009,12 +1034,12 @@ fn dispatch(p: &mut Page, context: &Option<cookie::Context>, args: &[u64], mem: 
         return answer(p, t.as_slice());
     }
     if op == PARSE_FRAGMENT {
-        if dom.len() >= MAX_NODES {
-            return NO;
-        }
-        return match parse_fragment(dom, Some(n), s.as_slice()) {
+        let first = dom.len();
+        let made = parse_fragment(dom, Some(n), s.as_slice(), room);
+        room::added(p, first);
+        return match made {
             Some(f) => number(f),
-            None => NO,
+            None => FULL,
         };
     }
     NO
@@ -1045,6 +1070,24 @@ pub struct Live {
     ready: bool,
     /// Whether to stop at `READY`, to save the engine there.
     stop_at_ready: bool,
+}
+
+impl Live {
+    /// The bytes of the engine's memory.
+    pub fn bytes(&self) -> usize {
+        if self.memory < self.store.state.mems.len() { self.store.state.mems[self.memory].bytes.len() } else { 0 }
+    }
+
+    /// Lets the engine's memory grow to `bytes`, and no further: past it `memory.grow` fails, and
+    /// the scripts get an out-of-memory error. What it has it keeps.
+    pub fn limit(&mut self, bytes: usize) {
+        if self.memory < self.store.state.mems.len() {
+            let pages = bytes / runtime::PAGE;
+            let m = &mut self.store.state.mems[self.memory];
+            m.max = if pages < runtime::MAX_PAGES as usize { pages as u32 } else { runtime::MAX_PAGES };
+            m.has_max = true;
+        }
+    }
 }
 
 /// How a step stopped. `how` is `WAITING`, `BUSY` (out of the fuel given; it can go on), or how

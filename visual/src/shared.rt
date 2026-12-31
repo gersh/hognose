@@ -1,0 +1,194 @@
+//! The computed values of a document's nodes, those that are the same held once.
+//!
+//! A `Visual` takes over 2 KB, and most of a page's elements have the same as others: the items
+//! of a list, the cells of a table, all the text in them. Each node has a number, so a node
+//! costs 4 bytes and each different value once. What is given is what was set (`get`): two
+//! values share a place only if they are equal field by field.
+
+use crate::{Len, Visual};
+
+/// The buckets different values are found by.
+const BUCKETS: usize = 4096;
+/// How many values of a bucket are looked at, the newest first: more that are different take a
+/// place each, rather than the time to look.
+const LOOK: usize = 24;
+
+#[derive(Clone, Drop)]
+pub struct Visuals {
+    /// What a node has that nothing was set for.
+    first: Visual,
+    distinct: Vec<Visual>,
+    /// By node: one more than its value's place in `distinct`, 0 for `first`.
+    of: Vec<u32>,
+    /// By bucket: one more than the place of its newest value; and by value, the one before.
+    heads: Vec<u32>,
+    next: Vec<u32>,
+}
+
+fn mix(h: u64, x: i64) -> u64 {
+    (h ^ (x.wrapping_shr(1) & 0x3fff_ffff_ffff_ffff) as u64 ^ ((x & 1) as u64).rotate_left(63)).wrapping_mul(0x100_0000_01b3).rotate_left(17)
+}
+
+fn side(h: u64, l: &Len) -> u64 {
+    match l {
+        Len::Auto => mix(h, 1),
+        Len::Px(x) => mix(h, x.wrapping_mul(4)),
+        Len::Pct(x, y) => mix(mix(h, *x), *y),
+        Len::Math(k, _) => mix(h, (*k).min(1 << 30) as i64),
+        Len::Unlimited => mix(h, 3),
+    }
+}
+
+/// The bucket of `v`: of the properties that differ most.
+fn bucket(v: &Visual) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for x in [
+        v.color as i64,
+        v.background as i64,
+        v.fine,
+        v.web,
+        v.moves as i64,
+        v.order,
+        v.decor.gradients as i64,
+        v.decor.tiles as i64,
+        v.decor.count.min(255) as i64,
+        v.grid.columns as i64,
+        v.grid.rows as i64,
+        v.snap as i64,
+        v.border_top.width,
+        v.border_left.width,
+        v.border_bottom.width,
+        v.border_top.color as i64,
+        v.cq[0],
+        v.paint[0],
+        v.paint[1],
+        v.content as i64,
+    ] {
+        h = mix(h, x);
+    }
+    for l in [&v.margin.top, &v.margin.right, &v.margin.bottom, &v.margin.left, &v.padding.top, &v.padding.left, &v.padding.bottom, &v.width, &v.height, &v.min_width, &v.max_width, &v.indent] {
+        h = side(h, l);
+    }
+    for l in v.flow.inset.iter() {
+        h = side(h, l);
+    }
+    (h >> 20) as usize % BUCKETS
+}
+
+impl Visuals {
+    /// `n` nodes, each with the initial values.
+    pub fn new(n: usize) -> Visuals {
+        Visuals { first: crate::initial(), distinct: Vec::new(), of: Vec::zeroed(n), heads: Vec::zeroed(BUCKETS), next: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.of.len()
+    }
+
+    /// The initial values.
+    pub fn plain(&self) -> &Visual {
+        &self.first
+    }
+
+    /// How many different values there are.
+    pub fn different(&self) -> usize {
+        self.distinct.len()
+    }
+
+    /// Node `n`'s values, if there is such a node.
+    pub fn get(&self, n: usize) -> Option<&Visual> {
+        let k = self.of.get(n).copied()? as usize;
+        if k > 0 {
+            if let Some(v) = self.distinct.get(k - 1) {
+                return Some(v);
+            }
+        }
+        Some(&self.first)
+    }
+
+    /// Node `n`'s values, the initial ones if there is no such node.
+    pub fn at(&self, n: usize) -> &Visual {
+        match self.get(n) {
+            Some(v) => v,
+            None => &self.first,
+        }
+    }
+
+    /// The place of `v` in `distinct`, one more, added if it isn't among those looked at.
+    fn place(&mut self, v: Visual) -> u32 {
+        let b = bucket(&v);
+        let head = self.heads.get(b).copied().unwrap_or(0);
+        let mut k = head;
+        for _ in 0..LOOK {
+            if k == 0 {
+                break;
+            }
+            let at = k as usize - 1;
+            if let Some(x) = self.distinct.get(at) {
+                if *x == v {
+                    return k;
+                }
+            }
+            k = self.next.get(at).copied().unwrap_or(0);
+        }
+        if self.distinct.len() >= u32::MAX as usize - 1 {
+            return head;
+        }
+        self.distinct.push(v);
+        self.next.push(head);
+        let k = self.distinct.len() as u32;
+        if let Some(slot) = self.heads.get_mut(b) {
+            *slot = k;
+        }
+        k
+    }
+
+    /// Gives node `n` the values `v`, if there is such a node.
+    pub fn set(&mut self, n: usize, v: Visual) {
+        if n >= self.of.len() {
+            return;
+        }
+        let k = self.place(v);
+        if let Some(slot) = self.of.get_mut(n) {
+            *slot = k;
+        }
+    }
+
+    /// Gives node `n` the values node `m` has.
+    pub fn share(&mut self, n: usize, m: usize) {
+        let k = self.of.get(m).copied().unwrap_or(0);
+        if let Some(slot) = self.of.get_mut(n) {
+            *slot = k;
+        }
+    }
+
+    /// The different values nodes were given.
+    pub fn distinct(&self) -> &[Visual] {
+        self.distinct.as_slice()
+    }
+
+    /// The values each node has, numbered: two nodes with the same number have the same.
+    pub fn number(&self, n: usize) -> usize {
+        self.of.get(n).copied().unwrap_or(0) as usize
+    }
+}
+
+/// Of `list`'s, how many are looked at for one that is equal.
+const NEAR: usize = 32;
+
+/// The number of `x` in `list`, from 1: of an equal one among the last, else added.
+pub fn numbered<T: PartialEq + Drop>(list: &mut Vec<T>, x: T) -> u32 {
+    let n = list.len();
+    for back in 1..NEAR {
+        let Some(k) = n.checked_sub(back) else {
+            break
+        };
+        if let Some(y) = list.get(k) {
+            if *y == x {
+                return (k + 1).min(u32::MAX as usize) as u32;
+            }
+        }
+    }
+    list.push(x);
+    list.len().min(u32::MAX as usize) as u32
+}

@@ -360,6 +360,13 @@ asynchronous ones), response headers other than `Content-Type`, and `blob:` URLs
 57 of 475 subtests before, **92 of 474** now; most of the rest need wptserve's Python handlers,
 a second host, workers or synchronous requests.
 
+**Room for the document** (`src/room.rt`). The embedder says how many bytes of nodes, text and
+attributes the scripts may keep in the page (`room::set`; no bound unless it does). Each call that
+would add some is charged first, and one there is no room for changes nothing and throws
+`InternalError: out of memory`, which scripts can catch. What is charged is proved never to pass
+the room. Text and attributes written over are given back once they come to an eighth of it; nodes
+never are, as in the rest of this crate. The page `full.html` runs with `jspage --room`.
+
 **Canvas.** `engine/canvas.js` keeps a 2D context's state (styles, the transform, `save` and
 `restore`, the path) and turns paths into polygons in device pixels: arcs, ellipses and curves
 become lines about a pixel long, and a stroke becomes a rectangle along each segment and a disc
@@ -367,8 +374,10 @@ at each join, all wound one way so that they fill as their union. The host (`src
 `CANVAS` call) keeps each canvas's pixels and fills the polygons with the font crate's
 antialiasing rasterizer (`font::scan`, as FreeType's), blending source over. The GUI paints a
 canvas's pixels as the element's picture. A page has at most 64 canvases, each at most 2²²
-pixels, and that is proved (`resize`, `call`); together they hold at most 2²⁶ pixels (256 MB),
-which `resize` checks and `run_gui_light_tests` tests. Their pixels are shared with what the
+pixels, and that is proved (`resize`, `call`); together they hold at most 2²⁶ pixels, and with the
+page's images no more bytes than the browser has room for (`Page::pixel_room`, 160 MiB at most in
+`gui`), a canvas counted twice, since the window keeps the picture it last drew of it: `fits` is
+proved, and `run_gui_light_tests` tests it. Their pixels are shared with what the
 window draws until the page draws on them again.
 
 **Text on canvases.** `fillText`, `strokeText` and `measureText` use the browser's fonts. The

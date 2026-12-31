@@ -177,19 +177,22 @@ class Web:
             if len(line) < 3:
                 return
             self.busy += 1
-            length = 0
-            while True:
-                h = f.readline(1 << 20).strip()
-                if not h:
-                    break
-                k, _, v = h.partition(b':')
-                if k.strip().lower() == b'content-length':
-                    length = int(v)
-            body = f.read(length).decode('latin-1')
-            status, kind, out = self.answer(line[0], origin + line[1], body)
-            c.sendall(f"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{self.HEADERS}"
-                      f'Content-Length: {len(out)}\r\n\r\n'.encode() + out)
-            self.busy -= 1
+            try:
+                length = 0
+                while True:
+                    h = f.readline(1 << 20).strip()
+                    if not h:
+                        break
+                    k, _, v = h.partition(b':')
+                    if k.strip().lower() == b'content-length':
+                        length = int(v)
+                body = f.read(length).decode('latin-1')
+                status, kind, out = self.answer(line[0], origin + line[1], body)
+                c.sendall(f"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{self.HEADERS}"
+                          f'Content-Length: {len(out)}\r\n\r\n'.encode() + out)
+            finally:
+                # (The browser may hang up on what is too large for it.)
+                self.busy -= 1
 
     def answer(self, method, url, body):
         name = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit('/', 1)[-1])
