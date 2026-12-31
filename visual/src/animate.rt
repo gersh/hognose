@@ -9,14 +9,15 @@
 
 use css::keyframes::Keyframes;
 use css::math::{over, plus, times};
-use css::parse::{Decl, lower, style_attribute};
-use css::layers::rank;
+use css::parse::{Decl, lower};
 use css::rules::Sheets;
 use css::selector::Tree;
 use css::syntax::Tok;
-use css::vars::{Vars, has_var, substitute};
+use css::vars::Vars;
 use html::Dom;
 use crate::ease::{Ease, initial};
+use crate::listed;
+use crate::listed::{Kind, Said, items, time};
 
 const NAME: usize = 0;
 const DURATION: usize = 1;
@@ -27,7 +28,7 @@ const FILL: usize = 5;
 const EASING: usize = 6;
 /// `animation-play-state`: a paused animation is drawn as a running one, so it isn't kept.
 const STATE: usize = 7;
-const LONGHANDS: usize = 8;
+pub const LONGHANDS: usize = 8;
 
 /// One animation of a list. A longhand's list sets only its own part.
 #[derive(Clone, Drop)]
@@ -50,16 +51,6 @@ fn plain() -> One {
     One { name: None, duration: 0.0, delay: 0.0, direction: 0, count: Some(1.0), fill: (false, false), ease: initial() }
 }
 
-/// The animation declarations that apply to each element.
-#[derive(Drop)]
-pub struct Said {
-    decls: Vec<Decl>,
-    /// By element: one more than its number in `wins`, 0 for none.
-    of: Vec<u32>,
-    /// The winner for each longhand: its rank, its order and its number in `decls`.
-    wins: Vec<[Option<(usize, usize, usize)>; LONGHANDS]>,
-}
-
 /// An animation that applies to an element: its keyframes rule, how far into it it is (from 0
 /// to 1) and its easing between keyframes.
 #[derive(Clone, Drop)]
@@ -70,7 +61,7 @@ pub struct Play {
 }
 
 /// The longhand `name` (lowercase, without a prefix) is, or all for the shorthand.
-fn longhand(name: &[u8]) -> Option<Option<usize>> {
+pub fn longhand(name: &[u8]) -> Option<Option<usize>> {
     Some(match name {
         b"animation" => None,
         b"animation-name" => Some(NAME),
@@ -83,54 +74,6 @@ fn longhand(name: &[u8]) -> Option<Option<usize>> {
         b"animation-play-state" => Some(STATE),
         _ => return None,
     })
-}
-
-/// A declaration's property, without its `-webkit-`.
-fn unprefixed(name: &[u8]) -> Vec<u8> {
-    let n = lower(name);
-    match n.as_slice().strip_prefix(b"-webkit-") {
-        Some(rest) => rest.to_vec(),
-        None => n,
-    }
-}
-
-fn animated(name: &[u8]) -> bool {
-    longhand(unprefixed(name).as_slice()).is_some()
-}
-
-/// A value's items, between its top-level commas.
-fn items(value: &[Tok]) -> Vec<Vec<Tok>> {
-    let mut out: Vec<Vec<Tok>> = Vec::new();
-    let mut cur: Vec<Tok> = Vec::new();
-    let mut depth: usize = 0;
-    for t in value {
-        match t {
-            Tok::Comma if depth == 0 => {
-                out.push(cur);
-                cur = Vec::new();
-                continue;
-            }
-            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
-            Tok::CloseParen => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        cur.push(t.clone());
-    }
-    out.push(cur);
-    out
-}
-
-/// A time in milliseconds.
-fn time(v: &[Tok]) -> Option<f64> {
-    let [Tok::Dimension(n, unit)] = v else {
-        return None
-    };
-    let x = f64::rounded_from(css::calc::number(n.as_slice())?);
-    match lower(unit.as_slice()).as_slice() {
-        b"s" => Some(over(x, 1000.0)),
-        b"ms" => Some(over(x, 1000000.0)),
-        _ => None,
-    }
 }
 
 fn direction(w: &[u8]) -> Option<u8> {
@@ -197,10 +140,15 @@ fn read(p: usize, v: &[Tok], a: &mut One) -> Option<()> {
     Some(())
 }
 
+/// Whether a declaration's value is a list it can have.
+pub fn valid(d: &Decl, value: &[Tok]) -> bool {
+    list(d, value).is_some()
+}
+
 /// A declaration's list, if it is valid. A CSS-wide keyword is taken as `initial`, which they
 /// all are but `inherit`.
 fn list(d: &Decl, value: &[Tok]) -> Option<Vec<One>> {
-    let which = longhand(unprefixed(d.name.as_slice()).as_slice())?;
+    let which = longhand(d.name.as_slice())?;
     if let Some(w) = crate::values::ident(value) {
         if matches!(w.as_slice(), b"initial" | b"inherit" | b"unset" | b"revert" | b"revert-layer") {
             return Some([plain()].to_vec());
@@ -239,94 +187,12 @@ fn list(d: &Decl, value: &[Tok]) -> Option<Vec<One>> {
     Some(out)
 }
 
-impl Said {
-    fn offer(&mut self, e: usize, d: usize, which: Option<usize>, rank: usize, seq: usize) {
-        let Some(k) = self.of.get(e).copied() else {
-            return
-        };
-        let mut k = k as usize;
-        if k == 0 {
-            self.wins.push([None; LONGHANDS]);
-            k = self.wins.len();
-            if let Some(slot) = self.of.get_mut(e) {
-                *slot = k.min(u32::MAX as usize) as u32;
-            }
-        }
-        if let Some(w) = self.wins.get_mut(k.wrapping_sub(1)) {
-            for (p, slot) in w.iter_mut().enumerate() {
-                let wins = match slot {
-                    Some((r, q, _)) => rank > *r || (rank == *r && seq >= *q),
-                    None => true,
-                };
-                if wins && (which.is_none() || which == Some(p)) {
-                    *slot = Some((rank, seq, d));
-                }
-            }
-        }
-    }
-
-    /// Keeps `decls`' animation declarations: each one's number, longhand and `!important`.
-    fn keep(&mut self, decls: &[Decl]) -> Vec<(usize, Option<usize>, bool)> {
-        let mut out: Vec<(usize, Option<usize>, bool)> = Vec::new();
-        for d in decls {
-            let Some(which) = longhand(unprefixed(d.name.as_slice()).as_slice()) else {
-                continue
-            };
-            if has_var(d.value.as_slice()) || list(d, d.value.as_slice()).is_some() {
-                out.push((self.decls.len(), which, d.important));
-                self.decls.push(d.clone());
-            }
-        }
-        out
-    }
-
-    pub fn any(&self, e: usize) -> bool {
-        self.of.get(e).copied().unwrap_or(0) != 0
-    }
-}
-
-/// The declarations of `sheets` and `style` attributes that apply, if the page has keyframes.
+/// The animation declarations that apply, if the page has keyframes.
 pub fn gather(dom: &Dom, t: &Tree, sheets: &Sheets, frames: &[Keyframes]) -> Said {
-    let mut said = Said { decls: Vec::new(), of: Vec::new(), wins: Vec::new() };
     if frames.len() == 0 {
-        return said;
+        return listed::none();
     }
-    for _ in 0..dom.len() {
-        said.of.push(0);
-    }
-    let mut seq: usize = 0;
-    for (css, rules) in sheets.text.iter().zip(sheets.rules.iter()) {
-        let shadow = css::cascade::shadow_sheet(css.as_slice());
-        for rule in rules.as_slice() {
-            if rule.queries.len() > 0 || !rule.decls.iter().any(|d| animated(d.name.as_slice())) {
-                continue;
-            }
-            let kept = said.keep(rule.decls.as_slice());
-            for (k, sel) in rule.selectors.iter().enumerate() {
-                let mut fresh: Vec<usize> = Vec::new();
-                for &e in rule.hits(k, dom, t, &mut fresh) {
-                    if shadow || !css::cascade::in_shadow(dom, e) {
-                        for (n, &(d, which, important)) in kept.as_slice().iter().enumerate() {
-                            said.offer(e, d, which, rank(false, important, rule.layer, sel.specificity), seq.saturating_add(n));
-                        }
-                    }
-                }
-            }
-            seq = seq.saturating_add(kept.len());
-        }
-    }
-    for &e in t.order.as_slice() {
-        if let Some(css) = dom.style_attribute(e) {
-            let decls = style_attribute(css);
-            if decls.iter().any(|d| animated(d.name.as_slice())) {
-                for &(d, which, important) in said.keep(decls.as_slice()).as_slice() {
-                    seq = seq.saturating_add(1);
-                    said.offer(e, d, which, css::layers::attached(important), seq);
-                }
-            }
-        }
-    }
-    said
+    listed::gather(Kind::Animation, dom, t, sheets)
 }
 
 /// The number of the keyframes rule of `name` in `frames`.
@@ -380,24 +246,12 @@ fn progress(a: &One) -> Option<f64> {
 /// over the earlier.
 pub fn plays(said: &Said, e: usize, vars: &Vars, frames: &[Keyframes]) -> Vec<Play> {
     let mut out: Vec<Play> = Vec::new();
-    let k = said.of.get(e).copied().unwrap_or(0) as usize;
-    let Some(wins) = said.wins.get(k.wrapping_sub(1)) else {
-        return out
-    };
     let mut lists: Vec<Vec<One>> = Vec::new();
-    for w in wins.iter() {
-        let found = match w {
-            Some((_, _, d)) => match said.decls.get(*d) {
-                Some(d) if has_var(d.value.as_slice()) => match substitute(d.value.as_slice(), vars) {
-                    Some(v) => list(d, v.as_slice()),
-                    None => None,
-                },
-                Some(d) => list(d, d.value.as_slice()),
-                None => None,
-            },
+    for found in said.values(e, vars).as_slice() {
+        lists.push(match found {
+            Some(d) => list(d, d.value.as_slice()),
             None => None,
-        };
-        lists.push(found.unwrap_or([plain()].to_vec()));
+        }.unwrap_or([plain()].to_vec()));
     }
     let n = match lists.first() {
         Some(names) => names.len(),

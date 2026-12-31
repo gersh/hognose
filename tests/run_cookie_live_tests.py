@@ -11,10 +11,13 @@ from one run to the next, expiry by Max-Age=0, and SameSite on a navigation from
 the page names them: through a `<base href>`, an `@import` in the other site's sheet, a web font,
 or after a page that didn't load.
 
+And in the window (`gui`), SameSite in frames: a request from a frame, for a frame in it, by a link
+in it, is same-site only if it is with every document around the frame.
+
 Usage: run_cookie_live_tests.py [BINARY] [ENGINE] [-v]
 """
-import http.server, os, re, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
-import snapshot
+import http.server, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
+import rfb, snapshot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..')
@@ -94,6 +97,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, b"@import 'in" + name[len("outer"):].encode() + b"'; p { color: red }", kind="text/css")
             else:
                 self.reply(200, b"p { color: blue }", kind="text/css")
+        elif path.startswith("/doc/"):
+            # A document: its page is `html`.
+            SEEN.setdefault(path[len("/doc/"):], []).append(self.cookie())
+            self.reply(200, b"<!DOCTYPE html><style>body { margin: 0 }</style>" + q["html"][0].encode())
         elif path == "/parts.html":
             # A page whose parts are at localhost: `how` says in what way.
             self.reply(200, parts(q["how"][0], self.server.server_address[1]))
@@ -152,6 +159,69 @@ def run(binary, engine, args, commands=None):
         stdin = "".join(c + "\n" for c in commands).encode()
     p = subprocess.run(argv, input=stdin, capture_output=True, env=env, timeout=120)
     return p.returncode, p.stdout.decode("utf-8", "replace")
+
+def in_frames(jar, port):
+    """(name, page, whether to click its middle, {part: the cookies its request has}) for each case.
+    Both sites have a cookie of each kind."""
+    a, b = f"http://127.0.0.1:{port}", f"http://localhost:{port}"
+    every, lax, none = "st=1; lx=1; df=1", "lx=1; df=1", ""
+    doc = lambda site, name, html: f"{site}/doc/{name}?" + urllib.parse.urlencode({"html": html})
+    frame = lambda src: f"<iframe src='{src}' style='display:block; border:0; width:300px; height:150px'></iframe>"
+    image = lambda site, name: f"<img src={site}/part/image-{name}>"
+    sheet = lambda site, name: f"<link rel=stylesheet href={site}/part/{name}>"
+    link = lambda url, more="": f"<a href='{url}' {more} style='display:block; height:150px'>go</a>"
+    yield ("a frame of the page's own site, and its parts", b, frame(doc(b, "own", sheet(b, "own-s") + image(b, "own") + "x")), False,
+           {"own": every, "own-s": every, "image-own": every})
+    yield ("a frame of another site, and its parts from its own", a, frame(doc(b, "other", sheet(b, "other-s") + image(b, "other") + "x")), False,
+           {"other": none, "other-s": none, "image-other": none})
+    yield ("a frame in a frame of another site's page", a, frame(doc(b, "mid", frame(doc(b, "deep", image(b, "deep"))))), False,
+           {"mid": none, "deep": none, "image-deep": none})
+    yield ("a frame of the page's site in a frame of another", b, frame(doc(a, "mid2", frame(doc(b, "back", image(b, "back"))))), False,
+           {"mid2": none, "back": none, "image-back": none})
+    yield ("a frame in a frame, all of one site", b, frame(doc(b, "mid3", frame(doc(b, "deep3", image(b, "deep3"))))), False,
+           {"mid3": every, "deep3": every, "image-deep3": every})
+    yield ("a link in a frame, all of one site", b, frame(doc(b, "from1", link(doc(b, "to1", "x")))), True, {"from1": every, "to1": every})
+    yield ("a link in a frame of another site back to the page's", b, frame(doc(a, "from2", link(doc(b, "to2", "x")))), True,
+           {"from2": none, "to2": none})
+    yield ("a link in a frame of another site to its own", a, frame(doc(b, "from3", link(doc(b, "to3", "x")))), True,
+           {"from3": none, "to3": none})
+    yield ("a link to the window in a frame of another site: a navigation from there", a,
+           frame(doc(b, "from4", link(doc(b, "to4", "x"), "target=_top"))), True, {"from4": none, "to4": lax})
+    yield ("a link to the window in a frame, all of one site", b, frame(doc(b, "from5", link(doc(b, "to5", "x"), "target=_top"))), True,
+           {"from5": every, "to5": every})
+
+def window(jar, url, click, names):
+    """Loads `url` in the window, clicks in its frame if asked, and waits for the parts `names`."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    at = s.getsockname()[1]
+    s.close()
+    p = subprocess.Popen([os.path.join(ROOT, "bazel-bin", "gui", "gui"), "--listen", f"127.0.0.1:{at}", "--size", "640x400", "--cookies", jar, url],
+                         cwd=ROOT, stderr=subprocess.PIPE)
+    try:
+        while True:
+            line = p.stderr.readline()
+            if b"listening" in line or not line:
+                break
+        c = rfb.socket_client("127.0.0.1", at, timeout=20)
+        c.handshake(None)
+        c.set_encodings([0])
+        end = time.time() + 20
+        clicked = 0
+        c.sock.settimeout(0.3)
+        while time.time() < end and not all(n in SEEN for n in names):
+            c.request(True)
+            try:
+                c.message()
+            except (TimeoutError, OSError):
+                pass
+            if click and names[0] in SEEN and time.time() - clicked > 1.5:
+                c.click(100, 100)
+                clicked = time.time()
+        c.sock.close()
+    finally:
+        p.kill()
+        p.wait()
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
@@ -245,6 +315,22 @@ def main():
         if not ok and verbose:
             for o in outs:
                 print(o)
+    frames = os.path.join(tmp, "frames.txt")
+    for host in ("127.0.0.1", "localhost"):
+        run(binary, engine, ["--cookies", frames, f"http://{host}:{port}" + q("st=1; SameSite=Strict; Max-Age=3600",
+            "lx=1; SameSite=Lax; Max-Age=3600", "df=1; Max-Age=3600", to="/show")])
+    for name, site, html, click, want in in_frames(frames, port):
+        total += 1
+        t = time.time()
+        SEEN.clear()
+        # (The window writes its cookies back to the file it is given.)
+        own = shutil.copy(frames, os.path.join(tmp, "window.txt"))
+        window(own, f"{site}/doc/top?" + urllib.parse.urlencode({"html": html}), click, list(want))
+        ok = all(set(SEEN.get(n, [])) == {v} for n, v in want.items())
+        failed += not ok
+        print(f"{'pass' if ok else 'FAIL'}  {name}  ({time.time() - t:.1f}s)")
+        if not ok:
+            print("      the server saw", {n: SEEN.get(n) for n in want}, "for", want)
     print(f"{total - failed}/{total} cookie tests passed")
     sys.exit(1 if failed else 0)
 

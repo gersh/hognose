@@ -87,6 +87,8 @@ pub struct Page {
     /// How far each frame scrolled with the wheel is scrolled, by node, in CSS pixels
     /// (`frame_scroll`). A new page starts with none.
     pub frame_scroll: Vec<(usize, i64)>,
+    /// Its CSS transitions under way (`moving`).
+    pub moving: crate::moving::Moving,
 }
 
 /// A select's options, open over the page: the select, the options, which is lit, and where
@@ -208,7 +210,7 @@ pub fn still(html: &[u8], url: Option<Url>) -> Page {
     let root = root_of(&dom);
     // Its own `<style>` elements (a still page made here has no linked sheets).
     let sheets = css::cascade::style_elements(&dom, root);
-    Page { source: Source::Still(dom), root, sheets, images: loader::no_pictures(), own: loader::policy::unfetched(url.clone()), url, typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new() }
+    Page { source: Source::Still(dom), root, sheets, images: loader::no_pictures(), own: loader::policy::unfetched(url.clone()), url, typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new(), moving: crate::moving::none() }
 }
 
 #[partial]
@@ -496,6 +498,7 @@ fn replace(b: &mut Browser, mut page: Page) {
     // have the same numbers in both.
     page.focus = b.page.focus;
     page.acts = b.page.acts;
+    page.moving = core::mem::replace(&mut b.page.moving, crate::moving::none());
     let typed = core::mem::replace(&mut b.page.typed, Vec::new());
     if let Source::Live(d) = &mut page.source {
         for c in typed.as_slice() {
@@ -640,7 +643,7 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
             // Parsed again: the scripts get the other copy.
             let mut copy = loader::parse_fetched(&fetched);
             loader::policy::mark_styles(f, &mut copy.dom);
-            let before = Page { source: Source::Still(copy.dom), root: copy.root, sheets, images: loader::no_pictures(), url: address.clone(), typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new(), own: loader::policy::keep(f) };
+            let before = Page { source: Source::Still(copy.dom), root: copy.root, sheets, images: loader::no_pictures(), url: address.clone(), typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new(), moving: crate::moving::none(), own: loader::policy::keep(f) };
             {
                 let mut g = early.lock();
                 *g = Some(before);
@@ -655,7 +658,7 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
             let mut sheets: Vec<Vec<u8>> = Vec::new();
             sheets.push(NOSCRIPT.to_vec());
             sheets.extend_from_slice(doc.sheets.as_slice());
-            let mut page = Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new(), own: loader::policy::keep(f) };
+            let mut page = Page { source: Source::Live(doc), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new(), moving: crate::moving::none(), own: loader::policy::keep(f) };
             attach_fonts(&mut page, &base, f);
             return Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)));
         }
@@ -665,7 +668,7 @@ fn open_page(f: &mut Fetcher, engine: &Option<Arc<Vec<u8>>>, url: &Url, form: Op
     let mut parsed = parsed;
     loader::policy::mark_styles(f, &mut parsed.dom);
     let sources = loader::image_sources(&parsed.dom, root, &base, loader::SEEN_PIXELS, f.screen);
-    let mut page = Page { source: Source::Still(parsed.dom), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new(), own: loader::policy::keep(f) };
+    let mut page = Page { source: Source::Still(parsed.dom), root, sheets, images: loader::no_pictures(), url: address, typed: Vec::new(), focus: usize::MAX, acts: crate::acts::none(), scroll: 0, arranged: None, view: false, fonts: None, faces: Vec::new(), font_set: 0, frames: Vec::new(), frame_scroll: Vec::new(), moving: crate::moving::none(), own: loader::policy::keep(f) };
     attach_fonts(&mut page, &base, f);
     Ok(Some(send_ahead(page, sources.as_slice(), &base, f, early)))
 }
@@ -688,7 +691,7 @@ fn attach_fonts(page: &mut Page, base: &Url, f: &mut Fetcher) {
     }
     let mut faces: Vec<boxes::WebFace> = Vec::new();
     for w in web {
-        faces.push(boxes::WebFace { family: w.family, bold: w.bold, italic: w.italic, font: all.len() });
+        faces.push(boxes::WebFace { family: w.family, weight: w.weight, italic: w.italic, font: all.len() });
         all.push(w.font);
     }
     f.font_sets = f.font_sets.saturating_add(1);
@@ -932,6 +935,7 @@ fn arrange_once(b: &mut Browser) {
     if !early {
         b.f.screen = screen;
     }
+    let now = crate::moving::now(&mut b.page.moving);
     let p = &b.page;
     let mut drawn = dom_of(p).copy();
     // The document's element: what `boxes` lays out (scripts may have replaced it).
@@ -979,7 +983,10 @@ fn arrange_once(b: &mut Browser) {
         focus: p.focus,
         width: w,
         height: vh,
+        // (What a page shows while its style sheets are still coming is no state to change from.)
+        clock: if early { None } else { Some(crate::moving::clock(&p.moving, now)) },
     });
+    let past = styled.past;
     let (styles, mut visuals, grids) = (styled.styles, styled.visuals, styled.grids);
     let dom = &drawn;
     // Background images, by their URL's number.
@@ -1027,6 +1034,8 @@ fn arrange_once(b: &mut Browser) {
     let a = Arranged { dom: drawn, styles, visuals, grids, pictures, bitmaps, controls, layout: l, items, zoom, frame_sizes };
     b.page.arranged = Some(a);
     b.page.acts.uses = uses;
+    b.page.moving.past = past;
+    b.page.moving.laid = now;
 }
 
 /// Keeps the page's scroll within it.

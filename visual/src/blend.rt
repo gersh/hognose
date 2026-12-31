@@ -1,0 +1,250 @@
+//! Between two values kept as tokens or tracks (`grid::Raw`), so much of the way: shadows
+//! (Backgrounds 3 §7.1.1), a background's or mask's positions and sizes, single lengths and
+//! colors, transforms (as `transform` blends them once it has their lengths), and grid tracks
+//! (Grid 2 §7.2.5).
+
+use css::calc::{PCT, PX};
+use css::math::{nearest, times};
+use css::syntax::Tok;
+use crate::*;
+use crate::backdrop::{Size, position_of, size_of};
+use crate::between::{color_between, sum};
+use crate::decor::Shadow;
+use crate::grid::{Raw, RawSize, RawTrack};
+use crate::listed::items;
+use crate::transform::blend;
+
+/// A shadow that isn't there.
+const NO_SHADOW: Shadow = Shadow { x: 0, y: 0, blur: 0, spread: 0, argb: 0, inset: false };
+/// A color no value has: transparent, but blue.
+const UNSAID: u32 = 1;
+
+fn px(x: i64) -> Tok {
+    Tok::Dimension(math::text(x.saturating_mul(15625)), b"px".to_vec())
+}
+
+fn hash(argb: u32) -> Tok {
+    let mut out: Vec<u8> = Vec::new();
+    for k in [5u32, 4, 3, 2, 1, 0, 7, 6] {
+        let d = (argb.wrapping_shr(k.saturating_mul(4)) & 15) as u8;
+        out.push(if d < 10 { b'0' + d } else { b'a' + (d - 10) });
+    }
+    Tok::Hash(out, false)
+}
+
+/// The shadows of a value's tokens, whose lengths are in pixels; `None` if one is wrong.
+fn shadows(v: &[Tok], current: u32) -> Option<Vec<Shadow>> {
+    let mut out: Vec<Shadow> = Vec::new();
+    if v.len() == 0 {
+        return Some(out);
+    }
+    for one in items(v).as_slice() {
+        out.push(decor::shadow(one.as_slice(), &values::nominal(), current)?);
+    }
+    Some(out)
+}
+
+fn written(list: &[Shadow]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::new();
+    for s in list {
+        if out.len() > 0 {
+            out.push(Tok::Comma);
+        }
+        if s.inset {
+            out.push(Tok::Ident(b"inset".to_vec()));
+            out.push(Tok::Whitespace);
+        }
+        for x in [s.x, s.y, s.blur, s.spread] {
+            out.push(px(x));
+            out.push(Tok::Whitespace);
+        }
+        out.push(hash(s.argb));
+    }
+    out
+}
+
+/// Shadows' tokens with every color said, those that aren't being `current`.
+pub fn shadows_in(v: &[Tok], current: u32) -> Option<Vec<Tok>> {
+    Some(written(shadows(v, current)?.as_slice()))
+}
+
+fn shadows_between(a: &[Tok], b: &[Tok], t: f64) -> Option<Vec<Tok>> {
+    let (a, b) = (shadows(a, UNSAID)?, shadows(b, UNSAID)?);
+    if a.iter().any(|s| s.argb == UNSAID) || b.iter().any(|s| s.argb == UNSAID) {
+        return None;
+    }
+    let mut out: Vec<Shadow> = Vec::new();
+    for k in 0..a.len().max(b.len()) {
+        let (x, y) = match (a.get(k), b.get(k)) {
+            (Some(&x), Some(&y)) => (x, y),
+            // The shorter list's last ones are transparent.
+            (Some(&x), None) => (x, Shadow { inset: x.inset, ..NO_SHADOW }),
+            (None, Some(&y)) => (Shadow { inset: y.inset, ..NO_SHADOW }, y),
+            _ => break,
+        };
+        if x.inset != y.inset {
+            return None;
+        }
+        out.push(Shadow {
+            x: blend(x.x, y.x, t),
+            y: blend(x.y, y.y, t),
+            blur: blend(x.blur, y.blur, t).max(0),
+            spread: blend(x.spread, y.spread, t),
+            argb: color_between(x.argb, y.argb, t),
+            inset: x.inset,
+        });
+    }
+    Some(written(out.as_slice()))
+}
+
+/// A length's tokens, of pixels (1/64) and a percentage.
+fn length_tokens(l: Len) -> Option<Vec<Tok>> {
+    match l {
+        Len::Px(x) => Some([px(x)].to_vec()),
+        Len::Pct(p, x) => {
+            let part = Tok::Percentage(math::text(p));
+            if x == 0 {
+                return Some([part].to_vec());
+            }
+            Some([Tok::Function(b"calc".to_vec()), part, Tok::Whitespace, Tok::Delim(b'+'), Tok::Whitespace, px(x), Tok::CloseParen].to_vec())
+        }
+        _ => None,
+    }
+}
+
+/// Two lengths blended.
+fn length_between(a: Len, b: Len, t: f64) -> Option<Len> {
+    let parts = |l: Len| -> Option<(i64, i64)> {
+        match l {
+            Len::Px(x) => Some((0, x)),
+            Len::Pct(p, x) => Some((p, x)),
+            _ => None,
+        }
+    };
+    if a == b {
+        return Some(a);
+    }
+    let ((p, x), (q, y)) = (parts(a)?, parts(b)?);
+    let (p, x) = (blend(p, q, t), blend(x, y, t));
+    Some(if p == 0 { Len::Px(x) } else { Len::Pct(p, x) })
+}
+
+/// Layers' positions, or sizes, blended one by one, the shorter list's again and again.
+fn layers_between(size: bool, a: &[Tok], b: &[Tok], t: f64) -> Option<Vec<Tok>> {
+    let mut out: Vec<Tok> = Vec::new();
+    let basis = values::nominal();
+    let n = items(a).len().max(items(b).len()).min(64);
+    for k in 0..n {
+        let pair = |v: &[Tok]| -> Option<(Len, Len)> {
+            if size {
+                match size_of(v, &basis, k) {
+                    Size::Given(w, h) => Some((w, h)),
+                    _ => None,
+                }
+            } else {
+                Some(position_of(v, &basis, k))
+            }
+        };
+        let (x, y) = (pair(a)?, pair(b)?);
+        if k > 0 {
+            out.push(Tok::Comma);
+        }
+        for (i, (p, q)) in [(x.0, y.0), (x.1, y.1)].iter().enumerate() {
+            if i > 0 {
+                out.push(Tok::Whitespace);
+            }
+            let l = length_between(*p, *q, t)?;
+            if l == Len::Auto {
+                out.push(Tok::Ident(b"auto".to_vec()));
+            } else {
+                out.extend_from_slice(length_tokens(l)?.as_slice());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Values of one length or one color.
+fn one_between(a: &[Tok], b: &[Tok], t: f64) -> Option<Vec<Tok>> {
+    if let (Some(Spec::Color(x)), Some(Spec::Color(y))) = (values::color(a), values::color(b)) {
+        return Some([hash(color_between(x, y, t))].to_vec());
+    }
+    let s = spec_between(values::length_in(a, false)?, values::length_in(b, false)?, t)?;
+    match s {
+        Spec::Calc(c, _) => length_tokens(if c.v[PCT] == 0 { Len::Px(c.v[PX] / 15625) } else { Len::Pct(c.v[PCT], c.v[PX] / 15625) }),
+        _ => None,
+    }
+}
+
+/// Two lengths, percentages or sums blended.
+pub fn spec_between(a: Spec, b: Spec, t: f64) -> Option<Spec> {
+    let (mut x, y) = (sum(a)?, sum(b)?);
+    for (slot, &w) in x.v.iter_mut().zip(y.v.iter()) {
+        *slot = blend(*slot, w, t);
+    }
+    Some(Spec::Calc(x, false))
+}
+
+fn size_between(a: RawSize, b: RawSize, t: f64) -> Option<RawSize> {
+    if a == b {
+        return Some(a);
+    }
+    match (a, b) {
+        (RawSize::Fr(x), RawSize::Fr(y)) => Some(RawSize::Fr(blend(x, y, t).max(0))),
+        (RawSize::Spec(x), RawSize::Spec(y)) => Some(RawSize::Spec(spec_between(x, y, t)?)),
+        (RawSize::Fit(x), RawSize::Fit(y)) => Some(RawSize::Fit(spec_between(x, y, t)?)),
+        _ => None,
+    }
+}
+
+/// `a` and `b`, values of property `p`, `t` of the way; `None` if there is nothing between them.
+/// A missing one is the property's initial value.
+pub fn raws(p: usize, a: Option<&Raw>, b: Option<&Raw>, t: f64) -> Option<Raw> {
+    if p == TRANSFORM || p == ROTATE || p == SCALE || p == TRANSLATE {
+        let (from, mut then) = match a {
+            Some(Raw::Tokens(v)) => (v.clone(), Vec::new()),
+            Some(Raw::Between(v, then)) => (v.clone(), then.clone()),
+            None => (Vec::new(), Vec::new()),
+            _ => return None,
+        };
+        let to = match b {
+            Some(Raw::Tokens(v)) => v.clone(),
+            None => Vec::new(),
+            _ => return None,
+        };
+        then.push((to, nearest(times(t, 1000000.0))));
+        return Some(Raw::Between(from, then));
+    }
+    let toks = |r: Option<&Raw>| -> Option<Vec<Tok>> {
+        match r {
+            Some(Raw::Tokens(v)) => Some(v.clone()),
+            None => Some(Vec::new()),
+            _ => None,
+        }
+    };
+    if p == DECOR + decor::SHADOW || p == DECOR + decor::TEXT_SHADOW {
+        return Some(Raw::Tokens(shadows_between(toks(a)?.as_slice(), toks(b)?.as_slice(), t)?));
+    }
+    if p == DECOR + decor::POSITION || p == DECOR + decor::MASK_POSITION {
+        // It starts at the left and top.
+        let at = |r: Option<&Raw>| toks(r).map(|v| if v.len() == 0 { [Tok::Percentage(b"0".to_vec())].to_vec() } else { v });
+        return Some(Raw::Tokens(layers_between(false, at(a)?.as_slice(), at(b)?.as_slice(), t)?));
+    }
+    if p == DECOR + decor::SIZE || p == DECOR + decor::MASK_SIZE {
+        return Some(Raw::Tokens(layers_between(true, toks(a)?.as_slice(), toks(b)?.as_slice(), t)?));
+    }
+    match (a, b) {
+        (Some(Raw::Tokens(v)), Some(Raw::Tokens(w))) => Some(Raw::Tokens(one_between(v.as_slice(), w.as_slice(), t)?)),
+        (Some(Raw::Tracks(v, at, n, fit, names, inner)), Some(Raw::Tracks(w, at2, n2, fit2, names2, inner2))) => {
+            if v.len() != w.len() || at != at2 || n != n2 || fit != fit2 || names != names2 || inner != inner2 {
+                return None;
+            }
+            let mut out: Vec<RawTrack> = Vec::new();
+            for (x, y) in v.iter().zip(w.iter()) {
+                out.push(RawTrack { min: size_between(x.min, y.min, t)?, max: size_between(x.max, y.max, t)? });
+            }
+            Some(Raw::Tracks(out, *at, *n, *fit, names.clone(), inner.clone()))
+        }
+        _ => None,
+    }
+}

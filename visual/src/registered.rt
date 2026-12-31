@@ -1,0 +1,87 @@
+//! The computed values of registered custom properties (CSS Properties and Values API 1 §2.4): a
+//! value that isn't of its property's types is invalid, so the property is inherited or has its
+//! initial value; and a length in units of the element's font, its container or the page is in
+//! pixels, which is what the element's children take from it.
+
+use css::math::Math;
+use css::keyframes::Keyframes;
+use css::property::{Registered, matches, relative, sized};
+use css::syntax::Tok;
+use css::vars::{Custom, Vars};
+use crate::math::{Reduced, reduce};
+use crate::values::Basis;
+
+/// The registrations of `all` that some declaration among `customs`, or in a keyframe of `frames`,
+/// gives a value which has to be computed or checked: anything but its initial one.
+pub fn used(all: &[Registered], customs: &[Custom], frames: &[Keyframes]) -> Vec<Registered> {
+    let mut out: Vec<Registered> = Vec::new();
+    for r in all {
+        let sets = |name: &[u8], value: &[Tok]| name == r.name.as_slice() && match &r.initial {
+            Some(i) => i.as_slice() != value,
+            None => true,
+        };
+        let own = customs.iter().any(|c| sets(c.name(), c.value()))
+            || frames.iter().any(|k| k.frames.iter().any(|f| f.decls.iter().any(|d| sets(d.name.as_slice(), d.value.as_slice()))));
+        if own {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+/// Whether one of `regs` has a value in `map` that isn't `parent`'s, and needs the element's own
+/// units.
+pub fn measured(regs: &[Registered], map: &Vars, parent: &Vars) -> bool {
+    regs.iter().any(|r| match map.get(r.name.as_slice()) {
+        Some(v) => parent.get(r.name.as_slice()) != Some(v) && v.iter().any(|t| relative(t)),
+        None => false,
+    })
+}
+
+/// Computes the values of `regs` in `map`, an element's whose units are `b` and whose parent's
+/// map is `parent`.
+pub fn compute(regs: &[Registered], map: &mut Vars, parent: &Vars, b: &Basis, table: &mut Vec<Math>) {
+    for r in regs {
+        let name = r.name.as_slice();
+        let value = match map.get(name) {
+            Some(v) => v.clone(),
+            None => continue,
+        };
+        if parent.get(name) == Some(&value) {
+            continue;
+        }
+        if !matches(r.syntax.as_slice(), value.as_slice()) {
+            let other = if r.inherits { parent.get(name).cloned() } else { None };
+            map.set(name, match other {
+                Some(v) => Some(v),
+                None => r.initial.clone(),
+            });
+            continue;
+        }
+        let value = sized(r.syntax.as_slice(), value.as_slice());
+        if value.iter().any(|t| relative(t) || css::math::starts(t)) {
+            // Each length alone as a sum of itself.
+            let mut sums: Vec<Tok> = Vec::new();
+            let mut depth: usize = 0;
+            for t in value.as_slice() {
+                match t {
+                    Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+                    Tok::CloseParen => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                if depth == 0 && relative(t) {
+                    sums.push(Tok::Function(b"calc".to_vec()));
+                    sums.push(t.clone());
+                    sums.push(Tok::CloseParen);
+                } else {
+                    sums.push(t.clone());
+                }
+            }
+            if let Reduced::Tokens(v) = reduce(name, sums.as_slice(), Some(b), table) {
+                map.set(name, Some(v));
+                continue;
+            }
+        }
+        map.set(name, Some(value));
+    }
+}

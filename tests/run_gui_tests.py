@@ -62,12 +62,12 @@ document.getElementById('c').onclick = () => { x.fillStyle = '#00aa00'; x.fillRe
         + block('#0000ff', 400),
     '/jump.html': STYLE + "<p><a href=#far style='font-size:30px'>far</a>" + block('#ffffff', 900) + block('#0000ff', 100, id='far')
         + block('#ffffff', 900),
-    '/form.html': STYLE + """<form action=/echo>
+    '/form.html': '<!DOCTYPE html>' + STYLE + """<form action=/echo>
 <p><input name=q value=old style='width:300px; font-size:20px'>
 <p><label><input type=checkbox name=all style='width:30px; height:30px'> all</label>
 <p><select name=sort style='font-size:20px'><option>new<option>top<option>old</select>
 <p><button style='font-size:20px'>Search</button></form>""",
-    '/post.html': STYLE + """<form action=/echo method=post>
+    '/post.html': '<!DOCTYPE html>' + STYLE + """<form action=/echo method=post>
 <p><input name=who style='width:300px; font-size:20px'>
 <p><textarea name=note rows=3 cols=30></textarea>
 <p><input type=submit value=Send style='font-size:20px'></form>""",
@@ -1318,6 +1318,21 @@ SITE['/svgurl.html'] = ("<!DOCTYPE html><style>body{margin:0} .g{fill:url(#g)}</
 SITE['/svgimage.html'] = ("<!DOCTYPE html><style>body{margin:0}</style>"
     "<svg width=400 height=200><rect width=400 height=200 fill='#ff0000'/>"
     "<image href='/square.png' width=400 height=200 preserveAspectRatio='none'/></svg>")
+
+WEBP = 'data:image/webp;base64,UklGRhwAAABXRUJQVlA4TA8AAAAvB8AAAAdQ1Yj+ByKi/wEA'
+
+SITE['/webp.html'] = ("<!DOCTYPE html><style>body{margin:0} div{width:100px;height:40px;background:red url(" + WEBP + ")}</style>"
+    "<div></div><img src=" + WEBP + " width=100 height=40 style='display:block'>")
+
+def case_webp(base):
+    """A WebP file is drawn, behind a box and as an <img>."""
+    g = Gui(base + '/webp.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 50, BAR + 20, GREEN, 'the background')
+        expect(c, 50, BAR + 60, GREEN, 'the image')
+    finally:
+        g.close()
 
 def case_svg_image(base):
     """An SVG <image> is fetched and drawn, stretched over the red behind it."""

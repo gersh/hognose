@@ -8,6 +8,7 @@
 //! - a glyph that says its contours overlap is drawn at 4× and averaged down, as FreeType's
 //!   `ft_smooth_raster_overlap` does.
 
+use crate::edges::Pen;
 use crate::{Font, Outline, outline};
 
 /// A glyph's coverage: `width × height` bytes, rows top to bottom, 255 for fully inside. Its top
@@ -55,11 +56,13 @@ pub fn scaled(font: &Font, units: i64, size: u32) -> i64 {
 /// Cells: a `cover` and an `area` for each pixel of the bitmap, and one column more, rows from
 /// the bottom up.
 #[derive(Drop)]
-struct Cells {
+pub struct Cells {
     width: usize,
     height: usize,
     cover: Vec<i64>,
     area: Vec<i64>,
+    /// The first and the last column of each row that something was added to.
+    reach: Vec<(usize, usize)>,
 }
 
 /// `v` as a cell index, if it is one: within 0..n.
@@ -77,6 +80,9 @@ fn integrate(c: &mut Cells, ex: i64, ey: i64, a: i64, b: i64) {
     if i < c.cover.len() && i < c.area.len() {
         c.cover[i] = c.cover[i].wrapping_add(a);
         c.area[i] = c.area[i].wrapping_add(a.wrapping_mul(b));
+    }
+    if let Some(r) = c.reach.get_mut(y) {
+        *r = (r.0.min(x), r.1.max(x));
     }
 }
 
@@ -106,7 +112,7 @@ fn udiv(a: i64, r: u64) -> i64 {
 /// A line from `(x1, y1)` to `(x2, y2)`, in 24.8: FreeType's `gray_render_line` (its 64-bit
 /// version), which walks the cells the line crosses, tracking where it leaves each one by the
 /// sign of a cross product.
-fn line(c: &mut Cells, x1: i64, y1: i64, x2: i64, y2: i64) {
+pub fn line(c: &mut Cells, x1: i64, y1: i64, x2: i64, y2: i64) {
     let mut ex1 = x1.wrapping_shr(8);
     let mut ey1 = y1.wrapping_shr(8);
     let ex2 = x2.wrapping_shr(8);
@@ -378,6 +384,57 @@ fn contours(c: &mut Cells, xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize], 
     }
 }
 
+/// The outline's contours drawn into `c` with their edges as Skia's (`edges`), everything
+/// `larger` times its size.
+fn skia_contours(c: &mut Cells, xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize], cubics: bool, larger: i64) {
+    let mut first: usize = 0;
+    for &end in ends {
+        if end <= first || end > xs.len() {
+            first = end.max(first);
+            continue;
+        }
+        let last = end - 1;
+        let at = |i: usize| -> (i64, i64) { (get(xs, i).wrapping_mul(4), get(ys, i).wrapping_mul(4)) };
+        let mid = |a: (i64, i64), b: (i64, i64)| -> (i64, i64) { (a.0.wrapping_add(b.0) >> 1, a.1.wrapping_add(b.1) >> 1) };
+        let (s, from, to) = if cubics || on_curve(on, first) {
+            (at(first), first + 1, last + 1)
+        } else if on_curve(on, last) {
+            (at(last), first, last)
+        } else {
+            (mid(at(first), at(last)), first, last + 1)
+        };
+        let mut pen = Pen::at(s.0, s.1, larger);
+        // The controls pending: none, one or two.
+        let mut c1: Option<(i64, i64)> = None;
+        let mut c2: Option<(i64, i64)> = None;
+        for i in from..to.saturating_add(1) {
+            let q = if i < to { at(i) } else { s };
+            if i >= to || on_curve(on, i) {
+                match (c1, c2) {
+                    (Some(a), Some(b)) => pen.cubic(c, a.0, a.1, b.0, b.1, q.0, q.1),
+                    (Some(a), None) => pen.conic(c, a.0, a.1, q.0, q.1),
+                    _ => pen.line(c, q.0, q.1),
+                }
+                c1 = None;
+                c2 = None;
+            } else if cubics {
+                if c1.is_none() {
+                    c1 = Some(q);
+                } else {
+                    c2 = Some(q);
+                }
+            } else {
+                if let Some(a) = c1 {
+                    let m = mid(a, q);
+                    pen.conic(c, a.0, a.1, m.0, m.1);
+                }
+                c1 = Some(q);
+            }
+        }
+        first = end;
+    }
+}
+
 /// An outline of lines and cubic Béziers (each two points off the curve) drawn into `c`, as
 /// `FT_Outline_Decompose` walks it; its contours start on the curve.
 fn cubic_contours(c: &mut Cells, xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize]) {
@@ -433,7 +490,7 @@ pub fn render(font: &Font, glyph: usize, size: u32, shift: u32) -> Bitmap {
 
 /// An outline in 26.6 pixels drawn as `render` draws a glyph.
 pub fn render_outline(o: &Outline, shift: u32) -> Bitmap {
-    let mut b = draw(o, shift, false);
+    let mut b = draw(o, shift, false, false);
     b.advance = o.pp2.wrapping_sub(o.pp1);
     b
 }
@@ -441,10 +498,32 @@ pub fn render_outline(o: &Outline, shift: u32) -> Bitmap {
 /// The outline's coverage by the even-odd rule: a point is inside where a ray from it crosses the
 /// outline an odd number of times.
 pub fn render_even_odd(o: &Outline) -> Bitmap {
-    draw(o, 0, true)
+    draw(o, 0, true, true)
 }
 
-fn draw(o: &Outline, shift: u32, even_odd: bool) -> Bitmap {
+/// An outline drawn by the non-zero rule as Skia draws a path: its edges are `edges`'.
+pub fn render_skia(o: &Outline, shift: u32) -> Bitmap {
+    let mut b = draw(o, shift, false, true);
+    b.advance = o.pp2.wrapping_sub(o.pp1);
+    b
+}
+
+/// Glyph `glyph` as `render_skia` draws it, slanted as a synthetic italic if `italic`: each point
+/// moved right by a quarter of its height, as Skia skews one.
+pub fn glyph_skia(font: &Font, glyph: usize, size: u32, shift: u32, italic: bool) -> Bitmap {
+    let mut o = outline(font, glyph, scale(font, size));
+    if italic {
+        for i in 0..o.xs.len() {
+            let up = get(o.ys.as_slice(), i);
+            if i < o.xs.len() {
+                o.xs[i] = small((o.xs[i] as i64).wrapping_add(up.wrapping_add(2) >> 2));
+            }
+        }
+    }
+    render_skia(&o, shift)
+}
+
+fn draw(o: &Outline, shift: u32, even_odd: bool, skia: bool) -> Bitmap {
     // The origin at the first phantom point, then the pen's shift.
     let shift = ((shift & 63) as i64).wrapping_sub(o.pp1.max(-1_073_741_824).min(1_073_741_824));
     let n = o.xs.len().min(o.ys.len());
@@ -497,16 +576,26 @@ fn draw(o: &Outline, shift: u32, even_odd: bool) -> Bitmap {
     let cw = width * factor;
     let ch = height * factor;
     let cells = (cw + 1) * ch;
-    let mut c = Cells { width: cw, height: ch, cover: Vec::zeroed(cells), area: Vec::zeroed(cells) };
-    contours(&mut c, xs.as_slice(), ys.as_slice(), o.on.as_slice(), o.ends.as_slice(), o.cubic);
+    let mut c = Cells { width: cw, height: ch, cover: Vec::zeroed(cells), area: Vec::zeroed(cells), reach: Vec::new() };
+    c.reach.resize(ch, (usize::MAX, 0));
+    if skia {
+        skia_contours(&mut c, xs.as_slice(), ys.as_slice(), o.on.as_slice(), o.ends.as_slice(), o.cubic, f);
+    } else {
+        contours(&mut c, xs.as_slice(), ys.as_slice(), o.on.as_slice(), o.ends.as_slice(), o.cubic);
+    }
     // The sweep: a running cover along each row.
     let mut coverage: Vec<u8> = Vec::zeroed(width * height);
     let mut ey: usize = 0;
     while ey < ch {
         let row = (ch - 1 - ey) / factor;
         let mut cover: i64 = 0;
-        let mut ex: usize = 0;
+        // Beyond the cells something was added to nothing is covered.
+        let (first, last) = c.reach.get(ey).copied().unwrap_or((0, cw));
+        let mut ex: usize = first.min(cw);
         while ex < cw {
+            if ex > last && cover == 0 {
+                break;
+            }
             let ci = ey * (cw + 1) + ex;
             let (cv, ar) = if ci < c.cover.len() && ci < c.area.len() { (c.cover[ci], c.area[ci]) } else { (0, 0) };
             cover = cover.wrapping_add(cv);

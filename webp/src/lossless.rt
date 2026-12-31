@@ -1,0 +1,631 @@
+//! The lossless format (RFC 9649 §3 to §6): prefix codes, copies of earlier pixels, a cache of
+//! recent colors and the four transforms. Pixels are held as numbers, alpha in the high byte,
+//! then red, green and blue.
+
+use crate::tables::{NEAR, entry};
+
+/// The data's bits, the lowest of each byte first; zeros past its end.
+#[derive(Drop)]
+pub struct Bits {
+    pos: usize,
+    acc: u64,
+    have: u32,
+}
+
+pub fn bits(pos: usize) -> Bits {
+    Bits { pos, acc: 0, have: 0 }
+}
+
+impl Bits {
+    /// Holds at least 56 bits.
+    fn fill(&mut self, d: &[u8]) {
+        for _ in 0..8 {
+            if self.have > 56 {
+                break;
+            }
+            let b = if self.pos < d.len() { d[self.pos] } else { 0 };
+            self.pos = self.pos.saturating_add(1);
+            self.acc |= (b as u64).wrapping_shl(self.have);
+            self.have = self.have.wrapping_add(8);
+        }
+    }
+
+    fn drop(&mut self, n: u32) {
+        self.acc = self.acc.wrapping_shr(n);
+        self.have = self.have.saturating_sub(n);
+    }
+
+    /// The next `n` bits (at most 24).
+    pub fn read(&mut self, d: &[u8], n: u32) -> usize {
+        if self.have < 32 {
+            self.fill(d);
+        }
+        let v = self.acc & 1u64.wrapping_shl(n & 31).wrapping_sub(1);
+        self.drop(n & 31);
+        v as usize
+    }
+
+    /// Whether more was read than there is.
+    fn past(&self, d: &[u8]) -> bool {
+        self.pos.saturating_sub((self.have / 8) as usize) > d.len()
+    }
+}
+
+/// How many bits a prefix code is looked up by at once.
+const FIRST: u32 = 8;
+
+/// A prefix code: what the next `wide` bits say (a symbol above its length in the low byte, or 0
+/// where the code is longer), then how many codes there are of each length, and the symbols in
+/// order. A code of one symbol takes no bits.
+#[derive(Drop)]
+struct Code {
+    only: Option<usize>,
+    wide: u32,
+    table: Vec<u32>,
+    counts: Vec<u32>,
+    symbols: Vec<u32>,
+}
+
+fn word(v: &[u32], i: usize) -> u32 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+fn set(v: &mut [u32], i: usize, x: u32) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// The prefix code whose symbols have the lengths `lengths`, if there is one (§6.2.1): none left
+/// over and none missing.
+fn code(lengths: &[u32]) -> Option<Code> {
+    let mut counts: Vec<u32> = Vec::zeroed(16);
+    let mut used: usize = 0;
+    let mut last: usize = 0;
+    let mut longest: u32 = 0;
+    for (i, &l) in lengths.iter().enumerate() {
+        if l > 0 {
+            let k = l.min(15) as usize;
+            let n = word(counts.as_slice(), k);
+            set(counts.as_mut_slice(), k, n.wrapping_add(1));
+            used = used.saturating_add(1);
+            last = i;
+            longest = longest.max(l.min(15));
+        }
+    }
+    if used == 0 {
+        return None;
+    }
+    if used == 1 {
+        return Some(Code { only: Some(last), wide: 0, table: Vec::new(), counts: Vec::new(), symbols: Vec::new() });
+    }
+    // Where each length's symbols start, and its first code.
+    let mut left: i64 = 1;
+    let mut offsets: Vec<u32> = Vec::zeroed(17);
+    let mut firsts: Vec<u32> = Vec::zeroed(17);
+    for l in 1..16usize {
+        let n = word(counts.as_slice(), l);
+        left = left.wrapping_mul(2).wrapping_sub(n as i64);
+        if left < 0 {
+            return None;
+        }
+        let o = word(offsets.as_slice(), l).wrapping_add(n);
+        set(offsets.as_mut_slice(), l + 1, o);
+        let f = word(firsts.as_slice(), l).wrapping_add(n).wrapping_mul(2);
+        set(firsts.as_mut_slice(), l + 1, f);
+    }
+    if left != 0 {
+        return None;
+    }
+    let wide = longest.min(FIRST);
+    let size = 1usize << wide;
+    let mut table: Vec<u32> = Vec::zeroed(size);
+    let mut symbols: Vec<u32> = Vec::zeroed(used);
+    for (i, &l) in lengths.iter().enumerate() {
+        if l == 0 {
+            continue;
+        }
+        let k = l.min(15) as usize;
+        let o = word(offsets.as_slice(), k);
+        set(symbols.as_mut_slice(), o as usize, i.min(1 << 20) as u32);
+        set(offsets.as_mut_slice(), k, o.wrapping_add(1));
+        let c = word(firsts.as_slice(), k);
+        set(firsts.as_mut_slice(), k, c.wrapping_add(1));
+        if l <= wide {
+            // Its bits come highest first, and the data's lowest first.
+            let mut back: usize = 0;
+            for b in 0..8u32 {
+                if b < l && c.wrapping_shr(b) & 1 == 1 {
+                    back |= 1usize.wrapping_shl(l - 1 - b);
+                }
+            }
+            let step = 1usize.wrapping_shl(l);
+            let mut at = back;
+            for _ in 0..size {
+                if at >= size {
+                    break;
+                }
+                set(table.as_mut_slice(), at, (i.min(1 << 20) as u32).wrapping_shl(8) | l);
+                at = at.saturating_add(step);
+            }
+        }
+    }
+    Some(Code { only: None, wide, table, counts, symbols })
+}
+
+impl Code {
+    /// The next symbol.
+    fn next(&self, r: &mut Bits, d: &[u8]) -> usize {
+        if let Some(s) = self.only {
+            return s;
+        }
+        if r.have < 32 {
+            r.fill(d);
+        }
+        let e = word(self.table.as_slice(), (r.acc & 1u64.wrapping_shl(self.wide).wrapping_sub(1)) as usize);
+        if e & 255 != 0 {
+            r.drop(e & 255);
+            return (e >> 8) as usize;
+        }
+        // A longer one, a bit at a time: the codes of each length follow each other.
+        let mut c: u32 = 0;
+        let mut first: u32 = 0;
+        let mut index: u32 = 0;
+        for l in 1..16usize {
+            c |= (r.acc & 1) as u32;
+            r.drop(1);
+            let n = word(self.counts.as_slice(), l);
+            if c.wrapping_sub(first) < n {
+                return word(self.symbols.as_slice(), index.wrapping_add(c.wrapping_sub(first)) as usize) as usize;
+            }
+            index = index.wrapping_add(n);
+            first = first.wrapping_add(n).wrapping_mul(2);
+            c = c.wrapping_mul(2);
+        }
+        0
+    }
+}
+
+/// The order the lengths of the lengths' own codes come in.
+const ORDER: &[u8] = b"\x11\x12\x00\x01\x02\x03\x04\x05\x10\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f";
+
+/// Reads a prefix code of `size` symbols (§6.2.1).
+fn read_code(r: &mut Bits, d: &[u8], size: usize) -> Option<Code> {
+    let mut lengths: Vec<u32> = Vec::zeroed(size.min(4096));
+    if r.read(d, 1) == 1 {
+        let two = r.read(d, 1) == 1;
+        let wide = r.read(d, 1) == 1;
+        let first = r.read(d, if wide { 8 } else { 1 });
+        set(lengths.as_mut_slice(), first, 1);
+        if two {
+            let second = r.read(d, 8);
+            set(lengths.as_mut_slice(), second, 1);
+        }
+        return code(lengths.as_slice());
+    }
+    let count = r.read(d, 4).saturating_add(4);
+    let mut own: Vec<u32> = Vec::zeroed(19);
+    for i in 0..19usize {
+        if i < count {
+            let l = r.read(d, 3).min(7) as u32;
+            set(own.as_mut_slice(), entry(ORDER, i) as usize, l);
+        }
+    }
+    let own = code(own.as_slice())?;
+    let mut most = size;
+    if r.read(d, 1) == 1 {
+        let n = r.read(d, 3).min(7) as u32 * 2 + 2;
+        most = r.read(d, n).saturating_add(2);
+        if most > size {
+            return None;
+        }
+    }
+    let mut at: usize = 0;
+    let mut before: u32 = 8;
+    for _ in 0..most {
+        if at >= size {
+            break;
+        }
+        let l = own.next(r, d).min(18);
+        if l < 16 {
+            set(lengths.as_mut_slice(), at, l as u32);
+            if l > 0 {
+                before = l as u32;
+            }
+            at = at.saturating_add(1);
+            continue;
+        }
+        let (v, n) = if l == 16 {
+            (before, r.read(d, 2).saturating_add(3))
+        } else if l == 17 {
+            (0, r.read(d, 3).saturating_add(3))
+        } else {
+            (0, r.read(d, 7).saturating_add(11))
+        };
+        if n > size.saturating_sub(at) {
+            return None;
+        }
+        for _ in 0..n {
+            set(lengths.as_mut_slice(), at, v);
+            at = at.saturating_add(1);
+        }
+    }
+    code(lengths.as_slice())
+}
+
+/// The five codes of a group (§6.2): green, the copies' lengths and the cache; red; blue; alpha;
+/// distances.
+#[derive(Drop)]
+struct Group {
+    green: Code,
+    red: Code,
+    blue: Code,
+    alpha: Code,
+    distance: Code,
+}
+
+fn read_group(r: &mut Bits, d: &[u8], cache: usize) -> Option<Group> {
+    let green = read_code(r, d, cache.saturating_add(280))?;
+    let red = read_code(r, d, 256)?;
+    let blue = read_code(r, d, 256)?;
+    let alpha = read_code(r, d, 256)?;
+    let distance = read_code(r, d, 40)?;
+    Some(Group { green, red, blue, alpha, distance })
+}
+
+/// The length or distance that prefix `p` starts (§5.2.2).
+fn extent(r: &mut Bits, d: &[u8], p: usize) -> usize {
+    if p < 4 {
+        return p + 1;
+    }
+    let extra = (((p - 2) / 2).min(23)) as u32;
+    let base = (2 + (p & 1)).wrapping_shl(extra);
+    base.saturating_add(r.read(d, extra)).saturating_add(1)
+}
+
+/// How far back a copy starts, in an image `w` wide.
+fn distance(v: usize, w: usize) -> usize {
+    if v > 120 {
+        return v - 120;
+    }
+    let e = entry(NEAR, v.saturating_sub(1)) as usize;
+    let back = (e / 16).saturating_mul(w).saturating_add(8);
+    back.saturating_sub(e % 16).max(1)
+}
+
+/// The colors seen last, by a hash (§5.2.3).
+#[derive(Drop)]
+struct Cache {
+    bits: u32,
+    colors: Vec<u32>,
+}
+
+impl Cache {
+    fn add(&mut self, c: u32) {
+        if self.bits > 0 {
+            let k = 0x1e35_a7bdu32.wrapping_mul(c).wrapping_shr(32u32.saturating_sub(self.bits)) as usize;
+            set(self.colors.as_mut_slice(), k, c);
+        }
+    }
+}
+
+/// Whether the image has a color cache: none, or one as large as it says (§5.2.3).
+fn read_cache(r: &mut Bits, d: &[u8]) -> Option<Cache> {
+    if r.read(d, 1) == 0 {
+        return Some(Cache { bits: 0, colors: Vec::new() });
+    }
+    let bits = r.read(d, 4).min(15) as u32;
+    if bits < 1 || bits > 11 {
+        return None;
+    }
+    Some(Cache { bits, colors: Vec::zeroed(1usize << bits) })
+}
+
+/// Which group each block of `1 << bits` pixels a side uses, in blocks `across` to a row.
+#[derive(Drop)]
+struct Meta {
+    bits: u32,
+    across: usize,
+    of: Vec<u32>,
+}
+
+/// Decodes `w` × `h` pixels.
+fn pixels(r: &mut Bits, d: &[u8], w: usize, h: usize, cache: Cache, groups: &[Group], meta: &Meta) -> Option<Vec<u32>> {
+    let total = w.saturating_mul(h);
+    let mut cache = cache;
+    let mut out: Vec<u32> = Vec::with_capacity(total.min(crate::MAX_PIXELS));
+    let mut x: usize = 0;
+    let mut y: usize = 0;
+    for _ in 0..total {
+        if out.len() >= total {
+            break;
+        }
+        if x == 0 && r.past(d) {
+            return None;
+        }
+        let k = if meta.of.len() == 0 {
+            0
+        } else {
+            let at = y.wrapping_shr(meta.bits).saturating_mul(meta.across).saturating_add(x.wrapping_shr(meta.bits));
+            word(meta.of.as_slice(), at) as usize
+        };
+        let g = groups.get(k)?;
+        let s = g.green.next(r, d);
+        if s < 256 {
+            let red = g.red.next(r, d).min(255) as u32;
+            let blue = g.blue.next(r, d).min(255) as u32;
+            let alpha = g.alpha.next(r, d).min(255) as u32;
+            let c = alpha << 24 | red << 16 | (s as u32) << 8 | blue;
+            out.push(c);
+            cache.add(c);
+            x = x.saturating_add(1);
+        } else if s < 280 {
+            let n = extent(r, d, s - 256);
+            let p = g.distance.next(r, d);
+            let v = extent(r, d, p);
+            let back = distance(v, w);
+            if back > out.len() || n > total.saturating_sub(out.len()) {
+                return None;
+            }
+            for _ in 0..n {
+                let c = match out.len().checked_sub(back) {
+                    Some(i) => word(out.as_slice(), i),
+                    None => 0,
+                };
+                out.push(c);
+                cache.add(c);
+            }
+            x = x.saturating_add(n);
+        } else {
+            let c = word(cache.colors.as_slice(), s - 280);
+            out.push(c);
+            cache.add(c);
+            x = x.saturating_add(1);
+        }
+        if x >= w && w > 0 {
+            y = y.saturating_add(x / w);
+            x %= w;
+        }
+    }
+    if out.len() != total || r.past(d) { None } else { Some(out) }
+}
+
+/// An image within the image, whose pixels all use one group of codes (§5.2).
+fn inner(r: &mut Bits, d: &[u8], w: usize, h: usize) -> Option<Vec<u32>> {
+    let cache = read_cache(r, d)?;
+    let mut groups: Vec<Group> = Vec::new();
+    groups.push(read_group(r, d, cache.colors.len())?);
+    pixels(r, d, w, h, cache, groups.as_slice(), &Meta { bits: 0, across: 0, of: Vec::new() })
+}
+
+/// The image's own pixels, whose blocks may use groups of their own (§6.2.2).
+fn outer(r: &mut Bits, d: &[u8], w: usize, h: usize) -> Option<Vec<u32>> {
+    let cache = read_cache(r, d)?;
+    let mut meta = Meta { bits: 0, across: 0, of: Vec::new() };
+    let mut count: usize = 1;
+    if r.read(d, 1) == 1 {
+        let bits = r.read(d, 3).min(7) as u32 + 2;
+        let across = blocks(w, bits);
+        let mut of = inner(r, d, across, blocks(h, bits))?;
+        for m in of.iter_mut() {
+            *m = *m >> 8 & 0xffff;
+            count = count.max(*m as usize + 1);
+        }
+        meta = Meta { bits, across, of };
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for _ in 0..count {
+        if r.past(d) {
+            return None;
+        }
+        groups.push(read_group(r, d, cache.colors.len())?);
+    }
+    pixels(r, d, w, h, cache, groups.as_slice(), &meta)
+}
+
+/// How many blocks of `1 << bits` cover `n`.
+fn blocks(n: usize, bits: u32) -> usize {
+    let side = 1usize.wrapping_shl(bits & 15);
+    n.saturating_add(side.saturating_sub(1)).wrapping_shr(bits & 15)
+}
+
+/// A transform to undo (§4), with its data and its image's width once undone.
+#[derive(Drop)]
+struct Undo {
+    kind: usize,
+    bits: u32,
+    width: usize,
+    data: Vec<u32>,
+}
+
+/// The sum of two pixels, each byte by itself.
+fn plus(a: u32, b: u32) -> u32 {
+    ((a & 0xff00_ff00).wrapping_add(b & 0xff00_ff00) & 0xff00_ff00) | ((a & 0x00ff_00ff).wrapping_add(b & 0x00ff_00ff) & 0x00ff_00ff)
+}
+
+/// The mean of two pixels, each byte by itself, rounded down.
+fn mean(a: u32, b: u32) -> u32 {
+    ((a ^ b) & 0xfefe_fefe).wrapping_shr(1).wrapping_add(a & b)
+}
+
+fn byte(c: u32, k: u32) -> i32 {
+    (c.wrapping_shr((k & 3) * 8) & 255) as i32
+}
+
+/// Whichever of the pixels to the left and above is nearer `l + t - tl` (§4.1).
+fn select(l: u32, t: u32, tl: u32) -> u32 {
+    let mut to_left: i32 = 0;
+    let mut to_top: i32 = 0;
+    for k in 0..4u32 {
+        to_left = to_left.wrapping_add(byte(t, k).wrapping_sub(byte(tl, k)).wrapping_abs());
+        to_top = to_top.wrapping_add(byte(l, k).wrapping_sub(byte(tl, k)).wrapping_abs());
+    }
+    if to_left < to_top { l } else { t }
+}
+
+/// Each byte of `a + b - c` (`half` false), or of `a + (a - c) / 2`, cut to 0 to 255.
+fn clamped(a: u32, b: u32, c: u32, half: bool) -> u32 {
+    let mut out: u32 = 0;
+    for k in 0..4u32 {
+        let (x, z) = (byte(a, k), byte(c, k));
+        let v = if half { x.wrapping_add(x.wrapping_sub(z) / 2) } else { x.wrapping_add(byte(b, k)).wrapping_sub(z) };
+        out |= (v.max(0).min(255) as u32).wrapping_shl(k * 8);
+    }
+    out
+}
+
+/// What predictor `mode` makes of the pixels around (§4.1).
+fn predicted(mode: u32, l: u32, t: u32, tl: u32, tr: u32) -> u32 {
+    match mode {
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => mean(mean(l, tr), t),
+        6 => mean(l, tl),
+        7 => mean(l, t),
+        8 => mean(tl, t),
+        9 => mean(t, tr),
+        10 => mean(mean(l, tl), mean(t, tr)),
+        11 => select(l, t, tl),
+        12 => clamped(l, t, tl, false),
+        13 => clamped(mean(l, t), 0, tl, true),
+        _ => 0xff00_0000,
+    }
+}
+
+fn unpredict(p: &mut [u32], u: &Undo) {
+    let w = u.width;
+    let across = blocks(w, u.bits);
+    let mut left: u32 = 0;
+    let mut x: usize = 0;
+    let mut y: usize = 0;
+    for i in 0..p.len() {
+        let v = if y == 0 {
+            if x == 0 { 0xff00_0000 } else { left }
+        } else {
+            let t = word(p, i.saturating_sub(w));
+            if x == 0 {
+                t
+            } else {
+                let at = y.wrapping_shr(u.bits).saturating_mul(across).saturating_add(x.wrapping_shr(u.bits));
+                let mode = word(u.data.as_slice(), at) >> 8 & 15;
+                let up = i.saturating_sub(w);
+                predicted(mode, left, t, word(p, up.saturating_sub(1)), word(p, up.saturating_add(1)))
+            }
+        };
+        left = plus(word(p, i), v);
+        set(p, i, left);
+        x = x.saturating_add(1);
+        if x >= w {
+            x = 0;
+            y = y.saturating_add(1);
+        }
+    }
+}
+
+/// How much of color `c` a color transform moves by `t` (§4.2), both signed bytes: the low byte.
+fn moved(t: u32, c: u32) -> u32 {
+    let s = |v: u32| -> i32 { let b = (v & 255) as i32; if b > 127 { b - 256 } else { b } };
+    (s(t).wrapping_mul(s(c)).wrapping_shr(5) & 255) as u32
+}
+
+fn uncolor(p: &mut [u32], u: &Undo) {
+    let across = blocks(u.width, u.bits);
+    let mut x: usize = 0;
+    let mut y: usize = 0;
+    for v in p.iter_mut() {
+        let at = y.wrapping_shr(u.bits).saturating_mul(across).saturating_add(x.wrapping_shr(u.bits));
+        let e = word(u.data.as_slice(), at);
+        let green = *v >> 8;
+        let red = (*v >> 16).wrapping_add(moved(e, green)) & 255;
+        let blue = (*v).wrapping_add(moved(e >> 8, green)).wrapping_add(moved(e >> 16, red)) & 255;
+        *v = *v & 0xff00_ff00 | red << 16 | blue;
+        x = x.saturating_add(1);
+        if x >= u.width {
+            x = 0;
+            y = y.saturating_add(1);
+        }
+    }
+}
+
+fn ungreen(p: &mut [u32]) {
+    for v in p.iter_mut() {
+        let g = *v >> 8 & 255;
+        *v = *v & 0xff00_ff00 | ((*v & 0x00ff_00ff).wrapping_add(g << 16 | g) & 0x00ff_00ff);
+    }
+}
+
+/// Colors for the palette's numbers, several to a pixel in a small palette (§4.4).
+fn unindex(p: &[u32], u: &Undo, h: usize) -> Vec<u32> {
+    let packed = blocks(u.width, u.bits);
+    let each = 8u32.wrapping_shr(u.bits);
+    let mask = 1u32.wrapping_shl(each).wrapping_sub(1);
+    let low = 1usize.wrapping_shl(u.bits).wrapping_sub(1);
+    let mut out: Vec<u32> = Vec::with_capacity(u.width.saturating_mul(h).min(crate::MAX_PIXELS));
+    for y in 0..h {
+        let row = y.saturating_mul(packed);
+        for x in 0..u.width {
+            let v = word(p, row.saturating_add(x.wrapping_shr(u.bits))) >> 8 & 255;
+            let k = v.wrapping_shr(each.wrapping_mul((x & low & 7) as u32)) & mask;
+            out.push(word(u.data.as_slice(), k as usize));
+        }
+    }
+    out
+}
+
+/// Decodes the `w` × `h` image that starts at byte `at` of `d`, past its header.
+pub fn image(d: &[u8], at: usize, w: usize, h: usize) -> Option<Vec<u32>> {
+    let mut r = bits(at);
+    stream(&mut r, d, w, h)
+}
+
+/// The image after the header: its transforms, and its pixels with them undone.
+fn stream(r: &mut Bits, d: &[u8], w: usize, h: usize) -> Option<Vec<u32>> {
+    let mut undo: Vec<Undo> = Vec::new();
+    let mut seen: usize = 0;
+    let mut wide = w;
+    for _ in 0..5 {
+        if r.read(d, 1) == 0 {
+            break;
+        }
+        let kind = r.read(d, 2).min(3);
+        // Each is there at most once.
+        if seen & 1usize.wrapping_shl(kind as u32) != 0 {
+            return None;
+        }
+        seen |= 1usize.wrapping_shl(kind as u32);
+        if kind < 2 {
+            let bits = r.read(d, 3).min(7) as u32 + 2;
+            let data = inner(r, d, blocks(wide, bits), blocks(h, bits))?;
+            undo.push(Undo { kind, bits, width: wide, data });
+        } else if kind == 2 {
+            undo.push(Undo { kind, bits: 0, width: wide, data: Vec::new() });
+        } else {
+            let size = r.read(d, 8).saturating_add(1);
+            let mut data = inner(r, d, size, 1)?;
+            // Each color is given by how it differs from the last.
+            let mut last: u32 = 0;
+            for c in data.iter_mut() {
+                last = plus(last, *c);
+                *c = last;
+            }
+            let bits: u32 = if size <= 2 { 3 } else if size <= 4 { 2 } else if size <= 16 { 1 } else { 0 };
+            undo.push(Undo { kind, bits, width: wide, data });
+            wide = blocks(wide, bits);
+        }
+    }
+    let mut p = outer(r, d, wide, h)?;
+    for _ in 0..4 {
+        let Some(u) = undo.pop() else {
+            break
+        };
+        match u.kind {
+            0 => unpredict(p.as_mut_slice(), &u),
+            1 => uncolor(p.as_mut_slice(), &u),
+            2 => ungreen(p.as_mut_slice()),
+            _ => p = unindex(p.as_slice(), &u, h),
+        }
+    }
+    Some(p)
+}

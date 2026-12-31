@@ -1,0 +1,149 @@
+//! What of an `<svg>` a point is over, as `pointer-events` says (SVG 2 §15.6).
+
+use crate::svg::{Drawn, ONE, dif, lim, mul, sum};
+use crate::svg_paint::{inside, stroke_outline, winds};
+use crate::{Doc, visual_of};
+use visual::pointing::{BOUNDING_BOX, Parts, parts};
+
+/// Whether element `n` is visible, and its `pointer-events`. What a `<use>` (`owner`) draws takes
+/// from it what neither the element nor those around it set.
+pub fn state(d: &Doc, n: usize, owner: Option<usize>) -> (bool, u8) {
+    let v = visual_of(d, n);
+    let own = (v.flow.visible, v.pointer);
+    let Some(u) = owner else {
+        return own
+    };
+    let given = visual_of(d, u);
+    let mut out = (given.flow.visible, given.pointer);
+    let (mut seen, mut pointer) = (false, false);
+    let mut at = n;
+    for _ in 0..512 {
+        let Some(p) = d.dom.parent(at) else {
+            break
+        };
+        if !matches!(d.dom.element(p), Some(e) if e.ns == html::Ns::Svg) {
+            break;
+        }
+        let up = visual_of(d, p);
+        seen = seen || up.flow.visible != own.0;
+        pointer = pointer || up.pointer != own.1;
+        at = p;
+    }
+    if seen {
+        out.0 = own.0;
+    }
+    if pointer {
+        out.1 = own.1;
+    }
+    out
+}
+
+/// Whether point `(x, y)` is on an edge of a shape's pieces, which is in it for Chromium.
+fn on_edge(parts: &[Vec<(i64, i64)>], x: i64, y: i64) -> bool {
+    let near = |v: i64| (v / 64).max(-(1 << 28)).min(1 << 28);
+    let (px, py) = (near(x), near(y));
+    for pts in parts {
+        for (j, a) in pts.iter().enumerate() {
+            let Some(b) = pts.get(j.saturating_add(1)).or(pts.first()) else {
+                continue
+            };
+            let (ax, ay, bx, by) = (near(a.0), near(a.1), near(b.0), near(b.1));
+            let side = (bx - ax).saturating_mul(py - ay).saturating_sub((px - ax).saturating_mul(by - ay));
+            // (Within 1/256 of a pixel, more than the points of a curve or a line's end are
+            // rounded by.)
+            let on = side.saturating_abs() <= (bx - ax).max(ax - bx).max((by - ay).max(ay - by)).saturating_mul(4);
+            if on && px >= ax.min(bx) - 4 && px <= ax.max(bx) + 4 && py >= ay.min(by) - 4 && py <= ay.max(by) + 4 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the pixel whose top left is `(x, y)` overlaps one of `cells`, as Chromium tests a text
+/// fragment.
+fn in_cells(cells: &[(i64, i64, i64, i64)], x: i64, y: i64) -> bool {
+    let px = 65536;
+    for c in cells {
+        if sum(x, px) > c.0 && x < c.2 && sum(y, px) > c.1 && y < c.3 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether page point `(x, y)` is over the parts of `s` that `at` says take the pointer.
+fn over(s: &Drawn, at: Parts, x: i64, y: i64) -> bool {
+    let (l, t, r, b) = s.rect;
+    if at.bounds {
+        return x >= l && x <= r && y >= t && y <= b;
+    }
+    // Text is hit anywhere in its glyphs' cells, if either paint is there where one is asked for,
+    // and an `<image>` anywhere in its box.
+    if s.cells.len() > 0 {
+        let drawn = !at.painted || s.fill.is_some() || s.fill_hit || s.stroke.is_some();
+        return drawn && (at.fill || at.stroke) && in_cells(s.cells.as_slice(), x, y);
+    }
+    if s.image.is_some() {
+        return at.fill || at.stroke;
+    }
+    if at.fill && (!at.painted || s.fill.is_some() || s.fill_hit) {
+        let mut fill: Vec<Vec<(i64, i64)>> = Vec::new();
+        for part in s.parts.as_slice() {
+            fill.push(part.0.clone());
+        }
+        if winds(fill.as_slice(), x, y, s.even_odd) || on_edge(fill.as_slice(), x, y) {
+            return true;
+        }
+    }
+    if !at.stroke || (at.painted && s.stroke.is_none()) || s.half <= 0 {
+        return false;
+    }
+    let line = stroke_outline(s.parts.as_slice(), s.half, s.look);
+    winds(line.as_slice(), x, y, false) || on_edge(line.as_slice(), x, y)
+}
+
+/// The shape of `<svg>` `root` (laid out in content box `area`) on top at page point `(x, y)` (in
+/// 1/64 pixels) that takes the pointer there, or a group that does for its whole box.
+pub fn hit(d: &Doc, root: usize, area: (i64, i64, i64, i64), x: i64, y: i64) -> Option<usize> {
+    let (px, py) = (x, y);
+    let (x, y) = (lim(x.saturating_mul(1024)), lim(y.saturating_mul(1024)));
+    let drawn = crate::svg::shapes(d, root, area);
+    let mut found: Option<usize> = None;
+    for s in drawn.as_slice() {
+        let (l, t, r, b) = s.rect;
+        // Text is hit a pixel before its cells.
+        let reach = if s.cells.len() > 0 { s.half.max(65536) } else { mul(s.half.max(0), s.look.miter.max(2 * ONE)) };
+        if s.inner || x < dif(l, reach) || x > sum(r, reach) || y < dif(t, reach) || y > sum(b, reach) {
+            continue;
+        }
+        let at = parts(s.pointer);
+        if (s.seen || !at.visible) && over(s, at, x, y) && inside(s.clips.as_slice(), x, y) {
+            found = Some(s.node);
+        }
+    }
+    // A group with `bounding-box`, which what is in it covers.
+    if crate::build::preorder(d, root).iter().any(|&n| visual_of(d, n).pointer == BOUNDING_BOX) {
+        for b in crate::svg_box::boxes(d, root, area, None).as_slice() {
+            let whole = matches!(d.dom.element(b.node), Some(e) if matches!(e.name.as_slice(), b"g" | b"a" | b"use" | b"switch" | b"svg"));
+            let after = match found {
+                Some(f) => !crate::control::contains(d, b.node, f) && before(d, f, b.node),
+                None => true,
+            };
+            if whole && after && visual_of(d, b.node).pointer == BOUNDING_BOX && px >= b.x && px <= crate::block::add(b.x, b.w) && py >= b.y && py <= crate::block::add(b.y, b.h) {
+                found = Some(b.node);
+            }
+        }
+    }
+    found
+}
+
+/// Whether element `a` comes before `b` in the tree.
+fn before(d: &Doc, a: usize, b: usize) -> bool {
+    for &n in crate::build::preorder(d, 0).as_slice() {
+        if n == a || n == b {
+            return n == a;
+        }
+    }
+    false
+}

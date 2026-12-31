@@ -1,0 +1,161 @@
+//! An outline's edges as Skia's analytic rasterizer takes them (`SkAnalyticEdge`,
+//! `SkEdgeBuilder`), which is what draws glyphs and shapes in Chromium: curves are cut where they
+//! turn up or down, then into 2^k lines at equal steps, and every line ends at a whole quarter of
+//! a pixel vertically. `scan` adds up the area the lines close off exactly, as Skia does to within
+//! a few levels in 255.
+
+use crate::scan::{Cells, line};
+
+/// Where the pen is, in 24.8, and how much larger than the page everything is.
+#[derive(Drop)]
+pub struct Pen {
+    x: i64,
+    y: i64,
+    larger: i64,
+}
+
+/// `y` (24.8) at the nearest quarter of a pixel (`SnapY`).
+fn snap(y: i64, larger: i64) -> i64 {
+    let q = larger.max(1).min(16).saturating_mul(64);
+    y.saturating_add(q / 2).div_euclid(q).saturating_mul(q)
+}
+
+impl Pen {
+    pub fn at(x: i64, y: i64, larger: i64) -> Pen {
+        Pen { x, y, larger }
+    }
+
+    fn to(&mut self, c: &mut Cells, x: i64, y: i64) {
+        line(c, self.x, snap(self.y, self.larger), x, snap(y, self.larger));
+        self.x = x;
+        self.y = y;
+    }
+
+    pub fn line(&mut self, c: &mut Cells, x: i64, y: i64) {
+        self.to(c, x, y);
+    }
+
+    /// A quadratic Bézier through control `(x1, y1)` to `(x2, y2)`.
+    pub fn conic(&mut self, c: &mut Cells, x1: i64, y1: i64, x2: i64, y2: i64) {
+        let (x0, y0) = (self.x, self.y);
+        // Where it turns: at t = (y0 - y1) / (y0 - 2 y1 + y2), if the control is past an end.
+        if (y1 < y0 && y1 < y2) || (y1 > y0 && y1 > y2) {
+            let a = y0.wrapping_sub(y1);
+            let b = a.wrapping_add(y2.wrapping_sub(y1));
+            let t = ratio(a, b);
+            let (ax, ay) = (between(x0, x1, t), between(y0, y1, t));
+            let (bx, by) = (between(x1, x2, t), between(y1, y2, t));
+            let (mx, my) = (between(ax, bx, t), between(ay, by, t));
+            self.arc(c, ax, my, mx, my);
+            self.arc(c, bx, my, x2, y2);
+        } else {
+            self.arc(c, x1, y1, x2, y2);
+        }
+    }
+
+    /// One that only rises or only falls (`SkQuadraticEdge`).
+    fn arc(&mut self, c: &mut Cells, x1: i64, y1: i64, x2: i64, y2: i64) {
+        let (x0, y0) = (self.x, self.y);
+        let dx = x1.wrapping_mul(2).wrapping_sub(x0).wrapping_sub(x2) >> 2;
+        let dy = y1.wrapping_mul(2).wrapping_sub(y0).wrapping_sub(y2) >> 2;
+        let k = halvings(dx, dy, self.larger).max(1).min(6);
+        let n = 1i64.wrapping_shl(k);
+        for i in 1..n {
+            let u = n.wrapping_sub(i);
+            let (p, q, r) = (u.wrapping_mul(u), u.wrapping_mul(i).wrapping_mul(2), i.wrapping_mul(i));
+            let mix = |a: i64, b: i64, d: i64| -> i64 {
+                a.wrapping_mul(p).wrapping_add(b.wrapping_mul(q)).wrapping_add(d.wrapping_mul(r)).wrapping_shr(2 * k)
+            };
+            self.to(c, mix(x0, x1, x2), mix(y0, y1, y2));
+        }
+        self.to(c, x2, y2);
+    }
+
+    /// A cubic Bézier through `(x1, y1)` and `(x2, y2)` to `(x3, y3)` (`SkCubicEdge`).
+    pub fn cubic(&mut self, c: &mut Cells, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64) {
+        let (x0, y0) = (self.x, self.y);
+        // Where it turns: the roots of a t² + 2 b t + d, its slope over 3.
+        let d = y1.wrapping_sub(y0);
+        let b = y2.wrapping_sub(y1).wrapping_sub(d);
+        let a = y3.wrapping_sub(y2).wrapping_sub(y2.wrapping_sub(y1)).wrapping_sub(b);
+        let (s, t) = turns(a, b, d);
+        let mut from: i64 = 0;
+        for end in [s, t, ONE] {
+            if end <= from {
+                continue;
+            }
+            // The piece from `from` to `end`, by its polar form.
+            let x = |u: i64, v: i64, w: i64| polar([x0, x1, x2, x3], u, v, w);
+            let y = |u: i64, v: i64, w: i64| polar([y0, y1, y2, y3], u, v, w);
+            self.curve(
+                c,
+                (x(from, from, end), y(from, from, end)),
+                (x(from, end, end), y(from, end, end)),
+                (x(end, end, end), y(end, end, end)),
+            );
+            from = end;
+        }
+    }
+
+    fn curve(&mut self, c: &mut Cells, p1: (i64, i64), p2: (i64, i64), p3: (i64, i64)) {
+        let (x0, y0) = (self.x, self.y);
+        let far = |a: i64, b: i64, c: i64, d: i64| -> i64 {
+            let one = a.wrapping_mul(8).wrapping_sub(b.wrapping_mul(15)).wrapping_add(c.wrapping_mul(6)).wrapping_add(d).wrapping_mul(19) >> 9;
+            let two = a.wrapping_add(b.wrapping_mul(6)).wrapping_sub(c.wrapping_mul(15)).wrapping_add(d.wrapping_mul(8)).wrapping_mul(19) >> 9;
+            one.wrapping_abs().max(two.wrapping_abs())
+        };
+        let k = halvings(far(x0, p1.0, p2.0, p3.0), far(y0, p1.1, p2.1, p3.1), self.larger).wrapping_add(1).min(6);
+        let n = 1i64.wrapping_shl(k);
+        let step = ONE.wrapping_shr(k);
+        for i in 1..n {
+            let t = i.wrapping_mul(step);
+            self.to(c, polar([x0, p1.0, p2.0, p3.0], t, t, t), polar([y0, p1.1, p2.1, p3.1], t, t, t));
+        }
+        self.to(c, p3.0, p3.1);
+    }
+}
+
+/// How far along a curve something is, in 1/65536.
+const ONE: i64 = 65536;
+
+/// `a / b` as such, if it is between 0 and 1.
+fn ratio(a: i64, b: i64) -> i64 {
+    let (a, b) = if b < 0 { (0i64.wrapping_sub(a), 0i64.wrapping_sub(b)) } else { (a, b) };
+    if b > 0 && a > 0 && a < b { a.wrapping_mul(ONE) / b } else { 0 }
+}
+
+/// The point `t` of the way from `a` to `b`.
+fn between(a: i64, b: i64, t: i64) -> i64 {
+    a.wrapping_add(b.wrapping_sub(a).wrapping_mul(t).wrapping_add(ONE / 2) >> 16)
+}
+
+/// The polar form of the cubic `p` at `u`, `v` and `w`: its point at `t` when all three are.
+fn polar(p: [i64; 4], u: i64, v: i64, w: i64) -> i64 {
+    let (a, b, c) = (between(p[0], p[1], u), between(p[1], p[2], u), between(p[2], p[3], u));
+    let (d, e) = (between(a, b, v), between(b, c, v));
+    between(d, e, w)
+}
+
+/// The roots of `a t² + 2 b t + d` between 0 and 1, the lower first; 0 for none.
+fn turns(a: i64, b: i64, d: i64) -> (i64, i64) {
+    if a == 0 {
+        return (0, ratio(0i64.wrapping_sub(d), b.wrapping_mul(2)));
+    }
+    let q = b.wrapping_mul(b).wrapping_sub(a.wrapping_mul(d));
+    if q < 0 {
+        return (0, 0);
+    }
+    let r = crate::glyf::isqrt(q);
+    let back = 0i64.wrapping_sub(b);
+    let (s, t) = (ratio(back.wrapping_sub(r), a), ratio(back.wrapping_add(r), a));
+    (s.min(t), s.max(t))
+}
+
+/// How many times a curve that strays `(dx, dy)` (24.8) from a line is halved
+/// (`diff_to_shift`).
+fn halvings(dx: i64, dy: i64, larger: i64) -> u32 {
+    let (dx, dy) = (dx.wrapping_abs(), dy.wrapping_abs());
+    let far = dx.max(dy).wrapping_add(dx.min(dy) / 2) / larger.max(1);
+    let far = far.wrapping_add(16) >> 5;
+    if far <= 0 { 0 } else { 64u32.saturating_sub(far.leading_zeros()) / 2 }
+}

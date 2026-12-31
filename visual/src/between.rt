@@ -123,10 +123,10 @@ pub fn apply(r: &Ready, play: &crate::animate::Play, e: usize, c: &mut Cascade) 
     let mut any = false;
     for (n, f) in r.frames.iter().enumerate() {
         for &(d, _) in f.customs.as_slice() {
-            let Some((name, _)) = c.customs.get(d) else {
+            let Some(custom) = c.customs.get(d) else {
                 continue
             };
-            let name = name.clone();
+            let name = custom.name().to_vec();
             if done.iter().any(|x| x.as_slice() == name.as_slice()) {
                 continue;
             }
@@ -136,7 +136,7 @@ pub fn apply(r: &Ready, play: &crate::animate::Play, e: usize, c: &mut Cascade) 
             for g in r.frames.as_slice().get(n..).unwrap_or(&[]) {
                 let mut own: Option<usize> = None;
                 for &(q, _) in g.customs.as_slice() {
-                    if c.customs.get(q).is_some_and(|x| x.0.as_slice() == name.as_slice()) {
+                    if c.customs.get(q).is_some_and(|x| x.name() == name.as_slice()) {
                         own = Some(q);
                     }
                 }
@@ -161,9 +161,15 @@ pub fn apply(r: &Ready, play: &crate::animate::Play, e: usize, c: &mut Cascade) 
 }
 
 /// Property `p`'s initial value, where one that isn't set can be blended from it.
-fn start(p: usize) -> Option<Spec> {
-    if (p >= MARGIN && p < PADDING + 4) || p == FLOW + flow::ORIGIN_Z {
+pub fn start(p: usize) -> Option<Spec> {
+    if p >= BORDER_WIDTH && p < BORDER_WIDTH + 4 {
+        Some(Spec::Length(3_000_000, Unit::Px))
+    } else if (p >= MARGIN && p < PADDING + 4) || (p >= DECOR + decor::RADIUS && p < DECOR + decor::IMAGE)
+        || p == LETTER_SPACING || p == WORD_SPACING || p == TEXT_INDENT || p == SPACING || p == SPACING_DOWN || p == FLOW + flow::ORIGIN_Z
+    {
         Some(Spec::Length(0, Unit::Px))
+    } else if p == FLOW + flow::VISIBILITY {
+        Some(Spec::Key(0))
     } else if p == FLOW + flow::OPACITY || p == FLOW + flow::SHRINK {
         Some(Spec::Number(1_000_000))
     } else if p == FLOW + flow::GROW || p == FLOW + flow::BLUR || p == ORDER {
@@ -178,7 +184,7 @@ fn start(p: usize) -> Option<Spec> {
 }
 
 /// `s` as a sum of terms, if it is a length or a percentage.
-fn sum(s: Spec) -> Option<css::calc::Sum> {
+pub fn sum(s: Spec) -> Option<css::calc::Sum> {
     let mut t = css::calc::Sum { length: true, num: 0, v: [0; 12] };
     let (k, x) = match s {
         Spec::Calc(c, _) => return Some(c),
@@ -212,7 +218,7 @@ fn signed(p: usize) -> bool {
 }
 
 /// `x` and `y` blended, premultiplied (CSS Color 4 §12.3).
-fn color_between(x: u32, y: u32, t: f64) -> u32 {
+pub fn color_between(x: u32, y: u32, t: f64) -> u32 {
     let part = |c: u32, shift: u32| -> f64 { f64::rounded_from((c >> shift.min(24) & 255) as i64) };
     let (ax, ay) = (part(x, 24), part(y, 24));
     let mix = |a: f64, b: f64| plus(times(a, plus(1.0, times(t, -1.0))), times(b, t));
@@ -225,30 +231,30 @@ fn color_between(x: u32, y: u32, t: f64) -> u32 {
     byte(a) << 24 | one(16) << 16 | one(8) << 8 | one(0)
 }
 
-/// The tokens of a transform property's value, none if it isn't set.
-fn tokens(s: Spec, table: &[grid::Raw]) -> Option<Vec<Tok>> {
+/// What `s` numbers in `table`, none for the initial value.
+fn raw(s: Spec, table: &[grid::Raw]) -> Option<Option<&grid::Raw>> {
     match s {
-        Spec::Unset | Spec::Initial => Some(Vec::new()),
-        Spec::Grid(k) => match table.get(k as usize) {
-            Some(grid::Raw::Tokens(v)) => Some(v.clone()),
-            _ => None,
-        },
+        Spec::Unset | Spec::Initial | Spec::NoneValue => Some(None),
+        Spec::Grid(k) => Some(Some(table.get(k as usize)?)),
         _ => None,
     }
 }
 
-/// Property `p` between `a` and `b`, `t` of the way (easing may put it outside them).
+/// Property `p` between `a` and `b`, `t` of the way (easing may put it outside them): the nearer
+/// where there is nothing between them.
 pub fn blended(p: usize, a: Spec, b: Spec, t: f64, table: &mut Vec<grid::Raw>) -> Spec {
-    let nearer = if t < 0.5 { a } else { b };
-    if p == TRANSFORM || p == ROTATE || p == SCALE || p == TRANSLATE {
-        return match (tokens(a, table.as_slice()), tokens(b, table.as_slice())) {
-            (Some(v), Some(w)) => grid::table_push(table, grid::Raw::Between(v, w, nearest(times(t, 1000000.0)))),
-            _ => nearer,
+    mixed(p, a, b, t, table).unwrap_or(if t < 0.5 { a } else { b })
+}
+
+/// `blended`, or `None` where there is nothing between `a` and `b`.
+pub fn mixed(p: usize, a: Spec, b: Spec, t: f64, table: &mut Vec<grid::Raw>) -> Option<Spec> {
+    let tabled = matches!(a, Spec::Grid(_)) || matches!(b, Spec::Grid(_));
+    if tabled {
+        let made = match (raw(a, table.as_slice()), raw(b, table.as_slice())) {
+            (Some(x), Some(y)) => blend::raws(p, x, y, t),
+            _ => None,
         };
-    }
-    if p == FLOW + flow::VISIBILITY {
-        // Visible all the way between hidden and visible.
-        return if a == Spec::Key(0) || b == Spec::Key(0) { Spec::Key(0) } else { nearer };
+        return made.map(|r| grid::table_push(table, r));
     }
     let whole = |s: Spec| match s {
         Spec::Unset | Spec::Initial => start(p).unwrap_or(s),
@@ -257,28 +263,30 @@ pub fn blended(p: usize, a: Spec, b: Spec, t: f64, table: &mut Vec<grid::Raw>) -
         _ => s,
     };
     let (a, b) = (whole(a), whole(b));
+    if p == FLOW + flow::VISIBILITY {
+        // Visible all the way between hidden and visible.
+        if a != Spec::Key(0) && b != Spec::Key(0) {
+            return None;
+        }
+        return Some(if t <= 0.0 { a } else if t >= 1.0 { b } else { Spec::Key(0) });
+    }
     match (a, b) {
-        (Spec::Color(x), Spec::Color(y)) => Spec::Color(color_between(x, y, t)),
+        (Spec::Color(x), Spec::Color(y)) => Some(Spec::Color(color_between(x, y, t))),
         (Spec::Number(x), Spec::Number(y)) => {
             let z = transform::blend(x, y, t);
             if p == FLOW + flow::Z_INDEX {
-                Spec::Number(z.saturating_add(500_000).div_euclid(1_000_000).saturating_mul(1_000_000))
+                Some(Spec::Number(z.saturating_add(500_000).div_euclid(1_000_000).saturating_mul(1_000_000)))
             } else if p == LINE_HEIGHT || p == FLOW + flow::GROW || p == FLOW + flow::SHRINK || p == FLOW + flow::BLUR {
-                Spec::Number(z.max(0))
+                Some(Spec::Number(z.max(0)))
             } else if p == FLOW + flow::OPACITY || p == ORDER {
-                Spec::Number(z)
+                Some(Spec::Number(z))
             } else {
-                nearer
+                None
             }
         }
-        _ => match (sum(a), sum(b)) {
-            (Some(mut x), Some(y)) => {
-                for (slot, &w) in x.v.iter_mut().zip(y.v.iter()) {
-                    *slot = transform::blend(*slot, w, t);
-                }
-                Spec::Calc(x, !signed(p))
-            }
-            _ => nearer,
+        _ => match blend::spec_between(a, b, t) {
+            Some(Spec::Calc(x, _)) => Some(Spec::Calc(x, !signed(p))),
+            _ => None,
         },
     }
 }

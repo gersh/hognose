@@ -1,0 +1,119 @@
+//! What VP8 predicts a block's pixels as from those above it and to its left (RFC 6386 §12).
+//! Pixels are counted within the frame; `Plane` keeps them one further right and down.
+
+use crate::vp8::{ABOVE, CHANGE, LEFT, MEAN, Plane, get};
+
+/// Predicts the `side` by `side` pixels at `(x, y)`: a macroblock's luma or chroma.
+pub fn whole(p: &mut Plane, x: usize, y: usize, side: usize, mode: usize) {
+    let side = side.max(1).min(16);
+    // The mean of what there is of the row above and the column to the left.
+    let mut sum: i32 = 0;
+    let mut n: i32 = 0;
+    for k in 1..side + 1 {
+        if y > 0 {
+            sum = sum.wrapping_add(p.at(x.saturating_add(k), y));
+            n = n.wrapping_add(1);
+        }
+        if x > 0 {
+            sum = sum.wrapping_add(p.at(x, y.saturating_add(k)));
+            n = n.wrapping_add(1);
+        }
+    }
+    let mean = if n > 0 { sum.wrapping_add(n / 2) / n } else { 128 };
+    let corner = p.at(x, y);
+    for j in 1..side + 1 {
+        let left = p.at(x, y.saturating_add(j));
+        for i in 1..side + 1 {
+            let above = p.at(x.saturating_add(i), y);
+            let v = if mode == MEAN {
+                mean
+            } else if mode == ABOVE {
+                above
+            } else if mode == LEFT {
+                left
+            } else {
+                left.wrapping_add(above).wrapping_sub(corner)
+            };
+            p.put(x.saturating_add(i), y.saturating_add(j), v);
+        }
+    }
+}
+
+/// Predicts the 4 by 4 luma pixels at `(x, y)`, in the macroblock whose top is at `top`.
+pub fn small(p: &mut Plane, x: usize, y: usize, top: usize, mode: usize) {
+    // The pixels around it, from the lowest of those to its left, over the corner, to the
+    // eighth of those above. Those above and to the right of the macroblock's last column are
+    // its own upper neighbor's for every row, and past the frame its last pixel's.
+    let mut e: Vec<i32> = Vec::new();
+    for k in 0..4usize {
+        e.push(p.at(x, y.saturating_add(4 - k)));
+    }
+    for k in 0..5usize {
+        e.push(p.at(x.saturating_add(k), y));
+    }
+    let last = x % 16 == 12;
+    let row = if last { top } else { y };
+    for k in 5..9usize {
+        let at = x.saturating_add(k);
+        let at = if last && at >= p.wide && row > 0 { p.wide.saturating_sub(1) } else { at };
+        e.push(if row == 0 { 127 } else { p.at(at, row) });
+    }
+    let e = e.as_slice();
+    // The mean of two and, weighted 1, 2 and 1, of three of them, the middle one the `i`th.
+    let two = |i: usize| -> i32 { get(e, i).wrapping_add(get(e, i.saturating_add(1))).wrapping_add(1) >> 1 };
+    let three = |i: usize| -> i32 {
+        let (a, b, c) = (get(e, i.saturating_sub(1)), get(e, i), get(e, i.saturating_add(1).min(12)));
+        a.wrapping_add(b.wrapping_mul(2)).wrapping_add(c).wrapping_add(2) >> 2
+    };
+    let mut mean: i32 = 4;
+    for k in 0..4usize {
+        mean = mean.wrapping_add(get(e, k)).wrapping_add(get(e, k + 5));
+    }
+    for j in 0..4usize {
+        for i in 0..4usize {
+            let v = match mode {
+                0 => mean >> 3,
+                1 => get(e, 3 - j).wrapping_add(get(e, 5 + i)).wrapping_sub(get(e, 4)),
+                2 => three(5 + i),
+                3 => three(3 - j),
+                4 => three((4 + i).saturating_sub(j)),
+                // Down, and right by one for every two rows.
+                5 => match (j, i) {
+                    (0, _) => two(4 + i),
+                    (1, _) => three(4 + i),
+                    (2, 0) => three(3),
+                    (3, 0) => three(2),
+                    (2, _) => two(3 + i),
+                    _ => three(3 + i),
+                },
+                6 => three(6 + i + j),
+                7 => match (j, i) {
+                    (0, _) => two(5 + i),
+                    (1, _) => three(6 + i),
+                    (2, 3) => three(10),
+                    (3, 3) => three(11),
+                    (2, _) => two(6 + i),
+                    _ => three(7 + i),
+                },
+                8 => match (i, j) {
+                    (0, _) => two(3 - j),
+                    (1, _) => three(4 - j),
+                    (2, 0) => three(5),
+                    (3, 0) => three(6),
+                    (2, _) => two(4 - j),
+                    _ => three(5 - j),
+                },
+                _ => match i + 2 * j {
+                    0 => two(2),
+                    1 => three(2),
+                    2 => two(1),
+                    3 => three(1),
+                    4 => two(0),
+                    5 => three(0),
+                    _ => get(e, 0),
+                },
+            };
+            p.put(x.saturating_add(i).saturating_add(1), y.saturating_add(j).saturating_add(1), v);
+        }
+    }
+}
