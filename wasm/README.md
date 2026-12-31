@@ -300,3 +300,6 @@ load of 1.3 on four cores of a 2.3 GHz Xeon. Native is QuickJS-ng built with a C
 | json | 1.60 | 0.044 | 36x | 0.020 |
 | regex | 0.186 | 0.0113 | 16x | 0.004 |
 | fib | 0.497 | 0.0277 | 18x | 0.007 |
+
+`tests/bench_native.json` has three runs with native code, and `tests/bench_baseline.json` still those before it, for
+`run.py --baseline`. Startup gains least: much of it is reading and preparing the 1.2 MB module.
