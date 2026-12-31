@@ -162,7 +162,7 @@ All eleven match. `browse --js` lays out the todo and Preact pages as their scri
 `jspage`, with a `testharnessreport.js` that prints the results. Out of 255 files (the `.xhtml`,
 `.svg` and `.xml` test files themselves are skipped: the runner loads test files as HTML):
 
-- **13,743 of 13,932 subtests pass (98.6%)**, and 160 files pass completely. (It was 13,727 before `:checked` followed the markup, 13,714 before Shadow DOM, 13,594 before a real `Range` and transient mutation observers, 13,535 before the attribute and namespace fixes, 13,490 before `:enabled` and `:disabled`, 12,649 before processing instructions in HTML and their attributes, 11,623 of
+- **13,750 of 13,932 subtests pass (98.7%)**, and 165 files pass completely. (It was 13,727 before `:checked` followed the markup, 13,714 before Shadow DOM, 13,594 before a real `Range` and transient mutation observers, 13,535 before the attribute and namespace fixes, 13,490 before `:enabled` and `:disabled`, 12,649 before processing instructions in HTML and their attributes, 11,623 of
   13,937 before the XML parser, attribute namespaces and the selector additions, and 7,883 of
   10,627 before frames loaded their documents.)
 - 233 files report normally. 3 more report a harness timeout, and 1 a harness error.
