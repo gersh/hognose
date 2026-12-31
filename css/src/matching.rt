@@ -56,7 +56,7 @@ fn flags_of(n: usize, elements: &[usize]) -> Vec<bool> {
     flags
 }
 
-/// Whether some part of `c` needs a class, id or type that no element in `tree` has, or a list
+/// Whether some part of `c` needs a class, id, type or attribute that no element in `tree` has, or a list
 /// all of whose alternatives do (`empty`), so that `c` matches nothing.
 fn lacking(tree: &Tree, empty: &[bool], c: &Complex) -> bool {
     for part in c.parts.as_slice() {
@@ -65,6 +65,7 @@ fn lacking(tree: &Tree, empty: &[bool], c: &Complex) -> bool {
                 Simple::Type(name) => posts(&tree.types, name.as_slice()).is_none(),
                 Simple::Id(id) => posts(&tree.ids, id.as_slice()).is_none(),
                 Simple::Class(c) => posts(&tree.classes, c.as_slice()).is_none(),
+                Simple::Attr(name, _, _, _) => posts(&tree.attributes, name.as_slice()).is_none(),
                 Simple::Never => true,
                 _ => false,
             };
@@ -103,9 +104,10 @@ fn empties(tree: &Tree, lists: &[List]) -> Vec<bool> {
     empty
 }
 
-/// Whether `e` is an element that `c`'s simple selectors and light lists match.
-fn firm(dom: &Dom, tree: &Tree, lists: &[List], c: &Compound, e: usize) -> bool {
-    if !is_element(dom, e) || !matches_all(dom, tree, c.simples.as_slice(), e) {
+/// Whether `e` is an element that `c`'s simple selectors (it is known to match the one at `sure`)
+/// and light lists match.
+fn firm(dom: &Dom, tree: &Tree, lists: &[List], c: &Compound, sure: usize, e: usize) -> bool {
+    if !is_element(dom, e) || !matches_all(dom, tree, c.simples.as_slice(), sure, e) {
         return false;
     }
     for &(u, l) in c.lists.as_slice() {
@@ -114,7 +116,7 @@ fn firm(dom: &Dom, tree: &Tree, lists: &[List], c: &Compound, e: usize) -> bool 
             if let Some(list) = lists.get(l) {
                 for alt in list.alts.as_slice() {
                     if let Some(p) = alt.parts.first() {
-                        any = any || matches_all(dom, tree, p.simples.as_slice(), e);
+                        any = any || matches_all(dom, tree, p.simples.as_slice(), usize::MAX, e);
                     }
                 }
             }
@@ -126,8 +128,9 @@ fn firm(dom: &Dom, tree: &Tree, lists: &[List], c: &Compound, e: usize) -> bool 
     true
 }
 
-/// Whether `e` is an element that compound `c` matches.
-fn holds(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Compound, e: usize) -> bool {
+/// Whether `e` is an element that compound `c` matches, known to match the simple selector at
+/// `sure`.
+fn holds(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Compound, sure: usize, e: usize) -> bool {
     for &(u, l) in c.lists.as_slice() {
         if light(lists, u, l) {
             continue;
@@ -146,7 +149,7 @@ fn holds(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Compound, 
             }
         }
     }
-    firm(dom, tree, lists, c, e)
+    firm(dom, tree, lists, c, sure, e)
 }
 
 /// Element `e`'s place, from 1, among its siblings before it (or after it, by `links`) that
@@ -167,19 +170,21 @@ fn place_among(dom: &Dom, links: &[Option<usize>], flags: &[bool], e: usize) -> 
 }
 
 /// The elements `c` can match: those with the name it needs that the fewest have, or those one
-/// of its lists matches if they are fewer, or all.
-fn pool<'a>(tree: &'a Tree, lists: &[List], found: &'a [Found], c: &Compound) -> &'a [usize] {
-    let mut best: &'a [usize] = smallest(tree, c.simples.as_slice());
+/// of its lists matches if they are fewer, or all; and the simple selector they all match, as
+/// `smallest` gives it.
+fn pool<'a>(tree: &'a Tree, lists: &[List], found: &'a [Found], c: &Compound) -> (&'a [usize], usize) {
+    let (mut best, mut sure) = smallest(tree, c.simples.as_slice());
     for &(u, l) in c.lists.as_slice() {
         if u != Use::Not && !light(lists, u, l) {
             if let Some(f) = found.get(l) {
                 if f.done && f.elements.len() < best.len() {
                     best = f.elements.as_slice();
+                    sure = usize::MAX;
                 }
             }
         }
     }
-    best
+    (best, sure)
 }
 
 /// The next node from `e` towards what `comb` relates it to on its left: its parent or its
@@ -238,16 +243,17 @@ fn spread(dom: &Dom, tree: &Tree, comb: Comb, flags: &[bool]) -> Vec<bool> {
 fn forward(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Complex, within: Option<&[usize]>) -> Vec<usize> {
     let mut cur: Vec<usize> = Vec::new();
     for (k, part) in c.parts.as_slice().iter().enumerate() {
-        let mut base = pool(tree, lists, found, part);
+        let (mut base, mut sure) = pool(tree, lists, found, part);
         if let Some(w) = within {
             if k.saturating_add(1) == c.parts.len() && w.len() < base.len() {
                 base = w;
+                sure = usize::MAX;
             }
         }
         let mut next: Vec<usize> = Vec::new();
         if k == 0 {
             for &e in base {
-                if holds(dom, tree, lists, found, part, e) {
+                if holds(dom, tree, lists, found, part, sure, e) {
                     next.push(e);
                 }
             }
@@ -270,7 +276,7 @@ fn forward(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Complex,
                     known = Some(on(r.as_slice(), e));
                     reach = Some(r);
                 }
-                if known == Some(true) && holds(dom, tree, lists, found, part, e) {
+                if known == Some(true) && holds(dom, tree, lists, found, part, sure, e) {
                     next.push(e);
                 }
             }
@@ -317,9 +323,9 @@ fn anchors(dom: &Dom, tree: &Tree, lists: &[List], found: &[Found], c: &Complex)
             break
         };
         let mut next: Vec<usize> = Vec::new();
-        let from: &[usize] = if i == 0 { pool(tree, lists, found, part) } else { cur.as_slice() };
+        let (from, sure): (&[usize], usize) = if i == 0 { pool(tree, lists, found, part) } else { (cur.as_slice(), usize::MAX) };
         for &e in from {
-            if holds(dom, tree, lists, found, part, e) {
+            if holds(dom, tree, lists, found, part, sure, e) {
                 next.push(e);
             }
         }
@@ -351,14 +357,15 @@ fn ask(dom: &Dom, tree: &Tree, lists: &[List], c: &Compound, within: Option<&[us
     // Nothing else to go by: every element.
     let all = !rest && within.is_none();
     if !all {
-        let mut base = smallest(tree, c.simples.as_slice());
+        let (mut base, mut sure) = smallest(tree, c.simples.as_slice());
         if let Some(w) = within {
             if w.len() < base.len() {
                 base = w;
+                sure = usize::MAX;
             }
         }
         for &e in base {
-            if firm(dom, tree, lists, c, e) {
+            if firm(dom, tree, lists, c, sure, e) {
                 asked.push(e);
             }
         }

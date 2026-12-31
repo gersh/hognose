@@ -1,0 +1,123 @@
+//! VP8's loop filter (RFC 6386 §15): the edges between blocks smoothed, once the whole frame is
+//! put together, macroblock by macroblock.
+
+use crate::vp8::{Frame, Plane, get};
+
+fn low(v: i32) -> i32 {
+    v.max(-128).min(127)
+}
+
+fn little(v: i32) -> i32 {
+    v.max(-16).min(15)
+}
+
+/// How an edge is smoothed: the most its two sides may differ by, the most neighbors on one side
+/// may, the most they may before that is taken for detail, and how wide the smoothing is.
+#[derive(Clone, Copy, Drop)]
+struct How {
+    limit: i32,
+    inner: i32,
+    detail: i32,
+    wide: bool,
+    simple: bool,
+}
+
+/// Smooths the edge of `n` pixels at `(x, y)` (within the frame), between columns or rows.
+fn edge(p: &mut Plane, x: usize, y: usize, n: usize, columns: bool, how: How) {
+    let n = n.min(16);
+    let (x, y) = (x.saturating_add(1), y.saturating_add(1));
+    for k in 0..n {
+        // The `i`th pixel across the edge, the fourth of them the first past it.
+        let at = |i: usize| -> (usize, usize) {
+            let i = i.min(8);
+            if columns { (x.saturating_add(i).saturating_sub(4), y.saturating_add(k)) } else { (x.saturating_add(k), y.saturating_add(i).saturating_sub(4)) }
+        };
+        let mut v: Vec<i32> = Vec::new();
+        for i in 0..8usize {
+            let (a, b) = at(i);
+            v.push(p.at(a, b));
+        }
+        let q = |i: usize| get(v.as_slice(), i);
+        let gap = |i: usize, j: usize| -> i32 { q(i).wrapping_sub(q(j)).wrapping_abs() };
+        if gap(3, 4).wrapping_mul(4).wrapping_add(gap(2, 5)) > how.limit.wrapping_mul(2).wrapping_add(1) {
+            continue;
+        }
+        if !how.simple {
+            let still = |i: usize| gap(i, i.saturating_add(1)) <= how.inner;
+            if !(still(0) && still(1) && still(2) && still(4) && still(5) && still(6)) {
+                continue;
+            }
+        }
+        let across = q(4).wrapping_sub(q(3)).wrapping_mul(3);
+        let detail = how.simple || gap(2, 3) > how.detail || gap(4, 5) > how.detail;
+        let mut add = |i: usize, by: i32| {
+            let (a, b) = at(i);
+            p.put(a, b, q(i).wrapping_add(by));
+        };
+        if detail || how.wide {
+            let a = across.wrapping_add(low(q(2).wrapping_sub(q(5))));
+            if detail {
+                add(3, little(a.wrapping_add(3) >> 3));
+                add(4, 0i32.wrapping_sub(little(a.wrapping_add(4) >> 3)));
+            } else {
+                let a = low(a);
+                for i in 0..3usize {
+                    let by = (27i32.wrapping_sub((i as i32).wrapping_mul(9))).wrapping_mul(a).wrapping_add(63) >> 7;
+                    add(3 - i, by);
+                    add(4 + i, 0i32.wrapping_sub(by));
+                }
+            }
+        } else {
+            let a = little(across.wrapping_add(4) >> 3);
+            let b = little(across.wrapping_add(3) >> 3);
+            let c = a.wrapping_add(1) >> 1;
+            add(2, c);
+            add(3, b);
+            add(4, 0i32.wrapping_sub(a));
+            add(5, 0i32.wrapping_sub(c));
+        }
+    }
+}
+
+pub fn smooth(f: &mut Frame) {
+    if !f.smoothed {
+        return;
+    }
+    let across = f.across.max(1);
+    for i in 0..f.macros.len() {
+        if i >= f.macros.len() {
+            break;
+        }
+        let m = f.macros[i];
+        let (mx, my) = (i % across, i / across);
+        if m.level <= 0 {
+            continue;
+        }
+        let mut inner = m.level;
+        if f.sharpness > 0 {
+            inner = if f.sharpness > 4 { inner >> 2 } else { inner >> 1 };
+            inner = inner.min(9i32.wrapping_sub(f.sharpness));
+        }
+        let inner = inner.max(1);
+        let limit = m.level.wrapping_mul(2).wrapping_add(inner);
+        let detail = if m.level >= 40 { 2 } else if m.level >= 15 { 1 } else { 0 };
+        let how = How { limit, inner, detail, wide: false, simple: f.simple };
+        let outer = How { limit: limit.wrapping_add(4), wide: true, ..how };
+        for columns in [true, false] {
+            let first = if columns { mx > 0 } else { my > 0 };
+            for k in 0..4usize {
+                let how = if k == 0 { outer } else { how };
+                if (k == 0 && !first) || (k > 0 && !m.inside) {
+                    continue;
+                }
+                let (x, y) = if columns { (k * 4, 0) } else { (0, k * 4) };
+                edge(&mut f.y, mx.saturating_mul(16).saturating_add(x), my.saturating_mul(16).saturating_add(y), 16, columns, how);
+                if k % 2 == 0 && !f.simple {
+                    let (x, y) = (mx.saturating_mul(8).saturating_add(x / 2), my.saturating_mul(8).saturating_add(y / 2));
+                    edge(&mut f.u, x, y, 8, columns, how);
+                    edge(&mut f.v, x, y, 8, columns, how);
+                }
+            }
+        }
+    }
+}

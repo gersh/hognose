@@ -5,8 +5,8 @@
 use crate::paint::Item;
 use crate::svg::{CAP_ROUND, CAP_SQUARE, DASHES, JOIN_MITER, JOIN_ROUND, Look, MAX_SEGMENTS, ONE, dif, isqrt, lim, mul, shapes, sum};
 use crate::Doc;
+use crate::svg_form::cover_of;
 use font::Outline;
-use font::scan::{render_even_odd, render_outline};
 
 /// Page coordinates drawn are kept within ±2^15 pixels (in 26.6).
 const FAR: i64 = 1 << 21;
@@ -78,7 +78,7 @@ fn clip_covers(clips: &[crate::svg_clip::Clip], ox: i64, oy: i64) -> Vec<Vec<Cov
 }
 
 /// Mask `m` where clipping masks `clips` all let it through, each pixel's coverage times theirs.
-fn clip_mask(m: Cover, clips: &[Vec<Cover>]) -> Cover {
+pub(crate) fn clip_mask(m: Cover, clips: &[Vec<Cover>]) -> Cover {
     if clips.len() == 0 {
         return m;
     }
@@ -105,9 +105,8 @@ fn clip_mask(m: Cover, clips: &[Vec<Cover>]) -> Cover {
     Cover { cov, ..m }
 }
 
-/// The coverage of contours `parts` (page points), by the non-zero rule, or the even-odd one if
-/// `even_odd`, its mask's top left pixel found from the origin `(ox, oy)` (whole pixels).
-fn cover(parts: &[Vec<(i64, i64)>], overlap: bool, even_odd: bool, ox: i64, oy: i64) -> Option<Cover> {
+/// Contours `parts` (page points) as an outline around the pixel `(ox, oy)`: none if there are none.
+fn outline(parts: &[Vec<(i64, i64)>], overlap: bool, ox: i64, oy: i64) -> Option<Outline> {
     let mut o = Outline { xs: Vec::new(), ys: Vec::new(), on: Vec::new(), ends: Vec::new(), pp1: 0, pp2: 0, overlap, cubic: false };
     for k in 0..parts.len() {
         let Some(pts) = parts.get(k) else {
@@ -127,29 +126,26 @@ fn cover(parts: &[Vec<(i64, i64)>], overlap: bool, even_odd: bool, ox: i64, oy: 
         }
         o.ends.push(o.xs.len());
     }
-    if o.ends.len() == 0 {
-        return None;
-    }
-    let b = if even_odd { render_even_odd(&o) } else { render_outline(&o, 0) };
-    if b.width == 0 || b.height == 0 {
-        return None;
-    }
-    Some(Cover { x: ox.saturating_add(b.left as i64), y: oy.saturating_sub(b.top as i64), w: b.width, h: b.height, cov: b.coverage })
+    if o.ends.len() == 0 { None } else { Some(o) }
 }
 
-/// The coverage of contours `parts` (page points), as a mask item in `argb`: by the non-zero
-/// rule, or the even-odd one if `even_odd`; only where `clips` let it through.
+/// The coverage of contours `parts`, by the non-zero rule, or the even-odd one if `even_odd`.
+fn cover(parts: &[Vec<(i64, i64)>], overlap: bool, even_odd: bool, ox: i64, oy: i64) -> Option<Cover> {
+    cover_of(&outline(parts, overlap, ox, oy)?, even_odd, ox, oy)
+}
+
+/// Contours `parts` (page points) drawn in `argb`: by the non-zero rule, or the even-odd one if
+/// `even_odd`; only where `clips` let them through.
 /// With a `shade`, the gradient is drawn through the mask in place of `argb`.
 pub fn mask(parts: &[Vec<(i64, i64)>], argb: u32, shade: Option<&raster::shade::Shading>, overlap: bool, even_odd: bool, ox: i64, oy: i64, clips: &[Vec<Cover>], out: &mut Vec<Item>) {
-    let Some(m) = cover(parts, overlap, even_odd, ox, oy) else {
+    let Some(outline) = outline(parts, overlap, ox, oy) else {
         return
     };
-    let m = clip_mask(m, clips);
-    let (x, y) = (m.x.saturating_mul(64), m.y.saturating_mul(64));
-    match shade {
-        Some(s) => out.push(Item::Shaded { x, y, w: m.w, h: m.h, cov: m.cov, shade: s.clone() }),
-        None => out.push(Item::Mask { x, y, w: m.w, h: m.h, cov: m.cov, argb }),
-    }
+    let shade = match shade {
+        Some(s) => Some(s.clone()),
+        None => None,
+    };
+    out.push(crate::svg_form::item(crate::svg_form::Form { outline, even_odd, ox, oy, clips: clips.to_vec(), argb, shade }));
 }
 
 /// cos and sin of 0°, 22.5°, … 337.5°, in fixed point.
@@ -472,6 +468,9 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
         let Some(s) = drawn.get(i) else {
             continue
         };
+        if !s.seen {
+            continue;
+        }
         if let Some(at) = s.image {
             // An `<image>`: its picture, inside its box with `slice`.
             if let Some((x, y, w, h)) = at.clip {
@@ -528,8 +527,8 @@ pub fn items(d: &Doc, root: usize, area: (i64, i64, i64, i64), out: &mut Vec<Ite
 
 /// Whether the polygons wind around point `(x, y)` (page points), by the non-zero rule, or with
 /// `even_odd` cross a ray from it an odd number of times.
-fn winds(parts: &[Vec<(i64, i64)>], x: i64, y: i64, even_odd: bool) -> bool {
-    let near = |v: i64| (v / 1024).max(-(1 << 28)).min(1 << 28);
+pub(crate) fn winds(parts: &[Vec<(i64, i64)>], x: i64, y: i64, even_odd: bool) -> bool {
+    let near = |v: i64| (v / 64).max(-(1 << 28)).min(1 << 28);
     let (px, py) = (near(x), near(y));
     let mut winding: i64 = 0;
     let mut crossings: i64 = 0;
@@ -561,7 +560,7 @@ fn winds(parts: &[Vec<(i64, i64)>], x: i64, y: i64, even_odd: bool) -> bool {
 }
 
 /// Whether page point `(x, y)` is inside each of `clips` (inside one of its pieces).
-fn inside(clips: &[crate::svg_clip::Clip], x: i64, y: i64) -> bool {
+pub(crate) fn inside(clips: &[crate::svg_clip::Clip], x: i64, y: i64) -> bool {
     for k in 0..clips.len() {
         let Some(c) = clips.get(k) else {
             continue
@@ -577,76 +576,4 @@ fn inside(clips: &[crate::svg_clip::Clip], x: i64, y: i64) -> bool {
         }
     }
     true
-}
-
-/// The shape of `<svg>` `root` (laid out in content box `area`) drawn on top at page point
-/// `(x, y)` (in 1/64 pixels), as Chromium's default `pointer-events` finds it: inside a fill
-/// that isn't `none`, or on a stroke that isn't.
-/// Whether the pixel at `(x, y)` overlaps one of `cells`, as Chromium tests a text fragment: the
-/// square a pixel wide from the pixel's center, right and down, open.
-fn in_cells(cells: &[(i64, i64, i64, i64)], x: i64, y: i64) -> bool {
-    let px = 65536;
-    let (x, y) = (sum(x, px / 2), sum(y, px / 2));
-    for c in cells {
-        if sum(x, px) > c.0 && x < c.2 && sum(y, px) > c.1 && y < c.3 {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn hit(d: &Doc, root: usize, area: (i64, i64, i64, i64), x: i64, y: i64) -> Option<usize> {
-    let (x, y) = (lim(x.saturating_mul(1024)), lim(y.saturating_mul(1024)));
-    let drawn = crate::svg::shapes(d, root, area);
-    let mut found: Option<usize> = None;
-    for i in 0..drawn.len() {
-        let Some(s) = drawn.get(i) else {
-            continue
-        };
-        let (l, t, r, b) = s.rect;
-        // Text is hit a pixel before its cells.
-        let reach = if s.cells.len() > 0 { s.half.max(65536) } else { s.half.max(0) };
-        if x < dif(l, reach) || x > sum(r, reach) || y < dif(t, reach) || y > sum(b, reach) {
-            continue;
-        }
-        if s.inner {
-            continue;
-        }
-        // An `<image>` is hit anywhere in its box, text anywhere in its glyphs' cells.
-        let mut on = s.image.is_some() || in_cells(s.cells.as_slice(), x, y);
-        let fill = match s.fill {
-            Some(c) => c >> 24 != 0,
-            None => s.fill_hit,
-        };
-        if fill {
-            {
-                let mut fill: Vec<Vec<(i64, i64)>> = Vec::new();
-                for k in 0..s.parts.len() {
-                    if let Some(part) = s.parts.get(k) {
-                        fill.push(part.0.clone());
-                    }
-                }
-                on = on || winds(fill.as_slice(), x, y, s.even_odd);
-            }
-        }
-        if let Some(c) = s.stroke {
-            if !on && c >> 24 != 0 && s.half > 0 {
-                let mut lines: Vec<Vec<(i64, i64)>> = Vec::new();
-                for k in 0..s.parts.len() {
-                    let Some(part) = s.parts.get(k) else {
-                        continue
-                    };
-                    let pieces = dashed(part.0.as_slice(), part.1, s.look);
-                    for piece in pieces.as_slice() {
-                        lines.extend_from_slice(stroke(piece.0.as_slice(), piece.1, s.half, s.look).as_slice());
-                    }
-                }
-                on = winds(lines.as_slice(), x, y, false);
-            }
-        }
-        if on && inside(s.clips.as_slice(), x, y) {
-            found = Some(s.node);
-        }
-    }
-    found
 }

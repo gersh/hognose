@@ -63,6 +63,8 @@ They are in `tests/planted_bugs.py`.
   `((2x + 1) × iw × 256) / (2w) − 128` in 1/256 pixels, clamped to the image, with 8-bit
   bilinear weights. At the image's own size this copies it exactly. The result goes over the
   canvas: `p + (d × (255 − a) + 127) / 255`, at most 255.
+- An opacity group, a turned element and a rounded clip keep the canvas before them (`kept.rt`),
+  only the rows they may draw on.
 - Text: UTF-8, with each malformed byte or cut-off sequence drawn as U+FFFD. Each glyph comes
   from the font's cache at the pen's 1/64-pixel shift, the pen moves by the glyph's advance and
   by the `kern` pair, scaled as FreeType scales kerning.

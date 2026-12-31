@@ -34,16 +34,18 @@ SIZES = [(800, 600), (360, 640)]
 
 def web_fonts(html, files):
     """The page's `@font-face` rules whose fonts are among `files`, as boxdump's `webfont`
-    records: (family, style, bytes), style 1 for bold and 2 for italic."""
+    records: (family, style, bytes, lowest and highest weight), style 2 for italic."""
     out = []
     for rule in re.findall(r'@font-face\s*\{([^}]*)\}', html):
         family = re.search(r'font-family:\s*(?:"([^"]*)"|\'([^\']*)\'|([^;]*))', rule)
         name = next(g for g in family.groups() if g is not None).strip().lower()
-        bold = re.search(r'font-weight:\s*(bold|[6-9]00)', rule) is not None
+        weight = re.search(r'font-weight:\s*([a-z0-9 ]+)', rule)
+        weight = [{'normal': 400, 'bold': 700}.get(w, int(w) if w.isdigit() else 400)
+                  for w in weight.group(1).split()] if weight else [400]
         italic = re.search(r'font-style:\s*(italic|oblique)', rule) is not None
         for src in re.findall(r'url\(\s*["\']?([^"\')\s]+)', rule):
             if src in files:
-                out.append((name, bold + 2 * italic, files[src]))
+                out.append((name, 2 * italic, files[src], min(weight), max(weight)))
                 break
     return out
 
@@ -53,8 +55,8 @@ def boxdump_input(html, command, images=()):
     for f in FONTS:
         out += b'font %d\n' % len(f) + f
     fonts = {src: data for src, data in images if re.search(r'\.(woff2?|ttf|otf)$', src)}
-    for name, style, data in web_fonts(html, fonts):
-        out += b'webfont %d %d %s\n' % (len(data), style, name.replace(' ', '_').encode()) + data
+    for name, style, data, low, high in web_fonts(html, fonts):
+        out += b'webfont %d %d %s %d %d\n' % (len(data), style, name.replace(' ', '_').encode(), low, high) + data
     for src, data in images:
         if src in fonts:
             continue

@@ -1,0 +1,246 @@
+//! The `animation` and `transition` properties' declarations. Each longhand is a list whose items
+//! go together with the others' by their place, and the shorthand sets them all; so they are
+//! cascaded here on their own, each longhand's winning declaration kept whole. A `var()` in one is
+//! the element's.
+
+use css::layers::rank;
+use css::parse::{Decl, lower, style_attribute};
+use css::rules::Sheets;
+use css::selector::Tree;
+use css::syntax::Tok;
+use css::vars::{Vars, has_var, substitute};
+use html::Dom;
+use crate::{animate, transition};
+use crate::animate::LONGHANDS;
+use css::math::over;
+
+/// Which family of properties.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Kind {
+    Animation,
+    Transition,
+}
+
+/// The declarations of one family that apply to each element.
+#[derive(Drop)]
+pub struct Said {
+    kind: Kind,
+    /// Their names without a prefix, in lowercase.
+    pub decls: Vec<Decl>,
+    /// By element: one more than its number in `wins`, 0 for none.
+    of: Vec<u32>,
+    /// The winner for each longhand: its rank, its order and its number in `decls`.
+    wins: Vec<[Option<(usize, usize, usize)>; LONGHANDS]>,
+}
+
+/// A declaration's property, without its `-webkit-`.
+fn unprefixed(name: &[u8]) -> Vec<u8> {
+    let n = lower(name);
+    match n.as_slice().strip_prefix(b"-webkit-") {
+        Some(rest) => rest.to_vec(),
+        None => n,
+    }
+}
+
+/// The longhand of `kind` that `name` (as `unprefixed` leaves it) is, or all for the shorthand.
+fn longhand(kind: Kind, name: &[u8]) -> Option<Option<usize>> {
+    match kind {
+        Kind::Animation => animate::longhand(name),
+        Kind::Transition => transition::longhand(name),
+    }
+}
+
+fn named(kind: Kind, name: &[u8]) -> bool {
+    // (No property of either family is as short as most are.)
+    name.len() >= 9 && longhand(kind, unprefixed(name).as_slice()).is_some()
+}
+
+/// A value's items, between its top-level commas.
+pub fn items(value: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in value {
+        match t {
+            Tok::Comma if depth == 0 => {
+                out.push(cur);
+                cur = Vec::new();
+                continue;
+            }
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    out.push(cur);
+    out
+}
+
+/// A `calc()` of times, in milliseconds: worked out as one of pixels.
+fn time_sum(v: &[Tok]) -> Option<f64> {
+    let mut out: Vec<Tok> = Vec::new();
+    for t in v {
+        out.push(match t {
+            Tok::Dimension(n, unit) => {
+                let x = css::calc::number(n.as_slice())?;
+                let ms = match lower(unit.as_slice()).as_slice() {
+                    b"s" => x.saturating_mul(1000),
+                    b"ms" => x,
+                    _ => return None,
+                };
+                Tok::Dimension(crate::math::text(ms), b"px".to_vec())
+            }
+            Tok::Percentage(_) => return None,
+            _ => t.clone(),
+        });
+    }
+    let sum = css::calc::whole(out.as_slice())?;
+    if !sum.length {
+        return None;
+    }
+    Some(over(f64::rounded_from(sum.v[css::calc::PX]), 1000000.0))
+}
+
+/// A time in milliseconds.
+pub fn time(v: &[Tok]) -> Option<f64> {
+    let [Tok::Dimension(n, unit)] = v else {
+        return time_sum(v)
+    };
+    let x = f64::rounded_from(css::calc::number(n.as_slice())?);
+    match lower(unit.as_slice()).as_slice() {
+        b"s" => Some(over(x, 1000.0)),
+        b"ms" => Some(over(x, 1000000.0)),
+        _ => None,
+    }
+}
+
+impl Said {
+    fn offer(&mut self, e: usize, d: usize, which: Option<usize>, rank: usize, seq: usize) {
+        let Some(k) = self.of.get(e).copied() else {
+            return
+        };
+        let mut k = k as usize;
+        if k == 0 {
+            self.wins.push([None; LONGHANDS]);
+            k = self.wins.len();
+            if let Some(slot) = self.of.get_mut(e) {
+                *slot = k.min(u32::MAX as usize) as u32;
+            }
+        }
+        if let Some(w) = self.wins.get_mut(k.wrapping_sub(1)) {
+            for (p, slot) in w.iter_mut().enumerate() {
+                let wins = match slot {
+                    Some((r, q, _)) => rank > *r || (rank == *r && seq >= *q),
+                    None => true,
+                };
+                if wins && (which.is_none() || which == Some(p)) {
+                    *slot = Some((rank, seq, d));
+                }
+            }
+        }
+    }
+
+    /// Keeps `decls`' declarations of the family: each one's number, longhand and `!important`.
+    fn keep(&mut self, decls: &[Decl]) -> Vec<(usize, Option<usize>, bool)> {
+        let mut out: Vec<(usize, Option<usize>, bool)> = Vec::new();
+        for d in decls {
+            if !named(self.kind, d.name.as_slice()) {
+                continue;
+            }
+            let mut d = d.clone();
+            d.name = unprefixed(d.name.as_slice());
+            let Some(which) = longhand(self.kind, d.name.as_slice()) else {
+                continue
+            };
+            let valid = has_var(d.value.as_slice()) || match self.kind {
+                Kind::Animation => animate::valid(&d, d.value.as_slice()),
+                Kind::Transition => transition::valid(&d, d.value.as_slice()),
+            };
+            if valid {
+                out.push((self.decls.len(), which, d.important));
+                self.decls.push(d);
+            }
+        }
+        out
+    }
+
+    pub fn any(&self, e: usize) -> bool {
+        self.of.get(e).copied().unwrap_or(0) != 0
+    }
+
+    /// Element `e`'s declaration for each longhand, its `var()`s those of `vars`; none for one
+    /// that isn't set.
+    pub fn values(&self, e: usize, vars: &Vars) -> Vec<Option<Decl>> {
+        let mut out: Vec<Option<Decl>> = Vec::new();
+        let k = self.of.get(e).copied().unwrap_or(0) as usize;
+        let Some(wins) = self.wins.get(k.wrapping_sub(1)) else {
+            return out
+        };
+        for w in wins.iter() {
+            let found = match w {
+                Some((_, _, d)) => self.decls.get(*d),
+                None => None,
+            };
+            out.push(match found {
+                Some(d) if has_var(d.value.as_slice()) => match substitute(d.value.as_slice(), vars) {
+                    Some(value) => {
+                        let mut d = d.clone();
+                        d.value = value;
+                        Some(d)
+                    }
+                    None => None,
+                },
+                Some(d) => Some(d.clone()),
+                None => None,
+            });
+        }
+        out
+    }
+}
+
+/// None.
+pub fn none() -> Said {
+    Said { kind: Kind::Animation, decls: Vec::new(), of: Vec::new(), wins: Vec::new() }
+}
+
+/// The declarations of `kind` in `sheets` and `style` attributes that apply.
+pub fn gather(kind: Kind, dom: &Dom, t: &Tree, sheets: &Sheets) -> Said {
+    let mut said = Said { kind, decls: Vec::new(), of: Vec::new(), wins: Vec::new() };
+    for _ in 0..dom.len() {
+        said.of.push(0);
+    }
+    let mut seq: usize = 0;
+    for (css, rules) in sheets.text.iter().zip(sheets.rules.iter()) {
+        let shadow = css::cascade::shadow_sheet(css.as_slice());
+        for rule in rules.as_slice() {
+            if rule.queries.len() > 0 || !rule.decls.iter().any(|d| named(kind, d.name.as_slice())) {
+                continue;
+            }
+            let kept = said.keep(rule.decls.as_slice());
+            for (k, sel) in rule.selectors.iter().enumerate() {
+                let mut fresh: Vec<usize> = Vec::new();
+                for &e in rule.hits(k, dom, t, &mut fresh) {
+                    if shadow || !css::cascade::in_shadow(dom, e) {
+                        for (n, &(d, which, important)) in kept.as_slice().iter().enumerate() {
+                            said.offer(e, d, which, rank(false, important, rule.layer, sel.specificity), seq.saturating_add(n));
+                        }
+                    }
+                }
+            }
+            seq = seq.saturating_add(kept.len());
+        }
+    }
+    for &e in t.order.as_slice() {
+        if let Some(css) = dom.style_attribute(e) {
+            let decls = style_attribute(css);
+            if decls.iter().any(|d| named(kind, d.name.as_slice())) {
+                for &(d, which, important) in said.keep(decls.as_slice()).as_slice() {
+                    seq = seq.saturating_add(1);
+                    said.offer(e, d, which, css::layers::attached(important), seq);
+                }
+            }
+        }
+    }
+    said
+}

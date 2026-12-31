@@ -27,13 +27,13 @@ pub enum Step {
     Far(i64),
 }
 
-/// One property's steps: `steps`, then `from` blended with `to` as matrices, `part` of the way.
+/// One property's steps: `steps`, then `from` blended as matrices with each list of `then` in
+/// turn, that much of the way (more than one after a transition was cut short by another).
 #[derive(Clone, Drop)]
 pub struct Part {
     pub steps: Vec<Step>,
     pub from: Vec<Step>,
-    pub to: Vec<Step>,
-    pub part: f64,
+    pub then: Vec<(Vec<Step>, f64)>,
 }
 
 /// An element's transform: `translate`, `rotate`, `scale` and `transform`.
@@ -52,12 +52,12 @@ const MAX_STEPS: usize = 64;
 const MAX_MOVES: usize = 1 << 20;
 
 fn nothing() -> Part {
-    Part { steps: Vec::new(), from: Vec::new(), to: Vec::new(), part: 0.0 }
+    Part { steps: Vec::new(), from: Vec::new(), then: Vec::new() }
 }
 
 impl Part {
     fn is_none(&self) -> bool {
-        self.steps.len() == 0 && self.from.len() == 0 && self.to.len() == 0
+        self.steps.len() == 0 && self.from.len() == 0 && self.then.len() == 0
     }
 }
 
@@ -333,12 +333,13 @@ fn blend_step(a: Step, b: Step, t: f64) -> Option<Step> {
 }
 
 /// `a` and `b` blended, `t` of the way.
-fn between(a: &[Step], b: &[Step], t: f64) -> Part {
+fn between(a: &Part, b: &[Step], t: f64) -> Part {
     let mut out = nothing();
-    out.part = t;
-    let n = a.len().max(b.len());
+    // How many steps there are to match: past a part blended as matrices, none do.
+    let n = if a.then.len() == 0 { a.steps.len().max(b.len()) } else { a.steps.len() };
+    let mut at = n;
     for k in 0..n {
-        let made = match (a.get(k), b.get(k)) {
+        let made = match (a.steps.get(k), b.get(k)) {
             (Some(&x), Some(&y)) => blend_step(x, y, t),
             (Some(&x), None) => blend_step(x, still(x), t),
             (None, Some(&y)) => blend_step(still(y), y, t),
@@ -347,12 +348,26 @@ fn between(a: &[Step], b: &[Step], t: f64) -> Part {
         match made {
             Some(s) => out.steps.push(s),
             None => {
-                out.from = a.get(k..).unwrap_or(&[]).to_vec();
-                out.to = b.get(k..).unwrap_or(&[]).to_vec();
+                at = k;
                 break;
             }
         }
     }
+    if at == n && a.then.len() == 0 {
+        return out;
+    }
+    // What is left of `a`, its own steps before what was blended.
+    let first = a.steps.get(at..).unwrap_or(&[]);
+    let with = |rest: &[Step]| -> Vec<Step> {
+        let mut v = first.to_vec();
+        v.extend_from_slice(rest);
+        v
+    };
+    out.from = with(a.from.as_slice());
+    for (to, part) in a.then.as_slice() {
+        out.then.push((with(to.as_slice()), *part));
+    }
+    out.then.push((b.get(at..).unwrap_or(&[]).to_vec(), t));
     out
 }
 
@@ -372,9 +387,12 @@ pub fn resolve(specs: [Spec; 4], parent: u32, table: &[Raw], b: &Basis, all: &mu
             }
             Spec::Grid(k) => match table.get(*k as usize) {
                 Some(Raw::Tokens(v)) => slot.steps = steps(p, v.as_slice(), b).unwrap_or(Vec::new()),
-                Some(Raw::Between(v, w, t)) => {
+                Some(Raw::Between(v, then)) => {
                     let one = |v: &[Tok]| steps(p, v, b).unwrap_or(Vec::new());
-                    *slot = between(one(v.as_slice()).as_slice(), one(w.as_slice()).as_slice(), whole(*t));
+                    slot.steps = one(v.as_slice());
+                    for (w, t) in then.as_slice() {
+                        *slot = between(slot, one(w.as_slice()).as_slice(), whole(*t));
+                    }
                 }
                 _ => {}
             },

@@ -128,11 +128,18 @@ substituting them going down the tree, each still ranked in its place in cascade
 `content` substitutes from the custom properties the sheets declared before it (the rule's
 own last), not per element: enough for a rule that sets one and uses it, as Tailwind's do.
 
-**Registered properties.** `@property`
+**Registered properties** (CSS Properties and Values API 1). `@property`
 with an `initial-value` (`property.rt`) becomes a rule before every other one, declaring that
 value on every element and pseudo-element (or on the root, if the property inherits); one
 that doesn't inherit and has none declares `initial` (guaranteed-invalid) on every element, so
-an element doesn't take its parent's value and `var()`s of it take their fallbacks.
+an element doesn't take its parent's value and `var()`s of it take their fallbacks. An invalid
+rule is dropped: without `syntax` or `inherits`, or with an initial value that doesn't fit its
+syntax or depends on an element. A value is checked against the syntax (`property::matches`), and
+its lengths made pixels where the element's font is known, in `visual` (`registered.rt`).
+
+**`font-weight`** (`weight.rt`) is a number from 1 to 1000, `bolder` and `lighter` steps from the
+parent's (CSS Fonts 4 §2.2); `faces.rt` picks a family's face for it by the spec's order (§5.2).
+
 `:host`, `:host()` and `:host-context()` never match (there are no shadow trees), so a list
 like `:root, :host` keeps its `:root`. Numbers take an exponent (`3.40282e38`), held to the
 limit.

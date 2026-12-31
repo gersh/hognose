@@ -4,44 +4,285 @@
 //! property `inherits`, so its children take it from there; the rules rank
 //! below every other of the page's, so that whatever else sets the property wins. One that doesn't inherit and has no
 //! initial value stands for a rule setting it to `initial` on every element, so an element
-//! doesn't take its parent's (Tailwind's `--tw-leading`). A registration's `syntax` isn't
-//! checked.
+//! doesn't take its parent's (Tailwind's `--tw-leading`). Values are checked against a
+//! registration's `syntax` (`matches`), and their lengths computed, where the element's own
+//! font and container are known (`visual::registered`).
 
 use crate::parse::{Decl, declarations, lower, skip_value};
 use crate::rules::{BELOW, Rule};
-use crate::syntax::{Tok, tokenize};
+use crate::math::{ANGLE, LENGTH, NUMBER, TIME, Type};
+use crate::syntax::{Tok, may_have, tokenize};
 
-/// The rule standing for the registration of `name` whose block has the declarations `decls`,
-/// if it gives an `initial-value` or doesn't inherit.
-fn registration(name: &[u8], decls: &[Decl]) -> Option<Rule> {
-    let mut value: Option<Vec<Tok>> = None;
-    let mut inherits = false;
-    for k in 0..decls.len() {
-        if let Some(d) = decls.get(k) {
-            if d.name.as_slice() == b"initial-value" {
-                value = Some(d.value.clone());
-            } else if d.name.as_slice() == b"inherits" {
-                if let Some(Tok::Ident(word)) = d.value.first() {
-                    inherits = lower(word.as_slice()).as_slice() == b"true";
+/// A registration: what it registers, the types its values may have, whether children take
+/// them, and its initial value.
+#[derive(Clone, Drop)]
+pub struct Registered {
+    pub name: Vec<u8>,
+    pub syntax: Vec<u8>,
+    pub inherits: bool,
+    pub initial: Option<Vec<Tok>>,
+}
+
+/// The registration of `name` whose block has the declarations `decls`: none without a `syntax`
+/// and an `inherits` (§3), or if its initial value is not of its types, or left out though
+/// they are not `*`.
+fn registration(name: &[u8], decls: &[Decl]) -> Option<Registered> {
+    let mut initial: Option<Vec<Tok>> = None;
+    let mut inherits: Option<bool> = None;
+    let mut syntax: Option<Vec<u8>> = None;
+    for d in decls {
+        match d.name.as_slice() {
+            b"initial-value" => initial = Some(d.value.clone()),
+            b"inherits" => if let [Tok::Ident(word)] = d.value.as_slice() {
+                match lower(word.as_slice()).as_slice() {
+                    b"true" => inherits = Some(true),
+                    b"false" => inherits = Some(false),
+                    _ => {}
                 }
-            }
+            },
+            b"syntax" => if let [Tok::Str(s)] = d.value.as_slice() {
+                syntax = Some(s.clone());
+            },
+            _ => {}
         }
     }
-    // One that doesn't inherit and has no initial value is guaranteed-invalid on each element
-    // that doesn't set it, whatever its parent's is: `var()`s of it take their fallbacks.
-    let value = match value {
-        Some(v) => v,
-        None if !inherits => [Tok::Ident(b"initial".to_vec())].to_vec(),
+    let (syntax, inherits) = (syntax?, inherits?);
+    if !fits(syntax.as_slice(), b"*") {
+        let v = initial.as_ref()?;
+        if !matches(syntax.as_slice(), v.as_slice()) || v.iter().any(|t| relative(t)) {
+            return None;
+        }
+    }
+    let initial = initial.map(|v| sized(syntax.as_slice(), v.as_slice()));
+    Some(Registered { name: name.to_vec(), syntax, inherits, initial })
+}
+
+/// The rule standing for registration `r`. One without an initial value that doesn't inherit is
+/// guaranteed-invalid on each element that doesn't set it, whatever its parent's is: `var()`s
+/// of it take their fallbacks.
+fn rule(r: &Registered) -> Option<Rule> {
+    let value = match &r.initial {
+        Some(v) => v.clone(),
+        None if !r.inherits => [Tok::Ident(b"initial".to_vec())].to_vec(),
         None => return None,
     };
     let mut set = Vec::new();
-    set.push(Decl { name: name.to_vec(), value, important: false });
-    let prelude = tokenize(if inherits { b":root".as_slice() } else { b"*, ::before, ::after".as_slice() });
+    set.push(Decl { name: r.name.clone(), value, important: false });
+    let prelude = tokenize(if r.inherits { b":root".as_slice() } else { b"*, ::before, ::after".as_slice() });
     Some(Rule { prelude, selectors: Vec::new(), decls: set, queries: Vec::new(), layer: BELOW, found: None })
 }
 
-/// The rules standing for the `@property` registrations at the top level of `toks`.
+fn blank(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' || c == 12
+}
+
+/// Whether `s` is `what` but for white space around it.
+fn fits(s: &[u8], what: &[u8]) -> bool {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in s {
+        if !blank(c) {
+            out.push(c);
+        }
+    }
+    out.as_slice() == what
+}
+
+/// Whether `t` is a length in units of the element's or the page's.
+pub fn relative(t: &Tok) -> bool {
+    match t {
+        Tok::Dimension(_, u) => crate::math::unit(lower(u.as_slice()).as_slice()).is_some(),
+        _ => false,
+    }
+}
+
+/// The type of the number or math function that `v` is, and whether it has a percentage in it.
+fn kind(v: &[Tok]) -> Option<(Type, bool)> {
+    let mut whole: Vec<Tok> = Vec::new();
+    whole.push(Tok::Function(b"calc".to_vec()));
+    whole.extend_from_slice(v);
+    whole.push(Tok::CloseParen);
+    let (m, n) = crate::math::parse(whole.as_slice())?;
+    if n == whole.len() { Some((m.kind, m.percent)) } else { None }
+}
+
+/// Whether the one value `v` is of type `name`: `<length>` and so on (§5.1), or that word.
+fn typed(name: &[u8], v: &[Tok]) -> bool {
+    let word = match v {
+        [Tok::Ident(w)] => Some(w.as_slice()),
+        _ => None,
+    };
+    if !name.starts_with(b"<") {
+        return word == Some(name);
+    }
+    if let Some(w) = word {
+        if crate::supports::wide(lower(w).as_slice()) {
+            return false;
+        }
+        if name == b"<custom-ident>" {
+            return true;
+        }
+    }
+    // One token, or one function.
+    let single = v.len() == 1 || matches!(v.first(), Some(Tok::Function(_)));
+    if !single {
+        return false;
+    }
+    let zero = matches!(v, [Tok::Number(n)] if crate::calc::number(n.as_slice()) == Some(0));
+    let is = |t: Type, percent: bool| match kind(v) {
+        Some((k, p)) => k == t && p == percent,
+        None => false,
+    };
+    match name {
+        b"<length>" => zero || is(LENGTH, false),
+        b"<percentage>" => is(LENGTH, true) && !v.iter().any(|t| matches!(t, Tok::Dimension(_, _))),
+        b"<length-percentage>" => zero || is(LENGTH, false) || is(LENGTH, true),
+        b"<number>" => is(NUMBER, false),
+        b"<integer>" => match v {
+            [Tok::Number(n)] => n.iter().all(|c| (*c >= b'0' && *c <= b'9') || *c == b'-' || *c == b'+'),
+            _ => is(NUMBER, false),
+        },
+        b"<angle>" => is(ANGLE, false),
+        b"<time>" => is(TIME, false),
+        b"<resolution>" => match v {
+            [Tok::Dimension(_, u)] => match lower(u.as_slice()).as_slice() {
+                b"dpi" | b"dpcm" | b"dppx" | b"x" => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        b"<string>" => matches!(v, [Tok::Str(_)]),
+        b"<url>" => match v {
+            [Tok::Url(_)] => true,
+            [Tok::Function(f), ..] => lower(f.as_slice()).as_slice() == b"url",
+            _ => false,
+        },
+        b"<color>" => crate::supports::declaration(b"color", v),
+        b"<image>" => word.is_none() && crate::supports::declaration(b"background-image", v),
+        b"<transform-function>" | b"<transform-list>" => word.is_none() && crate::supports::declaration(b"transform", v),
+        _ => false,
+    }
+}
+
+/// `v` cut at its outermost white space, or commas.
+fn parts(v: &[Tok], commas: bool) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut own: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let space = matches!(t, Tok::Whitespace);
+        if depth == 0 && ((commas && matches!(t, Tok::Comma)) || (!commas && space)) {
+            if commas || own.len() > 0 {
+                out.push(own);
+                own = Vec::new();
+            }
+        } else if !(space && depth == 0) {
+            own.push(t.clone());
+        }
+    }
+    if commas || own.len() > 0 {
+        out.push(own);
+    }
+    out
+}
+
+/// The first of the types `syntax` says that the value `v`, its `var()`s replaced, is of:
+/// alternatives between `|`s, each a list of its type if `+` (between white space) or `#`
+/// (between commas) is after it. Without that sign.
+fn kept(syntax: &[u8], v: &[Tok]) -> Option<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut own: Vec<u8> = Vec::new();
+    for &c in syntax {
+        if c == b'|' {
+            names.push(own);
+            own = Vec::new();
+        } else if !blank(c) {
+            own.push(c);
+        }
+    }
+    names.push(own);
+    for n in names.as_slice() {
+        let mut n = n.clone();
+        let many = match n.last() {
+            Some(b'+') => 1,
+            Some(b'#') => 2,
+            _ => if n.as_slice() == b"<transform-list>" { 1 } else { 0 },
+        };
+        if many > 0 && n.as_slice() != b"<transform-list>" {
+            n.pop();
+        }
+        if n.as_slice() == b"*" {
+            return Some(n);
+        }
+        let all = parts(v, many == 2);
+        if all.len() > 0 && (many > 0 || all.len() == 1) && all.iter().all(|p| typed(n.as_slice(), p.as_slice())) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Whether the value `v` is of the types `syntax` says.
+pub fn matches(syntax: &[u8], v: &[Tok]) -> bool {
+    kept(syntax, v).is_some()
+}
+
+/// The value `v` of a property registered with `syntax`, its zeros `0px` where they are lengths,
+/// so that they are lengths in a sum too: a bare `0` in `calc()` is a number.
+pub fn sized(syntax: &[u8], v: &[Tok]) -> Vec<Tok> {
+    let length = match kept(syntax, v) {
+        Some(n) => n.as_slice() == b"<length>" || n.as_slice() == b"<length-percentage>",
+        None => false,
+    };
+    let mut out: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push(match t {
+            Tok::Number(n) if length && depth == 0 => Tok::Dimension(n.clone(), b"px".to_vec()),
+            _ => t.clone(),
+        });
+    }
+    out
+}
+
+/// The rules standing for the registrations at the top level of `toks`.
 pub fn defaults(toks: &[Tok]) -> Vec<Rule> {
+    let mut out = Vec::new();
+    for r in registrations(toks).as_slice() {
+        if let Some(rule) = rule(r) {
+            out.push(rule);
+        }
+    }
+    out
+}
+
+/// The registrations of the sheets `text` whose values may have to be computed: not of `*`.
+pub fn typed_in(text: &[Vec<u8>]) -> Vec<Registered> {
+    let mut out: Vec<Registered> = Vec::new();
+    for css in text {
+        if may_have(css.as_slice(), b"property") {
+            for r in registrations(tokenize(css.as_slice()).as_slice()).as_slice() {
+                // The last one counts.
+                out.retain(|o| o.name.as_slice() != r.name.as_slice());
+                out.push(r.clone());
+            }
+        }
+    }
+    out.retain(|r| !fits(r.syntax.as_slice(), b"*"));
+    out
+}
+
+/// The `@property` registrations at the top level of `toks`.
+fn registrations(toks: &[Tok]) -> Vec<Registered> {
     let mut out = Vec::new();
     // After `@property`: whether its name is awaited, and the name once seen.
     let mut awaiting = false;
@@ -68,8 +309,8 @@ pub fn defaults(toks: &[Tok]) -> Vec<Rule> {
                             _ => next,
                         };
                         let decls = declarations(toks, i.saturating_add(1), close);
-                        if let Some(rule) = registration(n.as_slice(), decls.as_slice()) {
-                            out.push(rule);
+                        if let Some(r) = registration(n.as_slice(), decls.as_slice()) {
+                            out.push(r);
                         }
                     }
                 }

@@ -99,7 +99,8 @@ control with the keyboard.
   too, and `hanging` indents the other lines instead (`text-indent-keywords.html`: every box
   within 1 px, 100.0% of Chromium's pixels). In a box as wide as its content, what `hanging`
   takes of lines that wrap isn't counted, as in Chromium (`text-indent-intrinsic.html`)
-- `letter-spacing` after every character and `word-spacing` on every space and no-break space
+- `letter-spacing` after every character (not in a cursive script, Arabic say, nor between a
+  letter and its marks, `letter-spacing-scripts.html`) and `word-spacing` on every space and no-break space
   (lengths, negative ones too), and `font-variant: small-caps` synthesized as Chromium
   synthesizes it for fonts without small capitals: runs of lowercase letters drawn as capitals
   at 0.7 of the size (`spacing.rt`), the line still as tall as the element's own font makes it.
@@ -121,7 +122,8 @@ control with the keyboard.
   it is given, on its text's first line, as in Chromium), an inline flex or grid
   container on its first (its first item's, or that item's bottom when it has no line, in a
   row or a column alike).
-- Lists: markers (disc, circle, square, decimal, alpha, roman, the disclosure triangles),
+- Lists: markers (disc, circle, square, decimal, decimal-leading-zero, alpha, roman, the
+  disclosure triangles, a string, which wraps as text when it is inside, `list-inside-string.html`),
   `start`, `list-style: none`. `list-style-position: inside` makes the marker the first word of
   the item's first line, as wide as Chromium makes it (a number's text; a symbol's width and
   margins from `ListMarker::InlineMarginsForInside`), or a line of its own where the item starts
@@ -189,7 +191,8 @@ control with the keyboard.
 - Flexbox (`flex.rt`, `column.rt`, CSS Flexbox 1 §9): `display: flex`, `flex-direction`,
   `flex-wrap` (`wrap-reverse` too), `flex` and `flex-grow`/`-shrink`/`-basis` with the spec's
   freezing loop and automatic minimum sizes, `justify-content`, `align-items`/`align-self`
-  (stretch, start, end, center, baseline), `align-content`, the `place-content`/`-items`/`-self`
+  (stretch, start, end, center, first and last baseline, `baseline-first-last.html`),
+  `align-content`, the `place-content`/`-items`/`-self`
   shorthands, auto margins, `gap`; a flex container's intrinsic widths; absolutely
   positioned children start where its only item would (§4.1). Text of white space only between
   a flex or grid container's children makes no item, whatever `white-space` says.
@@ -274,8 +277,13 @@ control with the keyboard.
 - A box that starts a formatting context (the root, floats, inline-blocks, cells, `overflow`
   other than `visible` or `clip` (CSS Overflow 3 §3.1: `clip` makes no scroll container),
   `flow-root`, absolutely positioned boxes, flex and grid items) keeps its
-  children's margins inside it. The body's `overflow` goes to the viewport when the root's is
-  `visible`, so then the body is not one.
+  children's margins inside it. The root's `overflow` goes to the viewport, or the body's when
+  the root's is `visible`, so then the body is not one.
+- How far a page scrolls (`reach.rt`, CSS Overflow 3 §2.2): to the end of every box, as its
+  transforms place it and as the clips between it and its containing blocks cut it; what a clip
+  cuts away, or is above or left of the page, adds nothing. A box that scrolls holds what is
+  in it. `Layout::locked` is a page whose `overflow` is `hidden` or `clip`: its reader can't
+  scroll it. `tests/run_scroll_tests.py` compares both with Chromium.
 - `scrollbar-gutter: stable` on the root narrows the page by a scrollbar's width, as Chromium
   keeps room for one whether or not the page scrolls: 15 px, 10 if it is `thin`, or what
   `::-webkit-scrollbar` rules say (`scrollbar-gutter-root.html`, `scrollbar-gutter-webkit.html`),
@@ -333,7 +341,8 @@ control with the keyboard.
   too (`svg-turned.html`); a shape of no size and an empty group have a place and no size. A
   `foreignObject` has its area's box, but the HTML in it isn't laid out. Fills and strokes come from the `fill`,
   `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `fill-opacity`, `stroke-opacity` and `opacity`
-  attributes (inherited, with `currentColor`), drawn by the glyph rasterizer with the non-zero
+  attributes (inherited, with `currentColor`: inside a `<use>`, the color that comes down from the
+  `<use>`, `svg_color.rt`), drawn by the glyph rasterizer with the non-zero
   rule, or the even-odd one where `fill-rule` (an attribute, in an SVG `<style>` or the page's CSS, inherited)
   says `evenodd` (`svg-fill-rule.html`: every box within 1 px, 100.0% of pixels), in the content
   box snapped to whole pixels; a stroke is quadrilaterals along its lines with its joins
@@ -461,11 +470,14 @@ control with the keyboard.
   through a line of text); flex and grid items are drawn whole too, one after another, and one
   with a `z-index` as if positioned (CSS Flexbox 1 §5.4, `flex-paint-order.html`); positioned
   boxes after the flow, sorted by `z-index` (stable, tree order for
-  ties), in stacking contexts: a positioned box with a `z-index`, `position: fixed` or
+  ties; those of a negative one over their context's own background and borders (for the page,
+  the root element's) and under the rest of it, `negative-z.html`, `z-index-negative.html`), in
+  stacking contexts: a positioned box with a `z-index`, `position: fixed` or
   partial opacity keeps its positioned descendants to itself, drawn after it; one with
   `z-index: auto` makes none, so the positioned boxes in it are sorted among those of the
   context around it (CSS 2.1 §9.9.1); `overflow` other than `visible` clips its
-  content to the padding box, except absolute boxes whose containing block is outside it;
+  content to the padding box, except absolute boxes whose containing block is outside it: a box
+  is cut by the clips of its containing blocks, and of nothing in between (`clip.rt`);
   `visibility: hidden` (inherited, overridable) and `opacity: 0` draw nothing. A box with
   partial opacity is drawn as a positioned one with `z-index: 0` is, after the flow, and with
   everything in it (its positioned boxes too) as one group at that opacity: the canvas is kept
@@ -474,7 +486,9 @@ control with the keyboard.
   the flow in the same order (`lifted.rt`, `inline-stacking.html`: 99.8% of pixels), its text at
   its opacity; with one such element in another, the inner one is drawn with the outer one's
   text, without a level or an opacity of its own, and the boxes in a partly transparent one
-  fade each on its own. Hit testing follows the same order and clips.
+  fade each on its own. Hit testing follows the same order and clips
+  (`hit.rt`), and `pointer-events` (`svg_hit.rt` for shapes: `fill`, `stroke`, `painted`, `all`,
+  their `visible` forms and `bounding-box`); a box it is `none` for is passed through.
 - `object-fit` (fill, contain, cover, none, scale-down) for images, clipped to the content box.
 - Background gradients (`gradient.rt`): a `linear-gradient` over the padding box (rounded
   when the box is), between the background color and the borders. The direction comes from the
@@ -524,8 +538,8 @@ control with the keyboard.
   pseudo-element's image isn't shown.
 - Containers (`container-type`) have layout containment, so each is a formatting context
   of its own; `container_sizes` reads their content sizes from a layout. `styled::settle` styles
-  and lays out a page with containers in turn until those sizes stay the same, at most four
-  times, so `@container` rules and container units see them, nested containers too
+  and lays out a page with containers in turn until those sizes stay the same, or change no
+  rule's answer and no length in `cq` units (`css::container::alike`), at most seven times, so `@container` rules and container units see them, nested containers too
   (`container-display.html`, `container-generated.html`).
 - `aspect-ratio`: a box whose height is `auto` gets it from its width (in the box `box-sizing`
   names), in the flow and when absolutely positioned (between `top` and `bottom`
@@ -597,7 +611,12 @@ control with the keyboard.
   one Chromium picks for a device pixel ratio of 1, its natural size divided by its density.
   The `width` and `height` of the `<source>` used give the image's size and ratio. The window's
   loader picks the same way (`picture-source.html`, `srcset.html`). Not yet: `sizes=auto`.
-- Quirks mode (a page without a DOCTYPE): the line height quirk, for the block's strut and
+- Quirks mode (a page without a DOCTYPE; `quirks.rt`): percentage heights in a box of an `auto`
+  height are of the nearest box around with one, or of the window (`quirks-percent-height.html`);
+  the browser's own margins are dropped at the top of the body and at the ends of table cells
+  (`quirks-margin-body-1.html` to `-6`); tables don't take their surroundings' font size, weight,
+  style and color (`quirks-tables.html`). A frame's `srcdoc` document is never in it
+  (`frame-srcdoc-quirks.html`). And the line height quirk, for the block's strut and
   for inline boxes without text of their own or vertical borders and padding, in limited
   quirks mode too; the root element and body fill the viewport (quirks mode only).
 - Anonymous table parts: a table's children that aren't rows, row groups, columns or captions
@@ -718,6 +737,8 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
   background, a border or `appearance: none` is a plain green and gray one; a meter so
   styled, or a range with `appearance: none`, draws no bar. `::-webkit-progress-*`, `::-webkit-meter-*` and `::-webkit-slider-*`
   rules aren't read, and a progress bar without a value is an empty one, not an animated one;
+- labels and values in the order they are read in, Arabic joined (`label.rt`,
+  `select-right-to-left.html`);
 - checkboxes and radio buttons 13×13 with their margins; buttons from their label; a select from
   its widest option (in its `text-transform`, `letter-spacing` and `word-spacing`; by its `label`;
   set in by four spaces in an `<optgroup>`) plus the arrow, which `appearance: none` leaves out
@@ -748,21 +769,21 @@ textarea's lines, and Chromium's flat 1 px borders.
 
 ## Hit testing
 
-`control::hit` finds the element under a pixel as `document.elementFromPoint` does: the last box
-painted that overlaps the pixel's square, with table cells taking half the border spacing
-around them and list items their marker; then the deepest inline element there. Positioned
+`hit::hit` finds the element under a pixel as `document.elementFromPoint` does: the last box
+painted that overlaps the pixel's square, a rounded corner's only where it reaches in, with list
+items taking their marker, and a table, not its rows, being hit between its cells; then the deepest inline element there. Positioned
 boxes are over the rest by `z-index`, then by the tree order of the outermost positioned box
 each is in, as Chromium paints them (`positioned-hit-order.html`: an absolutely positioned box
 inside a static block is under a later one). Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
-hand-written pages without images and 40 random documents: 98.7% of 1,723,307 points agree. The points that
+hand-written pages without images and 40 random documents, and fails if a point differs on the
+pages named `EXACT` in it (`pointer-events.html` and the like): 99.2% of 3,005,352 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
 
-Not done: in grid, column subgrids, baselines shared across a row, `calc()` as a line
-number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, 3D boxes sorted by depth, glyphs stretched by a scaling that differs across and down, a negative
-`z-index` below the flow (it paints with the positioned boxes), `fixed` and `sticky` boxes following
+Not done: in grid, column subgrids, `calc()` as a line
+number, line numbers past 1,000 and children past the 10,000th; opacity on inline elements, 3D boxes sorted by depth, glyphs stretched by a scaling that differs across and down, `fixed` and `sticky` boxes following
 scrolling, `clip-path`, `align-content` in a column flex container and
 `wrap-reverse` (as `wrap`), a float's
 own placement against floats from outside the block it is in (lines and blocks nested in a
@@ -922,14 +943,14 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 189 hand-written pages (Devanagari shaping in a web font,block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 433 hand-written pages (Devanagari shaping in a web font,block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 510/510 page layouts, 15,022/15,022 elements;
+    800 and 360 px wide: 866/866 page layouts, 83,314/83,314 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
-    1,094/1,108 page layouts with every box within 1 px; 58,486/59,168 elements. The rest are mostly
+    588/600 page layouts with every box within 1 px; 42,181/42,836 elements. The rest are mostly
     inline-element edge cases where one line breaks differently, which then moves what follows.
   - `--causes` prints the likeliest first wrong box of each failing page.
 - `tests/run_find_tests.py` compares find in page (`boxes::find`, through `boxdump find`) with

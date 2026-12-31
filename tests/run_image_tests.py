@@ -8,9 +8,12 @@ is brought to 8-bit RGBA the way this crate does it: 16-bit samples keep their h
 `tRNS` color becomes transparent. Files named in the expected-differences list below are reported
 apart, each with its reason.
 
-Usage: run_image_tests.py DIR_OR_FILE... [--binary PATH] [-v]
+`--webp` also makes WebP files with Pillow (lossy at several qualities, sizes, filter strengths and
+alpha, lossless at every effort, and animated) and compares those.
+
+Usage: run_image_tests.py [--webp] DIR_OR_FILE... [--binary PATH] [-v]
 """
-import io, os, subprocess, sys
+import io, os, subprocess, sys, tempfile
 
 # The reference is libjpeg-turbo's C code. Its SIMD IDCT computes in 16 bits and saturates where
 # the C code does not, which shows only on corrupt data whose coefficients run past that range
@@ -48,7 +51,7 @@ def reference(path):
     except OSError as e:
         # A JPEG whose data stops early: this crate shows what was decoded, the way libjpeg
         # does when it is let go on (it decodes the rest from zero bits). Compare with that.
-        if "truncated" not in str(e) or not path.lower().endswith((".jpg", ".jpeg")):
+        if "truncated" not in str(e) or not path.lower().endswith((".jpg", ".jpeg", ".webp")):
             return None
         ImageFile.LOAD_TRUNCATED_IMAGES = True
         try:
@@ -109,13 +112,63 @@ def files(args):
     for a in args:
         if os.path.isdir(a):
             for name in sorted(os.listdir(a)):
-                if name.lower().endswith((".png", ".gif", ".jpg", ".jpeg")):
+                if name.lower().endswith((".png", ".gif", ".jpg", ".jpeg", ".webp")):
                     yield os.path.join(a, name)
         else:
             yield a
 
 
+def make_webp(folder):
+    """WebP files of every kind the format has that Pillow can write."""
+    rng = np.random.default_rng(7)
+
+    def picture(w, h, kind):
+        y, x = np.mgrid[0:h, 0:w]
+        if kind == "noise":
+            a = rng.integers(0, 256, (h, w, 4), np.uint8)
+        elif kind == "flat":
+            a = np.zeros((h, w, 4), np.uint8) + np.array(rng.integers(0, 256, 4), np.uint8)
+        elif kind == "few":
+            colors = rng.integers(0, 256, (int(rng.integers(2, 17)), 4), np.uint8)
+            a = colors[(x // 3 + y // 5) % len(colors)]
+        else:
+            a = np.stack([x * 255 // max(1, w - 1), y * 255 // max(1, h - 1), (x + y) * 4 % 256,
+                          (x * 7 + y * 3) % 256], -1).astype(np.uint8)
+            a = a.copy()
+            cv = (x - w / 2) ** 2 + (y - h / 2) ** 2 < (min(w, h) / 3) ** 2
+            a[cv] = [200, 30, 60, 255]
+        return Image.fromarray(a, "RGBA")
+
+    sizes = [(1, 1), (2, 3), (5, 5), (16, 16), (17, 15), (33, 64), (100, 75), (257, 130)]
+    n = 0
+    for w, h in sizes:
+        for kind in ("noise", "flat", "few", "smooth"):
+            im = picture(w, h, kind)
+            for name, how in (
+                    ("q5", dict(quality=5)), ("q50", dict(quality=50, method=6)), ("q95", dict(quality=95, method=0)),
+                    ("a", dict(quality=60, alpha_quality=30)),
+                    ("l0", dict(lossless=True, quality=0, method=0)), ("l6", dict(lossless=True, quality=100, method=6, exact=True))):
+                for mode in ("RGB", "RGBA"):
+                    im.convert(mode).save(os.path.join(folder, f"{w}x{h}-{kind}-{name}-{mode}.webp"), **how)
+                    n += 1
+    frames = [picture(40, 30, k) for k in ("smooth", "few", "flat")]
+    frames[0].save(os.path.join(folder, "animated.webp"), save_all=True, append_images=frames[1:], duration=50)
+    frames[0].save(os.path.join(folder, "animated-lossless.webp"), save_all=True, append_images=frames[1:], lossless=True)
+    data = open(os.path.join(folder, "100x75-smooth-q50-RGB.webp"), "rb").read()
+    open(os.path.join(folder, "nothing.webp"), "wb").write(data[:12])
+
+
 def main():
+    if "--webp" in sys.argv:
+        with tempfile.TemporaryDirectory() as folder:
+            make_webp(folder)
+            sys.argv[sys.argv.index("--webp")] = folder
+            compare()
+    else:
+        compare()
+
+
+def compare():
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
     binary = os.path.join(ROOT, "bazel-bin", "imgdump", "imgdump")
     if "--binary" in sys.argv:

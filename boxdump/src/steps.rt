@@ -1,0 +1,146 @@
+//! `moves W H`: a page whose classes change as time passes, for the tests of CSS transitions. The
+//! `steps` section's lines are in the order of time: `T ID CLASS …` gives the element with that id
+//! those classes at T milliseconds (none for none), and `T` alone asks for the page then: a line
+//! `at T N`, N the milliseconds until it is to be laid out again (-1 for never); each element's
+//! box as `boxes` prints them; and for each with an id, `=ID` and its opacity (of 255),
+//! whether it is visible, whether it has a box, its color and background (ARGB, decimal), its
+//! font size and top left radius (1/64 pixels) and its z-index (`-` for auto).
+
+use boxes::{Doc, Picture, layout};
+use boxes::styled::{Setting, settle};
+use css::cascade::Display;
+use font::Font;
+use html::{Attribute, Dom};
+use visual::Len;
+use visual::transition::{Clock, Past};
+
+/// What the page is laid out with, at every time.
+#[derive(Clone, Copy, Drop)]
+pub struct Page<'a> {
+    pub root: usize,
+    pub sheets: &'a [Vec<u8>],
+    pub fonts: &'a [Font],
+    pub faces: &'a [boxes::WebFace],
+    pub pictures: &'a [Picture],
+    pub width: i64,
+    pub height: i64,
+}
+
+#[total]
+fn with_id(dom: &Dom, id: &[u8]) -> Option<usize> {
+    for n in 0..dom.len() {
+        if dom.attribute(n, b"id").is_some_and(|v| v == id) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Lays `dom` out at `now`; prints it if asked.
+#[total]
+fn at(dom: &Dom, p: &Page, past: Option<Past>, now: i64, printed: bool, out: &mut Vec<u8>) -> Option<Past> {
+    let mut drawn = dom.copy();
+    let time = f64::rounded_from(now);
+    let styled = settle(&mut drawn, p.root, &Setting {
+        sheets: p.sheets,
+        fonts: p.fonts,
+        faces: p.faces,
+        pictures: p.pictures,
+        controls: &[],
+        focus: usize::MAX,
+        width: p.width,
+        height: p.height,
+        clock: Some(Clock { past: past.as_ref(), now: time, count: 0 }),
+    });
+    if !printed {
+        return styled.past;
+    }
+    let d = Doc {
+        dom: &drawn,
+        styles: styled.styles.as_slice(),
+        visuals: styled.visuals.as_slice(),
+        grids: &styled.grids,
+        fonts: p.fonts,
+        faces: p.faces,
+        pictures: p.pictures,
+        controls: &[],
+        focus: usize::MAX,
+        width: p.width,
+        height: p.height,
+    };
+    let l = layout(&d, p.root);
+    out.extend_from_slice(b"at ");
+    crate::decimal(out, now);
+    out.push(b' ');
+    crate::decimal(out, match styled.past.as_ref().and_then(|x| x.next) {
+        Some(t) => css::math::nearest(css::math::plus(t, css::math::times(time, -1.0))),
+        None => -1,
+    });
+    out.push(b'\n');
+    out.extend_from_slice(crate::dump(&drawn, &l, styled.styles.as_slice()).as_slice());
+    for n in 0..dom.len() {
+        let (Some(id), Some(v), Some(st)) = (dom.attribute(n, b"id"), styled.visuals.get(n), styled.styles.get(n)) else {
+            continue
+        };
+        out.push(b'=');
+        out.extend_from_slice(id);
+        let radius = match v.decor.radii[0] {
+            Len::Px(x) => x,
+            _ => -1,
+        };
+        for x in [if v.flow.faded { 0 } else { v.flow.alpha as i64 }, v.flow.visible as i64, (st.display != Display::None) as i64, v.color as i64, v.background as i64, v.font_size, radius] {
+            out.push(b' ');
+            crate::decimal(out, x);
+        }
+        out.push(b' ');
+        if v.flow.z_auto {
+            out.push(b'-');
+        } else {
+            crate::decimal(out, v.flow.z);
+        }
+        out.push(b'\n');
+    }
+    styled.past
+}
+
+#[total]
+pub fn run(dom: &mut Dom, p: &Page, steps: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut past = at(dom, p, None, 0, false, &mut out);
+    // Changes at one time are seen together, as a page's scripts' are.
+    let mut last: i64 = 0;
+    let mut changed = false;
+    for line in steps.split(|&b| b == b'\n') {
+        let (words, numbers) = crate::words(line);
+        let Some(&now) = numbers.first() else {
+            continue
+        };
+        if changed && now != last {
+            past = at(dom, p, past, last, false, &mut out);
+            changed = false;
+        }
+        // As a window does, it is laid out when its transitions say, before what comes next.
+        let due = past.as_ref().and_then(|x| x.next).is_some_and(|t| css::math::nearest(t) <= now);
+        if due && now != last {
+            past = at(dom, p, past, now, false, &mut out);
+        }
+        last = now;
+        let Some(id) = words.get(1) else {
+            past = at(dom, p, past, now, true, &mut out);
+            changed = false;
+            continue
+        };
+        let Some(n) = with_id(dom, id.as_slice()) else {
+            continue
+        };
+        let mut class: Vec<u8> = Vec::new();
+        for w in words.get(2..).unwrap_or(&[]) {
+            class.extend_from_slice(w.as_slice());
+            class.push(b' ');
+        }
+        dom.remove_attribute(n, b"class");
+        dom.add_missing_attributes(n, &[Attribute { name: b"class".to_vec(), value: class }]);
+        changed = true;
+    }
+    out
+}

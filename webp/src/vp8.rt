@@ -1,0 +1,585 @@
+//! The lossy format: a key frame of VP8 (RFC 6386). The first part of its data says how each
+//! macroblock (16 by 16 pixels) is predicted from those above it and to its left, and the others
+//! hold what is added to that, as coefficients of the transforms in `blocks`. The whole frame is
+//! put together first, then its blocks' edges are smoothed (`filter`).
+
+use crate::blocks::{residue, spread};
+use crate::predict::{small, whole};
+use crate::tables::{CHANCES, MODES, UPDATES, ac_step, dc_step, entry};
+
+/// The arithmetic decoder (RFC 6386 §7): `value` holds the 8 bits being compared and `have` more.
+#[derive(Drop)]
+pub struct Coder {
+    pos: usize,
+    end: usize,
+    value: u32,
+    range: u32,
+    have: u32,
+}
+
+/// One for bytes `pos` to `end`.
+fn coder(d: &[u8], pos: usize, end: usize) -> Coder {
+    let mut c = Coder { pos, end: end.min(d.len()), value: 0, range: 255, have: 0 };
+    let b = c.byte(d);
+    c.value = b;
+    c
+}
+
+impl Coder {
+    fn byte(&mut self, d: &[u8]) -> u32 {
+        if self.pos < self.end && self.pos < d.len() {
+            let b = d[self.pos];
+            self.pos += 1;
+            b as u32
+        } else {
+            0
+        }
+    }
+
+    /// A bit that is 0 with chance `chance` in 256.
+    pub fn bit(&mut self, d: &[u8], chance: u32) -> bool {
+        if self.have < 8 {
+            for _ in 0..2 {
+                let b = self.byte(d);
+                self.value = self.value.wrapping_shl(8) | b;
+                self.have = self.have.wrapping_add(8);
+            }
+        }
+        let split = self.range.wrapping_sub(1).wrapping_mul(chance).wrapping_shr(8).wrapping_add(1);
+        let at = split.wrapping_shl(self.have);
+        let one = self.value >= at;
+        if one {
+            self.value = self.value.wrapping_sub(at);
+            self.range = self.range.wrapping_sub(split);
+        } else {
+            self.range = split;
+        }
+        let up = (self.range & 255).leading_zeros().saturating_sub(24);
+        self.range = self.range.wrapping_shl(up);
+        self.have = self.have.wrapping_sub(up);
+        one
+    }
+
+    fn flag(&mut self, d: &[u8]) -> bool {
+        self.bit(d, 128)
+    }
+
+    /// A number of `n` bits, the highest first.
+    fn number(&mut self, d: &[u8], n: u32) -> i32 {
+        let mut v: i32 = 0;
+        for _ in 0..n {
+            v = v.wrapping_mul(2) | self.flag(d) as i32;
+        }
+        v
+    }
+
+    /// A number of `n` bits, then its sign.
+    fn signed(&mut self, d: &[u8], n: u32) -> i32 {
+        let v = self.number(d, n);
+        if self.flag(d) { 0i32.wrapping_sub(v) } else { v }
+    }
+
+    /// A signed number, if a flag says there is one.
+    fn maybe(&mut self, d: &[u8], n: u32) -> Option<i32> {
+        if self.flag(d) { Some(self.signed(d, n)) } else { None }
+    }
+}
+
+/// One color plane, `wide` bytes to a row: the frame's pixels after a row and a column of what
+/// prediction takes for those outside it (127 above, 129 to the left).
+#[derive(Drop)]
+pub struct Plane {
+    pub wide: usize,
+    pub px: Vec<u8>,
+}
+
+pub fn get(v: &[i32], i: usize) -> i32 {
+    if i < v.len() { v[i] } else { 0 }
+}
+
+pub fn put(v: &mut [i32], i: usize, x: i32) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+pub fn cut(v: i32) -> u8 {
+    v.max(0).min(255) as u8
+}
+
+impl Plane {
+    pub fn at(&self, x: usize, y: usize) -> i32 {
+        let i = y.saturating_mul(self.wide).saturating_add(x);
+        if i < self.px.len() { self.px[i] as i32 } else { 0 }
+    }
+
+    pub fn put(&mut self, x: usize, y: usize, v: i32) {
+        let i = y.saturating_mul(self.wide).saturating_add(x);
+        if i < self.px.len() {
+            self.px[i] = cut(v);
+        }
+    }
+}
+
+/// How a segment's (or every) macroblock is scaled: the steps of the luma, second-order and
+/// chroma coefficients, the first of each and the rest (RFC 6386 §9.6, §14.1).
+#[derive(Clone, Copy, Drop)]
+struct Steps {
+    y: (i32, i32),
+    second: (i32, i32),
+    uv: (i32, i32),
+}
+
+/// What the frame's header says (RFC 6386 §9.2 to §9.11).
+#[derive(Drop)]
+struct Header {
+    segmented: bool,
+    mapped: bool,
+    absolute: bool,
+    quantizers: Vec<i32>,
+    levels: Vec<i32>,
+    tree: Vec<i32>,
+    simple: bool,
+    level: i32,
+    sharpness: i32,
+    adjusted: bool,
+    /// What an intra-coded macroblock's level changes by, and one of 4 by 4 predictions'.
+    intra: i32,
+    split: i32,
+    parts: u32,
+    steps: Vec<Steps>,
+    skip: Option<i32>,
+    chances: Vec<u8>,
+}
+
+fn header(r: &mut Coder, d: &[u8]) -> Header {
+    let mut h = Header {
+        segmented: false, mapped: false, absolute: false, quantizers: Vec::zeroed(4), levels: Vec::zeroed(4), tree: Vec::new(),
+        simple: false, level: 0, sharpness: 0, adjusted: false, intra: 0, split: 0, parts: 0, steps: Vec::new(), skip: None,
+        chances: CHANCES.to_vec(),
+    };
+    // The color space, and whether pixels need cutting to range (they are cut always).
+    r.flag(d);
+    r.flag(d);
+    h.segmented = r.flag(d);
+    for _ in 0..3 {
+        h.tree.push(255);
+    }
+    if h.segmented {
+        h.mapped = r.flag(d);
+        if r.flag(d) {
+            h.absolute = r.flag(d);
+            for k in 0..4usize {
+                let v = r.maybe(d, 7).unwrap_or(0);
+                put(h.quantizers.as_mut_slice(), k, v);
+            }
+            for k in 0..4usize {
+                let v = r.maybe(d, 6).unwrap_or(0);
+                put(h.levels.as_mut_slice(), k, v);
+            }
+        }
+        if h.mapped {
+            for k in 0..3usize {
+                let v = if r.flag(d) { r.number(d, 8) } else { 255 };
+                put(h.tree.as_mut_slice(), k, v);
+            }
+        }
+    }
+    h.simple = r.flag(d);
+    h.level = r.number(d, 6);
+    h.sharpness = r.number(d, 3);
+    h.adjusted = r.flag(d);
+    if h.adjusted && r.flag(d) {
+        for k in 0..8usize {
+            if let Some(v) = r.maybe(d, 6) {
+                if k == 0 {
+                    h.intra = v;
+                } else if k == 4 {
+                    h.split = v;
+                }
+            }
+        }
+    }
+    h.parts = r.number(d, 2).max(0).min(3) as u32;
+    let base = r.number(d, 7);
+    let y1 = r.maybe(d, 4).unwrap_or(0);
+    let s1 = r.maybe(d, 4).unwrap_or(0);
+    let s2 = r.maybe(d, 4).unwrap_or(0);
+    let c1 = r.maybe(d, 4).unwrap_or(0);
+    let c2 = r.maybe(d, 4).unwrap_or(0);
+    for k in 0..4usize {
+        let own = get(h.quantizers.as_slice(), k);
+        let q = if !h.segmented { base } else if h.absolute { own } else { base.wrapping_add(own) };
+        h.steps.push(Steps {
+            y: (dc_step(q.wrapping_add(y1)), ac_step(q)),
+            second: (dc_step(q.wrapping_add(s1)).wrapping_mul(2), (ac_step(q.wrapping_add(s2)).wrapping_mul(155) / 100).max(8)),
+            uv: (dc_step(q.wrapping_add(c1)).min(132), ac_step(q.wrapping_add(c2))),
+        });
+    }
+    // (Whether the chances are kept for later frames: there are none.)
+    r.flag(d);
+    for i in 0..h.chances.len() {
+        if r.bit(d, entry(UPDATES, i)) {
+            let v = r.number(d, 8);
+            if i < h.chances.len() {
+                h.chances[i] = cut(v);
+            }
+        }
+    }
+    if r.flag(d) {
+        h.skip = Some(r.number(d, 8));
+    }
+    h
+}
+
+/// The modes of 4 by 4 blocks, numbered so that `MODES` lists them in order: by the mean, by how
+/// the edges change, from above, from the left, and along six slopes.
+pub const MEAN: usize = 0;
+pub const CHANGE: usize = 1;
+pub const ABOVE: usize = 2;
+pub const LEFT: usize = 3;
+
+/// The mode of a whole block of luma or chroma: one of the first four (RFC 6386 §11.2, §11.4).
+fn block_mode(r: &mut Coder, d: &[u8]) -> usize {
+    if !r.bit(d, 142) {
+        MEAN
+    } else if !r.bit(d, 114) {
+        ABOVE
+    } else if r.bit(d, 183) {
+        CHANGE
+    } else {
+        LEFT
+    }
+}
+
+/// A 4 by 4 block's mode, by its neighbors' (RFC 6386 §11.2).
+fn small_mode(r: &mut Coder, d: &[u8], above: usize, left: usize) -> usize {
+    let row = above.saturating_mul(90).saturating_add(left.saturating_mul(9));
+    // The tree's branches: where to go at 0 and 1; 16 and more are modes.
+    const TREE: &[u8] = b"\x10\x01\x11\x02\x12\x03\x04\x06\x13\x05\x14\x15\x16\x07\x17\x08\x18\x19";
+    let mut i: usize = 0;
+    for _ in 0..9 {
+        let one = r.bit(d, entry(MODES, row.saturating_add(i)));
+        i = entry(TREE, i.saturating_mul(2).saturating_add(one as usize)) as usize;
+        if i >= 16 {
+            return i - 16;
+        }
+    }
+    MEAN
+}
+
+/// What is known of a macroblock once it is read.
+#[derive(Clone, Copy, Drop)]
+pub struct Macro {
+    /// The strength its edges are smoothed with, and whether those inside it are.
+    pub level: i32,
+    pub inside: bool,
+}
+
+/// A frame, in whole macroblocks.
+#[derive(Drop)]
+pub struct Frame {
+    pub across: usize,
+    pub down: usize,
+    pub y: Plane,
+    pub u: Plane,
+    pub v: Plane,
+    pub macros: Vec<Macro>,
+    pub simple: bool,
+    pub sharpness: i32,
+    /// Whether its edges are smoothed at all.
+    pub smoothed: bool,
+}
+
+/// The band of coefficient `n`'s chances, and its place in the block (RFC 6386 §13).
+const BANDS: &[u8] = b"\x00\x01\x02\x03\x06\x04\x05\x06\x06\x06\x06\x06\x06\x06\x06\x07\x00";
+const PLACES: &[u8] = b"\x00\x01\x04\x08\x05\x02\x03\x06\x09\x0c\x0d\x0a\x07\x0b\x0e\x0f";
+
+/// The extra bits' chances of the four largest kinds of value, each up to a 0.
+const EXTRA: &[u8] = b"\xad\x94\x8c\x00\x00\x00\x00\x00\x00\x00\x00\x00\xb0\x9b\x8c\x87\x00\x00\x00\x00\x00\x00\x00\x00\
+    \xb4\x9d\x8d\x86\x82\x00\x00\x00\x00\x00\x00\x00\xfe\xfe\xf3\xe6\xc4\xb1\x99\x8c\x85\x82\x81\x00";
+
+/// A coefficient of 2 or more, whose chances start at `p`.
+fn large(r: &mut Coder, d: &[u8], c: &[u8], p: usize) -> i32 {
+    if !r.bit(d, entry(c, p.saturating_add(3))) {
+        if !r.bit(d, entry(c, p.saturating_add(4))) {
+            return 2;
+        }
+        return 3 + r.bit(d, entry(c, p.saturating_add(5))) as i32;
+    }
+    if !r.bit(d, entry(c, p.saturating_add(6))) {
+        if !r.bit(d, entry(c, p.saturating_add(7))) {
+            return 5 + r.bit(d, 159) as i32;
+        }
+        let high = if r.bit(d, 165) { 2 } else { 0 };
+        return 7 + high + r.bit(d, 145) as i32;
+    }
+    let a = r.bit(d, entry(c, p.saturating_add(8))) as usize;
+    let b = r.bit(d, entry(c, p.saturating_add(9 + a))) as usize;
+    let kind = a * 2 + b;
+    let mut v: i32 = 0;
+    for k in 0..12usize {
+        let e = entry(EXTRA, kind * 12 + k);
+        if e == 0 {
+            break;
+        }
+        v = v.wrapping_mul(2) | r.bit(d, e) as i32;
+    }
+    v.wrapping_add(3).wrapping_add(8i32.wrapping_shl(kind as u32))
+}
+
+/// Reads a block's coefficients into `out[at..]`, from number `first` on (RFC 6386 §13.2), with
+/// chances for blocks of kind `kind` and neighbors `near`, scaled by `steps`. Gives how far
+/// they reach.
+fn coefficients(r: &mut Coder, d: &[u8], c: &[u8], kind: usize, near: usize, first: usize, steps: (i32, i32), out: &mut [i32], at: usize) -> usize {
+    let start = |n: usize, near: usize| -> usize {
+        kind.saturating_mul(264).saturating_add((entry(BANDS, n) as usize) * 33).saturating_add(near.saturating_mul(11))
+    };
+    let mut p = start(first, near);
+    // Whether the last was a 0, after which the block can't end.
+    let mut zero = false;
+    for n in first..16 {
+        if !zero && !r.bit(d, entry(c, p)) {
+            return n;
+        }
+        if !r.bit(d, entry(c, p.saturating_add(1))) {
+            zero = true;
+            p = start(n + 1, 0);
+            continue;
+        }
+        zero = false;
+        let v = if r.bit(d, entry(c, p.saturating_add(2))) {
+            let v = large(r, d, c, p);
+            p = start(n + 1, 2);
+            v
+        } else {
+            p = start(n + 1, 1);
+            1
+        };
+        let v = if r.flag(d) { 0i32.wrapping_sub(v) } else { v };
+        let step = if n > 0 { steps.1 } else { steps.0 };
+        put(out, at.saturating_add(entry(PLACES, n) as usize), v.wrapping_mul(step));
+    }
+    16
+}
+
+fn known(v: &[u8], i: usize) -> usize {
+    entry(v, i) as usize
+}
+
+fn note(v: &mut [u8], i: usize, x: usize) {
+    if i < v.len() {
+        v[i] = x.min(255) as u8;
+    }
+}
+
+/// A plane for `w` by `h` pixels.
+fn plane(w: usize, h: usize) -> Plane {
+    let wide = w.saturating_add(1);
+    let mut px: Vec<u8> = Vec::new();
+    px.resize(wide.saturating_mul(h.saturating_add(1)), 0);
+    let mut p = Plane { wide, px };
+    for y in 0..h.saturating_add(1) {
+        p.put(0, y, 129);
+    }
+    for x in 0..wide {
+        p.put(x, 0, 127);
+    }
+    p
+}
+
+/// What the blocks above a row of macroblocks, and to the left of one, said: their modes, whether
+/// they have coefficients (4 of luma, 2 of each chroma), and whether their second-order block has.
+#[derive(Drop)]
+struct Edge {
+    modes: Vec<u8>,
+    some: Vec<u8>,
+    second: Vec<u8>,
+}
+
+fn edge(n: usize) -> Edge {
+    Edge { modes: Vec::zeroed(n.saturating_mul(4)), some: Vec::zeroed(n.saturating_mul(8)), second: Vec::zeroed(n) }
+}
+
+/// The coefficients of a macroblock's 24 blocks, and which have any.
+#[derive(Drop)]
+struct Residue {
+    c: Vec<i32>,
+    any: bool,
+}
+
+/// Reads macroblock `mx` of a row's coefficients.
+fn residues(t: &mut Coder, d: &[u8], h: &Header, q: &Steps, mx: usize, split: bool, up: &mut Edge, left: &mut Edge) -> Residue {
+    let mut r = Residue { c: Vec::zeroed(384), any: false };
+    let c = h.chances.as_slice();
+    let (kind, first) = if split {
+        (3, 0)
+    } else {
+        let mut second: Vec<i32> = Vec::zeroed(16);
+        let near = known(up.second.as_slice(), mx).saturating_add(known(left.second.as_slice(), 0));
+        let n = coefficients(t, d, c, 1, near, 0, q.second, second.as_mut_slice(), 0);
+        note(up.second.as_mut_slice(), mx, (n > 0) as usize);
+        note(left.second.as_mut_slice(), 0, (n > 0) as usize);
+        spread(second.as_slice(), r.c.as_mut_slice());
+        (0, 1)
+    };
+    for k in 0..24usize {
+        // Where the block is among its plane's, and where what its neighbors have is kept.
+        let (x, y, step, kind, first) = if k < 16 {
+            (k % 4, k / 4, q.y, kind, first)
+        } else {
+            let p = 4 + (k - 16) / 4 * 2;
+            (p + k % 2, p + k % 4 / 2, q.uv, 2, 0)
+        };
+        let a = mx.saturating_mul(8).saturating_add(x);
+        let near = known(up.some.as_slice(), a).saturating_add(known(left.some.as_slice(), y));
+        let n = coefficients(t, d, c, kind, near, first, step, r.c.as_mut_slice(), k * 16);
+        note(up.some.as_mut_slice(), a, (n > first) as usize);
+        note(left.some.as_mut_slice(), y, (n > first) as usize);
+        if n > 1 || get(r.c.as_slice(), k * 16) != 0 {
+            r.any = true;
+        }
+    }
+    r
+}
+
+/// A frame decoded, before its edges are smoothed: its width, height and planes.
+pub fn frame(d: &[u8], at: usize, end: usize) -> Option<(usize, usize, Frame)> {
+    let end = end.min(d.len());
+    let b = |i: usize| -> usize {
+        let i = at.saturating_add(i);
+        if i < end && i < d.len() { d[i] as usize } else { 0 }
+    };
+    let tag = b(0) | b(1) << 8 | b(2) << 16;
+    // A key frame, which starts with this code.
+    if tag & 1 != 0 || b(3) != 0x9d || b(4) != 1 || b(5) != 0x2a {
+        return None;
+    }
+    let w = (b(6) | b(7) << 8) & 0x3fff;
+    let h = (b(8) | b(9) << 8) & 0x3fff;
+    if w == 0 || h == 0 || w.saturating_mul(h) > crate::MAX_PIXELS {
+        return None;
+    }
+    let from = at.saturating_add(10);
+    let second = from.saturating_add(tag >> 5);
+    if second > end {
+        return None;
+    }
+    let mut r = coder(d, from, second);
+    let head = header(&mut r, d);
+    let across = (w + 15) / 16;
+    let down = (h + 15) / 16;
+    // The other partitions: their sizes, but the last's, and then themselves.
+    let n = 1usize.wrapping_shl(head.parts);
+    let mut parts: Vec<Coder> = Vec::new();
+    let mut p = second.saturating_add(n.saturating_sub(1).saturating_mul(3));
+    for k in 0..n {
+        let s = (second - at.min(second)).saturating_add(k.saturating_mul(3));
+        let size = b(s) | b(s.saturating_add(1)) << 8 | b(s.saturating_add(2)) << 16;
+        let stop = if k.saturating_add(1) >= n { end } else { p.saturating_add(size).min(end) };
+        parts.push(coder(d, p.min(end), stop));
+        p = stop;
+    }
+    let mut f = Frame {
+        across, down, y: plane(across * 16, down * 16), u: plane(across * 8, down * 8), v: plane(across * 8, down * 8),
+        macros: Vec::new(), simple: head.simple, sharpness: head.sharpness, smoothed: head.level != 0,
+    };
+    let mut up = edge(across);
+    for my in 0..down {
+        let mut left = edge(1);
+        for mx in 0..across {
+            let i = my % parts.len().max(1);
+            if i < parts.len() {
+                macroblock(&mut r, &mut parts[i], d, &head, &mut f, mx, my, &mut up, &mut left);
+            }
+        }
+    }
+    Some((w, h, f))
+}
+
+/// Reads macroblock `(mx, my)` and puts it in the frame.
+fn macroblock(r: &mut Coder, t: &mut Coder, d: &[u8], h: &Header, f: &mut Frame, mx: usize, my: usize, up: &mut Edge, left: &mut Edge) {
+    let mut segment: usize = 0;
+    if h.mapped {
+        let tree = h.tree.as_slice();
+        let far = r.bit(d, get(tree, 0).max(0) as u32);
+        let low = r.bit(d, get(tree, if far { 2 } else { 1 }).max(0) as u32);
+        segment = far as usize * 2 + low as usize;
+    }
+    let empty = match h.skip {
+        Some(p) => r.bit(d, p.max(0) as u32),
+        None => false,
+    };
+    let split = !r.bit(d, 145);
+    let mut modes: Vec<usize> = Vec::new();
+    if split {
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let a = mx.saturating_mul(4).saturating_add(x);
+                let m = small_mode(r, d, known(up.modes.as_slice(), a), known(left.modes.as_slice(), y));
+                note(up.modes.as_mut_slice(), a, m);
+                note(left.modes.as_mut_slice(), y, m);
+                modes.push(m);
+            }
+        }
+    } else {
+        let m = if r.bit(d, 156) {
+            if r.bit(d, 128) { CHANGE } else { LEFT }
+        } else if r.bit(d, 163) {
+            ABOVE
+        } else {
+            MEAN
+        };
+        for k in 0..4usize {
+            note(up.modes.as_mut_slice(), mx.saturating_mul(4).saturating_add(k), m);
+            note(left.modes.as_mut_slice(), k, m);
+        }
+        modes.push(m);
+    }
+    let chroma = block_mode(r, d);
+    let steps = if segment < h.steps.len() { h.steps[segment] } else { Steps { y: (0, 0), second: (0, 0), uv: (0, 0) } };
+    let res = if empty {
+        for k in 0..8usize {
+            note(up.some.as_mut_slice(), mx.saturating_mul(8).saturating_add(k), 0);
+            note(left.some.as_mut_slice(), k, 0);
+        }
+        if !split {
+            note(up.second.as_mut_slice(), mx, 0);
+            note(left.second.as_mut_slice(), 0, 0);
+        }
+        Residue { c: Vec::zeroed(384), any: false }
+    } else {
+        residues(t, d, h, &steps, mx, split, up, left)
+    };
+    let (x0, y0) = (mx.saturating_mul(16), my.saturating_mul(16));
+    if !split {
+        whole(&mut f.y, x0, y0, 16, if modes.len() > 0 { modes[0] } else { MEAN });
+    }
+    for k in 0..16usize {
+        let (x, y) = (x0.saturating_add(k % 4 * 4), y0.saturating_add(k / 4 * 4));
+        if split && k < modes.len() {
+            small(&mut f.y, x, y, y0, modes[k]);
+        }
+        residue(&mut f.y, x, y, res.c.as_slice(), k * 16);
+    }
+    let (x0, y0) = (mx.saturating_mul(8), my.saturating_mul(8));
+    whole(&mut f.u, x0, y0, 8, chroma);
+    whole(&mut f.v, x0, y0, 8, chroma);
+    for k in 0..4usize {
+        let (x, y) = (x0.saturating_add(k % 2 * 4), y0.saturating_add(k / 2 * 4));
+        residue(&mut f.u, x, y, res.c.as_slice(), 256 + k * 16);
+        residue(&mut f.v, x, y, res.c.as_slice(), 320 + k * 16);
+    }
+    let mut level = h.level;
+    if h.segmented {
+        let own = get(h.levels.as_slice(), segment);
+        level = if h.absolute { own } else { level.wrapping_add(own) };
+    }
+    if h.adjusted {
+        level = level.wrapping_add(h.intra);
+        if split {
+            level = level.wrapping_add(h.split);
+        }
+    }
+    f.macros.push(Macro { level: level.max(0).min(63), inside: split || res.any });
+}

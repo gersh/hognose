@@ -255,6 +255,7 @@ pub fn put_float(d: &Doc, boxes: &mut Vec<Box>, f: usize, ex: &mut Vec<Excl>, l:
     }
     let (w, h) = crate::float::size(b);
     let left = b.float != visual::Float::Right;
+    let y = y.max(crate::float::lowest_top(ex.as_slice()));
     let y = crate::float::cleared(ex.as_slice(), visual_of(d, b.node).flow.clear, y);
     let (x0, y0) = crate::float::place(ex.as_slice(), left, w, h, l, r, y);
     if f < boxes.len() {
@@ -384,6 +385,8 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
     }
     // The top of the last float placed: a float goes no higher.
     let mut floor = i64::MIN;
+    // Where the line was before it moved down below floats, with the room it had there.
+    let mut lead: Option<(i64, i64, i64)> = None;
     let mut out: Vec<Line> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     let mut raised: Vec<i64> = Vec::new();
@@ -458,9 +461,13 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
                 continue;
             }
         }
-        // A line that doesn't fit beside floats goes below them.
-        if (fa > left || fb < right) && measure(d, frags.as_slice(), ls, le) > width {
+        // A line that doesn't fit beside floats goes below them, but in a block of no width, where
+        // it wouldn't fit there either (as in Chromium).
+        if avail > 0 && (fa > left || fb < right) && measure(d, frags.as_slice(), ls, le) > width {
             if let Some(nb) = crate::float::next_bottom(ex.as_slice(), y) {
+                if lead.is_none() {
+                    lead = Some((y, fa, fb));
+                }
                 y = nb;
                 continue;
             }
@@ -598,14 +605,17 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
         let mut baseline = clamp(y.saturating_add(up));
         let mut height = clamp(up.saturating_add(down));
         // A line with only a broken image's icon on it, the text not fitting beside: Chromium
-        // floats the icon, so the text starts below it, not a line below.
+        // floats the icon, so the text starts below it, not a line below (beside it in a block
+        // with no width).
         if le == ls + 1 && ls < frags.len() && frags[ls].kind == FragKind::Word && frags[ls].text.len() == 0
             && crate::broken::icon(d, frags[ls].node)
         {
-            height = crate::broken::ICON_SIDE;
+            height = if avail > 0 { crate::broken::ICON_SIDE } else { 0 };
             baseline = clamp(y.saturating_add(crate::broken::ICON_SIDE));
         }
         crate::bidi::reorder(d, frags.as_mut_slice(), ls, le, levels.as_slice(), st.rtl);
+        // Whether a float is before piece j on the line.
+        let mut floated = false;
         let mut j = ls;
         while j < le {
             frags[j].x = clamp(frags[j].x.saturating_add(ra).saturating_add(offset));
@@ -620,11 +630,19 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
             }
             if frags[j].kind == FragKind::Float && frags[j].node < boxes.len() && boxes[frags[j].node].out {
                 // An absolutely positioned box's static place: where it is on the line, or for
-                // one that was a block, at the start of the next.
-                let fx = frags[j].x;
+                // one that was a block, at the start of the next. With nothing before it on the
+                // line, it is where the line was before floats moved it down.
+                let after = preceded(frags.as_slice(), ls, j);
                 let c = frags[j].node;
+                let wrapped = get(boxes.as_slice(), owner).is_some_and(|b| b.kind == Kind::Anonymous);
+                let (ly, la, lb) = match lead {
+                    Some(l) if !after && !(wrapped && floated) => l,
+                    _ => (y, fa, fb),
+                };
+                let aside = if wrapped { 0 } else if st.rtl { sub(lb, fb) } else { sub(la, fa) };
+                let fx = add(frags[j].x, aside);
                 let inline = inline_level(d, &boxes[c]);
-                let by = if inline { y } else { add(y, height) };
+                let by = if inline || !after { ly } else { add(y, height) };
                 let bx = if inline && has {
                     static_edge(&boxes[c], st.rtl, fx)
                 } else {
@@ -634,6 +652,7 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
                 b.x = bx;
                 b.y = clamp(by.saturating_add(b.margin[0]));
             }
+            floated = floated || (frags[j].kind == FragKind::Float && get(boxes.as_slice(), frags[j].node).is_some_and(|b| !b.out));
             j += 1;
         }
         let mut j = ls;
@@ -646,6 +665,7 @@ pub fn lines(d: &Doc, boxes: &mut Vec<Box>, ifcs: &mut Vec<Ifc>, owner: usize, o
             j += 1;
         }
         out.push(Line { start: ls, end: le, top: y, height, baseline });
+        lead = None;
         y = clamp(y.saturating_add(height));
         for &f in deferred.as_slice() {
             if f < frags.len() && f < placed.len() {
@@ -714,6 +734,25 @@ fn insert(frags: &mut Vec<Frag>, placed: &mut Vec<bool>, levels: &mut Vec<u8>, a
     }
     placed.insert(at.min(placed.len()), false);
     frags.insert(at, f);
+}
+
+/// Whether something is before piece `j` on the line from `ls`: not an element open around it
+/// with no edge there, or one closed that has only boxes out of the flow in it, as in Chromium.
+fn preceded(frags: &[Frag], ls: usize, j: usize) -> bool {
+    let mut last = FragKind::Float;
+    for f in frags.iter().take(j).skip(ls) {
+        let counts = match f.kind {
+            FragKind::Float => false,
+            FragKind::Open => f.width != 0,
+            FragKind::Close => f.width != 0 || last == FragKind::Open || last == FragKind::Space,
+            _ => f.shown,
+        };
+        if counts {
+            return true;
+        }
+        last = f.kind;
+    }
+    false
 }
 
 /// Whether box `b` would be on a line if it weren't out of the flow.

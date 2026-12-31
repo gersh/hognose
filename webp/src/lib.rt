@@ -1,0 +1,211 @@
+//! WebP pictures (RFC 9649): the container, the lossless format (`lossless`) and the lossy one
+//! (`vp8`, RFC 6386) with its alpha. Of an animation, the first picture, on its canvas.
+//! Everything is total: no input makes it panic or run forever.
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod blocks;
+pub mod color;
+pub mod filter;
+pub mod lossless;
+pub mod predict;
+pub mod tables;
+pub mod vp8;
+
+/// The most pixels a picture has.
+pub const MAX_PIXELS: usize = 16_777_216;
+
+/// A picture: its width and height, and each pixel's red, green, blue and alpha.
+#[derive(Drop)]
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// `n` bytes at `i`, the lowest first.
+fn number(d: &[u8], i: usize, n: usize) -> usize {
+    let mut v: usize = 0;
+    for k in 0..n.min(4) {
+        let at = i.saturating_add(k);
+        if at < d.len() {
+            v |= (d[at] as usize) << (8 * k);
+        }
+    }
+    v
+}
+
+fn named(d: &[u8], i: usize, name: &[u8]) -> bool {
+    for k in 0..name.len() {
+        let at = i.saturating_add(k);
+        if at >= d.len() || d[at] != name[k] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `d` starts as a WebP file does.
+pub fn is(d: &[u8]) -> bool {
+    named(d, 0, b"RIFF") && named(d, 8, b"WEBP")
+}
+
+/// The chunks between `at` and `end`: where each starts, and where its data ends.
+fn chunks(d: &[u8], at: usize, end: usize) -> Vec<(usize, usize)> {
+    let end = end.min(d.len());
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i = at;
+    for _ in 0..end {
+        if i.saturating_add(8) > end {
+            break;
+        }
+        let size = number(d, i.saturating_add(4), 4);
+        let stop = i.saturating_add(8).saturating_add(size);
+        out.push((i, stop.min(end)));
+        i = stop.saturating_add(size % 2);
+    }
+    out
+}
+
+pub fn decode(d: &[u8]) -> Option<Picture> {
+    if !is(d) {
+        return None;
+    }
+    let all = chunks(d, 12, d.len());
+    let first = all.first()?.0;
+    if named(d, first, b"VP8X") {
+        // Extended: a canvas, which an animation's pictures are parts of.
+        let w = number(d, first.saturating_add(12), 3).saturating_add(1);
+        let h = number(d, first.saturating_add(15), 3).saturating_add(1);
+        for &(at, end) in all.as_slice() {
+            if named(d, at, b"ANMF") {
+                let k = at.saturating_add(8);
+                let (x, y) = (number(d, k, 3).saturating_mul(2), number(d, k.saturating_add(3), 3).saturating_mul(2));
+                let p = still(d, chunks(d, k.saturating_add(16), end).as_slice())?;
+                return on(p, x, y, w, h);
+            }
+        }
+    }
+    still(d, all.as_slice())
+}
+
+/// The picture among `parts`: lossless, or lossy with what alpha comes before it.
+fn still(d: &[u8], parts: &[(usize, usize)]) -> Option<Picture> {
+    let mut alpha: Option<(usize, usize)> = None;
+    for &(at, end) in parts {
+        let from = at.saturating_add(8);
+        if named(d, at, b"ALPH") {
+            alpha = Some((from, end));
+        } else if named(d, at, b"VP8L") {
+            return lossless_picture(d, from, end);
+        } else if named(d, at, b"VP8 ") {
+            let (width, height, mut f) = vp8::frame(d, from, end)?;
+            filter::smooth(&mut f);
+            let a = match alpha {
+                Some((from, end)) => transparency(d, from, end, width, height),
+                None => None,
+            };
+            let a = a.as_ref().map(|a| a.as_slice());
+            let rgba = color::rgba(&f.y, &f.u, &f.v, width, height, a);
+            return Some(Picture { width, height, rgba });
+        }
+    }
+    None
+}
+
+/// The lossless picture whose data starts at `from`: a byte, 14 bits for the width less one and
+/// as many for the height, whether it has alpha, and 3 bits of version.
+fn lossless_picture(d: &[u8], from: usize, end: usize) -> Option<Picture> {
+    let bits = number(d, from.saturating_add(1), 4);
+    if from >= end || number(d, from, 1) != 0x2f || bits >> 29 != 0 {
+        return None;
+    }
+    let width = (bits & 0x3fff) + 1;
+    let height = (bits >> 14 & 0x3fff) + 1;
+    if width.saturating_mul(height) > MAX_PIXELS {
+        return None;
+    }
+    let clear = bits >> 28 & 1 == 1;
+    let px = lossless::image(d, from.saturating_add(5), width, height)?;
+    let mut rgba: Vec<u8> = Vec::new();
+    for k in 0..width.saturating_mul(height) {
+        let c = if k < px.len() { px[k] } else { 0 };
+        rgba.push((c >> 16 & 255) as u8);
+        rgba.push((c >> 8 & 255) as u8);
+        rgba.push((c & 255) as u8);
+        rgba.push(if clear { (c >> 24 & 255) as u8 } else { 255 });
+    }
+    Some(Picture { width, height, rgba })
+}
+
+/// A lossy picture's alpha (RFC 9649 §2.7.1.2): kept as it is or losslessly, in the green of a
+/// picture, each value less one predicted from those before it.
+fn transparency(d: &[u8], from: usize, end: usize, w: usize, h: usize) -> Option<Vec<u8>> {
+    if from >= end {
+        return None;
+    }
+    let head = number(d, from, 1);
+    let n = w.saturating_mul(h).min(MAX_PIXELS);
+    let mut a: Vec<u8> = Vec::new();
+    if head & 3 == 0 {
+        for k in 0..n {
+            let i = from.saturating_add(1).saturating_add(k);
+            a.push(if i < end { number(d, i, 1).min(255) as u8 } else { 0 });
+        }
+    } else if head & 3 == 1 {
+        let px = lossless::image(d, from.saturating_add(1), w, h)?;
+        for k in 0..n {
+            a.push(if k < px.len() { (px[k] >> 8 & 255) as u8 } else { 0 });
+        }
+    } else {
+        return None;
+    }
+    let way = head >> 2 & 3;
+    if way == 0 {
+        return Some(a);
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let i = y.saturating_mul(w).saturating_add(x);
+            let was = |back: usize| -> i32 {
+                let k = i.saturating_sub(back);
+                if back <= i && k < a.len() { a[k] as i32 } else { 0 }
+            };
+            let guess = if x == 0 && y == 0 {
+                0
+            } else if y == 0 || (way == 1 && x > 0) {
+                was(1)
+            } else if x == 0 || way == 2 {
+                was(w)
+            } else {
+                was(1).wrapping_add(was(w)).wrapping_sub(was(w.saturating_add(1))).max(0).min(255)
+            };
+            if i < a.len() {
+                a[i] = a[i].wrapping_add(guess.max(0).min(255) as u8);
+            }
+        }
+    }
+    Some(a)
+}
+
+/// Picture `p` at `(x, y)` on a clear canvas `w` by `h`.
+fn on(p: Picture, x: usize, y: usize, w: usize, h: usize) -> Option<Picture> {
+    if x == 0 && y == 0 && p.width == w && p.height == h {
+        return Some(p);
+    }
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return None;
+    }
+    let mut rgba: Vec<u8> = Vec::new();
+    for j in 0..h {
+        for i in 0..w {
+            let inside = i >= x && j >= y && i.saturating_sub(x) < p.width && j.saturating_sub(y) < p.height;
+            let at = j.saturating_sub(y).saturating_mul(p.width).saturating_add(i.saturating_sub(x)).saturating_mul(4);
+            for k in 0..4usize {
+                let q = at.saturating_add(k);
+                rgba.push(if inside && q < p.rgba.len() { p.rgba[q] } else { 0 });
+            }
+        }
+    }
+    Some(Picture { width: w, height: h, rgba })
+}

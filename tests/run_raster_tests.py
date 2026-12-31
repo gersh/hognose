@@ -3,9 +3,9 @@
 
 Each case is a random script: a canvas, then fills, clips, scaled images (with random alpha) and
 runs of text, at random places, many partly or wholly off the canvas or the clip, some with
-negative or huge sizes. The model follows the formulas in raster/src/lib.rt; its text uses
-FreeType's bitmaps (freetype-py, unhinted, which the font tests show the crate matches byte for
-byte), fontTools' kerning, and FreeType's scaling of the kerning. Every pixel must match.
+negative or huge sizes. The model follows the formulas in raster/src/lib.rt; its text draws
+FreeType's outlines (freetype-py, unhinted) as Skia does (tests/skia_glyph.py), with fontTools'
+kerning and FreeType's scaling of the kerning. Every pixel must match.
 
     python3 tests/run_raster_tests.py [FONT.ttf] [--cases N] [--seed N] [--binary PATH]
 """
@@ -14,6 +14,8 @@ import math, os, random, subprocess, sys
 import freetype
 import numpy as np
 from fontTools.ttLib import TTFont
+
+import skia_glyph
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BINARY = os.path.join(HERE, "..", "bazel-bin", "paint", "paint")
@@ -52,6 +54,7 @@ class Model:
                     self.kern = t.kernTable
                     break
         self.upem = tt["head"].unitsPerEm
+        self.drawn = {}
         self.canvas = np.zeros((1, 1), np.int64)
         self.clip = (0, 0, 1, 1)
 
@@ -232,15 +235,18 @@ class Model:
                 k = self.kern.get((self.order[prev], self.order[g]), 0)
                 pen += mul_fix(k, scale)
             prev = g
-            shift = pen & 63
-            self.face.set_char_size(size, size, 72, 72)
-            self.face.set_transform(freetype.Matrix(65536, 0, 0, 65536), freetype.Vector(shift, 0))
-            self.face.load_glyph(g, freetype.FT_LOAD_NO_HINTING | freetype.FT_LOAD_RENDER)
-            sl = self.face.glyph
-            b = sl.bitmap
-            cov = np.array(b.buffer, np.uint8).reshape(b.rows, b.pitch)[:, :b.width] if b.rows else np.zeros((0, 0), np.uint8)
-            self.glyph(cov, (pen >> 6) + sl.bitmap_left, y - sl.bitmap_top, argb)
-            pen += sl.advance.x
+            # Glyphs are drawn at the nearest quarter of a pixel.
+            at = (pen + 8) // 16 * 16
+            key = (g, size, at & 63)
+            if key not in self.drawn:
+                self.face.set_char_size(size, size, 72, 72)
+                self.face.set_transform(freetype.Matrix(65536, 0, 0, 65536), freetype.Vector(0, 0))
+                self.face.load_glyph(g, freetype.FT_LOAD_NO_HINTING)
+                sl = self.face.glyph
+                self.drawn[key] = skia_glyph.draw(sl.outline, at & 63) + (sl.advance.x,)
+            cov, left, top, advance = self.drawn[key]
+            self.glyph(cov, (at >> 6) + left, y - top, argb)
+            pen += advance
         return pen
 
 

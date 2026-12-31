@@ -1,10 +1,10 @@
-# `image`: PNG, GIF and JPEG decoders, in Rattle
+# `image`: PNG, GIF, JPEG and WebP decoders, in Rattle
 
 The browser's image decoders. Untrusted bytes go in, RGBA pixels come out. The crate is
 `#![total]`: no panic, overflow or out-of-bounds index, and every function returns, on any input.
 
 ```
-decode(bytes) -> Result<Image, Error>   // sniffs PNG, GIF87a/89a or JPEG
+decode(bytes) -> Result<Image, Error>   // sniffs PNG, GIF87a/89a, JPEG or WebP
 Image { width, height, rgba }           // rgba: width × height × 4 bytes, rows top to bottom
 Error: Unknown | Invalid | TooLarge | Unsupported
 ```
@@ -63,6 +63,7 @@ What isn't proved is that the pixels are the right ones. The tests check that, a
     63, and data that ends before a restart. A truncated file shows what was decoded.
   - Refused as unsupported: arithmetic coding, 12- and 16-bit samples, hierarchical files,
     CMYK/YCCK, and subsampled lossless files.
+- **WebP** is the `webp` crate's (`webp/README.md`).
 
 ## Tests
 

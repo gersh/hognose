@@ -1,0 +1,121 @@
+//! The scrollable overflow (CSS Overflow 3 §2.2): how far down the page's content reaches, which
+//! the page scrolls to.
+//!
+//! Each box reaches as far as its border box, its lines, and the boxes whose containing block it
+//! is do, cut along the axes it clips; its transform then moves all of that. So a box out of its
+//! containing block's clip doesn't count, but one past the clip of a box in between does.
+
+use crate::block::{add, get, sub};
+use crate::turned::{Maps, by};
+use crate::{Box, Doc, Ifc, Kind, Span, visual_of};
+use visual::Position;
+
+/// Left, top, right and bottom.
+type Area = (i64, i64, i64, i64);
+
+/// `a` and `b` together, but that one with no width or no height adds nothing, as in Chromium.
+fn joined(a: Option<Area>, b: Area) -> Option<Area> {
+    if b.2 <= b.0 || b.3 <= b.1 {
+        return a;
+    }
+    Some(match a {
+        Some(a) => (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+        None => b,
+    })
+}
+
+fn corners(r: (i64, i64, i64, i64)) -> Area {
+    (r.0, r.1, add(r.0, r.2), add(r.1, r.3))
+}
+
+/// The box whose scrollable overflow box `i` counts toward: its containing block, or none if it is
+/// fixed to the viewport, which it doesn't scroll with.
+fn holder(d: &Doc, boxes: &[Box], i: usize, b: &Box) -> Option<usize> {
+    if !b.out {
+        return Some(b.parent);
+    }
+    let c = crate::position::containing(d, boxes, i);
+    if c == 0 && visual_of(d, b.node).flow.position == Position::Fixed { None } else { Some(c) }
+}
+
+/// What the lines of box `b` take up, on the page.
+fn lines(b: &Box, ifc: &Ifc, scale: (i64, i64)) -> Option<Area> {
+    let mut all: Option<Area> = None;
+    for (j, line) in ifc.lines.iter().enumerate() {
+        let (dx, _) = ifc.moved.get(j).copied().unwrap_or((0, 0));
+        let mut sides: Option<(i64, i64)> = None;
+        for f in ifc.frags.get(line.start..line.end.min(ifc.frags.len())).unwrap_or(&[]) {
+            if f.shown {
+                let (l, r) = (f.x, add(f.x, f.width.max(0)));
+                sides = Some(match sides {
+                    Some(s) => (s.0.min(l), s.1.max(r)),
+                    None => (l, r),
+                });
+            }
+        }
+        let (l, r) = sides.unwrap_or((add(b.content_left(), dx), add(b.content_left(), dx)));
+        let (x, y) = (|v: i64| add(b.x, by(v, scale.0)), |v: i64| add(b.y, by(v, scale.1)));
+        all = joined(all, (x(l), y(line.top), x(r), y(add(line.top, line.height))));
+    }
+    all
+}
+
+/// How far down the page `boxes` reach, with `spans` the pieces of the inline elements on their
+/// lines.
+pub fn bottom(d: &Doc, boxes: &[Box], ifcs: &[Ifc], spans: &[Span], maps: &Maps, scales: &[(i64, i64)]) -> i64 {
+    // What is in each box, by the box.
+    let mut inner: Vec<Option<Area>> = Vec::new();
+    for (i, b) in boxes.iter().enumerate() {
+        let scale = scales.get(i).copied().unwrap_or((1_000_000, 1_000_000));
+        inner.push(b.ifc.and_then(|k| ifcs.get(k)).and_then(|f| lines(b, f, scale)));
+    }
+    for s in spans {
+        if let Some(slot) = inner.get_mut(s.owner) {
+            *slot = joined(*slot, corners((s.x, s.y, s.w, s.h)));
+        }
+    }
+    let mut lowest: i64 = 0;
+    for k in 0..boxes.len() {
+        let i = boxes.len() - 1 - k;
+        let Some(b) = get(boxes, i) else {
+            continue
+        };
+        if i == 0 {
+            break;
+        }
+        let Some(to) = holder(d, boxes, i, b) else {
+            continue
+        };
+        let own = corners((b.x, b.y, b.w, b.h));
+        let mut all = own;
+        let real = b.kind != Kind::Anonymous && b.kind != Kind::Root;
+        let v = visual_of(d, b.node);
+        // What is in a contained box is ink, which nothing scrolls to.
+        let shut = b.slot || (real && v.contain & visual::contain::LAYOUT != 0);
+        if let (Some(mut r), false) = (inner.get(i).copied().unwrap_or(None), shut) {
+            if real && v.flow.clip_x {
+                (r.0, r.2) = (own.0, own.2);
+            }
+            if real && v.flow.clip_y {
+                (r.1, r.3) = (own.1, own.3);
+            }
+            all = (own.0.min(r.0), own.1.min(r.1), own.2.max(r.2), own.3.max(r.3));
+        }
+        if let Some(m) = maps.begun(i) {
+            // Moved by the map it begins, onto the map around it; one seen edge on takes no room.
+            let Some((onto, _)) = &m.own else {
+                continue
+            };
+            all = corners(crate::turned::bounds(onto, (all.0, all.1, sub(all.2, all.0), sub(all.3, all.1))));
+        }
+        if to > 0 {
+            if let Some(slot) = inner.get_mut(to) {
+                *slot = joined(*slot, all);
+            }
+        } else if all.2 > 0 && all.2 > all.0 && all.3 > all.1 {
+            // (The page doesn't scroll to what is left of it or above it.)
+            lowest = lowest.max(all.3);
+        }
+    }
+    lowest
+}

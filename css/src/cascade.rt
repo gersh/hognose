@@ -63,6 +63,10 @@ pub enum ListStyle {
     /// A `<summary>`'s triangles: pointing right while its `<details>` is closed, down when open.
     DisclosureClosed,
     DisclosureOpen,
+    /// `decimal-leading-zero`.
+    LeadingZero,
+    /// A `<string>`, which is the marker's text.
+    Text(crate::short::Short),
 }
 
 #[derive(Clone, Copy, Drop, PartialEq)]
@@ -96,6 +100,8 @@ pub struct Style {
     pub list_style: ListStyle,
     /// `list-style-position: inside`: the marker is the first thing on the item's first line.
     pub inside: bool,
+    /// `font-weight`, and whether that is drawn in a family's bold face.
+    pub weight: u16,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -138,6 +144,7 @@ pub fn initial() -> Style {
         white_space: WhiteSpace::Normal,
         list_style: ListStyle::Disc,
         inside: false,
+        weight: crate::weight::NORMAL,
         bold: false,
         italic: false,
         underline: false,
@@ -196,7 +203,7 @@ enum Value {
     WhiteSpace(WhiteSpace),
     ListStyle(ListStyle),
     Inside(bool),
-    Bold(bool),
+    Weight(u16),
     Italic(bool),
     Underline(bool),
     Strike(bool),
@@ -472,7 +479,8 @@ fn list_style(w: &[u8]) -> Option<ListStyle> {
         b"disc" => Some(ListStyle::Disc),
         b"circle" => Some(ListStyle::Circle),
         b"square" => Some(ListStyle::Square),
-        b"decimal" | b"decimal-leading-zero" => Some(ListStyle::Decimal),
+        b"decimal" => Some(ListStyle::Decimal),
+        b"decimal-leading-zero" => Some(ListStyle::LeadingZero),
         b"lower-alpha" | b"lower-latin" => Some(ListStyle::LowerAlpha),
         b"upper-alpha" | b"upper-latin" => Some(ListStyle::UpperAlpha),
         b"lower-roman" => Some(ListStyle::LowerRoman),
@@ -481,6 +489,19 @@ fn list_style(w: &[u8]) -> Option<ListStyle> {
         b"disclosure-open" => Some(ListStyle::DisclosureOpen),
         _ => None,
     }
+}
+
+/// The one string a value is.
+fn one_string(v: &[Tok]) -> Option<crate::short::Short> {
+    let mut out: Option<crate::short::Short> = None;
+    for t in v {
+        match t {
+            Tok::Whitespace => {}
+            Tok::Str(s) if out.is_none() => out = Some(crate::short::short(s.as_slice())),
+            _ => return None,
+        }
+    }
+    out
 }
 
 /// The value of a CSS-wide keyword for a property.
@@ -502,23 +523,6 @@ fn is_inherited(p: Prop) -> bool {
         Prop::Display | Prop::Underline | Prop::Strike | Prop::UnicodeBidi => false,
         _ => true,
     }
-}
-
-/// The integer a number token's text is, if it is a plain integer below 10000.
-fn integer(text: &[u8]) -> Option<usize> {
-    if text.len() == 0 || text.len() > 4 {
-        return None;
-    }
-    let mut n: usize = 0;
-    for &c in text {
-        if c < b'0' || c > b'9' {
-            return None;
-        }
-        if n < 1000 {
-            n = n * 10 + (c - b'0') as usize;
-        }
-    }
-    Some(n)
 }
 
 /// The settings a declaration makes, appended to `out`. An invalid declaration makes none.
@@ -637,6 +641,8 @@ fn settings(d: &Decl, out: &mut Vec<Set>) {
                     None => ListStyle::Decimal,
                 };
                 out.push(Set { prop: Prop::ListStyle, value: Value::ListStyle(x), important });
+            } else if let Some(s) = one_string(v) {
+                out.push(Set { prop: Prop::ListStyle, value: Value::ListStyle(ListStyle::Text(s)), important });
             }
         }
         b"list-style-position" => {
@@ -664,35 +670,16 @@ fn settings(d: &Decl, out: &mut Vec<Set>) {
                     } else if let Some(s) = list_style(w.as_slice()) {
                         x = s;
                     }
+                } else if let Tok::Str(s) = t {
+                    x = ListStyle::Text(crate::short::short(s.as_slice()));
                 }
             }
             out.push(Set { prop: Prop::ListStyle, value: Value::ListStyle(x), important });
             out.push(Set { prop: Prop::ListPosition, value: Value::Inside(inside), important });
         }
         b"font-weight" => {
-            let number = if v.len() == 1 {
-                match &v[0] {
-                    Tok::Number(n) => integer(n.as_slice()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let x = match number {
-                // With a regular (400) and a bold (700) face, the nearest weight, the bold on a tie, as
-                // Chromium on Linux matches through fontconfig.
-                Some(n) => Some(n >= 550),
-                None => match keyword(v) {
-                    Some(k) => match k.as_slice() {
-                        b"bold" | b"bolder" => Some(true),
-                        b"normal" | b"lighter" => Some(false),
-                        _ => None,
-                    },
-                    None => None,
-                },
-            };
-            if let Some(x) = x {
-                out.push(Set { prop: Prop::Weight, value: Value::Bold(x), important });
+            if let Some(w) = crate::weight::weight(v) {
+                out.push(Set { prop: Prop::Weight, value: Value::Weight(w), important });
             }
         }
         b"font-style" => {
@@ -709,25 +696,25 @@ fn settings(d: &Decl, out: &mut Vec<Set>) {
         }
         b"font" => {
             // The words before the size give the style and the weight; the others reset.
-            let mut bold = false;
+            let mut weight = crate::weight::NORMAL;
             let mut italic = false;
             for t in v {
+                if let Some(w) = crate::weight::one(t) {
+                    // (`normal` may be the style's or the variant's.)
+                    if w != crate::weight::NORMAL {
+                        weight = w;
+                    }
+                }
                 match t {
                     Tok::Ident(w) => match lower(w.as_slice()).as_slice() {
-                        b"bold" | b"bolder" => bold = true,
                         b"italic" | b"oblique" => italic = true,
                         _ => {}
                     },
-                    Tok::Number(n) => {
-                        if let Some(n) = integer(n.as_slice()) {
-                            bold = n >= 550;
-                        }
-                    }
-                    Tok::Whitespace => {}
+                    Tok::Number(_) | Tok::Whitespace => {}
                     _ => break,
                 }
             }
-            out.push(Set { prop: Prop::Weight, value: Value::Bold(bold), important });
+            out.push(Set { prop: Prop::Weight, value: Value::Weight(weight), important });
             out.push(Set { prop: Prop::FontStyle, value: Value::Italic(italic), important });
         }
         b"text-decoration" | b"text-decoration-line" => {
@@ -902,7 +889,10 @@ pub fn in_shadow(dom: &Dom, e: usize) -> bool {
 /// shadow tree's (`shadow`). `sizes` are the containers', for those in `@container` blocks.
 fn apply_rules(dom: &Dom, t: &Tree, rules: &[Rule], ua: bool, shadow: bool, sizes: &[Container], pending: &mut Vec<Pending>, later: &mut Deferred) {
     for rule in rules {
-        if rule.selectors.len() == 0 || (rule.queries.len() > 0 && sizes.len() == 0) {
+        if rule.selectors.len() == 0 || (rule.queries.len() > 0 && sizes.len() == 0) || rule.idle() {
+            continue;
+        }
+        if later.only_customs && !rule.decls.iter().any(|d| crate::vars::is_custom(d.name.as_slice())) {
             continue;
         }
         let (sets, kept) = split(rule.decls.as_slice(), later);
@@ -1234,10 +1224,10 @@ fn get_list_style(w: Option<Win>) -> Choice<ListStyle> {
     }
 }
 
-fn get_bold(w: Option<Win>) -> Choice<bool> {
+fn get_weight(w: Option<Win>) -> Choice<u16> {
     match w {
         Some(win) => match win.value {
-            Value::Bold(x) => Choice::Is(x),
+            Value::Weight(x) => Choice::Is(x),
             Value::Inherit => Choice::Inherit,
             _ => Choice::Initial,
         },
@@ -1401,6 +1391,7 @@ fn resolve(p: &Pending, parent: &Style) -> Style {
     // Text decorations propagate: an element has its ancestors' as well as its own.
     let own_underline = pick(get_underline(p.get(Prop::Underline)), parent.underline, false, false);
     let own_strike = pick(get_strike(p.get(Prop::Strike)), parent.strike, false, false);
+    let weight = crate::weight::computed(pick(get_weight(p.get(Prop::Weight)), parent.weight, init.weight, true), parent.weight);
     Style {
         display: pick(get_display(p.get(Prop::Display)), parent.display, init.display, false),
         slot_display: Display::None,
@@ -1411,7 +1402,8 @@ fn resolve(p: &Pending, parent: &Style) -> Style {
         ),
         list_style: pick(get_list_style(p.get(Prop::ListStyle)), parent.list_style, init.list_style, true),
         inside: pick(get_inside(p.get(Prop::ListPosition)), parent.inside, init.inside, true),
-        bold: pick(get_bold(p.get(Prop::Weight)), parent.bold, init.bold, true),
+        bold: crate::weight::heavy(weight),
+        weight,
         italic: pick(get_italic(p.get(Prop::FontStyle)), parent.italic, init.italic, true),
         underline: parent.underline || own_underline,
         strike: parent.strike || own_strike,
@@ -1446,9 +1438,10 @@ pub fn compute_on(dom: &Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Scr
 /// `compute_on`, for sheets read already, with the rules in `@container` blocks, for containers of the sizes `sizes`.
 pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, sizes: &[Container]) -> Vec<Style> {
     let n = dom.len();
-    let t = tree(dom, root);
-    let mut pending = Vec::new();
-    let mut styles = Vec::new();
+    let mut fresh = None;
+    let t = sheets.tree_of(dom, root, &mut fresh);
+    let mut pending = Vec::with_capacity(n);
+    let mut styles = Vec::with_capacity(n);
     let mut later = Deferred::new();
     // Per node, its custom properties: a number in `maps`.
     let mut map_of: Vec<usize> = Vec::new();
@@ -1459,7 +1452,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, sizes: &[Container
         later.grow();
         map_of.push(0);
     }
-    apply_all(dom, &t, sheets, sizes, &mut pending, &mut later);
+    apply_all(dom, t, sheets, sizes, &mut pending, &mut later);
     for &e in t.order.as_slice() {
         // The custom properties, from the parent's; then the values with a `var()`.
         let from = match dom.parent(e) {

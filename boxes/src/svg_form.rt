@@ -1,0 +1,68 @@
+//! An SVG shape's fill or stroke before it is a coverage mask: its outline, for `draw` to make the
+//! mask of only if the canvas shows it.
+
+use crate::paint::Item;
+use crate::svg_paint::{Cover, clip_mask};
+use font::Outline;
+use font::scan::{render_even_odd, render_skia};
+use std::sync::Arc;
+
+/// An outline in 26.6 around the pixel `(ox, oy)`, y up, drawn by the even-odd rule if
+/// `even_odd`, only where `clips` let it through, in `argb` or, if there is one, `shade`'s
+/// gradient.
+#[derive(Drop)]
+pub struct Form {
+    pub outline: Outline,
+    pub even_odd: bool,
+    pub ox: i64,
+    pub oy: i64,
+    pub clips: Vec<Vec<Cover>>,
+    pub argb: u32,
+    pub shade: Option<raster::shade::Shading>,
+}
+
+/// The outline's coverage: none if it covers nothing.
+pub fn cover_of(o: &Outline, even_odd: bool, ox: i64, oy: i64) -> Option<Cover> {
+    let b = if even_odd { render_even_odd(o) } else { render_skia(o, 0) };
+    if b.width == 0 || b.height == 0 {
+        return None;
+    }
+    Some(Cover { x: ox.saturating_add(b.left as i64), y: oy.saturating_sub(b.top as i64), w: b.width, h: b.height, cov: b.coverage })
+}
+
+/// The least and greatest of `v`.
+fn reach(v: &[i32]) -> (i64, i64) {
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for &a in v {
+        low = low.min(a as i64);
+        high = high.max(a as i64);
+    }
+    (low, high)
+}
+
+/// Form `f` to be drawn: its box is its points', and a little more.
+pub fn item(f: Form) -> Item {
+    let (x0, x1) = reach(f.outline.xs.as_slice());
+    let (y0, y1) = reach(f.outline.ys.as_slice());
+    let (ox, oy) = (f.ox.saturating_mul(64), f.oy.saturating_mul(64));
+    let x = ox.saturating_add(x0).saturating_sub(128);
+    let y = oy.saturating_sub(y1).saturating_sub(128);
+    let w = x1.saturating_sub(x0).max(0).saturating_add(256);
+    let h = y1.saturating_sub(y0).max(0).saturating_add(256);
+    Item::Form { x, y, w, h, aside: 0, form: Arc::new(f) }
+}
+
+/// The mask of form `f` moved left by `aside` (whole pixels, in 1/64).
+pub fn made(f: &Form, aside: i64) -> Option<Item> {
+    let m = clip_mask(cover_of(&f.outline, f.even_odd, f.ox, f.oy)?, f.clips.as_slice());
+    let (x, y) = (m.x.saturating_mul(64).saturating_sub(aside), m.y.saturating_mul(64));
+    Some(match &f.shade {
+        Some(s) => {
+            let mut s = s.clone();
+            s.e = crate::block::sub(s.e, aside);
+            Item::Shaded { x, y, w: m.w, h: m.h, cov: m.cov, shade: s }
+        }
+        None => Item::Mask { x, y, w: m.w, h: m.h, cov: m.cov, argb: f.argb },
+    })
+}

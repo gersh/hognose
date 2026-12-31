@@ -16,8 +16,11 @@
 #![total]
 
 pub mod animate;
+mod blend;
 pub mod backdrop;
 mod between;
+mod listed;
+pub mod transition;
 mod cascade;
 pub mod contain;
 pub mod colors;
@@ -36,6 +39,9 @@ pub mod motion;
 pub mod origin;
 pub mod picture_src;
 pub mod place;
+pub mod pointing;
+mod registered;
+mod viewport;
 pub mod outline;
 pub mod scroll_snap;
 pub mod textline;
@@ -43,6 +49,7 @@ pub mod scrollbar;
 pub mod tiles;
 pub mod transform;
 pub mod turn;
+pub mod quirks;
 pub mod typeset;
 mod wins;
 
@@ -84,7 +91,7 @@ use css::layers;
 use css::parse::{Decl, lower, style_attribute};
 use css::rules::{Rule, Sheets, stylesheet_on};
 use css::vars::{self, Vars, has_var, is_custom, substitute};
-use css::selector::{Tree, parse_list, tree};
+use css::selector::{Tree, parse_list};
 use css::syntax::{Tok, tokenize};
 use html::{Dom, Quirks, Tag};
 pub use decor::Decor;
@@ -180,6 +187,8 @@ pub struct Visual {
     pub caption_bottom: bool,
     /// `border-collapse: collapse`: a table's and its cells' borders are shared, half each.
     pub collapse: bool,
+    /// In quirks mode, which of its margins are the browser's own (`quirks::margins`).
+    pub quirky: u8,
     pub height: Len,
     pub min_width: Len,
     pub min_height: Len,
@@ -251,6 +260,8 @@ pub struct Visual {
     /// `cursor`: the pointer's shape over it, one of `CURSOR_*` (`auto`, the initial value,
     /// leaves it to what is under the pointer).
     pub cursor: u8,
+    /// `pointer-events`, inherited: one of `pointing`'s.
+    pub pointer: u8,
     /// `font-family`'s first two names, hashed and packed (`css::faces::named`): a page's web
     /// font for one of them is drawn in place of `family`.
     pub web: i64,
@@ -297,6 +308,8 @@ pub const BREAK_ALL: u8 = 3;
 pub const NOT_SET: i64 = -1;
 /// `Visual::paint` for `none`.
 pub const NO_PAINT: i64 = -2;
+/// `Visual::paint` for a fill or stroke of `currentColor`.
+pub const CURRENT_PAINT: i64 = -3;
 /// `Visual::paint`'s `fill-rule` and `clip-rule`.
 pub const RULE_NONZERO: i64 = 0;
 pub const RULE_EVENODD: i64 = 1;
@@ -436,7 +449,9 @@ const TYPESET: usize = 191;
 /// `border-spacing` between rows (`SPACING` is between columns), and `table-layout`.
 const SPACING_DOWN: usize = 195;
 const TABLE_LAYOUT: usize = 196;
-pub const PROPS: usize = 197;
+/// `pointer-events`, inherited: one of `pointing`'s.
+const POINTER_EVENTS: usize = 197;
+pub const PROPS: usize = 198;
 /// SVG's geometry properties (`motion::geometry`) come after them: so few elements have one that
 /// they are kept in a list of their own.
 pub(crate) const SHAPED: usize = PROPS;
@@ -512,7 +527,8 @@ pub fn families_apart() -> bool
         && FRAGMENT + fragment::COUNT <= TYPESET
         && TYPESET + typeset::COUNT <= SPACING_DOWN
         && SPACING_DOWN < TABLE_LAYOUT
-        && TABLE_LAYOUT < PROPS
+        && TABLE_LAYOUT < POINTER_EVENTS
+        && POINTER_EVENTS < PROPS
 }
 
 const MEDIUM: i64 = 16 * 64;
@@ -542,6 +558,7 @@ pub fn initial() -> Visual {
         fit_height: false,
         caption_bottom: false,
         collapse: false,
+        quirky: 0,
         height: Len::Auto,
         min_width: Len::Auto,
         min_height: Len::Auto,
@@ -585,6 +602,7 @@ pub fn initial() -> Visual {
         unseen: false,
         scrollbar: 0,
         cursor: CURSOR_AUTO,
+        pointer: pointing::AUTO,
         web: 0,
         align_content: None,
         snap: 0,
@@ -595,7 +613,7 @@ fn inherited(p: usize) -> bool {
     p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == SPACING_DOWN || p == CAPTION_SIDE || p == BORDER_COLLAPSE
         || p == LETTER_SPACING || p == WORD_SPACING || p == SMALL_CAPS || p == DECOR + decor::TEXT_SHADOW
         || p == OVERFLOW_WRAP || p == WORD_BREAK || p == TEXT_LINE + textline::OFFSET || p == TEXT_INDENT
-        || p == TEXT_INDENT_KEYS || p == SKIP_INK || p == SCROLLBAR_COLOR || p == ACCENT
+        || p == TEXT_INDENT_KEYS || p == SKIP_INK || p == SCROLLBAR_COLOR || p == ACCENT || p == POINTER_EVENTS
         || p == FRAGMENT + fragment::ORPHANS || p == FRAGMENT + fragment::WIDOWS
         || p == FRAGMENT + fragment::EDGE || (p >= TYPESET && p < TYPESET + typeset::COUNT)
 }
@@ -974,6 +992,11 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
                 }
                 // Of the element's own font size. (One that inherits it takes the length.)
                 Spec::Percent(x) => (v.font_size.max(0).min(1 << 30).saturating_mul(x.max(-(1 << 30)).min(1 << 30)) / (100 * MICRO)).max(-(1 << 26)).min(1 << 26),
+                // One between two others.
+                Spec::Calc(c, _) => {
+                    let part = v.font_size.max(0).min(1 << 30).saturating_mul(c.v[css::calc::PCT].max(-(1 << 30)).min(1 << 30)) / (100 * MICRO);
+                    values::calc_px(c, &b).saturating_add(part).max(-(1 << 26)).min(1 << 26)
+                }
                 _ => inherited,
             },
         }
@@ -1021,7 +1044,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         match source(s, p) {
             From::Own => match s {
                 Spec::Color(c) => c as i64,
-                Spec::CurrentColor => v.color as i64,
+                Spec::CurrentColor => if p == STOP_COLOR { v.color as i64 } else { CURRENT_PAINT },
                 Spec::Key(_) => NO_PAINT,
                 _ => NOT_SET,
             },
@@ -1222,6 +1245,11 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         Spec::Initial => CURSOR_AUTO,
         _ => parent.cursor,
     };
+    v.pointer = match (source(spec(POINTER_EVENTS), POINTER_EVENTS), spec(POINTER_EVENTS)) {
+        (From::Own, Spec::Key(k)) => k,
+        (From::Init, _) => pointing::AUTO,
+        _ => parent.pointer,
+    };
     v.align_content = match (source(spec(ALIGN_CONTENT), ALIGN_CONTENT), spec(ALIGN_CONTENT)) {
         (From::Own, Spec::Key(k)) => place::computed(k),
         (From::Parent, _) => parent.align_content,
@@ -1374,16 +1402,34 @@ fn directions(styles: &[css::cascade::Style]) -> Vec<bool> {
 /// of the containers (`container-type`) known from a layout, by node (1/64 pixels; -1 for not
 /// known), for the `cq` units in them and the rules in `@container` blocks.
 pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, sizes: &[container::Container], styles: &[css::cascade::Style]) -> (Vec<Visual>, Grids) {
+    let c = compute_timed(dom, root, sheets, vw, vh, sizes, styles, None);
+    (c.visuals, c.grids)
+}
+
+/// What `compute_timed` computes: the values, what the next layout's transitions start from (if
+/// the page has any), and what `display` is for the elements it changes for.
+#[derive(Drop)]
+pub struct Computed {
+    pub visuals: Vec<Visual>,
+    pub grids: Grids,
+    pub past: Option<transition::Past>,
+    pub shown: Vec<(usize, css::cascade::Display)>,
+}
+
+/// `compute_sized`, with the page's transitions as they are by `clock`.
+pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, sizes: &[container::Container], styles: &[css::cascade::Style], clock: Option<transition::Clock>) -> Computed {
     let n = dom.len().min(16_777_216);
-    let t = tree(dom, root);
+    let mut fresh = None;
+    let t = sheets.tree_of(dom, root, &mut fresh);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: wins::table(n), table: Vec::new(), declared: sheets.families.clone(), pending: Vec::new(), mixed: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), log: Vec::new(), rtl: directions(styles), shaped: Vec::new() };
+    let mut c = Cascade { wins: wins::Wins::new(n), table: Vec::new(), declared: sheets.families.clone(), pending: Vec::new(), mixed: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), log: Vec::new(), rtl: directions(styles), shaped: Vec::new() };
     let reverts = sheets.reverts || layers::attribute_reverts(dom);
     let mut grids = grid::no_grids();
     // Which elements are tables (`display: table` or `inline-table`, whatever their tag).
-    let tables = table_boxes(styles);
-    let contents = contents_boxes(styles);
-    let mut styles: Vec<Visual> = Vec::new();
+    let mut tables = table_boxes(styles);
+    let mut contents = contents_boxes(styles);
+    let displays: Vec<css::cascade::Display> = styles.iter().map(|s| s.display).collect();
+    let mut styles: Vec<Visual> = Vec::with_capacity(n);
     let mut map_of: Vec<usize> = Vec::new();
     for _ in 0..n {
         styles.push(initial());
@@ -1394,7 +1440,11 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
         map_of.push(0);
     }
     let screen = Screen { width: vw, height: vh };
-    apply_rules(dom, &t, stylesheet_on(ua::UA, Some(screen)).as_slice(), true, false, false, &[], &mut c);
+    apply_rules(dom, t, stylesheet_on(ua::UA, Some(screen)).as_slice(), true, false, false, &[], &mut c);
+    if quirks {
+        apply_rules(dom, t, stylesheet_on(quirks::SHEET, Some(screen)).as_slice(), true, false, false, &[], &mut c);
+        quirks::tables(dom, t, &mut c);
+    }
     for &e in t.order.as_slice() {
         for &(p, s) in hints::hints(dom, e, screen).as_slice() {
             c.offer(e, p, Win { rank: layers::hint(), spec: s });
@@ -1402,7 +1452,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
         presentation(dom, e, quirks, &mut c);
     }
     for (css, own) in sheets.text.iter().zip(sheets.rules.iter()) {
-        apply_rules(dom, &t, own.as_slice(), false, css::cascade::shadow_sheet(css.as_slice()), quirks, sizes, &mut c);
+        apply_rules(dom, t, own.as_slice(), false, css::cascade::shadow_sheet(css.as_slice()), quirks, sizes, &mut c);
     }
     for &e in t.order.as_slice() {
         if let Some(css) = dom.style_attribute(e) {
@@ -1414,7 +1464,11 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
         }
     }
     let frames = sheets.frames.as_slice();
-    let said = animate::gather(dom, &t, sheets, frames);
+    let said = animate::gather(dom, t, sheets, frames);
+    let mut motion = match clock {
+        Some(_) => transition::motion(clock, listed::gather(listed::Kind::Transition, dom, t, sheets), dom),
+        None => None,
+    };
     let mut ready: Vec<Option<between::Ready>> = Vec::new();
     for _ in frames {
         ready.push(None);
@@ -1424,11 +1478,10 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
     let mut root_size = MEDIUM;
     let mut root_lh = line_height(&initial());
     let mut first = true;
-    // Whether the root's `overflow` clips, for the viewport.
-    let mut root_clips = false;
     // Each element's custom properties, by number in `maps`: an element that declares none
     // shares its parent's.
     let mut maps: Vec<Vars> = [Vars::new()].to_vec();
+    let registered = registered::used(sheets.registered.as_slice(), c.customs.as_slice(), frames);
     for &e in t.order.as_slice() {
         let parent = match dom.parent(e) {
             Some(p) => {
@@ -1479,6 +1532,26 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                     }
                 }
             }
+            if mine != inherited && registered.len() > 0 {
+                // Its registered custom properties are computed in its own units.
+                let (cqw, cqh) = container_size(&parent, vw64, vh64);
+                let plh = line_height(&parent);
+                let (ch, ex) = values::ch_ex(parent.font_size, parent.family);
+                let mut b = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch, ex, cqw, cqh, lh: plh, rlh: root_lh, parent_lh: plh };
+                let above = maps.get(inherited).cloned().unwrap_or(Vars::new());
+                if let Some(vars) = maps.get(mine) {
+                    if registered::measured(registered.as_slice(), vars, &above) {
+                        c.settle(e, vars, quirks, &b, true);
+                        let own = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
+                        let (ch, ex) = values::ch_ex(own.font_size, own.family);
+                        let lh = line_height(&own);
+                        b = Basis { em: own.font_size, rem: if first { own.font_size } else { root_size }, ch, ex, lh, rlh: if first { lh } else { root_lh }, ..b };
+                    }
+                }
+                if let Some(vars) = maps.get_mut(mine) {
+                    registered::compute(registered.as_slice(), vars, &above, &b, &mut c.math);
+                }
+            }
             if c.pending.len() > 0 || c.mixed.len() > 0 || c.log.len() > 0 {
                 if let Some(vars) = maps.get(mine) {
                     // `font-size` by the parent's font size; then the rest, by the element's
@@ -1488,16 +1561,11 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                     let (ch, ex) = values::ch_ex(parent.font_size, parent.family);
                     let pb = Basis { em: parent.font_size, rem: root_size, vw: vw64, vh: vh64, ch, ex, cqw, cqh, lh: plh, rlh: root_lh, parent_lh: plh };
                     c.settle(e, vars, quirks, &pb, true);
-                    let mut kept: Vec<Option<Win>> = Vec::new();
-                    for p in 0..PROPS {
-                        kept.push(c.wins.get(e, p));
-                    }
+                    let kept = c.wins.waiting(e);
                     if c.settle(e, vars, quirks, &pb, false) {
                         let own = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
-                        for p in 0..PROPS {
-                            if let Some(w) = kept.get(p) {
-                                c.wins.set(e, p, *w);
-                            }
+                        for &(p, w) in kept.as_slice() {
+                            c.wins.set(e, p, w);
                         }
                         let (ch, ex) = values::ch_ex(own.font_size, own.family);
                         let rem = if first { own.font_size } else { root_size };
@@ -1513,10 +1581,38 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             *slot = mine;
         }
         let v = if dom.element(e).is_some() {
+            if let (Some(m), Some(vars)) = (&mut motion, maps.get(mine)) {
+                let display = displays.get(e).copied().unwrap_or(css::cascade::Display::Inline);
+                match m.enter(dom, e, display, vars) {
+                    Some(shown) => {
+                        if shown != display {
+                            if let (Some(a), Some(b)) = (tables.get_mut(e), contents.get_mut(e)) {
+                                *a = shown == css::cascade::Display::Table || shown == css::cascade::Display::InlineTable;
+                                *b = shown == css::cascade::Display::Contents;
+                            }
+                        }
+                        // What it comes to with no change under way, in it or above it.
+                        let above = dom.parent(e).and_then(|p| m.aside(p));
+                        let own = resolve(&c, e, &above.unwrap_or(parent), root_size, vw64, vh64, &mut grids);
+                        let (cqw, cqh) = container_size(&parent, vw64, vh64);
+                        let (ch, ex) = values::ch_ex(own.font_size, own.family);
+                        let lh = line_height(&own);
+                        let b = Basis { em: own.font_size, rem: if first { own.font_size } else { root_size }, vw: vw64, vh: vh64, ch, ex, cqw, cqh, lh, rlh: root_lh, parent_lh: line_height(&parent) };
+                        let (_, font) = m.play(dom, e, &mut c, &own, &b, vars);
+                        if font || above.is_some() {
+                            m.set_aside(e, own);
+                        }
+                    }
+                    None => {}
+                }
+            }
             let mut v = resolve(&c, e, &parent, root_size, vw64, vh64, &mut grids);
             // (A pseudo-element's image is in it, beside its text: not shown.)
             if matches!(dom.element(e), Some(x) if x.name.starts_with(b"::")) {
                 v.content = 0;
+            }
+            if quirks {
+                v.quirky = quirks::margins(dom, e, &c);
             }
             // A native checkbox or radio button has no borders or padding, as in Chromium.
             if !v.flow.bare && hints::ticks(dom, e) {
@@ -1539,23 +1635,11 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                 v.border_left = i.border_left;
                 v.background = i.background;
             }
-            // The root's `overflow` is the viewport's (CSS Overflow 3 §3.3): it doesn't clip the
-            // root's own box. `first` is still set for the root alone.
-            if first && v.flow.clips {
-                root_clips = true;
-                v.flow.unclip();
-            }
-            // The body's is, when the root's is `visible`: it neither clips the body nor makes it
-            // a formatting context.
-            if dom.is_html(e, Tag::Body) && !root_clips && v.flow.clips {
-                if let Some(p) = dom.parent(e) {
-                    let root = match dom.parent(p) {
-                        Some(q) => dom.element(q).is_none(),
-                        None => true,
-                    };
-                    if dom.is_html(p, Tag::Html) && root {
-                        v.flow.unclip();
-                    }
+            if first {
+                viewport::of_root(&mut v);
+            } else if dom.is_html(e, Tag::Body) {
+                if let Some(root) = dom.parent(e).filter(|&p| dom.is_html(p, Tag::Html) && top_of(dom, p)).and_then(|p| styles.get_mut(p)) {
+                    viewport::of_body(&mut v, root);
                 }
             }
             if first {
@@ -1584,6 +1668,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             v.breaks = parent.breaks;
             v.collapse = parent.collapse;
             v.flow.visible = parent.flow.visible;
+            v.pointer = parent.pointer;
             v.decor.text_shadows = parent.decor.text_shadows;
             v.decor.text_count = parent.decor.text_count;
             v
@@ -1598,11 +1683,7 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             }
         }
         contain::settle(&mut v, &parent, held);
-        let top = match dom.parent(e) {
-            Some(p) => dom.element(p).is_none(),
-            None => true,
-        };
-        if top {
+        if top_of(dom, e) {
             v.frame = scrollbar::room(v.flow.gutter, v.bars[0], false);
         } else if v.flow.scrolls && !control(dom, e) && !tables.get(e).copied().unwrap_or(false) {
             v.gutter = scrollbar::room(v.flow.gutter, v.bars[0], c.rtl.get(e).copied().unwrap_or(false));
@@ -1632,7 +1713,22 @@ pub fn compute_sized(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
     }
     grids.math = core::mem::take(&mut c.math);
     zoom::apply(dom, &mut styles, &mut grids);
-    (styles, grids)
+    let (past, shown) = match motion {
+        Some(m) => {
+            let (past, shown) = m.finish();
+            (Some(past), shown)
+        }
+        None => (None, Vec::new()),
+    };
+    Computed { visuals: styles, grids, past, shown }
+}
+
+/// Whether element `e` is the root.
+fn top_of(dom: &Dom, e: usize) -> bool {
+    match dom.parent(e) {
+        Some(p) => dom.element(p).is_none(),
+        None => true,
+    }
 }
 
 /// For each element, whether its `display` makes it a table box.

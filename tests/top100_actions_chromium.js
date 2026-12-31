@@ -141,6 +141,9 @@ function pointOf(el) {
             await page.mouse.move(x, y);
             if (a.by !== 'hover') await page.mouse.click(x, y);
             await page.waitForTimeout(700);
+            // Then to the end of the transitions it started (some menus' take longer).
+            await page.waitForFunction(() => !document.getAnimations().some(a => a instanceof CSSTransition && a.playState === 'running'), null, { timeout: 10000 });
+            await page.waitForTimeout(100);
             fs.writeFileSync(out.after = path.join(input.out, c.domain + '-after.png'), await page.screenshot());
             const panel = await page.$(a.opens);
             out.panel = panel ? await panel.evaluate(e => {
