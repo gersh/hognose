@@ -1065,6 +1065,26 @@ def case_parallel(base):
     finally:
         g.close()
 
+SITE['/undefined.html'] = STYLE + "<style>x-box { display: block; height: 50px; background: #00aa00 } x-box:not(:defined) { background: #ff0000 }</style><x-box></x-box>"
+SITE['/defined.html'] = SITE['/undefined.html'] + "<script>customElements.define('x-box', class extends HTMLElement {});</script>"
+
+def case_defined(base):
+    """A custom element is `:defined` where scripts ran, and not on a page without any."""
+    g = Gui(base + '/undefined.html', ['--engine', ENGINE])
+    try:
+        c = g.connect()
+        expect(c, 50, BAR + 20, RED, 'no script defined it')
+        go_to(c, base + '/defined.html')
+        for _ in range(100):
+            c.request(False)
+            c.message()
+            if near(at(c, 50, BAR + 20), GREEN):
+                break
+            time.sleep(0.1)
+        expect(c, 50, BAR + 20, GREEN, 'the script defined it')
+    finally:
+        g.close()
+
 def case_before_scripts(base):
     """A page shows as parsed while its scripts are on their way and run, then as they leave it:
     the red block shows while the script that adds a green block takes 2.5 s to come."""
