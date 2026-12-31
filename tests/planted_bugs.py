@@ -151,7 +151,7 @@ BUGS = [
      "wasm/aot/translate.py",
      "'d - 1'",
      "'d'",
-     "@small_native//..."),
+     "//wasm/aot:small"),
     ("a WASI write into the program's memory doesn't check its end",
      "wasi/src/lib.rt",
      "    if at > len || n > len - at {\n        return false;\n    }\n    let mut k: usize = 0;\n    while k < bytes.len() {\n        let i = at as usize + k;\n        if i < mem.len() {",

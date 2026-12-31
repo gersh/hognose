@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""run_aot_tests.py [CASES]: runs the module of the translator's tests as native code, and compares.
+"""run_aot_tests.py [CASES | --planted BAZEL]: runs the module of the translator's tests as native code, and compares.
 
 `aotcheck` runs each call of a script on wasm/aot/tests/small.wasm in several ways: on the interpreter alone, on the
 interpreter with functions compiled when they first run, and with its functions as native code, given much fuel or very
 little at a time. All must give the same results and traps, the same memory and globals, and the same host calls. The
 interpreter is compared with wasmtime by run_wasm_diff.py. Then come modules that native code must not run, or that
 must trap: a changed module, and one with an invalid function.
+
+The proofs say nothing of what native code computes. So `--planted BAZEL` puts bugs in the translator that the proofs
+rightly accept, one at a time, builds `aotcheck` with BAZEL, and checks that these tests fail. Run it on a clean tree.
 """
 import os
 import random
@@ -21,6 +24,15 @@ from reader import F32, F64, I32, I64, Module, leb
 MODULE = ROOT + '/wasm/aot/tests/small.wasm'
 CHECK = ROOT + '/bazel-bin/aotcheck/aotcheck'
 WAYS = [('alone', 1 << 40), ('lazy', 1 << 40), ('lazy', 97), ('native', 1 << 40), ('native', 1000), ('native', 97), ('native', 23)]
+
+PLANTED = [
+    ('unsigned less and greater are swapped', "'eq ne lt_s lt_u gt_s gt_u le_s", "'eq ne lt_s gt_u gt_s lt_u le_s"),
+    ('an operand is not copied before its local is set', '                self.settle(i)\n', ''),
+    ('a saved frame loses a local', '        bits = self.live.get(at, -1)\n',
+     '        bits = self.live.get(at, -1)\n        bits = bits & ~4 if bits > 0 else bits\n'),
+    ('a call that has begun is made again after a pause', '% (at, after, args)', '% (at, at, args)'),
+    ('a loop that is entered after a pause gets a wrong local', "'v[%d]' % i", "'v[%d]' % (i ^ (i == 3))"),
+]
 
 INTS = [0, 1, 2, 3, 7, 8, 31, 32, 33, 63, 64, 100, 255, 256, 0x7fff, 0x8000, 0xffff, 0x10000]
 VALUES = {
@@ -127,7 +139,30 @@ def run(how, slice_, module, script):
     return lines
 
 
+def planted(bazel):
+    path, missed = ROOT + '/wasm/aot/translate.py', 0
+    with open(path) as f:
+        text = f.read()
+    for what, old, new in PLANTED:
+        assert text.count(old) == 1, old
+        try:
+            with open(path, 'w') as f:
+                f.write(text.replace(old, new))
+            built = subprocess.run([bazel, 'build', '-c', 'opt', '//aotcheck'], cwd=ROOT, capture_output=True)
+        finally:
+            with open(path, 'w') as f:
+                f.write(text)
+        found = built.returncode == 0 and subprocess.run([sys.executable, __file__], capture_output=True, text=True)
+        ok = found and found.returncode == 1 and 'FAIL' in found.stdout
+        missed += not ok
+        print('CAUGHT' if ok else 'NOT BUILT' if not found else 'MISSED', what, flush=True)
+    print('build //aotcheck again: it still has the last bug')
+    sys.exit(missed > 0)
+
+
 def main():
+    if '--planted' in sys.argv:
+        planted(sys.argv[sys.argv.index('--planted') + 1])
     cases = int(sys.argv[1]) if len(sys.argv) > 1 else 12
     module = open(MODULE, 'rb').read()
     m, names, bad = Module(module), exports(module), 0
