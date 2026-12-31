@@ -921,7 +921,7 @@ Totality: no panic, no overflow, no index out of bounds, and termination, whatev
 and its styles hold. Huge, negative and percentage lengths are clamped to ±2^36 1/64 pixels, and
 every loop has a measure.
 
-Twenty planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (three are in
+Twenty-one planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (three are in
 `visual`): a grid line's `-start` suffix cut from a shorter name, auto-repeat trusting its
 group to end inside the track list, auto-placement reading an item's flag without checking it
 is there, a grid area's size reading a track start past the end, an inline atom's box placed without checking it exists, line breaking that stops
@@ -931,7 +931,7 @@ sharing a table's extra width over columns that want none, a `viewBox` of three 
 four, walking up from a float to the root with no bound, laying a box out again beside floats
 past its own index, looking for room beside floats without counting the tries, finding a
 positioned box's containing block reading a box past the end, an offset added without
-saturating, the paint-order loop with a budget that may never run out, and walking up for the
+saturating, a box laid out anew beside floats with no less fuel, the paint-order loop with a budget that may never run out, and walking up for the
 clips around a box reading an ancestor past the end are all refused.
 
 `Doc::stop` ends a layout from outside: the loops over boxes, lines, floats and frames look at it,
