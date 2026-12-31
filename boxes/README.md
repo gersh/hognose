@@ -161,7 +161,8 @@ control with the keyboard.
   fixed` (the columns' widths, then the first row's cells', the rest evenly,
   `table-layout-fixed.html`), `visibility: collapse` on rows and columns (a
   collapsed column takes its width and a spacing away, and rows stay as tall as they were without
-  it; a cell only in collapsed ones is drawn and hit nowhere, `collapsed-columns.html`), `rowspan` (cells below skip the columns a cell
+  it; a cell only in collapsed ones is drawn and hit nowhere, `collapsed-columns.html`,
+  where Chromium draws it nowhere either but still gives a click on its unseen words to it), `rowspan` (cells below skip the columns a cell
   above spans down into; 0 spans to the table's last row; a spanning cell taller than its rows
   grows them as Blink does: the rows without a set height by their heights, else the empty ones
   evenly, else all; hit testing puts its rows under it),

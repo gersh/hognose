@@ -31,6 +31,9 @@ new; the README has what is verified and how it is tested.
   beside, and stands at the item's border edge, not inside its padding.
 - **`:defined` on a page without scripts** (or whose policy refuses them) no longer matches custom
   elements in the window, as nothing can have defined them (live.com's header).
+- **Transitions start with their first frame.** One that began in a layout was timed from the
+  layout's start, so on a large page a menu could fade away between two steps of the pointer
+  (whatsapp.com's); it is now timed from its end, as Web Animations has it.
 - **Baselines from boxes.** Layout containment leaves a box without one (github.com), and that of
   a scroll container is within its border box (mirror.co.uk).
 - **Collapsed table columns** keep their rows as tall as they were without the collapse, and

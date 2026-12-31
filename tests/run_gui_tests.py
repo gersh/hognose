@@ -1085,6 +1085,40 @@ def case_defined(base):
     finally:
         g.close()
 
+SITE['/slowmenu.html'] = STYLE + """<style>
+#m { height: 30px; background: #0000ff }
+#p { position: absolute; left: 0; top: 50px; width: 200px; height: 60px; background: #ff0000; opacity: 0; visibility: hidden; transition: opacity .15s, visibility 0s .15s }
+#m:hover #p, #p:hover { opacity: 1; visibility: visible; transition-delay: 0s }
+#p a { display: block; height: 60px }
+</style><div id=m><div id=p><a href="/green.html">item</a></div></div><div style="height: 100px"></div>""" + '<p>Some <b>words</b> of a long page, <i>laid out</i> again.</p>' * 4000
+
+def case_slow_menu(base):
+    """A menu that fades once the pointer leaves it is still there as the pointer comes to it
+    over a gap, though each step lays out a page that takes longer than the fading."""
+    g = Gui(base + '/slowmenu.html')
+    try:
+        c = g.connect()
+        c.pointer(300, BAR + 10, 0)
+        for _ in range(40):
+            c.request(False)
+            c.message()
+            if near(at(c, 150, BAR + 80), RED):
+                break
+            time.sleep(0.05)
+        expect(c, 150, BAR + 80, RED, 'the menu open')
+        c.pointer(150, BAR + 40, 0)   # the gap
+        c.pointer(150, BAR + 80, 0)
+        c.click(150, BAR + 80)
+        for _ in range(100):
+            c.request(False)
+            c.message()
+            if near(at(c, 100, BAR + 20), GREEN):
+                break
+            time.sleep(0.05)
+        expect(c, 100, BAR + 20, GREEN, "the menu's item was followed")
+    finally:
+        g.close()
+
 def case_before_scripts(base):
     """A page shows as parsed while its scripts are on their way and run, then as they leave it:
     the red block shows while the script that adds a green block takes 2.5 s to come."""
