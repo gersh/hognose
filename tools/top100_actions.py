@@ -426,8 +426,14 @@ def scroll_to(w, laid, x, y):
 
 def request_of(w, web):
     """The first request after the action, once what it brought is shown. (A click that goes
-    anywhere starts the load at once.)"""
+    anywhere starts the load at once, but on a busy machine the request may come later than five
+    still frames: it is waited for as long as Chromium's is, 3 s.)"""
     w.settle()
+    until = time.time() + 3
+    while not web.asked and time.time() < until:
+        time.sleep(0.06)
+    if web.asked:
+        w.settle()
     return web.asked[0] if web.asked else None
 
 
