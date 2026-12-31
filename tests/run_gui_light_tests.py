@@ -67,7 +67,15 @@ SITE['/lazy.html'] = STYLE + block('#ff0000', id='b') + ("<div style='height:200
 # Laid out again, all of it, soon after it shows.
 SITE['/grows.html'] = STYLE + block('#ff0000', id='top') + '<p>x</p>' * 20000 + "<script>setTimeout(() => { document.getElementById('top').style.background = '#0000ff'; }, 300)</script>"
 # Its painting takes minutes: each positioned element of a paragraph is looked for in all of it.
-SITE['/longlayout.html'] = STYLE + block('#ff0000') + LINK + '<p>' + "<span style='position:relative'>x </span>" * 60000
+for n in (10000, 40000):
+    SITE[f'/lines{n}.html'] = STYLE + '<div><span>one</span> <b>two</b></div>' * n + block('#ff0000')
+SITE['/inner.html'] = STYLE + block('#ff0000', id='b') + "<div id=d></div><script>d.innerHTML = '<b>x</b>'.repeat(25000); d.innerHTML = ''; b.style.background = '#00aa00';</script>"
+SITE['/toomany.html'] = STYLE + block('#ff0000') + "<div id=d></div><script>for (let i = 0; i < 4; i++) d.innerHTML = '<b>x</b>'.repeat(100000);</script>"
+SITE['/longpage.html'] = STYLE + block('#ff0000') + '<p>Some words in a <b>paragraph</b>.</p>' * 30000
+SITE['/longlayout.html'] = STYLE + block('#ff0000') + LINK + ''.join(f'<div style="float:left;width:{k % 7 + 1}px;height:{k % 900 + 1}px"></div>' for k in range(120000))
+# Deep in boxes that clip, many boxes over the others; and many inline elements drawn apart.
+SITE['/clipped.html'] = STYLE + block('#ff0000') + '<div style="overflow:hidden;position:relative">' * 1500 + '<div style="position:absolute">x</div>' * 20000
+SITE['/apart.html'] = STYLE + block('#ff0000') + '<p>' + "<span style='position:relative'>x </span>" * 20000
 
 def wait_for(c, x, y, color, seconds, what):
     """Takes updates until the pixel is `color`; how long that took."""
@@ -464,6 +472,97 @@ def case_scroll_during_layout(base):
         soon(wait_for(c, 20, BAR + 20, 0xffffff, 10, 'the page below'), 'scrolling')
         wheel(c, 8)
         wait_for(c, 20, BAR + 20, BLUE, 30, 'the change')
+    finally:
+        gui.close()
+
+def case_many_lines(base):
+    """Four times as many blocks of inline elements take about four times as long, not sixteen."""
+    took = []
+    for n in (10000, 40000):
+        gui = Gui(None, ['--no-js'])
+        try:
+            c = gui.connect()
+            before = cpu(gui)
+            go_to(c, base + f'/lines{n}.html')
+            loads(c, 60)
+            took.append(cpu(gui) - before)
+        finally:
+            gui.close()
+    assert took[1] < 8 * took[0], '%.2f s of CPU, then %.2f s' % tuple(took)
+
+def case_many_apart(base):
+    """Pages with many boxes over the others are drawn in a moment."""
+    for page in ('/clipped.html', '/apart.html'):
+        gui = Gui(None, ['--no-js'])
+        try:
+            c = gui.connect()
+            go_to(c, base + page)
+            loads(c, 60)
+            assert near(at(c, 100, BAR + 20), RED), page
+            assert cpu(gui) < 6, '%s: %.2f s of CPU' % (page, cpu(gui))
+        finally:
+            gui.close()
+
+def loads(c, seconds):
+    """Waits until the loading strip has come and gone."""
+    until, seen = time.time() + seconds, None
+    while seen is None or time.time() - seen < 0.5:
+        assert time.time() < until, 'still loading'
+        c.request(True)
+        c.sock.settimeout(1)
+        try:
+            c.message()
+        except TimeoutError:
+            pass
+        if g.strip_shown(c):
+            seen = time.time()
+
+def case_inner_html(base):
+    """25,000 elements put in and taken out at once take a moment, not a minute."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/inner.html')
+        comes(c, 100, BAR + 20, GREEN, 15, 'the script\'s end')
+        assert cpu(gui) < 6, '%.2f s of CPU' % cpu(gui)
+    finally:
+        gui.close()
+
+def case_too_many(base):
+    """A page with more nodes than are laid out gets a notice, and takes no memory for them."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/toomany.html')
+        comes(c, W - 5, H - 10, NOTICE, 40, 'the notice')
+        for l in open(f'/proc/{gui.p.pid}/status'):
+            if l.startswith('VmHWM'):
+                assert int(l.split()[1]) < 1e6, l
+        idle(gui, 'given up')
+    finally:
+        gui.close()
+
+def case_strip_until_shown(base):
+    """The loading strip runs until the page is laid out and drawn, not only until it has come."""
+    gui = Gui(None, ['--no-js'])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/longpage.html')
+        until, seen = time.time() + 30, None
+        while at(c, 20, BAR + 20) != RED:
+            if g.strip_shown(c):
+                seen = time.time()
+            # (It is out of sight for a moment at each turn.)
+            assert seen is None or time.time() - seen < 0.4, 'the strip ended before the page was there'
+            assert time.time() < until, 'the page never came'
+            c.request(True)
+            c.message()
+        assert seen, 'no strip'
+        while g.strip_shown(c):
+            assert time.time() < until, 'the strip runs on'
+            c.request(True)
+            c.message()
+        idle(gui, 'once loaded')
     finally:
         gui.close()
 

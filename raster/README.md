@@ -28,7 +28,8 @@ text::text(canvas, font, cache, utf8, x_26_6, baseline, size, argb) -> pen x
 - Totality: no panic, no overflow, no index out of bounds, and termination, whatever the
   coordinates and sizes (negative, huge, or past the canvas), and whatever the image or glyph
   buffers hold (too short is drawn as transparent).
-- So every write is to a pixel of the canvas.
+- So every write is to a pixel of the canvas, also one that goes on with pixels it is given
+  (`Canvas::resumed`: refused unless there are as many as the canvas has).
 - A rounded pixel's coverage is at most 16 of its 16 sample points.
 
 `warp` (what a group drew put where a 3 × 3 matrix maps it, for `transform`: turned, mirrored,

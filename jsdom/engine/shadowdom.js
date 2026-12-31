@@ -104,7 +104,7 @@
     get innerHTML() { return kids(id(this)).map((k) => outerOf(k)).join(''); }
     set innerHTML(v) {
       const r = id(this), h = hostOf.get(r);
-      const f = dom(PARSE_FRAGMENT, h, 0, 0, v === null ? '' : String(v));
+      const f = parseInto(h, v === null ? '' : String(v));
       if (f < 0) fail('SyntaxError');
       owners[f] = ownerOf(r);
       replaceAll(r, kids(f).length ? f : -1);

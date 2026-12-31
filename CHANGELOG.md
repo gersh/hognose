@@ -11,10 +11,12 @@ new; the README has what is verified and how it is tested.
   native code; that the code does what the module does is tested, not proved.
 - **The window always answers.** A page's scripts, its layout, its painting and the fetches after
   its load run in threads of their own; the window goes on drawing, scrolling and switching tabs
-  over the page as it last was. Tabs load side by side: one load doesn't wait for another.
+  over the page as it last was. Tabs load side by side: one load doesn't wait for another. The
+  loading strip runs until the page is drawn with all it loaded, and a page with no pictures or
+  frames is laid out once, not twice.
 - **Pages that never end are stopped,** with a notice that says what was: scripts (loops, promise
   jobs, regular expressions, workers) after 8 s of processor time without a change to the page, a
-  layout or painting after 8 s, and a page that keeps sending the browser on after 20 loads. The
+  layout or painting after 8 s (or at once with over 600,000 nodes), and a page that keeps sending the browser on after 20 loads. The
   page's links go on working. Escape or closing the tab ends a load's scripts, and a click that
   comes while the scripts are busy is heard after.
 - **A page at work by itself leaves the processor alone.** Once loaded, its timers, animations and
@@ -22,9 +24,16 @@ new; the README has what is verified and how it is tested.
   behind another nearly nothing. Timers are kept in a heap, and those nested more than five deep
   wait 4 ms at least, as the HTML standard says.
 - **Faster layout of boxes in boxes.** 200 nested `overflow: hidden` boxes with a float in each
-  took 9 s to lay out and take 0.1 s; a layout reads the page's style sheets once; adding 5,000
-  event listeners takes 2 s, not 90; a document nested 100,000 deep is parsed in proportion to its
-  size. The script engine starts only for pages that have scripts or event handlers.
+  took 9 s to lay out and take 0.1 s; 20,000 positioned boxes in 1,500 that clip, 33 s and now
+  1.1 s; a layout reads the page's style sheets once; a paragraph of 20,000 positioned inline
+  elements took over 20 s to draw and takes half a second, and 50,000 blocks of inline elements
+  19 s and now 5 s. 100,000 elements each in the last took 28 s to parse and lay out and take 1.3 s.
+- **Faster changes by scripts.** `innerHTML` with 25,000 elements took over a minute and takes under
+  a second, since the browser no longer goes through the whole document for each; adding 5,000
+  event listeners takes 2 s, not 90. An attribute, text or field set to what it is already lays
+  nothing out. The script engine starts only for pages that have scripts or event handlers.
+- **Scripts in markup set by `innerHTML`, `outerHTML` or `insertAdjacentHTML` don't run,** as the
+  HTML standard says.
 - **Less memory for pictures.** A decoded image is held once however often the page shows it, and
   a canvas's pixels aren't copied to be drawn. A page's canvases hold 256 MB at most.
 - **Large pages take a third of the memory and half the time.** The box properties' cascade kept

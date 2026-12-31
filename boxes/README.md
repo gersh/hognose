@@ -934,6 +934,15 @@ positioned box's containing block reading a box past the end, an offset added wi
 saturating, the paint-order loop with a budget that may never run out, and walking up for the
 clips around a box reading an ancestor past the end are all refused.
 
+`Doc::stop` ends a layout from outside: the loops over boxes, lines, floats and frames look at it,
+and the layout ends early with what it has, still total. `gui` sets it for a page that takes too
+long.
+
+Boxes laid out anew beside floats, in boxes that hold floats, share one fuel (`beside.rt`): each
+takes some from those around it, so that 200 nested ones take no more turns than their number and
+the fuel allow. (Past the fuel a box keeps the width it had: percentages of widths more than three
+such boxes deep can then differ from Chromium's.)
+
 Not proved: that the layout is CSS's. The tests check that.
 
 ## How it is tested

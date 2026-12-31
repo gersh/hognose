@@ -33,6 +33,10 @@ bazel-bin/browse/browse --js --engine jsdom/engine/engine.wasm URL       # the l
   buttons. It also does what typing does. It has `fetch` (with `Headers`, `Response` and `FormData`)
   and `XMLHttpRequest`, and tells the browser which elements have click listeners and what each
   changed form control shows.
+- **`engine/timers.js`** keeps the timers in a heap, by when they are due and then by which was set
+  first; one nested more than five deep waits 4 ms at least (HTML §8.7).
+- **`src/same.rt`** says when an attribute, a text or a control is set to what it is already: such a
+  call leaves the page as unchanged, so nothing is laid out for it.
 - **`src/lib.rt`** answers the calls: about 40 operations, such as reading a node's kind, parent,
   children, name, attributes or text, creating nodes, inserting and removing them, cloning,
   serializing, parsing a fragment or a document, running selectors (the `css` crate's matcher), and
@@ -144,6 +148,8 @@ and aren't checked in.
 | `framescripts.html` | a frame runs its scripts (one fetched, one inline in strict mode) and its body's `onload`; their top-level `var`, `let`, `const`, `function` and `class` are live on `contentWindow` both ways; an error goes to the frame's `onerror`, not the page's | 0.2 s |
 | `messaging.html` | `postMessage` to the window (and not to another origin); a `MessageChannel`; a port transferred and used on the other side; `DataCloneError`, `SyntaxError` and the port's illegal constructor | 0.1 s |
 | `filereader.html`, `textdecoder.html` | `FileReader` as text, `ArrayBuffer` and data URL, a second read refused, `abort()`; `TextDecoder` labels, byte order marks, windows-1252, UTF-16, `fatal` and streaming | 0.1 s |
+| `timers.html` | `setTimeout`'s order, nested ones 4 ms apart from the sixth on, `setInterval`, clearing, 900 timers set backwards, 2,000 messages; 5,000 listeners added and removed. As in Chromium | 1.8 s |
+| `fragments.html` | fragments put in first, in the middle and last; all children replaced, with a range and an observer on them; the scripts in what is put in, in order, one taken out by another, and those in `innerHTML`, which don't run. As in Chromium | 0.1 s |
 | `microtasks.html` | promise jobs run after each listener of an event the browser fires, but not between the listeners of a script's `click()` | 0.1 s |
 | `shadowtree.html` | the tree the browser lays out (`--composed`): a closed root in its host's place, named slots with their assigned nodes and fallbacks, an unassigned child left out, a declarative root, manual assignment, shadow `<style>`s left out | 0.1 s |
 | `shadowstyle.html` | a shadow tree's sheet rewritten and scoped: `:host`, `:host(.x)`, `::slotted()`, `@media` inside, a change sent again; then the styles `cssdump` computes for the composed tree, where the page's `#card p` doesn't reach the shadow tree's `p`, nor the tree's own `body p` (whose `body` is outside it; scoping only a selector's last compound fails it, tried) (it does with `css::cascade::in_shadow` ignored: planted bug, tried and reverted) | 0.2 s |

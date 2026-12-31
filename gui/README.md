@@ -45,7 +45,8 @@ the page the last one left.
 - **Pages before their scripts and pictures:** a page shows as parsed as soon as its HTML and
   style sheets are in, while its scripts come and run (a `<noscript>` still shows nothing); then
   as the scripts leave it, at the same scroll; then its pictures (fetched six at a time) are
-  added as they come. What is typed and checked meanwhile
+  added as they come. The blue strip under the bar runs until the page is drawn with all of it. A
+  page that has neither pictures nor frames isn't laid out again for them. What is typed and checked meanwhile
   is kept: the scripted page shows it, and its scripts hear of it once the load is done.
 - **Resizing:** a viewer that takes ExtendedDesktopSize (TigerVNC, noVNC with "remote
   resizing") is told the window takes SetDesktopSize; asking for a size (kept within 200 × 100 and
@@ -98,7 +99,8 @@ the page the last one left.
     worker): after 8 s of processor time that changes nothing on the page, or 30 s in all. The
     engine's memory is freed, and the page stays, its links and fields working as on a page
     without scripts;
-  - a layout, with its painting, that takes 8 s of processor time (`watch.rt`): the page stays as
+  - a layout, with its painting, that takes 8 s of processor time (`watch.rt`), or that has more
+    than 600,000 nodes to lay out, those scripts took out of the page among them: the page stays as
     it was last laid out, and is not laid out again until the window changes size;
   - a page that sends the browser on, to itself or to others, 20 times in a row, each within 10 s
     of the last and without the user doing anything.
@@ -193,10 +195,13 @@ and that a page keeps within some amount of memory. The tests check those.
 
 ## How it is tested
 
-`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot: scripts that never end,
-at load and after it (the window must answer, stop them, say so and go on), a load behind another
-tab, Escape, a click while the scripts are busy, and an image and canvases that would fill the
-memory. `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
+`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 29 cases: scripts, promise
+jobs, regular expressions, workers, navigations and layouts that never end, at load and after it
+(the window must answer, stop them, say so and go on); endless timers and animations and busy
+workers, which must leave the processor alone; loads side by side and behind another tab; a fetch
+and a scroll while the page is busy; Escape; a click while the scripts are busy; pages of many
+elements, whose time must grow with their size and not its square; and an image, canvases and
+nodes that would fill the memory. `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
 heavy pages.
 
 `tests/run_gui_moving_tests.py` runs transitions in real time: a hovered box, a menu with a delay,
@@ -206,7 +211,7 @@ the focus, a script's class, and that a page at rest is not laid out and uses no
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and
 what the site was asked for. After every step, the framebuffer built from incremental updates
 (CopyRect, ZRLE or Raw) must equal a full update of the same moment, which checks the damage and
-the copies. 61 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
+the copies. 62 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
 
 - the first frame; a link, back, forward, reload, Alt+Left; a link without scripts;
 - the wheel (with a CopyRect), Page Down, Home, End, and no update when nothing moved; a

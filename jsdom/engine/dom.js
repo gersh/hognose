@@ -33,7 +33,8 @@
     MATCHES = 25, BY_ID = 26, CONTENT = 27, TEXT_CONTENT = 28, SYSTEM_ID = 29,
     CREATE_DOCUMENT = 30, PARSE_DOCUMENT = 31, PARSE_FRAGMENT = 32, PARSE_URL = 33,
     CREATE_DOCTYPE = 34, NS_URI = 35, EVENT = 37, FETCH = 38, NAVIGATE = 39, CLICKABLE = 40,
-    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48, DECODE_BYTES = 50, SHADOW = 51, ASSIGN = 52, SHADOW_CSS = 53, RAW = 54;
+    CONTROL = 41, LAST = 42, COOKIE = 43, DECODE = 44, PARSE_XML = 45, STORAGE = 46, POLICY = 48, DECODE_BYTES = 50, SHADOW = 51, ASSIGN = 52, SHADOW_CSS = 53, RAW = 54,
+    ACTIVE = 55;
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml', SVG_NS = 'http://www.w3.org/2000/svg',
     MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
@@ -369,7 +370,7 @@
         addedNodes: makeStatic(moved.map(wrap)), previousSibling: wrap(prevSib), nextSibling: wrap(before),
       });
     }
-    for (const m of moved) connected(m);
+    connected(moved);
     return node;
   }
   function remove(node) {
@@ -413,19 +414,24 @@
       Object.defineProperty(Object.getPrototypeOf(f), 'constructor', { value: stub, writable: true, configurable: true });
     }
   }
+  // Markup parsed as what is in `ctx`, as a fragment: its scripts never run (HTML §13.4: the
+  // parser marks them started). -1 if it can't be.
+  function parseInto(ctx, html) {
+    const f = dom(PARSE_FRAGMENT, ctx, 0, 0, html);
+    if (f >= 0) for (const s of doml(ACTIVE, f, 0) || []) if (local(s) === 'script') state(wrap(s)).started = true;
+    return f;
+  }
   // Scripts inserted into a document run when they are connected: here, inline ones do (those
-  // the policy allows).
-  function connected(n) {
-    if (!running || typeOf(n) !== 1) return;
-    if (rootOf(n) !== 0) return;
-    // The scripts and frames in what was put in: one question to the browser for a whole subtree.
-    const name = local(n);
-    const inside = doml(QUERY, n, 1, 0, 'script,iframe,frame') || [];
-    if (name === 'iframe' || name === 'frame' || (inside.length && inside.some((x) => local(x) !== 'script'))) {
-      frameLoaded(n);
-    }
-    const scripts = name === 'script' && dom(NS, n) === 0 ? [n] : inside.filter((x) => local(x) === 'script');
-    for (const s of scripts) {
+  // the policy allows). `moved` are the nodes put in, one after another in one parent.
+  function connected(moved) {
+    if (!running || !moved.length || rootOf(moved[0]) !== 0) return;
+    // The scripts and frames in what was put in: one question to the browser for all of it.
+    const inside = doml(ACTIVE, moved[0], moved.length - 1) || [];
+    if (!inside.length) return;
+    for (const f of inside) if (local(f) !== 'script') frameLoaded(f);
+    for (const s of inside) {
+      // (One script may have taken out the next.)
+      if (local(s) !== 'script' || rootOf(s) !== 0) continue;
       const w = wrap(s), st = state(w);
       if (st.started || doms(GET_ATTR, s, 0, 0, 'src') !== null) continue;
       if (!inlineAllowed(doms(GET_ATTR, s, 0, 0, 'nonce') || '')) { st.started = true; continue; }
@@ -1396,7 +1402,8 @@
       if (shadowIncludingAncestor(node, n)) fail('HierarchyRequestError');
     }
     const doc = docFor(n);
-    for (const k of removed) { transient(k, n); dom(REMOVE, k); owners[k] = doc; }
+    // (From the last: the browser finds it at once.)
+    for (let i = removed.length - 1; i >= 0; i--) { transient(removed[i], n); dom(REMOVE, removed[i]); owners[removed[i]] = doc; }
     changed(n);
     if (node >= 0 && typeOf(node) === 11) for (const m of added) rangesRemove(m, node);
     if (node >= 0) {
@@ -1408,7 +1415,7 @@
       if (obs && typeOf(node) === 11 && added.length) record('childList', node, { removedNodes: makeStatic(added) });
     }
     if (observers.length && (removed.length || added.length)) record('childList', n, { addedNodes: makeStatic(added), removedNodes: makeStatic(removed) });
-    for (const m of added) connected(m);
+    connected(added);
   }
   // A character data node's data, without a processing instruction's mark.
   function dataOf(n) {
@@ -2101,7 +2108,7 @@
     set innerHTML(v) {
       const n = id(this);
       const target = isTemplate(n) ? dom(CONTENT, n) : n;
-      const f = dom(PARSE_FRAGMENT, n, 0, 0, v === null ? '' : String(v));
+      const f = parseInto(n, v === null ? '' : String(v));
       if (f < 0) fail('SyntaxError');
       owners[f] = docFor(n);
       replaceAll(target, kids(f).length ? f : -1);
@@ -2112,7 +2119,7 @@
       if (p < 0) return;
       if (typeOf(p) === 9) fail('NoModificationAllowedError');
       const ctx = typeOf(p) === 11 ? dom(CREATE_ELEMENT, 0, 0, 0, 'body') : p;
-      const f = dom(PARSE_FRAGMENT, ctx, 0, 0, String(v));
+      const f = parseInto(ctx, String(v));
       owners[f] = docFor(n);
       // "Replace this with fragment within this's parent": one record.
       wrap(p).replaceChild(wrap(f), this);
@@ -2127,7 +2134,7 @@
         if (typeOf(ctx) === 11) ctx = dom(CREATE_ELEMENT, 0, 0, 0, 'body');
       } else if (where === 'afterbegin' || where === 'beforeend') ctx = n;
       else fail('SyntaxError', 'Bad position');
-      const f = dom(PARSE_FRAGMENT, ctx, 0, 0, String(html));
+      const f = parseInto(ctx, String(html));
       owners[f] = docFor(n);
       adjacent(n, where, f);
     }

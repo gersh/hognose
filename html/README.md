@@ -64,9 +64,11 @@ Parse errors are not reported or compared.
 
 ## Limits
 
-- **Quadratic in nesting depth.** Each start tag's scope checks walk the stack of open elements, as
-  the spec's algorithms do. 16,000 nested `<div>`s take about 1 s; 48,000 nested table cells take
-  6 s. The standard lets implementations cap depth, and browsers do; this one doesn't yet.
+- **Quadratic in nesting depth, in places.** A start tag's scope checks walk the stack of open
+  elements, as the spec's algorithms do. The one nearly every tag makes, for an open `<p>`, is kept
+  as the stack grows (`Builder::p_near`), so 100,000 nested `<div>`s take a fraction of a second;
+  48,000 nested table cells take 2.5 s, most of it to print them. The standard lets
+  implementations cap depth, and browsers do; this one doesn't yet.
 - **A reprocessing cap** of 64 steps per token (see `../BROWSER_PLAN.md`). It has never been reached.
 - No scripting, no `document.write`, no encoding sniffing (input is taken as UTF-8), no declarative
   shadow roots, no sanitizer, no template `for` patching.

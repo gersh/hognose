@@ -96,10 +96,43 @@ pub fn collect(b: &mut Browser) -> bool {
     b.painter.last = Some(drawn);
     b.painter.glyphs = Some(glyphs);
     b.dirty = true;
-    if !b.page.urgent && !early_shown(b) && b.page.live.able {
+    settle(b);
+    if !b.page.urgent && !early_shown(b) && b.page.settling.is_none() && b.page.live.able {
         crate::share::pay(&mut b.page.purse, micros);
     }
     true
+}
+
+/// The page is laid out with all its load brought, if the load is over: once that is drawn, the
+/// page is loaded.
+#[partial]
+#[unconfined]
+pub fn laid(b: &mut Browser) {
+    let serial = b.page.serial;
+    if let Some(s) = &mut b.page.settling {
+        if s.serial.is_none() {
+            s.serial = Some(serial);
+        }
+    }
+    settle(b);
+}
+
+/// Ends the loading strip if the page is drawn as its load left it, or never will be.
+#[partial]
+#[unconfined]
+fn settle(b: &mut Browser) {
+    let serial = match &b.page.settling {
+        Some(s) => s.serial,
+        None => return,
+    };
+    let drawn = match (&b.painter.last, serial) {
+        (Some(d), Some(s)) => d.of.serial >= s && d.of.serial >= b.page.shown_from,
+        _ => false,
+    };
+    if drawn || b.page.arranged.is_none() && serial.is_some() || b.page.trouble != crate::stopped::NONE {
+        b.page.settling = None;
+        b.dirty = true;
+    }
 }
 
 /// Starts drawing the page as `of` has it.
@@ -192,6 +225,31 @@ fn page_pixels(b: &mut Browser) -> Vec<u32> {
     vec![blank; width.min(4096) * height.min(4096)]
 }
 
+/// How often the loading strip moves, in milliseconds: the whole window is drawn for it.
+const STRIP: u64 = 60;
+
+/// Since when the page the window shows, or is to show, has been loading, if it is.
+#[partial]
+#[unconfined]
+fn strip_since(b: &Browser) -> Option<Option<std::time::Instant>> {
+    match (&b.loading, &b.page.settling) {
+        (Some(l), _) => Some(l.started),
+        (None, Some(s)) => Some(s.started),
+        (None, None) => None,
+    }
+}
+
+/// Whether the loading strip is to be drawn at another place than it was, which counts as drawn.
+#[partial]
+#[unconfined]
+pub fn strip_moves(b: &mut Browser) -> bool {
+    let Some(started) = strip_since(b) else {
+        return false
+    };
+    let at = crate::turn::elapsed(started) / STRIP;
+    core::mem::replace(&mut b.strip, at) != at
+}
+
 /// Where the loading strip is `ms` milliseconds in, in a window `w` wide: its left and length.
 fn strip_at(ms: u64, w: usize) -> (i64, i64) {
     let span = w.min(65536).max(1) as i64;
@@ -241,16 +299,9 @@ pub fn draw(b: &mut Browser) -> Vec<u32> {
     field.extend(crate::find::zoom_label(b));
     field.extend(crate::stopped::notice(b));
     paint(field.as_slice(), &mut c, fonts.as_slice(), &mut b.caches, &[], 0);
-    if let Some(l) = &b.loading {
+    if let Some(started) = strip_since(b) {
         // While a page loads, a blue strip runs along the bar's lower edge.
-        let ms: u64 = match (l.started, std::time::Instant::try_now()) {
-            (Some(a), Ok(now)) => {
-                let d = now.duration_since(a);
-                d.as_secs().saturating_mul(1000).saturating_add(d.subsec_millis() as u64)
-            }
-            _ => 0,
-        };
-        let (x, len) = strip_at(ms, w);
+        let (x, len) = strip_at(crate::turn::elapsed(started), w);
         c.fill(raster::Rect { x, y: BAR as i64 - 3, w: len, h: 3 }, 0xff1a73e8);
     }
     c.into_pixels()

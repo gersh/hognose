@@ -239,6 +239,8 @@ Ten planted bugs were refused by the prover:
 | `src/dump.rt` | the text dumps that `cssdump` prints, for the tests |
 | `proofs/Invariants.antt` | loop invariants and termination measures |
 
+A cascade given a flag (`css::stop`) looks at it once for each rule and node, and ends early when it is set.
+
 ## How matching works
 
 Matching works on sets, with no backtracking. Take `A > B C` as an example:
