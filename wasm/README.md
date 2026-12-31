@@ -247,3 +247,28 @@ on as little as 23 units at a time. `wasm/aot/tests/make_small.py` writes that m
 **Not translated:** `memory.grow` (it replaces the memory; the function that has it stays with the
 interpreter), references, SIMD, more than one result, globals but the first two, and `call_indirect`
 through a table that the module's code can change.
+
+**The script engine**, `jsdom/engine/engine.wasm`, was built and proved whole this way: nine crates
+of at most 110,000 bytes of Wasm, all functions but `sbrk`, in about 22 minutes, on a machine that
+was doing other work. The prover's caches take 0.55 to 0.7 GB of disk for each crate. No target of
+the browser names it yet. To try it, `jspage` was linked with it for a while (that change isn't
+here): 30 of 30 of `jsdom/tests/pages` print what they print on the interpreter alone, and so did
+four pages of plain scripts, in less time (user time, the best of 3, with other work running, so
+only the ratio says something):
+
+| script | interpreter | native |
+|---|---|---|
+| `fib(27)` | 1.48 s | 0.07 s |
+| arithmetic and an array, 1.5 million turns | 5.5 s | 0.21 s |
+| `JSON` and a regular expression on 20,000 objects, ten times | 29.2 s | 0.58 s |
+| recursion 3,000 deep, and without end | 0.28 s | 0.02 s |
+
+What is left for whoever links it with the browser:
+
+- **Snapshots.** `jsdom/src/snapshot.rt` takes the interpreter's compiled code of the running
+  functions into its digest, and lazily compiled code isn't there yet at that point, so a snapshot
+  was refused and the engine started without it.
+- **Fuel.** Native code takes one unit for a call or a loop's turn, the interpreter one for an
+  instruction, so a budget lasts longer.
+- **Stack.** Native code goes 600 calls deep before the interpreter goes on. The recursion above ran
+  on a stack of 512 KB, and not on one of 256 KB.
