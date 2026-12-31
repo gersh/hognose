@@ -87,13 +87,12 @@ def cpu(gui):
 
 def wait_busy(gui):
     """Returns as soon as the page's scripts keep the processor busy, while they still do."""
-    end, was = time.time() + 20, cpu(gui)
+    end, was = time.time() + 20, [cpu(gui)] * 5
     while time.time() < end:
         time.sleep(0.05)
-        now = cpu(gui)
-        if now - was >= 0.04:
+        was = was[1:] + [cpu(gui)]
+        if was[-1] - was[0] >= 0.04:
             return
-        was = now
     raise AssertionError('the scripts were not busy')
 
 def peak(gui):
@@ -126,6 +125,22 @@ def case_runaway_timer(base):
         assert not near(at(c, W - 5, H - 10), NOTICE), 'the notice stayed on the next page'
     finally:
         gui.close()
+
+def case_busy_at_speed(base):
+    """Scripts in the middle of something get most of the time: the window's look for the user's events between their
+    steps waits at least as long as the kernel's clock ticks, so the steps can't be as short as those."""
+    shares = []
+    for _ in range(3):          # another program may take the processor meanwhile
+        gui = Gui(base + '/runaway.html', ['--engine', ENGINE])
+        try:
+            gui.connect()
+            wait_busy(gui)
+            start, was = time.time(), cpu(gui)
+            time.sleep(0.3)
+            shares.append((cpu(gui) - was) / (time.time() - start))
+        finally:
+            gui.close()
+    assert max(shares) > 0.55, 'shares of the time: ' + ' '.join('%.2f' % x for x in shares)
 
 def case_runaway_load(base):
     """A page whose script never ends as it loads: another tab opens at once, and what is typed

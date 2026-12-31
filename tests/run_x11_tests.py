@@ -11,7 +11,7 @@ Needs Xvfb and python-xlib (`pip install python-xlib`); without them the cases a
 it says so. Pixels are read back from the X server (GetImage on the root window), where pages
 paint known colours at known places.
 """
-import argparse, os, struct, subprocess, sys, tempfile, time
+import argparse, os, socket, struct, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUI = os.path.join(ROOT, 'bazel-bin/gui/gui')
@@ -69,11 +69,13 @@ class Session:
         cmd = ['Xvfb', self.d, '-screen', '0', '1000x800x24', '-nolisten', 'tcp']
         if auth:
             cmd += ['-auth', auth]
-        self.x = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 10
-        while not os.path.exists(f'/tmp/.X11-unix/X{number}') and time.time() < deadline:
-            time.sleep(0.05)
-        time.sleep(0.2)
+        # Now and then Xvfb ends as it starts, by itself: then it is started again.
+        for _ in range(5):
+            self.x = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if self.listens(10):
+                break
+            self.x.kill()
+            self.x.wait()
         env = dict(os.environ, DISPLAY=self.d)
         env.pop('XAUTHORITY', None)
         env['HOME'] = folder
@@ -91,6 +93,20 @@ class Session:
             except Exception:
                 time.sleep(0.1)
         time.sleep(1.5)
+
+    def listens(self, seconds):
+        """Whether the server takes connections, once it does or has ended."""
+        deadline = time.time() + seconds
+        while self.x.poll() is None and time.time() < deadline:
+            time.sleep(0.1)
+            with socket.socket(socket.AF_UNIX) as s:
+                try:
+                    s.connect(f'/tmp/.X11-unix/X{self.number}')
+                except OSError:
+                    continue
+            time.sleep(0.2)
+            return self.x.poll() is None
+        return False
 
     def pixel(self, x, y):
         raw = self.c.screen().root.get_image(x, y, 1, 1, X.ZPixmap, 0xffffffff).data
