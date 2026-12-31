@@ -8,7 +8,8 @@ had. tests/top100_left_out.json has those passed over (they refuse automated bro
 answer), and the report names them. Each site is fetched
 once from https://DOMAIN/ as tests/run_site_tests.py does it (the page as served, its style
 sheets put inline, its images fetched, scripts out, every font DejaVu Sans, the pseudo-elements' too) and kept in
-tests/sites/cache/top100/ (not in git). --chromium asks again for those that failed, through
+tests/sites/cache/top100/ (not in git), and from there in tests/sites/top100.tar.xz, which is
+(tools/top100_snapshots.py): a site that the cache lacks is unpacked from it. --chromium asks again for those that failed, through
 Playwright's Chromium, which some sites answer where they refuse a script; it says it is an
 automated browser, and a site that refuses it stays without a snapshot. Each snapshot is laid out by `boxdump` and by Chromium
 (Playwright's) at 1280 x 800, and scored:
@@ -31,6 +32,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tests'))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 import run_box_tests as T
 import pagecheck
+import top100_snapshots
 
 LIST = os.path.join(ROOT, 'tests/top100.json')
 LEFT_OUT = os.path.join(ROOT, 'tests/top100_left_out.json')
@@ -92,6 +94,15 @@ def pixels(a, b):
     return sum(ok) / len(ok)
 
 
+def ready(key=None):
+    """Unpacks the snapshots the cache lacks from the archive in the repository: those of the sites
+    whose names have `key` in them, if given."""
+    done = top100_snapshots.unpack(top100_snapshots.ARCHIVE, CACHE,
+                                   [s['domain'] for s in json.load(open(LIST)) if not key or key in s['domain']])
+    if done:
+        print(f'unpacked the snapshots of {len(done)} sites', flush=True)
+
+
 def scores(html, images):
     """(boxes, pixels, elements, seconds) of our layout and paint against Chromium's."""
     from PIL import Image
@@ -145,6 +156,8 @@ def main():
     ap.add_argument('--report', default=os.path.join(ROOT, 'TOP100.md'))
     ap.add_argument('--actions', default=os.path.join(ROOT, 'TOP100_ACTIONS.json'))
     a = ap.parse_args()
+    if not a.refresh:
+        ready(a.k)
     actions = json.load(open(a.actions)) if os.path.exists(a.actions) else {}
     rows = []
     for site in json.load(open(LIST)):

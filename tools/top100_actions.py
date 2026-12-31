@@ -706,6 +706,7 @@ def main():
         r = subprocess.run(['npm', 'root', '-g'], capture_output=True, text=True)
         os.environ['NODE_PATH'] = r.stdout.strip()
     alone()
+    top100.ready(a.k)
     if a.show:
         os.makedirs(a.show, exist_ok=True)
     actions = json.load(open(ACTIONS))

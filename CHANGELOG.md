@@ -5,6 +5,12 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **The top 100 sites' snapshots are in the repository.** `tests/sites/top100.tar.xz` (25.8 MB)
+  has the page and the images of each site, so the scores can be repeated anywhere.
+  `tools/top100_snapshots.py` packs it from the cache and unpacks what the cache lacks;
+  `tools/top100.py`, `tools/top100_actions.py` and `tools/light.py` do so by themselves. Before a
+  page is packed, what its site wrote for the visitor who fetched it is taken out (IP address,
+  guessed place, session tokens, keys), and nothing is packed if any is left. No score changed by it.
 - **A translator from WebAssembly to Rattle, not used yet.** `wasm/aot/translate.py` writes the
   script engine's functions as Rattle code, which is proved to end, never to panic and to stay
   within its memory with no proof written by hand. It is the first step to scripts that run as
