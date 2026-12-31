@@ -184,7 +184,15 @@ def main():
                 f'Boxes: elements whose border box is within 1 px of Chromium\'s. Pixels: the first screen\'s '
                 f'pixels within {PIXEL}/255 of Chromium\'s in each channel. A site passes at '
                 f'{BOXES_NEEDED:.0%} of boxes and {PIXELS_NEEDED:.0%} of pixels.\n\n')
-        f.write(f'**{passed} of {len(rows)} pass.**\n\n')
+        f.write(f'**{passed} of {len(rows)} pass.**')
+        done = [r for d, r in actions.items() if any(d == row[1] for row in rows)]
+        if done:
+            asked = [r for r in done if r['kind'] != 'none']
+            f.write(f" In the running window (`tools/top100_actions.py`), the main action works on "
+                    f"{sum(r['action'] == 'pass' for r in asked)} of the {len(asked)} sites that have one without their "
+                    f"scripts ({len(done) - len(asked)} have none: Chromium can't do it on the snapshot either), and "
+                    f"{sum(r['scroll'] == 'pass' for r in done)} of {len(done)} pages scroll as in Chromium.")
+        f.write('\n\n')
         f.write('| Rank | Site | Boxes | Pixels | Elements | Layout and paint | Pass | Note | Main action |\n|---|---|---|---|---|---|---|---|---|\n')
         for rank, d, b, p, n, took, note in rows:
             if b is None:

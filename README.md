@@ -271,7 +271,27 @@ the running `gui` and scores its window. The scores today, at 1280×800 unless n
 | CPAN | 100.0% | 99.8% | |
 | JSR | 99.2% | 98.3% | the logo's squares fly in (Chromium's screenshot catches them anywhere from mid-flight to settled, so this score moves between runs) |
 
-A box score near 0 means an early box differs and moves
+The hundred sites most linked to (the first of Moz's Top 500 whose page can be had) are kept to
+more: at least 95% of each one's boxes within 1 px of Chromium's, at least 97% of its first
+screen's pixels, and its main action (its search box, menu, sign-in link, first story) and its
+scrolling working in the running window as they do in Chromium. **[TOP100.md](TOP100.md) has
+every site's scores.** What is compared is each page as served, without its scripts, as it was
+when its snapshot was taken.
+
+**To check the top 100**, build the browser and run the two tools; no request leaves the machine.
+The pages come from `tests/sites/top100.tar.xz`, which the tools unpack by themselves. It takes
+Playwright's Chromium, and about a quarter of an hour:
+
+```bash
+bazel build -c opt //gui //boxdump
+python3 tools/top100_actions.py     # writes TOP100_ACTIONS.md and TOP100_ACTIONS.json
+python3 tools/top100.py             # writes TOP100.md, with what the first found
+```
+
+`-k DOMAIN` checks one site, and `tools/top100_actions.py --teeth` breaks pages on purpose and
+sees that each check then fails. How the sites use memory and the CPU is `tools/light.py`'s to say.
+
+In the first table, a box score near 0 means an early box differs and moves
 everything after it; the tile score says how much of the picture still matches.
 
 ### Docker
@@ -631,7 +651,7 @@ So read this as "the same order of magnitude", not as a precise ranking.
 | `docs/` | The README's screenshot |
 | `tests/` | The html5lib harness, the stress test, the html5ever differential test, and the planted-bug check |
 | `bench/` | The html5ever comparison |
-| `tools/` | The table generators, `pagecheck.py`, which compares a page's layout with Chromium's, and `top100.py` and `top100_actions.py`, which check the top sites' looks and main actions |
+| `tools/` | The table generators, `pagecheck.py`, which compares a page's layout with Chromium's, and `top100.py` and `top100_actions.py`, which check the top sites' looks and main actions on the snapshots `top100_snapshots.py` packs and unpacks |
 | `RESULTS.md`, `WRITEUP.md` | Test results, and what writing the proofs was like |
 | `notes/` | Working notes: learning Rattle (`RATTLE_NOTES.md`), the build log (`PROGRESS.md`), and the first learning crate (`probe/`) |
 
