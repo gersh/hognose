@@ -129,6 +129,9 @@ def worst():
     big = (png(4096, 4096, (0, 120, 200)), 'image/png')
     add('huge-images', '16 images of 4096 x 4096', page('Huge images', ''.join(f'<img src=/i{k}.png width=100 height=100>' for k in range(16))),
         files={f'/i{k}.png': big for k in range(16)})
+    many = {f'/m{k}.png': (png(256, 256, (k % 256, k // 4 % 256, 90)), 'image/png') for k in range(1100)}
+    add('many-images', '1,100 images of 256 x 256, over both limits (1,024, and 256 MiB of pixels)',
+        page('Many images', ''.join(f'<img src=/m{k}.png width=20 height=20>' for k in range(1100))), files=many)
     add('one-image-often', 'one 4096 x 4096 image shown 40 times', page('One image, often', '<img src=/i.png width=100 height=100>' * 40), files={'/i.png': big})
     add('many-workers', '100 workers, each with a timer', page('Many workers', '', "const u = URL.createObjectURL(new Blob(['setInterval(() => postMessage(1), 10)'])); let n = 0; for (let i = 0; i < 100; i++) { const w = new Worker(u); w.onmessage = () => { n++; }; }"))
     add('worker-loops', 'a worker that never ends', page('A worker that loops', '', "new Worker(URL.createObjectURL(new Blob(['for (;;);'])));"), runaway=True)

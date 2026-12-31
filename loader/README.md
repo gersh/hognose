@@ -12,9 +12,11 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
 - `pump`, `serve`, `navigation`: later, run what is due (timers, events, responses), and where
   the scripts asked to go.
 - `sheets_of`, `image_sources`, `fetch_pictures`, `uses_of`: style sheets, and images by URL,
-  cached and decoded (`pictures.rt`: at most `MAX_IMAGES`, 32, which `Pictures::add` is proved
-  to keep, the fields being private; and at most 256 MiB of pixels together, which `add` checks by
-  summing what it holds, held by that code and `tests/run_image_page_tests.py`'s `/budget`).
+  cached and decoded (`pictures.rt`: at most `MAX_IMAGES`, 1024, with at most `MAX_BYTES`,
+  256 MiB, of pixels together. `Pictures::add` is proved to keep both (`specs.held` is the sum),
+  and is the only way in, the fields being private. One that would pass the second is kept empty,
+  as an image that didn't load; `tests/run_image_page_tests.py`'s `/budget` and `/many` try both).
+  They are fetched 32 at a time, so no more files than that are in memory together.
 - `refresh_sheets`: the style sheets read again as the scripts have left the document (a
   `<style>` added or changed, a shadow tree's sheet, a new `<link>`), fetching only linked
   sheets the page has not fetched yet (`sheets_with`). Both browsers call it before they lay a

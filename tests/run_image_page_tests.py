@@ -55,6 +55,11 @@ FILES = {
 for k in range(1, 6):
     FILES["/huge%d.png" % k] = png(Image.new("RGB", (4096, 4096), (40 * k, 0, 0)))
 
+# More images than are fetched at a time (32), each of its own colour.
+MANY = 70
+for k in range(MANY):
+    FILES["/many%d.png" % k] = png(Image.new("RGB", (80, 32), (3 * k, 255 - 3 * k, 90)))
+
 PAGES = {
     "/solid": '<p>A <img src="red.png" alt="red"> B',
     "/jpeg": '<img src="blue.jpg">',
@@ -73,6 +78,7 @@ PAGES = {
     "/hidden": '<p><img src="red.png" alt="hid" style="display:none">shown',
     "/relative": '<base href="/sub/"><img src="../red.png" alt="rel">',
     "/budget": "".join('<p><img src="huge%d.png" alt="huge%d" width="80" height="32">' % (k, k) for k in range(1, 6)),
+    "/many": "".join('<p><img src="many%d.png" alt="many%d">' % (k, k) for k in range(MANY)),
 }
 
 
@@ -148,6 +154,17 @@ def solid(rows, w, half_rows, color):
     return None
 
 
+def many(rows):
+    """Each of the `MANY` pictures is there, two lines of its own colour."""
+    if len(rows) != 2 * MANY:
+        return f"{len(rows)} lines of pictures, want {2 * MANY}"
+    for k in range(MANY):
+        bad = solid(rows[2 * k:2 * k + 2], 10, 4, (3 * k, 255 - 3 * k, 90))
+        if bad:
+            return f"picture {k}: {bad}"
+    return None
+
+
 def text(out):
     return re.sub(r"\x1b\[[0-9;]*m", "", out)
 
@@ -172,6 +189,7 @@ CASES = [
     ("/missing", lambda o: None if cells(o) == [] and "[missing]" in text(o) else "missing drawn"),
     ("/linked", lambda o: solid(cells(o), 10, 4, (255, 0, 0))),
     ("/budget", lambda o: None if text(o).count("\u2580" * 10) == 8 else f"budget {text(o)!r}"),
+    ("/many", lambda o: many(cells(o))),
     ("/hidden", lambda o: None if cells(o) == [] and "shown" in text(o) else "hidden drawn"),
     ("/relative", lambda o: solid(cells(o), 10, 4, (255, 0, 0))),
 ]
