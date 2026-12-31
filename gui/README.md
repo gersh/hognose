@@ -46,7 +46,8 @@ the page the last one left.
   style sheets are in, while its scripts come and run (a `<noscript>` still shows nothing); then
   as the scripts leave it, at the same scroll; then its pictures (fetched six at a time) are
   added as they come. The scripted page waits up to 0.4 s for them, the page as parsed still
-  showing, so that it is laid out once if they are quick. The blue strip under the bar runs until the page is drawn with all of it. A
+  showing, so that it is laid out once if they are quick. The blue strip under the bar runs until the page is drawn with all of it, and while
+  a page takes more than 0.1 s to answer the user (a click, a key, pointing at something). A
   page that has neither pictures nor frames isn't laid out again for them. What is typed and checked meanwhile
   is kept: the scripted page shows it, and its scripts hear of it once the load is done.
 - **Resizing:** a viewer that takes ExtendedDesktopSize (TigerVNC, noVNC with "remote
@@ -196,14 +197,15 @@ and that a page keeps within some amount of memory. The tests check those.
 
 ## How it is tested
 
-`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 30 cases: scripts, promise
+`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 32 cases: scripts, promise
 jobs, regular expressions, workers, navigations and layouts that never end, at load and after it
 (the window must answer, stop them, say so and go on); endless timers and animations and busy
 workers, which must leave the processor alone; loads side by side and behind another tab; a fetch
 and a scroll while the page is busy; Escape; a click while the scripts are busy; pages of many
 elements, whose time must grow with their size and not its square; and an image, canvases and
 nodes that would fill the memory. `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
-heavy pages.
+heavy pages. A click that waits for a slow layout shows the strip meanwhile, and a transition
+that pointing at something starts is shown to its end at once.
 
 `tests/run_gui_moving_tests.py` runs transitions in real time: a hovered box, a menu with a delay,
 the focus, a script's class, and that a page at rest is not laid out and uses no processor time.

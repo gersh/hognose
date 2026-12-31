@@ -88,6 +88,15 @@ document.getElementById('box').style.background = right === 900 ? '#00aa00' : '#
 SITE['/clipped.html'] = STYLE + block('#ff0000') + '<div style="overflow:hidden;position:relative">' * 1500 + '<div style="position:absolute">x</div>' * 20000
 SITE['/apart.html'] = STYLE + block('#ff0000') + '<p>' + "<span style='position:relative'>x </span>" * 20000
 
+# Pointing at its link has all of it laid out again, before its scripts hear of a click.
+SITE['/hovered.html'] = (STYLE + '<style>a:hover {padding-left: 9px}</style>' + LINK + block('#ff0000') + '<p><b>one</b> <i>two</i> three</p>' * 25000
+    + '<script>window.n = 1</script>')
+
+# Pointing at its bar turns the block green, by a transition, and so slowly that the page has used
+# its share of the processor by the first frame.
+SITE['/hovermenu.html'] = (STYLE + '<style>#m {height: 40px} #m div {height: 40px; background: #ff0000; transition: background-color 0.3s}'
+    '#m:hover div {background: #00aa00}</style><div id=m><div></div></div>' + '<p><b>one</b> <i>two</i> three</p>' * 8000)
+
 def wait_for(c, x, y, color, seconds, what):
     """Takes updates until the pixel is `color`; how long that took."""
     start = time.time()
@@ -563,6 +572,51 @@ def case_too_many(base):
             if l.startswith('VmHWM'):
                 assert int(l.split()[1]) < 1e6, l
         idle(gui, 'given up')
+    finally:
+        gui.close()
+
+def case_hover_is_answered(base):
+    """What pointing at something starts (a transition) is shown to its end at once, whatever the
+    page has used of its share, and a viewer that asks for whole windows all the time costs it none."""
+    gui = Gui(None, ['--no-js'])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/hovermenu.html')
+        loads(c, 60)
+        until = time.time() + 6
+        while time.time() < until:
+            c.request(False)
+            c.message()
+        assert near(at(c, 300, BAR + 20), RED), '%06x' % at(c, 300, BAR + 20)
+        c.pointer(300, BAR + 20, 0)
+        took = wait_for(c, 300, BAR + 20, GREEN, 60, 'the end of the transition')
+        assert took < 4, 'the transition took %.1f s' % took
+    finally:
+        gui.close()
+
+def case_strip_until_answered(base):
+    """A click the page hears late (it is being laid out for the pointer) shows the strip meanwhile."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/hovered.html')
+        loads(c, 60)
+        assert near(at(c, 100, BAR + 100), RED), 'the page: %06x' % at(c, 100, BAR + 100)
+        c.click(30, BAR + 25)
+        start, seen = time.time(), None
+        while not near(at(c, 100, BAR + 20), GREEN):
+            now = time.time() - start
+            if g.strip_shown(c):
+                seen = now
+            assert now < 30, 'the click was lost'
+            assert now < 0.5 or seen is not None and now - seen < 0.5, 'nothing says that the click was heard, %.1f s after it' % now
+            c.request(True)
+            c.sock.settimeout(1)
+            try:
+                c.message()
+            except TimeoutError:
+                pass
+        assert time.time() - start > 0.6, 'too soon to tell'
     finally:
         gui.close()
 

@@ -12,7 +12,8 @@ new; the README has what is verified and how it is tested.
 - **The window always answers.** A page's scripts, its layout, its painting and the fetches after
   its load run in threads of their own; the window goes on drawing, scrolling and switching tabs
   over the page as it last was. Tabs load side by side: one load doesn't wait for another. The
-  loading strip runs until the page is drawn with all it loaded, and a page with no pictures or
+  loading strip runs until the page is drawn with all it loaded (and while a page is slow to
+  answer the user), and a page with no pictures or
   frames is laid out once, not twice.
 - **Pages that never end are stopped,** with a notice that says what was: scripts (loops, promise
   jobs, regular expressions, workers) after 8 s of processor time without a change to the page, a
