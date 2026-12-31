@@ -5,10 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
-- **A translator from WebAssembly to Rattle, not used yet.** `wasm/aot/translate.py` writes the
-  script engine's functions as Rattle code, which is proved to end, never to panic and to stay
-  within its memory with no proof written by hand. It is the first step to scripts that run as
-  native code; that the code does what the module does is tested, not proved.
+- **WebAssembly as native code, not used by the browser yet.** `wasm/aot/translate.py` writes a
+  module's functions as Rattle code, which is proved to end, never to panic and to stay within its
+  memory with no proof written by hand. The build now does that by itself (`wasm/aot/defs.bzl`),
+  and the interpreter calls the functions, enters large loops, and goes on from their frames when
+  they pause or need the host; it checks those frames as it checks anything else. Functions that
+  only the interpreter runs are validated and compiled when they first run. That native code does
+  what the module does is tested (`tests/run_aot_tests.py`), not proved.
 - **Runaway scripts are stopped, and the window answers meanwhile.** A page's scripts get a
   quarter of a second at a time in the window; those that never wait are stopped, with a notice,
   and the page's links go on working. A new tab opens at once while a page loads (it used to wait

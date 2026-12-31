@@ -1,0 +1,309 @@
+//! `aotcheck < script` runs the calls of a script on the module of the translator's tests
+//! (`wasm/aot/tests/small.wasm`), with its functions as native code or on the interpreter alone,
+//! so that `tests/run_aot_tests.py` can compare the two. Each line is one command:
+//!
+//! - `start HOW SLICE HEX`: instantiates the module whose bytes are HEX. HOW is `alone` (the
+//!   interpreter), `lazy` (the same, with functions compiled when they first run) or `native`.
+//!   Each run gets SLICE fuel (in hex), and goes on with as much again until it is done. Prints
+//!   `ok` and how many functions run as native code, or why it couldn't start.
+//! - `call FIELD ARG...`: calls an exported function; each ARG is a value's bits in hex. Prints
+//!   `ok` and the result's bits, or `trap: ...`; then a sum of the memory, the globals, and a sum
+//!   of the arguments of all host calls so far.
+//! - `counts`: prints how many runs stopped for want of fuel, and how many host calls there were.
+//!
+//! An import is a host function that answers a number made from its argument and the calls before.
+
+#![never_panics]
+
+use small::Translated;
+use wasm::exec::{self, HOST_CALL, OUT_OF_FUEL, Outcome, RETURNED, Thread};
+use wasm::lazy;
+use wasm::module::{KIND_FUNC, Module};
+use wasm::native::{self, Alone, sum};
+use wasm::runtime::{self, Extern, Failure, NONE, Started, Store};
+
+ghost { from Rattle.cli.specs.Filter use Exits, OnCourse };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+
+/// The most runs that one call may take.
+const RUNS: u64 = 100_000_000;
+
+fn main() -> u8
+    always io { Own (OnCourse specs.Anything) io.log }
+    ensures io { Exits (λ input output. (result ≡ 0) × specs.Anything input output) (all_calls io.log) result }
+{
+    let Some(input) = cli::read_input() else {
+        return cli::CALL_FAILED
+    };
+    cli::write_output(&run(&input))
+}
+
+#[derive(Drop)]
+struct World {
+    store: Store,
+    thread: Thread,
+    instance: u32,
+    native: bool,
+    slice: u64,
+    /// The runs that ended for want of fuel, the host calls, and a sum of those calls' arguments.
+    pauses: u64,
+    hosts: u64,
+    host_sum: u64,
+}
+
+#[total]
+fn hex_digit(c: u8) -> Option<u64> {
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u64)
+    } else if c >= b'a' && c <= b'f' {
+        Some((c - b'a') as u64 + 10)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn hex_bytes(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..s.len() / 2 {
+        let hi = hex_digit(s[2 * i])? % 16;
+        let lo = hex_digit(s[2 * i + 1])? % 16;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
+#[total]
+fn hex_value(s: &[u8]) -> Option<u64> {
+    let mut v: u64 = 0;
+    for i in 0..s.len() {
+        v = (v % 0x1000_0000_0000_0000) * 16 + hex_digit(s[i])? % 16;
+    }
+    Some(v)
+}
+
+#[total]
+fn push_hex(out: &mut Vec<u8>, v: u64) {
+    let digits = b"0123456789abcdef";
+    out.push(b' ');
+    let mut started = false;
+    for i in 0..16u32 {
+        let d = ((v >> (4 * (15 - i))) % 16) as usize;
+        if d != 0 || started || i == 15 {
+            started = true;
+            if d < digits.len() {
+                out.push(digits[d]);
+            }
+        }
+    }
+}
+
+/// The words of a line, split at spaces.
+#[total]
+fn words(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    for &c in line {
+        if c == b' ' {
+            if word.len() > 0 {
+                out.push(word);
+                word = Vec::new();
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if word.len() > 0 {
+        out.push(word);
+    }
+    out
+}
+
+#[total]
+fn start(w: &mut World, how: &[u8], bytes: &[u8], out: &mut Vec<u8>) {
+    let alone = how == b"alone";
+    w.native = how == b"native";
+    let m = match if alone { wasm::decode(bytes) } else { wasm::outline(bytes) } {
+        Ok(m) => m,
+        Err(e) => {
+            out.extend_from_slice(b"error: ");
+            out.extend_from_slice(e.what);
+            return;
+        }
+    };
+    w.store = runtime::new_store();
+    w.thread = exec::new_thread();
+    let imports = link(&mut w.store, &m);
+    let started = if alone {
+        runtime::instantiate(&mut w.store, bytes, &m, &imports)
+    } else if w.native {
+        lazy::instantiate(&Translated, &mut w.store, bytes, &m, &imports)
+    } else {
+        lazy::instantiate(&Alone, &mut w.store, bytes, &m, &imports)
+    };
+    match started {
+        Ok(s) => {
+            w.instance = s.instance;
+            let mut natives: u64 = 0;
+            for f in &w.store.funcs {
+                if f.native {
+                    natives = natives.wrapping_add(1);
+                }
+            }
+            out.extend_from_slice(b"ok");
+            push_hex(out, natives);
+        }
+        Err(f) => {
+            out.extend_from_slice(b"error: ");
+            out.extend_from_slice(f.what);
+        }
+    }
+}
+
+/// A host function for each import.
+#[total]
+fn link(store: &mut Store, m: &Module) -> Vec<Extern> {
+    let mut imports: Vec<Extern> = Vec::new();
+    for i in &m.imports {
+        let mut addr = NONE;
+        if (i.index as usize) < m.funcs.len() && (m.funcs[i.index as usize] as usize) < m.types.len() {
+            let t = &m.types[m.funcs[i.index as usize] as usize];
+            addr = runtime::add_host(store, t.params.clone(), t.results.clone(), 0);
+        }
+        imports.push(Extern { kind: i.kind, addr });
+    }
+    imports
+}
+
+/// One run of the thread.
+#[total]
+fn slice(w: &mut World) -> Outcome {
+    if w.native {
+        native::run(&Translated, &mut w.store, &mut w.thread, w.slice)
+    } else {
+        exec::run(&mut w.store, &mut w.thread, w.slice)
+    }
+}
+
+/// The value on top of the thread's stack.
+#[total]
+fn top(t: &Thread) -> u64 {
+    if t.sp > 0 && t.sp <= t.stack.len() { t.stack[t.sp - 1] } else { 0 }
+}
+
+#[total]
+fn call(w: &mut World, field: &[u8], args: &[u64], out: &mut Vec<u8>) {
+    let Some(f) = runtime::export(&w.store, w.instance, field, KIND_FUNC) else {
+        out.extend_from_slice(b"error: no function");
+        return;
+    };
+    w.thread.func = NONE;
+    if f as usize >= w.store.funcs.len() || !exec::start(&w.store, &mut w.thread, f, args) {
+        out.extend_from_slice(b"error: bad call");
+        return;
+    }
+    let results = w.store.funcs[f as usize].results;
+    for _ in 0..RUNS {
+        let r = slice(w);
+        if r.how == HOST_CALL {
+            let x = top(&w.thread);
+            w.hosts = w.hosts.wrapping_add(1);
+            w.host_sum = w.host_sum.wrapping_mul(31).wrapping_add(x);
+            let (params, results) = if (r.func as usize) < w.store.funcs.len() {
+                (w.store.funcs[r.func as usize].params, w.store.funcs[r.func as usize].results)
+            } else {
+                (0, 0)
+            };
+            let answer = [w.host_sum.wrapping_mul(17).wrapping_add(w.hosts) % 0x1_0000_0000];
+            let ok = exec::finish_host(&mut w.thread, params, if results == 0 { &[] } else { &answer });
+            if !ok {
+                out.extend_from_slice(b"error: host call");
+                return;
+            }
+        } else if r.how == OUT_OF_FUEL {
+            w.pauses = w.pauses.wrapping_add(1);
+        } else {
+            if r.how == RETURNED {
+                out.extend_from_slice(b"ok");
+                if results > 0 {
+                    push_hex(out, top(&w.thread));
+                }
+            } else {
+                out.extend_from_slice(b"trap: ");
+                out.extend_from_slice(r.what);
+            }
+            out.extend_from_slice(b" |");
+            if w.store.state.mems.len() > 0 {
+                push_hex(out, sum(w.store.state.mems[0].bytes.as_slice()));
+            }
+            for g in &w.store.state.globals {
+                push_hex(out, g.value);
+            }
+            push_hex(out, w.host_sum);
+            return;
+        }
+    }
+    out.extend_from_slice(b"error: too long");
+}
+
+#[total]
+fn command(w: &mut World, line: &[u8], out: &mut Vec<u8>) {
+    let ws = words(line);
+    if ws.len() == 0 {
+        return;
+    }
+    let verb = ws[0].as_slice();
+    if verb == b"start" && ws.len() == 4 {
+        match (hex_value(&ws[2]), hex_bytes(&ws[3])) {
+            (Some(slice), Some(bytes)) => {
+                w.slice = slice;
+                start(w, &ws[1], &bytes, out);
+            }
+            _ => out.extend_from_slice(b"error: bad hex"),
+        }
+    } else if verb == b"call" && ws.len() >= 2 {
+        let mut args: Vec<u64> = Vec::new();
+        for k in 2..ws.len() {
+            match hex_value(&ws[k]) {
+                Some(v) => args.push(v),
+                None => {
+                    out.extend_from_slice(b"error: bad value");
+                    return;
+                }
+            }
+        }
+        call(w, &ws[1], &args, out);
+    } else if verb == b"counts" {
+        out.extend_from_slice(b"ok");
+        push_hex(out, w.pauses);
+        push_hex(out, w.hosts);
+    } else {
+        out.extend_from_slice(b"error: bad command");
+    }
+}
+
+#[total]
+fn run(input: &[u8]) -> Vec<u8> {
+    let mut w = World {
+        store: runtime::new_store(),
+        thread: exec::new_thread(),
+        instance: 0,
+        native: false,
+        slice: 0,
+        pauses: 0,
+        hosts: 0,
+        host_sum: 0,
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+    for &c in input {
+        if c == b'\n' {
+            command(&mut w, &line, &mut out);
+            out.push(b'\n');
+            line.clear();
+        } else {
+            line.push(c);
+        }
+    }
+    out
+}

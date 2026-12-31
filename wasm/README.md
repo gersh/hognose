@@ -200,20 +200,50 @@ values per instruction (a register-based code) or compiled code; the roadmap has
   6% fewer instructions, but each was heavier: at O3, `fib(25)` was 6% faster and the rest
   within 3% either way, which was not worth the code.
 
-## Ahead-of-time translation (not used yet)
+## Ahead-of-time translation (no browser uses it yet)
 
-`wasm/aot/translate.py MODULE.wasm OUT` writes Rattle crates that run a module's functions, for the
-compiler to make native code of. It is the first step of a plan to run scripts at least 5 times
-faster; no binary uses it so far, and the crates it writes aren't kept here.
+A module that is known when the program is built, such as the script engine, can run as native code.
+`wasm/aot/translate.py` writes its functions as Rattle crates, which are proved and compiled like
+any others, and the interpreter calls them.
 
-- Each function becomes a Rattle function on the memory and a small context (`wasm/aot/ops.rt`).
-  A trap is a value. When fuel or depth runs out, or a call needs the host, each running function
-  writes its frame down, for the interpreter to go on from.
-- **The proofs need nothing by hand.** All of `jsdom/engine/engine.wasm` but `sbrk` (1,327 functions
-  in nine crates, 300,000 lines) was proved to end, never to panic and to stay within its memory,
-  with the default tactic: 1 to 3 minutes and at most 5.3 GB for each crate. That holds whatever
-  the translator writes, since the proof is of its output.
-- **That the output does what the module does isn't proved.** It rests on the translator and on
-  tests: with an interpreter patched to use the crates, 126 of 126 of QuickJS-ng's test files and
-  21 page tests gave the interpreter's output. That patch isn't here.
-- `sbrk` is left to the interpreter, since `memory.grow` replaces the memory.
+**The build.** `wasm/aot/defs.bzl` is a module extension. `native.module(name = "engine", wasm =
+"//jsdom:engine/engine.wasm")` in `MODULE.bazel` makes a repository of the crates, written anew
+when the module or the translator changes, and `//wasm/aot:engine` is its top crate. A build that
+doesn't name it neither writes nor proves it.
+
+**The translated code.** Each function becomes a Rattle function on the memory and a small context
+(`native::Ctx`, with the helpers of `wasm/aot/ops`). A trap is a value. When fuel or depth runs
+out, or a call needs the host, each running function writes its frame down, and answers `None`.
+
+**The interpreter's side.** `native::Native` is the trait that the top crate implements, and
+`native::run(&n, store, thread, fuel)` is `exec::run` with native code; `exec::run` is
+`native::run` with none (`Alone`). The interpreter's loop is the same for both, and knows nothing
+of the trait: it stops at a call to a native function, at a loop that native code can enter, and
+at a function that isn't compiled yet, and `native::run` does that and goes on.
+
+- A pause: `rebuild` makes the interpreter's frames of those that were written down.
+- A host call is made by the interpreter only, from a frame that was written down before the call.
+- `lazy::instantiate` leaves function bodies to be validated and compiled when the interpreter
+  first runs them, since with native code it runs few. A body that isn't valid is a trap then;
+  `module::outline` has checked the rest of the module. One module in a store can be lazy.
+- Native code runs only for the module it was made from, which a sum of its bytes tells.
+- What is called from outside starts in the interpreter; the functions it calls run natively.
+
+**What is proved**, of the translated code, with the default tactic and nothing by hand: it ends,
+never panics and stays within its memory. That holds whatever the translator writes, since the
+proof is of its output. Of the interpreter's side: the same, and that `run` still ends within its
+fuel, whatever a `Native` answers. The frames that native code writes down are taken as unchecked
+data. `rebuild` checks every index and length, and answers a trap if one doesn't fit; so there is
+no claim that they always fit, which the tests check. **Neither can reach the host**: translated
+code and `run` are confined, so neither can make a system call, and a host call is still an answer
+to the embedder.
+
+**Not proved:** that the translated code does what the module does. `tests/run_aot_tests.py`
+compares the two on a module with each instruction, calls of all kinds around the depth limit,
+host calls, and random structured code, one function of it split in parts. It runs `aotcheck`
+with the interpreter alone, with functions compiled lazily, and with native code on much fuel and
+on as little as 23 units at a time. `wasm/aot/tests/make_small.py` writes that module.
+
+**Not translated:** `memory.grow` (it replaces the memory; the function that has it stays with the
+interpreter), references, SIMD, more than one result, globals but the first two, and `call_indirect`
+through a table that the module's code can change.

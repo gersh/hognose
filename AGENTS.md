@@ -74,7 +74,7 @@ ones:
 | HTTP and networking | `run_http_fuzz.py`, `run_net_tests.py` |
 | CSS and layout | `run_css_tests.py`, `run_cascade_tests.py`, `run_layout_props.py` |
 | rendering and the pager | `run_render_tests.py`, `run_ui_tests.py` |
-| WebAssembly | `run_wasm_spec.py`, `run_wasm_diff.py`, `run_wasm_fuzz.py`, `run_wasm_tests.py` |
+| WebAssembly | `run_wasm_spec.py`, `run_wasm_diff.py`, `run_wasm_fuzz.py`, `run_wasm_tests.py`, `run_aot_tests.py` (native code; needs `//aotcheck`) |
 | WASI and QuickJS | `run_quickjs_tests.py`, `run_test262.py` |
 | JavaScript and the DOM | `run_page_tests.py`, `run_live_tests.py`, `run_wpt_dom.py` |
 | cookies | `run_cookie_tests.py`, `run_cookie_live_tests.py` |
