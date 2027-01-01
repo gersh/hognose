@@ -32,7 +32,9 @@ NAMES = '|'.join((
     r'data-hydro-click-hmac', r'visitor-hmac', r'request-id', r'fd_muid', r'data-uid', r'statId', r'data-stat-id', r'mab_test',
     r'data-external-device-id', r'data-login-state', r'clientMetadata', r'sentry-trace_id', r'sentry-trace', r'baggage',
     r'data-anti-csrftoken-a2z', r'pd_rd_r', r'data-pd_rd_r', r'data-cid', r'visitorData',
-    r'(?:aid)(?=(?:&quot;|")[^A-Za-z]{1,16}[0-9a-f]{32}\b)', r'lsd', r'fb_dtsg', r'jazoest', r'initial_request_id', r'lgnrnd', r'datr',
+    r'aid(?=(?:&quot;|%22|[":\s])+[0-9a-f]{32}\b)', r'RefA', r'lsd', r'fb_dtsg', r'jazoest', r'initial_request_id', r'lgnrnd', r'datr',
+    # Amazon's request, and its question whether the visitor is a robot.
+    r'pf_rd_r', r'rid', r'amzn',
     # Google's sign-in and search.
     r'iflsig', r'dsh', r'usi', r'at', r'tok', r'program-data', r'data-initial-setup-data', r'visit_id', r'k?ei', r'sei', r'ved', r'data-ved',
     # Signed links, and signatures made for the visit.
@@ -44,9 +46,9 @@ NAMES = '|'.join((
     r'data-appid', r'client_id', r'client-id', r'clientId',
 ))
 VALUE = r'(?:[A-Za-z0-9_+/.:~*=-]|%(?:2[BbFf]|3[AaDd])|\\/|\\u002[fF]|\\u003[dD]){10,}'
-NAMED = re.compile(rf'(?<![\w-])(?:{NAMES}){IS}({VALUE})', re.I)
+NAMED = re.compile(rf'(?:(?<![\w-])|(?<=%[0-9A-Fa-f]{{2}}))(?:{NAMES}){IS}({VALUE})', re.I)
 # <meta name="csrf-token" content="...">, <input name="nonce" value="...">, and the other way round.
-SPEAKS = r'''[\w:.-]*(?:csrf|xsrf|nonce|hmac|visitor|session|request-id|client-id|trace|baggage|token|iflsig|user-id|muid|uxa|feature-gate|\busi\b|\blsd\b|payload|\bat\b)[\w:.-]*'''
+SPEAKS = r'''[\w:.-]*(?:csrf|xsrf|nonce|hmac|visitor|session|request[-_]id|client[-_]id|trace|baggage|token|iflsig|\bamzn\b|user-id|muid|uxa|feature-gate|\busi\b|\blsd\b|payload|\bat\b)[\w:.-]*'''
 TAG = re.compile(r'<(?:meta|input)\b[^>]*>', re.I)
 TAG_NAME = re.compile(rf'''\s(?:name|id|property)=["']?({SPEAKS}|at|tok)["'\s/>]''', re.I)
 TAG_VALUE = re.compile(r'''\s(?:content|value)=(["'])([^"']{8,})\1''', re.I)
@@ -59,12 +61,19 @@ JSON64 = re.compile(r'''(?<=["'=:])(eyJ[\w+/-]{20,}=*)(?=["'&\s])''')
 
 # The place a site guessed: its city, region, postcode and position.
 PLACE = re.compile(rf'(?<![\w-])(geo[_-]?(?:city|zip|lat|long|lon|latitude|longitude|subdivision|region|postal|metro|dma)(?:_?name|_?code)?'
-                   rf'|client_?(?:city|region)|user_?(?:city|zip|region)){IS}'
+                   rf'|client_?(?:city|region)|user_?(?:city|zip|region)'
+                   rf'|data-(?:city|zip|postal|county|area|dma|msa|metro|region|time)[_-]?(?:code|zone|name)?(?<!data-region)(?<!data-area)(?<!data-time)){IS}'
                    rf'''([^"'&<>,;{{}}()\[\]\\]{{2,40}})(?={QUOTE})''', re.I)
 
 POSITION = re.compile(r'((?<![\w-])(?:center|ll|latlng|markers)=)(-?\d{1,3}\.\d{3,}(?:,|%2C)-?\d{1,3}\.\d{3,})', re.I)
 # Google's name for a visit's own element, which holds the visit's number.
 VISIT_ID = re.compile(r'(?<![\w-])(tsuid_)([\w-]{12,})')
+
+# Amazon's number for the visit's session, in an address it logs with the request's after it.
+AMAZON = re.compile(r'(?<![\w-])(\d{3}-\d{7}-\d{7}(?::[0-9A-Z]{20})?)(?![\w-])')
+AMAZON_ID = re.compile(r'(?<=id%3D)([0-9A-Z]{20})(?![\w-])')
+# The number a site's records have for the request, written out for who reports an error.
+REQUEST = re.compile(r'\b((?:trace|request|correlation|activity|session|ray|incident)[ _-]?(?:id|number)\s*:\s*)((?=[\w-]*\d)(?!x+\b)[0-9a-f-]{16,40})(?![\w-])', re.I)
 
 # An IPv4 address as a value: alone between quotes, or named as one. Bare digits and dots won't
 # do: an SVG path is full of them.
@@ -177,6 +186,8 @@ def in_any(s):
     s = IP_NAMED.sub(lambda m: address(m, 2), s)
     s = IP.sub(lambda m: address(m, 1), s)
     s = KEYS.sub(lambda m: neutral(m.group(0)), s)
+    s = REQUEST.sub(lambda m: put(m, 2, neutral(m.group(2))), s)
+    s = AMAZON_ID.sub(lambda m: neutral(m.group(0)), AMAZON.sub(lambda m: neutral(m.group(0)), s))
     return JSON64.sub(json64, s)
 
 
@@ -203,6 +214,8 @@ def left(html):
                 found.append(('address', '', at + m.start()))
         for m in KEYS.finditer(s):
             found.append(('key', m.group(0)[:4], at + m.start()))
+        for kind in REQUEST, AMAZON, AMAZON_ID:
+            found.extend(('token', 'a visit\'s number', at + m.start()) for m in kind.finditer(s))
 
     def in_a_tag(s, at):
         for m in PLACE.finditer(s):
@@ -217,6 +230,9 @@ def left(html):
                 continue
             if len(re.findall(r'\d', v)) >= 3 and re.search(r'[A-Za-z]', v) and opaque(v):
                 found.append(('token', m.group(1), at + m.start()))
+        for m in NAMED.finditer(s):
+            if named(m) != m.group(0):
+                found.append(('token', re.split(r'\W', m.group(0))[0], at + m.start()))
         for t in TAG.finditer(s):
             if in_tag(t) != t.group(0):
                 found.append(('token', TAG_NAME.search(t.group(0)).group(1), at + t.start()))

@@ -26,6 +26,9 @@ IP = '.'.join(['93', '184', '216', '34'])
 TOKEN = 'Zq9' + 'hT4vLm2RxW8pKd3'
 UUID = '7c1d8e0a-55b4' + '-4e21-9f3c-0a1b2c3d4e5f'
 JWT = 'eyJ' + 'hbGciOiJIUzI1NiJ9.eyJ' + 'jaXR5IjoiU29tZXdoZXJlIn0.' + 'a1b2c3d4e5f6g7h8'
+HEX = UUID.replace('-', '')
+VISIT = '-'.join(['123', '4567890', '1234567'])
+REQUEST = '7ABCD1EFGH' + '2JKLM3NPQR'
 KEY = 'AIza' + 'Sy' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q'[:33]
 
 DIRTY = {   # what is in the page: what must be gone
@@ -54,6 +57,21 @@ DIRTY = {   # what is in the page: what must be gone
     f'<img src="https://maps.example/s?key={KEY}">': KEY,
     f"<b data-weather-api-token='{UUID.replace('-', '')}'>": UUID[:8],
     f'<div id="tsuid_{TOKEN}_1">': TOKEN,
+    '<span class="geo-info" data-region_code="ZZ" data-city="SOMEPLACE">': 'SOMEPLACE',
+    '<span data-zip="98765-98766">': '98765',
+    '<span data-county="SOMECOUNTY">': 'SOMECOUNTY',
+    '<span data-areacode="987">': '987',
+    '<span data-region_code="ZZ">': 'ZZ',
+    '<span data-timezone="ZST">': 'ZST',
+    f'<span style="display:none">This is the Trace Id: {HEX}</span>': HEX,
+    f'<i data-s="{{&quot;aid&quot;:&quot;{HEX}&quot;, &quot;b&quot;:1}}">': HEX,
+    f'<i data-d="{{&quot;spt&quot;:&quot;us%7cRefA%3d{HEX}.RefC&quot;}}">': HEX,
+    f'<input type="hidden" id="initial_request_id" name="initial_request_id" value="{TOKEN}">': TOKEN,
+    f'<input type="hidden" name="amzn" value="{TOKEN}==" />': TOKEN,
+    f"<img src='//logs.example/1/OP/SHOP:{VISIT}:{REQUEST}$data=id%3D{REQUEST}:0'>": REQUEST,
+    f'<a href="/help/ref=footer/{VISIT}?ie=UTF8">': VISIT,
+    f'<i data-acp-params="ts=1;rid={REQUEST};d1=9">': REQUEST,
+    f'<i data-t="{{&quot;pf_rd_r&quot;:&quot;{REQUEST}&quot;}}">': REQUEST,
 }
 CLEAN = (   # what must stay as it is
     '<p>Signature: sha256-7597e1b2c3d4e5f60718293a4b5c6d7e</p>',
@@ -63,6 +81,8 @@ CLEAN = (   # what must stay as it is
     '<style>.token-3f9a8b7c6d5e4f3a{color:red}</style>',
     '<style nonce="">@font-face{src:url(data:font/woff2;base64,AAAAeyJ1234567890abcdef=)}</style>',
     '<img alt="" src="data:image/png;base64,iVBORw0KGgosig=1234567890abcdef">',
+    '<section data-region="main menu" data-time="12:30" data-area="sports">',
+    '<p>Request number: see the letter of 2026-12-29</p><a href="/p/123-4567890">',
     '<meta name="viewport" content="width=device-width,initial-scale=1">',
     '<meta property="business:contact_data:street_address" content="555 W 18th St, New York 10011">',
     '<input name="q" value="sessions 2026">',
