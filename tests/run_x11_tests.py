@@ -7,7 +7,7 @@ fields.
 
     python3 tests/run_x11_tests.py [-k NAME] [--show DIR]
 
-Needs Xvfb and python-xlib (`pip install python-xlib`); without them the cases are skipped and
+Needs Xvfb and python-xlib (tests/requirements.txt); without them the cases are skipped and
 it says so. Pixels are read back from the X server (GetImage on the root window), where pages
 paint known colours at known places.
 """

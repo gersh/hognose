@@ -11,7 +11,8 @@ on the globals. A module over this implementation's limits (memories past 1 GiB)
 apart. Exhausting the call stack depends on each engine's limits, so a module stops
 being compared once either one exhausts it.
 
-Needs `pip install wasmtime` and `wasm-tools`.
+Needs wasmtime (tests/requirements.txt) and wasm-tools
+(`cargo install --locked wasm-tools --version 1.264.0`).
 """
 import os, random, struct, subprocess, sys, tempfile
 import wasmtime

@@ -60,11 +60,15 @@ restart. Uninstalling removes the distribution.
 
 CI builds everything except the browser itself ([`.github/workflows/installers.yml`](../.github/workflows/installers.yml)).
 Building the browser takes Rattle: hours and 32 GB of memory. So after changing the browser, build
-it and push the result to the branch `installer-payload`, where CI reads it:
+it and push the result to the branch `installer-payload`:
 
 ```bash
-bazel build -c opt //gui //browse && packaging/upload-payload.sh
+bazel build -c opt //gui //browse //jspage && packaging/upload-payload.sh
 ```
+
+That also writes the commit and the SHA-256 of what it pushed to [`payload.pin`](payload.pin).
+Commit that file: CI takes the payload it names and no other. Do this before tagging a release, or
+the release carries the browser of the last payload, not the tag's. Nothing checks that.
 
 Then run the workflow from the Actions tab, or push a tag `vX.Y.Z` to get a draft release with both
 installers. A run from the Actions tab skips the release job; its installers are the run's

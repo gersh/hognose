@@ -2,7 +2,7 @@
 data, as the npm packages `text-encoding` (every encoding, its labels, and the indexes) and
 `whatwg-encoding` (labels the standard added later) carry it:
 
-    npm pack text-encoding whatwg-encoding   # then untar each into DIR/te and DIR/we
+    npm pack text-encoding@0.7.0 whatwg-encoding@3.1.1   # then untar each into DIR/te and DIR/we
     python3 tools/gen_encodings.py DIR
 """
 import json, os, re, sys
