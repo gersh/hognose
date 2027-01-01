@@ -77,11 +77,12 @@ artifacts. Add the version to [CHANGELOG.md](../CHANGELOG.md) before tagging. Th
 - **runtime** (Linux) builds the kernels for x86-64 and arm64, `init`, the probe and the images.
   It boots each image in QEMU with [`test/boot_test.py`](test/boot_test.py) and drives `gui` over
   VNC: a page loads over the VM's network, its script runs, and a typed address loads. The x86-64
-  run also loads an https page. The arm64 run has no Rosetta, so it tests the fallback to QEMU.
+  run also loads an https page and checks its background, which the browser's error page doesn't have. The arm64 run has no Rosetta, so it tests the fallback to QEMU.
 - **macos** builds the universal app and the DMG with [`macos/build-app.sh`](macos/build-app.sh),
   and checks that the VM's configuration is valid. Hosted Macs can't run VMs.
 - **windows** builds the app and the Inno Setup installer. It then runs the app's selftest under
-  WSL 1, the only WSL hosted runners have: import, start, connect, and check that a page draws.
+  WSL 1, the only WSL hosted runners have: import, start, connect, and check that an https page
+  draws, by its background too.
 
 To build only the pieces on Linux: [`linux/build-kernel.sh`](linux/build-kernel.sh),
 [`linux/build-rootfs.sh`](linux/build-rootfs.sh) (as root) and [`payload.sh`](payload.sh). Each
