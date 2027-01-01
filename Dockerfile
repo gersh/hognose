@@ -7,28 +7,35 @@
 #
 # Rattle needs x86-64 Linux with AVX2, and building its compiler needs 32 GiB of memory and takes
 # hours; see "Docker" in README.md, which covers Macs.
+#
+# The base image, Bazelisk, Bazel, rustup and Rattle are pinned. Ubuntu's packages are not: apt
+# checks their signatures. THIRD_PARTY.md says what was read of each.
 
-FROM --platform=linux/amd64 ubuntu:24.04 AS build
+FROM --platform=linux/amd64 ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential ca-certificates curl git python3 \
  && rm -rf /var/lib/apt/lists/*
 
-# Bazelisk as `bazel`: it fetches the Bazel version each repository pins.
+# Bazelisk 1.27.0 as `bazel`: it fetches the Bazel version each repository pins (9.3.1, both), and
+# refuses one with another SHA-256.
+ENV BAZELISK_VERIFY_SHA256=7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c
 RUN curl -fsSL -o /usr/local/bin/bazel \
-      https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64 \
+      https://github.com/bazelbuild/bazelisk/releases/download/v1.27.0/bazelisk-linux-amd64 \
+ && echo "e1508323f347ad1465a887bc5d2bfb91cffc232d11e8e997b623227c6b32fb76  /usr/local/bin/bazel" | sha256sum -c \
  && chmod +x /usr/local/bin/bazel
 
-# rustup, with no toolchain: AnTT's rust-toolchain.toml names the one it needs.
+# rustup 1.29.4, with no toolchain: AnTT's rust-toolchain.toml names the one it needs.
 ENV PATH=/root/.cargo/bin:$PATH
 RUN curl -fsSL -o /tmp/rustup-init \
-      https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init \
+      https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init \
+ && echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/rustup-init" | sha256sum -c \
  && chmod +x /tmp/rustup-init \
  && /tmp/rustup-init -y --profile minimal --default-toolchain none \
  && rm /tmp/rustup-init
 
 # Rattle, at the commit this project uses, and its compiler (the slow step).
-ARG RATTLE_COMMIT=3237c1496
+ARG RATTLE_COMMIT=3237c1496bb7566637d2bacf51c67d8c984d4e56
 WORKDIR /src
 RUN git clone https://github.com/anthropics/rattle rattle && git -C rattle checkout "$RATTLE_COMMIT"
 RUN cd rattle/antt && rustup target add x86_64-unknown-linux-musl
@@ -48,7 +55,7 @@ RUN bazel build -c opt //browse //gui //jspage && cp bazel-bin/browse/browse /br
 
 # The browsers are static binaries, with TLS and the roots they trust compiled in. The page
 # engine (JavaScript) and the fonts are data files beside them.
-FROM --platform=linux/amd64 ubuntu:24.04
+FROM --platform=linux/amd64 ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 COPY --from=build /browse /usr/local/bin/browse
 COPY --from=build /gui /usr/local/bin/gui
 COPY jsdom/engine/engine.wasm /usr/local/share/hognose/engine.wasm
