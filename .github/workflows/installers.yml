@@ -6,6 +6,10 @@
 # QEMU; the macos job builds the app and DMG (hosted Macs can't run VMs, so it only validates the
 # VM's configuration); the windows job builds the app and installer and runs the app's selftest
 # under WSL 1. A tag v* also makes a draft release with the installers.
+#
+# What it fetches is pinned: actions by commit, downloads by SHA-256, Python packages by hash, the
+# payload by packaging/payload.pin. Ubuntu's packages are not: apt checks their signatures.
+# THIRD_PARTY.md says what was read of each.
 name: installers
 
 on:
@@ -20,40 +24,49 @@ permissions:
 
 env:
   LINUX_TAG: v6.18
+  LINUX_COMMIT: 7d0a66e4bb9081d75c82ec4957c50034cb0ea449
+  QEMU_ARM64_URL: https://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_8.2.2+ds-0ubuntu1.20_arm64.deb
+  QEMU_ARM64_SHA256: d48d16638d07e0224bd4649dcd61e24be646e835a7aa16e01b65529c9765be8c
   ALPINE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.10-x86_64.tar.gz
   ALPINE_SHA256: d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa
+  INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe
+  INNO_SHA256: 4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0
 
 jobs:
   runtime:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tools
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q build-essential flex bison bc libelf-dev libssl-dev cpio \
             gcc-aarch64-linux-gnu qemu-system-x86 qemu-system-arm qemu-user-static python3-venv
           # The test's VNC client (tests/rfb.py) needs a recent cryptography for DES.
-          python3 -m venv venv && venv/bin/pip install -q 'cryptography>=43' pillow
+          python3 -m venv venv
+          venv/bin/pip install -q --require-hashes --only-binary :all: -r packaging/test/requirements.txt
           # QEMU's x86_64 emulator built for arm64, for Macs whose Rosetta can't run AVX2.
-          v=$(dpkg-query -W -f '${Version}' qemu-user-static | sed 's/^[0-9]*://')
-          curl -fsSLo qemu.deb "http://ports.ubuntu.com/ubuntu-ports/pool/universe/q/qemu/qemu-user-static_${v}_arm64.deb"
+          curl -fsSLo qemu.deb "$QEMU_ARM64_URL"
+          echo "$QEMU_ARM64_SHA256  qemu.deb" | sha256sum -c
           dpkg-deb -x qemu.deb qemu-arm64
           cp qemu-arm64/usr/bin/qemu-x86_64-static qemu-x86_64-arm64
       - name: Payload
         run: |
-          git fetch --depth 1 origin installer-payload
-          git show FETCH_HEAD:payload.tar.gz > payload.tar.gz
+          . packaging/payload.pin
+          git fetch --depth 1 origin "$PAYLOAD_COMMIT"
+          git show "$PAYLOAD_COMMIT:payload.tar.gz" > payload.tar.gz
+          echo "$PAYLOAD_SHA256  payload.tar.gz" | sha256sum -c
           tar -xzOf payload.tar.gz usr/local/share/hognose/commit | tee rootfs.version
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: kernels
         with:
           path: kernels
-          key: kernels-${{ env.LINUX_TAG }}-${{ hashFiles('packaging/linux/kernel.config', 'packaging/linux/build-kernel.sh') }}
+          key: kernels-${{ env.LINUX_TAG }}-${{ env.LINUX_COMMIT }}-${{ hashFiles('packaging/linux/kernel.config', 'packaging/linux/build-kernel.sh') }}
       - name: Kernels
         if: steps.kernels.outputs.cache-hit != 'true'
         run: |
           git clone -q --depth 1 --branch "$LINUX_TAG" https://github.com/torvalds/linux.git linux
+          test "$(git -C linux rev-parse HEAD)" = "$LINUX_COMMIT"
           mkdir -p kernels
           packaging/linux/build-kernel.sh linux x86_64 kernels/bzImage-x86_64
           packaging/linux/build-kernel.sh linux arm64 kernels/Image-arm64
@@ -80,37 +93,41 @@ jobs:
         run: |
           venv/bin/python packaging/test/boot_test.py --arch arm64 --kernel runtime/Image-arm64 \
             --initrd runtime/initramfs-arm64.cpio.gz --timeout 1500 --shot shots
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: runtime, path: runtime, retention-days: 14 }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with: { name: boot-test-frames, path: shots, if-no-files-found: ignore }
 
   macos:
     needs: runtime
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: runtime, path: runtime }
       - name: App and DMG
         run: |
           version=$(echo "${GITHUB_REF_NAME}" | sed -n 's/^v//p'); version=${version:-0.1.0}
           packaging/macos/build-app.sh runtime "$version" out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: macos-installer, path: out/*.dmg }
 
   windows:
     needs: runtime
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: runtime, path: runtime }
       - name: App
         shell: pwsh
         run: |
-          dotnet build packaging/windows/Hognose.csproj -c Release -o stage
+          # packages.lock.json has the hash of each NuGet package; another one is refused.
+          dotnet restore packaging/windows/Hognose.csproj --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          dotnet build packaging/windows/Hognose.csproj -c Release -o stage --no-restore
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           Copy-Item runtime/hognose-rootfs.tar.gz, runtime/hognose-rootfs.version stage/
           Copy-Item LICENSE stage/LICENSE.txt
           Copy-Item packaging/windows/hognose.ico stage/
@@ -119,11 +136,17 @@ jobs:
         run: |
           $version = if ("$env:GITHUB_REF_NAME" -match '^v(.+)$') { $Matches[1] } else { '0.1.0' }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          # The runner's own Inno Setup, if it has one; otherwise this release of its author's.
+          if (-not (Test-Path $iscc)) {
+            $setup = "$env:RUNNER_TEMP\innosetup.exe"
+            Invoke-WebRequest $env:INNO_URL -OutFile $setup
+            if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:INNO_SHA256) { throw 'Inno Setup: wrong SHA-256' }
+            Start-Process $setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS' -Wait
+          }
           & $iscc "/DAppVersion=$version" "/DStage=$pwd\stage" packaging/windows/installer/hognose.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem packaging/windows/out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: windows-installer, path: packaging/windows/out/*.exe }
       - name: WSL
         shell: pwsh
@@ -134,7 +157,7 @@ jobs:
         run: |
           stage\Hognose.exe --selftest --wsl1 https://example.com/ | Out-Host
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with: { name: windows-log, path: ~/AppData/Local/Hognose/hognose.log, if-no-files-found: ignore }
 
@@ -145,7 +168,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { path: dist, pattern: '*-installer', merge-multiple: true }
       - name: Draft release
         env: { GH_TOKEN: '${{ github.token }}' }
