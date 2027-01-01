@@ -10,13 +10,15 @@ as a tag must start one (`<`) or end one (`>` or `/>`). Checked on the box test 
 random documents of HTML-ish bytes (default 300).
 
 The inspector: for each element of the box test pages at 800x600, what `boxdump inspect`
-says (its border box, its used margins, borders and padding, and its display, float, font
-size, color and background) is compared with Chromium's getBoundingClientRect and
-getComputedStyle. `boxdump inspectall` says it of every element of a page at once; for one element
-of each page, `boxdump inspect`, which lays the page out for that element alone, must say the same.
-Lengths match within half a pixel; colors exactly. The differences known and
-left (KNOWN) are printed but don't fail the run. Pages
-run N at a time (default: one for each CPU), in one Chromium.
+says (its border box, its margins, borders and padding, and its display, float, font size,
+color and background) is compared with Chromium's getBoundingClientRect and
+getComputedStyle. An element with no box of its own says its margins, borders and padding as its
+style has them, and those are compared. How many values can't be compared is printed.
+`boxdump inspectall` says it of every element of a page at once; for one element of each page,
+`boxdump inspect`, which lays the page out for that element alone, must say the same.
+Lengths match within half a pixel; colors exactly. The differences known and left (KNOWN) are
+printed but don't fail the run, as long as ours is what is written there. Pages run N at a time
+(default: one for each CPU), in one Chromium.
 
 It needs boxdump built (bazel build -c opt //boxdump) and Playwright's Chromium.
 """
@@ -198,63 +200,97 @@ def ours_values(text):
         if m and 'margin' not in v:
             for name, part in zip(('margin', 'border', 'padding'), m.groups()):
                 v[name] = [float(x[:-2]) for x in part.split()]
-        m = re.match(r'display: ([\w-]+); float: (\w+);', line)
+        m = re.match(r'display: ([\w-]+); float: ([\w-]+);', line)
         if m:
             v['display'], v['float'] = m.groups()
         m = re.match(r'font: (?:bold )?(?:italic )?([\d.]+)px .*; color: (\S+); background: (\S+)$', line)
         if m:
             v['font-size'] = float(m.group(1))
             v['color'], v['background-color'] = m.group(2), m.group(3)
+        # An element with no box of its own (an inline one, or one that isn't shown) has no line of
+        # its box's: what its style says is compared, each side a length or what is written there.
+        m = re.match(r'margin: (.+); padding: (.+)$', line)
+        if m:
+            for name, part in zip(('margin', 'padding'), m.groups()):
+                v.setdefault(name, [side(x) for x in re.findall(r'\w+\(.*?\)|\S+', part)])
+        m = re.match(r'border: (.+)$', line)
+        if m:
+            v.setdefault('border', [side(x.split()[0]) for x in m.group(1).split(' / ')])
     return v
 
 
+def side(s):
+    """A length in pixels as a number, and anything else (`auto`, `5%`) as it is."""
+    return s if px(s) is None else px(s)
+
+
 def compare(ours, theirs):
-    """The values that differ: [(name, ours, Chromium's)], and how many were compared."""
-    bad, n = [], 0
+    """The values that differ: [(name, ours, Chromium's)], how many were compared, and the names
+    of those left out: what the inspector doesn't say, says as a percentage or `auto` where
+    Chromium says what it came to in pixels, or says only as `calc(...)`."""
+    bad, n, out = [], 0, []
     st = theirs['style']
     if not st.get('font-size'):
         # Chromium computes no style for an element inside a replaced one (a video's
         # <source>): there is nothing to compare.
-        return bad, n
+        return bad, n, out
     if theirs['rect'] is not None or ours.get('rect') is not None:
         n += 1
         a, b = ours.get('rect'), theirs['rect']
         if (a is None) != (b is None) or (a and any(abs(x - y) > 0.5 for x, y in zip(a, b))):
             bad.append(('rect', a, b))
     for name in ('margin', 'border', 'padding'):
-        if name in ours:
-            n += 1
-            sides = ('top', 'right', 'bottom', 'left')
-            want = [px(st[f'{name}-{s}-width' if name == 'border' else f'{name}-{s}']) for s in sides]
-            if any(w is None or abs(x - w) > 0.5 for x, w in zip(ours[name], want)):
-                bad.append((name, ours[name], want))
+        sides = ('top', 'right', 'bottom', 'left')
+        want = [side(st[f'{name}-{s}-width' if name == 'border' else f'{name}-{s}']) for s in sides]
+        if name not in ours or any(x == 'calc(...)' or isinstance(x, str) and not isinstance(w, str)
+                                   for x, w in zip(ours[name], want)):
+            out.append(name)
+            continue
+        n += 1
+        if len(ours[name]) != 4 or any(x != w if isinstance(x, str) or isinstance(w, str) else abs(x - w) > 0.5
+                                       for x, w in zip(ours[name], want)):
+            bad.append((name, ours[name], want))
     for name in ('display', 'float', 'color', 'background-color'):
         if name in ours:
             n += 1
             want = color(st[name]) if 'color' in name else st[name]
             if ours[name] != want:
                 bad.append((name, ours[name], want))
+        else:
+            out.append(name)
     if 'font-size' in ours:
         n += 1
         if abs(ours['font-size'] - px(st['font-size'])) > 0.5:
             bad.append(('font-size', ours['font-size'], st['font-size']))
-    return bad, n
+    else:
+        out.append('font-size')
+    return bad, n, out
 
 
-# Differences known and left. A `<style>` inside an `<svg>` is `inline` to getComputedStyle (HTML's
-# sheet is for HTML elements only) and `none` in hognose, so the text browser doesn't show its CSS;
-# neither browser draws it.
-KNOWN = {('style', 'display')}
-# And one element's box, by page and element: the `<text>` set along an arc in
-# svg-text-path.html (and its `<textPath>`) is 0.7 px wider at the left than ours. Its first glyph
-# is turned 42 degrees there, and Chromium's box of a glyph on a path reaches further from its pen
-# than the glyph's own extent (getExtentOfChar) does; the boxes agree within 1 px (box tests) and
-# the pixels exactly.
-# The padding of an absolutely positioned box in an inline element, 5%, is 5% of that element's
-# width, 4.19px, and both browsers lay it out so (its box agrees); getComputedStyle in Chromium
-# says 20px, 5% of the block around, which it isn't.
-KNOWN_AT = {('inline-containing-block.html', 168, 'padding'),
-            ('svg-text-path.html', 12, 'rect'), ('svg-text-path.html', 13, 'rect')}
+# Differences known and left, by page, element and value, and what ours is there: anything else fails.
+KNOWN = {
+    # A `<style>` inside an `<svg>` is `inline` to getComputedStyle (HTML's sheet is for HTML elements
+    # only) and `none` in hognose, so the text browser doesn't show its CSS; neither browser draws it.
+    ('svg-fill-rule.html', 21, 'display'): 'none',
+    ('svg-page-rules.html', 14, 'display'): 'none',
+    ('svg-sizes.html', 8, 'display'): 'none',
+    ('svg-styles.html', 5, 'display'): 'none',
+    # The `<text>` set along an arc (and its `<textPath>`) is 0.7 px wider at the left than ours. Its
+    # first glyph is turned 42 degrees there, and Chromium's box of a glyph on a path reaches further
+    # from its pen than the glyph's own extent (getExtentOfChar) does; the boxes agree within 1 px
+    # (box tests) and the pixels exactly.
+    ('svg-text-path.html', 12, 'rect'): [17.66, 56.91, 151.73, 75.06],
+    ('svg-text-path.html', 13, 'rect'): [17.66, 56.91, 151.73, 75.06],
+    # The padding of an absolutely positioned box in an inline element, 5%, is 5% of that element's
+    # width, 4.19px, and both browsers lay it out so (its box agrees); getComputedStyle in Chromium
+    # says 20px, 5% of the block around, which it isn't.
+    ('inline-containing-block.html', 168, 'padding'): [4.19, 4.19, 4.19, 4.19],
+    # An element under `display: contents` has no margins, borders or padding in hognose, whatever
+    # its style says; neither browser draws them.
+    ('spacing-percent-contents.html', 17, 'margin'): [0, 0, 0, 0],
+    ('spacing-percent-contents.html', 17, 'border'): [0, 0, 0, 0],
+    ('spacing-percent-contents.html', 17, 'padding'): [0, 0, 0, 0],
+}
 
 
 def ours_all(text, W, H, imgs):
@@ -273,8 +309,8 @@ def ours_all(text, W, H, imgs):
 
 
 def check_page(name, page, theirs):
-    """(The differences, each (element, tag, value, ours, Chromium's), and how many values were
-    compared) for a page, or a string saying why there is no comparing."""
+    """(The differences, each (element, tag, value, ours, Chromium's), how many values were
+    compared, and how many were left out) for a page, or a string saying why there is no comparing."""
     text, W, H, imgs = page
     ours = ours_all(text, W, H, imgs)
     if ours is None:
@@ -285,12 +321,13 @@ def check_page(name, page, theirs):
     one = boxdump(text, f'inspect {W} {H} {k}', imgs)
     if one is None or one.decode('utf-8', 'replace') != ours[k]:
         return f'`inspect` and `inspectall` differ on element {k}'
-    out, total = [], 0
+    out, total, left = [], 0, 0
     for k, (o, t) in enumerate(zip(ours, theirs)):
-        bad, n = compare(ours_values(o), t)
+        bad, n, others = compare(ours_values(o), t)
         total += n
+        left += len(others)
         out += [(k, t['tag'], *b) for b in bad]
-    return out, total
+    return out, total, left
 
 
 def chromium(cases, jobs):
@@ -336,22 +373,23 @@ def main():
         text = open(f, encoding='utf-8').read()
         pages.append((text, W, H, T.page_images(text, os.path.dirname(f))))
     theirs_all = chromium(pages, a.jobs)
-    agree = total = 0
+    agree = total = left = 0
     names = [os.path.basename(f) for f in files]
     for name, found in zip(names, pool.map(check_page, names, pages, theirs_all)):
         if isinstance(found, str):
             failed += 1
             print(f'FAIL  {name}: {found}')
             continue
-        bad, n = found
+        bad, n, others = found
         total += n
+        left += others
         agree += n - len(bad)
         for k, tag, value, x, y in bad:
-            known = (tag, value) in KNOWN or (name, k, value) in KNOWN_AT
+            known = (name, k, value) in KNOWN and KNOWN[name, k, value] == x
             if not known:
                 failed += 1
             print(f'{"known" if known else "differs"}  {name} #{k} {tag} {value}: ours {x}, Chromium {y}')
-    print(f'inspector: {agree}/{total} values agree with Chromium')
+    print(f'inspector: {agree}/{total} values agree with Chromium, {left} not compared')
     sys.exit(1 if failed else 0)
 
 
