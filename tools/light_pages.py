@@ -137,6 +137,9 @@ def worst():
     add('generated', '150,000 elements with 900 letters of generated content', page('Generated', '<b>x</b>' * 150000, style="b::before { content: '" + 'some words here ' * 60 + "' }"))
     add('decorated', '250,000 boxes with borders, shadows and gradients', page('Decorated', '<b>x</b>' * 250000, style='b { display: block; height: 9px; border: 3px solid red; border-radius: 5px; box-shadow: 2px 2px 4px #000; background: linear-gradient(red, blue) }'))
     add('properties', '60,000 elements that each resolve 300 custom properties', page('Properties', '<b>x</b>' * 60000, style='b { ' + ' '.join(f'--v{k}: calc(1px + var(--w));' for k in range(300)) + ' --w: 3px; width: var(--v7) }'))
+    many = {f'/m{k}.png': (png(256, 256, (k % 256, k // 4 % 256, 90)), 'image/png') for k in range(1100)}
+    add('many-images', '1,100 images of 256 x 256, over both limits (1,024, and 256 MiB of pixels)',
+        page('Many images', ''.join(f'<img src=/m{k}.png width=20 height=20>' for k in range(1100))), files=many)
     add('one-image-often', 'one 4096 x 4096 image shown 40 times', page('One image, often', '<img src=/i.png width=100 height=100>' * 40), files={'/i.png': big})
     add('many-workers', '100 workers, each with a timer', page('Many workers', '', "const u = URL.createObjectURL(new Blob(['setInterval(() => postMessage(1), 10)'])); let n = 0; for (let i = 0; i < 100; i++) { const w = new Worker(u); w.onmessage = () => { n++; }; }"))
     add('worker-loops', 'a worker that never ends', page('A worker that loops', '', "new Worker(URL.createObjectURL(new Blob(['for (;;);'])));"), runaway=True)

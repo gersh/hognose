@@ -347,17 +347,34 @@ pub fn image_sources(dom: &Dom, root: usize, base: &Url, min: usize, screen: Opt
     out
 }
 
-/// Fetches and decodes the images of `sources` not in `cache` yet, up to `MAX_IMAGES` in all.
+/// The most images fetched at a time, whose files are in memory together.
+const BATCH: usize = 32;
+
+/// Fetches and decodes the images of `sources` not in `cache` yet, `BATCH` at a time, up to
+/// `MAX_IMAGES` in all.
 #[partial]
 #[unconfined]
 pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher, cache: &mut Pictures) {
+    let mut from: usize = 0;
+    while from < sources.len() && cache.len() < MAX_IMAGES {
+        from = fetch_batch(sources, from, base, f, cache);
+    }
+}
+
+/// Fetches and decodes the next images of `sources` from number `from`, with at most `BATCH`
+/// from the network. Returns where the next batch starts.
+#[partial]
+#[unconfined]
+fn fetch_batch(sources: &[(usize, Vec<u8>)], from: usize, base: &Url, f: &mut Fetcher, cache: &mut Pictures) -> usize {
     // The images to get from the network, fetched together first.
     let mut urls: Vec<Url> = Vec::new();
     let mut keys: Vec<Vec<u8>> = Vec::new();
-    for (_, url) in sources {
-        if cache.len().saturating_add(keys.len()) >= MAX_IMAGES {
-            break;
-        }
+    let mut to = from;
+    while keys.len() < BATCH && cache.len().saturating_add(keys.len()) < MAX_IMAGES {
+        let Some((_, url)) = sources.get(to) else {
+            break
+        };
+        to += 1;
         if cache.contains(url.as_slice()) || keys.contains(url) || boxes::data_url::is_data(url.as_slice()) {
             continue;
         }
@@ -376,10 +393,10 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
             _ => None,
         }));
     }
-    for (_, url) in sources {
-        if cache.len() >= MAX_IMAGES {
-            return;
-        }
+    for k in from..to {
+        let Some((_, url)) = sources.get(k) else {
+            break
+        };
         if cache.contains(url.as_slice()) {
             continue;
         }
@@ -409,6 +426,7 @@ pub fn fetch_pictures(sources: &[(usize, Vec<u8>)], base: &Url, f: &mut Fetcher,
         cache.reserve(&picture);
         let _ = cache.add(url.clone(), picture);
     }
+    to
 }
 
 /// Which picture in `cache` each of `sources` shows.
@@ -858,6 +876,8 @@ pub struct Doc {
     pub still: u64,
     /// Whether the browser had no room for its engine.
     pub short: bool,
+    /// Whether it came with scripts that it may run, and there was room for their engine.
+    pub scripted: bool,
 }
 
 /// Reads the page's style sheets again, as its scripts have left the document (a `<style>` added
@@ -1148,6 +1168,7 @@ pub fn open(fetched: &Fetched, parsed: Parsed, f: &mut Fetcher, engine: &[u8], i
     let root = parsed.root;
     let base = base_url(&parsed.dom, &fetched.url);
     let sources = script_sources(&parsed.dom, &base, f);
+    let scripted = sources.len() > 0;
     let address = serialize(&fetched.url, false);
     let mut page = jsdom::new_page(parsed.dom);
     page.fonts = f.fonts.clone();
@@ -1157,7 +1178,7 @@ pub fn open(fetched: &Fetched, parsed: Parsed, f: &mut Fetcher, engine: &[u8], i
     let short = !memory::engine(f);
     let engine: &[u8] = if short { &[] } else { engine };
     let session = jsdom::open_from(engine, f.snapshot.as_slice(), page, address.as_slice(), sources, now_ns());
-    let mut doc = Doc { session, root, sheets: Vec::new(), fetched_sheets: sheets, pictures: pictures_of(&f.rooms.memory), url: fetched.url.clone(), own: policy::keep(f), status: fetched.status, started: std::time::Instant::try_now().ok(), busy: 0, still: 0, short };
+    let mut doc = Doc { session, root, sheets: Vec::new(), fetched_sheets: sheets, pictures: pictures_of(&f.rooms.memory), url: fetched.url.clone(), own: policy::keep(f), status: fetched.status, started: std::time::Instant::try_now().ok(), busy: 0, still: 0, short, scripted: scripted && !short };
     settle(&mut doc, f, 0, SCRIPT_FUEL);
     serve(&mut doc, f, SCRIPT_FUEL);
     let _ = jsdom::take_output(&mut doc.session);

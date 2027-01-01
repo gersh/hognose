@@ -49,6 +49,7 @@ pub mod textline;
 pub mod scrollbar;
 pub mod tiles;
 pub mod transform;
+pub mod stretch;
 pub mod turn;
 pub mod quirks;
 pub mod typeset;
@@ -102,7 +103,7 @@ pub use grid::{Area, Areas, Grid, Grids, Line, Size, Track, Tracks};
 pub use values::{BorderStyle, Family, VAlign};
 use cascade::{Cascade, Win, apply_rules, mirror, presentation, settings};
 use declared::auto_flow;
-pub use declared::{FIT_CONTENT, MAX_CONTENT, MIN_CONTENT, expand};
+pub use declared::{FIT_CONTENT, MAX_CONTENT, MIN_CONTENT, STRETCH, expand};
 use values::{Basis, MAX_FONT, MAX_LENGTH, MICRO, Spec, len_of, length_in, calc_px, to_px, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
 
 /// A computed length: in 1/64 pixels, or a percentage (in millionths of a percent) of what
@@ -182,6 +183,8 @@ pub struct Visual {
     /// A `width` keyword, with `width` then `auto`: `MIN_CONTENT`, `MAX_CONTENT`, `FIT_CONTENT`,
     /// or 0 for none.
     pub fit: u8,
+    /// Which sizes are `stretch`: `stretch`'s bits.
+    pub stretch: u8,
     /// A `height` keyword (`min-content`, `max-content`, `fit-content`), with `height` then
     /// `auto`: such a flex or grid item isn't stretched.
     pub fit_height: bool,
@@ -213,7 +216,7 @@ pub struct Visual {
     pub grid: Grid,
     /// Rounded corners.
     pub decor: Decor,
-    /// `letter-spacing` and `word-spacing`, in 1/64 pixels (`normal` is 0).
+    /// `letter-spacing` and `word-spacing`, in 1/65536 pixels (`normal` is 0).
     pub letter: i64,
     pub word: i64,
     /// `text-indent`: how far a block's first line starts in (a percentage is of the block's
@@ -257,6 +260,8 @@ pub struct Visual {
     /// The image an element's `content` replaces it with: 1 more than its URL's number in
     /// `Grids::urls`, 0 for none.
     pub content: u32,
+    /// `list-style-image`, numbered the same way.
+    pub list_image: u32,
     /// `perspective-origin`: where on the border box the viewer of its children is.
     pub eye: [Len; 2],
     /// `cursor`: the pointer's shape over it, one of `CURSOR_*` (`auto`, the initial value,
@@ -453,7 +458,9 @@ const SPACING_DOWN: usize = 195;
 const TABLE_LAYOUT: usize = 196;
 /// `pointer-events`, inherited: one of `pointing`'s.
 const POINTER_EVENTS: usize = 197;
-pub const PROPS: usize = 198;
+/// `list-style-image`, inherited.
+const LIST_IMAGE: usize = 198;
+pub const PROPS: usize = 199;
 /// SVG's geometry properties (`motion::geometry`) come after them: so few elements have one that
 /// they are kept in a list of their own.
 pub(crate) const SHAPED: usize = PROPS;
@@ -530,7 +537,8 @@ pub fn families_apart() -> bool
         && TYPESET + typeset::COUNT <= SPACING_DOWN
         && SPACING_DOWN < TABLE_LAYOUT
         && TABLE_LAYOUT < POINTER_EVENTS
-        && POINTER_EVENTS < PROPS
+        && POINTER_EVENTS < LIST_IMAGE
+        && LIST_IMAGE < PROPS
 }
 
 const MEDIUM: i64 = 16 * 64;
@@ -557,6 +565,7 @@ pub fn initial() -> Visual {
         border_left: none,
         width: Len::Auto,
         fit: 0,
+        stretch: 0,
         fit_height: false,
         caption_bottom: false,
         collapse: false,
@@ -589,6 +598,7 @@ pub fn initial() -> Visual {
         moved: false,
         transform_box: motion::VIEW_BOX,
         content: 0,
+        list_image: 0,
         eye: [Len::Pct(50_000_000, 0), Len::Pct(50_000_000, 0)],
         zoom: zoom::ONE,
         own_zoom: zoom::ONE,
@@ -615,7 +625,7 @@ fn inherited(p: usize) -> bool {
     p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == SPACING_DOWN || p == CAPTION_SIDE || p == BORDER_COLLAPSE
         || p == LETTER_SPACING || p == WORD_SPACING || p == SMALL_CAPS || p == DECOR + decor::TEXT_SHADOW
         || p == OVERFLOW_WRAP || p == WORD_BREAK || p == TEXT_LINE + textline::OFFSET || p == TEXT_INDENT
-        || p == TEXT_INDENT_KEYS || p == SKIP_INK || p == SCROLLBAR_COLOR || p == ACCENT || p == POINTER_EVENTS
+        || p == TEXT_INDENT_KEYS || p == SKIP_INK || p == SCROLLBAR_COLOR || p == ACCENT || p == POINTER_EVENTS || p == LIST_IMAGE
         || p == FRAGMENT + fragment::ORPHANS || p == FRAGMENT + fragment::WIDOWS
         || p == FRAGMENT + fragment::EDGE || (p >= TYPESET && p < TYPESET + typeset::COUNT)
 }
@@ -938,13 +948,20 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     v.border_bottom = side(2);
     v.border_left = side(3);
     v.width = length(WIDTH, parent.width, Len::Auto);
+    v.stretch = 0;
+    for (p, bit) in [(WIDTH, stretch::WIDTH), (HEIGHT, stretch::HEIGHT), (MIN_WIDTH, stretch::MIN_WIDTH), (MIN_HEIGHT, stretch::MIN_HEIGHT), (MAX_WIDTH, stretch::MAX_WIDTH), (MAX_HEIGHT, stretch::MAX_HEIGHT)] {
+        if own(p) == Spec::Key(STRETCH) || (from_parent(p) && parent.stretch & bit != 0) {
+            v.stretch |= bit;
+        }
+    }
     v.fit = match own(WIDTH) {
+        Spec::Key(STRETCH) => 0,
         Spec::Key(k) => k,
         _ => if from_parent(WIDTH) { parent.fit } else { 0 },
     };
     v.height = length(HEIGHT, parent.height, Len::Auto);
     v.fit_height = match own(HEIGHT) {
-        Spec::Key(k) => k > 0,
+        Spec::Key(k) => k > 0 && k != STRETCH,
         _ => from_parent(HEIGHT) && parent.fit_height,
     };
     v.min_width = length(MIN_WIDTH, parent.min_width, Len::Auto);
@@ -978,26 +995,38 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         Spec::Inherit => parent.fixed_columns,
         _ => false,
     };
-    // Spacing is a length (`em` of the element's own size), positive or negative.
+    // Spacing is a length (`em` of the element's own size), positive or negative, kept finer than
+    // 1/64 pixel: that much is lost, or added, after every letter otherwise.
+    let em = v.fine;
+    let finer = |x: i64, u: Unit| -> i64 {
+        let x = x.max(-(1 << 40)).min(1 << 40);
+        // Rounded down, as what is lost must not take a run past the 1/64 pixel it ends at.
+        let below = if x < 0 { MICRO - 1 } else { 0 };
+        let of = match u {
+            Unit::Em => x.saturating_mul(em.max(0).min(MAX_FONT * 1024)).saturating_sub(below) / MICRO,
+            Unit::Px => x.saturating_mul(65536).saturating_sub(below) / MICRO,
+            _ => to_px(x.saturating_mul(1024), u, &b),
+        };
+        of.max(-MAX_LENGTH).min(MAX_LENGTH)
+    };
     let spacing_of = |p: usize, inherited: i64| -> i64 {
         let sp = spec(p);
         match source(sp, p) {
             From::Parent => inherited,
             From::Init => 0,
             From::Own => match sp {
-                // Rounded to the nearest 1/64 pixel (truncating would shorten every letter of
-                // a negative spacing, as Chromium's doesn't).
-                Spec::Length(x, u) => {
-                    let fine = to_px(x.max(-(1 << 40)).min(1 << 40).saturating_mul(16), u, &b).max(-(1 << 32)).min(1 << 32);
-                    let near = if fine < 0 { (fine - 8) / 16 } else { (fine + 8) / 16 };
-                    near.max(-(1 << 26)).min(1 << 26)
-                }
+                Spec::Length(x, u) => finer(x, u),
                 // Of the element's own font size. (One that inherits it takes the length.)
-                Spec::Percent(x) => (v.font_size.max(0).min(1 << 30).saturating_mul(x.max(-(1 << 30)).min(1 << 30)) / (100 * MICRO)).max(-(1 << 26)).min(1 << 26),
+                Spec::Percent(x) => finer(x.max(-(1 << 40)).min(1 << 40) / 100, Unit::Em),
                 // One between two others.
                 Spec::Calc(c, _) => {
-                    let part = v.font_size.max(0).min(1 << 30).saturating_mul(c.v[css::calc::PCT].max(-(1 << 30)).min(1 << 30)) / (100 * MICRO);
-                    values::calc_px(c, &b).saturating_add(part).max(-(1 << 26)).min(1 << 26)
+                    let mut sum = finer(c.v[css::calc::PCT].max(-(1 << 40)).min(1 << 40) / 100, Unit::Em);
+                    for (k, &x) in c.v.iter().enumerate() {
+                        if let Some(u) = values::unit_of(k) {
+                            sum = sum.saturating_add(finer(x, u));
+                        }
+                    }
+                    sum.max(-MAX_LENGTH).min(MAX_LENGTH)
                 }
                 _ => inherited,
             },
@@ -1230,6 +1259,15 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             None => 0,
         };
     }
+    let marked = spec(LIST_IMAGE);
+    v.list_image = match source(marked, LIST_IMAGE) {
+        From::Parent => parent.list_image,
+        From::Init => 0,
+        From::Own => match backdrop::url_number(marked, c.table.as_slice(), &mut out.urls) {
+            Some(k) => k.saturating_add(1),
+            None => 0,
+        },
+    };
     c.shaped_as(e, &b, out);
     // The web font names inherit with the family.
     v.web = match spec(FONT_WEB) {
@@ -1679,6 +1717,7 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             v.collapse = parent.collapse;
             v.flow.visible = parent.flow.visible;
             v.pointer = parent.pointer;
+            v.list_image = parent.list_image;
             v.decor.text_shadows = parent.decor.text_shadows;
             v.decor.text_count = parent.decor.text_count;
             v
@@ -1728,6 +1767,7 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
     c.tally.done();
     grids.math = core::mem::take(&mut c.math);
     zoom::apply(dom, &mut styles, &mut grids);
+    stretch::settle(&mut styles);
     let (past, shown) = match motion {
         Some(m) => {
             let (past, shown) = m.finish();

@@ -315,7 +315,7 @@ keeps its first two names, declared or not.
     `:checked` is the markup's: a checkbox or radio button with `checked`, an `option` with
     `selected`, or the first one of a menu that has none.
   - `:defined` (`forms.rt`) matches every element but the custom ones (a name with a hyphen, or
-    an `is` attribute); on a page whose scripts run, the graphical browser marks those as defined
+    an `is` attribute); on a page that came with scripts it may run, the graphical browser marks those as defined
     too, since `customElements.define` here doesn't upgrade them.
   - `:required`, `:optional`, `:read-only`, `:read-write`, `:placeholder-shown`,
     `:indeterminate`, `:default`, `:valid`, `:invalid`, `:in-range`, `:out-of-range` and `:open`

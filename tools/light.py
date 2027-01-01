@@ -312,6 +312,7 @@ def jobs(sets, key):
     """(set, name, what, make_web, url, runaway, missing, tabs) of each page asked for."""
     out = []
     if 'sites' in sets:
+        top100.ready(key)
         for s in json.load(open(top100.LIST)):
             d = s['domain']
             if key and key not in d or not os.path.exists(os.path.join(top100.CACHE, d, 'page.html')):

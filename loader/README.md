@@ -12,9 +12,13 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
 - `pump`, `serve`, `navigation`: later, run what is due (timers, events, responses), and where
   the scripts asked to go.
 - `sheets_of`, `image_sources`, `fetch_pictures`, `uses_of`: style sheets, and images by URL,
-  cached and decoded (`pictures.rt`: at most `MAX_IMAGES`, 32, which `Pictures::add` is proved
-  to keep, the fields being private; and at most 256 MiB of pixels together, within the room the
-  browser's memory has for them, which is proved too: an invariant of `Pictures`).
+  cached and decoded (`pictures.rt`: at most `MAX_IMAGES`, 1024, with at most `MAX_BYTES`,
+  256 MiB, of pixels together (`specs.pixels` is the sum), and within the room the browser's
+  memory has for them. All three are proved: the first two of `Pictures::add`, the only way in,
+  the fields being private, and the last as an invariant of `Pictures`. One that would pass the
+  room is kept empty, as an image that didn't load; `tests/run_image_page_tests.py`'s `/budget`
+  and `/many` try both limits). They are fetched 32 at a time, so no more files than that are in
+  memory together.
 - `memory.rt`: the rooms a page has in the browser's memory (`budget`): its engine (384 MiB at
   most), its document (256), its scripts' canvases and images (160) and its style sheets and
   scripts (64). The scripts are lent room before each step and what they didn't use is taken
