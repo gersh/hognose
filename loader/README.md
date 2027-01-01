@@ -34,7 +34,9 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
   step of `WINDOW_FUEL`.
 - `shared.rt`: what the browser's fetchers have in common (cookies, storage, cache, connections),
   behind one lock that is held for a moment and never during a fetch, so that pages load and
-  fetch side by side. `another` makes a fetcher for a load.
+  fetch side by side. `another` makes a fetcher for a load. What a page's scripts did to their copy
+  of the cookies is merged with what came meanwhile; they can't undo an HttpOnly or Secure cookie
+  that came so. This is tested, not proved (`run_gui_shared_tests`).
 - `Fetcher` holds the cookie jar and the file it is kept in (`save_cookies`).
 - The page itself asks for its parts (`policy::page_of`): the policy, the cookies sent
   (`SameSite`) and CORS go by its URL, never by the base URL that `<base href>` or an

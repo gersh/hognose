@@ -5,6 +5,17 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **A script can't undo an HttpOnly cookie that comes while it runs.** A page's scripts work on a
+  copy of the cookies, and what they did to it is put together with what other tabs' responses set
+  meanwhile. Where both changed the same cookie, the script's change won, so a script could replace
+  or delete an HttpOnly (or Secure) cookie that way, which `document.cookie` refuses. It couldn't
+  read one. The response's now stays. That is a rule in code (`loader/src/shared.rt`), not a proof;
+  `tests/run_gui_shared_tests.py` tests it.
+- **Drawing is stopped after 8 s too,** with a notice and what was drawn by then. The browser's
+  one drawing thread drew on for a page with 20,000 gradients over one another, and no other tab
+  was drawn for 167 s. What is being drawn of a page that isn't shown any more ends at once.
+- **Glyphs of another page's web fonts** could be drawn where FreeSans and the fallbacks after it
+  aren't installed, as the glyphs kept between pages were taken for those of the browser's fonts.
 - **The top 100 sites' snapshots are in the repository.** `tests/sites/top100.tar.xz` (25.8 MB)
   has the page and the images of each site, so the scores can be repeated anywhere.
   `tools/top100_snapshots.py` packs it from the cache and unpacks what the cache lacks;
@@ -74,7 +85,7 @@ new; the README has what is verified and how it is tested.
   frames is laid out once, not twice.
 - **Pages that never end are stopped,** with a notice that says what was: scripts (loops, promise
   jobs, regular expressions, workers) after 8 s of processor time without a change to the page, a
-  layout or painting after 8 s (or at once with over 600,000 nodes), and a page that keeps sending the browser on after 20 loads. The
+  layout after 8 s (or at once with over 600,000 nodes), and a page that keeps sending the browser on after 20 loads. The
   page's links go on working. Escape or closing the tab ends a load's scripts, and a click that
   comes while the scripts are busy is heard after.
 - **A page at work by itself leaves the processor alone.** Once loaded, its timers, animations and

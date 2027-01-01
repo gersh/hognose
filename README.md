@@ -589,6 +589,20 @@ The translated code is used only for the module it was made from, which the brow
 sum of the file's bytes (64 bits, not a cryptographic hash). Any other module runs on the
 interpreter alone. `bazel build --define=native=off` builds a browser without translated code.
 
+**Pages side by side in the graphical browser.** Each page's scripts, layout and loads run in
+threads of their own, and the functions that take locks, read clocks or start threads are
+`#[partial] #[unconfined]`: it is proved that they have no undefined behaviour and don't panic, not
+that they end or what they do. So these are tested, not proved:
+
+- which picture and which page a tab shows, and that the window answers;
+- how what two pages did to the cookies, `localStorage` and the cache at the same time is put
+  together (`loader/src/shared.rt`). What a script may read or set of them is decided before that,
+  by the proved code;
+- that scripts, layouts and drawings that don't end are stopped, and how much of the processor a
+  page gets;
+- that the process stays under 1 GB. What pages are granted is proved to stay within a total, but
+  what a page says it takes is an estimate.
+
 Within those assumptions, one input is tested rather than proved: the correctness of the generated entity
 table.
 

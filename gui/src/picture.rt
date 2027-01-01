@@ -6,7 +6,9 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use boxes::draw::paint_until;
 use boxes::paint::{Item, paint};
+use css::stop::Stop;
 use font::{Cache, Font};
 use raster::Canvas;
 use shell::BAR;
@@ -37,11 +39,29 @@ struct Glyphs {
     font_set: u64,
 }
 
+/// What the drawing thread made: the picture, the glyphs, the microseconds of processor time it
+/// took, and whether it was told to stop before the end.
+#[derive(Drop)]
+struct Made {
+    drawn: Drawn,
+    glyphs: Glyphs,
+    micros: u64,
+    stopped: bool,
+}
+
+/// A picture being drawn: what it is of, what tells its thread to stop, and where that puts it.
+#[derive(Drop)]
+struct Away {
+    of: Shot,
+    stop: Arc<Stop>,
+    slot: Arc<Mutex<Option<Made>>>,
+}
+
 #[derive(Drop)]
 pub struct Painter {
     last: Option<Drawn>,
     glyphs: Option<Glyphs>,
-    away: Option<Arc<Mutex<Option<(Drawn, Glyphs, u64)>>>>,
+    away: Option<Away>,
 }
 
 #[total]
@@ -57,42 +77,52 @@ pub fn away(b: &Browser) -> bool {
 
 #[partial]
 #[unconfined]
-fn shoot(a: Arranged, fonts: Arc<Vec<Font>>, font_set: u64, glyphs: Option<Glyphs>, of: Shot) -> (Drawn, Glyphs, u64) {
+fn shoot(a: Arranged, fonts: Arc<Vec<Font>>, installed: usize, font_set: u64, glyphs: Option<Glyphs>, of: Shot, watch: crate::watch::Watch, stop: Arc<Stop>) -> Made {
+    let watched = crate::watch::enter(&watch, &stop);
     let effort = loader::effort::begin();
     let mut g = match glyphs {
         Some(g) => g,
         None => Glyphs { caches: Vec::new(), font_set },
     };
     if g.font_set != font_set {
-        // Another page's web fonts.
-        g.caches.truncate(boxes::text::FONTS);
+        // Another page's web fonts, which come after the installed ones.
+        g.caches.truncate(installed);
         g.font_set = font_set;
     }
     let pixels = match Canvas::new(of.width, of.height, a.layout.canvas & 0xffffff) {
         Some(mut c) => {
-            paint(a.items.as_slice(), &mut c, fonts.as_slice(), &mut g.caches, a.bitmaps.as_slice(), of.scroll);
+            paint_until(a.items.as_slice(), &mut c, fonts.as_slice(), &mut g.caches, a.bitmaps.as_slice(), of.scroll, Some(&stop));
             c.into_pixels()
         }
         None => Vec::new(),
     };
-    (Drawn { of, pixels }, g, loader::effort::micros(&effort))
+    crate::watch::leave(&watch, watched);
+    Made { drawn: Drawn { of, pixels }, glyphs: g, micros: loader::effort::micros(&effort), stopped: stop.is_set() }
 }
 
-/// Takes the picture that is done, if one is.
+/// Takes the picture that is done, if one is. One of a page that the window doesn't show any more
+/// is told to stop, since the next page's waits for it; one of the page it shows that took too long
+/// (`watch`) is the last of that page.
 #[partial]
 #[unconfined]
 pub fn collect(b: &mut Browser) -> bool {
     let done = match &b.painter.away {
-        Some(slot) => {
-            let mut g = slot.lock();
+        Some(x) => {
+            if x.of.serial < b.page.shown_from {
+                x.stop.set();
+            }
+            let mut g = x.slot.lock();
             g.take()
         }
         None => return false,
     };
-    let Some((drawn, glyphs, micros)) = done else {
+    let Some(Made { drawn, glyphs, micros, stopped }) = done else {
         return false
     };
     b.painter.away = None;
+    if stopped && drawn.of.serial >= b.page.shown_from {
+        b.page.trouble = crate::stopped::PAINT;
+    }
     b.painter.last = Some(drawn);
     b.painter.glyphs = Some(glyphs);
     b.dirty = true;
@@ -148,11 +178,14 @@ fn send(b: &mut Browser, of: Shot) {
     };
     let glyphs = b.painter.glyphs.take();
     let font_set = b.page.font_set;
-    let slot: Arc<Mutex<Option<(Drawn, Glyphs, u64)>>> = Arc::new(Mutex::new(None));
+    let installed = b.fonts.len();
+    let slot: Arc<Mutex<Option<Made>>> = Arc::new(Mutex::new(None));
     let theirs = slot.clone();
-    b.painter.away = Some(slot);
+    let stop = Arc::new(Stop::new(usize::MAX));
+    b.painter.away = Some(Away { of, stop: stop.clone(), slot });
+    let watch = b.watch.clone();
     std::thread::spawn_detached_with_stack(crate::turn::STACK, move || {
-        let made = shoot(a, fonts, font_set, glyphs, of);
+        let made = shoot(a, fonts, installed, font_set, glyphs, of, watch, stop);
         let mut g = theirs.lock();
         *g = Some(made);
     });
@@ -205,6 +238,9 @@ fn page_pixels(b: &mut Browser) -> Vec<u32> {
                 break;
             }
             if b.painter.away.is_none() {
+                if b.page.trouble == crate::stopped::PAINT {
+                    break;
+                }
                 send(b, want);
             }
             while b.patience > 0 && !collect(b) {

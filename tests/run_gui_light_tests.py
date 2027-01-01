@@ -75,6 +75,9 @@ SITE['/inner.html'] = STYLE + block('#ff0000', id='b') + "<div id=d></div><scrip
 SITE['/toomany.html'] = STYLE + block('#ff0000') + "<div id=d></div><script>for (let i = 0; i < 4; i++) d.innerHTML = '<b>x</b>'.repeat(100000);</script>"
 SITE['/longpage.html'] = STYLE + block('#ff0000') + '<p>Some words in a <b>paragraph</b>.</p>' * 30000
 SITE['/longlayout.html'] = STYLE + block('#ff0000') + LINK + ''.join(f'<div style="float:left;width:{k % 7 + 1}px;height:{k % 900 + 1}px"></div>' for k in range(120000))
+# Quick to lay out, and minutes to draw: one picture larger than the window over the other.
+SITE['/longpainting.html'] = (STYLE + '<style>b {display: block; height: 600px; margin-bottom: -600px; background: linear-gradient(45deg, rgba(255, 0, 0, .5), rgba(0, 0, 255, .5))}</style>'
+    + block('#ff0000') + LINK + '<b></b>' * 20000)
 # Deep in boxes that clip, many boxes over the others; and many inline elements drawn apart.
 SITE['/questions.html'] = STYLE + '<div id=box style="width:200px;height:200px;background:#ff0000">' + '<div>' * 30 + '<b id=deep>text</b>' + '</div>' * 31 + '<p><i>x</i></p>' * 10000 + '''<script>
 let right = 0;
@@ -612,6 +615,55 @@ def case_runaway_layout(base):
         go_to(c, base + '/green.html')
         wait_for(c, 100, BAR + 20, GREEN, 10, 'the next page')
         assert not near(at(c, W - 5, H - 10), NOTICE), 'the notice stayed on the next page'
+    finally:
+        gui.close()
+
+def case_runaway_painting(base):
+    """A page that takes minutes to draw: the window answers meanwhile; the drawing is stopped, with
+    a notice, and what there is of it is shown, also once its tab is shown again; the process
+    idles, after a scroll too; and a link works."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        was = cpu(gui)
+        go_to(c, base + '/longpainting.html')
+        wait_busy(gui)
+        ctrl(c, 't')
+        soon(wait_for(c, W - 100, BAR + 10, 0xdee1e6, 15, 'the strip of tabs'), 'a new tab')
+        ctrl(c, 'w')
+        for what in 'the page', 'its tab shown again':
+            wait_for(c, 20, BAR + 20, RED, 20, what)
+            wait_for(c, W - 5, H - 10, NOTICE, 5, f'{what}: the notice')
+            idle(gui, f'{what}, after the stop')
+            wheel(c, 16)
+            drain(c, 1)
+            idle(gui, f'{what}, after a scroll')
+            wheel(c, 8)
+            ctrl(c, 't')
+            wait_for(c, W - 100, BAR + 10, 0xdee1e6, 15, 'the strip of tabs')
+            ctrl(c, 'w')
+        used = cpu(gui) - was
+        assert used < 24, f'two drawings: {used:.1f} s of CPU'
+        wait_for(c, 20, BAR + 20, RED, 20, 'the page once more')
+        c.click(30, BAR + 50 + 30 + 15)
+        wait_for(c, 100, BAR + 20, GREEN, 10, 'a link after the stop')
+    finally:
+        gui.close()
+
+def case_painting_left(base):
+    """One that is being drawn when its tab is left doesn't keep the next tab from being drawn."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/longpainting.html')
+        started = time.time()
+        while cpu(gui) < 2:
+            assert time.time() < started + 15, 'the page is not being drawn'
+            drain(c, 0.2)
+        ctrl(c, 't')
+        go_to(c, base + '/green.html')
+        soon(wait_for(c, 100, BAR + STRIP + 20, GREEN, 60, 'the other tab'), 'the other tab')
+        idle(gui, 'with the other tab shown')
     finally:
         gui.close()
 

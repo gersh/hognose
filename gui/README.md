@@ -101,7 +101,9 @@ the page the last one left.
     worker): after 8 s of processor time that changes nothing on the page, or 10 s in all. The
     engine's memory is freed, and the page stays, its links and fields working as on a page
     without scripts;
-  - a layout, with its painting, that takes 8 s of processor time (`watch.rt`), or that has more
+  - a drawing that takes 8 s of processor time (`picture.rt`, `watch.rt`): what was drawn by then
+    stays, and the page is drawn again when its tab is shown again or the window changes size;
+  - a layout that takes 8 s of processor time (`watch.rt`), or that has more
     than 600,000 nodes to lay out, those scripts took out of the page among them: the page stays as
     it was last laid out, and is not laid out again until the window changes size;
   - a page that sends the browser on, to itself or to others, 20 times in a row, each within 10 s
@@ -205,8 +207,8 @@ Of memory, what is granted to the pages is proved to stay within its total
 
 ## How it is tested
 
-`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 37 cases: scripts, promise
-jobs, regular expressions, workers, navigations and layouts that never end, at load and after it
+`tests/run_gui_light_tests.py` drives `gui` with pages that take a lot, 41 cases: scripts, promise
+jobs, regular expressions, workers, navigations, layouts and drawings that never end, at load and after it
 (the window must answer, stop them, say so and go on); endless timers and animations and busy
 workers, which must leave the processor alone; loads side by side and behind another tab; a fetch
 and a scroll while the page is busy; Escape; a click while the scripts are busy; pages of many
@@ -215,6 +217,9 @@ nodes that would fill the memory; and tabs that need more together than there is
 rests and comes back where it was; one typed in stays, and all share the browser's fonts); small pages that grow as they are styled. `tools/light.py` measures the window's memory, CPU and answers on the top sites and on
 heavy pages, forty tabs among them. A click that waits for a slow layout shows the strip meanwhile, and a transition
 that pointing at something starts is shown to its end at once.
+
+`tests/run_gui_shared_tests.py` has a tab's scripts change cookies without end while another tab's
+responses set the same ones: HttpOnly ones must stay, and no other is lost.
 
 `tests/run_gui_moving_tests.py` runs transitions in real time: a hovered box, a menu with a delay,
 the focus, a script's class, and that a page at rest is not laid out and uses no processor time.

@@ -85,7 +85,7 @@ ones:
 | images | `run_image_tests.py`, `run_image_fuzz.py`, `run_image_page_tests.py` |
 | fonts and painting | `run_font_tests.py`, `run_font_fuzz.py`, `run_raster_tests.py` |
 | pixel layout (needs Playwright's Chromium) | `run_box_tests.py`, `run_box_props.py`, `run_box_goldens.py`, `run_hit_tests.py`, `run_scroll_tests.py`, `run_transition_tests.py`, and `run_site_tests.py` (no site may drop; after a merge too) |
-| VNC and the graphical browser | `run_vnc_tests.py`, `run_gui_tests.py`, `run_gui_moving_tests.py`, `run_gui_light_tests.py` (runaway scripts, memory), `run_x11_tests.py` (Xvfb, python-xlib); each top site's main action: `tools/top100_actions.py` (snapshots, Playwright's Chromium); memory, CPU and answering while pages run: `tools/light.py` |
+| VNC and the graphical browser | `run_vnc_tests.py`, `run_gui_tests.py`, `run_gui_moving_tests.py`, `run_gui_light_tests.py` (runaway scripts, memory), `run_gui_shared_tests.py` (two tabs' cookies at once), `run_x11_tests.py` (Xvfb, python-xlib); each top site's main action: `tools/top100_actions.py` (snapshots, Playwright's Chromium); memory, CPU and answering while pages run: `tools/light.py` |
 | the top sites' snapshots in the repository | `run_snapshot_tests.py` (`--archive` checks `tests/sites/top100.tar.xz` too) |
 | the proofs have teeth | `planted_bugs.py` |
 
