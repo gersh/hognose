@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Tests the proved X.509 code (`x509`, through `certcheck`) against Python's `cryptography`.
 
-  python3 tests/run_x509_tests.py [--roots cacert.pem]
+  python3 tests/run_x509_tests.py [--certdata certdata.txt]
 
-- fields: every root of Mozilla's store (certifi's cacert.pem) and generated certificates
-  (RSA 2048 to 4096, P-256, P-384; with and without each extension), each field certcheck
+certdata.txt is lib/ckfw/builtins/certdata.txt of Mozilla's NSS at the changeset that
+x509/src/roots_data.rt names.
+
+- roots: the compiled roots are exactly those that certdata.txt trusts for websites, and a root
+  that Mozilla has removed isn't among them (that one without certdata.txt too).
+- fields: every compiled root and generated certificates (RSA 2048 to 4096, P-256, P-384; with and without each extension), each field certcheck
   prints compared with what cryptography reads.
 - refusals: certificates that must be refused (an unknown critical extension, a v2 unique
   identifier, a bad time, trailing bytes, a non-minimal length, an algorithm not supported).
@@ -12,9 +16,12 @@
 - chains: generated paths (leaf, intermediates, root) through `certcheck verify`, which runs
   `x509::chain::validate`, compared with cryptography's own verifier (`x509.verification`), and
   cases where this is stricter on purpose, with what each must give.
+- Mozilla's limits on five roots: made roots with their names and keys of our own, around each
+  date and around `.tr`, through an intermediate and cross-signed by another root. With
+  certdata.txt, every root's name: its date there is kept, and no other root has one.
 - fuzz: mutated certificates must not crash certcheck.
 """
-import argparse, datetime, os, random, struct, subprocess, sys
+import argparse, datetime, hashlib, importlib.util, os, random, struct, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -210,11 +217,12 @@ class CA:
 
 
 def issue(rng, subject, issuer, *, ca=False, path=None, hosts=None, ku=True, eku=True, nc=False, days=(-30, 365),
-          signer=None, hash_=None, ku_sign=None, bc=True):
-    """subject (a CA or a leaf key and name) issued by issuer; signer signs in place of issuer's key."""
+          signer=None, hash_=None, ku_sign=None, bc=True, since=None):
+    """subject (a CA or a leaf key and name) issued by issuer; signer signs in place of issuer's key;
+    since is the notBefore, in place of days[0]."""
     b = (x509.CertificateBuilder().subject_name(subject.name).issuer_name(issuer.name)
          .public_key(subject.key.public_key()).serial_number(rng.getrandbits(120) + 1)
-         .not_valid_before(NOW + datetime.timedelta(days=days[0])).not_valid_after(NOW + datetime.timedelta(days=days[1])))
+         .not_valid_before(since or NOW + datetime.timedelta(days=days[0])).not_valid_after(NOW + datetime.timedelta(days=days[1])))
     b = b.add_extension(x509.SubjectKeyIdentifier.from_public_key(subject.key.public_key()), critical=False)
     if subject is not issuer:
         b = b.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer.key.public_key()), critical=False)
@@ -335,9 +343,104 @@ def chain_cases(rng):
     return cases
 
 
-def run_chains(rng):
+# ---- Mozilla's limits on roots (specs/Limits.antt)
+
+LATE = datetime.datetime(2027, 1, 1, tzinfo=UTC)
+FOREVER = (-400, 4000)
+SECOND = datetime.timedelta(seconds=1)
+ARANY = '6c61dac3a2def031506be036d2a6fe401994fbd13df9c8d466599274c446ec98'
+TUBITAK = '46edc3689046d53a453fb3104ab80dcaec658b2660ea1629dd7e867990648716'
+# The last second at which each may have issued a server's certificate, by the root's SHA-256.
+DATES = {
+    '2530cc8e98321502bad96f9b1fba1b099e2d299e0f4548bb914f363bc0d4531f': datetime.datetime(2026, 4, 15, 23, 59, 59, tzinfo=UTC),
+    '57de0583efd2b26e0361da99da9df4648def7ee8441c3b728afa9bcde0f9b26a': datetime.datetime(2026, 8, 6, 7, 1, 0, tzinfo=UTC),
+    '552f7bdcf1a7af9e6ce672017f4f12abf77240c78e761ac203d1d9d20ac89988': datetime.datetime(2026, 9, 14, 23, 59, 59, tzinfo=UTC),
+    '40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367': datetime.datetime(2026, 11, 16, 23, 59, 59, tzinfo=UTC),
+}
+
+
+def stand_in(rng, der):
+    """A root of our own with the name of the root der."""
+    ca = CA(rng, 'p256', 'x')
+    ca.name = x509.load_der_x509_certificate(der).subject
+    assert ca.name.public_bytes() in der
+    ca.cert = issue(rng, ca, ca, ca=True, days=FOREVER)
+    return ca
+
+
+def limit_cases(rng, roots):
+    """chain_cases for the limited roots; roots: the compiled ones."""
+    by = {hashlib.sha256(r).hexdigest(): r for r in roots}
+    cases = []
+    plain = CA(rng, 'p256', 'Root without limits')
+    plain.cert = issue(rng, plain, plain, ca=True, days=FOREVER)
+    mid = CA(rng, 'p256', 'Int under a limited root')
+    leafk = CA(rng, 'p256', 'leaf')
+
+    def leaf(issuer, hosts, since):
+        der = issue(rng, leafk, issuer, hosts=hosts, days=FOREVER, since=since)
+        assert x509.load_der_x509_certificate(der).not_valid_before_utc == since
+        return der
+
+    h = 'www.example.com'
+    for sha, last in DATES.items():
+        root = stand_in(rng, by[sha])
+        cn = root.name.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+        midc = issue(rng, mid, root, ca=True, days=FOREVER)
+        cross = issue(rng, root, plain, ca=True, days=FOREVER)
+        late = leaf(root, [h], last + SECOND)
+        cases += [
+            (f'{cn}: issued in its last second', [leaf(root, [h], last)], [root.cert], h, LATE, True),
+            (f'{cn}: issued a second late', [late], [root.cert], h, LATE, 'strict'),
+            (f'{cn}: issued a second late, by an intermediate', [leaf(mid, [h], last + SECOND), midc], [root.cert], h, LATE, 'strict'),
+            (f'{cn}: issued late, and cross-signed by another root', [late, cross], [root.cert, plain.cert], h, LATE, True),
+        ]
+    root = stand_in(rng, by[TUBITAK])
+    midc = issue(rng, mid, root, ca=True, days=FOREVER)
+    cross = issue(rng, root, plain, ca=True, days=FOREVER)
+    since = datetime.datetime(2026, 12, 1, tzinfo=UTC)
+    for hosts, host, want in [
+            (['www.example.gov.tr'], 'www.example.gov.tr', True),
+            (['WWW.example.gov.TR'], 'www.example.gov.tr', True),
+            (['*.example.gov.tr'], 'a.example.gov.tr', True),
+            ([h], h, 'strict'),
+            (['www.example.gov.tr', h], 'www.example.gov.tr', 'strict'),
+            (['www.exampletr'], 'www.exampletr', 'strict'),
+            (['tr'], 'tr', 'strict'),
+            (['www.tr.example.com'], 'www.tr.example.com', 'strict')]:
+        cases.append((f'TUBITAK for {", ".join(hosts)}', [leaf(root, hosts, since)], [root.cert], host, LATE, want))
+    for host, want in (('www.example.com.tr', True), (h, 'strict')):
+        cases.append((f'TUBITAK, by an intermediate, for {host}', [leaf(mid, [host], since), midc], [root.cert], host, LATE, want))
+        cases.append((f'TUBITAK, cross-signed by another root, for {host}', [leaf(root, [host], since), cross], [plain.cert], host, LATE, want))
+    return cases
+
+
+def sweep(rng, roots):
+    """Each root's name (roots: gen_roots.Root, read from certdata.txt): a date there is kept to the
+    second, and a root without one may vouch for any name, TUBITAK's apart."""
+    leafk, failures = CA(rng, 'p256', 'leaf'), 0
+    for r in roots:
+        root = stand_in(rng, r.der)
+
+        def accepted(since):
+            lc = issue(rng, leafk, root, hosts=['www.example.com'], days=FOREVER, since=since)
+            return run(verify_input([lc], [root.cert], LATE), 'verify', 'www.example.com').startswith('ok ')
+
+        if r.after:
+            last = datetime.datetime.strptime(r.after, '%y%m%d%H%M%SZ').replace(tzinfo=UTC)
+            ok = accepted(last) and not accepted(last + SECOND)
+        else:
+            ok = accepted(LATE) == (r.sha256 != TUBITAK)
+        if not ok:
+            failures += 1
+            print(f'LIMIT {r.label}: not as in certdata.txt ({r.after})')
+    print(f'limits: {len(roots) - failures}/{len(roots)} roots\' names as in certdata.txt')
+    return failures
+
+
+def run_chains(rng, roots):
     failures = 0
-    cases = chain_cases(rng)
+    cases = chain_cases(rng) + limit_cases(rng, roots)
     for why, chain, roots, host, when, want in cases:
         got = run(verify_input(chain, roots, when), 'verify', host).startswith('ok ')
         them = theirs(chain, roots, host, when)
@@ -356,22 +459,25 @@ def run_chains(rng):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--roots', default=None)
+    ap.add_argument('--certdata', default=None)
     ap.add_argument('--seed', type=int, default=1)
     a = ap.parse_args()
     rng = random.Random(a.seed)
     failures = 0
 
-    roots = []
-    if a.roots:
-        pem = open(a.roots, 'rb').read()
-        roots = [x509.load_pem_x509_certificate(b'-----BEGIN CERTIFICATE-----' + p).public_bytes(serialization.Encoding.DER)
-                 for p in pem.split(b'-----BEGIN CERTIFICATE-----')[1:]]
-    if roots:
-        got = [bytes.fromhex(l) for l in run(b'', 'roots').split()]
-        same = got == roots
-        failures += 0 if same else 1
-        print(f'root store: {len(got)} compiled roots ' + ('equal cacert.pem' if same else 'DIFFER from cacert.pem'))
+    roots = [bytes.fromhex(l) for l in run(b'', 'roots').split()]
+    gone = ARANY not in [hashlib.sha256(r).hexdigest() for r in roots]
+    failures += not gone
+    print(f'root store: {len(roots)} compiled roots, ' + ('without' if gone else 'WITH') + ' NetLock Arany, which Mozilla removed')
+    mozilla = []
+    if a.certdata:
+        spec = importlib.util.spec_from_file_location('gen_roots', os.path.join(HERE, '..', 'tools', 'gen_roots.py'))
+        gen_roots = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen_roots)
+        mozilla, _ = gen_roots.roots(open(a.certdata, encoding='utf-8').read())
+        same = roots == [r.der for r in mozilla]
+        failures += not same
+        print(f'root store: {"equals" if same else "DIFFERS from"} certdata.txt ({len(mozilla)} roots)')
     gen, keys = generated(rng)
     certs = roots + gen
     with ThreadPoolExecutor(8) as pool:
@@ -409,7 +515,9 @@ def main():
             print(f'HOST MISMATCH dns={d!r} host={h!r} got={got} want={want}')
     print(f'hosts: {hok}/{len(hs)} agree')
 
-    failures += run_chains(rng)
+    failures += run_chains(rng, roots)
+    if mozilla:
+        failures += sweep(rng, mozilla)
 
     crashes = 0
     seeds = certs[:60]

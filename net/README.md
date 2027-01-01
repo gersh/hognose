@@ -75,7 +75,7 @@ since a socket can block or a peer can send forever. The bounds above are what s
 ## `https:`
 
 `https.rt` runs TLS 1.3 over the TCP connection, with the proved [`tls`](../tls) crate, the roots
-compiled into [`x509`](../x509) (Mozilla's) and the clock. It only moves bytes: it writes what a
+compiled into [`x509`](../x509) (Mozilla's, with its limits on some of them) and the clock. It only moves bytes: it writes what a
 `tls::stream::Client` has to send and feeds it what the server sends. The `Client`, which is
 total and proved, frames the records, sends the ClientHello and runs the handshake, which gives a
 `Session` only if the protocol theorem holds: the server's chain is valid for the host, its leaf
@@ -90,7 +90,8 @@ when it stops. It can't make a wrong connection look right. Every check is `tls`
 byte of the page has passed `Session::open`. The key comes from `getrandom`, as read, not proved.
 
 `HOGNOSE_EXTRA_ROOTS`, if set, names a PEM file of more roots to trust (`pem.rt` reads it), for
-a network whose proxy inspects TLS, or for tests (`tests/run_tls_tests.py`).
+a network whose proxy inspects TLS, or for tests (`tests/run_tls_tests.py`). An added root with the subject of one that Mozilla limits has
+that root's limit.
 
 ## Proxies
 

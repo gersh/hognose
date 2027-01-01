@@ -15,7 +15,7 @@ ClientHello the client sent, its X25519 private key, the ServerHello and the ser
 - the flight is EncryptedExtensions, Certificate, CertificateVerify and Finished, and nothing
   else;
 - there is a path `p` that is `Valid` (x509's `specs/Valid.antt`) for the host at the time,
-  up to one of the roots, and **the leaf of `p`** signed the transcript up to Certificate in
+  up to one of the roots, with Mozilla's limits on those roots kept, and **the leaf of `p`** signed the transcript up to Certificate in
   CertificateVerify (ECDSA P-256/SHA-256, P-384/SHA-384, or RSA-PSS with SHA-256/384/512 under
   an RSA key, as section 4.4.3 says);
 - the server's Finished is the HMAC, under the server's handshake traffic secret, of the
@@ -88,5 +88,5 @@ one the server sent, under the keys of a handshake that `Accepted` holds for, in
 certificates it makes: both suites, each key type, chains through an intermediate, a large
 file through many records; and servers that must be refused (a suite or version not offered,
 no X25519, the wrong host, an untrusted root, an expired leaf, a leaf not for servers, a CA as
-the leaf, a byte changed by a proxy in the ServerHello, the flight or the response).
+the leaf, a root that Mozilla limits vouching for what it may not, a byte changed by a proxy in the ServerHello, the flight or the response).
 `tests/planted_bugs.py` has 15 bugs in `tls`, each of which the prover refuses.

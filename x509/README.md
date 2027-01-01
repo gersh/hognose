@@ -11,9 +11,10 @@ function is proved against `specs/`, which reads DER by position in the bytes.
 | `src/cert.rt` | `specs/Cert.antt` | a v3 certificate: TBSCertificate, algorithm (the same inside and out), signature, names, validity, key |
 | `src/ext.rt` | `specs/Cert.antt` | extensions: an unknown critical one or a repeated known one refuses the certificate; basicConstraints, keyUsage, extKeyUsage |
 | `src/name.rt` | `specs/Names.antt` | RFC 6125 host matching on subjectAltName dNSNames |
+| `src/limits.rt` | `specs/Limits.antt` | Mozilla's limits on five of its roots: a date for four, `.tr` for one |
 | `src/sig.rt` | `specs/Valid.antt` (`Signs`) | the signature, by the proved verifiers of `crypto` |
 | `src/chain.rt` | `specs/Valid.antt` (`Valid`) | `check`: a path that it accepts is valid; `validate` builds one and checks it |
-| `src/roots.rt` | | Mozilla's roots, as data (`tools/gen_roots.py`) |
+| `src/roots.rt` | | Mozilla's roots, as data from NSS (`tools/gen_roots.py`) |
 
 ## What `Valid` says
 
@@ -31,12 +32,37 @@ function is proved against `specs/`, which reads DER by position in the bytes.
   P-256 or P-384 with SHA-256 or SHA-384);
 - each issuer that is not the root is a CA (basicConstraints cA), its pathLenConstraint allows
   the CAs below it, its keyUsage allows keyCertSign, and its extKeyUsage, if it has one, allows
-  serverAuth. The root is trusted as it is, apart from its validity period; its own signature
-  and extensions aren't checked.
+  serverAuth. The root is trusted as it is, apart from its validity period and Mozilla's limits;
+  its own signature and extensions aren't checked;
+- **Mozilla's limits on its roots are kept.** A root is known by its subject, byte for byte.
+  - If the path's root is one of these, the leaf's notBefore is no later than the time given
+    (that second itself is allowed): Izenpe.com, 2026-04-15 23:59:59 UTC; Autoridad de
+    Certificacion Firmaprofesional CIF A62634068, 2026-08-06 07:01:00; DigiCert Trusted Root G4,
+    2026-09-14 23:59:59; emSign Root CA - G1, 2026-11-16 23:59:59.
+  - If any issuer in the path is TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1, every dNSName of
+    the leaf ends in `.tr`, in any case, with something before it. So a cross-certificate for
+    that root doesn't lift the limit.
 
 An absent keyUsage allows every use (RFC 5280, section 4.2.1.3), and an absent pathLenConstraint
 is read as 255, more than any path this builds. Two rules are stricter than RFC 5280: a CA can't
 be the leaf, and a self-issued CA counts against the pathLenConstraints above it.
+
+## Where the limits come from
+
+They are Mozilla's as of NSS changeset `019b24a872d10bb0cb7b0a7fd38b1b76b31390fc`, the one the roots are
+from: `CKA_NSS_SERVER_DISTRUST_AFTER` in its `certdata.txt`, and the built-in name constraints in its
+`genname.c`. They are constants in the spec, so they don't follow Mozilla by themselves.
+`tools/gen_roots.py` refuses to write the roots from a newer list whose limits aren't these.
+`genname.c` has one more entry, for the French government's IGC/A, which isn't in the list any more.
+
+Where this isn't exactly what Firefox does:
+
+- Firefox knows a dated root by its whole certificate, and lifts the date from a root that the
+  user added. Here a root added with `HOGNOSE_EXTRA_ROOTS` that has a dated root's subject keeps the
+  date. That is stricter.
+- Firefox also holds the dNSNames in the CA certificates below TUBITAK's root to `.tr`. Here only
+  the leaf's are, the only ones that are ever compared with a host.
+- Firefox checks that each dNSName is well formed. Here only its ending is looked at.
 
 ## What it doesn't do
 
@@ -60,7 +86,11 @@ be the leaf, and a self-issued CA counts against the pathLenConstraints above it
 
 ## Tests
 
-`tests/run_x509_tests.py --roots cacert.pem` compares `certcheck` (which runs this code) with
-Python's `cryptography`: every field of Mozilla's roots and of generated certificates, malformed
+`tests/run_x509_tests.py --certdata certdata.txt` (NSS's file, at the changeset above) checks that the
+compiled roots are exactly those it trusts for websites, and compares `certcheck` (which runs this
+code) with Python's `cryptography`: every field of the roots and of generated certificates, malformed
 certificates that must be refused, host matching, generated chains checked by both this code and
-`cryptography`'s verifier, and mutated certificates that must not crash it.
+`cryptography`'s verifier, and mutated certificates that must not crash it. 28 of the chains are
+about Mozilla's limits, with roots made for the test that have the real ones' names: each date to the second,
+`.tr` and what only looks like it, through an intermediate, and cross-signed. Then each of the 112
+roots' names is tried against the file's limits.

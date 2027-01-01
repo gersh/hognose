@@ -12,13 +12,15 @@ intermediate, leaves), runs `tlsget 127.0.0.1 PORT HOST root.der`, and checks wh
   with `-WWW`, compared byte for byte).
 - refused: a suite not offered (AES-256-GCM), TLS 1.2 only, no X25519, the wrong host, an
   untrusted root, an expired leaf, a leaf not for servers, a CA as the leaf, a server whose key
-  is not its certificate's, and a proxy that changes one byte of the server's flight or of a
+  is not its certificate's, a root limited by Mozilla that vouches for what it may not (made
+  here with the real one's name: TUBITAK's outside `.tr`, and Izenpe's after its date; TUBITAK's
+  under `.tr` is good), and a proxy that changes one byte of the server's flight or of a
   record of the response.
 - the browser: `browse --dump https://localhost:PORT/` loads a page when the test root is in
   `HOGNOSE_EXTRA_ROOTS`, and refuses the server without it; and a page and its stylesheet, from
   a server (Python's `ssl`) that keeps connections open, come over one connection.
 """
-import datetime, http.server, ssl, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import datetime, http.server, re, ssl, os, shutil, socket, subprocess, sys, tempfile, threading, time
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -32,6 +34,8 @@ NOW = datetime.datetime.now(datetime.timezone.utc)
 
 
 def name(cn):
+    if isinstance(cn, x509.Name):
+        return cn
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
 
 
@@ -53,6 +57,17 @@ def make(subject, key, issuer=None, issuer_key=None, ca=False, host=HOST, server
         if host:
             b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), critical=False)
     return b.sign(issuer_key, alg)
+
+
+def mozillas(cn):
+    """The whole name, as it is encoded, of Mozilla's root whose common name is cn."""
+    for lit in re.findall(r'return b"(.*?)";', open(os.path.join(HERE, '..', 'x509', 'src', 'roots_data.rt')).read()):
+        der = bytes.fromhex(lit.replace('\\x', ''))
+        if cn.encode() in der:
+            s = x509.load_der_x509_certificate(der).subject
+            if [a.value for a in s.get_attributes_for_oid(NameOID.COMMON_NAME)] == [cn]:
+                return s
+    sys.exit(f'no root named {cn}')
 
 
 def pem(c):
@@ -310,6 +325,16 @@ def main():
     k256, k384 = ec256(), ec.generate_private_key(ec.SECP384R1())
     r2048 = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     r3072 = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+
+    def limited(cn):
+        """A root of ours with the name of Mozilla's root cn: its key, its name and its file."""
+        key, full = ec256(), mozillas(cn)
+        path = os.path.join(d, f'{cn[:7]}.der')
+        open(path, 'wb').write(make(full, key, ca=True).public_bytes(serialization.Encoding.DER))
+        return key, full, path
+
+    tr_key, tr, tr_der = limited('TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1')
+    iz_key, iz, iz_der = limited('Izenpe.com')
     good = [
         ('ChaCha20-Poly1305, P-256', leaf(k256), k256, (), ['-ciphersuites', 'TLS_CHACHA20_POLY1305_SHA256']),
         ('AES-128-GCM, P-256', leaf(k256), k256, (), ['-ciphersuites', 'TLS_AES_128_GCM_SHA256']),
@@ -330,12 +355,16 @@ def main():
         ('an expired leaf', leaf(k256, days=(-30, -1)), k256, (), [], root_der, HOST, 'check out'),
         ('a leaf not for servers', leaf(k256, servers=False), k256, (), [], root_der, HOST, 'check out'),
         ('a CA as the leaf', make(HOST, k256, 'Test Root', root_key, ca=True), k256, (), [], root_der, HOST, 'check out'),
+        ("TUBITAK's root for a name outside .tr", make(HOST, k256, tr, tr_key), k256, (), [], tr_der, HOST, 'check out'),
+        ("Izenpe's root for a certificate from after its date", make(HOST, k256, iz, iz_key), k256, (), [], iz_der, HOST, 'check out'),
     ]
+    good = [(*g, root_der, HOST) for g in good] + [
+        ("TUBITAK's root for a name under .tr", make(HOST, k256, tr, tr_key, host='hognose.tr'), k256, (), [], tr_der, 'hognose.tr')]
     failures = 0
-    for label, cert, key, chain, options in good:
+    for label, cert, key, chain, options, r, host in good:
         srv = Server(d, cert, key, chain, options)
         t = time.time()
-        code, out, err = tlsget(srv.port, root_der)
+        code, out, err = tlsget(srv.port, r, host)
         srv.stop()
         ok = code == 0 and out.startswith(b'HTTP/1.0 200 ok')
         failures += not ok

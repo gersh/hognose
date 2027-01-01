@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Mozilla's limits on roots are kept, and proved.** Mozilla no longer trusts new certificates from four
+  roots (Izenpe.com, Firmaprofesional, DigiCert Trusted Root G4 and emSign Root CA - G1), each after a date
+  in 2026, and lets TUBITAK's root vouch only for names under `.tr`. Hognose trusted all five for
+  anything. The limits are now part of what a valid chain is in the specification, which the path
+  check and the TLS handshake are proved to meet. A site whose certificate breaks one doesn't load.
+  NetLock Arany, which Mozilla removed in December, is out: the 112 roots come from NSS itself now, not
+  from certifi, and the script that writes them stops if Mozilla's limits change.
 - **Every CSS color, and dark pages.** One parser reads all of CSS Color 4 and 5: `lab()`, `lch()`,
   `oklab()`, `oklch()`, `hwb()`, `color()`, relative colors, `color-mix()` in any space,
   `contrast-color()`, `alpha()`, `light-dark()` and the system colors, with `none` and math. The
@@ -37,8 +44,8 @@ new; the README has what is verified and how it is tested.
   that is shipped, built with or tested with: its origin, licence and pin, what was read of it, what it
   can reach, and what nobody here has read, which is much of it. `engine.wasm` was rebuilt byte for byte.
   Found and not fixed yet: installers built now would carry December's browser, in which https
-  doesn't work, and their https tests pass on its error page; limits that Mozilla puts on five roots
-  aren't kept, and one root that it has since removed is still trusted; licence texts are missing from what is shipped.
+  doesn't work, and their https tests pass on its error page; licence texts are missing from what is
+  shipped.
 - **Downloads are pinned.** The installers' workflow names GitHub's actions by commit, checks the
   SHA-256 of QEMU (fetched over plain http before), Inno Setup and the payload
   (`packaging/payload.pin`) and the kernel's commit, and installs Python and NuGet packages by hash.

@@ -273,10 +273,11 @@ pages; faster GHASH and a key schedule kept between blocks are for T6.
   within its validity period (the root's too), has an RSA key of at least 2048 bits if RSA,
   names its issuer's subject byte for byte, and is signed by it; every issuer below the root is
   a CA whose pathLenConstraint, keyUsage and extKeyUsage allow it; no issuer has
-  nameConstraints, which are refused rather than checked. `chain::validate` builds a path
+  nameConstraints, which are refused rather than checked; and Mozilla's limits on five of its
+  roots are kept (`x509/specs/Limits.antt`, added on 1 January 2027). `chain::validate` builds a path
   greedily by names (not proved, and not needed for soundness) and returns only one that
-  `check` accepts. The roots are Mozilla's, from certifi, compiled in as data
-  (`tools/gen_roots.py`); which roots are trusted is what this takes on trust.
+  `check` accepts. The roots are Mozilla's, from NSS (from certifi until 1 January
+  2027), compiled in as data (`tools/gen_roots.py`); which roots are trusted is what this takes on trust.
 
   The default tactic proves nearly all of it once the code mirrors the spec function by
   function; the hand proofs (about 200 lines) are a step and an end lemma for each
@@ -298,6 +299,10 @@ pages; faster GHASH and a key schedule kept between blocks are for T6.
   than RFC 5280 (a CA as the leaf, twice, and a self-issued CA counted against a
   pathLenConstraint). Writing the limbo run found three gaps,
   fixed before this commit: RSA keys under 2048 bits, an expired root, and a CA as the leaf.
+
+  On 1 January 2027, with Mozilla's limits and its list without NetLock Arany: 112 roots, equal to
+  NSS's file, and 83/83 generated chains, 28 of them around the limits. x509-limbo's
+  counts are the same as before.
 
   Verification is slow where ECDSA is: a P-384 signature takes about 2.8 s, so a chain to one of
   the 35 P-384 roots costs seconds. Faster ECDSA is for T6.
@@ -341,7 +346,8 @@ the `Session` invariant. `accept` was split into helpers (`exchange`, `flight`, 
 `authenticate`, `cv_sig`, `fin_ok`, `keys`) until each part of the theorem was one of their
 ensures.
 
-Tests (`tests/run_tls_tests.py`, against `openssl s_server` 3.0.13 on loopback): 21/21. These
+Tests (`tests/run_tls_tests.py`, against `openssl s_server` 3.0.13 on loopback): 21/21 (24/24 since 1 January
+2027, with Mozilla's limits on two roots). These
 connected: ChaCha20-Poly1305 and AES-128-GCM; P-256 and P-384; RSA-2048 with PSS SHA-256 and
 SHA-384; RSA-3072 with PSS SHA-512; chains through an intermediate; and a 300,000-byte file
 through many records. These were refused:
