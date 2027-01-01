@@ -42,7 +42,7 @@ the validator's proof, but the memory checks stay, as they do in every Wasm engi
 
 ## Results
 
-Run `python3 wasmspike/bench/run.py` (it needs `pip install wasmtime`).
+Run `python3 wasmspike/bench/run.py` (it needs wasmtime, from `tests/requirements.txt`).
 
 The benchmarks were measured on a 4-core x86-64 cloud machine. With `-c opt`, the results and the
 instruction counts agree exactly with wasmtime's fuel:

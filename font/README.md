@@ -167,4 +167,4 @@ and `kern CP CP...` print what the tables say.
   malformed output; where FreeType also loaded every glyph (560 cases), every bitmap matched in
   552.
 
-Both need `pip install freetype-py fonttools numpy`.
+Both need freetype-py, fonttools and numpy, at the versions in `tests/requirements.txt`.

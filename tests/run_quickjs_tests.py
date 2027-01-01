@@ -7,7 +7,7 @@ native build of the same QuickJS-ng, and compares them.
 QUICKJS is a QuickJS-ng checkout with `build-wasi/qjs` (built for wasm32-wasip1, as JS_PLAN.md's
 W0 describes) and `build-native/qjs` (an ordinary build). Each test runs as `qjs tests/NAME`
 from the checkout three ways: natively, under jsrun with every file of tests/ in its file system,
-and, as the reference for the same .wasm, under wasmtime (`pip install wasmtime`) with the
+and, as the reference for the same .wasm, under wasmtime (tests/requirements.txt) with the
 checkout preopened as `/`. A test passes on an engine if it exits 0. jsrun must agree with
 wasmtime on the exit status; where the WebAssembly build itself differs from the native one
 (no threads, no workers, no host files), the native result is only reported. The tests that

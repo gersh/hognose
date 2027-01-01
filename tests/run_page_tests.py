@@ -20,7 +20,7 @@ Some pages use libraries from npm (jQuery, Preact, htm). They are fetched with `
 jsdom/tests/pages/lib the first time. --update rewrites the .expected files; read the diff
 before committing one.
 """
-import os, re, shutil, subprocess, sys, tarfile, tempfile, time
+import base64, hashlib, os, re, shutil, subprocess, sys, tarfile, tempfile, time
 import snapshot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +36,13 @@ LIBS = {  # file in lib/: (npm package, path in the package)
 }
 
 
+INTEGRITY = {  # SHA-512 of each package, as npm's registry gives it
+    'jquery@4.1.0': 'tnN2N83S+xD3yhmdBP4nnJ1XOO0Fl586rG23FA5h/JAe8XN3W9a1zGwDMltBptn+UpcqEKicnO61+jQ0EiF2fw==',
+    'preact@10.29.8': 'ej2aVZ+vZ8WO7tvlQWRM9N63A0KzF9q4mWJfDUHgYaIofWY9hu74QdnQrjoPMmZi2/nZ5gN0bJCQF49xQqx09Q==',
+    'htm@3.1.1': '983Vyg8NwUE7JkZ6NmOqpCZ+sh1bKv2iYTlUkzlWmA5JD2acKoxd4KVxbMmxX/85mtfdnDmTFoNKcg5DGAvxNQ==',
+}
+
+
 def fetch_libs():
     lib = os.path.join(PAGES, 'lib')
     os.makedirs(lib, exist_ok=True)
@@ -45,6 +52,10 @@ def fetch_libs():
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(['npm', 'pack', pkg, '--silent'], cwd=tmp, check=True, capture_output=True)
             tgz = [f for f in os.listdir(tmp) if f.endswith('.tgz')][0]
+            with open(os.path.join(tmp, tgz), 'rb') as f:
+                got = base64.b64encode(hashlib.sha512(f.read()).digest()).decode()
+            if got != INTEGRITY[pkg]:
+                sys.exit(f'{pkg}: wrong SHA-512')
             with tarfile.open(os.path.join(tmp, tgz)) as t:
                 src = t.extractfile(path)
                 with open(os.path.join(lib, name), 'wb') as out:

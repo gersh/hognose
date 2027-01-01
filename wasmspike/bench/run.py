@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs each benchmark under wasmspike and under wasmtime (pip install wasmtime), checks that the
+"""Runs each benchmark under wasmspike and under wasmtime (tests/requirements.txt), checks that the
 results and instruction counts agree, and prints the time per instruction.
 
     bazel build -c opt //wasmspike && python3 wasmspike/bench/run.py
