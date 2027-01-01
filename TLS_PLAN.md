@@ -301,7 +301,7 @@ pages; faster GHASH and a key schedule kept between blocks are for T6.
   fixed before this commit: RSA keys under 2048 bits, an expired root, and a CA as the leaf.
 
   On 1 January 2027, with Mozilla's limits and its list without NetLock Arany: 112 roots, equal to
-  NSS's file, and 83/83 generated chains, 28 of them around the limits. x509-limbo's
+  NSS's file, and 93/93 generated chains, 38 of them around the limits. x509-limbo's
   counts are the same as before.
 
   Verification is slow where ECDSA is: a P-384 signature takes about 2.8 s, so a chain to one of

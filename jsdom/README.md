@@ -445,7 +445,7 @@ the transform, and each dash gets its caps.
 
 **Colors.** `fillStyle`, `strokeStyle`, `shadowColor` and a gradient's stops take every CSS color,
 read by the host as the page's own are (`css/src/color.rt`). `currentcolor` is black, and the system
-colors are those of a light page. A gradient with a color that isn't of the old kinds is blended in Oklab, as
+colors are those of a light page (those that Chromium refuses alone, such as `AccentColor`, are refused). A gradient with a color that isn't of the old kinds is blended in Oklab, as
 in Chromium.
 
 **Compositing.** `globalCompositeOperation` takes every Porter-Duff operator (`source-over`,

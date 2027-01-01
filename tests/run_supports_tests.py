@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compares `@supports` with Chromium's: each condition of tests/css/supports.txt, a line each,
-decides a rule in a page of its own for cssdump and in one page of Chromium's.
+decides a rule in a page of its own for cssdump and in one page of Chromium's. Then two conditions of
+40,000 colors and gradients, which must not take time by the square of that.
 
   tests/run_supports_tests.py [--binary PATH] [--file PATH]
 """
@@ -30,6 +31,17 @@ def main():
         if r.returncode != 0 or got != want:
             failed += 1
             print(f'FAIL {c}: want {want}, got {got}')
+    for c in ('(box-shadow:' + '0 0 red,' * 40000 + '0 0 red)', '(background-image:' + 'linear-gradient(red,lime),' * 40000 + 'none)'):
+        conditions.append(c)
+        page = '<!DOCTYPE html><style>@supports ' + c + '{i{display:block}}</style><i></i>'
+        try:
+            r = subprocess.run([args.binary], input=page.encode(), capture_output=True, timeout=5)
+            ok = '<i> block' in r.stdout.decode()
+        except subprocess.TimeoutExpired:
+            ok = False
+        if not ok:
+            failed += 1
+            print(f'FAIL {c[:40]}...: not in 5 s')
     print(f'{len(conditions) - failed}/{len(conditions)} @supports tests passed')
     sys.exit(0 if failed == 0 else 1)
 

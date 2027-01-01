@@ -3,7 +3,9 @@
 
 use crate::color::{by_commas, pieces, trim, valid};
 use crate::color_mix::way;
+use crate::math::{ANGLE, LENGTH, Math, parse, starts};
 use crate::parse::lower;
+use crate::supports::unit;
 use crate::syntax::Tok;
 
 /// Whether the function `name` (in lower case) of `inside` is a gradient, if it is one of those
@@ -44,39 +46,67 @@ pub fn takes(name: &[u8], inside: &[Tok]) -> bool {
     stops > 0 && after
 }
 
-/// A color with at most two places, before it or after.
+/// A color, then at most two places. (CSS Images 4 §3.4.1 takes them before it too; Chromium
+/// doesn't.)
 fn stop(p: &[&[Tok]], turn: bool) -> bool {
-    let colors = p.iter().filter(|x| valid(x)).count();
-    let inner = match p {
-        [_, c, _] => valid(c),
+    match p {
+        [c, rest @ ..] => valid(c) && rest.len() <= 2 && rest.iter().all(|x| place(x, turn)),
         _ => false,
-    };
-    colors == 1 && p.len() <= 3 && !inner && p.iter().all(|x| valid(x) || place(x, turn))
+    }
 }
 
-/// A length or percentage, or an angle or percentage if `turn`, or math.
+/// A length or percentage, or an angle or percentage if `turn`, or math that comes to one.
 fn place(x: &[Tok], turn: bool) -> bool {
     match x {
         [Tok::Percentage(_)] => true,
         [Tok::Number(n)] => zero(n.as_slice()),
-        [Tok::Dimension(_, u)] => angle_unit(lower(u.as_slice()).as_slice()) == turn,
-        _ => math(x),
+        [Tok::Dimension(_, u)] => unit(lower(u.as_slice()).as_slice()) == if turn { b'A' } else { b'L' },
+        _ => match whole_math(x) {
+            Some(m) => m.kind == LENGTH && (!turn || m.percent) || turn && m.kind == ANGLE,
+            None => false,
+        },
     }
 }
 
+/// Whether `n` is 0 however it is written: what is before its exponent is.
 fn zero(n: &[u8]) -> bool {
-    n.iter().all(|c| matches!(*c, b'0' | b'.' | b'+' | b'-'))
+    for &c in n {
+        match c {
+            b'0' | b'.' | b'+' | b'-' => {}
+            b'e' | b'E' => return true,
+            _ => return false,
+        }
+    }
+    true
 }
 
-fn angle_unit(u: &[u8]) -> bool {
-    u == b"deg" || u == b"grad" || u == b"rad" || u == b"turn"
+/// The math function that `x` is.
+fn whole_math(x: &[Tok]) -> Option<Math> {
+    if !starts(x.first()?) {
+        return None;
+    }
+    parse(x).map(|m| m.0)
 }
 
-fn math(x: &[Tok]) -> bool {
-    match x.first() {
-        Some(Tok::Function(f)) => !matches!(lower(f.as_slice()).as_slice(), b"url" | b"var"),
+/// Whether `x` has a percentage in it.
+fn of_percent(x: &[Tok]) -> bool {
+    match x {
+        [Tok::Percentage(_)] => true,
+        _ => matches!(whole_math(x), Some(m) if m.percent),
+    }
+}
+
+/// Whether `x` is a number below 0. (Math that comes to one is taken for 0.)
+fn negative(x: &[Tok]) -> bool {
+    match x {
+        [Tok::Percentage(n)] | [Tok::Dimension(n, _)] => n.starts_with(b"-") && !zero(n.as_slice()),
         _ => false,
     }
+}
+
+/// An angle without a percentage.
+fn angle(x: &[Tok]) -> bool {
+    place(x, true) && !of_percent(x)
 }
 
 /// The first argument, if it isn't a stop: the line, the shape or the angle it starts from, with
@@ -113,10 +143,43 @@ fn down(x: &[Tok]) -> bool {
     is(x, b"top") || is(x, b"bottom")
 }
 
+/// What a part of a position is: across (`left`), down (`top`), `center` or a length.
+fn part(x: &[Tok]) -> Option<u8> {
+    if across(x) {
+        Some(b'x')
+    } else if down(x) {
+        Some(b'y')
+    } else if is(x, b"center") {
+        Some(b'c')
+    } else if place(x, false) {
+        Some(b'l')
+    } else {
+        None
+    }
+}
+
+/// A position (CSS Values 4 §9.2): across and down, a keyword for either first if both are, or
+/// each side with how far from it.
+fn position(r: &[&[Tok]]) -> bool {
+    let mut k: Vec<u8> = Vec::new();
+    for x in r {
+        match part(x) {
+            Some(p) => k.push(p),
+            None => return false,
+        }
+    }
+    match k.as_slice() {
+        [_] => true,
+        [a, b] => (*a != b'y' && *b != b'x') || (*a != b'x' && *a != b'l' && *b != b'y' && *b != b'l'),
+        b"xlyl" | b"ylxl" => true,
+        _ => false,
+    }
+}
+
 fn shape(p: &[&[Tok]], kind: u8) -> bool {
     if kind == 0 {
         return match p {
-            [a] => place(a, true) && !matches!(*a, [Tok::Percentage(_)]),
+            [a] => angle(a),
             [to, a] => is(to, b"to") && (across(a) || down(a)),
             [to, a, b] => is(to, b"to") && ((across(a) && down(b)) || (down(a) && across(b))),
             _ => false,
@@ -127,20 +190,33 @@ fn shape(p: &[&[Tok]], kind: u8) -> bool {
         None => (p, None),
     };
     if let Some(r) = rest {
-        let fine = r.iter().all(|x| across(x) || down(x) || is(x, b"center") || place(x, false));
-        if r.len() == 0 || r.len() > 4 || r.len() == 3 || !fine {
+        if !position(r) {
             return false;
         }
     }
     if kind == 2 {
         return match own {
             [] => true,
-            [from, a] => is(from, b"from") && place(a, true) && !matches!(*a, [Tok::Percentage(_)]),
+            [from, a] => is(from, b"from") && angle(a),
             _ => false,
         };
     }
-    let round = own.iter().filter(|x| is(x, b"circle") || is(x, b"ellipse")).count();
-    let extent = own.iter().filter(|x| is(x, b"closest-side") || is(x, b"closest-corner") || is(x, b"farthest-side") || is(x, b"farthest-corner")).count();
-    let sizes = own.iter().filter(|x| place(x, false)).count();
-    round <= 1 && extent <= 1 && sizes <= 2 && (extent == 0 || sizes == 0) && round.saturating_add(extent).saturating_add(sizes) == own.len()
+    // A shape's word, before its size or after it: an extent's word, a circle's radius or an
+    // ellipse's two.
+    let round = |x: &[Tok]| is(x, b"circle") || is(x, b"ellipse");
+    let (word, size): (Option<&[Tok]>, &[&[Tok]]) = match own {
+        [] => return true,
+        [w, r @ ..] if round(w) => (Some(w), r),
+        [r @ .., w] if round(w) => (Some(w), r),
+        r => (None, r),
+    };
+    let circle = matches!(word, Some(w) if is(w, b"circle"));
+    let fits = |x: &[Tok]| place(x, false) && !negative(x);
+    match size {
+        [] => true,
+        [x] => is(x, b"closest-side") || is(x, b"closest-corner") || is(x, b"farthest-side") || is(x, b"farthest-corner")
+            || ((circle || word.is_none()) && fits(x) && !of_percent(x)),
+        [x, y] => !circle && fits(x) && fits(y),
+        _ => false,
+    }
 }

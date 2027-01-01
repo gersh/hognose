@@ -38,9 +38,10 @@ NAMES = ['red', 'white', 'black', 'rebeccapurple', 'gray', 'transparent', 'lime'
 # The box pages about colors, with the least share of pixels that agree: what is left is the
 # edges of glyphs and of round shapes.
 PAGES = {
-    'canvas-translucent.html': 99, 'color-inherit.html': 100, 'color-mix.html': 100, 'color-relative.html': 100,
-    'color-scheme-meta.html': 99, 'color-scheme.html': 99, 'color-spaces.html': 100, 'controls-dark.html': 98,
-    'gradient-hints.html': 99, 'gradient-spaces.html': 99, 'iframe-scheme.html': 99, 'light-dark.html': 100, 'svg-colors.html': 99,
+    'canvas-translucent.html': 99, 'color-declared.html': 98, 'color-inherit.html': 100, 'color-mix.html': 100, 'color-relative.html': 100,
+    'color-scheme-first.html': 99, 'color-scheme-meta.html': 99, 'color-scheme.html': 99, 'color-spaces.html': 100, 'controls-dark.html': 98,
+    'gradient-hints.html': 99, 'gradient-spaces.html': 99, 'iframe-scheme.html': 99, 'light-dark.html': 100,
+    'svg-color-inherit.html': 99, 'svg-colors.html': 99,
 }
 SYSTEM = """AccentColor AccentColorText ActiveText ButtonBorder ButtonFace ButtonText Canvas CanvasText Field FieldText
 GrayText Highlight HighlightText LinkText Mark MarkText SelectedItem SelectedItemText VisitedText ActiveBorder ActiveCaption

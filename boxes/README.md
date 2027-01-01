@@ -361,8 +361,8 @@ control with the keyboard.
   too (`svg-turned.html`); a shape of no size and an empty group have a place and no size. A
   `foreignObject` has its area's box, but the HTML in it isn't laid out. Fills and strokes come from the `fill`,
   `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `fill-opacity`, `stroke-opacity` and `opacity`
-  attributes (inherited, with `currentColor`: inside a `<use>`, the color that comes down from the
-  `<use>`, `svg_color.rt`), drawn by the glyph rasterizer with the non-zero
+  attributes (inherited, with `currentColor` and what is computed from it left open: inside a `<use>`, the color
+  that comes down from the `<use>`, `svg_color.rt`, `svg-color-inherit.html`), drawn by the glyph rasterizer with the non-zero
   rule, or the even-odd one where `fill-rule` (an attribute, in an SVG `<style>` or the page's CSS, inherited)
   says `evenodd` (`svg-fill-rule.html`: every box within 1 px, 100.0% of pixels), in the content
   box snapped to whole pixels; a stroke is quadrilaterals along its lines with its joins
@@ -377,7 +377,7 @@ control with the keyboard.
   `<radialGradient>` (in the same `<svg>` or another on the page) is drawn with it, through
   the shape's coverage mask (`svg_grad.rt`, `raster::shade`): stops with `offset`,
   `stop-color` (an attribute, the SVG's CSS or the page's) and `stop-opacity`, times the fill
-  or stroke opacity; `x1`…`y2`, `cx`, `cy`, `r` and the focal point `fx`, `fy` (on the
+  or stroke opacity, blended in Oklab if one of them isn't an old color, as in Chromium; `x1`…`y2`, `cx`, `cy`, `r` and the focal point `fx`, `fy` (on the
   circle, moved just inside it; outside it, the last stop's color, as in Chromium:
   `svg-focal.html`, every box within 1 px, 100.0% of pixels) and the focal radius `fr` (a cone
   between two circles, unpainted where none reaches; `fr` as large as `r` is the first stop

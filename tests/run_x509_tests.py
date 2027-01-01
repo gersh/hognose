@@ -21,7 +21,7 @@ x509/src/roots_data.rt names.
   certdata.txt, every root's name: its date there is kept, and no other root has one.
 - fuzz: mutated certificates must not crash certcheck.
 """
-import argparse, datetime, hashlib, importlib.util, os, random, struct, subprocess, sys
+import argparse, datetime, hashlib, importlib.util, ipaddress, os, random, struct, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -227,7 +227,7 @@ def issue(rng, subject, issuer, *, ca=False, path=None, hosts=None, ku=True, eku
     if subject is not issuer:
         b = b.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer.key.public_key()), critical=False)
     if hosts:
-        b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in hosts]), critical=False)
+        b = b.add_extension(x509.SubjectAlternativeName([x509.IPAddress(h) if isinstance(h, ipaddress.IPv4Address) else x509.DNSName(h) for h in hosts]), critical=False)
     if bc:
         b = b.add_extension(x509.BasicConstraints(ca=ca, path_length=path if ca else None), critical=True)
     if ku:
@@ -394,6 +394,8 @@ def limit_cases(rng, roots):
             (f'{cn}: issued a second late', [late], [root.cert], h, LATE, 'strict'),
             (f'{cn}: issued a second late, by an intermediate', [leaf(mid, [h], last + SECOND), midc], [root.cert], h, LATE, 'strict'),
             (f'{cn}: issued late, and cross-signed by another root', [late, cross], [root.cert, plain.cert], h, LATE, True),
+            (f'{cn}: issued in time, by an intermediate that was not',
+             [leaf(mid, [h], last), issue(rng, mid, root, ca=True, days=FOREVER, since=last + SECOND)], [root.cert], h, LATE, True),
         ]
     root = stand_in(rng, by[TUBITAK])
     midc = issue(rng, mid, root, ca=True, days=FOREVER)
@@ -407,8 +409,14 @@ def limit_cases(rng, roots):
             (['www.example.gov.tr', h], 'www.example.gov.tr', 'strict'),
             (['www.exampletr'], 'www.exampletr', 'strict'),
             (['tr'], 'tr', 'strict'),
+            (['x.tr'], 'x.tr', True),
+            (['*.com.tr'], 'www.com.tr', True),
+            (['www.example.gov.tr', ipaddress.IPv4Address('192.0.2.1')], 'www.example.gov.tr', True),
+            ([ipaddress.IPv4Address('192.0.2.1'), h, 'www.example.gov.tr'], 'www.example.gov.tr', 'strict'),
+            (['www.example.gov.tr', '*.example.com'], 'www.example.gov.tr', 'strict'),
+            (['www.example.gov.tr', 'www.example.gov.tr.example'], 'www.example.gov.tr', 'strict'),
             (['www.tr.example.com'], 'www.tr.example.com', 'strict')]:
-        cases.append((f'TUBITAK for {", ".join(hosts)}', [leaf(root, hosts, since)], [root.cert], host, LATE, want))
+        cases.append((f'TUBITAK for {", ".join(map(str, hosts))}', [leaf(root, hosts, since)], [root.cert], host, LATE, want))
     for host, want in (('www.example.com.tr', True), (h, 'strict')):
         cases.append((f'TUBITAK, by an intermediate, for {host}', [leaf(mid, [host], since), midc], [root.cert], host, LATE, want))
         cases.append((f'TUBITAK, cross-signed by another root, for {host}', [leaf(root, [host], since), cross], [plain.cert], host, LATE, want))

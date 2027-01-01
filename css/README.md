@@ -96,7 +96,14 @@ Where Chromium and the specification part, these do as Chromium does:
 - `contrast-color()` is black or white by WCAG 2's contrast;
 - `hsl()` cuts a saturation or lightness over 100% when both are percentages and nothing is `none`;
 - the alpha of `rgb()` with commas is kept to a byte;
-- a hue that comes from `oklab()` is left between -180 and 180 degrees, which shows in `h * 2`.
+- a hue that comes from `oklab()` is left between -180 and 180 degrees, which shows in `h * 2`;
+- a gradient's stop has its places after its color, not before.
+
+One thing of Chromium's isn't done: before the first stop of a radial or conic gradient `longer hue`,
+when that isn't at 0, it paints a whole turn of hues. Here, as in Images 4 §3.4.3, that is the first color.
+
+Not done: `sibling-index()` and `random()` in a color, and colors more than about 30 deep in one
+another. `@supports` refuses both.
 
 `tests/run_color_tests.py` compares thousands of values, and what they paint, with Chromium. What
 still differs is listed there with its reason: the hue of a gray that a conversion leaves, infinite
@@ -105,7 +112,9 @@ None of this is proved: what is proved is that reading and mixing end and never 
 
 **`color-scheme`** (`src/scheme.rt`, CSS Color Adjustment 1). An element's used scheme is dark if its
 `color-scheme` has `dark` and not `light`, since the reader is taken to prefer light;
-`<meta name=color-scheme>` says what `normal` is. The system colors, `light-dark()`, the canvas,
+`<meta name=color-scheme>` says what `normal` is: the first in the page's tree with a valid
+value, `inherit` and the like among them, which say nothing. An SVG image isn't told of the scheme of
+the element it is on, as Chromium tells it (`prefers-color-scheme`). The system colors, `light-dark()`, the canvas,
 the default text and links, and the controls follow it. `forced-color-adjust` and
 `print-color-adjust` are known to `@supports`, and there is nothing for them to change.
 

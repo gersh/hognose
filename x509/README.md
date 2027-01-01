@@ -90,7 +90,7 @@ Where this isn't exactly what Firefox does:
 compiled roots are exactly those it trusts for websites, and compares `certcheck` (which runs this
 code) with Python's `cryptography`: every field of the roots and of generated certificates, malformed
 certificates that must be refused, host matching, generated chains checked by both this code and
-`cryptography`'s verifier, and mutated certificates that must not crash it. 28 of the chains are
+`cryptography`'s verifier, and mutated certificates that must not crash it. 38 of the chains are
 about Mozilla's limits, with roots made for the test that have the real ones' names: each date to the second,
 `.tr` and what only looks like it, through an intermediate, and cross-signed. Then each of the 112
 roots' names is tried against the file's limits.

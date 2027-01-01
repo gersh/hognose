@@ -7,6 +7,10 @@
 //! outside it paints the last stop's color, as Chromium does.
 //! Not done: a focal radius (`fr`).
 
+use css::color::{BLACK, Color};
+use css::color_mix::{SHORTER, Way, blended, matched};
+use css::color_space::OKLAB;
+use css::math::{over, plus, times};
 use crate::Doc;
 use crate::svg::{IDENTITY, Matrix, ONE, color_value, dif, lim, mul, number, then, transform};
 use crate::svg_css::Declared;
@@ -133,6 +137,9 @@ fn fraction(v: Option<&[u8]>, initial: i64) -> i64 {
 /// 255).
 fn stops(d: &Doc, c: &Declared, links: &[usize], alpha: u32) -> Vec<Stop> {
     let mut out: Vec<Stop> = Vec::new();
+    // The same with their colors in their own spaces, and whether one isn't a legacy color.
+    let mut exact: Vec<(Color, i64)> = Vec::new();
+    let mut modern = false;
     for &g in links {
         for &s in d.dom.children(g) {
             let Some(e) = d.dom.element(s) else {
@@ -142,21 +149,48 @@ fn stops(d: &Doc, c: &Declared, links: &[usize], alpha: u32) -> Vec<Stop> {
                 continue;
             }
             let at = fraction(d.dom.attribute(s, b"offset"), 0);
-            let page = crate::visual_of(d, s).paint[3];
-            let color = match c.get(d, s, b"stop-color") {
-                Some(v) if c.has(s, b"stop-color") || page < 0 || page > 0xffff_ffff => color_value(d, s, v).unwrap_or(0xff000000),
-                _ if page >= 0 && page <= 0xffff_ffff => page as u32,
-                _ => 0xff000000,
+            let page = visual::paint_color(crate::visual_of(d, s).paint[3]);
+            let color = match (c.get(d, s, b"stop-color"), page) {
+                (Some(v), p) if c.has(s, b"stop-color") || p.is_none() => color_value(d, s, v).unwrap_or(BLACK),
+                (_, Some((argb, k))) => visual::ink::said(k.min(u32::MAX as usize) as u32, argb, d.grids.tones.as_slice()),
+                _ => BLACK,
             };
             let o = fraction(c.get(d, s, b"stop-opacity"), ONE);
-            let a = (((color >> 24) & 255) as i64).saturating_mul(o) / ONE;
+            let argb = color.argb();
+            let a = (((argb >> 24) & 255) as i64).saturating_mul(o) / ONE;
             let a = (a.max(0).min(255) as u32).saturating_mul(alpha.min(255)) / 255;
             // One before an earlier one is moved to it.
             let at = (at.saturating_mul(UNIT) / ONE).max(out.last().map_or(0, |s| s.at));
-            out.push(Stop { argb: (color & 0xffffff) | (a.min(255) << 24), at });
+            out.push(Stop { argb: (argb & 0xffffff) | (a.min(255) << 24), at });
+            let share = over(times(f64::rounded_from(o), f64::rounded_from(alpha.min(255) as i64)), times(f64::rounded_from(ONE), 255.0));
+            exact.push((color.with_alpha(Some(times(color.alpha(), share))), at));
+            modern = modern || !color.legacy;
         }
         if out.len() > 0 {
             break;
+        }
+    }
+    if modern { mixed(exact.as_slice()) } else { out }
+}
+
+/// How many straight ways in sRGB stand for the one from a stop to the next.
+const FINE: i64 = 60;
+
+/// The stops that stand for `list`, one of which isn't a legacy color, blended in Oklab as
+/// Chromium does it: unlike CSS's gradients, their channels aren't multiplied by their alphas.
+fn mixed(list: &[(Color, i64)]) -> Vec<Stop> {
+    let mut out: Vec<Stop> = Vec::new();
+    for (k, &(a, from)) in list.iter().enumerate() {
+        let Some(&(b, to)) = list.get(k.saturating_add(1)) else {
+            out.push(Stop { argb: a.argb(), at: from });
+            break;
+        };
+        let (x, y) = matched(&a.with_alpha(Some(1.0)), &b.with_alpha(Some(1.0)), Way { space: OKLAB, hue: SHORTER });
+        for j in 0..FINE + 1 {
+            let t = over(f64::rounded_from(j), f64::rounded_from(FINE));
+            let at = from.saturating_add(dif(to, from).saturating_mul(j) / FINE);
+            let alpha = plus(a.alpha(), times(t, plus(b.alpha(), times(a.alpha(), -1.0))));
+            out.push(Stop { argb: blended(&x, &y, OKLAB, t).with_alpha(Some(alpha)).argb(), at });
         }
     }
     out

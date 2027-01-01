@@ -163,7 +163,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax` (and their `d`, `s` and `l` forms, the same on a desktop), `pt`, `pc`,
   `in`, `cm`, `mm`, `q`, and the container units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax` (viewport and container units rounded to 1/64 pixel only after they are multiplied, `vw-precision.html`); `min-content`, `max-content`, `fit-content` and `stretch` (also by its old name `-webkit-fill-available`; `stretch.rt`) for `width` and `height`, the last for their minimums and maximums too; `list-style-image`; font-size keywords; every CSS color (`css/src/color.rt`),
   kept as it is written until the element's own color and scheme are known (`ink.rt`), so that an
-  inherited `currentcolor` is the child's; `inherit`, `initial`, `unset`; `!important`; quirks-mode
+  inherited `currentcolor` is the child's, while the scheme and the units around it stay those of the
+  element that declared it (`Visual::origins`, `color-declared.html`); `inherit`, `initial`, `unset`; `!important`; quirks-mode
   unitless lengths.
 - Animations (`animate.rt`, with `@keyframes` read by `css/src/keyframes.rt`), as the page is
   a moment after it loads: every animation of the list, the later over the earlier. One that

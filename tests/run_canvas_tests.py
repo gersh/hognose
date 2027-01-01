@@ -32,7 +32,7 @@ CASES = [
     ('colours of every kind', "for (const [i, c] of ['oklch(.7 .2 150)', 'lab(60 40 -40 / .5)', 'color(display-p3 1 0 0)', 'hwb(200 10% 20%)',"
      " 'color-mix(in oklch, red, blue)', 'rgb(from teal b g r)', 'color-mix(in srgb, light-dark(red, lime), white)', 'canvastext', 'rebeccapurple']"
      ".entries()) { x.fillStyle = c; x.fillRect(4 + i * 26, 10, 22, 60); }"),
-    ('colours that a canvas refuses', "x.fillStyle = '#0a0'; for (const c of ['light-dark(red, blue)', 'contrast-color(red)', 'accentcolor', 'var(--x)', 'inherit', 'red icc-color(x)', 'rgb(1 2)'])"
+    ('colours that a canvas refuses', "x.fillStyle = '#0a0'; for (const c of ['light-dark(red, blue)', 'contrast-color(red)', 'accentcolor', 'AccentColorText', '-webkit-link', '-webkit-activelink', '-webkit-focus-ring-color', 'var(--x)', 'inherit', 'red icc-color(x)', 'rgb(1 2)'])"
      " x.fillStyle = c; x.fillRect(10, 10, 100, 60); x.fillStyle = 'currentcolor'; x.fillRect(120, 10, 100, 60);"),
     ('gradient of modern colours', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0, 'oklch(.7 .2 30)'); g.addColorStop(1, 'lab(40 -30 -40)');"
      " x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
