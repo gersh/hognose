@@ -10,11 +10,11 @@
 
 use crate::block::{add, clamp, get, sub};
 use crate::control_text::{arrow, cased, option_text, own_line, rows, say, say_as, size, wide};
-use crate::paint::Item;
+use crate::paint::{Item, big};
 use crate::text::{Advances, metrics, width};
 use crate::{Box, Doc, Layout, face_of, visual_of};
 use html::{Data, Ns, Tag};
-use visual::{Border, BorderStyle};
+use raster::Shape;
 
 pub use crate::hit::hit;
 
@@ -48,6 +48,10 @@ const GRAY: u32 = 0xff76_7676;
 /// The largest checkbox drawn, so that its scaled sizes can't overflow.
 const MAX_CHECK: i64 = 4096 * PX;
 const WHITE: u32 = 0xffff_ffff;
+/// A button's face, and the line and face of a button and of a field that are disabled.
+const BUTTON: u32 = 0xffef_efef;
+const BUTTON_OFF: (u32, u32) = (0x7599_9999, 0x70d8_d8d8);
+const FIELD_OFF: (u32, u32) = (0x5e7f_7f7f, 0xadf5_f5f5);
 /// The user agent's color for placeholders.
 pub const GRAY_TEXT: u32 = 0xff75_7575;
 
@@ -269,18 +273,22 @@ pub fn baseline(d: &Doc, n: usize, b: &Box, h: i64) -> Option<i64> {
         Widget::Check | Widget::Radio if visual_of(d, n).flow.bare => None,
         Widget::Check | Widget::Radio | Widget::Range => Some(bottom),
         Widget::Select if rows(d, n).is_some() => Some(bottom),
-        // Its swatch, 2 pixels high at least, has 4 pixels over and under it.
+        // Its swatch, as high as its borders (in whole pixels) at least, has 4 pixels over and
+        // under it, which stick out of a box too low for them as far at the top as at the bottom.
         Widget::Color => {
             let z = visual_of(d, n).zoom;
-            Some(add(top, sub(h, visual::zoom::times(4 * PX, z)).max(visual::zoom::times(6 * PX, z))))
+            let room = sub(h, visual::zoom::times(8 * PX, z));
+            let borders = (z.max(0).min(1 << 40) / visual::zoom::ONE).max(1).saturating_mul(2 * PX);
+            Some(add(top, add(add(visual::zoom::times(4 * PX, z), room.max(borders)), room.min(0) / 2)))
         }
         _ => {
             let (a, ds, _) = metrics(d.fonts, face_of(d, n), size(d, n));
             let above = sub(h, add(a, ds)) / 2;
-            // A label starts at the top of a box too low for it, a list's option a pixel down.
+            // A label starts at the top of a box too low for it, a menu's option a pixel
+            // down, in whole pixels of its `zoom`.
             let above = match w {
                 Widget::Button => above.max(0),
-                Widget::Select if !visual_of(d, n).flow.bare => above.max(PX),
+                Widget::Select if !visual_of(d, n).flow.bare => above.max((visual_of(d, n).zoom.max(0).min(1 << 40) / visual::zoom::ONE).saturating_mul(PX)),
                 Widget::Select => above.max(0),
                 _ => above,
             };
@@ -366,26 +374,63 @@ fn fit(d: &Doc, n: usize, s: &[u8], room: i64, tail: bool) -> Vec<u8> {
     s[from..to].to_vec()
 }
 
-/// Whether a border is the user-agent sheet's for a control: 2px, inset or outset, gray.
-fn native(b: Border) -> bool {
-    (b.style == BorderStyle::Inset || b.style == BorderStyle::Outset) && b.color == GRAY && b.width == 2 * PX
+/// How the background and border of a box are drawn.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Look {
+    /// As its style says.
+    Styled,
+    /// Not at all: a slider, check box or radio button with its own look is only its content.
+    Hidden,
+    /// As the browser's own look of a control: a line round it, its face, and how far its corners
+    /// are rounded.
+    Native(u32, u32, i64),
 }
 
-/// Draws over a control's user-agent border as Chromium's own controls look: a 1-pixel gray
-/// line, with the background inside it.
-fn flat_border(d: &Doc, b: &Box, out: &mut Vec<Item>) {
-    let v = visual_of(d, b.node);
-    if !(native(v.border_top) && native(v.border_right) && native(v.border_bottom) && native(v.border_left)) {
+/// How box node `n` is drawn: a control the page doesn't style (`Flow::dressed`) has the
+/// browser's look, whatever its computed background and border are, as in Chromium.
+pub fn look(d: &Doc, n: usize) -> Look {
+    let v = visual_of(d, n);
+    if v.flow.bare {
+        return Look::Styled;
+    }
+    let (face, off, round) = if d.dom.is_html(n, Tag::Button) {
+        (BUTTON, BUTTON_OFF, true)
+    } else {
+        match laid(d, n) {
+            Some(Widget::Check) | Some(Widget::Radio) | Some(Widget::Range) => return Look::Hidden,
+            Some(Widget::Button) | Some(Widget::Color) => (BUTTON, BUTTON_OFF, true),
+            Some(Widget::Field) | Some(Widget::Password) | Some(Widget::Area) => (WHITE, FIELD_OFF, false),
+            Some(Widget::Select) if rows(d, n).is_none() => (WHITE, FIELD_OFF, false),
+            _ => return Look::Styled,
+        }
+    };
+    if v.flow.dressed || (!round && v.decor.count > 0) {
+        return Look::Styled;
+    }
+    let (line, face) = if css::forms::disabled(d.dom, n) { off } else { (GRAY, face) };
+    Look::Native(line, face, if round { 3 * PX } else { 0 })
+}
+
+/// Draws a control's own look over its border box, at whole pixels: `line` a pixel wide (of its
+/// `zoom`), and `face` inside it. With no `round`, only the corners' own pixels are left out.
+pub fn face(out: &mut Vec<Item>, shape: Shape, zoom: i64, (line, face, round): (u32, u32, i64)) {
+    let near = |v: i64| crate::gauge::near(v);
+    let one = crate::gauge::zoomed(PX, zoom);
+    let (x, y) = (near(shape.x), near(shape.y));
+    let (w, h) = (sub(near(add(shape.x, shape.w)), x).max(0), sub(near(add(shape.y, shape.h)), y).max(0));
+    let (iw, ih) = (sub(w, one.saturating_mul(2)).max(0), sub(h, one.saturating_mul(2)).max(0));
+    if round == 0 {
+        fill(out, add(x, one), add(y, one), iw, ih, face);
+        fill(out, add(x, one), y, iw, one, line);
+        fill(out, add(x, one), sub(add(y, h), one), iw, one, line);
+        fill(out, x, add(y, one), one, ih, line);
+        fill(out, sub(add(x, w), one), add(y, one), one, ih, line);
         return;
     }
-    // A control with rounded corners is drawn as styled, with its stylesheet border (2px,
-    // rounded), as Chromium draws it.
-    if crate::round::radii(d, &v, b.w, b.h).is_some() {
-        return;
-    }
-    fill(out, b.x, b.y, b.w, b.h, GRAY);
-    let inside = if v.background >> 24 != 0 { v.background } else { WHITE };
-    fill(out, add(b.x, PX), add(b.y, PX), sub(b.w, 2 * PX).max(0), sub(b.h, 2 * PX).max(0), inside);
+    let outer = Shape { x, y, w, h, radii: [round; 8] };
+    let inner = Shape { x: add(x, one), y: add(y, one), w: iw, h: ih, radii: [sub(round, one).max(0); 8] };
+    out.push(Item::Round { shape: big(inner), inner: None, argb: face });
+    out.push(Item::Round { shape: big(outer), inner: Some(big(inner)), argb: line });
 }
 
 /// Draws control `b`'s content: its value, label, check or option, and its caret if it is
@@ -405,7 +450,6 @@ pub fn items(d: &Doc, b: &Box, out: &mut Vec<Item>) {
     let (a, ds, _) = metrics(d.fonts, face, fs);
     let base = add(y, add(sub(ch, add(a, ds)) / 2, a));
     let focused = d.focus == n;
-    flat_border(d, b, out);
     let on = crate::gauge::accent(d, n);
     let (value, checked) = state(d, n);
     match w {
