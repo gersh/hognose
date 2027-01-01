@@ -6,8 +6,9 @@ new; the README has what is verified and how it is tested.
 ## Unreleased
 
 - **The inspector says what Chromium's does.** On every element of the 489 box test pages its
-  values are `getComputedStyle`'s and its boxes Chromium's, but for 7 values of 398,000, each
-  listed with its reason; about 2,900 differed. Margins, padding, borders and `display` are
+  values are `getComputedStyle`'s and its boxes Chromium's, but for 10 values of 430,059, each
+  listed with its reason; about 2,900 differed, and the padding of every `<option>`, which the test
+  hadn't looked at. Margins, padding, borders and `display` are
   the computed ones in the cases where the used ones are not.
 - **Form controls** are drawn in the browser's look until the page gives them a background or a
   border, and disabled ones in Chromium's colors. List boxes stand on the bottom of the text, and
@@ -22,14 +23,14 @@ new; the README has what is verified and how it is tested.
   input, which a version that does nothing meets. They now promise the sum (or the most that fits),
   all the whitespace and nothing else, and just after the matching parenthesis. So do the same kind
   of functions in `css`, `web`, `cookie`, `layout` and `encdump`; where such a contract is still only
-  a progress bound, its comment says so. 19 more planted bugs check it. What the browser does is
+  a progress bound, its comment says so. 20 more planted bugs check it. What the browser does is
   unchanged.
 - **What comes from others is written down.** [THIRD_PARTY.md](THIRD_PARTY.md) lists every outside thing
   that is shipped, built with or tested with: its origin, licence and pin, what was read of it, what it
   can reach, and what nobody here has read, which is much of it. `engine.wasm` was rebuilt byte for byte.
   Found and not fixed yet: installers built now would carry December's browser, in which https
   doesn't work, and their https tests pass on its error page; limits that Mozilla puts on five roots
-  aren't kept; licence texts are missing from what is shipped.
+  aren't kept, and one root that it has since removed is still trusted; licence texts are missing from what is shipped.
 - **Downloads are pinned.** The installers' workflow names GitHub's actions by commit, checks the
   SHA-256 of QEMU (fetched over plain http before), Inno Setup and the payload
   (`packaging/payload.pin`) and the kernel's commit, and installs Python and NuGet packages by hash.

@@ -93,12 +93,12 @@ whose build fails unless the proofs check.
 | VNC: the server side of RFB 3.3–3.8, VNC Authentication, Raw, CopyRect and ZRLE in any true-colour format | `vnc` | total, whatever a client sends | 901 scripted and random sessions against a Python client written from RFC 6143 |
 | One account for the memory the pages take together (780 MiB, so that the browser stays under 1 GB) | `budget` | total; the grants and what is left always add up to the total, and each holder's accounted bytes (responses, pictures, canvases, nodes and text, the engine's memory) are at most its grant; that the process stays under 1 GB is only measured | `tools/light.py`: 185 pages, forty tabs among them, all under 1 GB |
 | The graphical browser: the bar (back, forward, reload, address), clicking, typing into fields, a select's options, scrolling, history, live scripts and timers, pages loading in the background with a stop, updates of what changed | `shell`, `loader`, `gui` | total (keys, editing, the bar, frame differences) / never panics (the loop) | 61 sessions over a socket against a loopback site, every incremental frame checked against a full one; vncdotool |
-| Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 789/789 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 397,993/398,000 values (the seven left are known, each with its reason) |
+| Developer tools: view source (Ctrl+U, `view-source:`), and an inspector (F12) that highlights an element's boxes and shows its box model, computed values and matching rules; `tools/pagecheck.py`, which compares any page's layout with Chromium's and says where they part | `devtools`, `gui` | total | view source shows 789/789 documents exactly; the inspector agrees with Chromium's `getComputedStyle` and boxes on 430,049/430,059 values (the ten left are known, each with its reason; 13 more, which it shows only as `calc(...)`, aren't compared) |
 
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 365 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 366 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -558,7 +558,8 @@ Data taken on trust: **which roots `x509` trusts** (Mozilla's, from certifi, com
 `tools/gen_roots.py`, and any the user adds with `HOGNOSE_EXTRA_ROOTS`) and the Public Suffix
 List for cookies. The proofs treat both as plain
 bytes: a wrong entry can't break memory safety or the checks, but a bad root would be trusted.
-Mozilla limits five of its roots, four by date and one to `.tr` names, and Hognose doesn't yet.
+Mozilla limits five of its roots, four by date and one to `.tr` names, and removed another
+(NetLock Arany) in December 2026, after the list used here. Hognose doesn't follow either yet.
 
 **Code and data from others** are listed in [THIRD_PARTY.md](THIRD_PARTY.md), with what was read of each.
 Much hasn't been: QuickJS-ng and its C library, which run scripts inside the WebAssembly box, are

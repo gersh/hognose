@@ -33,7 +33,8 @@ Nothing malicious was found in what was read. That is not the same as "nothing i
    for one pixel to stop being blue, and the Windows selftest for three colours.
 4. **The script engine is C that hasn't been read.** QuickJS-ng and its C library run inside the WebAssembly box,
    in every page with scripts on.
-5. **Some roots are trusted more widely than Mozilla trusts them** (see [Data](#data-compiled-in)).
+5. **Some roots are trusted more widely than Mozilla trusts them, and one that it has removed is
+   still trusted** (see [Data](#data-compiled-in)).
 6. **The installers' kernel lacks 71 stable releases of fixes,** and their Alpine release is out of support.
 7. **Licence texts are missing from what is shipped** (see [Licences](#licences-still-to-put-right)).
 
@@ -92,7 +93,7 @@ source and came out the same, except where the table says otherwise.
 
 | What | Origin and licence | Pin | What was found |
 |---|---|---|---|
-| **Root certificates** (`x509/src/roots_data.rt`) | Mozilla's list, through certifi 2026.11.20. MPL 2.0 | version; `cacert.pem` is `bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1` | The 113 roots are exactly those Mozilla's `certdata.txt` trusts for websites. **Mozilla's limits on five are lost**; see below |
+| **Root certificates** (`x509/src/roots_data.rt`) | Mozilla's list, through certifi 2026.11.20. MPL 2.0 | version; `cacert.pem` is `bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1` | The 113 roots are exactly those that Mozilla's `certdata.txt` trusted for websites until 16 December 2026. **One has been removed since, and Mozilla's limits on five are lost**; see below |
 | Public Suffix List (`cookie/src/psl_data.rt`) | github.com/publicsuffix/list at `12c041cdee5e`. MPL 2.0 | commit | Goes out of date: today's list differs in 30 rules. A wrong rule could let sites share cookies |
 | IDNA tables (`web/src/idna_data.rt`) | the `idna` package 3.22 (BSD-3-Clause), from Unicode 18.0.0, and Python's `unicodedata`, Unicode 15.1.0 (Unicode License v3) | version; the archive read was the wheel, `31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4` | **Two Unicode versions.** Names are mapped with 18.0 and checked with 15.1, so the rules for marks, direction and normalisation miss newer characters. 130 of those are marks |
 | Named characters (`tokenizer/src/entities.rt`) | html.spec.whatwg.org/entities.json, CC BY 4.0 | URL only | the same as from today's file |
@@ -102,8 +103,10 @@ source and came out the same, except where the table says otherwise.
 | HTML's names (`html/src/tags.rt`) | typed in from the HTML Standard, CC BY 4.0 | no | made again from its script; the names weren't compared with the standard |
 | Broken-image icon, video buttons (`boxes/src/broken.rt`, `media.rt`) | Chromium, BSD-style licence | no version named | not compared |
 
-The limits on roots that Hognose doesn't keep:
+What Mozilla does about roots and Hognose doesn't:
 
+- Mozilla removed NetLock Arany (Class Gold) Főtanúsítvány from its list on 16 December 2026 (its bug
+  2101640). certifi 2026.11.20, still the newest on 1 January 2027, has it, and Hognose trusts it.
 - Mozilla refuses certificates issued after a date under four roots: Izenpe.com (15 April 2026), Autoridad de
   Certificacion Firmaprofesional CIF A62634068 (6 August 2026), DigiCert Trusted Root G4 (14 September 2026)
   and emSign Root CA - G1 (16 November 2026). Hognose accepts them.
@@ -156,7 +159,7 @@ tests, often on the machine that builds the payload.
 
 | What | Origin and licence | Pin | Read or compared |
 |---|---|---|---|
-| **Python packages**: brotli, cffi, cryptography, cssselect, fonttools, freetype-py, lxml, mpmath, numpy, pillow, pycparser, python-xlib, six, sympy, uharfbuzz, wasmtime | PyPI. Permissive, but python-xlib is LGPL 2.1 or later and freetype-py names no licence in its metadata | version and SHA-256: [tests/requirements.txt](tests/requirements.txt), and [packaging/test/requirements.txt](packaging/test/requirements.txt) for CI | **Not read**: about 220,000 lines and compiled libraries. Compared with PyPI, and some with their source repositories. Some were searched for processes, sockets and `eval`, and nothing out of place was seen. In CI, cryptography and pillow still run in the job that makes the shipped images |
+| **Python packages**: brotli, cffi, cryptography, cssselect, fonttools, freetype-py, lxml, mpmath, numpy, pillow, pycparser, python-xlib, six, sympy, uharfbuzz, wasmtime | PyPI. Permissive, but python-xlib is LGPL 2.1 or later and freetype-py names no licence in its metadata | version and SHA-256: [tests/requirements.txt](tests/requirements.txt), and [packaging/test/requirements.txt](packaging/test/requirements.txt) for CI | **Not read**: about 220,000 lines and compiled libraries. Compared with PyPI, and some with their source repositories. Some were searched for processes, sockets and `eval`, and nothing out of place was seen. Pillow 13.0.0, the newest, has an open advisory (CVE-2026-137940: a division in `ImageMath` can crash it), and nothing here uses `ImageMath`. In CI, cryptography and pillow still run in the job that makes the shipped images |
 | vncdotool | PyPI, MIT; optional, for one case | no (2.0.0 was compared) | not read |
 | Playwright 1.63.0 and its Chromium | npm, Apache-2.0; Chromium from Google, BSD-style and others | **No**: the scripts take what is installed | not read. Another Chromium can give other box and pixel scores |
 | jQuery 4.1.0, Preact 10.29.8, htm 3.1.1 | npm. MIT, MIT, Apache-2.0 | version and SHA-512, `tests/run_page_tests.py` | not read; run only in Hognose's box |
@@ -202,7 +205,8 @@ In this order:
    release whose payload isn't the tag's.
 2. Have a second person rebuild `gui` and `browse` and compare them with the payload.
 3. Move to Linux 6.18.71 or later, and to a supported Alpine.
-4. Keep Mozilla's limits on roots: check them in `x509`, with a test and a planted bug for each.
+4. Take NetLock Arany out of the roots. Keep Mozilla's limits on the others: check them in `x509`, with a
+   test and a planted bug for each.
 5. Make the IDNA tables from one version of Unicode.
 6. Ship the licence texts, and the sources of the GPL parts.
 7. Move to a QuickJS-ng with the fixes above, and make `build.sh` check what it is given.
