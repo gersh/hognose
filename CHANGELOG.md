@@ -5,6 +5,18 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **What comes from others is written down.** [THIRD_PARTY.md](THIRD_PARTY.md) lists every outside thing
+  that is shipped, built with or tested with: its origin, licence and pin, what was read of it, what it
+  can reach, and what nobody here has read, which is much of it. `engine.wasm` was rebuilt byte for byte.
+  Found and not fixed yet: installers built now would carry December's browser, in which https
+  doesn't work, and their https tests pass on its error page; limits that Mozilla puts on five roots
+  aren't kept; licence texts are missing from what is shipped.
+- **Downloads are pinned.** The installers' workflow names GitHub's actions by commit, checks the
+  SHA-256 of QEMU (fetched over plain http before), Inno Setup and the payload
+  (`packaging/payload.pin`) and the kernel's commit, and installs Python and NuGet packages by hash.
+  The Dockerfile does the same for its base image, Bazelisk, Bazel and rustup. What the
+  installers carry keeps its versions. Neither the workflow nor the Dockerfile has been run since.
+- **The tests' Python packages** have versions and hashes, in `tests/requirements.txt`.
 - **Checks on pull requests.** Each is compared with its base by `tests/check_contracts.py`: a new way
   round the proofs is refused, and a contract that is gone or different has to be named, with the
   reason. The workflow only reads, uses nobody else's actions and merges nothing.

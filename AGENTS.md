@@ -22,7 +22,9 @@ These keep the README's claims true. A pull request that breaks one will not be 
   built, run or linked here: who writes it, what all of its code does, what it runs, reads and
   sends, what it leaves unproved, and its licence. Pin it to the exact version that was read, by
   commit or SHA-256, and audit what changed before moving to another. Write down what was read and
-  found in the pull request that adds it. If a small thing of our own does the job, prefer that.
+  found in the pull request that adds it, and give it an entry in [THIRD_PARTY.md](THIRD_PARTY.md),
+  which lists everything from outside and what of it is still unaudited. If a small thing of our own
+  does the job, prefer that.
 - **Report what you ran.** Say which builds and tests you ran, and their results, failures
   included. Don't round up a pass rate.
 - **No secrets or personal details** in code, tests or commit messages.

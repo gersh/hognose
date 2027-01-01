@@ -133,7 +133,11 @@ mkdir -p ~/bin
 ```
 
 ```bash
-curl -L -o ~/bin/bazel https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+curl -L -o ~/bin/bazel https://github.com/bazelbuild/bazelisk/releases/download/v1.27.0/bazelisk-linux-amd64
+```
+
+```bash
+echo "e1508323f347ad1465a887bc5d2bfb91cffc232d11e8e997b623227c6b32fb76  $HOME/bin/bazel" | sha256sum -c
 ```
 
 ```bash
@@ -154,7 +158,7 @@ git clone https://github.com/anthropics/rattle ~/rattle
 ```
 
 ```bash
-git -C ~/rattle checkout 3237c1496
+git -C ~/rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
 ```
 
 ```bash
@@ -554,6 +558,11 @@ Data taken on trust: **which roots `x509` trusts** (Mozilla's, from certifi, com
 `tools/gen_roots.py`, and any the user adds with `HOGNOSE_EXTRA_ROOTS`) and the Public Suffix
 List for cookies. The proofs treat both as plain
 bytes: a wrong entry can't break memory safety or the checks, but a bad root would be trusted.
+Mozilla limits five of its roots, four by date and one to `.tr` names, and Hognose doesn't yet.
+
+**Code and data from others** are listed in [THIRD_PARTY.md](THIRD_PARTY.md), with what was read of each.
+Much hasn't been: QuickJS-ng and its C library, which run scripts inside the WebAssembly box, are
+unread C.
 
 The macOS and Windows installers add parts that aren't proved: a Linux kernel, Alpine's
 userland, the VM's startup code, Rosetta or QEMU on Apple silicon, and the apps
@@ -703,7 +712,8 @@ So read this as "the same order of magnitude", not as a precise ranking.
 
 ## License
 
-Apache-2.0; see [LICENSE](LICENSE). The vendored `cli` crate and zlib are also Apache-2.0 (zlib's
+Apache-2.0; see [LICENSE](LICENSE). [THIRD_PARTY.md](THIRD_PARTY.md) lists everything from others, and the
+notices that are still missing. The vendored `cli` crate and zlib are also Apache-2.0 (zlib's
 `checksum` crate is also 0BSD and MIT, and its notices are in `third_party/zlib`), the
 named-reference data is CC BY 4.0 (below), and the DejaVu fonts in `third_party/dejavu` are under
 the Bitstream Vera license, with DejaVu's changes in the public domain (its `LICENSE`). Brotli's
