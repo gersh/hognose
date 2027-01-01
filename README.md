@@ -98,7 +98,7 @@ whose build fails unless the proofs check.
 "Total" means no panic, no undefined behaviour and termination on every input. "Never panics"
 drops termination, for the code that waits on the network or the keyboard. Each crate's
 proofs check when it builds: if a proof fails, Bazel doesn't produce the binary. Some bugs were
-planted on purpose to check that the proofs bite: the prover refused each of the 333 when it
+planted on purpose to check that the proofs bite: the prover refused each of the 345 when it
 was added.
 [BROWSER_PLAN.md](BROWSER_PLAN.md) has the design, what each phase proved, and the proof
 boundary. Each crate's README has its details and limits.
@@ -376,6 +376,8 @@ The ground rules that keep the claims above true:
   under [Assumptions](#assumptions).
 - **Crates stay total.** The parsers and decoders stay `#![total]`. Code that does I/O can be
   `#![never_panics]`.
+- **Packages are audited.** What isn't Anthropic's own Rattle is read thoroughly, and pinned, before
+  it is used here ([AGENTS.md](AGENTS.md) has the rule).
 - **The build is the check.** `bazel build` of every target must succeed. Run the test scripts in
   `tests/` that cover what you changed; each crate's README says which. A bug fix should come
   with a test case.

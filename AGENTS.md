@@ -17,6 +17,12 @@ These keep the README's claims true. A pull request that breaks one will not be 
 - **A failing proof is a finding.** When a goal won't prove, the code may be wrong, so look for
   the bug before you look for a proof. If you are stuck, say what the obstacle is in the pull
   request rather than working around it.
+- **Audit a third party's package before it is trusted.** Anything that isn't Anthropic's own Rattle
+  (a crate, a tool, a GitHub action, a library, a font or data) gets a thorough audit before it is
+  built, run or linked here: who writes it, what all of its code does, what it runs, reads and
+  sends, what it leaves unproved, and its licence. Pin it to the exact version that was read, by
+  commit or SHA-256, and audit what changed before moving to another. Write down what was read and
+  found in the pull request that adds it. If a small thing of our own does the job, prefer that.
 - **Report what you ran.** Say which builds and tests you ran, and their results, failures
   included. Don't round up a pass rate.
 - **No secrets or personal details** in code, tests or commit messages.
@@ -87,7 +93,8 @@ ones:
 | pixel layout (needs Playwright's Chromium) | `run_box_tests.py`, `run_box_props.py`, `run_box_goldens.py`, `run_hit_tests.py`, `run_scroll_tests.py`, `run_transition_tests.py`, and `run_site_tests.py` (no site may drop; after a merge too) |
 | VNC and the graphical browser | `run_vnc_tests.py`, `run_gui_tests.py`, `run_gui_moving_tests.py`, `run_gui_light_tests.py` (runaway scripts, memory), `run_gui_shared_tests.py` (two tabs' cookies at once), `run_x11_tests.py` (Xvfb, python-xlib); each top site's main action: `tools/top100_actions.py` (snapshots, Playwright's Chromium); memory, CPU and answering while pages run: `tools/light.py` |
 | the top sites' snapshots in the repository | `run_snapshot_tests.py` (`--archive` checks `tests/sites/top100.tar.xz` too) |
-| the proofs have teeth | `planted_bugs.py` |
+| the proofs have teeth | `planted_bugs.py` (`--find`: only that each still finds its code) |
+| what a change does to the contracts | `check_contracts.py BASE` |
 
 Each script's header says what arguments it takes. Some need a checkout of an outside test
 suite, and the header says which one.
@@ -103,4 +110,10 @@ suite, and the header says which one.
 
 - One topic per pull request. Say what changed, what is proved, and what you tested.
 - Commit messages say what changed and why.
+- `.github/workflows/checks.yml` runs on each pull request. `tests/check_contracts.py` compares its
+  contracts with the base's (`python3 tests/check_contracts.py origin/main` does it here). It refuses
+  a new way round the proofs. Any promise that is gone or different needs a line in a commit
+  message, `Contract-change: NAME: why`, stronger ones too: it can't tell which is which.
+- The checks don't run the proofs or the suites, so passing them is not enough. A person reads each
+  pull request, builds it, and merges it: nothing is merged automatically.
 - Keep the style of the docs: short sentences, plain words, and claims you can back up.

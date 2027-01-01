@@ -5,6 +5,7 @@ Each bug is a one-line edit. The script builds the bug's target (`//tokenizer` u
 expects the build to fail with an unproved goal (or a hand proof of one that no longer follows), and restores the file. Run it from the repository root, on a clean tree.
 
 Usage: planted_bugs.py [BAZEL] [WORD]   (WORD: only the bugs whose description has it)
+       planted_bugs.py --find           (only that each bug's text is still in the code; builds nothing)
 """
 import pathlib
 import subprocess
@@ -1776,7 +1777,18 @@ BUGS = [
      "//jsdom"),
 ]
 
+def find():
+    lost = [(what, path) for what, path, old, *_ in BUGS
+            if not pathlib.Path(path).exists() or old not in pathlib.Path(path).read_text()]
+    for what, path in lost:
+        print(f"LOST  {what}: pattern not found in {path}")
+    print(f"planted bugs: {len(BUGS) - len(lost)} of {len(BUGS)} find their code")
+    return 1 if lost else 0
+
+
 def main():
+    if "--find" in sys.argv:
+        return find()
     bazel = sys.argv[1] if len(sys.argv) > 1 else "bazel"
     only = sys.argv[2] if len(sys.argv) > 2 else ""
     failures = 0

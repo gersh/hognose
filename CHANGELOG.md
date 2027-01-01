@@ -5,6 +5,9 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Checks on pull requests.** Each is compared with its base by `tests/check_contracts.py`: a new way
+  round the proofs is refused, and a contract that is gone or different has to be named, with the
+  reason. The workflow only reads, uses nobody else's actions and merges nothing.
 - **A script can't undo an HttpOnly cookie that comes while it runs.** A page's scripts work on a
   copy of the cookies, and what they did to it is put together with what other tabs' responses set
   meanwhile. Where both changed the same cookie, the script's change won, so a script could replace
