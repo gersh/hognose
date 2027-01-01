@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests the developer tools through `boxdump`: view source and the inspector.
 
-    python3 tests/run_devtools_tests.py [--random N] [--seed S] [FILES...]
+    python3 tests/run_devtools_tests.py [--random N] [--seed S] [--jobs N] [FILES...]
 
 View source: the page `boxdump source` makes of a document must show its text exactly. Its
 lines, read back from the page (each line's `<div>`, less its number, unescaped), must be the
@@ -12,12 +12,16 @@ random documents of HTML-ish bytes (default 300).
 The inspector: for each element of the box test pages at 800x600, what `boxdump inspect`
 says (its border box, its used margins, borders and padding, and its display, float, font
 size, color and background) is compared with Chromium's getBoundingClientRect and
-getComputedStyle. Lengths match within half a pixel; colors exactly. The differences known and
-left (KNOWN) are printed but don't fail the run.
+getComputedStyle. `boxdump inspectall` says it of every element of a page at once; for one element
+of each page, `boxdump inspect`, which lays the page out for that element alone, must say the same.
+Lengths match within half a pixel; colors exactly. The differences known and
+left (KNOWN) are printed but don't fail the run. Pages
+run N at a time (default: one for each CPU), in one Chromium.
 
 It needs boxdump built (bazel build -c opt //boxdump) and Playwright's Chromium.
 """
-import argparse, base64, glob, html as htmllib, json, os, random, re, subprocess, sys, tempfile
+import argparse, base64, glob, json, os, random, re, subprocess, sys, tempfile, threading
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,11 +62,37 @@ class Lines(HTMLParser):
                 self.tags[-1] += d
 
 
+def boxdump(text, command, images=(), timeout=300):
+    """What `boxdump` prints, or None if it fails. Its input is 40 MB of fonts, so it is written at
+    once: `subprocess` feeds a pipe 4 KB at a time, which takes longer than the layout."""
+    if command == 'source':
+        # (Nothing is laid out, so it needs no fonts.)
+        h = text.encode()
+        data = b'source\nhtml %d\n' % len(h) + h
+    else:
+        data = T.boxdump_input(text, command, images)
+    p = subprocess.Popen([T.BOXDUMP], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+    late = threading.Timer(timeout, p.kill)
+    late.start()
+    try:
+        # (It prints nothing until it has read everything.)
+        at = 0
+        while at < len(data):
+            at += p.stdin.write(memoryview(data)[at:])
+        p.stdin.close()
+        out = p.stdout.read()
+    except BrokenPipeError:
+        out = None
+    finally:
+        rc = p.wait()
+        late.cancel()
+        p.stdout.close()
+    return out if rc == 0 else None
+
+
 def source_of(text):
-    r = subprocess.run([T.BOXDUMP], input=T.boxdump_input(text, 'source', ()), capture_output=True, timeout=60)
-    if r.returncode != 0:
-        return None
-    return r.stdout.decode('utf-8')
+    out = boxdump(text, 'source')
+    return None if out is None else out.decode('utf-8')
 
 
 def check_source(text):
@@ -228,14 +258,50 @@ KNOWN = {('select', 'background-color'), ('style', 'display')}
 KNOWN_AT = {('svg-text-path.html', 12, 'rect'), ('svg-text-path.html', 13, 'rect')}
 
 
-def chromium(cases):
+def ours_all(text, W, H, imgs):
+    """What the inspector says of each element of the page, in tree order, or None."""
+    said = boxdump(text, f'inspectall {W} {H}', imgs)
+    if said is None:
+        return None
+    out, at = [], 0
+    while at < len(said):
+        end = said.index(b'\n', at)
+        word, k, n = said[at:end].split()
+        assert word == b'element' and int(k) == len(out)
+        at = end + 1 + int(n)
+        out.append(said[end + 1:at].decode('utf-8', 'replace'))
+    return out
+
+
+def check_page(name, page, theirs):
+    """(The differences, each (element, tag, value, ours, Chromium's), and how many values were
+    compared) for a page, or a string saying why there is no comparing."""
+    text, W, H, imgs = page
+    ours = ours_all(text, W, H, imgs)
+    if ours is None:
+        return 'boxdump failed'
+    if len(ours) != len(theirs):
+        return f'{len(ours)} elements, not {len(theirs)}'
+    k = random.Random(name).randrange(len(ours))
+    one = boxdump(text, f'inspect {W} {H} {k}', imgs)
+    if one is None or one.decode('utf-8', 'replace') != ours[k]:
+        return f'`inspect` and `inspectall` differ on element {k}'
+    out, total = [], 0
+    for k, (o, t) in enumerate(zip(ours, theirs)):
+        bad, n = compare(ours_values(o), t)
+        total += n
+        out += [(k, t['tag'], *b) for b in bad]
+    return out, total
+
+
+def chromium(cases, jobs):
     with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
         json.dump([{'html': h, 'width': w, 'height': ht,
                     'images': {src: base64.b64encode(d).decode() for src, d in imgs}}
                    for h, w, ht, imgs in cases], f)
         name = f.name
     try:
-        r = subprocess.run(['node', os.path.join(ROOT, 'tests/devtools_chromium.js'), name],
+        r = subprocess.run(['node', os.path.join(ROOT, 'tests/devtools_chromium.js'), name, str(jobs)],
                            capture_output=True, timeout=1800, check=True)
     finally:
         os.unlink(name)
@@ -246,6 +312,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--random', type=int, default=300)
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
     ap.add_argument('files', nargs='*')
     a = ap.parse_args()
     files = a.files or sorted(glob.glob(os.path.join(ROOT, 'tests/boxes/*.html')))
@@ -255,8 +322,8 @@ def main():
     rng = random.Random(a.seed)
     docs += [(f'random {k}', random_doc(rng)) for k in range(a.random)]
     ok = 0
-    for name, text in docs:
-        why = check_source(text)
+    pool = ThreadPoolExecutor(a.jobs)
+    for (name, _), why in zip(docs, pool.map(lambda d: check_source(d[1]), docs)):
         if why:
             failed += 1
             print(f'FAIL  view source of {name}: {why}')
@@ -269,21 +336,22 @@ def main():
     for f in files:
         text = open(f, encoding='utf-8').read()
         pages.append((text, W, H, T.page_images(text, os.path.dirname(f))))
-    theirs_all = chromium(pages)
+    theirs_all = chromium(pages, a.jobs)
     agree = total = 0
-    for f, (text, _, _, imgs), theirs in zip(files, pages, theirs_all):
-        for k, t in enumerate(theirs):
-            r = subprocess.run([T.BOXDUMP], input=T.boxdump_input(text, f'inspect {W} {H} {k}', imgs),
-                               capture_output=True, timeout=60)
-            ours = ours_values(r.stdout.decode('utf-8', 'replace'))
-            bad, n = compare(ours, t)
-            total += n
-            agree += n - len(bad)
-            for name, x, y in bad:
-                known = (t['tag'], name) in KNOWN or (os.path.basename(f), k, name) in KNOWN_AT
-                if not known:
-                    failed += 1
-                print(f'{"known" if known else "differs"}  {os.path.basename(f)} #{k} {t["tag"]} {name}: ours {x}, Chromium {y}')
+    names = [os.path.basename(f) for f in files]
+    for name, found in zip(names, pool.map(check_page, names, pages, theirs_all)):
+        if isinstance(found, str):
+            failed += 1
+            print(f'FAIL  {name}: {found}')
+            continue
+        bad, n = found
+        total += n
+        agree += n - len(bad)
+        for k, tag, value, x, y in bad:
+            known = (tag, value) in KNOWN or (name, k, value) in KNOWN_AT
+            if not known:
+                failed += 1
+            print(f'{"known" if known else "differs"}  {name} #{k} {tag} {value}: ours {x}, Chromium {y}')
     print(f'inspector: {agree}/{total} values agree with Chromium')
     sys.exit(1 if failed else 0)
 
