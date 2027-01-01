@@ -111,13 +111,16 @@ python3 tests/run_idna_fuzz.py path/to/idna-3.22 --seed 1
 
 Timings: a 30 MB chunked body decodes in 0.07 s, and a 1 MB URL parses in 0.03 s.
 
-Five planted bugs were refused by the prover (`tests/planted_bugs.py`):
+Eight planted bugs were refused by the prover (`tests/planted_bugs.py`):
 
 - the URL parser's loop not burning fuel;
 - the Punycode decoder inserting a code point one place past the end;
 - a status line read one byte short;
 - a line search that doesn't advance;
-- a UTF-8 decoder reading one byte past its input.
+- a UTF-8 decoder reading one byte past its input;
+- a sum of two lengths that is only the greater of them;
+- an HTTP line that goes on to the end of the message;
+- a Punycode threshold that is 1 past every position.
 
 ## Limits
 

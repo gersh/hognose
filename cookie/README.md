@@ -69,7 +69,8 @@ cookie over http, sending a Strict cookie cross-site, letting a script set an Ht
 and reading the suffix list's rule table one rule past its end. The build refuses all five, and two more for `document.cookie`: `cookie_url` making an HTTP
 context, and `context` ignoring `http`; and two for requests: `value_for` not comparing the host,
 and `sending` recording another host. A crate that sets jsdom's context or builds a `Sending`
-directly is refused too.
+directly is refused too. Two more are in the reading: a cookie's `;` looked for and the end given,
+and the next label of a host taken for its end.
 One more attempt showed something about the code rather than the proofs: removing `store`'s
 early HttpOnly check is accepted. That check is only a shortcut, because `admissible` refuses the
 cookie anyway, so the planted bug is placed in `admissible`.

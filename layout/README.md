@@ -109,10 +109,11 @@ Three of the golden cases came from Wikipedia in B4. Its CSS made two bugs show:
 run overflowed the line, and a `figure` with `display: table` lost its image and had its caption
 laid out one letter per line.
 
-Two planted bugs were refused by the prover:
+Three planted bugs were refused by the prover:
 
 - an unchecked index in `place_broken`;
-- a `sanitize` loop that may not advance.
+- a `sanitize` loop that may not advance;
+- a sum of two columns that is only the first of them.
 
 ## Layout of the crate
 

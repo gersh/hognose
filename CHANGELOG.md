@@ -5,6 +5,13 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Contracts that promised only a bound say what the code does** (issue #2, found with
+  rattle-guard). `add`, `skip_ws` and `close_paren` in `css` promised a result no less than their
+  input, which a version that does nothing meets. They now promise the sum (or the most that fits),
+  all the whitespace and nothing else, and just after the matching parenthesis. So do the same kind
+  of functions in `css`, `web`, `cookie`, `layout` and `encdump`; where such a contract is still only
+  a progress bound, its comment says so. 19 more planted bugs check it. What the browser does is
+  unchanged.
 - **Checks on pull requests.** Each is compared with its base by `tests/check_contracts.py`: a new way
   round the proofs is refused, and a contract that is gone or different has to be named, with the
   reason. The workflow only reads, uses nobody else's actions and merges nothing.
