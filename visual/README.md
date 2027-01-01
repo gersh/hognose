@@ -87,6 +87,8 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 - A shorthand's values may touch where the syntax lets them (`calc(3px)4px`,
   `1px solid rgb(0,0,0)`).
 - `accent-color`: a color, or `auto` for the control's own.
+- A table's `frame` and `rules` attributes as borders of it, its cells, rows and groups
+  (`table_lines.rt`).
 - `appearance: none` (and `-webkit-appearance`), which leaves a checkbox or radio button a plain
   empty box; without it they have no borders or padding, as in Chromium. Without it a select has
   its arrow, too, and takes its font's line height instead of its own.

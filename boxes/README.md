@@ -759,6 +759,9 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
   rules aren't read, and a progress bar without a value is an empty one, not an animated one;
 - labels and values in the order they are read in, Arabic joined (`label.rt`,
   `select-right-to-left.html`);
+- a control drawn in the browser's own look until the page gives it a background or a border
+  (`Flow::dressed`), when it is drawn as its style says; disabled ones in Chromium's colors
+  (`control-look.html`);
 - checkboxes and radio buttons 13×13 with their margins; buttons from their label; a select from
   its widest option (in its `text-transform`, `letter-spacing` and `word-spacing`; by its `label`;
   set in by four spaces in an `<optgroup>`) plus the arrow, which `appearance: none` leaves out

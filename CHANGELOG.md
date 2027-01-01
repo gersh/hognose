@@ -5,6 +5,18 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **The inspector says what Chromium's does.** On every element of the 489 box test pages its
+  values are `getComputedStyle`'s and its boxes Chromium's, but for 7 values of 398,000, each
+  listed with its reason; about 2,900 differed. Margins, padding, borders and `display` are
+  the computed ones in the cases where the used ones are not.
+- **Form controls** are drawn in the browser's look until the page gives them a background or a
+  border, and disabled ones in Chromium's colors. List boxes stand on the bottom of the text, and
+  low color inputs, zoomed menus and sliders with an `aspect-ratio` have Chromium's places and sizes.
+- **A table's `frame` and `rules` attributes** draw its lines.
+- **Aligned lines with `box-decoration-break: clone`** are where Chromium puts them wherever the
+  line breaks, not only between elements.
+- **The inspector's test takes a minute**, not hours: a page is laid out once for all its
+  elements, and pages run side by side in one Chromium.
 - **Contracts that promised only a bound say what the code does** (issue #2, found with
   rattle-guard). `add`, `skip_ws` and `close_paren` in `css` promised a result no less than their
   input, which a version that does nothing meets. They now promise the sum (or the most that fits),
