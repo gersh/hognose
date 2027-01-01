@@ -10,7 +10,7 @@ The CSS a terminal browser needs, over the DOM from `../html`. It covers:
 **Proved:** the crate is `#![total]`. No function can panic, read or write out of bounds, overflow,
 or loop forever, on any input. That includes malformed CSS, any selector text, and any DOM the
 arena can hold. A few small functions are proved to do exactly what they say (`specs/Lib.antt` has
-the words): the sum of two lengths, the whitespace and digits that are skipped, and where the `)`
+the words): the sum of two lengths, the whitespace that is skipped, a number's digits that are copied, and where the `)`
 that matches a parenthesis is, in a selector and in a media query. As with the tree builder, this
 is not a proof of matching the spec; the tests below check that. The other functions that return a
 position promise only that it moves on, and their comments say so. There are no assumptions: nothing is `assume`d, admitted or trusted.
@@ -209,7 +209,7 @@ python3 tests/run_cascade_tests.py
   - 150,000 rules: 0.17 s;
   - nesting depth 3,000: 0.07 s.
 
-Twenty-two planted bugs were refused by the prover:
+Twenty-three planted bugs were refused by the prover:
 
 - an unchecked index in `selector::flag`;
 - a tokenizer loop that might not advance;
@@ -220,11 +220,11 @@ Twenty-two planted bugs were refused by the prover:
 - `calc()` dividing the most negative product by -1;
 - `calc()` reading an operator with no open parenthesis;
 - `@supports` reading the frame below the bottom of its stack at a `)` with no `(` open;
-- twelve in the functions that are proved exact: a sum that gives its first number back, or 0 where
+- thirteen in the functions that are proved exact: a sum that gives its first number back, or 0 where
   it doesn't fit; whitespace in a selector not skipped, or one token too many; a selector's function
   whose end is where it started, at its `)` and not after it, or at a nested one's; a media query's
   group that goes on to the end; whitespace that ends at a newline, or isn't skipped; digits that
-  end one early; a specificity count past 255 taken for none.
+  end one early, or are all written as 0; a specificity count past 255 taken for none.
 
 ## Layout
 
