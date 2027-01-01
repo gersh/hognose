@@ -276,8 +276,8 @@ def compare(base, head, cwd=None):
 def is_named(item, said):
     """Whether a line of `said` names the item, by its whole name or its last part, and says why."""
     for line in said:
-        m = re.match(r'`?([^\s`]+?)`?[\s:,-]+(\S.*)', line)
-        if m and m[1].rstrip(':') in (item, item.split('::')[-1], item.split('/')[-1]):
+        m = re.match(r'`?((?:::|[^\s`:,])+)`?[\s:,-]+(\S.*)', line)
+        if m and m[1] in (item, item.split('::')[-1], item.split('/')[-1]):
             return True
     return False
 
@@ -346,6 +346,7 @@ PLANTS = [  # (what, file, old, new, message, whether it has to be caught)
     ('a change is named with no reason', E, 'result ≤ 4', 'result ≤ 5', 'Contract-change: half', True),
     ('another function is named', E, 'result ≤ 4', 'result ≤ 5', 'Contract-change: max: why', True),
     ('a changed contract is named', E, 'result ≤ 4', 'result ≡ halved self.now', 'Contract-change: half: exact now', False),
+    ('a changed contract is named with its type', E, 'result ≤ 4', 'result ≤ 5', 'Contract-change: Even::half: why', False),
     ('an ensures is added', E, '    ensures { b ≤ result }\n', '    ensures { b ≤ result }\n    ensures { ⊤ }\n', '', False),
     ('a contract has another layout', E, 'ensures { a ≤ result }', 'ensures {\n        a ≤ // a word\n            result }', '', False),
     ('only a body changes', E, 'if a < b { b } else { a }', 'if b < a { a } else { b }', '', False),
