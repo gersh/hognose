@@ -3,8 +3,9 @@
 //! them, before anything around it changes them (CSSOM 1 §9, "resolved values").
 
 use boxes::Box;
-use html::Dom;
-use visual::{Len, LineHeight, VAlign, Visual, Visuals, zoom};
+use css::cascade::{Display, Style, slotted_out};
+use html::{Dom, Ns, Tag};
+use visual::{Float, Len, Position, LineHeight, VAlign, Visual, Visuals, zoom};
 
 /// The margins, borders and padding of a box: top, right, bottom, left.
 #[derive(Clone, Copy, Drop)]
@@ -35,6 +36,71 @@ fn all(v: [i64; 4], z: i64) -> [i64; 4] {
     [undone(v[0], z), undone(v[1], z), undone(v[2], z), undone(v[3], z)]
 }
 
+/// Element `n`'s own `display`, though a closed `<details>` it is in doesn't show it.
+fn own(dom: &Dom, styles: &[Style], n: usize) -> Display {
+    match styles.get(n) {
+        Some(s) => if slotted_out(dom, n) { s.slot_display } else { s.display },
+        None => Display::Inline,
+    }
+}
+
+/// The element whose layout `n` takes part in: its parent, or the nearest ancestor with a box if
+/// those between have `display: contents` (at most 64 of them).
+pub fn container(dom: &Dom, styles: &[Style], n: usize) -> Option<usize> {
+    let mut p = dom.parent(n)?;
+    for _ in 0..64 {
+        if own(dom, styles, p) != Display::Contents {
+            break;
+        }
+        p = dom.parent(p)?;
+    }
+    Some(p)
+}
+
+/// Whether element `n` is replaced and laid out as an atomic inline, which the UA sheet here says
+/// as `inline-block`; Chromium reports `inline`, unless the page says `inline-block` itself.
+pub fn atomic(dom: &Dom, n: usize) -> bool {
+    match dom.element(n) {
+        Some(e) => {
+            let t = e.name.as_slice();
+            t == b"video" || t == b"audio" || t == b"iframe" || t == b"object" || t == b"embed"
+        }
+        None => false,
+    }
+}
+
+/// The display type element `n`, styled `v`, computes to: a block's for a float, an absolutely
+/// positioned box and, if `item`, a flex or grid item or the root (CSS Display 3 §2.7), and for a
+/// button, which isn't a table or a list item. `declared` is whether the page says what it is.
+pub fn display(dom: &Dom, styles: &[Style], v: &Visual, n: usize, item: bool, declared: bool) -> Display {
+    let given = own(dom, styles, n);
+    let given = match dom.element(n) {
+        Some(e) => {
+            if atomic(dom, n) && given == Display::InlineBlock && !declared {
+                Display::Inline
+            } else if e.ns == Ns::Svg && e.name.as_slice() == b"foreignObject" && given == Display::Inline {
+                // (The UA sheet's, for SVG.)
+                Display::Block
+            } else {
+                given
+            }
+        }
+        None => given,
+    };
+    if dom.is_html(n, Tag::Button) && (given == Display::Table || given == Display::ListItem) {
+        return Display::Block;
+    }
+    let out = v.flow.position == Position::Absolute || v.flow.position == Position::Fixed;
+    if !item && !out && v.flow.float == Float::None {
+        return given;
+    }
+    match given {
+        Display::None | Display::Contents | Display::Block | Display::ListItem | Display::Table => given,
+        Display::InlineTable => Display::Table,
+        _ => Display::Block,
+    }
+}
+
 /// The margins, borders and padding of node `n`, whose box is `b`. A margin is the one given,
 /// whatever became of it (a width that leaves too much room, a collapsed cell, quirks mode), and
 /// if it is `auto` what it came to; a border is as wide as given, though its table collapses it
@@ -56,8 +122,17 @@ pub fn spacing(dom: &Dom, visuals: &Visuals, b: &Box, n: usize) -> Spacing {
         }
         k = k.saturating_add(1);
     }
+    // Padding in pixels is as given, though a table that collapses its borders has none.
+    let mut padding = b.given[1];
+    let mut k: usize = 0;
+    for l in [v.padding.top, v.padding.right, v.padding.bottom, v.padding.left] {
+        if let (Len::Px(x), true) = (l, k < 4) {
+            padding[k] = x;
+        }
+        k = k.saturating_add(1);
+    }
     let border = [v.border_top.width, v.border_right.width, v.border_bottom.width, v.border_left.width];
-    Spacing { margin: all(margin, z), border: all(border, z), padding: all(b.given[1], z) }
+    Spacing { margin: all(margin, z), border: all(border, z), padding: all(padding, z) }
 }
 
 /// A computed length, unzoomed. (A program stays as it is: it isn't shown.)

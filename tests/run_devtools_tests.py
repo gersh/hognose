@@ -241,17 +241,20 @@ def compare(ours, theirs):
     return bad, n
 
 
-# Differences known and left: a select's background is #efefef to getComputedStyle, but
-# Chromium paints its native look, white, as hognose paints the select's background. A `<style>`
-# inside an `<svg>` is `inline` to getComputedStyle (HTML's sheet is for HTML elements only) and
-# `none` in hognose, so the text browser doesn't show its CSS; neither browser draws it.
-KNOWN = {('select', 'background-color'), ('style', 'display')}
+# Differences known and left. A `<style>` inside an `<svg>` is `inline` to getComputedStyle (HTML's
+# sheet is for HTML elements only) and `none` in hognose, so the text browser doesn't show its CSS;
+# neither browser draws it.
+KNOWN = {('style', 'display')}
 # And one element's box, by page and element: the `<text>` set along an arc in
 # svg-text-path.html (and its `<textPath>`) is 0.7 px wider at the left than ours. Its first glyph
 # is turned 42 degrees there, and Chromium's box of a glyph on a path reaches further from its pen
 # than the glyph's own extent (getExtentOfChar) does; the boxes agree within 1 px (box tests) and
 # the pixels exactly.
-KNOWN_AT = {('svg-text-path.html', 12, 'rect'), ('svg-text-path.html', 13, 'rect')}
+# The padding of an absolutely positioned box in an inline element, 5%, is 5% of that element's
+# width, 4.19px, and both browsers lay it out so (its box agrees); getComputedStyle in Chromium
+# says 20px, 5% of the block around, which it isn't.
+KNOWN_AT = {('inline-containing-block.html', 168, 'padding'),
+            ('svg-text-path.html', 12, 'rect'), ('svg-text-path.html', 13, 'rect')}
 
 
 def ours_all(text, W, H, imgs):

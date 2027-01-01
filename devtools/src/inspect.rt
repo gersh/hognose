@@ -341,6 +341,18 @@ pub fn path(dom: &Dom, n: usize) -> Vec<u8> {
     out
 }
 
+/// Whether a rule of the page's, or element `n`'s `style`, sets its `display`.
+fn declares(dom: &Dom, root: usize, sheets: &[Vec<u8>], screen: Option<Screen>, n: usize) -> bool {
+    for r in matching(dom, root, sheets, screen, n).as_slice() {
+        for d in r.declarations.as_slice() {
+            if d.starts_with(b"display:") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A rectangle in 1/64 pixels.
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub struct Rect {
@@ -590,56 +602,28 @@ pub fn describe(dom: &Dom, root: usize, styles: &[Style], visuals: &Visuals, l: 
         let s = styles[n];
         let v = crate::computed::unzoomed(dom, visuals.at(n), n);
         let mut a: Vec<u8> = Vec::new();
-        // A float's, an absolutely positioned box's, a flex or grid item's or the root's display is
-        // blockified, as getComputedStyle reports it.
-        let in_flex = match dom.parent(n) {
-            // (The children of a `-webkit-box` keep theirs.)
+        // (The children of a `-webkit-box` are no flex items, as it is shown.)
+        let in_flex = match crate::computed::container(dom, styles, n) {
             Some(p) => {
                 let f = &visuals.at(p).flow;
                 (f.flex && !f.webkit_box) || f.grid
             }
             None => false,
         };
-        let out = v.flow.position == Position::Absolute || v.flow.position == Position::Fixed;
-        let blockified = v.flow.float != Float::None || out || in_flex || n == root;
-        // Replaced elements are atomic inlines here, which the UA sheet says as `inline-block`;
-        // Chromium reports their `inline`. (Not images: an `inline-block` one is the author's,
-        // or one showing its alternative text, which Chromium reports as `inline-block` too.)
-        let replaced = match dom.element(n) {
-            Some(e) => {
-                let t = e.name.as_slice();
-                t == b"video" || t == b"audio" || t == b"iframe" || t == b"object" || t == b"embed"
-            }
-            None => false,
-        };
-        let display = if replaced && s.display == Display::InlineBlock { Display::Inline } else { s.display };
-        // A float or an absolutely positioned box that is a table's part is a block too (CSS 2.1
-        // §9.7).
-        let part = match display {
-            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableRow
-            | Display::TableCell | Display::TableCaption | Display::TableColumn | Display::TableColumnGroup => true,
-            _ => false,
-        };
-        let shown = if (blockified && (display == Display::Inline || display == Display::InlineBlock))
-            || ((out || v.flow.float != Float::None) && part)
-        {
-            Display::Block
-        } else if blockified && display == Display::InlineTable {
-            // An inline table blockifies to a table (CSS Display 3 §2.7).
-            Display::Table
-        } else {
-            display
-        };
+        let declared = crate::computed::atomic(dom, n) && declares(dom, root, sheets, screen, n);
+        let shown = crate::computed::display(dom, styles, &v, n, in_flex || n == root, declared);
+        let flex = v.flow.flex || v.flow.instead == 1;
+        let grid = v.flow.grid || v.flow.instead == 2;
         let name: &[u8] = if v.flow.webkit_box && v.line_clamp == 0 && shown != Display::None {
             // `-webkit-box` as it computes (a clamped one computes to `flow-root`).
             if shown == Display::InlineBlock { b"-webkit-inline-box" } else { b"-webkit-box" }
-        } else if v.flow.flex && shown == Display::InlineBlock {
+        } else if flex && shown == Display::InlineBlock {
             b"inline-flex"
-        } else if v.flow.flex && shown != Display::None {
+        } else if flex && shown != Display::None {
             b"flex"
-        } else if v.flow.grid && shown == Display::InlineBlock {
+        } else if grid && shown == Display::InlineBlock {
             b"inline-grid"
-        } else if v.flow.grid && shown != Display::None {
+        } else if grid && shown != Display::None {
             b"grid"
         } else if v.flow.flow_root && shown == Display::Block {
             b"flow-root"
@@ -734,7 +718,7 @@ pub fn describe(dom: &Dom, root: usize, styles: &[Style], visuals: &Visuals, l: 
         f.extend_from_slice(b"; color: ");
         color(&mut f, v.color);
         f.extend_from_slice(b"; background: ");
-        color(&mut f, v.background);
+        color(&mut f, if v.background >> 24 == 0 { v.flow.undrawn } else { v.background });
         lines.push(f);
         let mut t: Vec<u8> = Vec::new();
         put(&mut t, b"text-align", if s.justify { b"justify" as &[u8] } else { align_name(s.align) });
