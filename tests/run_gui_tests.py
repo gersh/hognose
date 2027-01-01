@@ -103,6 +103,9 @@ document.getElementById('box').style.background = c; };</script>""",
     '/thin.html': STYLE + "<img src=/thin.png width=140 height=11 style='display:block'><p>after",
     '/ahead.html': STYLE + block('#ff0000') + "<img src=/later/a.png width=60 height=40 style='display:block'><p>after",
     '/six.html': STYLE + ''.join(f"<img src=/late/{k}.png width=40 height=30 style='display:block;margin-left:{20 + 50 * k}px'>" for k in range(6)),
+    # A page for both schemes, as example.com is written, and one that is dark for everyone.
+    '/schemes.html': "<!DOCTYPE html><html><head><style>html { color-scheme: light dark; background: light-dark(#eee, #222) }</style></head><body><p>Both</body></html>",
+    '/dark.html': "<!DOCTYPE html><meta name=color-scheme content=dark><p>Dark",
     '/downloads.html': STYLE + "<p><a href=/files/data.bin style='font-size:30px'>data</a><p><a href=/report style='font-size:30px'>report</a>",
     '/find.html': STYLE + block('#ff0000', 300) + "<p style='font-size:40px; margin:0'>a needle here</p>"
         + block('#ffffff', 1200) + "<p style='font-size:40px; margin:0'>Needle again</p>" + block('#ffffff', 600),
@@ -552,6 +555,14 @@ def case_form_post(base):
         expect(c, 100, BAR + 20, GREEN, 'the result')
     finally:
         g.close()
+
+def case_schemes(base):
+    for page, color in [('/schemes.html', 0xeeeeee), ('/dark.html', 0x121212)]:
+        g = Gui(base + page)
+        try:
+            expect(g.connect(), W // 2, H // 2, color, page)
+        finally:
+            g.close()
 
 def case_live_click(base):
     g = Gui(base + '/live.html', ['--engine', ENGINE])

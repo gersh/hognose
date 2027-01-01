@@ -87,6 +87,10 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
 - A shorthand's values may touch where the syntax lets them (`calc(3px)4px`,
   `1px solid rgb(0,0,0)`).
 - `accent-color`: a color, or `auto` for the control's own.
+- `color-scheme`, and the page's `<meta name=color-scheme>`: `Visual::dark` is whether an element is
+  drawn in a dark scheme.
+- Gradients (`gradient.rt`): linear, radial and conic, repeating too, with color hints and a space
+  to blend in (`in oklch longer hue`).
 - A table's `frame` and `rules` attributes as borders of it, its cells, rows and groups
   (`table_lines.rt`).
 - `appearance: none` (and `-webkit-appearance`), which leaves a checkbox or radio button a plain
@@ -157,9 +161,9 @@ compute_grids(dom, root, sheets, viewport_width, viewport_height) -> (Vec<Visual
   border-box } *, ::before, ::after { box-sizing: inherit }` works; percentages stay
   percentages, of the element's own containing block.
 - Values: lengths in `px`, `em`, `rem`, `ex`, `ch`, `%`, `vw`, `vh`, `vmin`, `vmax` (and their `d`, `s` and `l` forms, the same on a desktop), `pt`, `pc`,
-  `in`, `cm`, `mm`, `q`, and the container units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax` (viewport and container units rounded to 1/64 pixel only after they are multiplied, `vw-precision.html`); `min-content`, `max-content`, `fit-content` and `stretch` (also by its old name `-webkit-fill-available`; `stretch.rt`) for `width` and `height`, the last for their minimums and maximums too; `list-style-image`; font-size keywords; every CSS color syntax (named, hex, `rgb()`, `hsl()`,
-  `transparent`, `currentcolor`) and `color-mix()` (`mix.rt`: premultiplied, in sRGB whatever
-  space is named, so exact only when one color is transparent or both are the same); `inherit`, `initial`, `unset`; `!important`; quirks-mode
+  `in`, `cm`, `mm`, `q`, and the container units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin` and `cqmax` (viewport and container units rounded to 1/64 pixel only after they are multiplied, `vw-precision.html`); `min-content`, `max-content`, `fit-content` and `stretch` (also by its old name `-webkit-fill-available`; `stretch.rt`) for `width` and `height`, the last for their minimums and maximums too; `list-style-image`; font-size keywords; every CSS color (`css/src/color.rt`),
+  kept as it is written until the element's own color and scheme are known (`ink.rt`), so that an
+  inherited `currentcolor` is the child's; `inherit`, `initial`, `unset`; `!important`; quirks-mode
   unitless lengths.
 - Animations (`animate.rt`, with `@keyframes` read by `css/src/keyframes.rt`), as the page is
   a moment after it loads: every animation of the list, the later over the earlier. One that
@@ -201,9 +205,8 @@ knows what they are of. Colors are `0xAARRGGBB`.
 ## What is proved
 
 Totality: no panic, no overflow, no index out of bounds, and termination, whatever the
-stylesheets and attributes hold. Two planted bugs in `tests/planted_bugs.py` check it: a hex
-color digit left uncapped, so its channel's shift can overflow, and a color channel divided by a
-zero maximum. The build refuses both.
+stylesheets and attributes hold. Planted bugs in `tests/planted_bugs.py` check it: one reads the
+color after an SVG paint's `url()` from a number with none in it. The build refuses them.
 
 Not proved: that the values are CSS's.
 

@@ -61,7 +61,7 @@ yet, and `wasm-ld` puts the output's name in the file, so the name has to stay `
 
 | File | SHA-256 |
 |---|---|
-| `jsdom/engine/engine.wasm` | `b5f59365f43bc95853961b26b41aba668fab5be0c05c2d29dee42e92ccd616e0` |
+| `jsdom/engine/engine.wasm` | `06f3ae5af612e75db602bcbf30489b9a0a63e7a152d24730ef25fe7cfe5cd844` |
 | `jsrun/engine/qjs.wasm` | `07d64f0750c335a14d7df26a13a7b5bb0c9866d833f05d133455d913f085803a` |
 | QuickJS-ng's `build-wasi/libqjs.a` | `8c00266d99a808a82af62b0bf3399637043f4c19068a18d8a492f96bc8dd8b71` |
 | wasi-libc's `libc.a` | `305ad247f64c0b80fe56f658ccc5b756725de7fb6bf9709c33552fb588f7f168` |

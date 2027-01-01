@@ -443,6 +443,11 @@ or cap is a disc. A miter join is the corner past the outer edges, or a bevel pa
 `miterLimit`. `setLineDash` and `lineDashOffset` cut the path into dashes first, scaled with
 the transform, and each dash gets its caps.
 
+**Colors.** `fillStyle`, `strokeStyle`, `shadowColor` and a gradient's stops take every CSS color,
+read by the host as the page's own are (`css/src/color.rt`). `currentcolor` is black, and the system
+colors are those of a light page. A gradient with a color that isn't of the old kinds is blended in Oklab, as
+in Chromium.
+
 **Compositing.** `globalCompositeOperation` takes every Porter-Duff operator (`source-over`,
 `-in`, `-out`, `-atop`, the `destination-` four, `lighter`, `copy`, `xor`) and the separable
 blend modes (`multiply` to `exclusion`) and the non-separable ones (`hue`, `saturation`,

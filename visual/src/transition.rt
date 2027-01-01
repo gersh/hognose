@@ -19,6 +19,7 @@
 
 use css::calc::PX;
 use css::cascade::Display;
+use css::color::{Color, Ctx};
 use css::math::{over, plus, times};
 use css::parse::{Decl, lower};
 use css::syntax::Tok;
@@ -654,14 +655,15 @@ fn whole(v: Value) -> Value {
 }
 
 /// The value a change of property `p` to it starts from or ends at: `currentcolor` as `color`.
-fn colored(v: Value, p: usize, color: &Value) -> Value {
+fn colored(v: Value, p: usize, color: &Value, x: &Ctx) -> Value {
+    let current = match color.spec {
+        Spec::Color(c) => Color::of(c),
+        Spec::Tone(c) => c,
+        _ => Color::of(css::scheme::canvas_text(x.dark)),
+    };
     if p == DECOR + decor::SHADOW || p == DECOR + decor::TEXT_SHADOW {
-        let current = match color.spec {
-            Spec::Color(x) => x,
-            _ => initial().color,
-        };
         let said = match &v.raw {
-            Some(Raw::Tokens(t)) => crate::blend::shadows_in(t.as_slice(), current),
+            Some(Raw::Tokens(t)) => crate::blend::shadows_in(t.as_slice(), &Ctx { current, ..*x }),
             _ => None,
         };
         return match said {
@@ -670,16 +672,13 @@ fn colored(v: Value, p: usize, color: &Value) -> Value {
         };
     }
     if p == COLOR && v.spec == Spec::Initial {
-        return of(Spec::Color(initial().color));
+        return of(values::toned(current));
     }
-    let current = v.spec == Spec::CurrentColor || (v.spec == Spec::Initial && p >= BORDER_COLOR && p < BORDER_COLOR + 4);
-    if !current {
+    let own = v.spec == Spec::CurrentColor || (v.spec == Spec::Initial && p >= BORDER_COLOR && p < BORDER_COLOR + 4);
+    if !own {
         return v;
     }
-    match color.spec {
-        Spec::Color(_) => color.clone(),
-        _ => of(Spec::Color(initial().color)),
-    }
+    of(values::toned(current))
 }
 
 impl<'a> Motion<'a> {
@@ -783,7 +782,12 @@ impl<'a> Motion<'a> {
                 continue;
             }
             match s {
-                Spec::Unset => {}
+                // (The initial color is of the scheme that the element has now, and where nothing
+                // says one it is the root's.)
+                Spec::Initial if p == COLOR => own.push((p, of(values::toned(v.ink)))),
+                Spec::Unset => if p == COLOR && up.is_none() {
+                    own.push((p, of(values::toned(v.ink))));
+                },
                 Spec::Initial => if passed_on(p) {
                     own.push((p, of(Spec::Initial)));
                 },
@@ -794,6 +798,15 @@ impl<'a> Motion<'a> {
                 },
                 _ if p == FONT_SIZE => {
                     own.push((p, of(Spec::Length(v.fine.max(0).min(MAX_FONT * 1024).saturating_mul(15625) / 1024, Unit::Px))));
+                }
+                // A color of the element's: what it computes to.
+                Spec::System(_) | Spec::Later(_) | Spec::CurrentColor if p == COLOR => own.push((p, of(values::toned(v.ink)))),
+                Spec::System(_) | Spec::Later(_) => {
+                    let x = Ctx { current: v.ink, dark: v.dark, units: math::units(b) };
+                    match values::color_of(s, c.table.as_slice(), &x) {
+                        Some(k) => own.push((p, of(values::toned(k)))),
+                        None => unknown.push(p),
+                    }
                 }
                 _ => match computed(p, s, b, c.table.as_slice()) {
                     Some(x) => own.push((p, x)),
@@ -827,6 +840,7 @@ impl<'a> Motion<'a> {
             return (false, false);
         }
         let how = says(&self.said, e, vars, c.rtl.get(e).copied().unwrap_or(false));
+        let x = Ctx { current: v.ink, dark: v.dark, units: math::units(b) };
         let color_before = find(past.of.as_slice(), o, COLOR, Some(now));
         let color_after = find(self.out.of.as_slice(), e, COLOR, None);
         let mut runs: Vec<Run> = Vec::new();
@@ -839,7 +853,7 @@ impl<'a> Motion<'a> {
             }
             let going = old.runs.iter().find(|r| r.p == p);
             let said = find(self.out.of.as_slice(), e, p, None);
-            let after = colored(said.clone(), p, &color_after);
+            let after = colored(said.clone(), p, &color_after, &x);
             if let Some(r) = going {
                 if same(p, &r.to, &after) {
                     runs.push(r.clone());
@@ -850,7 +864,7 @@ impl<'a> Motion<'a> {
             let was = if p >= BORDER_WIDTH && p < BORDER_WIDTH + 4 { whole(was) } else { was };
             // (`currentcolor` stays `currentcolor` whatever `color` does.)
             let still = was == said;
-            let before = colored(was, p, &color_before);
+            let before = colored(was, p, &color_before, &x);
             if still || same(p, &before, &after) || !how.takes_time() || !(how.discrete || mixes(p, &before, &after)) {
                 continue;
             }

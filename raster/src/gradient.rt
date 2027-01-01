@@ -21,7 +21,9 @@ const LIMIT: i64 = 1 << 30;
 /// A pixel's offset from the center, at most 2^31 either way (it is at most 2^30 + 2^20).
 const SPAN: i64 = 1 << 31;
 /// At most this many stops are used.
-pub const MAX_STOPS: usize = 16;
+pub const MAX_STOPS: usize = 4096;
+/// A longer list is searched for a place by halves, `FEW` stops at the end one by one.
+const FEW: usize = 8;
 
 /// `argb` premultiplied: each channel times alpha over 255.
 fn premultiplied(argb: u32) -> u32 {
@@ -45,14 +47,50 @@ fn mix(p: u32, q: u32, f: i64) -> u32 {
     (channel(p, q, 24, f) << 24) | (channel(p, q, 16, f) << 16) | (channel(p, q, 8, f) << 8) | channel(p, q, 0, f)
 }
 
-/// The premultiplied color at `t` along the line. A stop before an earlier one is moved to it;
-/// past the last stop, its color goes on, and before the first, the first's.
+/// The stops with none before an earlier one: it is moved to it.
+pub fn ordered(stops: &[Stop]) -> Vec<Stop> {
+    let mut out: Vec<Stop> = Vec::new();
+    let mut at: i64 = -FAR;
+    for s in stops {
+        at = at.max(s.at);
+        out.push(Stop { argb: s.argb, at });
+    }
+    out
+}
+
+/// The stops of a long list (`ordered`) from the last one at or before `t`, if it isn't the first:
+/// those that `t` is between are the next two.
+fn near(stops: &[Stop], t: i64) -> &[Stop] {
+    if stops.len() <= FEW {
+        return stops;
+    }
+    let mut from: usize = 0;
+    let mut step: usize = MAX_STOPS / 2;
+    for _ in 0..12 {
+        if let Some(s) = stops.get(from.saturating_add(step)) {
+            if s.at < t {
+                from = from.saturating_add(step);
+            }
+        }
+        step = step / 2;
+    }
+    stops.get(from..).unwrap_or(stops)
+}
+
+/// The premultiplied color at `t` along the line of stops, which must be `ordered` if there are
+/// more than `FEW` (else what it finds is wrong, and nothing worse). Past the last stop, its color
+/// goes on, and before the first, the first's.
 pub fn pick(stops: &[Stop], t: i64) -> u32 {
     let n = stops.len().min(MAX_STOPS);
     if n == 0 {
         return 0;
     }
     let t = t.max(-FAR).min(FAR);
+    let stops = near(stops, t);
+    let n = stops.len().min(MAX_STOPS);
+    if n == 0 {
+        return 0;
+    }
     let mut at = stops[0].at.max(-FAR).min(FAR);
     let mut color = premultiplied(stops[0].argb);
     if t <= at {
@@ -102,6 +140,7 @@ impl Canvas {
 
     /// `gradient`, its stops repeated along the line if `repeat` (`repeating-linear-gradient`).
     pub fn gradient_repeat(&mut self, area: Shape, dx: i64, dy: i64, stops: &[Stop], repeat: bool) {
+        let line = ordered(stops);
         let s = normal(area);
         let sx = s.x.max(-LIMIT).min(LIMIT);
         let sy = s.y.max(-LIMIT).min(LIMIT);
@@ -125,7 +164,7 @@ impl Canvas {
                 let cov = coverage(&s, None, px, py);
                 if cov > 0 {
                     let t = product(px + 32 - cx, dx) / 65536 + product(py + 32 - cy, dy) / 65536 + length / 2;
-                    let c = pick(stops, wrap(stops, t, repeat));
+                    let c = pick(line.as_slice(), wrap(stops, t, repeat));
                     self.over(x, y, c, cov);
                 }
                 x += 1;
@@ -139,6 +178,7 @@ impl Canvas {
     /// along that from the center (CSS Images §3.2). Radii below 1/64 pixel are taken as that.
     /// With `repeat`, the stops repeat outward (`repeating-radial-gradient`).
     pub fn radial(&mut self, area: Shape, cx: i64, cy: i64, rx: i64, ry: i64, stops: &[Stop], repeat: bool) {
+        let line = ordered(stops);
         let s = normal(area);
         let sx = s.x.max(-LIMIT).min(LIMIT);
         let sy = s.y.max(-LIMIT).min(LIMIT);
@@ -165,7 +205,7 @@ impl Canvas {
                 if cov > 0 {
                     let ex = (px + 32 - cx).max(-NEAR).min(NEAR);
                     let t = root(ex.saturating_mul(ex).saturating_add(ey.saturating_mul(ey)));
-                    let c = pick(stops, wrap(stops, t, repeat));
+                    let c = pick(line.as_slice(), wrap(stops, t, repeat));
                     self.over(x, y, c, cov);
                 }
                 x += 1;

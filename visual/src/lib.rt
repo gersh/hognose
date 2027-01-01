@@ -23,18 +23,18 @@ mod listed;
 pub mod transition;
 mod cascade;
 pub mod contain;
-pub mod colors;
 mod declared;
 pub mod decor;
 mod ease;
 pub mod flow;
 pub mod fragment;
+pub mod gradient;
+pub mod ink;
 pub mod grid;
 pub mod grid_template;
 pub mod legacy_box;
 pub mod logical;
 pub mod math;
-pub mod mix;
 pub mod motion;
 pub mod origin;
 pub mod picture_src;
@@ -103,9 +103,10 @@ pub use flow::{Clear, Float, Flow, Justify, Place, Position};
 pub use grid::{Area, Areas, Grid, Grids, Line, Size, Track, Tracks};
 pub use values::{BorderStyle, Family, VAlign};
 use cascade::{Cascade, Win, apply_rules, mirror, presentation, settings};
+use css::color::{Color, Ctx};
 use declared::auto_flow;
 pub use declared::{FIT_CONTENT, MAX_CONTENT, MIN_CONTENT, STRETCH, expand};
-use values::{Basis, MAX_FONT, MAX_LENGTH, MICRO, Spec, len_of, length_in, calc_px, to_px, Unit, border_style, border_width, color, components, family, hex_color, ident, length, number, valign};
+use values::{Basis, MAX_FONT, MAX_LENGTH, MICRO, Spec, len_of, length_in, calc_px, to_px, Unit, border_style, border_width, color, components, family, ident, length, number, valign};
 
 /// A computed length: in 1/64 pixels, or a percentage (in millionths of a percent) of what
 /// layout resolves it against plus an offset in 1/64 pixels (from a `calc()`, else 0).
@@ -159,7 +160,19 @@ pub struct Visual {
     pub fragment: fragment::Fragment,
     /// The font features its text is set with (`typeset`).
     pub typeset: typeset::Typeset,
+    /// `color` as it is painted, and in its own space: what `currentcolor` is in the others.
     pub color: u32,
+    pub ink: Color,
+    /// `color-scheme`'s words (`css::scheme`), 0 for `normal`; and whether the element's used
+    /// scheme is dark.
+    pub scheme: u8,
+    pub dark: bool,
+    /// How a child that inherits the background color and the borders' finds them anew, when they
+    /// are of `currentcolor` (`values::of_child`).
+    pub late: [u32; 5],
+    /// The same five, where they aren't legacy colors: their numbers (from 1) in
+    /// `Grids::tones`. They are painted as the other fields say; a style's text is of these.
+    pub exact: [u32; 5],
     pub background: u32,
     /// In 1/64 pixels.
     pub font_size: i64,
@@ -321,15 +334,27 @@ pub const CURRENT_PAINT: i64 = -3;
 /// `Visual::paint`'s `fill-rule` and `clip-rule`.
 pub const RULE_NONZERO: i64 = 0;
 pub const RULE_EVENODD: i64 = 1;
-/// `Visual::paint` for a `url()`: this less the URL's number in `Grids::urls`.
+/// `Visual::paint` for a `url()`: this less the URL's number in `Grids::urls`, and less
+/// `FALLBACK` times one more than the color after it, if there is one.
 pub const URL_PAINT: i64 = -16;
+const FALLBACK: i64 = 1 << 24;
 
 /// The number in `Grids::urls` of the `url()` a `Visual::paint` entry holds, if it holds one.
 pub fn paint_url(v: i64) -> Option<usize> {
-    if v > URL_PAINT || v < URL_PAINT - (backdrop::MAX_URLS as i64) {
+    if v > URL_PAINT || v < -(1 << 60) {
         return None;
     }
-    Some((URL_PAINT - v).max(0) as usize)
+    Some(((URL_PAINT - v) % FALLBACK) as usize)
+}
+
+/// The color after the `url()` a `Visual::paint` entry holds: what is painted if it names nothing
+/// (SVG 2 §13.2).
+pub fn paint_fallback(v: i64) -> Option<u32> {
+    if v > URL_PAINT || v < -(1 << 60) {
+        return None;
+    }
+    let k = (URL_PAINT - v) / FALLBACK;
+    if k > 0 && k <= 0x1_0000_0000 { Some((k - 1) as u32) } else { None }
 }
 
 /// The properties, by index.
@@ -461,7 +486,9 @@ const TABLE_LAYOUT: usize = 196;
 const POINTER_EVENTS: usize = 197;
 /// `list-style-image`, inherited.
 const LIST_IMAGE: usize = 198;
-pub const PROPS: usize = 199;
+/// `color-scheme`, inherited.
+pub(crate) const COLOR_SCHEME: usize = 199;
+pub const PROPS: usize = 200;
 /// SVG's geometry properties (`motion::geometry`) come after them: so few elements have one that
 /// they are kept in a list of their own.
 pub(crate) const SHAPED: usize = PROPS;
@@ -551,6 +578,11 @@ pub fn initial() -> Visual {
         fragment: fragment::initial(),
         typeset: typeset::initial(),
         color: 0xff000000,
+        ink: css::color::BLACK,
+        scheme: 0,
+        dark: false,
+        late: [0; 5],
+        exact: [0; 5],
         background: 0,
         font_size: MEDIUM,
         fine: MEDIUM * 1024,
@@ -623,7 +655,7 @@ pub fn initial() -> Visual {
 }
 
 fn inherited(p: usize) -> bool {
-    p == COLOR || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == SPACING_DOWN || p == CAPTION_SIDE || p == BORDER_COLLAPSE
+    p == COLOR || p == COLOR_SCHEME || p == FONT_SIZE || p == FONT_FAMILY || p == LINE_HEIGHT || p == SPACING || p == SPACING_DOWN || p == CAPTION_SIDE || p == BORDER_COLLAPSE
         || p == LETTER_SPACING || p == WORD_SPACING || p == SMALL_CAPS || p == DECOR + decor::TEXT_SHADOW
         || p == OVERFLOW_WRAP || p == WORD_BREAK || p == TEXT_LINE + textline::OFFSET || p == TEXT_INDENT
         || p == TEXT_INDENT_KEYS || p == SKIP_INK || p == SCROLLBAR_COLOR || p == ACCENT || p == POINTER_EVENTS || p == LIST_IMAGE
@@ -871,28 +903,47 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         rlh: 0,
         parent_lh: 0,
     };
+    let cs = spec(COLOR_SCHEME);
+    v.scheme = match (source(cs, COLOR_SCHEME), cs) {
+        (From::Own, Spec::Key(k)) => k,
+        (From::Parent, _) => parent.scheme,
+        _ => 0,
+    };
+    v.dark = css::scheme::is_dark(if v.scheme == 0 { c.page } else { v.scheme }, c.prefers);
     // Color, which `currentcolor` means everywhere else.
     let cs = spec(COLOR);
-    v.color = match source(cs, COLOR) {
-        From::Parent => parent.color,
-        From::Init => init.color,
-        From::Own => match cs {
-            Spec::Color(x) => x,
-            _ => parent.color,
-        },
-    };
-    let col = |s: Spec, dflt: u32| -> u32 {
-        match s {
-            Spec::Color(x) => x,
-            Spec::CurrentColor => v.color,
-            _ => dflt,
+    v.ink = match source(cs, COLOR) {
+        // (The root's is the initial value, which is the text color of its own scheme.)
+        From::Parent if !c.top => parent.ink,
+        From::Parent | From::Init => Color::of(css::scheme::canvas_text(v.dark)),
+        // `currentcolor` in `color` itself is the parent's.
+        From::Own => {
+            let x = Ctx { current: parent.ink, dark: v.dark, units: ink::units_of(cs, &b, &v) };
+            values::color_of(cs, c.table.as_slice(), &x).unwrap_or(parent.ink)
         }
     };
+    v.color = v.ink.argb();
+    let x = Ctx { current: v.ink, dark: v.dark, units: math::units(&Basis { lh: line_height(&v), ..b }) };
+    let table = c.table.as_slice();
     let bg = spec(BACKGROUND);
     v.background = match source(bg, BACKGROUND) {
-        From::Parent => parent.background,
+        From::Parent if parent.late[0] == 0 => {
+            v.exact[0] = parent.exact[0];
+            parent.background
+        }
         From::Init => 0,
-        From::Own => col(bg, 0),
+        how => {
+            // An inherited `currentcolor` is the child's own.
+            let s = if how == From::Parent { values::from_child(parent.late[0]).unwrap_or(bg) } else { bg };
+            v.late[0] = values::of_child(s, table);
+            match values::color_of(s, table, &x) {
+                Some(c) => {
+                    v.exact[0] = ink::exact(c, &mut out.tones);
+                    c.argb()
+                }
+                None => 0,
+            }
+        }
     };
     let lh = spec(LINE_HEIGHT);
     v.line_height = match source(lh, LINE_HEIGHT) {
@@ -937,7 +988,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         bottom: length(PADDING + 2, parent.padding.bottom, zero),
         left: length(PADDING + 3, parent.padding.left, zero),
     };
-    let side = |k: usize| -> Border {
+    let mut side = |k: usize| -> (Border, u32, u32) {
         let k = k.min(3);
         let theirs = match k {
             0 => parent.border_top,
@@ -957,20 +1008,25 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
             _ => 3 * 64,
         };
         let visible = style != BorderStyle::None && style != BorderStyle::Hidden;
+        let width = if visible { snap(zoom::times(w, v.zoom)) } else { 0 };
+        let up = parent.late[k + 1];
         let c = match spec(BORDER_COLOR + k) {
-            Spec::Inherit if !theirs.current => Spec::Color(theirs.color),
-            c => if source(c, BORDER_COLOR + k) == From::Own { c } else { Spec::Initial },
+            Spec::Inherit if up == 0 => return (Border { width, style, color: theirs.color, current: false }, 0, parent.exact[k + 1]),
+            Spec::Inherit => values::from_child(up).unwrap_or(Spec::CurrentColor),
+            c => if source(c, BORDER_COLOR + k) == From::Own { c } else { Spec::CurrentColor },
         };
-        let current = match c {
-            Spec::Color(_) => false,
-            _ => true,
-        };
-        Border { width: if visible { snap(zoom::times(w, v.zoom)) } else { 0 }, style, color: col(c, v.color), current }
+        let ink = values::color_of(c, table, &x).unwrap_or(x.current);
+        (Border { width, style, color: ink.argb(), current: c == Spec::CurrentColor }, values::of_child(c, table), ink::exact(ink, &mut out.tones))
     };
-    v.border_top = side(0);
-    v.border_right = side(1);
-    v.border_bottom = side(2);
-    v.border_left = side(3);
+    let sides = [side(0), side(1), side(2), side(3)];
+    v.border_top = sides[0].0;
+    v.border_right = sides[1].0;
+    v.border_bottom = sides[2].0;
+    v.border_left = sides[3].0;
+    for k in 0..4usize {
+        v.late[k + 1] = sides[k].1;
+        v.exact[k + 1] = sides[k].2;
+    }
     v.width = length(WIDTH, parent.width, Len::Auto);
     v.stretch = 0;
     for (p, bit) in [(WIDTH, stretch::WIDTH), (HEIGHT, stretch::HEIGHT), (MIN_WIDTH, stretch::MIN_WIDTH), (MIN_HEIGHT, stretch::MIN_HEIGHT), (MAX_WIDTH, stretch::MAX_WIDTH), (MAX_HEIGHT, stretch::MAX_HEIGHT)] {
@@ -1098,10 +1154,12 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         let s = spec(p);
         match source(s, p) {
             From::Own => match s {
-                Spec::Color(c) => c as i64,
-                Spec::CurrentColor => if p == STOP_COLOR { v.color as i64 } else { CURRENT_PAINT },
+                Spec::CurrentColor if p != STOP_COLOR => CURRENT_PAINT,
                 Spec::Key(_) => NO_PAINT,
-                _ => NOT_SET,
+                s => match values::color_of(s, table, &x) {
+                    Some(c) => c.argb() as i64,
+                    None => NOT_SET,
+                },
             },
             _ => NOT_SET,
         }
@@ -1129,7 +1187,12 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         if let (From::Own, Spec::Grid(_)) = (source(s, p), s) {
             if let Some(n) = backdrop::url_number(s, c.table.as_slice(), &mut out.urls) {
                 if let Some(e) = paint.get_mut(slot) {
-                    *e = URL_PAINT - (n as i64);
+                    let after = if slot < 2 { backdrop::after_url(backdrop::tokens(s, table).unwrap_or(&[])) } else { &[] };
+                    let color = match css::color::parse(after, &x) {
+                        Some(k) => (k.argb() as i64 + 1) * FALLBACK,
+                        None => 0,
+                    };
+                    *e = URL_PAINT - (n as i64) - color;
                 }
             }
         }
@@ -1334,7 +1397,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     for k in 0..decor::COUNT {
         ds.push(spec(DECOR + k));
     }
-    v.decor = decor::resolve(ds.as_slice(), &b, c.table.as_slice(), v.color, &mut out.gradients);
+    v.decor = decor::resolve(ds.as_slice(), &b, c.table.as_slice(), &x, &mut out.gradients);
     let d = |k: usize| if k < ds.len() { ds[k] } else { Spec::Initial };
     v.decor.back = backdrop::resolve_in(d(decor::IMAGE), d(decor::REPEAT), d(decor::POSITION), d(decor::SIZE), d(decor::CLIP), d(decor::ORIGIN), c.table.as_slice(), &b, &mut out.urls);
     if v.decor.gradients != 0 {
@@ -1351,7 +1414,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     for k in 0..fragment::COUNT {
         fs.push(spec(FRAGMENT + k));
     }
-    v.fragment = fragment::resolve(fs.as_slice(), &parent.fragment, &b, v.color);
+    v.fragment = fragment::resolve(fs.as_slice(), &parent.fragment, &b, table, &x);
     let mut ts: Vec<Spec> = Vec::new();
     for k in 0..typeset::COUNT {
         ts.push(spec(TYPESET + k));
@@ -1361,7 +1424,7 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     for k in 0..textline::COUNT {
         ls.push(spec(TEXT_LINE + k));
     }
-    v.decor.line = textline::resolve(ls.as_slice(), &b, c.table.as_slice(), v.color, parent.decor.line.offset);
+    v.decor.line = textline::resolve(ls.as_slice(), &b, c.table.as_slice(), &x, parent.decor.line.offset);
     let (column_flow, dense) = auto_flow(source(spec(GRID_FLOW), GRID_FLOW), spec(GRID_FLOW), (parent.grid.column_flow, parent.grid.dense));
     v.grid.column_flow = column_flow;
     v.grid.dense = dense;
@@ -1384,9 +1447,12 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
         s => source(s, SCROLLBAR_COLOR) == From::Parent && parent.colored,
     };
     v.accent = match spec(ACCENT) {
-        Spec::Color(x) => x,
-        Spec::CurrentColor => v.color,
-        s => if source(s, ACCENT) == From::Parent { parent.accent } else { 0 },
+        s if source(s, ACCENT) == From::Parent => parent.accent,
+        // One that is see-through is over the canvas.
+        s => match values::color_of(s, table, &x) {
+            Some(c) => ink::over(c.argb(), css::scheme::canvas(v.dark)),
+            None => 0,
+        },
     };
     v.bars = bars_of(c, e, &v, &b);
     v.contain = match spec(CONTAIN) {
@@ -1408,6 +1474,16 @@ fn resolve(c: &Cascade, e: usize, parent: &Visual, root_size: i64, vw: i64, vh: 
     if let From::Parent = source(d(decor::TEXT_SHADOW), DECOR + decor::TEXT_SHADOW) {
         v.decor.text_shadows = parent.decor.text_shadows;
         v.decor.text_count = parent.decor.text_count;
+        v.decor.text_from = parent.decor.text_from;
+        // Those of `currentcolor` are of this element's.
+        if let Some(grid::Raw::Tokens(t)) = table.get((v.decor.text_from as usize).wrapping_sub(1)) {
+            let (own, n) = decor::shadows(t.as_slice(), &b, &x);
+            if n == v.decor.text_count {
+                for (s, o) in v.decor.text_shadows.iter_mut().zip(own.iter()) {
+                    s.argb = o.argb;
+                }
+            }
+        }
     }
     // Only a grid container's tracks and areas are kept.
     if v.flow.grid {
@@ -1438,7 +1514,7 @@ pub fn compute(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64) -> 
 
 /// `compute`'s values, and the track lists and areas of the grid containers among them.
 pub fn compute_grids(dom: &Dom, root: usize, sheets: &[Vec<u8>], vw: i64, vh: i64, styles: &[css::cascade::Style]) -> (Visuals, Grids) {
-    compute_sized(dom, root, &Sheets::new(sheets, Some(Screen { width: vw, height: vh })), vw, vh, &[], styles)
+    compute_sized(dom, root, &Sheets::new(sheets, Some(Screen::new(vw, vh))), vw, vh, &[], styles)
 }
 
 /// Whether any element is a container (`container-type`), whose size the `cq` units in it are
@@ -1485,7 +1561,8 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
     let mut fresh = None;
     let t = sheets.tree_of(dom, root, &mut fresh);
     let quirks = dom.quirks == Quirks::Quirks;
-    let mut c = Cascade { wins: wins::Wins::new(n), table: Vec::new(), declared: sheets.families.clone(), pending: Vec::new(), mixed: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), log: Vec::new(), rtl: directions(styles), shaped: Vec::new(), tally: css::stop::Tally::new(&sheets.stop) };
+    let screen = Screen { dark: matches!(sheets.screen, Some(s) if s.dark), ..Screen::new(vw, vh) };
+    let mut c = Cascade { wins: wins::Wins::new(n), table: Vec::new(), declared: sheets.families.clone(), pending: Vec::new(), mixed: Vec::new(), math: Vec::new(), customs: Vec::new(), matched: Vec::new(), log: Vec::new(), rtl: directions(styles), shaped: Vec::new(), page: css::scheme::of_document(dom), top: true, above: css::color::nominal(), prefers: screen.dark, tally: css::stop::Tally::new(&sheets.stop) };
     let reverts = sheets.reverts || layers::attribute_reverts(dom);
     let mut grids = grid::no_grids();
     // Which elements are tables (`display: table` or `inline-table`, whatever their tag).
@@ -1501,14 +1578,13 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
         }
         map_of.push(0);
     }
-    let screen = Screen { width: vw, height: vh };
     apply_rules(dom, t, stylesheet_on(ua::UA, Some(screen)).as_slice(), true, false, false, &[], &mut c);
     if quirks {
         apply_rules(dom, t, stylesheet_on(quirks::SHEET, Some(screen)).as_slice(), true, false, false, &[], &mut c);
         quirks::tables(dom, t, &mut c);
     }
     for &e in t.order.as_slice() {
-        for &(p, s) in hints::hints(dom, e, screen).as_slice() {
+        for &(p, s) in hints::hints(dom, e, screen, &mut c.table).as_slice() {
             c.offer(e, p, Win { rank: layers::hint(), spec: s });
         }
         presentation(dom, e, quirks, &mut c);
@@ -1622,6 +1698,13 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                     registered::compute(registered.as_slice(), vars, &above, &b, &mut c.math);
                 }
             }
+            if c.mixed.len() > 0 {
+                let listed = match c.own(e, COLOR_SCHEME) {
+                    Spec::Key(k) => k,
+                    _ => parent.scheme,
+                };
+                c.above = Ctx { current: parent.ink, dark: css::scheme::is_dark(if listed == 0 { c.page } else { listed }, c.prefers), ..c.above };
+            }
             if c.pending.len() > 0 || c.mixed.len() > 0 || c.log.len() > 0 {
                 if let Some(vars) = maps.get(mine) {
                     // `font-size` by the parent's font size; then the rest, by the element's
@@ -1720,12 +1803,16 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
                 root_size = v.font_size;
                 root_lh = line_height(&v);
                 first = false;
+                c.top = false;
             }
             v
         } else {
             let mut v = initial();
             v.zoom = parent.zoom;
             v.color = parent.color;
+            v.ink = parent.ink;
+            v.scheme = parent.scheme;
+            v.dark = parent.dark;
             v.font_size = parent.font_size;
             v.fine = parent.fine;
             v.keyword = parent.keyword;
@@ -1746,6 +1833,7 @@ pub fn compute_timed(dom: &Dom, root: usize, sheets: &Sheets, vw: i64, vh: i64, 
             v.list_image = parent.list_image;
             v.decor.text_shadows = parent.decor.text_shadows;
             v.decor.text_count = parent.decor.text_count;
+            v.decor.text_from = parent.decor.text_from;
             v
         };
         // The size the `cq` units inside it are of: its own if it is a container laid out

@@ -1,0 +1,268 @@
+//! Two colors made one (CSS Color 5 §2, CSS Color 4 §12): `color-mix()` and what gradients and
+//! transitions take from it, the channels that are `none`, the ways round the hue circle, and
+//! `contrast-color()`.
+
+use crate::color::{Arg, Color, Ctx, argument, by_commas, pieces, read, space_named};
+use crate::color_space::{HSL, HWB, LAB, LCH, OKLAB, OKLCH, SRGB, SRGB_LINEAR, XYZ_D50, XYZ_D65, converted, n, plain, turned};
+use crate::parse::lower;
+use crate::syntax::Tok;
+
+/// Which way round a hue goes (Color 4 §12.4).
+pub const SHORTER: u8 = 0;
+pub const LONGER: u8 = 1;
+pub const INCREASING: u8 = 2;
+pub const DECREASING: u8 = 3;
+
+/// A space to mix in and the way round its hue.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Way {
+    pub space: u8,
+    pub hue: u8,
+}
+
+/// The way that is taken unless something else is said.
+pub const OKLAB_SHORTER: Way = Way { space: OKLAB, hue: SHORTER };
+
+/// The kind of channel `k` of `space` (§12.2): channels of one kind stand for one another. 0 is
+/// like no other.
+pub fn kind(space: u8, k: usize) -> u8 {
+    let three: [u8; 3] = match space {
+        LAB | OKLAB => [4, 5, 6],
+        LCH | OKLCH => [4, 7, 8],
+        HSL => [8, 7, 4],
+        HWB => [8, 0, 0],
+        _ => [1, 2, 3],
+    };
+    if k < 3 { three[k] } else { 0 }
+}
+
+/// Two channels of `space` that together stand for two of another space (§12.2's analogous sets):
+/// how colorful it is and of what hue, and, for `light`, how colorful and how light. 0 if it has
+/// no such two.
+fn pair(space: u8, light: bool) -> u8 {
+    match space {
+        LAB | OKLAB => if light { 0 } else { 6 },
+        LCH | OKLCH => if light { 3 } else { 6 },
+        HSL => if light { 6 } else { 3 },
+        HWB => if light { 6 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// The channels of `to` that are `none` when those in `missing` are in `from`.
+pub fn carried(missing: u8, from: u8, to: u8) -> u8 {
+    if missing & 7 == 7 {
+        return 7;
+    }
+    let mut out: u8 = 0;
+    for light in [false, true] {
+        let had = pair(from, light);
+        if had != 0 && missing & had == had {
+            out |= pair(to, light);
+        }
+    }
+    for (i, had) in [(0usize, 1u8), (1, 2), (2, 4)] {
+        for (j, bit) in [(0usize, 1u8), (1, 2), (2, 4)] {
+            if missing & had != 0 && kind(from, i) != 0 && kind(from, i) == kind(to, j) {
+                out |= bit;
+            }
+        }
+    }
+    out
+}
+
+/// Which channel of `space` is a hue, or 3.
+pub fn hue_of(space: u8) -> usize {
+    match space {
+        LCH | OKLCH => 2,
+        HSL | HWB => 0,
+        _ => 3,
+    }
+}
+
+/// Two hues moved by whole turns so that the way from one to the other is the one `hue` says. They
+/// are between 0 and 360 but for those `converted` leaves below 0.
+pub fn arranged(a: f64, b: f64, hue: u8) -> (f64, f64) {
+    let more = |x: f64| plain(n(x) + n(360.0));
+    let t = plain(n(b) - n(a));
+    match hue {
+        LONGER => if t > 0.0 && t < 180.0 { (more(a), b) } else if t > -180.0 && t <= 0.0 { (a, more(b)) } else { (a, b) },
+        INCREASING => if b < a { (a, more(b)) } else { (a, b) },
+        DECREASING => if a < b { (more(a), b) } else { (a, b) },
+        _ => if t > 180.0 { (more(a), b) } else if t < -180.0 { (a, more(b)) } else { (a, b) },
+    }
+}
+
+/// `a` and `b` in `space`, what one of them misses taken from the other: the channels and alphas,
+/// `None` where both miss one, with their hues arranged.
+pub fn matched(a: &Color, b: &Color, way: Way) -> ([Option<f64>; 4], [Option<f64>; 4]) {
+    let (a, b) = (a.to(way.space), b.to(way.space));
+    let mut x: [Option<f64>; 4] = [None; 4];
+    let mut y: [Option<f64>; 4] = [None; 4];
+    for k in 0..4usize {
+        x[k] = a.known(k).or(b.known(k));
+        y[k] = b.known(k).or(a.known(k));
+    }
+    let h = hue_of(way.space);
+    if h < 3 {
+        if let (Some(p), Some(q)) = (x[h], y[h]) {
+            let (p, q) = arranged(p, q, way.hue);
+            x[h] = Some(p);
+            y[h] = Some(q);
+        }
+    }
+    (x, y)
+}
+
+/// The color a share `t` of the way from `x` to `y` (`matched`'s), premultiplied but for the hue
+/// (§12.3).
+pub fn blended(x: &[Option<f64>; 4], y: &[Option<f64>; 4], space: u8, t: f64) -> Color {
+    let (p, q) = (n(1.0) - n(t), n(t));
+    let alpha = match (x[3], y[3]) {
+        (Some(a), Some(b)) => Some(plain(n(a) * p + n(b) * q)),
+        _ => None,
+    };
+    let (a, b) = (n(x[3].unwrap_or(1.0)), n(y[3].unwrap_or(1.0)));
+    let whole = alpha.unwrap_or(1.0);
+    let h = hue_of(space);
+    let mut c: [Option<f64>; 3] = [None; 3];
+    for k in 0..3usize {
+        if let (Some(u), Some(v)) = (x[k], y[k]) {
+            c[k] = Some(if k == h {
+                turned(plain(n(u) * p + n(v) * q))
+            } else if whole > 0.0 {
+                plain((n(u) * a * p + n(v) * b * q) / n(whole))
+            } else {
+                0.0
+            });
+        }
+    }
+    Color::new(space, c, alpha, false)
+}
+
+/// The color a share `t` of the way from `a` to `b`.
+pub fn between(a: &Color, b: &Color, way: Way, t: f64) -> Color {
+    let (x, y) = matched(a, b, way);
+    blended(&x, &y, way.space, t)
+}
+
+/// The space that `w` names as one to interpolate in.
+fn named(w: &[u8]) -> Option<u8> {
+    match lower(w).as_slice() {
+        b"lab" => Some(LAB),
+        b"oklab" => Some(OKLAB),
+        b"lch" => Some(LCH),
+        b"oklch" => Some(OKLCH),
+        b"hsl" => Some(HSL),
+        b"hwb" => Some(HWB),
+        _ => space_named(w),
+    }
+}
+
+/// The `in <space> [<way> hue]` at the start of `p`, and how many pieces it takes.
+pub fn way(p: &[&[Tok]]) -> Option<(Way, usize)> {
+    let word = |k: usize| -> Vec<u8> {
+        match p.get(k) {
+            Some([Tok::Ident(w)]) => lower(w.as_slice()),
+            _ => Vec::new(),
+        }
+    };
+    if word(0).as_slice() != b"in" {
+        return None;
+    }
+    let space = named(word(1).as_slice())?;
+    let hue = match word(2).as_slice() {
+        b"shorter" => SHORTER,
+        b"longer" => LONGER,
+        b"increasing" => INCREASING,
+        b"decreasing" => DECREASING,
+        _ => return Some((Way { space, hue: SHORTER }, 2)),
+    };
+    if hue_of(space) == 3 || word(3).as_slice() != b"hue" {
+        return None;
+    }
+    Some((Way { space, hue }, 4))
+}
+
+/// A color and its percentage, in either order.
+fn part(v: &[Tok], x: &Ctx, fuel: usize) -> Option<(Color, Option<f64>)> {
+    if fuel == 0 {
+        return None;
+    }
+    let p = pieces(v);
+    let (color, share) = match p.as_slice() {
+        [c] => (*c, None),
+        [a, b] => {
+            if let Some(s) = percent(a, x) { (*b, Some(s)) } else { (*a, Some(percent(b, x)?)) }
+        }
+        _ => return None,
+    };
+    if let Some(s) = share {
+        if s < 0.0 || s > 100.0 {
+            return None;
+        }
+    }
+    Some((read(color, x, fuel - 1)?, share))
+}
+
+/// A percentage; one from a math function is cut to its range, any other refused outside it.
+fn percent(t: &[Tok], x: &Ctx) -> Option<f64> {
+    match argument(t, &[], x)? {
+        Arg::Percent(v) => Some(if t.len() > 1 { v.max(0.0).min(100.0) } else { v }),
+        _ => None,
+    }
+}
+
+/// `color-mix()`, by what is between its parentheses.
+pub fn mix(v: &[Tok], x: &Ctx, fuel: usize) -> Option<Color> {
+    if fuel == 0 {
+        return None;
+    }
+    let args = by_commas(v);
+    let (to, first, second) = match args.as_slice() {
+        [a, b] => (OKLAB_SHORTER, *a, *b),
+        [i, a, b] => {
+            let p = pieces(i);
+            let (w, used) = way(p.as_slice())?;
+            if used != p.len() {
+                return None;
+            }
+            (w, *a, *b)
+        }
+        _ => return None,
+    };
+    let (a, p) = part(first, x, fuel - 1)?;
+    let (b, q) = part(second, x, fuel - 1)?;
+    let rest = |s: f64| plain(n(100.0) - n(s));
+    let (p, q) = match (p, q) {
+        (Some(p), Some(q)) => (p, q),
+        (Some(p), None) => (p, rest(p)),
+        (None, Some(q)) => (rest(q), q),
+        (None, None) => (50.0, 50.0),
+    };
+    let sum = plain(n(p) + n(q));
+    let share = if sum > 0.0 { plain(n(q) / n(sum)) } else { 0.5 };
+    let out = between(&a, &b, to, share).lit();
+    // Less than 100% in all leaves the rest transparent.
+    let out = if sum < 100.0 {
+        out.with_alpha(out.known(3).map(|a| plain(n(a) * n(sum) / n(100.0))))
+    } else {
+        out
+    };
+    Some(out)
+}
+
+/// The relative luminance of `c` as it is painted, its alpha left out (WCAG 2).
+pub fn luminance(c: &Color) -> f64 {
+    let c = Color::of(c.argb());
+    let l = converted(c.space, c.channels(), SRGB_LINEAR);
+    plain(n(l[0]) * n(0.2126) + n(l[1]) * n(0.7152) + n(l[2]) * n(0.0722))
+}
+
+/// Black or white, whichever has the more contrast with a color of luminance `y` (Color 5 §7).
+pub fn contrast(y: f64) -> u32
+    ensures { (result ≡ 4278190080) ⊎ (result ≡ 4294967295) }
+{
+    let (light, dark) = (n(1.05) / (n(y) + n(0.05)), (n(y) + n(0.05)) / n(0.05));
+    if plain(light) > plain(dark) { 0xffffffff } else { 0xff000000 }
+}

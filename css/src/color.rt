@@ -1,0 +1,757 @@
+//! Colors (CSS Color 4 and 5): what a `<color>` value is, and the parser of every form of it.
+//! `color_space` has the spaces and the conversions, `color_mix` the functions of two colors,
+//! `color_text` the text of a computed color and `scheme` the system colors.
+//!
+//! A color is read and computed in one pass: `read` gives the color a value comes to on an
+//! element (`Ctx`), and `None` for one that isn't valid, which no element changes. `@supports`,
+//! `@property`, the cascade and scripts all ask it, so they agree. Where Chromium and the
+//! specification differ it does as Chromium does: css/README.md lists these places.
+
+use core::num::casts::FloatCast;
+use crate::color_mix;
+use crate::color_names;
+use crate::color_space::{self, F, HSL, HWB, LAB, LCH, OKLAB, OKLCH, SRGB, XYZ_D50, XYZ_D65, Three, converted, n, plain, turned};
+use crate::math::{self, ANGLE, Bound, LENGTH, NUMBER};
+use crate::parse::lower;
+use crate::scheme;
+use crate::syntax::Tok;
+
+/// A color: its space (`color_space`), its channels and alpha in single precision as Chromium
+/// has them (an alpha from 0 to 1, channels in the units the space's function takes, and those
+/// of `rgb()` from 0 to 1), which of the four are `none` (bits 0 to 3), and whether it is a
+/// legacy color, which is written `rgb()` and mixed in sRGB unless something else is said.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Color {
+    pub space: u8,
+    pub missing: u8,
+    pub legacy: bool,
+    bits: [u32; 4],
+}
+
+/// The bit of `Color::missing` for the alpha.
+pub const ALPHA: u8 = 8;
+
+/// What a color can depend on: the element's color (the parent's, for `color` itself), whether
+/// its used color scheme is dark, and the pixels of its relative units in `css::math`'s order.
+#[derive(Clone, Copy, Drop)]
+pub struct Ctx {
+    pub current: Color,
+    pub dark: bool,
+    pub units: [f64; 20],
+}
+
+/// Black.
+pub const BLACK: Color = Color { space: SRGB, missing: 0, legacy: true, bits: [0, 0, 0, 0x3f800000] };
+
+/// A context to check values in, where nothing about the element matters: whether a color is
+/// valid is the same in every one.
+pub fn nominal() -> Ctx {
+    Ctx { current: BLACK, dark: false, units: [16.0; 20] }
+}
+
+/// How deeply functions may stand in one another: each takes up to three calls.
+const DEPTH: usize = 96;
+
+/// The most that single precision holds.
+const MOST: f64 = 3.4028234663852886e38;
+
+fn to_bits(x: f64) -> u32 {
+    // What is finite stays so.
+    let x = if x.is_nan() { 0.0 } else if x.is_finite() { finite(x) } else { x };
+    let s: f32 = FloatCast::cast(x);
+    // No negative zero.
+    if s == 0.0 { 0 } else { s.to_bits() }
+}
+
+impl Color {
+    /// The color with channels `c` and alpha `a` of `space`, `None` for a `none`.
+    pub fn new(space: u8, c: [Option<f64>; 3], a: Option<f64>, legacy: bool) -> Color {
+        let mut missing: u8 = 0;
+        for (x, bit) in [(c[0], 1u8), (c[1], 2), (c[2], 4), (a, ALPHA)] {
+            if x.is_none() {
+                missing |= bit;
+            }
+        }
+        let of = |x: Option<f64>| to_bits(x.unwrap_or(0.0));
+        let a = a.map(|x| if x > 0.0 { x.min(1.0) } else { 0.0 });
+        Color { space, missing, legacy, bits: [of(c[0]), of(c[1]), of(c[2]), of(a)] }
+    }
+
+    /// The legacy color `argb` (0xAARRGGBB).
+    pub fn of(argb: u32) -> Color {
+        let at = |shift: u32| Some(plain(n(f64::rounded_from(((argb >> shift.min(24)) & 0xff) as i64)) / n(255.0)));
+        Color::new(SRGB, [at(16), at(8), at(0)], at(24), true)
+    }
+
+    fn at(&self, k: usize) -> f64 {
+        let s = f32::from_bits(if k < 4 { self.bits[k] } else { 0 });
+        FloatCast::cast(s)
+    }
+
+    /// The channels, a missing one 0.
+    pub fn channels(&self) -> Three {
+        [self.at(0), self.at(1), self.at(2)]
+    }
+
+    /// The alpha, a missing one 0.
+    pub fn alpha(&self) -> f64 {
+        self.at(3)
+    }
+
+    /// Channel `k`, or alpha for 3, unless it is missing.
+    pub fn known(&self, k: usize) -> Option<f64> {
+        let bit: u8 = match k { 0 => 1, 1 => 2, 2 => 4, _ => ALPHA };
+        if self.missing & bit != 0 { None } else { Some(self.at(k)) }
+    }
+
+    /// The same color with alpha `a`.
+    pub fn with_alpha(&self, a: Option<f64>) -> Color {
+        Color::new(self.space, [self.known(0), self.known(1), self.known(2)], a, self.legacy)
+    }
+
+    /// The color with its lightness times its alpha between 0 and all, in the spaces that have one.
+    pub fn lit(&self) -> Color {
+        let most = match self.space {
+            LAB | LCH => 100.0,
+            OKLAB | OKLCH => 1.0,
+            _ => return *self,
+        };
+        let a = self.known(3).unwrap_or(1.0);
+        let most = if a > 0.0 { plain(n(most) / n(a)) } else { most };
+        let l = self.known(0).map(|v| v.max(0.0).min(most));
+        Color::new(self.space, [l, self.known(1), self.known(2)], self.known(3), self.legacy)
+    }
+
+    /// The color with 0 for what is `none`.
+    pub fn filled(&self) -> Color {
+        Color { missing: 0, ..*self }
+    }
+
+    /// The color no longer taken for a legacy one.
+    pub fn modern(&self) -> Color {
+        Color { legacy: false, ..*self }
+    }
+
+    /// The color in `space`, each `none` carried to the channel like it (§12.2), and a hue that
+    /// says nothing `none` (§4.4).
+    pub fn to(&self, space: u8) -> Color {
+        if self.space == space {
+            return *self;
+        }
+        let c = converted(self.space, self.channels(), space);
+        let mut missing = color_mix::carried(self.missing, self.space, space);
+        let mut c = c;
+        if (space == LCH || space == OKLCH) && c[1] <= 0.02 {
+            missing |= 4;
+        }
+        if space == HSL || space == HWB {
+            let s = converted(self.space, self.channels(), SRGB);
+            let most = s[0].max(s[1]).max(s[2]);
+            let least = s[0].min(s[1]).min(s[2]);
+            if color_space::single(most) == color_space::single(least) {
+                missing |= 1;
+                if space == HSL {
+                    c[1] = 0.0;
+                }
+            }
+        }
+        let of = |k: usize, bit: u8, x: f64| if missing & bit != 0 { None } else { Some(x) };
+        Color::new(space, [of(0, 1, c[0]), of(1, 2, c[1]), of(2, 4, c[2])], self.known(3), false)
+    }
+
+    /// The color as it is painted, 0xAARRGGBB: each sRGB channel cut to the gamut, as Chromium
+    /// does it (not the gamut mapping of §13).
+    pub fn argb(&self) -> u32 {
+        let c = converted(self.space, self.channels(), SRGB);
+        // (In single precision, where 0.9 is 229.5 of 255 and so 230.)
+        let of = |x: f64| byte(color_space::single(plain(n(color_space::single(x)) * n(255.0))));
+        pack(of(self.alpha()), of(c[0]), of(c[1]), of(c[2]))
+    }
+
+    /// Whether `of(argb())` is this color: one that an integer says all of.
+    pub fn whole(&self) -> bool {
+        self.legacy && self.missing == 0 && *self == Color::of(self.argb())
+    }
+}
+
+/// The byte nearest to `x`, halves up.
+pub fn byte(x: f64) -> u32
+    ensures { result ≤ 255 }
+{
+    let v: i64 = FloatCast::cast(plain((n(x) + n(0.5)).floor()));
+    v.max(0).min(255) as u32
+}
+
+/// A color of four bytes.
+pub fn pack(a: u32, r: u32, g: u32, b: u32) -> u32
+    requires { (a ≤ 255) × (r ≤ 255) × (g ≤ 255) × (b ≤ 255) }
+    ensures { result ≡ a * 16777216 + r * 65536 + g * 256 + b }
+{
+    a * 16777216 + r * 65536 + g * 256 + b
+}
+
+/// Whether what the color `t` comes to depends on the element.
+pub fn depends(t: &[Tok]) -> bool {
+    for x in t {
+        match x {
+            Tok::Ident(w) => {
+                let w = lower(w.as_slice());
+                if w.as_slice() == b"currentcolor" || scheme::system(w.as_slice()).is_some() {
+                    return true;
+                }
+            }
+            Tok::Function(f) => {
+                if lower(f.as_slice()).as_slice() == b"light-dark" {
+                    return true;
+                }
+            }
+            Tok::Dimension(_, u) => {
+                if math::unit(lower(u.as_slice()).as_slice()).is_some() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `currentcolor` is in the color `t`.
+pub fn of_current(t: &[Tok]) -> bool {
+    t.iter().any(|x| matches!(x, Tok::Ident(w) if w.eq_ignore_ascii_case(b"currentcolor")))
+}
+
+/// `v` without the white space around it.
+pub fn trim(v: &[Tok]) -> &[Tok] {
+    let mut from: usize = v.len();
+    let mut to: usize = 0;
+    for (i, t) in v.iter().enumerate() {
+        if !matches!(t, Tok::Whitespace) {
+            from = from.min(i);
+            to = i.saturating_add(1);
+        }
+    }
+    v.get(from..to).unwrap_or(&[])
+}
+
+/// The pieces of `v`: each a token, or a function with all up to its parenthesis, without the
+/// white space between them.
+pub fn pieces(v: &[Tok]) -> Vec<&[Tok]> {
+    let mut out: Vec<&[Tok]> = Vec::new();
+    let mut depth: usize = 0;
+    let mut from: usize = 0;
+    for (i, t) in v.iter().enumerate() {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => {
+                if depth == 0 {
+                    from = i;
+                }
+                depth = depth.saturating_add(1);
+                continue;
+            }
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            Tok::Whitespace => continue,
+            _ => {
+                if depth == 0 {
+                    from = i;
+                }
+            }
+        }
+        if depth == 0 {
+            if let Some(p) = v.get(from..i.saturating_add(1)) {
+                out.push(p);
+            }
+            from = i.saturating_add(1);
+        }
+    }
+    // The end of the sheet closes what is open.
+    if depth > 0 {
+        if let Some(p) = v.get(from..) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// `v` cut at its outermost commas.
+pub fn by_commas(v: &[Tok]) -> Vec<&[Tok]> {
+    let mut out: Vec<&[Tok]> = Vec::new();
+    let mut depth: usize = 0;
+    let mut from: usize = 0;
+    for (i, t) in v.iter().enumerate() {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            Tok::Comma if depth == 0 => {
+                out.push(v.get(from..i).unwrap_or(&[]));
+                from = i.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    out.push(v.get(from..).unwrap_or(&[]));
+    out
+}
+
+/// The name of the function that `t` is, lowercase, and what is between its parentheses.
+pub fn call(t: &[Tok]) -> Option<(Vec<u8>, &[Tok])> {
+    let Some(Tok::Function(f)) = t.first() else {
+        return None;
+    };
+    // One function and no more.
+    if pieces(t).len() != 1 {
+        return None;
+    }
+    let mut depth: usize = 0;
+    for x in t {
+        match x {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let end = if depth == 0 { t.len().saturating_sub(1) } else { t.len() };
+    Some((lower(f.as_slice()), t.get(1..end)?))
+}
+
+/// The color that `t`, white space around it left out, is on an element.
+pub fn parse(t: &[Tok], x: &Ctx) -> Option<Color> {
+    let p = pieces(t);
+    if p.len() != 1 {
+        return None;
+    }
+    read(p[0], x, DEPTH)
+}
+
+/// Whether `t` is a color.
+pub fn valid(t: &[Tok]) -> bool {
+    parse(t, &nominal()).is_some()
+}
+
+/// `parse` for one piece, with `fuel` calls left.
+pub fn read(t: &[Tok], x: &Ctx, fuel: usize) -> Option<Color> {
+    if fuel == 0 {
+        return None;
+    }
+    let fuel = fuel - 1;
+    match t {
+        [Tok::Hash(h, _)] => return hex(h.as_slice()).map(|c| Color::of(c)),
+        [Tok::Ident(w)] => {
+            let w = lower(w.as_slice());
+            let w = w.as_slice();
+            if w == b"currentcolor" {
+                return Some(x.current);
+            }
+            if w == b"transparent" {
+                return Some(Color::of(0));
+            }
+            if let Some(c) = color_names::named(w) {
+                return Some(Color::of(c));
+            }
+            return scheme::system(w).map(|k| Color::of(scheme::system_color(k, x.dark)));
+        }
+        _ => {}
+    }
+    let (name, inside) = call(t)?;
+    match name.as_slice() {
+        b"rgb" | b"rgba" => channels(SRGB, inside, x, fuel),
+        b"hsl" | b"hsla" => channels(HSL, inside, x, fuel),
+        b"hwb" => channels(HWB, inside, x, fuel),
+        b"lab" => channels(LAB, inside, x, fuel),
+        b"lch" => channels(LCH, inside, x, fuel),
+        b"oklab" => channels(OKLAB, inside, x, fuel),
+        b"oklch" => channels(OKLCH, inside, x, fuel),
+        b"color" => spaced(inside, x, fuel),
+        b"color-mix" => color_mix::mix(inside, x, fuel),
+        b"alpha" => alpha(inside, x, fuel),
+        b"light-dark" => {
+            let two = by_commas(inside);
+            let [a, b] = two.as_slice() else {
+                return None;
+            };
+            let (a, b) = (single(a)?, single(b)?);
+            let (a, b) = (read(a, x, fuel)?, read(b, x, fuel)?);
+            Some(scheme::pick(a, b, x.dark))
+        }
+        b"contrast-color" => {
+            let c = read(single(inside)?, x, fuel)?;
+            Some(Color::of(color_mix::contrast(color_mix::luminance(&c))))
+        }
+        _ => None,
+    }
+}
+
+/// The one piece `v` is.
+pub fn single(v: &[Tok]) -> Option<&[Tok]> {
+    match pieces(v).as_slice() {
+        [p] => Some(p),
+        _ => None,
+    }
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= b'0' && c <= b'9' {
+        Some((c - b'0') as u32)
+    } else if c >= b'a' && c <= b'f' {
+        Some((c - b'a') as u32 + 10)
+    } else if c >= b'A' && c <= b'F' {
+        Some((c - b'A') as u32 + 10)
+    } else {
+        None
+    }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, as `0xAARRGGBB`.
+pub fn hex(h: &[u8]) -> Option<u32> {
+    let mut d: Vec<u32> = Vec::new();
+    for &c in h {
+        d.push(hex_digit(c)?);
+    }
+    let g = |i: usize| if i < d.len() { d[i].min(15) } else { 0 };
+    match d.len() {
+        3 => Some(0xff000000 | (g(0) * 17) << 16 | (g(1) * 17) << 8 | g(2) * 17),
+        4 => Some((g(3) * 17) << 24 | (g(0) * 17) << 16 | (g(1) * 17) << 8 | g(2) * 17),
+        6 => Some(0xff000000 | (g(0) * 16 + g(1)) << 16 | (g(2) * 16 + g(3)) << 8 | (g(4) * 16 + g(5))),
+        8 => Some((g(6) * 16 + g(7)) << 24 | (g(0) * 16 + g(1)) << 16 | (g(2) * 16 + g(3)) << 8 | (g(4) * 16 + g(5))),
+        _ => None,
+    }
+}
+
+/// A piece between a color function's parentheses.
+#[derive(Clone, Copy, Drop)]
+pub enum Arg {
+    Number(f64),
+    Percent(f64),
+    /// In degrees.
+    Angle(f64),
+    None,
+    Comma,
+    Slash,
+}
+
+/// The number nearest to `x` that single precision holds and isn't infinite.
+fn finite(x: f64) -> f64 {
+    x.max(-MOST).min(MOST)
+}
+
+/// What a math function in a color comes to. A length isn't taken, nor a percentage and a number
+/// together.
+fn measured(t: &[Tok], names: &[Bound], x: &Ctx) -> Option<Arg> {
+    let (m, used) = math::parse_with(t, names)?;
+    if used < t.len() {
+        return None;
+    }
+    let m = if m.relative { m.settled(&x.units) } else { m };
+    // In a relative color an infinite channel is the most a channel can be.
+    let clean = |v: f64| if v.is_nan() { 0.0 } else if names.len() > 0 { finite(v) } else { v };
+    if m.kind == LENGTH {
+        if !m.percent {
+            return None;
+        }
+        let (none, _) = m.run(Some(0.0))?;
+        let (all, _) = m.run(Some(100.0))?;
+        return if none != 0.0 { None } else { Some(Arg::Percent(clean(all))) };
+    }
+    let (v, _) = m.run(None)?;
+    if m.kind == NUMBER {
+        Some(Arg::Number(clean(v)))
+    } else if m.kind == ANGLE {
+        Some(Arg::Angle(clean(v)))
+    } else {
+        None
+    }
+}
+
+/// One piece as an argument: with `names` bound, in a relative color.
+pub fn argument(t: &[Tok], names: &[Bound], x: &Ctx) -> Option<Arg> {
+    match t {
+        [Tok::Comma] => Some(Arg::Comma),
+        [Tok::Delim(b'/')] => Some(Arg::Slash),
+        [Tok::Number(v)] => Some(Arg::Number(finite(math::value(v.as_slice())?))),
+        [Tok::Percentage(v)] => Some(Arg::Percent(finite(math::value(v.as_slice())?))),
+        [Tok::Dimension(v, u)] => Some(Arg::Angle(finite(math::degrees_of(v.as_slice(), u.as_slice())?))),
+        [Tok::Ident(w)] => {
+            let w = lower(w.as_slice());
+            if w.as_slice() == b"none" {
+                return Some(Arg::None);
+            }
+            for b in names {
+                if b.word == w.as_slice() {
+                    return Some(if b.missing { Arg::None } else { Arg::Number(b.value) });
+                }
+            }
+            None
+        }
+        [Tok::Function(_), ..] => measured(t, names, x),
+        _ => None,
+    }
+}
+
+/// Three channels and perhaps an alpha, and whether there are commas between them (§5.1: then
+/// commas everywhere, and no slash).
+#[derive(Clone, Copy, Drop)]
+struct Listed {
+    c: [Arg; 3],
+    alpha: Option<Arg>,
+    commas: bool,
+}
+
+fn listed(a: &[Arg]) -> Option<Listed> {
+    let is_value = |a: &Arg| !matches!(a, Arg::Comma | Arg::Slash);
+    let (c, alpha, commas) = match a {
+        [p, q, r] => ([*p, *q, *r], None, false),
+        [p, q, r, Arg::Slash, s] => ([*p, *q, *r], Some(*s), false),
+        [p, Arg::Comma, q, Arg::Comma, r] => ([*p, *q, *r], None, true),
+        [p, Arg::Comma, q, Arg::Comma, r, Arg::Comma, s] => ([*p, *q, *r], Some(*s), true),
+        _ => return None,
+    };
+    let fine = c.iter().all(is_value) && match &alpha {
+        Some(s) => is_value(s),
+        None => true,
+    };
+    if fine { Some(Listed { c, alpha, commas }) } else { None }
+}
+
+/// A channel: a number, a percentage of `whole`, or for a hue an angle.
+fn amount(a: Arg, whole: f64, hue: bool) -> Option<Option<f64>> {
+    match a {
+        Arg::Number(v) => Some(Some(v)),
+        Arg::Percent(v) if !hue => Some(Some(plain(n(v) * n(whole) / n(100.0)))),
+        Arg::Angle(v) if hue => Some(Some(v)),
+        Arg::None => Some(None),
+        _ => None,
+    }
+}
+
+/// An alpha: a number or a percentage.
+fn opacity(a: Arg) -> Option<Option<f64>> {
+    amount(a, 1.0, false)
+}
+
+/// What 100% is of channel `k` in `space`, and whether it is a hue.
+fn scale(space: u8, k: usize) -> (f64, bool) {
+    match space {
+        SRGB => (255.0, false),
+        HSL | HWB => (100.0, k == 0),
+        LAB => (if k == 0 { 100.0 } else { 125.0 }, false),
+        OKLAB => (if k == 0 { 1.0 } else { 0.4 }, false),
+        LCH => (if k == 0 { 100.0 } else { 150.0 }, k == 2),
+        OKLCH => (if k == 0 { 1.0 } else { 0.4 }, k == 2),
+        _ => (1.0, false),
+    }
+}
+
+/// The words a relative color has for the channels of its origin (Color 5 §4.1).
+fn words(space: u8) -> [&'static [u8]; 3] {
+    match space {
+        HSL => [b"h", b"s", b"l"],
+        HWB => [b"h", b"w", b"b"],
+        LAB | OKLAB => [b"l", b"a", b"b"],
+        LCH | OKLCH => [b"l", b"c", b"h"],
+        XYZ_D50 | XYZ_D65 => [b"x", b"y", b"z"],
+        _ => [b"r", b"g", b"b"],
+    }
+}
+
+/// The channels of `origin` in `space` and its alpha, by their words: those of `rgb()` from 0 to
+/// `most`.
+fn bound(origin: &Color, space: u8, most: f64) -> Vec<Bound> {
+    let c = origin.to(space);
+    let w = words(space);
+    let mut out: Vec<Bound> = Vec::new();
+    for k in 0..3usize {
+        let v = plain(n(c.known(k).unwrap_or(0.0)) * n(most));
+        out.push(Bound { word: w[k], value: v, missing: c.known(k).is_none() });
+    }
+    out.push(Bound { word: b"alpha", value: origin.alpha(), missing: origin.known(3).is_none() });
+    out
+}
+
+/// The arguments of a color function as pieces, and the color after its `from` if it is a
+/// relative one.
+fn origin<'a>(v: &'a [Tok], x: &Ctx, fuel: usize) -> Option<(Option<Color>, Vec<&'a [Tok]>)> {
+    if fuel == 0 {
+        return None;
+    }
+    let all = pieces(v);
+    let Some([Tok::Ident(w)]) = all.first() else {
+        return Some((None, all));
+    };
+    if !w.eq_ignore_ascii_case(b"from") {
+        return Some((None, all));
+    }
+    let c = read(all.get(1)?, x, fuel - 1)?;
+    let mut rest: Vec<&'a [Tok]> = Vec::new();
+    for (k, p) in all.iter().enumerate() {
+        if k > 1 {
+            rest.push(p);
+        }
+    }
+    Some((Some(c), rest))
+}
+
+/// `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()` and `oklch()`, by what is between the
+/// parentheses.
+fn channels(space: u8, v: &[Tok], x: &Ctx, fuel: usize) -> Option<Color> {
+    if fuel == 0 {
+        return None;
+    }
+    let (from, rest) = origin(v, x, fuel - 1)?;
+    let names = match &from {
+        Some(c) => bound(c, space, if space == SRGB { 255.0 } else { 1.0 }),
+        None => Vec::new(),
+    };
+    let l = arguments(rest.as_slice(), names.as_slice(), x)?;
+    if l.commas && (from.is_some() || !old(space, &l)) {
+        return None;
+    }
+    let mut c: [Option<f64>; 3] = [None; 3];
+    for k in 0..3usize {
+        let (whole, hue) = scale(space, k);
+        c[k] = amount(l.c[k], whole, hue)?;
+    }
+    let a = match (l.alpha, &from) {
+        // The old `rgb()` keeps a byte of it.
+        (Some(a), _) if l.commas && space == SRGB => {
+            let v = opacity(a)?.unwrap_or(0.0);
+            Color::of(Color::new(SRGB, [None; 3], Some(v), false).argb()).known(3)
+        }
+        (Some(a), _) => opacity(a)?,
+        (None, Some(o)) => o.known(3),
+        (None, None) => Some(1.0),
+    };
+    // What is written in percentages is cut as between commas, as Chromium does.
+    let cut = l.commas || (matches!(l.c[1], Arg::Percent(_)) && matches!(l.c[2], Arg::Percent(_)));
+    Some(settled(space, c, a, from.is_some(), cut))
+}
+
+/// Whether arguments between commas are what the old syntax takes: `rgb()` three numbers or three
+/// percentages, `hsl()` percentages after the hue, and never `none`.
+fn old(space: u8, l: &Listed) -> bool {
+    let number = |a: &Arg| matches!(a, Arg::Number(_));
+    let percent = |a: &Arg| matches!(a, Arg::Percent(_));
+    let alpha = match &l.alpha {
+        Some(a) => number(a) || percent(a),
+        None => true,
+    };
+    alpha && match space {
+        SRGB => l.c.iter().all(number) || l.c.iter().all(percent),
+        HSL => !matches!(l.c[0], Arg::None) && percent(&l.c[1]) && percent(&l.c[2]),
+        _ => false,
+    }
+}
+
+/// `arguments` read and told apart.
+fn arguments(rest: &[&[Tok]], names: &[Bound], x: &Ctx) -> Option<Listed> {
+    let mut args: Vec<Arg> = Vec::new();
+    for p in rest {
+        if args.len() > 7 {
+            return None;
+        }
+        args.push(argument(p, names, x)?);
+    }
+    listed(args.as_slice())
+}
+
+fn at_least(x: Option<f64>, least: f64) -> Option<f64> {
+    x.map(|v| v.max(least))
+}
+
+/// The color with the channels as written: cut to their ranges, and `rgb()`, `hsl()` and `hwb()`
+/// legacy colors if nothing is `none` and they aren't relative. `hsl()`'s
+/// saturation and lightness are no more than all if `cut`.
+fn settled(space: u8, c: [Option<f64>; 3], a: Option<f64>, relative: bool, cut: bool) -> Color {
+    let hue = |h: Option<f64>| h.map(|v| turned(v));
+    let all = c.iter().all(|k| k.is_some()) && a.is_some();
+    match space {
+        SRGB => {
+            let of = |k: Option<f64>| k.map(|v| {
+                let v = plain(n(v) / n(255.0));
+                if relative { v } else { v.max(0.0).min(1.0) }
+            });
+            Color::new(SRGB, [of(c[0]), of(c[1]), of(c[2])], a, all && !relative)
+        }
+        HSL | HWB => {
+            let c = if relative {
+                [hue(c[0]), c[1], c[2]]
+            } else if space == HSL {
+                // The old color has no more than all of either; one with a `none` isn't one.
+                let of = |k: Option<f64>| k.map(|v| if cut && all { v.max(0.0).min(100.0) } else { v.max(0.0) });
+                [hue(c[0]), of(c[1]), of(c[2])]
+            } else {
+                [hue(c[0]), at_least(c[1], 0.0), at_least(c[2], 0.0)]
+            };
+            Color::new(space, c, a, all && !relative)
+        }
+        LAB | LCH | OKLAB | OKLCH => {
+            let most = if space == LAB || space == LCH { 100.0 } else { 1.0 };
+            let l = c[0].map(|v| v.max(0.0).min(most));
+            if space == LCH || space == OKLCH {
+                Color::new(space, [l, at_least(c[1], 0.0), hue(c[2])], a, false)
+            } else {
+                Color::new(space, [l, c[1], c[2]], a, false)
+            }
+        }
+        _ => Color::new(space, c, a, false),
+    }
+}
+
+/// The space `color()` names.
+pub fn space_named(w: &[u8]) -> Option<u8> {
+    let s = match lower(w).as_slice() {
+        b"srgb" => SRGB,
+        b"srgb-linear" => color_space::SRGB_LINEAR,
+        b"display-p3" => color_space::P3,
+        b"display-p3-linear" => color_space::P3_LINEAR,
+        b"a98-rgb" => color_space::A98,
+        b"prophoto-rgb" => color_space::PROPHOTO,
+        b"rec2020" => color_space::REC2020,
+        b"xyz-d50" => XYZ_D50,
+        b"xyz" | b"xyz-d65" => XYZ_D65,
+        _ => return None,
+    };
+    Some(s)
+}
+
+/// `color()`.
+fn spaced(v: &[Tok], x: &Ctx, fuel: usize) -> Option<Color> {
+    if fuel == 0 {
+        return None;
+    }
+    let (from, all) = origin(v, x, fuel - 1)?;
+    let Some([Tok::Ident(w)]) = all.first() else {
+        return None;
+    };
+    let space = space_named(w.as_slice())?;
+    let names = match &from {
+        Some(c) => bound(c, space, 1.0),
+        None => Vec::new(),
+    };
+    let l = arguments(all.get(1..).unwrap_or(&[]), names.as_slice(), x)?;
+    if l.commas {
+        return None;
+    }
+    let of = |a: Arg| amount(a, 1.0, false);
+    let c = [of(l.c[0])?, of(l.c[1])?, of(l.c[2])?];
+    let a = match (l.alpha, &from) {
+        (Some(a), _) => opacity(a)?,
+        (None, Some(o)) => o.known(3),
+        (None, None) => Some(1.0),
+    };
+    Some(Color::new(space, c, a, false))
+}
+
+/// `alpha(from <color> / <alpha>)`: the color in its own space with another alpha.
+fn alpha(v: &[Tok], x: &Ctx, fuel: usize) -> Option<Color> {
+    if fuel == 0 {
+        return None;
+    }
+    let (from, rest) = origin(v, x, fuel - 1)?;
+    let c = from?;
+    let names = [Bound { word: b"alpha", value: c.alpha(), missing: c.known(3).is_none() }];
+    let [[Tok::Delim(b'/')], a] = rest.as_slice() else {
+        return None;
+    };
+    let a = opacity(argument(a, &names, x)?)?;
+    Some(c.with_alpha(a).modern())
+}

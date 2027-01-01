@@ -1,0 +1,196 @@
+//! The text of a computed color, as Chromium's `getComputedStyle` has it (CSS Color 4 §15).
+
+use core::num::casts::FloatCast;
+use crate::color::Color;
+use crate::color_space::{self, HSL, HWB, LAB, LCH, OKLAB, OKLCH, SRGB, n, plain};
+
+/// `v` in decimal.
+fn whole(v: u64, out: &mut Vec<u8>) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut left = v;
+    for k in 0..20usize {
+        if k > 0 && left == 0 {
+            break;
+        }
+        digits.push(b'0' + (left % 10) as u8);
+        left = left / 10;
+    }
+    for &c in digits.iter().rev() {
+        out.push(c);
+    }
+}
+
+/// 10 to the power `k`.
+fn ten(k: i64) -> f64 {
+    10.0f64.powf(f64::rounded_from(k))
+}
+
+/// `x` with six significant digits, as JavaScript's `toPrecision` writes them but without the
+/// zeros a fraction ends in; an infinite one as the `calc()` it is written with.
+pub fn number(x: f64, out: &mut Vec<u8>) {
+    if x.is_nan() || x == 0.0 {
+        out.push(b'0');
+        return;
+    }
+    let size = x.abs();
+    if size > 1.0e300 {
+        out.extend_from_slice(if x < 0.0 { b"calc(-infinity)" } else { b"calc(infinity)" });
+        return;
+    }
+    if x < 0.0 {
+        out.push(b'-');
+    }
+    // The power of ten of the first digit, and six digits from it on.
+    let mut e: i64 = FloatCast::cast(size.log10().floor());
+    e = e.max(-400).min(400);
+    let digits = |e: i64| -> i64 {
+        let up = 5 - e.max(-400).min(400);
+        let scaled = if up > 200 { plain(n(size) * n(ten(200)) * n(ten(up - 200))) } else { plain(n(size) * n(ten(up))) };
+        FloatCast::cast(scaled.round())
+    };
+    let mut d = digits(e);
+    if d < 100000 {
+        e -= 1;
+        d = digits(e);
+    }
+    if d >= 1000000 {
+        e += 1;
+        d = digits(e);
+    }
+    let d = d.max(0).min(999999) as u64;
+    let mut text: Vec<u8> = Vec::new();
+    whole(d + 1000000, &mut text);
+    // The six digits, without the 1 before them.
+    let at = |k: usize| text.get(k.saturating_add(1)).copied().unwrap_or(b'0');
+    if e < -6 || e >= 6 {
+        out.push(at(0));
+        out.push(b'.');
+        for k in 1..6usize {
+            out.push(at(k));
+        }
+        out.push(b'e');
+        out.push(if e < 0 { b'-' } else { b'+' });
+        whole(e.unsigned_abs(), out);
+        return;
+    }
+    let mut last: usize = 0;
+    for k in 0..6usize {
+        if at(k) != b'0' {
+            last = k;
+        }
+    }
+    if e < 0 {
+        out.extend_from_slice(b"0.");
+        for _ in 1..e.unsigned_abs().min(6) {
+            out.push(b'0');
+        }
+    }
+    for k in 0..6usize {
+        let before = (k as i64) <= e;
+        if !before && k > last {
+            break;
+        }
+        if e >= 0 && (k as i64) == e + 1 {
+            out.push(b'.');
+        }
+        out.push(at(k));
+    }
+}
+
+/// The alpha byte `a` as the shortest of two or three decimals that gives it again.
+fn short(a: u32, out: &mut Vec<u8>) {
+    let a = a.min(255) as u64;
+    let two = (a * 100 + 127) / 255;
+    let (v, places) = if (two * 255 + 50) / 100 == a { (two * 10, 2u32) } else { ((a * 1000 + 127) / 255, 3) };
+    if v >= 1000 {
+        out.push(b'1');
+        return;
+    }
+    out.push(b'0');
+    if v == 0 {
+        return;
+    }
+    out.push(b'.');
+    let d = [(v / 100 % 10) as u8, (v / 10 % 10) as u8, (v % 10) as u8];
+    out.push(b'0' + d[0]);
+    if d[1] != 0 || d[2] != 0 {
+        out.push(b'0' + d[1]);
+    }
+    if places == 3 && d[2] != 0 {
+        out.push(b'0' + d[2]);
+    }
+}
+
+/// The function of `space`, or its word in `color()`.
+fn name(space: u8) -> (&'static [u8], bool) {
+    match space {
+        LAB => (b"lab", true),
+        LCH => (b"lch", true),
+        OKLAB => (b"oklab", true),
+        OKLCH => (b"oklch", true),
+        HSL => (b"hsl", true),
+        HWB => (b"hwb", true),
+        color_space::SRGB_LINEAR => (b"srgb-linear", false),
+        color_space::P3 => (b"display-p3", false),
+        color_space::P3_LINEAR => (b"display-p3-linear", false),
+        color_space::A98 => (b"a98-rgb", false),
+        color_space::PROPHOTO => (b"prophoto-rgb", false),
+        color_space::REC2020 => (b"rec2020", false),
+        color_space::XYZ_D50 => (b"xyz-d50", false),
+        color_space::XYZ_D65 => (b"xyz-d65", false),
+        _ => (b"srgb", false),
+    }
+}
+
+fn channel(c: Option<f64>, percent: bool, out: &mut Vec<u8>) {
+    match c {
+        None => out.extend_from_slice(b"none"),
+        Some(v) => {
+            number(v, out);
+            if percent {
+                out.push(b'%');
+            }
+        }
+    }
+}
+
+/// The text of `c`: an `hsl()` or `hwb()` one with nothing `none` is written in sRGB (Color 4 §15.2).
+pub fn text(c: &Color) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if c.legacy {
+        let p = c.argb();
+        let a = p >> 24;
+        let plain = c.alpha() == 1.0;
+        out.extend_from_slice(if plain { b"rgb(" } else { b"rgba(" });
+        whole(((p >> 16) & 255) as u64, &mut out);
+        out.extend_from_slice(b", ");
+        whole(((p >> 8) & 255) as u64, &mut out);
+        out.extend_from_slice(b", ");
+        whole((p & 255) as u64, &mut out);
+        if !plain {
+            out.extend_from_slice(b", ");
+            short(a, &mut out);
+        }
+        out.push(b')');
+        return out;
+    }
+    let c = if (c.space == HSL || c.space == HWB) && c.missing == 0 { c.to(SRGB) } else { *c };
+    let (word, function) = name(c.space);
+    if !function {
+        out.extend_from_slice(b"color(");
+    }
+    out.extend_from_slice(word);
+    out.push(if function { b'(' } else { b' ' });
+    for k in 0..3usize {
+        if k > 0 {
+            out.push(b' ');
+        }
+        channel(c.known(k), (c.space == HSL || c.space == HWB) && k > 0, &mut out);
+    }
+    if c.known(3) != Some(1.0) {
+        out.extend_from_slice(b" / ");
+        channel(c.known(3), false, &mut out);
+    }
+    out.push(b')');
+    out
+}

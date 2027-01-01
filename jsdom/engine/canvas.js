@@ -2,57 +2,24 @@
   // keeps the context's state, turns paths into polygons in device pixels (the transform applied,
   // curves made lines), and sends them as numbers, 1/64 pixels, for the host to fill.
   const CANVAS = 47;
-  const NAMED_COLORS = {
-    black: [0, 0, 0], white: [255, 255, 255], red: [255, 0, 0], lime: [0, 255, 0], green: [0, 128, 0],
-    blue: [0, 0, 255], yellow: [255, 255, 0], cyan: [0, 255, 255], aqua: [0, 255, 255],
-    magenta: [255, 0, 255], fuchsia: [255, 0, 255], gray: [128, 128, 128], grey: [128, 128, 128],
-    silver: [192, 192, 192], maroon: [128, 0, 0], olive: [128, 128, 0], navy: [0, 0, 128],
-    purple: [128, 0, 128], teal: [0, 128, 128], orange: [255, 165, 0], pink: [255, 192, 203],
-    brown: [165, 42, 42], gold: [255, 215, 0], indigo: [75, 0, 130], violet: [238, 130, 238],
-    darkgray: [169, 169, 169], darkgrey: [169, 169, 169], lightgray: [211, 211, 211],
-    lightgrey: [211, 211, 211], darkred: [139, 0, 0], darkgreen: [0, 100, 0], darkblue: [0, 0, 139],
-    lightblue: [173, 216, 230], steelblue: [70, 130, 180], tomato: [255, 99, 71],
-    coral: [255, 127, 80], salmon: [250, 128, 114], crimson: [220, 20, 60], skyblue: [135, 206, 235],
-    royalblue: [65, 105, 225], forestgreen: [34, 139, 34], seagreen: [46, 139, 87],
-    slategray: [112, 128, 144], whitesmoke: [245, 245, 245], beige: [245, 245, 220],
-  };
-  // A CSS colour as [r, g, b, a] (a from 0 to 1), or null if it isn't one this knows.
+  // A CSS colour as [r, g, b, a] (a from 0 to 1) with its `text`, as fillStyle reads it, or null if
+  // it isn't one. The host reads it as it reads the page's own (css/src/color.rt).
+  const colors = new Map();
   const parseColor = (text) => {
-    const s = String(text).trim().toLowerCase();
-    if (s === 'transparent') return [0, 0, 0, 0];
-    if (NAMED_COLORS[s]) return [...NAMED_COLORS[s], 1];
-    let m = /^#([0-9a-f]+)$/.exec(s);
-    if (m) {
-      const h = m[1];
-      const d = (i, n) => parseInt(h.substr(i * n, n).repeat(3 - n), 16);
-      if (h.length === 3 || h.length === 4) return [d(0, 1), d(1, 1), d(2, 1), h.length === 4 ? d(3, 1) / 255 : 1];
-      if (h.length === 6 || h.length === 8) return [d(0, 2), d(1, 2), d(2, 2), h.length === 8 ? d(3, 2) / 255 : 1];
-      return null;
+    const s = String(text);
+    if (colors.has(s)) return colors.get(s);
+    const answer = doms(CANVAS, -1, 14, -1, s);
+    let c = null;
+    if (answer !== null) {
+      const k = answer.indexOf('\t');
+      c = answer.slice(0, k).split(' ').map(Number);
+      c.text = answer.slice(k + 1);
     }
-    m = /^(rgba?|hsla?)\(([^)]*)\)$/.exec(s);
-    if (!m) return null;
-    const parts = m[2].split(/[\s,/]+/).filter((p) => p !== '');
-    if (parts.length < 3) return null;
-    const num = (p, scale) => (p.endsWith('%') ? parseFloat(p) * scale / 100 : parseFloat(p));
-    const alpha = parts.length > 3 ? Math.max(0, Math.min(1, num(parts[3], 1))) : 1;
-    let rgb;
-    if (m[1].startsWith('rgb')) rgb = parts.slice(0, 3).map((p) => num(p, 255));
-    else {
-      const h = ((parseFloat(parts[0]) % 360) + 360) % 360 / 360;
-      const sat = num(parts[1], 1), l = num(parts[2], 1);
-      const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat, p = 2 * l - q;
-      const hue = (t) => {
-        t = (t + 1) % 1;
-        return t < 1 / 6 ? p + (q - p) * 6 * t : t < 1 / 2 ? q : t < 2 / 3 ? p + (q - p) * (2 / 3 - t) * 6 : p;
-      };
-      rgb = [hue(h + 1 / 3), hue(h), hue(h - 1 / 3)].map((v) => v * 255);
-    }
-    if (rgb.some((v) => Number.isNaN(v)) || Number.isNaN(alpha)) return null;
-    return [...rgb.map((v) => Math.round(Math.max(0, Math.min(255, v)))), alpha];
+    if (colors.size >= 256) colors.clear();
+    colors.set(s, c);
+    return c;
   };
-  const serializeColor = ([r, g, b, a]) => (a === 1
-    ? '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')
-    : `rgba(${r}, ${g}, ${b}, ${String(Math.round(a * 1000) / 1000).replace(/^0\./, '0.')})`);
+  const serializeColor = (c) => c.text;
 
   // A gradient: its kind (0 linear, 1 radial, 2 conic), its geometry, and its stops. The host
   // paints it (jsdom/src/gradient.rt) from a ramp of 256 colours. A pattern paints nothing.
@@ -60,7 +27,10 @@
     constructor(kind, g) { this._kind = kind; this._g = g; this._stops = []; }
     // The colours at 256 even positions, not premultiplied, times the global alpha.
     _ramp(alpha) {
-      const out = [], st = this._stops;
+      const st = this._stops;
+      if (this._made && this._madeFor === alpha) return this._made;
+      const out = [], modern = st.some(([, c]) => !/^(#|rgba?\()/.test(c.text));
+      const opaque = (c) => `oklab(from ${c.text} l a b / 1)`;
       for (let i = 0; i < 256; i++) {
         const t = i / 255;
         let k = 0;
@@ -72,12 +42,16 @@
           const [o0, c0] = st[k - 1], [o1, c1] = st[k];
           const f = o1 > o0 ? (t - o0) / (o1 - o0) : 1;
           c = c0.map((v, j) => v + (c1[j] - v) * f);
+          // In Oklab if a stop isn't an old colour, as in Chromium.
+          if (modern) c = [...parseColor(`color-mix(in oklab, ${opaque(c0)}, ${opaque(c1)} ${(f * 100).toFixed(4)}%)`).slice(0, 3), c[3]];
         }
         out.push(Math.round(c[0]), Math.round(c[1]), Math.round(c[2]), Math.round(c[3] * alpha * 255));
       }
+      this._made = out; this._madeFor = alpha;
       return out;
     }
     addColorStop(offset, color) {
+      this._made = null;
       offset = Number(offset);
       if (!(offset >= 0 && offset <= 1)) throw new DOMException('The offset is outside 0 to 1', 'IndexSizeError');
       const c = parseColor(color);

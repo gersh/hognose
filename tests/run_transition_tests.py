@@ -62,6 +62,14 @@ const fs = require('fs');
         }
         found.push(got);
       }
+      // Colors that aren't in sRGB, in it.
+      const probe = document.body.appendChild(document.createElement('i'));
+      probe.style.transition = 'none';
+      for (const got of found) for (const v of Object.values(got.values)) for (const k of [3, 4]) {
+        if (/^(rgb|color\(srgb )/.test(v[k])) continue;
+        probe.style.color = 'color(from ' + v[k] + ' srgb r g b / alpha)';
+        v[k] = getComputedStyle(probe).color;
+      }
       return found;
     }, steps));
   }
@@ -106,7 +114,7 @@ def argb(s):
     """A computed color as (a, r, g, b), a of 255."""
     n = s[s.index('(') + 1:-1].replace('/', ' ').replace(',', ' ').split()
     if s.startswith('color('):
-        n = [str(float(x) * 255) for x in n[1:4]] + n[4:]
+        n = [str(min(max(0 if x == 'none' else float(x), 0), 1) * 255) for x in n[1:4]] + n[4:]
     return (float(n[3]) * 255 if len(n) > 3 else 255, float(n[0]), float(n[1]), float(n[2]))
 
 
@@ -155,7 +163,10 @@ ONE = [(0, 'a', 'on')] + [(x, None, '') for x in TIMES]
 # Properties with two values each.
 PAIRS = [
     ('opacity', '1', '0.2'), ('opacity', '', '0'), ('color', 'red', 'rgb(0, 100, 255)'), ('color', '', 'rgba(0,0,255,.5)'),
-    ('background-color', '', 'green'), ('background-color', 'rgba(255,0,0,.2)', 'blue'), ('background', 'white', '#123456'),
+    ('color', 'oklch(.7 .2 30)', 'oklch(.6 .2 250)'), ('background-color', 'red', 'lab(50 40 -60)'), ('background-color', 'rgb(0 0 255 / .4)', 'color(display-p3 0 1 0)'),
+    ('background-color', 'color-mix(in oklab, red, white)', 'oklab(.5 .1 none)'), ('background-color', 'color-mix(in srgb, currentcolor, white)', 'blue'),
+    ('color-scheme', 'light; background-color: light-dark(red, lime)', 'dark; background-color: light-dark(red, lime)'),
+    ('box-shadow', '0 0 0 2px red', '0 0 0 9px oklch(.7 .1 200)'), ('background-color', '', 'green'), ('background-color', 'rgba(255,0,0,.2)', 'blue'), ('background', 'white', '#123456'),
     ('width', '100px', '300px'), ('width', '10%', '300px'), ('width', '10em', 'calc(50% - 20px)'), ('width', 'auto', '300px'),
     ('width', '10vw', '20rem'), ('height', '50px', '150px'), ('height', '0', 'auto'), ('min-width', '0', '400px'), ('max-width', 'none', '50px'),
     ('max-height', '20px', '80px'), ('min-height', '100px', '10em'),

@@ -84,7 +84,7 @@ ones:
 | the tokenizer and tree builder (html5lib-tests) | `run_tests.py`, `run_tree_tests.py` |
 | URLs and IDNA (WPT and Unicode's tests) | `run_url_tests.py`, `run_idna_tests.py`, `run_idna_fuzz.py` |
 | HTTP and networking | `run_http_fuzz.py`, `run_net_tests.py` |
-| CSS and layout | `run_css_tests.py`, `run_cascade_tests.py`, `run_layout_props.py` |
+| CSS and layout | `run_css_tests.py`, `run_cascade_tests.py`, `run_color_tests.py` (needs `boxdump` and Chromium too), `run_layout_props.py` |
 | rendering and the pager | `run_render_tests.py`, `run_ui_tests.py` |
 | WebAssembly | `run_wasm_spec.py`, `run_wasm_diff.py`, `run_wasm_fuzz.py`, `run_wasm_tests.py`, `run_aot_tests.py` (native code; needs `//aotcheck`), `run_native_wasm.py` (the spec tests and random modules through the translator), `run_aot_stack.py` |
 | WASI and QuickJS | `run_quickjs_tests.py`, `run_test262.py`, `run_native_tests.py` (translated engines against the interpreter) |

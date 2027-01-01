@@ -517,7 +517,10 @@ control with the keyboard.
   says. A `radial-gradient`: its center, and its radii from a given size or an extent keyword
   (to the closest or farthest side; through the closest or farthest corner, an ellipse keeping
   the sides' proportions), its stops along the horizontal radius. `repeating-` gradients repeat
-  their stops. Of a list of layers, the eight topmost gradients and the first `url()` image are
+  their stops. Colors are blended in the space the gradient says, or in oklab if one of them isn't an
+  old color, by more stops between (`color-spaces.html`, `gradient-spaces.html`); a color hint is
+  nine stops on its curve, as in Chromium (`gradient-hints.html`). A gray stop has no hue and takes
+  the other's in `oklch`, `lch`, `hsl` and `hwb`; Chromium often gives it one. Of a list of layers, the eight topmost gradients and the first `url()` image are
   drawn (`gradient-layers.html`, 99.8% of pixels), bottom layer first (`paint::layered`); the image takes the other lists' entries for
   its layer. `background-clip` and `-origin` (`backdrop::area_of`): the color and images
   drawn inside the clip box, placed in the origin box; a gradient is a tile the origin box's
@@ -753,7 +756,8 @@ checkbox, radio, submit, reset, button; `hidden` is not shown), `<button>`, `<te
 - `<progress>`, `<meter>`, ranges and color inputs drawn as Chromium's theme draws them
   (`gauge.rt`, `control-bars.html`: 98.9% of pixels): the value's share of the bar, a meter's
   color from `low`, `high` and `optimum`, a range's thumb, `accent-color` (on checkboxes and
-  radio buttons too), disabled ones gray, right to left and zoomed. A progress bar with a
+  radio buttons too), disabled ones gray, in the light or the dark theme (`theme.rt`) by the
+  control's `color-scheme`, or the other one where the accent would hardly show, right to left and zoomed. A progress bar with a
   background, a border or `appearance: none` is a plain green and gray one; a meter so
   styled, or a range with `appearance: none`, draws no bar. `::-webkit-progress-*`, `::-webkit-meter-*` and `::-webkit-slider-*`
   rules aren't read, and a progress bar without a value is an empty one, not an animated one;
@@ -800,7 +804,7 @@ each is in, as Chromium paints them (`positioned-hit-order.html`: an absolutely 
 inside a static block is under a later one). Outside every
 box it is the root. `tests/run_hit_tests.py` compares it with Chromium at every 9th pixel of the
 hand-written pages without images and 40 random documents, and fails if a point differs on the
-pages named `EXACT` in it (`pointer-events.html` and the like): 99.2% of 3,005,352 points agree. The points that
+pages named `EXACT` in it (`pointer-events.html` and the like): 99.3% of 3,190,205 points agree. The points that
 don't are near edges: inline elements' (whose boxes Chromium makes from the glyphs), list
 markers' (a disc, circle or square where Chromium sizes its symbol's box, the rest by their
 text) and table cells'.
@@ -975,11 +979,11 @@ border box, or paints the page as a PPM (its header comment has the format).
 
 - `tests/run_box_tests.py` lays out pages in Chromium (through Playwright) and in `boxdump`, and
   compares every element's `getBoundingClientRect` within 1 px:
-  - 489 hand-written pages (Devanagari shaping in a web font,block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
+  - 501 hand-written pages (Devanagari shaping in a web font,block margins (collapsing through empty boxes too, and settled by those that clear) and formatting contexts, inline formatting, lists,
     tables, images, form controls, centering and percentage columns, floats, flexbox, grid,
     `calc()`, custom properties, `@supports`, media queries with `var()`, `<svg>` sizes, inline SVG shapes and arcs, SVG files as images, mask images and `data:` URLs, partial opacity, mixed-unit `min()`/`max()`/`clamp()`, positioning and
     transforms, stacking, clipping, `object-fit` and visibility, rounded corners, gradients, shadows, generated content, counters, quotes, collapsed table borders, spanning cells over percentage and fixed columns, `letter-spacing`, `word-spacing` and small capitals, `:nth-child()` and its family, images kept in proportion by their limits, inline flex baselines, text runs snapped once and lines that fit one layout unit past their edge, intrinsic and limited sizes, images that fail to load, anonymous table parts and captions, `order`, `:is()` of complex selectors, Tailwind's `space-*` and `divide-*`, `calc()` in line heights and border widths, quirks mode) at
-    800 and 360 px wide: 978/978 page layouts, 96,050/96,050 elements;
+    800 and 360 px wide: 1,002/1,002 page layouts, 96,542/96,542 elements;
   - random documents (`--random 300` with seeds 1 and 3; nested blocks, inline elements, inline-blocks, `<br>`, lists, tables,
     three font families, sizes, line heights, margins, padding, borders, widths, alignment):
     588/600 page layouts with every box within 1 px; 42,181/42,836 elements. The rest are mostly

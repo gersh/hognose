@@ -5,9 +5,10 @@
 use css::syntax::Tok;
 use css::parse::lower;
 use css::calc::{Sum, whole};
-use crate::colors::named;
+use css::color::{self, Color, Ctx};
+use css::scheme;
 use crate::Len;
-use crate::grid::Line;
+use crate::grid::{Line, Raw, table_push};
 
 /// A million: numbers are kept as integers in millionths.
 pub const MICRO: i64 = 1_000_000;
@@ -87,8 +88,16 @@ pub enum Spec {
     Percent(i64),
     /// A plain number, in millionths.
     Number(i64),
+    /// A legacy color, 0xAARRGGBB.
     Color(u32),
+    /// Any other that doesn't depend on the element.
+    Tone(Color),
     CurrentColor,
+    /// A system color, by number: light or dark with the element's color scheme.
+    System(u8),
+    /// A color that depends on the element in another way (`light-dark()`, `currentcolor` in a
+    /// function): the number of its tokens in the cascade's table.
+    Later(u32),
     Family(Family),
     Border(BorderStyle),
     Larger,
@@ -326,171 +335,76 @@ pub fn components(v: &[Tok]) -> Vec<Vec<Tok>> {
     out
 }
 
-fn hex_digit(c: u8) -> Option<u32> {
-    if c >= b'0' && c <= b'9' {
-        Some((c - b'0') as u32)
-    } else if c >= b'a' && c <= b'f' {
-        Some((c - b'a') as u32 + 10)
-    } else if c >= b'A' && c <= b'F' {
-        Some((c - b'A') as u32 + 10)
-    } else {
-        None
-    }
-}
-
-/// `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, as `0xAARRGGBB`.
-pub fn hex_color(h: &[u8]) -> Option<u32> {
-    let mut d: Vec<u32> = Vec::new();
-    for &c in h {
-        d.push(hex_digit(c)?);
-    }
-    let g = |i: usize| if i < d.len() { d[i].min(15) } else { 0 };
-    match d.len() {
-        3 => Some(0xff000000 | (g(0) * 17) << 16 | (g(1) * 17) << 8 | g(2) * 17),
-        4 => Some((g(3) * 17) << 24 | (g(0) * 17) << 16 | (g(1) * 17) << 8 | g(2) * 17),
-        6 => Some(0xff000000 | (g(0) * 16 + g(1)) << 16 | (g(2) * 16 + g(3)) << 8 | (g(4) * 16 + g(5))),
-        8 => Some((g(6) * 16 + g(7)) << 24 | (g(0) * 16 + g(1)) << 16 | (g(2) * 16 + g(3)) << 8 | (g(4) * 16 + g(5))),
-        _ => None,
-    }
-}
-
-/// A number in millionths, clamped to `0..=max` and scaled to `0..=255`, rounded.
-fn channel(v: i64, max: i64) -> u32 {
-    let max = max.min(1_000_000_000_000);
-    if max <= 0 {
-        return 0;
-    }
-    let v = v.max(0).min(max);
-    (v.saturating_mul(255).saturating_add(max / 2) / max).max(0).min(255) as u32
-}
-
-/// The numeric arguments of a color function: numbers and percentages, in millionths (a
-/// percentage keeps its own scale: 100% is 100 000 000), skipping commas, slashes and
-/// whitespace.
-fn arguments(v: &[Tok]) -> Option<Vec<(i64, bool)>> {
-    let mut out = Vec::new();
-    for t in v {
-        match t {
-            Tok::Number(n) => out.push((number(n.as_slice())?, false)),
-            Tok::Percentage(n) => out.push((number(n.as_slice())?, true)),
-            Tok::Dimension(n, u) => {
-                // An angle for hsl(): degrees only.
-                if lower(u.as_slice()).as_slice() != b"deg" {
-                    return None;
-                }
-                out.push((number(n.as_slice())?, false));
-            }
-            Tok::Whitespace | Tok::Comma | Tok::Delim(b'/') => {}
-            Tok::Ident(w) => {
-                if lower(w.as_slice()).as_slice() != b"none" {
-                    return None;
-                }
-                out.push((0, false));
-            }
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-fn alpha_of(a: Option<(i64, bool)>) -> u32 {
-    match a {
-        Some((v, true)) => channel(v, 100 * MICRO),
-        Some((v, false)) => channel(v, MICRO),
-        None => 255,
-    }
-}
-
-/// One RGB channel of an HSL color, from the hue `hh` shifted for the channel.
-fn hue_part(t1: i64, t2: i64, hh: i64) -> u32 {
-    let t1 = t1.max(-4 * MICRO).min(4 * MICRO);
-    let t2 = t2.max(-4 * MICRO).min(4 * MICRO);
-    let hh = hh.max(-1000 * MICRO).min(1000 * MICRO);
-    let hh = ((hh % (360 * MICRO)) + 360 * MICRO) % (360 * MICRO);
-    let v = if hh < 60 * MICRO {
-        t1 + (t2 - t1).saturating_mul(hh) / (60 * MICRO)
-    } else if hh < 180 * MICRO {
-        t2
-    } else if hh < 240 * MICRO {
-        t1 + (t2 - t1).saturating_mul(240 * MICRO - hh) / (60 * MICRO)
-    } else {
-        t1
-    };
-    channel(v, MICRO)
-}
-
-/// A hue (degrees, in millionths) and saturation and lightness (0 to 1, in millionths) as RGB.
-fn hsl(h: i64, s: i64, l: i64) -> u32 {
-    let h = ((h % (360 * MICRO)) + 360 * MICRO) % (360 * MICRO);
-    let s = s.max(0).min(MICRO);
-    let l = l.max(0).min(MICRO);
-    let t2 = if l <= MICRO / 2 { l * (MICRO + s) / MICRO } else { l + s - l * s / MICRO };
-    let t1 = 2 * l - t2;
-    let r = hue_part(t1, t2, h + 120 * MICRO);
-    let g = hue_part(t1, t2, h);
-    let b = hue_part(t1, t2, h - 120 * MICRO);
-    (r << 16) | (g << 8) | b
-}
-
-/// A color component, as `Spec::Color` or `Spec::CurrentColor`.
-pub fn color(t: &[Tok]) -> Option<Spec> {
-    if let Some(Tok::Function(f)) = t.first() {
-        if lower(f.as_slice()).as_slice() == b"color-mix" && t.len() > 1 {
-            if let Some(Tok::CloseParen) = t.last() {
-                return crate::mix::color_mix(&t[1..t.len() - 1]);
-            }
-            return None;
-        }
-    }
-    plain_color(t)
-}
-
-/// A color component other than `color-mix()`.
-pub fn plain_color(t: &[Tok]) -> Option<Spec> {
-    if t.len() == 0 {
-        return None;
-    }
-    match &t[0] {
-        Tok::Hash(h, _) => {
-            if t.len() == 1 { Some(Spec::Color(hex_color(h.as_slice())?)) } else { None }
-        }
-        Tok::Ident(w) => {
-            if t.len() != 1 {
-                return None;
-            }
+/// The value `t` of a color property; one that depends on the element goes in `table`.
+pub fn color(t: &[Tok], table: &mut Vec<Raw>) -> Option<Spec> {
+    match t {
+        [Tok::Hash(h, _)] => return color::hex(h.as_slice()).map(|c| Spec::Color(c)),
+        [Tok::Ident(w)] => {
             let w = lower(w.as_slice());
             if w.as_slice() == b"currentcolor" {
                 return Some(Spec::CurrentColor);
             }
-            if w.as_slice() == b"transparent" {
-                return Some(Spec::Color(0));
-            }
-            Some(Spec::Color(named(w.as_slice())?))
-        }
-        Tok::Function(f) => {
-            let f = lower(f.as_slice());
-            let end = if t.len() > 1 { t.len() - 1 } else { 1 };
-            match &t[t.len() - 1] {
-                Tok::CloseParen => {}
-                _ => return None,
-            }
-            let args = arguments(&t[1..end])?;
-            if args.len() < 3 || args.len() > 4 {
-                return None;
-            }
-            let a = alpha_of(if args.len() == 4 { Some(args[3]) } else { None });
-            let f = f.as_slice();
-            if f == b"rgb" || f == b"rgba" {
-                let c = |x: (i64, bool)| if x.1 { channel(x.0, 100 * MICRO) } else { channel(x.0, 255 * MICRO) };
-                Some(Spec::Color(a << 24 | c(args[0]) << 16 | c(args[1]) << 8 | c(args[2])))
-            } else if f == b"hsl" || f == b"hsla" {
-                let pct = |x: (i64, bool)| if x.1 { x.0 / 100 } else { x.0 / 100 };
-                Some(Spec::Color(a << 24 | hsl(args[0].0, pct(args[1]), pct(args[2]))))
-            } else {
-                None
+            if let Some(k) = scheme::system(w.as_slice()) {
+                return Some(Spec::System(k.min(255) as u8));
             }
         }
+        [] | [Tok::Number(_)] | [Tok::Dimension(_, _)] | [Tok::Percentage(_)] => return None,
+        _ => {}
+    }
+    let c = color::parse(t, &color::nominal())?;
+    if color::depends(t) {
+        return Some(match table_push(table, Raw::Tokens(t.to_vec())) {
+            Spec::Grid(k) => Spec::Later(k),
+            other => other,
+        });
+    }
+    Some(toned(c))
+}
+
+/// The specified value that `c` is.
+pub fn toned(c: Color) -> Spec {
+    if c.whole() { Spec::Color(c.argb()) } else { Spec::Tone(c) }
+}
+
+/// Whether `t` is a color.
+pub fn is_color(t: &[Tok]) -> bool {
+    color::valid(t)
+}
+
+/// The color that a color property's value `s` is on an element, if it is one.
+pub fn color_of(s: Spec, table: &[Raw], x: &Ctx) -> Option<Color> {
+    match s {
+        Spec::Color(c) => Some(Color::of(c)),
+        Spec::Tone(c) => Some(c),
+        Spec::CurrentColor => Some(x.current),
+        Spec::System(k) => Some(Color::of(scheme::system_color(k as usize, x.dark))),
+        Spec::Later(k) => match table.get(k as usize) {
+            Some(Raw::Tokens(v)) => color::parse(v.as_slice(), x),
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+/// How a child that inherits `s` finds its color anew, from its own `color` (Color 4 §14): 0 not
+/// at all, 1 for `currentcolor`, and 2 more than the number in `table` of an expression with it.
+pub fn of_child(s: Spec, table: &[Raw]) -> u32 {
+    match s {
+        Spec::CurrentColor => 1,
+        Spec::Later(k) => match table.get(k as usize) {
+            Some(Raw::Tokens(v)) if color::of_current(v.as_slice()) => k.saturating_add(2),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// The value `of_child` numbered.
+pub fn from_child(k: u32) -> Option<Spec> {
+    match k {
+        0 => None,
+        1 => Some(Spec::CurrentColor),
+        _ => Some(Spec::Later(k - 2)),
     }
 }
 

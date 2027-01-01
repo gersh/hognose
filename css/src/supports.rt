@@ -6,7 +6,8 @@
 //! Sites choose between two designs with it, so it answers as Chromium does, and the block it
 //! picks is the one a reader sees there. A declaration is supported if Chromium has the property
 //! and the value is made of components it takes (`supports_names.rt`); how many there are, their
-//! order and what is inside a function aren't checked. A `selector()` must be one that parses,
+//! order and what is inside a function aren't checked, but for colors, which the color parser
+//! (`color`) must take, and gradients (`gradient`). A `selector()` must be one that parses,
 //! with nothing dropped from a forgiving list.
 //!
 //! The tokens are flat, so the evaluator keeps a stack of open parentheses instead of
@@ -15,7 +16,7 @@
 use crate::syntax::Tok;
 use crate::parse::lower;
 use crate::selector::{has_word, parse_list};
-use crate::supports_names::{COLORS, grammar};
+use crate::supports_names::grammar;
 
 /// The deepest nesting of parentheses read.
 const MAX_DEPTH: usize = 32;
@@ -315,8 +316,6 @@ fn function(name: &[u8]) -> &'static [u8] {
         | b"sibling-index" | b"sibling-count" => b"LPNTARF",
         b"anchor" | b"anchor-size" => b"L",
         b"calc-size" => b"z",
-        b"rgb" | b"rgba" | b"hsl" | b"hsla" | b"hwb" | b"lab" | b"lch" | b"oklab" | b"oklch"
-        | b"color" | b"color-mix" | b"light-dark" | b"contrast-color" | b"alpha" => b"C",
         b"url" => b"U",
         b"linear-gradient" | b"radial-gradient" | b"conic-gradient"
         | b"repeating-linear-gradient" | b"repeating-radial-gradient"
@@ -365,11 +364,6 @@ pub fn wide(w: &[u8]) -> bool {
     w == b"inherit" || w == b"initial" || w == b"unset" || w == b"revert" || w == b"revert-layer"
 }
 
-fn hex(h: &[u8]) -> bool {
-    let n = h.len();
-    (n == 3 || n == 4 || n == 6 || n == 8) && h.iter().all(|c| c.is_ascii_hexdigit())
-}
-
 /// Whether token `t`, the only one of its value if `alone`, is a component of one of `kinds` or
 /// one of the keywords `words`.
 fn component(t: &Tok, kinds: &[u8], words: &[u8], alone: bool) -> bool {
@@ -382,11 +376,9 @@ fn component(t: &Tok, kinds: &[u8], words: &[u8], alone: bool) -> bool {
                 return alone;
             }
             is(b'X') || (is(b'D') && l.starts_with(b"--")) || has_word(words, l, false)
-                || (is(b'C') && has_word(COLORS, l, false))
         }
         Tok::Str(_) => is(b'S'),
         Tok::Url(_) => is(b'U'),
-        Tok::Hash(h, _) => is(b'C') && hex(h.as_slice()),
         Tok::Function(f) => function(lower(f.as_slice()).as_slice()).iter().any(|c| is(*c)),
         Tok::Number(n) => {
             if n.starts_with(b"-") {
@@ -469,11 +461,14 @@ pub fn declaration(name: &[u8], value: &[Tok]) -> bool {
     if v.iter().any(late) {
         return true;
     }
+    if name == b"color-scheme" {
+        return wide_alone(v) || crate::scheme::parse(v).is_some();
+    }
     let single = kinds.contains(&b'1');
     // How many parentheses and square brackets are open, and the components since the last comma.
     let mut inside: usize = 0;
     let mut count: usize = 0;
-    for t in v {
+    for (k, t) in v.iter().enumerate() {
         if inside > 0 {
             match t {
                 Tok::Function(_) | Tok::OpenParen | Tok::OpenSquare => inside = inside.saturating_add(1),
@@ -502,9 +497,38 @@ pub fn declaration(name: &[u8], value: &[Tok]) -> bool {
             return false;
         }
         count = count.saturating_add(1);
-        if !component(t, kinds, words, v.len() == 1) {
+        // A color is what the color parser takes, the same one that reads the page's.
+        if let (Tok::Function(f), true) = (t, kinds.contains(&b'G')) {
+            if !gradient(f.as_slice(), v, k) {
+                return false;
+            }
+        }
+        if !component(t, kinds, words, v.len() == 1) && !(kinds.contains(&b'C') && colored(v, k)) {
             return false;
         }
     }
     true
+}
+
+/// Whether the function `f` at token `k` of `v` isn't a gradient that is wrong.
+fn gradient(f: &[u8], v: &[Tok], k: usize) -> bool {
+    match crate::color::pieces(v.get(k..).unwrap_or(&[])).first() {
+        Some(p) => {
+            let end = if matches!(p.last(), Some(Tok::CloseParen)) { p.len().saturating_sub(1) } else { p.len() };
+            crate::gradient::takes(lower(f).as_slice(), p.get(1..end).unwrap_or(&[]))
+        }
+        None => true,
+    }
+}
+
+/// Whether a color starts at token `k` of `v`, one token or a function to its parenthesis.
+fn colored(v: &[Tok], k: usize) -> bool {
+    match crate::color::pieces(v.get(k..).unwrap_or(&[])).first() {
+        Some(p) => crate::color::valid(p),
+        None => false,
+    }
+}
+
+fn wide_alone(v: &[Tok]) -> bool {
+    matches!(v, [Tok::Ident(w)] if wide(lower(w.as_slice()).as_slice()))
 }

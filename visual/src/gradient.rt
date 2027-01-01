@@ -1,0 +1,582 @@
+//! Gradients (CSS Images 4 §3): what `linear-gradient()`, `radial-gradient()`, `conic-gradient()`
+//! and the `repeating-` ones say, each color stop's color kept in its own space with the space
+//! they are mixed in. `boxes::gradient` places the stops and mixes the colors.
+
+use css::color::{Color, Ctx};
+use css::color_mix::{self, SHORTER, Way};
+use css::color_space::{OKLAB, SRGB};
+use css::syntax::Tok;
+use crate::Len;
+use crate::decor::{NO_LAYER, same};
+use crate::values::{Basis, components, len_of, length_in, number};
+
+/// The most color stops and hints a gradient keeps.
+pub const STOPS: usize = 64;
+
+/// Which way a gradient goes.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Dir {
+    /// An angle in millidegrees, clockwise from up (`to top` is 0, `to right` 90000).
+    Angle(i64),
+    /// Toward a corner (`to top right` and the like): whether it is a top one and a right one.
+    Corner(bool, bool),
+    /// A `radial-gradient`'s ending shape.
+    Radial(Radial),
+    /// A `conic-gradient`'s start and center.
+    Conic(Conic),
+}
+
+/// A `conic-gradient`'s start, in millidegrees clockwise from up, and its center (lengths or
+/// percentages of the box, from its top left). Its stops' positions are percentages of a turn.
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Conic {
+    pub from: i64,
+    pub at: [Len; 2],
+}
+
+/// How far a radial gradient's ending shape reaches, when no size is given.
+pub const CLOSEST_SIDE: u8 = 0;
+pub const CLOSEST_CORNER: u8 = 1;
+pub const FARTHEST_SIDE: u8 = 2;
+pub const FARTHEST_CORNER: u8 = 3;
+
+/// A `radial-gradient`'s ending shape (CSS Images §3.2.1): a circle or an ellipse, its size
+/// (given: a radius, or radii across and down, percentages of the box's sides; or else an
+/// extent keyword), and its center (lengths or percentages of the box, from its top left).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Radial {
+    pub circle: bool,
+    pub extent: u8,
+    pub size: Option<[Len; 2]>,
+    pub at: [Len; 2],
+}
+
+/// A color stop: its color and where it is along the line, if given (a length or a percentage
+/// of the line); or a hint, which has no color: where the color is half way between the stops
+/// around it (CSS Images 4 §3.4.2).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub struct Stop {
+    pub color: Option<Color>,
+    pub at: Option<Len>,
+}
+
+/// A `linear-gradient`, `radial-gradient` or `conic-gradient`, or a `repeating-` one.
+#[derive(Clone, Drop, PartialEq)]
+pub struct Gradient {
+    pub dir: Dir,
+    /// A `repeating-` one: its stops repeat along the line.
+    pub repeating: bool,
+    /// The space its colors are mixed in, and the way round its hue.
+    pub way: Way,
+    /// The same for what a hint bends, which is sRGB where the page doesn't say a space, as in
+    /// Chromium.
+    pub bend: Way,
+    pub stops: Vec<Stop>,
+}
+
+/// The gradients among a background's layers, the topmost first.
+pub type Gradients = Vec<Gradient>;
+
+/// A `background-image`'s layers, split at its top-level commas (at most 16).
+pub fn layers_of(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut depth: usize = 0;
+    for t in v {
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => depth = depth.saturating_sub(1),
+            Tok::Comma => {
+                if depth == 0 {
+                    if out.len() < 16 {
+                        out.push(cur);
+                    }
+                    cur = Vec::new();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    if out.len() < 16 {
+        out.push(cur);
+    }
+    out
+}
+
+/// The eight topmost gradients among a `background-image`'s layers, and the layer numbers of
+/// them and of its first `url()` image (as `Decor::layers` orders them).
+pub fn image_layers(v: &[Tok], b: &Basis, x: &Ctx) -> (Gradients, [u8; 9]) {
+    let mut found: Gradients = Vec::new();
+    let mut ks: [u8; 8] = [NO_LAYER; 8];
+    let mut url = NO_LAYER;
+    let mut k: u8 = 0;
+    for layer in layers_of(v).as_slice() {
+        if url == NO_LAYER && crate::backdrop::url_in(layer.as_slice()).is_some() {
+            url = k;
+        } else if found.len() < GRADIENTS {
+            if let Some(g) = gradient(layer.as_slice(), b, x) {
+                if let Some(at) = ks.get_mut(found.len()) {
+                    *at = k;
+                }
+                found.push(g);
+            }
+        }
+        k = k.saturating_add(1).min(200);
+    }
+    (found, [ks[0], ks[1], url, ks[2], ks[3], ks[4], ks[5], ks[6], ks[7]])
+}
+
+/// The most gradients drawn of a background's layers (the topmost ones).
+pub const GRADIENTS: usize = 8;
+
+pub fn gradient_name(f: &[u8]) -> bool {
+    same(f, b"linear-gradient") || same(f, b"repeating-linear-gradient") || radial_name(f) || conic_name(f)
+}
+
+fn conic_name(f: &[u8]) -> bool {
+    same(f, b"conic-gradient") || same(f, b"repeating-conic-gradient")
+}
+
+/// Whether the first gradient in `v` is a conic one.
+fn is_conic(v: &[Tok]) -> bool {
+    for t in v {
+        if let Tok::Function(f) = t {
+            if gradient_name(f.as_slice()) {
+                return conic_name(f.as_slice());
+            }
+        }
+    }
+    false
+}
+
+/// A `conic-gradient`'s first argument, `from` an angle and `at` a position, if it is one.
+fn conic_start(c: &[Vec<Tok>], b: &Basis) -> Option<Conic> {
+    let mut g = Conic { from: 0, at: [Len::Pct(50_000_000, 0); 2] };
+    let word = |k: usize, w: &[u8]| -> bool {
+        match c.get(k) {
+            Some(p) => match p.as_slice() {
+                [Tok::Ident(x)] => same(x.as_slice(), w),
+                _ => false,
+            },
+            None => false,
+        }
+    };
+    let mut k: usize = 0;
+    if word(0, b"from") {
+        let [t] = c.get(1)?.as_slice() else {
+            return None
+        };
+        g.from = angle(t)?;
+        k = 2;
+    }
+    if word(k, b"at") {
+        g.at = center_of(c.get(k.saturating_add(1)..)?, b)?;
+        return Some(g);
+    }
+    if k == 2 && c.len() == 2 { Some(g) } else { None }
+}
+
+fn radial_name(f: &[u8]) -> bool {
+    same(f, b"radial-gradient") || same(f, b"repeating-radial-gradient")
+}
+
+/// Whether the first gradient in `v` is a `repeating-` one.
+fn is_repeating(v: &[Tok]) -> bool {
+    for t in v {
+        if let Tok::Function(f) = t {
+            if gradient_name(f.as_slice()) {
+                return same(f.as_slice(), b"repeating-linear-gradient") || same(f.as_slice(), b"repeating-radial-gradient")
+                    || same(f.as_slice(), b"repeating-conic-gradient");
+            }
+        }
+    }
+    false
+}
+
+/// Whether the first gradient in `v` is a radial one.
+fn is_radial(v: &[Tok]) -> bool {
+    for t in v {
+        if let Tok::Function(f) = t {
+            if gradient_name(f.as_slice()) {
+                return radial_name(f.as_slice());
+            }
+        }
+    }
+    false
+}
+
+/// A keyword of a position: its place as a percentage (millionths) and whether it is across
+/// (`Some(true)`), down (`Some(false)`) or either (`center`, `None`).
+fn place_word(w: &[u8]) -> Option<(i64, Option<bool>)> {
+    if same(w, b"left") {
+        Some((0, Some(true)))
+    } else if same(w, b"right") {
+        Some((100_000_000, Some(true)))
+    } else if same(w, b"top") {
+        Some((0, Some(false)))
+    } else if same(w, b"bottom") {
+        Some((100_000_000, Some(false)))
+    } else if same(w, b"center") {
+        Some((50_000_000, None))
+    } else {
+        None
+    }
+}
+
+/// One or two parts of a position (`at` …): the center, across and down.
+fn center_of(c: &[Vec<Tok>], b: &Basis) -> Option<[Len; 2]> {
+    let half = Len::Pct(50_000_000, 0);
+    // Each part: its length, and which way a keyword says it goes (a length, either).
+    let mut parts: Vec<(Len, Option<bool>)> = Vec::new();
+    let mut lengths: usize = 0;
+    for p in c {
+        if let [Tok::Ident(w)] = p.as_slice() {
+            let (pct, way) = place_word(w.as_slice())?;
+            parts.push((Len::Pct(pct, 0), way));
+            continue;
+        }
+        let s = length_in(p.as_slice(), false)?;
+        parts.push((len_of(s, b, Len::Px(0)), None));
+        lengths = lengths.saturating_add(1);
+    }
+    match parts.as_slice() {
+        [(l, way)] => if *way == Some(false) { Some([half, *l]) } else { Some([*l, half]) },
+        [(a, wa), (c2, wc)] => {
+            if *wa == Some(false) || *wc == Some(true) {
+                // `top left`: down first, both keywords.
+                if lengths > 0 || *wa == Some(true) || *wc == Some(false) {
+                    return None;
+                }
+                Some([*c2, *a])
+            } else {
+                Some([*a, *c2])
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A `radial-gradient`'s first argument, its ending shape and center, if it is one.
+fn radial_shape(c: &[Vec<Tok>], b: &Basis) -> Option<Radial> {
+    let mut g = Radial { circle: false, extent: FARTHEST_CORNER, size: None, at: [Len::Pct(50_000_000, 0); 2] };
+    let mut shape_given = false;
+    let mut extent_given = false;
+    let mut sizes: Vec<Len> = Vec::new();
+    let mut k: usize = 0;
+    while k < c.len() {
+        let p = c[k].as_slice();
+        if let [Tok::Ident(w)] = p {
+            let w = w.as_slice();
+            if same(w, b"at") {
+                g.at = center_of(c.get(k + 1..)?, b)?;
+                break;
+            }
+            if same(w, b"circle") || same(w, b"ellipse") {
+                if shape_given {
+                    return None;
+                }
+                shape_given = true;
+                g.circle = same(w, b"circle");
+            } else if same(w, b"closest-side") || same(w, b"closest-corner") || same(w, b"farthest-side") || same(w, b"farthest-corner") {
+                if extent_given || sizes.len() > 0 {
+                    return None;
+                }
+                extent_given = true;
+                g.extent = if same(w, b"closest-side") {
+                    CLOSEST_SIDE
+                } else if same(w, b"closest-corner") {
+                    CLOSEST_CORNER
+                } else if same(w, b"farthest-side") {
+                    FARTHEST_SIDE
+                } else {
+                    FARTHEST_CORNER
+                };
+            } else {
+                return None;
+            }
+        } else {
+            if extent_given {
+                return None;
+            }
+            let s = length_in(p, false)?;
+            sizes.push(len_of(s, b, Len::Px(0)));
+        }
+        k += 1;
+    }
+    match sizes.as_slice() {
+        [] => {}
+        [r] => {
+            // One size is a circle's radius, a length.
+            if shape_given && !g.circle {
+                return None;
+            }
+            if let Len::Pct(_, _) = r {
+                return None;
+            }
+            g.circle = true;
+            g.size = Some([*r, *r]);
+        }
+        [a, d] => {
+            if g.circle {
+                return None;
+            }
+            g.size = Some([*a, *d]);
+        }
+        _ => return None,
+    }
+    Some(g)
+}
+
+/// The arguments of the first gradient in `v`, split at its top-level commas.
+fn arguments(v: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut args: Vec<Vec<Tok>> = Vec::new();
+    let mut cur: Vec<Tok> = Vec::new();
+    let mut inside = false;
+    let mut depth: usize = 0;
+    for t in v {
+        if !inside {
+            if let Tok::Function(f) = t {
+                if gradient_name(f.as_slice()) {
+                    inside = true;
+                }
+            }
+            continue;
+        }
+        match t {
+            Tok::Function(_) | Tok::OpenParen => depth = depth.saturating_add(1),
+            Tok::CloseParen => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Tok::Comma => {
+                if depth == 0 {
+                    args.push(cur);
+                    cur = Vec::new();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    if inside {
+        args.push(cur);
+    }
+    args
+}
+
+/// An angle (`deg`, `rad`, `grad`, `turn`), in millidegrees.
+fn angle(t: &Tok) -> Option<i64> {
+    let Tok::Dimension(n, u) = t else {
+        return None
+    };
+    let x = number(n.as_slice())?.max(-1_000_000_000_000).min(1_000_000_000_000);
+    let u = u.as_slice();
+    if same(u, b"deg") {
+        Some(x / 1000)
+    } else if same(u, b"grad") {
+        Some(x * 9 / 10_000)
+    } else if same(u, b"turn") {
+        Some(x * 360 / 1000)
+    } else if same(u, b"rad") {
+        // 180 / π degrees a radian.
+        Some(x / 1000 * 572_958 / 10_000)
+    } else {
+        None
+    }
+}
+
+/// `to` and its sides: an angle for one side, a corner for two.
+fn sides(c: &[Vec<Tok>]) -> Option<Dir> {
+    let mut top = false;
+    let mut bottom = false;
+    let mut left = false;
+    let mut right = false;
+    let mut k: usize = 1;
+    while k < c.len() {
+        let w = match c[k].as_slice() {
+            [Tok::Ident(w)] => w.clone(),
+            _ => return None,
+        };
+        let w = w.as_slice();
+        if same(w, b"top") { top = true } else if same(w, b"bottom") { bottom = true } else if same(w, b"left") { left = true } else if same(w, b"right") { right = true } else { return None }
+        k += 1;
+    }
+    if (top && bottom) || (left && right) {
+        return None;
+    }
+    let vertical = top || bottom;
+    let horizontal = left || right;
+    if vertical && horizontal {
+        return Some(Dir::Corner(top, right));
+    }
+    if top { Some(Dir::Angle(0)) } else if right { Some(Dir::Angle(90_000)) } else if bottom { Some(Dir::Angle(180_000)) } else if left { Some(Dir::Angle(270_000)) } else { None }
+}
+
+/// A gradient's first argument without its `in <space> [<way> hue]`, which may stand before the
+/// rest or after it, and the way that says (CSS Images 4 §3.1).
+fn mixed_in(c: &[Vec<Tok>]) -> Option<(Vec<Vec<Tok>>, Option<Way>)> {
+    let mut rest: Vec<Vec<Tok>> = Vec::new();
+    let mut found: Option<Way> = None;
+    let mut until: usize = 0;
+    for (k, p) in c.iter().enumerate() {
+        if k < until {
+            continue;
+        }
+        if matches!(p.as_slice(), [Tok::Ident(w)] if same(w.as_slice(), b"in")) {
+            if found.is_some() {
+                return None;
+            }
+            let mut words: Vec<&[Tok]> = Vec::new();
+            for q in c.get(k..).unwrap_or(&[]) {
+                words.push(q.as_slice());
+            }
+            let (w, used) = color_mix::way(words.as_slice())?;
+            until = k.saturating_add(used);
+            // In the middle of the rest it is wrong.
+            if k > 0 && until < c.len() {
+                return None;
+            }
+            found = Some(w);
+            continue;
+        }
+        rest.push(p.clone());
+    }
+    Some((rest, found))
+}
+
+/// A gradient's direction or shape from the components of its first argument.
+fn direction(c: &[Vec<Tok>], kind: &Dir, b: &Basis) -> Option<Dir> {
+    match kind {
+        Dir::Conic(_) => conic_start(c, b).map(|k| Dir::Conic(k)),
+        Dir::Radial(_) => radial_shape(c, b).map(|r| Dir::Radial(r)),
+        _ => {
+            if let [Tok::Ident(w)] = c.first()?.as_slice() {
+                if same(w.as_slice(), b"to") {
+                    return sides(c);
+                }
+            }
+            match c {
+                [one] => match one.as_slice() {
+                    [t] => angle(t).map(|x| Dir::Angle(x)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The gradient in a `background-image`'s tokens, its colors as they are in `x`.
+pub fn gradient(v: &[Tok], b: &Basis, x: &Ctx) -> Option<Gradient> {
+    let args = arguments(v);
+    let conic = is_conic(v);
+    let ends = Radial { circle: false, extent: FARTHEST_CORNER, size: None, at: [Len::Pct(50_000_000, 0); 2] };
+    let mut dir = if is_radial(v) {
+        Dir::Radial(ends)
+    } else if conic {
+        Dir::Conic(Conic { from: 0, at: [Len::Pct(50_000_000, 0); 2] })
+    } else {
+        Dir::Angle(180_000)
+    };
+    let mut said: Option<Way> = None;
+    let mut stops: Vec<Stop> = Vec::new();
+    for (n, a) in args.iter().enumerate() {
+        let c = components(a.as_slice());
+        if c.len() == 0 {
+            return None;
+        }
+        if n == 0 {
+            let (rest, way) = mixed_in(c.as_slice())?;
+            said = way;
+            if rest.len() == 0 {
+                continue;
+            }
+            if let Some(d) = direction(rest.as_slice(), &dir, b) {
+                dir = d;
+                continue;
+            }
+            if way.is_some() {
+                return None;
+            }
+        }
+        // A stop: a color and up to two positions, before or after it; or a hint, a position alone.
+        let mut color: Option<Color> = None;
+        let mut at: Vec<Len> = Vec::new();
+        let mut after = false;
+        for part in c.as_slice() {
+            let p = part.as_slice();
+            if color.is_none() {
+                if let Some(s) = css::color::parse(p, x) {
+                    color = Some(s);
+                    after = at.len() > 0;
+                    continue;
+                }
+            }
+            if after {
+                return None;
+            }
+            if conic {
+                // A conic gradient's stops are at angles or percentages of a turn.
+                if let [t] = p {
+                    if let Some(a) = angle(t) {
+                        at.push(Len::Pct(a.saturating_mul(2500) / 9, 0));
+                        continue;
+                    }
+                }
+            }
+            at.push(len_of(length_in(p, false)?, b, Len::Px(0)));
+        }
+        if at.len() > 2 || (color.is_none() && at.len() != 1) {
+            return None;
+        }
+        if at.len() == 0 {
+            push_stop(&mut stops, Stop { color, at: None });
+        }
+        for &l in at.as_slice() {
+            push_stop(&mut stops, Stop { color, at: Some(l) });
+        }
+    }
+    // A hint stands between two colors.
+    let mut hinted = true;
+    let mut legacy = true;
+    for s in stops.as_slice() {
+        if hinted && s.color.is_none() {
+            return None;
+        }
+        hinted = s.color.is_none();
+        if let Some(c) = s.color {
+            legacy = legacy && c.legacy;
+        }
+    }
+    if hinted {
+        return None;
+    }
+    let way = said.unwrap_or(Way { space: if legacy { SRGB } else { OKLAB }, hue: SHORTER });
+    let bend = said.unwrap_or(Way { space: SRGB, hue: SHORTER });
+    Some(Gradient { dir, repeating: is_repeating(v), way, bend, stops })
+}
+
+fn push_stop(stops: &mut Vec<Stop>, s: Stop) {
+    if stops.len() >= STOPS {
+        // Past the last kept stop, the last color goes on: keep the latest as the last.
+        let _ = stops.pop();
+    }
+    stops.push(s);
+}
+
+/// Whether every gradient among the layers of `v` is one.
+pub fn valid(v: &[Tok]) -> bool {
+    let x = css::color::nominal();
+    for layer in layers_of(v).as_slice() {
+        let named = layer.iter().any(|t| matches!(t, Tok::Function(f) if gradient_name(f.as_slice())));
+        if named && gradient(layer.as_slice(), &crate::values::nominal(), &x).is_none() {
+            return false;
+        }
+    }
+    true
+}

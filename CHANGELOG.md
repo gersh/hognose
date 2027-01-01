@@ -5,8 +5,16 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
-- **The inspector says what Chromium's does.** On every element of the 489 box test pages its
-  values are `getComputedStyle`'s and its boxes Chromium's, but for 10 values of 430,059, each
+- **Every CSS color, and dark pages.** One parser reads all of CSS Color 4 and 5: `lab()`, `lch()`,
+  `oklab()`, `oklch()`, `hwb()`, `color()`, relative colors, `color-mix()` in any space,
+  `contrast-color()`, `alpha()`, `light-dark()` and the system colors, with `none` and math. The
+  cascade, SVG, gradients, `@supports`, transitions and canvas all use it. `color-mix()` was exact
+  only in a few cases before, and an inherited `currentcolor` was the parent's color.
+  Gradients blend in the space they name, and take color hints. `color-scheme` and its `<meta>` turn
+  the canvas, text, links, controls and system colors dark when a page asks; the reader is still taken to
+  prefer light. A new test compares thousands of colors with Chromium.
+- **The inspector says what Chromium's does.** On every element of the 501 box test pages its
+  values are `getComputedStyle`'s and its boxes Chromium's, but for 10 values of 432,242, each
   listed with its reason; about 2,900 differed, and the padding of every `<option>`, which the test
   hadn't looked at. Margins, padding, borders and `display` are
   the computed ones in the cases where the used ones are not.

@@ -29,6 +29,15 @@ CASES = [
     ('baselines', "x.font = '14px ' + F.sans; for (const [i, b] of ['top', 'middle', 'alphabetic', 'bottom'].entries())"
      " { x.textBaseline = b; x.fillText(b, 4 + i * 58, 40); }"),
     ('colour and alpha', "x.font = 'bold 30px ' + F.serif; x.fillStyle = 'rgba(0, 0, 255, 0.5)'; x.fillText('Blue', 10, 50);"),
+    ('colours of every kind', "for (const [i, c] of ['oklch(.7 .2 150)', 'lab(60 40 -40 / .5)', 'color(display-p3 1 0 0)', 'hwb(200 10% 20%)',"
+     " 'color-mix(in oklch, red, blue)', 'rgb(from teal b g r)', 'color-mix(in srgb, light-dark(red, lime), white)', 'canvastext', 'rebeccapurple']"
+     ".entries()) { x.fillStyle = c; x.fillRect(4 + i * 26, 10, 22, 60); }"),
+    ('colours that a canvas refuses', "x.fillStyle = '#0a0'; for (const c of ['light-dark(red, blue)', 'contrast-color(red)', 'accentcolor', 'var(--x)', 'inherit', 'red icc-color(x)', 'rgb(1 2)'])"
+     " x.fillStyle = c; x.fillRect(10, 10, 100, 60); x.fillStyle = 'currentcolor'; x.fillRect(120, 10, 100, 60);"),
+    ('gradient of modern colours', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0, 'oklch(.7 .2 30)'); g.addColorStop(1, 'lab(40 -30 -40)');"
+     " x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
+    ('gradient of old and modern colours, one see-through', "const g = x.createLinearGradient(0, 0, 240, 0); g.addColorStop(0, 'red'); g.addColorStop(.6, 'color(srgb 0 .5 .5 / .3)'); g.addColorStop(1, 'blue');"
+     " x.fillStyle = g; x.fillRect(0, 0, 240, 80);"),
     ('stroked', "x.font = 'bold 40px ' + F.sans; x.lineWidth = 1.5; x.strokeText('Ring', 20, 60);"),
     ('rotated', "x.font = '18px ' + F.sans; x.translate(120, 40); x.rotate(-0.3); x.fillText('Rotated', -35, 6);"),
     ('scaled', "x.font = '12px ' + F.serif; x.scale(2, 1.5); x.fillText('wide', 10, 30);"),

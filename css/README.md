@@ -79,6 +79,36 @@ per CSS pixel), `color`, `monochrome`, `hover`, `pointer`, `prefers-color-scheme
 are for `width`, `height` and `resolution` only. A width or height can be a `calc()` (in a
 range form, on the right of the name only).
 
+**Colors** (`src/color.rt`, CSS Color 4 and 5). One parser reads every `<color>`: names, hex, `rgb()`,
+`hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` in its nine spaces, `color-mix()`,
+relative colors (`rgb(from red r g b)`, `alpha(from red / .5)`), `light-dark()`, `contrast-color()`,
+the system colors and `currentcolor`, with `none`, old and new syntax, and math in any channel. The
+cascade, SVG, gradients, `@supports`, `@property`, canvas and the legacy attributes all ask it (the
+last for names and hex only). `color_space.rt` converts between the fifteen spaces, `color_mix.rt`
+blends two colors (`none` carried over, premultiplied, the four ways round the hue circle) and
+`color_text.rt` writes a computed color as `getComputedStyle` does. A color is kept in its own space,
+each channel in single precision, and becomes sRGB when it is painted, its channels cut to the
+gamut as Chromium cuts them (not the gamut mapping of Color 4 §13).
+
+Where Chromium and the specification part, these do as Chromium does:
+
+- a percentage below 0% or above 100% in `color-mix()` is refused, and cut when it is math;
+- `contrast-color()` is black or white by WCAG 2's contrast;
+- `hsl()` cuts a saturation or lightness over 100% when both are percentages and nothing is `none`;
+- the alpha of `rgb()` with commas is kept to a byte;
+- a hue that comes from `oklab()` is left between -180 and 180 degrees, which shows in `h * 2`.
+
+`tests/run_color_tests.py` compares thousands of values, and what they paint, with Chromium. What
+still differs is listed there with its reason: the hue of a gray that a conversion leaves, infinite
+channels, `currentcolor` after an old color with fractions, `hsl()` past 100% inside another color.
+None of this is proved: what is proved is that reading and mixing end and never panic.
+
+**`color-scheme`** (`src/scheme.rt`, CSS Color Adjustment 1). An element's used scheme is dark if its
+`color-scheme` has `dark` and not `light`, since the reader is taken to prefer light;
+`<meta name=color-scheme>` says what `normal` is. The system colors, `light-dark()`, the canvas,
+the default text and links, and the controls follow it. `forced-color-adjust` and
+`print-color-adjust` are known to `@supports`, and there is nothing for them to change.
+
 **`@container` rules** (`src/container.rt`). A rule in an `@container` block has the blocks'
 preludes (`Rule::queries`). `stylesheet_on` leaves these rules out; `compute_sized` and
 `generate_sized`, given the containers' sizes from a layout, offer them to the elements they hold
@@ -242,6 +272,7 @@ Twenty-three planted bugs were refused by the prover:
 | `src/matching.rt` | matching whole selectors |
 | `src/forms.rt` | the pseudo-classes of form controls, and `:defined` |
 | `src/supports.rt`, `src/supports_names.rt` | `@supports`, and the properties and values it knows |
+| `src/gradient.rt` | whether a gradient is one, for `@supports` |
 | `src/cascade.rt` | property values, the cascade, inheritance |
 | `src/ua.rt` | the user-agent style sheet |
 | `src/dump.rt` | the text dumps that `cssdump` prints, for the tests |

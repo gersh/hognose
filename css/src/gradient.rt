@@ -1,0 +1,146 @@
+//! Whether a gradient is one, for `@supports` (CSS Images 4 §3): its line or shape, the space it is
+//! blended in, and its stops and hints. `visual` reads what it is.
+
+use crate::color::{by_commas, pieces, trim, valid};
+use crate::color_mix::way;
+use crate::parse::lower;
+use crate::syntax::Tok;
+
+/// Whether the function `name` (in lower case) of `inside` is a gradient, if it is one of those
+/// without a prefix; those with one aren't checked.
+pub fn takes(name: &[u8], inside: &[Tok]) -> bool {
+    let kind = match name {
+        b"linear-gradient" | b"repeating-linear-gradient" => 0u8,
+        b"radial-gradient" | b"repeating-radial-gradient" => 1,
+        b"conic-gradient" | b"repeating-conic-gradient" => 2,
+        _ => return true,
+    };
+    let parts = by_commas(inside);
+    let mut stops: usize = 0;
+    // Whether the last was a stop: a hint must be between two.
+    let mut after = false;
+    for (k, part) in parts.iter().enumerate() {
+        let p = pieces(trim(part));
+        if p.iter().any(|x| valid(x)) {
+            if !stop(p.as_slice(), kind == 2) {
+                return false;
+            }
+            stops = stops.saturating_add(1);
+            after = true;
+        } else if k == 0 {
+            if !start(p.as_slice(), kind) {
+                return false;
+            }
+        } else {
+            let [one] = p.as_slice() else {
+                return false;
+            };
+            if !after || !place(one, kind == 2) {
+                return false;
+            }
+            after = false;
+        }
+    }
+    stops > 0 && after
+}
+
+/// A color with at most two places, before it or after.
+fn stop(p: &[&[Tok]], turn: bool) -> bool {
+    let colors = p.iter().filter(|x| valid(x)).count();
+    let inner = match p {
+        [_, c, _] => valid(c),
+        _ => false,
+    };
+    colors == 1 && p.len() <= 3 && !inner && p.iter().all(|x| valid(x) || place(x, turn))
+}
+
+/// A length or percentage, or an angle or percentage if `turn`, or math.
+fn place(x: &[Tok], turn: bool) -> bool {
+    match x {
+        [Tok::Percentage(_)] => true,
+        [Tok::Number(n)] => zero(n.as_slice()),
+        [Tok::Dimension(_, u)] => angle_unit(lower(u.as_slice()).as_slice()) == turn,
+        _ => math(x),
+    }
+}
+
+fn zero(n: &[u8]) -> bool {
+    n.iter().all(|c| matches!(*c, b'0' | b'.' | b'+' | b'-'))
+}
+
+fn angle_unit(u: &[u8]) -> bool {
+    u == b"deg" || u == b"grad" || u == b"rad" || u == b"turn"
+}
+
+fn math(x: &[Tok]) -> bool {
+    match x.first() {
+        Some(Tok::Function(f)) => !matches!(lower(f.as_slice()).as_slice(), b"url" | b"var"),
+        _ => false,
+    }
+}
+
+/// The first argument, if it isn't a stop: the line, the shape or the angle it starts from, with
+/// the space it is blended in before or after.
+fn start(p: &[&[Tok]], kind: u8) -> bool {
+    let Some(at) = p.iter().position(|x| is(x, b"in")) else {
+        return p.len() > 0 && shape(p, kind);
+    };
+    let Some((_, n)) = way(p.get(at..).unwrap_or(&[])) else {
+        return false;
+    };
+    let before = p.get(..at).unwrap_or(&[]);
+    let after = p.get(at.saturating_add(n)..).unwrap_or(&[]);
+    // It doesn't come within the rest.
+    if before.len() > 0 && after.len() > 0 {
+        return false;
+    }
+    let rest = if before.len() > 0 { before } else { after };
+    rest.len() == 0 || shape(rest, kind)
+}
+
+fn is(x: &[Tok], w: &[u8]) -> bool {
+    match x {
+        [Tok::Ident(i)] => lower(i.as_slice()).as_slice() == w,
+        _ => false,
+    }
+}
+
+fn across(x: &[Tok]) -> bool {
+    is(x, b"left") || is(x, b"right")
+}
+
+fn down(x: &[Tok]) -> bool {
+    is(x, b"top") || is(x, b"bottom")
+}
+
+fn shape(p: &[&[Tok]], kind: u8) -> bool {
+    if kind == 0 {
+        return match p {
+            [a] => place(a, true) && !matches!(*a, [Tok::Percentage(_)]),
+            [to, a] => is(to, b"to") && (across(a) || down(a)),
+            [to, a, b] => is(to, b"to") && ((across(a) && down(b)) || (down(a) && across(b))),
+            _ => false,
+        };
+    }
+    let (own, rest) = match p.iter().position(|x| is(x, b"at")) {
+        Some(at) => (p.get(..at).unwrap_or(&[]), p.get(at.saturating_add(1)..)),
+        None => (p, None),
+    };
+    if let Some(r) = rest {
+        let fine = r.iter().all(|x| across(x) || down(x) || is(x, b"center") || place(x, false));
+        if r.len() == 0 || r.len() > 4 || r.len() == 3 || !fine {
+            return false;
+        }
+    }
+    if kind == 2 {
+        return match own {
+            [] => true,
+            [from, a] => is(from, b"from") && place(a, true) && !matches!(*a, [Tok::Percentage(_)]),
+            _ => false,
+        };
+    }
+    let round = own.iter().filter(|x| is(x, b"circle") || is(x, b"ellipse")).count();
+    let extent = own.iter().filter(|x| is(x, b"closest-side") || is(x, b"closest-corner") || is(x, b"farthest-side") || is(x, b"farthest-corner")).count();
+    let sizes = own.iter().filter(|x| place(x, false)).count();
+    round <= 1 && extent <= 1 && sizes <= 2 && (extent == 0 || sizes == 0) && round.saturating_add(extent).saturating_add(sizes) == own.len()
+}

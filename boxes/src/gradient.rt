@@ -2,12 +2,17 @@
 //! `raster::Canvas::gradient` (CSS Images §3.1), and a `radial-gradient`'s center, radii and
 //! stops, for `raster::Canvas::radial` (§3.2).
 
+use core::num::casts::FloatCast;
 use crate::block::{add, clamp, resolve, sub};
 use crate::paint::{Item, big};
 use crate::Doc;
 use raster::Shape;
 use raster::gradient::Stop;
-use visual::decor::{CLOSEST_CORNER, CLOSEST_SIDE, Dir, FARTHEST_SIDE, Gradient, Radial, STOPS};
+use css::color::Color;
+use css::color_mix::{SHORTER, Way, blended};
+use css::color_space::{HSL, LAB, OKLAB, SRGB};
+use css::math::{over, plus, times};
+use visual::gradient::{CLOSEST_CORNER, CLOSEST_SIDE, Dir, FARTHEST_SIDE, Gradient, Radial, STOPS};
 
 /// sin(d°) for d from 0 to 90, in 1/65536ths.
 const SIN: [i64; 91] = [
@@ -100,19 +105,19 @@ pub fn item(d: &Doc, g: &Gradient, area: Shape) -> Option<Item> {
         let h = clamp(area.h).max(0);
         let cx = resolve(d, k.at[0], w).unwrap_or(w / 2);
         let cy = resolve(d, k.at[1], h).unwrap_or(h / 2);
-        let stops = placed(d, g, raster::conic::TURN)?;
+        let (stops, repeat) = placed(d, g, raster::conic::TURN)?;
         let from = k.from.max(-(1 << 40)).min(1 << 40).saturating_mul(128) / 125;
-        return Some(Item::Conic { shape: big(area), cx: add(area.x, cx), cy: add(area.y, cy), from, stops, repeat: g.repeating });
+        return Some(Item::Conic { shape: big(area), cx: add(area.x, cx), cy: add(area.y, cy), from, stops, repeat });
     }
     if let Dir::Radial(r) = g.dir {
         let (cx, cy, rx, ry) = ellipse(d, &r, area.w, area.h);
-        let stops = placed(d, g, rx)?;
-        return Some(Item::Radial { shape: big(area), cx: add(area.x, cx), cy: add(area.y, cy), rx, ry, stops, repeat: g.repeating });
+        let (stops, repeat) = placed(d, g, rx)?;
+        return Some(Item::Radial { shape: big(area), cx: add(area.x, cx), cy: add(area.y, cy), rx, ry, stops, repeat });
     }
     let (dx, dy) = direction(g.dir, area.w, area.h);
     let length = clamp(along(area.w, dx)).saturating_add(clamp(along(area.h, dy)));
-    let stops = placed(d, g, length)?;
-    Some(Item::Gradient { shape: big(area), dx, dy, stops, repeat: g.repeating })
+    let (stops, repeat) = placed(d, g, length)?;
+    Some(Item::Gradient { shape: big(area), dx, dy, stops, repeat })
 }
 
 /// `a × √2`.
@@ -169,77 +174,200 @@ fn hypot(a: i64, b: i64) -> i64 {
     root(a.saturating_mul(a).saturating_add(b.saturating_mul(b))).saturating_mul(4)
 }
 
-/// Gradient `g`'s stops along a line `length` long (CSS Images §3.4.3: a first stop without a
-/// place is at 0, a last one at the end, one before an earlier one moves to it, and those
-/// between are spread evenly).
-fn placed(d: &Doc, g: &Gradient, length: i64) -> Option<Vec<Stop>> {
-    let n = g.count.min(STOPS);
-    if n < 2 {
-        return None;
-    }
-    // Each stop's place, if it has one, at least the one before it.
-    let mut at: [Option<i64>; 8] = [None; 8];
-    let mut most = i64::MIN;
-    let mut k: usize = 0;
-    while k < n && k < 8 {
-        let given = match g.stops.get(k) {
-            Some(s) => match s.at {
-                Some(l) => resolve(d, l, length),
-                None => None,
-            },
-            None => None,
-        };
-        let given = if k == 0 && given.is_none() {
-            Some(0)
-        } else if k + 1 == n && given.is_none() {
-            Some(length)
-        } else {
-            given
-        };
-        if let Some(x) = given {
-            let x = clamp(x).max(most);
-            most = x;
-            at[k] = Some(x);
-        }
-        k += 1;
-    }
-    // Those without one, spread evenly between the ones around them.
-    let mut stops: Vec<Stop> = Vec::new();
-    let mut last: i64 = 0;
-    let mut last_k: usize = 0;
-    let mut k: usize = 0;
-    while k < n && k < 8 {
-        let x = match at[k] {
-            Some(x) => {
-                last = x;
-                last_k = k;
-                x
-            }
+/// Gradient `g`'s stops along a line `length` long, which crosses `length / 64` pixels or is a
+/// turn's, and whether they repeat: with more between them where the colors between two aren't a
+/// straight way in sRGB.
+fn placed(d: &Doc, g: &Gradient, length: i64) -> Option<(Vec<Stop>, bool)> {
+    let at = places(d, g, length);
+    let given = g.stops.as_slice();
+    // The colors, each with its place and the hint after it.
+    let mut list: Vec<(Color, i64, Option<i64>)> = Vec::new();
+    for (k, s) in given.iter().enumerate() {
+        let x = at.get(k).copied().unwrap_or(0);
+        match s.color {
+            Some(c) => list.push((c, x, None)),
             None => {
-                let (next, j) = next_place(&at, k, n, last);
-                let steps = j.saturating_sub(last_k).max(1).min(8) as i64;
-                let step = k.saturating_sub(last_k).min(8) as i64;
-                add(last, clamp(next.saturating_sub(last)).saturating_mul(step) / steps)
+                if let Some(p) = list.last_mut() {
+                    p.2 = Some(x);
+                }
             }
-        };
-        let argb = match g.stops.get(k) {
-            Some(s) => s.argb,
-            None => 0,
-        };
-        stops.push(Stop { argb, at: x });
-        k += 1;
+        }
     }
-    Some(stops)
+    let mut all: Vec<(Color, i64)> = Vec::new();
+    let mut bent = false;
+    for (k, &(c, x, hint)) in list.iter().enumerate() {
+        // (What a hint is beside is taken to `hsl()` as `color-mix()` does, not as `matched`.)
+        let c = if g.bend.space == HSL && (bent || hint.is_some()) { c.to(HSL) } else { c };
+        bent = hint.is_some();
+        all.push((c, x));
+        if let (Some(h), Some(&(e, y, _))) = (hint, list.get(k.saturating_add(1))) {
+            hinted(&mut all, (c, x), (e, y), h, g.bend);
+        }
+    }
+    let (&(first, from), &(last, to)) = (all.first()?, all.last()?);
+    let mut out: Vec<Stop> = Vec::new();
+    // One that repeats over nothing is its last color, and doesn't repeat.
+    let repeat = g.repeating && from < to;
+    if g.repeating && !repeat {
+        all = [(last, to)].to_vec();
+    }
+    let (first, from) = *all.first()?;
+    // What is `none` in a stop is as in the other one of the two it is between. But Chromium
+    // starts a line with the first one's color with 0 for it.
+    let only = first.to(g.way.space);
+    let only = only.with_alpha(Some(only.known(3).unwrap_or(1.0)));
+    let next = match all.get(1) {
+        Some(n) => n.0,
+        None => only,
+    };
+    if !repeat && from > 0 && first.missing != 0 {
+        let (x, _) = matched(&first, &next, g.way);
+        let way = Way { hue: SHORTER, ..g.way };
+        between(&mut out, (first.filled(), 0), (blended(&x, &x, g.way.space, 0.0).filled(), from), way, length);
+    }
+    for (k, &(c, x)) in all.iter().enumerate() {
+        let Some(&(e, y)) = all.get(k.saturating_add(1)) else {
+            break;
+        };
+        if g.way.space == SRGB && c.whole() && e.whole() {
+            put(&mut out, c.argb(), x);
+            put(&mut out, e.argb(), y);
+        } else {
+            between(&mut out, (c, x), (e, y), g.way, length);
+        }
+    }
+    // (A single one is opaque if its alpha is `none`.)
+    if all.len() == 1 {
+        put(&mut out, only.argb(), to);
+    }
+    Some((out, repeat))
 }
 
-/// The next stop after `k` (of `n`) with a place: its place and number (`last` and `n` if none).
-fn next_place(at: &[Option<i64>; 8], k: usize, n: usize, last: i64) -> (i64, usize) {
-    let mut j = k.saturating_add(1);
-    while j < n && j < 8 {
-        if let Some(x) = at[j] {
-            return (x, j);
+/// `css::color_mix::matched` as Chromium has it in a gradient, where a color out of sRGB's
+/// gamut that comes to `hsl()` with a saturation below 0 (past white or black) keeps it, with the
+/// opposite hue: not so in `color-mix()`.
+fn matched(a: &Color, b: &Color, way: Way) -> ([Option<f64>; 4], [Option<f64>; 4]) {
+    let of = |c: &Color| {
+        let h = c.to(way.space);
+        match (way.space == HSL && c.space != HSL, h.known(0), h.known(1), h.known(2)) {
+            (true, Some(x), Some(s), Some(l)) if l < 0.0 || l > 100.0 => Color::new(HSL, [Some(if x < 180.0 { plus(x, 180.0) } else { minus(x, 180.0) }), Some(times(s, -1.0)), Some(l)], h.known(3), false),
+            _ => h,
         }
-        j += 1;
+    };
+    // One with a `none` has no lightness below 0 when it is made whole.
+    let least = |c: Color, from: &Color| match c.known(0) {
+        Some(l) if l < 0.0 && from.missing != 0 && (way.space == OKLAB || way.space == LAB) => Color::new(c.space, [Some(0.0), c.known(1), c.known(2)], c.known(3), false),
+        _ => c,
+    };
+    css::color_mix::matched(&least(of(a), a), &least(of(b), b), way)
+}
+
+/// A stop, unless it is the last one again.
+fn put(out: &mut Vec<Stop>, argb: u32, at: i64) {
+    if let Some(s) = out.last() {
+        if s.argb == argb && s.at == at {
+            return;
+        }
     }
-    (last, n)
+    out.push(Stop { argb, at });
+}
+
+/// The stops that stand for a hint at `h` between `a` and `b` (§3.5.3), on its curve.
+fn hinted(all: &mut Vec<(Color, i64)>, a: (Color, i64), b: (Color, i64), h: i64, way: Way) {
+    if b.1 <= a.1 {
+        return;
+    }
+    if h <= a.1 || h >= b.1 {
+        // All of it after the hint, or before.
+        all.push(if h <= a.1 { (b.0, h) } else { (a.0, h) });
+        return;
+    }
+    let span = f64::rounded_from(clamp(sub(b.1, a.1)));
+    let (x, y) = css::color_mix::matched(&a.0, &b.0, way);
+    for (t, w) in curve(over(f64::rounded_from(clamp(sub(h, a.1))), span)) {
+        let at: i64 = FloatCast::cast(times(t, span));
+        all.push((blended(&x, &y, way.space, w), add(a.1, at)));
+    }
+}
+
+fn minus(a: f64, b: f64) -> f64 {
+    plus(a, times(b, -1.0))
+}
+
+/// The curve of a hint at `h` of the way: t to the power log½ / log h (§3.5.3), at the nine points
+/// that Chromium takes, going straight between them.
+fn curve(h: f64) -> [(f64, f64); 9] {
+    let power = over(0.5f64.ln(), h.ln());
+    let rest = minus(1.0, h);
+    let mut out: [(f64, f64); 9] = [(1.0, 1.0); 9];
+    for k in 0..9usize {
+        let j = f64::rounded_from(k as i64);
+        // Two thirds of the shorter side, and seven places nearest the hint on the longer one.
+        let x = if h > rest {
+            if k < 7 { over(times(h, plus(7.0, j)), 13.0) } else { plus(h, over(times(rest, minus(j, 6.0)), 3.0)) }
+        } else if k < 2 {
+            over(times(h, plus(j, 1.0)), 3.0)
+        } else {
+            plus(h, over(times(rest, minus(j, 2.0)), 13.0))
+        };
+        out[k] = (x, x.powf(power));
+    }
+    out
+}
+
+/// The most stops between two, and in all.
+const FINEST: i64 = 512;
+const MOST: usize = 3500;
+
+/// The stops from `a` to `b` (each a color and its place), which take from one another what is
+/// `none` in them: the colors between them the way that `way` goes (CSS Images 4 §3.1.1).
+fn between(out: &mut Vec<Stop>, a: (Color, i64), b: (Color, i64), way: Way, length: i64) {
+    let (x, y) = matched(&a.0, &b.0, way);
+    put(out, blended(&x, &y, way.space, 0.0).argb(), a.1);
+    let span = clamp(sub(b.1, a.1));
+    if span > 1 && out.len() < MOST {
+        // Two for each pixel, and for a turn's as many as can be.
+        let n = if length == raster::conic::TURN { FINEST } else { (span / 32).max(8).min(FINEST) };
+        let n = n.min(span).max(1);
+        for k in 1..n {
+            let t = over(f64::rounded_from(k), f64::rounded_from(n));
+            let step = (span.saturating_mul(k) / n).max(0).min(span);
+            out.push(Stop { argb: blended(&x, &y, way.space, t).argb(), at: add(a.1, step) });
+        }
+    }
+    put(out, blended(&x, &y, way.space, 1.0).argb(), b.1);
+}
+
+/// Where each of `g`'s stops and hints is along a line `length` long (CSS Images §3.4.3: a first
+/// stop without a place is at 0, a last one at the end, one before an earlier one moves to it, and
+/// those between are spread evenly).
+fn places(d: &Doc, g: &Gradient, length: i64) -> Vec<i64> {
+    let stops = g.stops.as_slice();
+    let n = stops.len();
+    let mut out: Vec<i64> = Vec::new();
+    let mut most = i64::MIN;
+    for (k, s) in stops.iter().enumerate() {
+        let given = match s.at {
+            Some(l) => resolve(d, l, length),
+            None => None,
+        };
+        let given = match given {
+            None if k == 0 => Some(0),
+            None if k.saturating_add(1) == n => Some(length),
+            x => x,
+        };
+        let Some(x) = given else {
+            continue;
+        };
+        let x = clamp(x).max(most);
+        // Those before it without one, spread evenly from the last.
+        let from = out.last().copied().unwrap_or(x);
+        let steps = k.saturating_sub(out.len()).saturating_add(1).max(1).min(STOPS) as i64;
+        for j in 1..steps {
+            out.push(add(from, clamp(sub(x, from)).saturating_mul(j) / steps));
+        }
+        out.push(x);
+        most = x;
+    }
+    out
 }
