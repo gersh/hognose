@@ -30,7 +30,7 @@ The page machinery `browse` (the text browser) and `gui` (the graphical one) sha
 - `settle`, `serve` and `pump` run a live page's scripts for the fuel they are given in all, and
   stop scripts that never wait (`jsdom::halt`) by the processor time they take (`effort.rt`, so a
   busy machine stops nobody): `STILL_MICROS` (8 s) without a change to the page, `BUSY_MICROS`
-  (30 s) in all. `Fetcher::cancel` ends the scripts of a load nobody wants any more, at the next
+  (10 s) in all. `Fetcher::cancel` ends the scripts of a load nobody wants any more, at the next
   step of `WINDOW_FUEL`.
 - `shared.rt`: what the browser's fetchers have in common (cookies, storage, cache, connections),
   behind one lock that is held for a moment and never during a fetch, so that pages load and

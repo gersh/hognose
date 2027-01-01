@@ -98,7 +98,7 @@ the page the last one left.
 - **Pages that run on** are stopped, and a notice along the lower edge says what was
   (`stopped.rt`):
   - scripts that never wait (a loop, promises that queue themselves, a regular expression, a
-    worker): after 8 s of processor time that changes nothing on the page, or 30 s in all. The
+    worker): after 8 s of processor time that changes nothing on the page, or 10 s in all. The
     engine's memory is freed, and the page stays, its links and fields working as on a page
     without scripts;
   - a layout, with its painting, that takes 8 s of processor time (`watch.rt`), or that has more

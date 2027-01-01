@@ -43,10 +43,14 @@ new; the README has what is verified and how it is tested.
   has no size of its own, and `justify-content: start` keeps its auto columns narrow; a block with
   a line of no height keeps the margins around it apart; a spanning cell that starts in a
   collapsed column has the spacing before it.
-- **A translator from WebAssembly to Rattle, not used yet.** `wasm/aot/translate.py` writes the
-  script engine's functions as Rattle code, which is proved to end, never to panic and to stay
-  within its memory with no proof written by hand. It is the first step to scripts that run as
-  native code; that the code does what the module does is tested, not proved.
+- **Scripts run as native code, 6 to 36 times faster.** The script engine's WebAssembly is translated
+  to Rattle when the browser is built (`wasm/aot/translate.py`), and the prover checks that the result ends,
+  never panics and stays within the engine's memory, with no proof written by hand. The interpreter
+  runs the rest and goes on when native code pauses or needs the browser. **That native code computes the same
+  as the module is proved for 81 of the engine's 1,329 functions, small ones, and tested for the
+  others**: the spec tests, random modules against wasmtime, QuickJS-ng's tests and the page tests go through the
+  translator. The README's Assumptions say what that means. Only the engine that was translated runs so;
+  `--define=native=off` builds without. Snapshots go on working.
 - **All pages together under 1 GB.** The graphical browser has one account for the memory its
   pages take (`budget`): engines, documents, layouts, pictures, canvases, responses and the cache
   each hold a grant, and it is proved that the grants and what is left add up to the total, and

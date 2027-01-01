@@ -16,10 +16,11 @@ It is two browsers today, sharing one engine:
 The engine parses real pages with proved-safe code: HTML, CSS, layout, URLs (with international
 domain names), HTTP, character decoding, cookies, images and fonts. The proofs rule out
 out-of-bounds access, overflow and panics on every input, and for most crates they also prove
-that every loop ends. JavaScript runs in QuickJS inside a WebAssembly interpreter that is itself
-proved safe, so a bug in the engine stays in its sandbox.
+that every loop ends. JavaScript runs in QuickJS, compiled to WebAssembly and then translated to
+Rattle code that is proved to stay within its own memory, with a WebAssembly interpreter, proved
+safe too, for the rest. So a bug in the engine stays in its sandbox.
 
-It isn't a full browser yet: large sites don't all look right, JavaScript is slow, and the window
+It isn't a full browser yet: large sites don't all look right, and the window
 is basic. [ROADMAP.md](ROADMAP.md) says what is verified and what isn't, what is missing, and the
 plan to get there.
 
@@ -79,7 +80,7 @@ whose build fails unless the proofs check.
 | Content Security Policy (CSP 3): the page's headers and `<meta>` policies, checked before each script, style sheet, image and script request (and again at each redirect), and each inline script, `<style>`, event handler, `javascript:` URL and `eval` | `csp`, `loader`, `jsdom` | total; `allows` is proved against a spec written from CSP §6.6 and §6.7: a load is let in only if every policy's governing directive (the fallback of §6.8.3) has a source that matches the URL by scheme, host (`*.` too), port and path, or the policy has no such directive; `'none'` allows nothing, `'self'` only the page's scheme (or `https:` for an `http:` page), `*` only `http:`, `https:` and the page's scheme, and keyword sources no URL | a live session whose page has two policies: an inline style, a script without its nonce, an inserted script, another origin's script and response, a fetch redirected to another origin, an event handler, `eval`, function constructors and a string timer are all stopped, the rest runs; and the same policy holds in `--dump` |
 | What a page may load: no `http:` parts on an `https:` page (W3C Mixed Content) but from this machine, and no local files from a web page, checked at every redirect | `cors` (`mixed`), `net` | total; `allowed` is proved to refuse a `file:` URL to a page that isn't one, and an `http:` part of an `https:` page from any host but `localhost` and `127.0.0.1` | an https page's three style sheets over loopback: the two blocked ones are never asked for |
 | CORS for scripts' requests (Fetch §4.10): `Origin`, credentials modes, preflights, the response check | `cors`, `loader` | total; a script is given a response only if it is from the page's own origin or its `Access-Control-Allow-Origin` allows the page (not `*` with credentials, and with `Access-Control-Allow-Credentials: true` when credentials went) | a live session against two origins on loopback: 15 cases, including a preflight, credentials, a redirect to another origin, and a same-origin request redirected away (refused in `same-origin` mode, and without its cookies otherwise) |
-| Scripts in their box: page scripts run only in QuickJS compiled to WebAssembly, on the proved interpreter, over an in-memory WASI world; each hop of a script's request (redirects too) goes through `csp::gate` | `jsdom`, `wasm`, `wasi`, `csp` (`gate`), `cookie`, `storage`, `net` | the crates a script's reach goes through are total, so they make no system call: a script acts only on its own `Page`. Proved: a hop goes out only if every policy of the page allows its URL for the request's kind, a `same-origin` request only to the page's own origin, and cookies only with `include`, or with `same-origin` to the page's own origin; `document.cookie` reads only cookies that keep the sending policy and stores only ones that keep the storage policy, for the document's own host and never as HTTP, and no call of a script changes whose cookies those are; a page is lent only its own origin's `localStorage` | `tests/run_box_checks.py`: the crates stay total, no native code is built, the engine imports nothing but `dom.call`, every script request carries its gate (7 planted breaks, all caught) |
+| Scripts in their box: page scripts run only in QuickJS compiled to WebAssembly, on the proved interpreter and in Rattle code translated from that module (proved safe, see [Assumptions](#assumptions)), over an in-memory WASI world; each hop of a script's request (redirects too) goes through `csp::gate` | `jsdom`, `wasm`, `wasi`, `csp` (`gate`), `cookie`, `storage`, `net` | the crates a script's reach goes through are total, so they make no system call: a script acts only on its own `Page`. Proved: a hop goes out only if every policy of the page allows its URL for the request's kind, a `same-origin` request only to the page's own origin, and cookies only with `include`, or with `same-origin` to the page's own origin; `document.cookie` reads only cookies that keep the sending policy and stores only ones that keep the storage policy, for the document's own host and never as HTTP, and no call of a script changes whose cookies those are; a page is lent only its own origin's `localStorage` | `tests/run_box_checks.py`: the crates stay total, the translated ones too, no C or C++ is built, the engine imports nothing but `dom.call`, every script request carries its gate (8 planted breaks, all caught) |
 | `<canvas>` 2D drawing: paths (lines, arcs, curves), fills and strokes (miter, bevel and round joins, dashes), transforms, text (`fillText`, `strokeText`, `measureText`) in the browser's fonts, linear, radial and conic gradients, images (`new Image()`, `<img>` load events and sizes) drawn with `drawImage` and patterns, clipping, shadows, compositing operators and blend modes, `getImageData` and `putImageData`, `toDataURL` and `toBlob` (PNG), shown in the window | `jsdom` (`canvas.rt`, `composite.rt`, `images.rt`, `sample.rt`, `shadow.rt`), `font`, `image` | total; a page never has more than 64 canvases (none bigger than 2²² pixels) or 256 images; a text layout's answer is bounded; a tainted canvas never gives its pixels or its PNG to scripts (that another origin's image taints it is tested, not proved) | a page test that reads pixels back; text, gradients, images, clips, strokes, shadows and compositing against Chromium, 73 drawings each ≥ 99% of pixels, 8 `measureText`s; taint across two origins in a live session; a GUI session |
 | `localStorage` (HTML's Web Storage), kept between pages and runs with `--storage FILE`: a page gets only its own origin's items, within a 5 MB quota | `storage` | total; each origin's area is proved to stay within its quota | WPT `webstorage`: 1,259/1,297 subtests; a page test (what a page sees, the quota, the file it leaves); a live test across runs and origins |
 | Images: PNG (every type and depth, Adam7, `tRNS`), GIF (the first frame), JPEG (baseline, progressive, lossless; decoded as libjpeg-turbo does), WebP (lossy, lossless, alpha) | `image`, `webp` | total; every image returned is `width × height` RGBA under a pixel limit; inflate is Rattle's zlib, proved against RFC 1950/1951 | pixel for pixel against Pillow: PNG 335/335, GIF 37/37 (1 known difference), JPEG 62/62 (1 arithmetic-coded file refused), WebP files of every kind Pillow writes; 30,000 fuzzed files |
@@ -346,8 +347,9 @@ The full build (with a 32 GiB bootstrap) has not been run in a container yet, no
 2. **Pages load quickly:** drawing as content arrives, and resources in parallel. (Pages already
    load in the background, connections are kept open, responses come compressed, and a cache
    reuses them, kept in a file between runs with `--cache FILE`.)
-3. **Faster JavaScript:** it runs 60–100× slower than native QuickJS today. Tune the
-   interpreter, snapshot the engine, and later a verified compiler from WebAssembly.
+3. **Faster JavaScript:** the engine runs as native code now, 2–4× slower than QuickJS built with a
+   C compiler on five small benchmarks (it was 50–70× on the interpreter). Left: prove more of that code
+   equal to its WebAssembly (see [Assumptions](#assumptions)).
 4. **More of the web platform for scripts:** done for now (CORS, key events and focus, a lasting
    `localStorage`, the History API, and canvas with text, gradients, images and patterns).
 5. **A real window:** native X11, resizing, zoom, find, selection, tabs, signed installers.
@@ -563,6 +565,30 @@ which the type checker, not a proof, keeps
 other crates from touching. The build was checked to refuse both. It also takes the loader's
 word that it passes `readable` the response's own URL and headers (`cors/README.md`).
 
+**Scripts run in translated code.** For speed, most of the script engine doesn't run in the proved
+interpreter: `wasm/aot/translate.py`, which is not verified, translates the engine's WebAssembly
+to Rattle when the browser is built. What that
+rests on:
+
+- **Proved, of all the translated code:** it never panics, always ends, reads and writes only the
+  engine's own memory, and makes no system call. The prover checks the translator's output, so this
+  doesn't rest on the translator being right.
+- **Proved, of 81 of the engine's 1,329 functions** (small ones, 0.4% of its code): a call that ends
+  gives the result, memory and globals that the function's instructions give, or traps where they do.
+  That rests on a small specification of those instructions (`wasm/aot/exact/specs/Lib.antt`) and on
+  the script that writes a function's instructions down for the prover (`wasm/aot/exact.py`).
+- **Not proved, of all the other functions:** that the translated code computes the same as the
+  module. That rests on the translator being right and on the tests, which compare it with the
+  interpreter and wasmtime ([wasm/README.md](wasm/README.md#ahead-of-time-translation)). If the
+  translator had a bug there, a script could compute a wrong result, or do what the engine
+  wouldn't have let it do; it still couldn't leave the engine's memory, or do more than ask the
+  browser for what any script may ask.
+- That the interpreter computes what WebAssembly says isn't proved either; that is tested too.
+
+The translated code is used only for the module it was made from, which the browser tells by a
+sum of the file's bytes (64 bits, not a cryptographic hash). Any other module runs on the
+interpreter alone. `bazel build --define=native=off` builds a browser without translated code.
+
 Within those assumptions, one input is tested rather than proved: the correctness of the generated entity
 table.
 
@@ -666,7 +692,8 @@ Apache-2.0; see [LICENSE](LICENSE). The vendored `cli` crate and zlib are also A
 named-reference data is CC BY 4.0 (below), and the DejaVu fonts in `third_party/dejavu` are under
 the Bitstream Vera license, with DejaVu's changes in the public domain (its `LICENSE`). Brotli's
 static dictionary and transforms (`brotli/src/dict.rt`, `brotli/src/tables.rt`) are © the
-Brotli Authors, MIT (`brotli/LICENSE.brotli`). GNU
+Brotli Authors, MIT (`brotli/LICENSE.brotli`), and QuickJS-ng, compiled in `jsrun/engine/qjs.wasm`
+and `jsdom/engine/engine.wasm`, is MIT too (`jsrun/engine/LICENSE`). GNU
 FreeFont's FreeSans and FreeSerif in `third_party/freefont` are separate files under the GPL,
 version 3 or later, with the Special Font Exception (its `LICENSE`). Two
 generated data files are under the Mozilla Public License 2.0: the Public Suffix List

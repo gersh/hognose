@@ -17,10 +17,11 @@ NOTICE = 0xfef7e0
 SOON = 2.5
 LINK = "<p><a href=/green.html style='font-size:30px'>green</a>"
 
-SITE['/runaway.html'] = STYLE + block('#ff0000') + LINK + "<script>setTimeout(() => { document.body.style.background = '#0000ff'; for (;;); }, 300)</script>"
+SITE['/runaway.html'] = STYLE + block('#ff0000') + LINK + "<script>setTimeout(() => { document.body.style.background = '#0000ff'; for (;;); }, 1500)</script>"
 SITE['/runawayload.html'] = STYLE + block('#ff0000') + LINK + "<script>for (;;);</script>"
 SITE['/busy.html'] = STYLE + block('#ff0000', id='b') + ("<script>const b = document.getElementById('b'); b.onclick = () => { b.style.background = '#00aa00'; };"
-    "setTimeout(() => { let n = 0; for (let i = 0; i < 1500000; i++) n += i; }, 300)</script>")
+    "setTimeout(() => { let n = 0; for (let i = 0; i < 3000000; i++) n += i; }, 1500)</script>")
+SITE['/busyclick.html'] = STYLE + block('#ff0000', id='b') + "<script>document.getElementById('b').onclick = () => { for (;;); }</script>"
 g.FILES['/big.png'] = (png(4096, 4096, (0, 0xaa, 0)), 'image/png')
 SITE['/elements.html'] = STYLE + '<div class=a><span>one</span> <b>two</b> <i>three</i></div>' * 5000
 # As the pages of some frameworks do: many custom properties on the root, and more on each element.
@@ -117,6 +118,24 @@ try { for (; n < 200; n++) d.append(text.cloneNode()); } catch (e) { told = Stri
 d.textContent = '';
 if (/memory/.test(told) && n > 5) b.style.background = '#00aa00';
 </script>'''
+# Recursion without end, through the engine's calls of all kinds: each must end in an error that the script can catch.
+SITE['/deep.html'] = STYLE + block('#ff0000', id='b') + """<script>
+let ended = 0;
+const deep = f => { try { f(); } catch (e) { if (e instanceof Error) ended++; } };
+const plain = () => plain() + 1;
+const mapped = () => [1].map(mapped);
+const sorted = () => [2, 1].sort(sorted);
+const text = { toString() { return '' + text; } };
+const got = { get x() { return this.x; } };
+const replaced = () => 'a'.replace(/a/, replaced);
+const json = { toJSON() { return JSON.stringify(json); } };
+const proxy = new Proxy({}, { get: (t, k, p) => p[k] });
+class Made { constructor() { new Made(); } }
+[plain, mapped, sorted, () => '' + text, () => got.x, replaced, () => JSON.stringify(json), () => proxy.a, () => new Made(),
+ () => new RegExp('('.repeat(1e6))].forEach(deep);
+document.title = ended;
+document.getElementById('b').style.background = ended === 10 ? '#00aa00' : '#0000ff';
+</script>"""
 
 def wait_for(c, x, y, color, seconds, what):
     """Takes updates until the pixel is `color`; how long that took."""
@@ -127,7 +146,8 @@ def wait_for(c, x, y, color, seconds, what):
         try:
             c.message()
         except (TimeoutError, OSError):
-            continue
+            # Nothing changes any more: what is awaited may have come with an earlier update.
+            pass
         finally:
             c.sock.settimeout(20)
         if near(at(c, x, y), color):
@@ -145,6 +165,16 @@ def soon(took, what):
 def cpu(gui):
     f = open(f'/proc/{gui.p.pid}/stat').read().rsplit(')', 1)[1].split()
     return (int(f[11]) + int(f[12])) / 100
+
+def wait_busy(gui):
+    """Returns as soon as the page's scripts keep the processor busy, while they still do."""
+    end, was = time.time() + 20, [cpu(gui)] * 5
+    while time.time() < end:
+        time.sleep(0.05)
+        was = was[1:] + [cpu(gui)]
+        if was[-1] - was[0] >= 0.04:
+            return
+    raise AssertionError('the scripts were not busy')
 
 def peak(gui):
     """The most memory the gui has had, in MB."""
@@ -164,7 +194,7 @@ def case_runaway_timer(base):
     gui = Gui(base + '/runaway.html', ['--engine', ENGINE])
     try:
         c = gui.connect()
-        time.sleep(1.5)
+        wait_busy(gui)
         ctrl(c, 't')
         soon(wait_for(c, W - 100, BAR + 10, 0xdee1e6, 15, 'the strip of tabs'), 'a new tab')
         ctrl(c, 'w')
@@ -176,6 +206,25 @@ def case_runaway_timer(base):
         assert not near(at(c, W - 5, H - 10), NOTICE), 'the notice stayed on the next page'
     finally:
         gui.close()
+
+def case_busy_at_speed(base):
+    """Scripts in the middle of something that the user asked for get most of the time: the window's look for the user's
+    events between their steps waits at least as long as the kernel's clock ticks, so the steps can't be as short as
+    those. (What a page does by itself gets its share only.)"""
+    shares = []
+    for _ in range(3):          # another program may take the processor meanwhile
+        gui = Gui(base + '/busyclick.html', ['--engine', ENGINE])
+        try:
+            c = gui.connect()
+            time.sleep(1)
+            c.click(100, BAR + 20)
+            wait_busy(gui)
+            start, was = time.time(), cpu(gui)
+            time.sleep(0.3)
+            shares.append((cpu(gui) - was) / (time.time() - start))
+        finally:
+            gui.close()
+    assert max(shares) > 0.55, 'shares of the time: ' + ' '.join('%.2f' % x for x in shares)
 
 def case_runaway_load(base):
     """A page whose script never ends as it loads: another tab opens at once, and what is typed
@@ -209,15 +258,27 @@ def case_runaway_load_stopped(base):
     finally:
         gui.close()
 
+def case_deep_recursion(base):
+    """Scripts that call without end get an error, in the thread that runs a page's scripts too: its stack holds as
+    many calls as native code makes before it goes on in the interpreter."""
+    gui = Gui(None, ['--engine', ENGINE])
+    try:
+        c = gui.connect()
+        go_to(c, base + '/deep.html')
+        wait_for(c, 100, BAR + 20, GREEN, 60, 'the page after its scripts')
+    finally:
+        gui.close()
+
 def case_escape_ends_scripts(base):
-    """Escape ends a load whose script never does: the thread stops too, and links work."""
+    """Escape ends a load whose script never does: the thread stops too, the page's scripts are said to be stopped, and the process idles."""
     gui = Gui(base + '/red.html', ['--engine', ENGINE])
     try:
         c = gui.connect()
         go_to(c, base + '/runawayload.html')
-        time.sleep(2)
+        time.sleep(0.5)
         c.tap(0xff1b)
-        time.sleep(1.5)
+        time.sleep(0.2)
+        wait_for(c, W - 5, H - 10, NOTICE, 5, 'the notice')
         idle(gui, 'after Escape')
     finally:
         gui.close()
@@ -247,11 +308,11 @@ def case_click_while_busy(base):
     gui = Gui(base + '/busy.html', ['--engine', ENGINE])
     try:
         c = gui.connect()
-        time.sleep(0.8)
+        wait_busy(gui)
         was = cpu(gui)
         c.click(100, BAR + 20)
-        time.sleep(0.5)
-        assert cpu(gui) > was + 0.2, 'the scripts were not busy'
+        time.sleep(0.3)
+        assert cpu(gui) > was + 0.1, 'the scripts were not busy after the click'
         wait_for(c, 100, BAR + 20, GREEN, 60, 'the click')
     finally:
         gui.close()

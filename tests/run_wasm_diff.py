@@ -72,9 +72,9 @@ def same(want, got_hex, t):
     return want == got
 
 
-def smith(rng):
+def smith(rng, more=()):
     seed = bytes(rng.randrange(256) for _ in range(rng.randrange(100, 8000)))
-    r = subprocess.run(['wasm-tools', 'smith'] + FLAGS, input=seed, capture_output=True)
+    r = subprocess.run(['wasm-tools', 'smith', *FLAGS, *more], input=seed, capture_output=True)
     return r.stdout if r.returncode == 0 else None
 
 
@@ -86,7 +86,12 @@ def zero(t):
     return 0
 
 
-def compare(wasm):
+def answers(lines):
+    run = subprocess.run([SPEC], input=''.join(l + '\n' for l in lines).encode(), capture_output=True, timeout=120)
+    return run.stdout.decode(errors='replace').split('\n')
+
+
+def compare(wasm, answers=answers):
     """None if they agree; else what differs."""
     engine = wasmtime.Engine()
     store = wasmtime.Store(engine)
@@ -131,8 +136,7 @@ def compare(wasm):
                 lines.append('get - %s' % (g.encode().hex() or '-'))
                 t = gl.type(store).content
                 expect.append(('global ' + g, 'ok', [(to_bits(t, gl.value(store)), t)]))
-    run = subprocess.run([SPEC], input=''.join(l + '\n' for l in lines).encode(), capture_output=True, timeout=120)
-    got = run.stdout.decode(errors='replace').split('\n')
+    got = answers(lines)
     for i, (what, k, vals) in enumerate(expect):
         g = got[i] if i < len(got) else '(none)'
         if g == 'exhausted' or k == 'exhausted':
@@ -178,4 +182,5 @@ def main():
     sys.exit(1 if bad else 0)
 
 
-main()
+if __name__ == '__main__':
+    main()

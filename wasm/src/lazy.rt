@@ -1,0 +1,123 @@
+//! A module whose functions are validated and compiled when they first run: with native code for
+//! most of them, few ever do. `module::outline` reads all of the module but its functions'
+//! bodies, `instantiate` makes the instance, and `settle` does a body's turn. No body is
+//! compiled that hasn't validated: running into one that doesn't is a trap.
+
+use crate::code;
+use crate::compile;
+use crate::exec::{self, BAD, OUT_OF_FUEL, Outcome, Thread};
+use crate::module::Module;
+use crate::native::{Native, PLACE, sum};
+use crate::read::Error;
+use crate::runtime::{self, Extern, Failure, Func, Lazy, NONE, Started, Store};
+
+/// `runtime::instantiate` for a module that `module::outline` read. Its functions are marked as
+/// translated where `n` has them, if `n` was made from this module.
+pub fn instantiate<N: Native>(n: &N, store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern>) -> Result<Started, Failure> {
+    if store.lazy.is_some() {
+        return Err(Failure { trapped: false, what: b"only one module may be compiled as it runs" });
+    }
+    let first = store.funcs.len();
+    let s = runtime::instantiate_as(store, b, m, imports, false)?;
+    let fits = n.of() == sum(b);
+    for k in first..store.funcs.len() {
+        let own = (k - first).saturating_add(m.imported_funcs);
+        if fits && own < NONE as usize && k < store.funcs.len() && store.funcs[k].host == NONE {
+            store.funcs[k].native = n.has(own as u32);
+        }
+    }
+    if let Some(l) = &mut store.lazy {
+        if fits {
+            l.loops.extend_from_slice(n.loops());
+        }
+    }
+    Ok(s)
+}
+
+/// Validates and compiles the body of the module's own function `k`.
+pub fn body(l: &Lazy, k: usize, places: &mut Vec<u32>) -> Option<Vec<u32>> {
+    let m = &l.module;
+    if k >= m.codes.len() || m.codes[k].body.end > l.bytes.len() || m.imported_funcs > 0xffff_ffff || k > 0xffff_ffff {
+        return None;
+    }
+    let c = &m.codes[k];
+    let f = m.imported_funcs + k;
+    let mut bad: Option<Error> = None;
+    match code::function(&l.bytes[..c.body.end], c.body.start, m, f, &c.locals, &mut bad) {
+        Ok(end) => {
+            if end != c.body.end || bad.is_some() {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    Some(compile::compiled_for(&l.bytes, m, c, f, &l.instance, &l.types, &l.loops, places))
+}
+
+/// Compiles function `f` of the store, if it is one that waits for that.
+pub fn ready(store: &mut Store, f: u32) {
+    let a = f as usize;
+    let Some(l) = &store.lazy else {
+        return
+    };
+    if a >= store.funcs.len() || store.funcs[a].host != NONE || store.funcs[a].code.len() != 0 || f < l.link.first {
+        return;
+    }
+    let mut places: Vec<u32> = Vec::new();
+    if let Some(code) = body(l, (f - l.link.first) as usize, &mut places) {
+        if a < store.funcs.len() {
+            store.funcs[a].code = code;
+            store.funcs[a].places = places;
+        }
+    }
+}
+
+/// Makes the running function's code ready, and its `pc` a place in that. `OUT_OF_FUEL` says that
+/// the interpreter is to go on.
+pub fn settle(lazy: &Option<Lazy>, funcs: &mut Vec<Func>, t: &mut Thread, left: u64) -> Outcome {
+    let a = t.func as usize;
+    let Some(l) = lazy else {
+        return exec::with(exec::trap(BAD), left)
+    };
+    if a >= funcs.len() || funcs[a].host != NONE || t.func < l.link.first {
+        return exec::with(exec::trap(BAD), left);
+    }
+    let fresh = funcs[a].code.len() == 0;
+    if fresh {
+        let mut places: Vec<u32> = Vec::new();
+        let Some(code) = body(l, (t.func - l.link.first) as usize, &mut places) else {
+            return exec::with(exec::trap(b"invalid function body"), left)
+        };
+        if a < funcs.len() {
+            funcs[a].code = code;
+            funcs[a].places = places;
+        }
+    }
+    if t.pc >= PLACE {
+        match place(&funcs[a].places, t.pc - PLACE) {
+            Some(pc) => t.pc = pc,
+            None => return exec::with(exec::trap(BAD), left),
+        }
+    } else if !fresh {
+        return exec::with(exec::trap(BAD), left);
+    }
+    exec::with(exec::outcome(OUT_OF_FUEL, b""), left)
+}
+
+/// Where in the code place `at` of the module is: `places` has pairs of the two, in order.
+fn place(places: &Vec<u32>, at: usize) -> Option<usize> {
+    let mut low: usize = 0;
+    let mut high = places.len() / 2;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let p = places[mid * 2] as usize;
+        if p == at {
+            return Some(places[mid * 2 + 1] as usize);
+        } else if p < at {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    None
+}

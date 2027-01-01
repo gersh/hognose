@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""translate.py MODULE.wasm OUT [--bytes N] [--only NAMES.txt]: writes Rattle crates that run MODULE.wasm's functions.
+"""translate.py MODULE.wasm OUT [--bytes N] [--only NAMES.txt] [--name NAME]: writes Rattle crates that run a module.
 
 Each function `f` becomes `fF(u, m, c, d, a0, ...) -> Option<result>`, on the memory `m`, the rest of the machine `c`
-(`ops.rt`) and a depth `d` that each call lowers. `None` is a trap or a pause. Before a pause, each function that was
-running keeps its frame in `c`, as the interpreter would have it: at a loop or a function's start with no fuel left,
+(`wasm::native::Ctx`) and a depth `d` that each call lowers. `None` is a trap or a pause. Before a pause, each function
+that was running keeps its frame in `c`, as the interpreter would have it: at a loop or a function's start with no fuel left,
 below depth 0, or at a call that only the interpreter can do (`RETRY`). The interpreter goes on from those frames, so
 fuel, host calls, waits and snapshots stay its own.
 
-The crates are OUT/aot_ops (`ops.rt`), OUT/aot0, aot1, ... of about N bytes of Wasm each, and OUT/aot, which has the
-way in. A function calls one of its own crate or a crate below directly, and one above through `Up`, which `aot`
-implements. Their proofs need nothing by hand: a `for` ends without a measure, a size is 8 times the depth and a
-little more, and a function ends, and never panics, if the calls up at smaller depths do.
+The crates are OUT/aot0, aot1, ... of about N bytes of Wasm each, and OUT/aot, whose `Translated` is a
+`wasm::native::Native` for the interpreter; `--name` gives another name than aot. A function calls one of its own crate
+or a crate below directly, and one above through `Up`, which `aot` implements. Their proofs need nothing by hand: a
+`for` ends without a measure, a size is 8 times the depth and a little more, and a function ends, and never panics, if
+the calls up at smaller depths do.
 
 A function of over BIG bytes keeps its locals in a struct, and its parts are functions of their own (`hP`, for the
 part at offset P), which say how they ended: 0 off their end, 1 by a return, or I + 2 by a branch to block I around
@@ -20,16 +21,22 @@ from an interpreter's frame, so that a long loop doesn't stay in the interpreter
 import argparse
 import os
 import re
+import struct
 
+from cost import costs
+from exact import Exact
 from reader import F32, F64, I32, I64, Module, big_loops, ends, f32_bits, f64_bits, leb, live, skip, sleb
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# The crates that the written ones need, as a repository of Bazel's names those of this one.
+OPS, EXACT, WASM = '@@//wasm/aot/ops:aot_ops', '@@//wasm/aot/exact:aot_exact', '@@//wasm'
 WORD = {I32: 'u32', I64: 'u64', F32: 'u32', F64: 'u64'}
 BIG, LOOP = 8000, 4000          # bytes: a function that is split, and a loop that can be entered
+LARGE = 20000                   # bytes: a crate whose proof is given the memory of a large one
 PART = (60, 4000)               # the fewest and the most bytes of a part
+DEPTH = 600                     # calls: the interpreter goes on with deeper ones
 ARMS = 100                      # of a match; larger ones are split, since their proofs are slow
 
-# What each instruction does: its operands' type, its result's (BOOL for a comparison) and its helper in ops.rt.
+# What each instruction does: its operands' type, its result's (BOOL for a comparison) and its helper in ops/src/lib.rt.
 BOOL = 'bool'
 BINARY, UNARY, CONVERT, LOAD, STORE = {}, {}, {}, {}, {}
 for k, n in enumerate('eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u'.split()):
@@ -80,15 +87,32 @@ class Value:
         return self.word() + ('' if self.type in (I64, F64) else ' as u64')
 
 
+def number(n, t):
+    """A constant. A large one names its type, since Rattle reads it as an `i32` where nothing else does."""
+    return Value(str(n) + (WORD[t] if n >= 2 ** 31 else ''), t)
+
+
 def narrowed(text, t):
     return 'num::lo(%s)' % text if t in (I32, F32) else text
 
 
-def signature(name, params, result):
-    """The head of a function that may call up. Its clauses are the same for all of them (`SPECS`)."""
+# In a function that is proved to compute what its Wasm does, a load that extends is two steps.
+EXTENDING = {'ld8s': ('ld8', 'i32_ext8'), 'ld16s': ('ld16', 'i32_ext16'), 'ld8s64': ('ld8', 'i64_ext8'), 'ld8u64': ('ld8', 'ext_u'),
+             'ld16s64': ('ld16', 'i64_ext16'), 'ld16u64': ('ld16', 'ext_u'), 'ld32s64': ('ld32', 'ext_s'), 'ld32u64': ('ld32', 'ext_u')}
+
+
+def signature(name, params, result, claims=()):
+    """The head of a function that may call up. Its clauses are the same for all of them (`SPECS`), but for `claims`."""
     return ('pub fn %s<U: Up>(u: &U, m: &mut [u8], c: &mut Ctx, d: u32%s) -> Option<%s>\n'
-            '    total_if { specs.Below U-Up this-call u d }\n    panics_only_if { specs.Panics U-Up this-call u d }\n{'
-            % (name, ''.join(', ' + p for p in params), result))
+            '    total_if { specs.Below U-Up this-call u d }\n    panics_only_if { specs.Panics U-Up this-call u d }\n%s{'
+            % (name, ''.join(', ' + p for p in params), result, ''.join('    %s\n' % x for x in claims)))
+
+
+def plain(params, results):
+    """The type of the one result, if there is one. Only numbers, and at most one result, are translated."""
+    if len(results) > 1 or any(t not in WORD for t in [*params, *results]):
+        raise Untranslated('references, or more than one result')
+    return results[0] if results else None
 
 
 class Frame:
@@ -113,10 +137,10 @@ class Function:
         locals_, self.p, self.end = self.m.body(f)
         self.params, results = self.m.type(f)
         self.locals = self.params + locals_
-        self.result = results[0] if results else None
+        self.result = plain(self.locals, results)
         self.big = self.end - self.p > BIG
         self.live = {} if self.big or len(self.locals) > 64 else live(self.b, self.p, self.end)
-        self.close = ends(self.b, self.p, self.end)
+        self.close, self.cost = ends(self.b, self.p, self.end), costs(self.b, self.p, self.end)
         self.loops = crates.loops.get(f, {})
         self.chain = self.loops[entry] if entry is not None else []
         self.top = self.out = []
@@ -263,7 +287,7 @@ class Function:
             for i, t in enumerate(self.locals):
                 self.write('let mut l%d: %s = %s;' % (i, WORD[t], values[i]))
         if self.entry is None:
-            self.write('if d == 0 || !o::tick(c) { %s; return None; }' % self.spill(self.p))
+            self.write('if d == 0 || !o::tick(c, %d) { %s; return None; }' % (self.cost[self.p], self.spill(self.p)))
         self.frames.append(Frame('function', None, 0, self.result, None))
 
     def translate(self):
@@ -322,7 +346,11 @@ class Function:
             self.write('let mut r%d: %s = 0;' % (x.label, WORD[t]))
         if op == 3:
             self.write("'b%d: for _ in 0..u64::MAX {" % x.label)
-            self.write('if !o::tick(c) { %s; return None; }' % self.spill(at))
+            # On the way to the loop that is entered, this one's turn has begun, and a frame can't say that it goes on there.
+            tick = 'o::tick(c, %d)' % self.cost[at]
+            if at in self.chain and at != self.entry:
+                tick = '(entering || %s)' % tick
+            self.write('if !%s { %s; return None; }' % (tick, self.spill(at)))
         else:
             self.write("'b%d: {%s" % (x.label, ' if %s {' % test if op == 4 else ''))
         self.frames.append(x)
@@ -377,9 +405,11 @@ class Function:
     def call(self, at, op):
         k, p = leb(self.b, at + 1)
         if op == 0x11:
-            _, p = leb(self.b, p)
+            table, p = leb(self.b, p)
+            if table != 0 or self.m.table is None:
+                raise Untranslated('a table that may change')
         params, results = self.m.types[k] if op == 0x11 else self.m.type(k)
-        t = results[0] if results else None
+        t = plain(params, results)
         count = len(params) + (op == 0x11)
         spill = self.spill(at, p, count)
         index = self.stack.pop().word() if op == 0x11 else None
@@ -437,7 +467,7 @@ class Function:
             self.call(at, op)
         elif op == 0x1a:
             st.pop()
-        elif op == 0x1b:
+        elif op in (0x1b, 0x1c):
             test, y, x = st.pop(), st.pop(), st.pop()
             st.append(self.let('if %s { %s } else { %s }' % (test.test(), x.word(), y.word()), x.type))
         elif 0x20 <= op <= 0x22:
@@ -448,14 +478,20 @@ class Function:
                 self.write('%s = %s;' % (self.local(i), v.word()))
             if op != 0x21:
                 st.append(Value(self.local(i), self.locals[i], local=i))
-        elif op == 0x23:
-            st.append(self.let('c.g%d' % leb(b, at + 1)[0], I32))
-        elif op == 0x24:
-            self.write('c.g%d = %s;' % (leb(b, at + 1)[0], st.pop().word()))
+        elif op in (0x23, 0x24):
+            g = leb(b, at + 1)[0]
+            if g > 1 or self.m.globals[g][0] != I32:
+                raise Untranslated('a global other than the first two i32s')
+            if op == 0x23:
+                st.append(self.let('c.g%d' % g, I32))
+            else:
+                self.write('c.g%d = %s;' % (g, st.pop().word()))
         elif op in LOAD:
             off = leb(b, leb(b, at + 1)[1])[0]
             t, name = LOAD[op]
-            st.append(self.let_or('Some', 'o::%s(m, %s, %d)' % (name, st.pop().word(), off), t, trap % 'OOB'))
+            name, then = EXTENDING.get(name, (name, None)) if self.f in self.crates.exact.functions else (name, None)
+            v = self.let_or('Some', 'o::%s(m, %s, %d)' % (name, st.pop().word(), off), t, trap % 'OOB')
+            st.append(self.let('o::%s(%s)' % (then, v.text), t) if then else v)
         elif op in STORE:
             off = leb(b, leb(b, at + 1)[1])[0]
             v, a = st.pop(), st.pop()
@@ -463,13 +499,13 @@ class Function:
         elif op == 0x3f:
             st.append(self.let('o::pages(m)', I32))
         elif op == 0x41:
-            st.append(Value(str(sleb(b, at + 1)[0] % 2 ** 32), I32))
+            st.append(number(sleb(b, at + 1)[0] % 2 ** 32, I32))
         elif op == 0x42:
-            st.append(Value(str(sleb(b, at + 1)[0] % 2 ** 64), I64))
+            st.append(number(sleb(b, at + 1)[0] % 2 ** 64, I64))
         elif op == 0x43:
-            st.append(Value(str(f32_bits(b, at + 1)), F32))
+            st.append(number(f32_bits(b, at + 1), F32))
         elif op == 0x44:
-            st.append(Value(str(f64_bits(b, at + 1)), F64))
+            st.append(number(f64_bits(b, at + 1), F64))
         elif op in (0x45, 0x50):
             v = st.pop()
             st.append(self.let('!' + v.text if v.is_bool else '%s == 0' % v.text, I32, True))
@@ -477,15 +513,21 @@ class Function:
             t, name = BINARY[op]
             y, x = st.pop(), st.pop()
             text = 'o::%s(%s, %s)' % (name, x.word(), y.word())
-            st.append(self.let_or('Ok', text, t, trap % 'DIV') if op in DIVIDES
+            st.append(self.let_or('Ok', text, t, 'o::trap_binary(c, %d, %s, %s)' % (op, x.wide(), y.wide())) if op in DIVIDES
                       else self.let(text, I32 if t == BOOL else t, t == BOOL))
         elif op in UNARY:
             t, name = UNARY[op]
             st.append(self.let('o::%s(%s)' % (name, st.pop().word()), t))
         elif op in CONVERT:
             t = CONVERT[op]
-            v = self.let_or('Ok', 'num::unary(%d, %s)' % (op, st.pop().wide()), t, trap % 'CONV')
+            x = st.pop().wide()
+            v = self.let_or('Ok', 'num::unary(%d, %s)' % (op, x), t, 'o::trap_unary(c, %d, %s)' % (op, x))
             st.append(self.let(narrowed(v.text, t), t) if t in (I32, F32) else v)
+        elif op == 0xfc and leb(b, at + 1)[0] < 8:
+            sub = leb(b, at + 1)[0]
+            t, x = I32 if sub < 4 else I64, st.pop().wide()
+            v = self.let_or('Ok', 'num::unary(%d, %s)' % (0x100 + sub, x), t, 'o::trap_unary(c, %d, %s)' % (0x100 + sub, x))
+            st.append(self.let(narrowed(v.text, t), t) if t == I32 else v)
         elif op == 0xfc and leb(b, at + 1)[0] in (10, 11):
             n, x, to = st.pop(), st.pop(), st.pop()
             name = 'copy' if leb(b, at + 1)[0] == 10 else 'fill'
@@ -511,10 +553,70 @@ mod _ {𝓁} {U : Type 0} (up : Up-Members {𝓁} U) (this : ThisCall) (u : RefV
   abbrev pub Panics : Type 𝓁
   Panics = ((m : _) (c : _) (e f : ℕ) (a : _) → e < d → up.up-allows this u m c e f a panic → ⊥) → ⊥
 '''
-UP = '''
-/// What the crates above answer: their function `f` at depth `d`, with its arguments and its result as words.
-pub trait Up {
-    fn up(&self, m: &mut [u8], c: &mut Ctx, d: u32, f: u32, a: &[u64]) -> Option<u64>;
+# In front of what the functions compute, as their Wasm has it (`exact.py`).
+EXACTLY = '''from RattleGenerated.Prelude use List, [], ◌∷◌
+from Rattle.aot_exact.specs use %s
+
+'''
+# The one place that calls up: in a large function the prover may not find that a call at `d - 1` is one below `d`.
+UP = '#[inline(always)]\n' + signature('up', ['f: u32', 'a: &[u64]'], 'u64') + '''
+    if d == 0 { c.why = o::RETRY; return None; }
+    u.up(m, c, d - 1, f, a)
+}
+
+'''
+TOP = '''//! Runs the functions of a Wasm module that `wasm/aot/translate.py` has translated.
+#![targets("x86_64-linux")]
+#![total]
+
+use aot_ops::{self as o, Ctx, Up};
+use wasm::native::Native;
+
+/// The translated functions, for the interpreter to call. It also answers each crate's calls up.
+#[derive(Clone, Copy, Drop)]
+pub struct Translated;
+
+/// `wasm::native::sum` of the module.
+const SUM: u64 = %d;
+
+/// The crate that has each function, or 255.
+const CRATE: [u8; %d] = [%s];
+
+/// How many calls deep native code goes before it leaves the rest to the interpreter.
+const DEPTH: u32 = %d;
+
+/// The loops that `resume` can enter.
+const LOOPS: [u32; %d] = [%s];
+
+impl Up for Translated {
+    fn up(&self, m: &mut [u8], c: &mut Ctx, d: u32, f: u32, a: &[u64]) -> Option<u64> {
+        if d == 0 { c.why = o::RETRY; return None; }
+        call(m, c, d - 1, f, a)
+    }
+}
+
+impl Native for Translated {
+    fn of(&self) -> u64 { SUM }
+
+    fn has(&self, f: u32) -> bool { (f as usize) < CRATE.len() && CRATE[f as usize] != 255 }
+
+    fn loops(&self) -> &'static [u32] { &LOOPS }
+
+    fn run(&self, m: &mut [u8], c: &mut Ctx, f: u32, a: &[u64]) -> Option<u64> { call(m, c, DEPTH, f, a) }
+
+    fn resume(&self, m: &mut [u8], c: &mut Ctx, at: u32, v: &[u64]) -> Option<u64> {
+        match at {
+%s            _ => { c.why = o::RETRY; None }
+        }
+    }
+}
+
+/// Calls function `f`, at most `d` calls deep.
+fn call(m: &mut [u8], c: &mut Ctx, d: u32, f: u32, a: &[u64]) -> Option<u64> {
+    if f as usize >= CRATE.len() { c.why = o::RETRY; return None; }
+    match CRATE[f as usize] {
+%s        _ => { c.why = o::RETRY; None }
+    }
 }
 '''
 STRUCT = '''#[derive(Clone, Copy)]
@@ -530,8 +632,8 @@ fn sc{f}(c: &mut Ctx, at: u32, after: u32, n: usize, l: &L{f}, v: &[u64]) {{
 
 class Crates:
     """Which crate each function is in, and what is written of each."""
-    def __init__(self, m, fs, bytes_):
-        self.m, self.of = m, {}
+    def __init__(self, m, fs, bytes_, prefix):
+        self.m, self.of, self.prefix, self.exact = m, {}, prefix, Exact(m, fs)
         self.order(fs, bytes_)
         self.loops = {f: big_loops(m.b, *m.body(f)[1:], LOOP) for f in fs if m.size(f) > BIG}
         self.parts, self.levels, self.indirect = {}, {}, set()
@@ -556,9 +658,11 @@ class Crates:
                 else:
                     waiting.discard(k)
                     path.append((k, iter(self.callees(k))))
+        # Those that are proved to compute what their Wasm does have the first crate, since they call only each other.
+        exact = self.exact.functions
         crate = size = 0
-        for f in done:
-            if size and size + self.m.size(f) > bytes_:
+        for f in sorted(done, key=lambda f: f not in exact):
+            if size and size + self.m.size(f) > bytes_ or f not in exact and crate == 0 and exact:
                 crate, size = crate + 1, 0
             self.of[f] = crate
             size += self.m.size(f)
@@ -574,6 +678,10 @@ class Crates:
         return found
 
     def add(self, f, name, params, result, lines):
+        if f in self.exact.functions:
+            lines = [re.sub(r'\bo::(?=\w+\()', 'x::', line) for line in lines]
+            self.text[self.of[f]].append((name, signature(name, params, result, self.exact.claims(f)) + '\n' + '\n'.join(lines) + '\n}\n'))
+            return
         self.text[self.of[f]].append((name, signature(name, params, result) + '\n' + '\n'.join(lines) + '\n}\n'))
 
     def call(self, crate, k, depth, args, wide):
@@ -582,8 +690,9 @@ class Crates:
         if to is None:
             return None, False
         if to > crate:
-            return 'u.up(m, c, %s, %d, &[%s])' % (depth, k, ', '.join(wide)), True
-        return '%sf%d(%s)' % ('' if to == crate else 'aot%d::' % to, k, ', '.join(['u', 'm', 'c', depth] + args)), False
+            assert depth == 'd - 1'         # as `up` has it
+            return 'up(u, m, c, d, %d, &[%s])' % (k, ', '.join(wide)), True
+        return '%sf%d(%s)' % ('' if to == crate else '%s%d::' % (self.prefix, to), k, ', '.join(['u', 'm', 'c', depth] + args)), False
 
     def as_word(self, f, text, wide=False):
         """The same call, with its result as a word."""
@@ -675,7 +784,7 @@ class Crates:
         if not names:
             return None
         lines = ['from RattleGenerated.Prelude use ℕ, ◌+◌, ◌*◌',
-                 'from Rattle.aot%d.crate.given use %s' % (crate, ', '.join(n + '-size-type' for n in names))]
+                 'from Rattle.%s%d.crate.given use %s' % (self.prefix, crate, ', '.join(n + '-size-type' for n in names))]
         for n in names:
             more = 7 if n[:5] == 'icall' else 5 - self.levels[n] if n[0] == 'h' else 6
             params = text[n][:text[n].index(' -> ')].count(': ') - 5
@@ -687,52 +796,29 @@ class Crates:
         crate_of = [str(self.of.get(f, 255)) for f in range(len(self.m.funcs))]
         loops = sorted((at, self.of[f]) for f, at in self.entries)
         def arms(by, call):
-            return ''.join('        %s => aot%d::%s,\n' % (k, c, call) for k, c in by)
-        return '''//! Runs the functions of a Wasm module that `wasm/aot/translate.py` has translated.
-#![targets("x86_64-linux")]
-#![total]
+            return ''.join('        %s => %s%d::%s,\n' % (k, self.prefix, c, call) for k, c in by)
+        return TOP % (sum_of(self.m.b), len(crate_of), ', '.join(crate_of), DEPTH, len(loops), ', '.join(str(at) for at, _ in loops),
+                      arms(loops, 'resume(&Translated, m, c, DEPTH, at, v)').replace('        ', '            '),
+                      arms([(k, k) for k in range(self.count)], 'enter(&Translated, m, c, d, f, a)'))
 
-use aot_ops::{self as o, Ctx, Up};
-
-/// Answers each crate's calls up.
-pub struct Top;
-
-impl Up for Top {
-    fn up(&self, m: &mut [u8], c: &mut Ctx, d: u32, f: u32, a: &[u64]) -> Option<u64> {
-        if d == 0 { c.why = o::RETRY; return None; }
-        run(m, c, d - 1, f, a)
-    }
-}
-
-/// The crate that has each function, or 255.
-const CRATE: [u8; %d] = [%s];
-
-/// Whether function `f` is translated.
-pub fn has(f: u32) -> bool {
-    (f as usize) < CRATE.len() && CRATE[f as usize] != 255
-}
-
-/// Calls function `f` with arguments `a`. `None` is a trap or a pause, which `c` tells.
-pub fn run(m: &mut [u8], c: &mut Ctx, d: u32, f: u32, a: &[u64]) -> Option<u64> {
-    if f as usize >= CRATE.len() { c.why = o::RETRY; return None; }
-    match CRATE[f as usize] {
-%s        _ => { c.why = o::RETRY; None }
-    }
-}
-
-/// Whether the loop at offset `at` of the module can be entered with `resume`.
-pub fn enters(at: u32) -> bool {
-    %s
-}
-
-/// Goes on at the loop at offset `at`, with the locals `v` and no operands, until its function returns.
-pub fn resume(m: &mut [u8], c: &mut Ctx, d: u32, at: u32, v: &[u64]) -> Option<u64> {
-    match at {
-%s        _ => { c.why = o::RETRY; None }
-    }
-}
-''' % (len(crate_of), ', '.join(crate_of), arms([(k, k) for k in range(self.count)], 'enter(&Top, m, c, d, f, a)'),
-           ' || '.join('at == %d' % at for at, _ in loops) or 'false', arms(loops, 'resume(&Top, m, c, d, at, v)'))
+    def crate_text(self, k):
+        """The Rattle code of crate `k`."""
+        body = ('//! Written by `wasm/aot/translate.py`.\n#![targets("x86_64-linux")]\n#![total]\n\n'
+                'use aot_ops::{self as o, Ctx, Up};\nuse wasm::num;\n\n')
+        mine = [f for f in sorted(self.of) if self.of[f] == k]
+        if any(f in self.exact.functions for f in mine):
+            body = body.replace('use wasm::num;\n', 'use aot_exact as x;\nuse wasm::num;\n\n'
+                                'ghost { from Rattle.aot_exact.specs use returned, trap, trapped };\n')
+        for f in mine:
+            if self.m.size(f) > BIG:
+                types = self.m.type(f)[0] + self.m.body(f)[0]
+                body += STRUCT.format(f=f, fields=', '.join('pub l%d: %s' % (i, WORD[t]) for i, t in enumerate(types)),
+                                      words=', '.join(Value('l.l%d' % i, t).wide() for i, t in enumerate(types))) + '\n'
+        if any(' up(u, ' in t for _, t in self.text[k]):
+            body += UP
+        # A module's names are whatever it says.
+        named = {'f%d' % f: '// %s\n' % self.m.names[f] for f in mine if re.fullmatch(r'[\w.$-]+', self.m.names.get(f, ''))}
+        return body + '\n'.join(named.get(n, '') + t for n, t in self.text[k])
 
     def write(self, out):
         def crate(name, deps, files, large=False):
@@ -744,37 +830,31 @@ pub fn resume(m: &mut [u8], c: &mut Ctx, d: u32, at: u32, v: &[u64]) -> Option<u
             with open('%s/%s/BUILD.bazel' % (out, name), 'w') as f:
                 f.write('load("@rattle//bazel:rules.bzl", "rattle_library")\n\nrattle_library(\n    name = "%s",\n%s'
                         '    deps = [\n%s        "@rattle//library/std",\n    ],\n)\n'
-                        % (name, '    large = True,\n' if large else '', ''.join('        "//%s",\n' % d for d in deps)))
-        with open(HERE + '/ops.rt') as f:
-            ops = f.read()
-        crate('aot_ops', ['wasm'], {'src/lib.rt': ops + UP, 'proofs/Lib.antt': PROOFS})
+                        % (name, '    large = True,\n' if large else '', ''.join('        "%s",\n' % d for d in deps)))
         below = []
         for k in range(self.count):
-            body = '//! Written by `wasm/aot/translate.py`.\n#![targets("x86_64-linux")]\n#![total]\n\nuse aot_ops::{self as o, Ctx, Up};\nuse wasm::num;\n\n'
-            for f in sorted(self.of):
-                if self.of[f] == k and self.m.size(f) > BIG:
-                    types = self.m.type(f)[0] + self.m.body(f)[0]
-                    body += STRUCT.format(f=f, fields=', '.join('pub l%d: %s' % (i, WORD[t]) for i, t in enumerate(types)),
-                                          words=', '.join(Value('l.l%d' % i, t).wide() for i, t in enumerate(types))) + '\n'
-            body += '\n'.join(('// %s\n' % self.m.names[int(n[1:])] if n[0] == 'f' and int(n[1:]) in self.m.names else '') + t
-                              for n, t in self.text[k])
-            crate('aot%d' % k, ['aot_ops'] + below + ['wasm'],
-                  {'src/lib.rt': body, 'specs/Lib.antt': SPECS, 'proofs/Lib.antt': PROOFS, 'proofs/Invariants.antt': self.sizes(k)}, True)
-            below.append('aot%d' % k)
-        crate('aot', ['aot_ops'] + below, {
+            exact, specs = sorted(f for f in self.exact.functions if self.of[f] == k), SPECS
+            if exact:
+                text = '\n'.join(self.exact.text(f) for f in self.exact.in_order(exact))
+                specs = SPECS.replace('\nmod _', '\n' + EXACTLY % ', '.join(self.exact.names(text)) + 'mod _', 1) + '\n' + text
+            crate('%s%d' % (self.prefix, k), [OPS] + ([EXACT] if exact else []) + below + [WASM],
+                  {'src/lib.rt': self.crate_text(k), 'specs/Lib.antt': specs, 'proofs/Lib.antt': PROOFS, 'proofs/Invariants.antt': self.sizes(k)},
+                  sum(self.m.size(f) for f in self.of if self.of[f] == k) > LARGE)
+            below.append('//%s%d' % (self.prefix, k))
+        crate(self.prefix, [OPS] + below + [WASM], {
             'src/lib.rt': self.top(), 'proofs/Lib.antt': PROOFS,
             'proofs/Invariants.antt': HEAD % 'invariants' + 'from RattleGenerated.Prelude use ℕ, ◌+◌, ◌*◌\n'
-            'from Rattle.aot.crate.given use impl-Up-for-Top-up-size-type, run-size-type\n\n'
-            'abbrev pub impl-Up-for-Top-up-size {𝓁} : impl-Up-for-Top-up-size-type {𝓁}\n'
-            'impl-Up-for-Top-up-size _ _ _ d _ _ = 8 * d + 6\n\n'
-            'abbrev pub run-size {𝓁} : run-size-type {𝓁}\nrun-size _ _ d _ _ = 8 * d + 7\n'})
+            'from Rattle.' + self.prefix + '.crate.given use call-size-type, impl-Up-for-Translated-up-size-type\n\n'
+            'abbrev pub impl-Up-for-Translated-up-size {𝓁} : impl-Up-for-Translated-up-size-type {𝓁}\n'
+            'impl-Up-for-Translated-up-size _ _ _ d _ _ = 8 * d + 6\n\n'
+            'abbrev pub call-size {𝓁} : call-size-type {𝓁}\ncall-size _ _ d _ _ = 8 * d + 7\n'})
 
 
-def translated(m, fs, bytes_):
+def translated(m, fs, bytes_, prefix='aot'):
     """The crates for functions `fs`, without those that can't be translated, which are told."""
     fs = list(fs)
     while True:
-        crates, bad = Crates(m, fs, bytes_), {}
+        crates, bad = Crates(m, fs, bytes_, prefix), {}
         for f in fs:
             try:
                 Function(crates, f).translate()
@@ -785,9 +865,18 @@ def translated(m, fs, bytes_):
         for f, e in bad.items():
             print('left to the interpreter: %s (%s)' % (m.names.get(f, f), e))
             fs.remove(f)
-    crates = Crates(m, fs, bytes_)
+    crates = Crates(m, fs, bytes_, prefix)
     crates.translate()
     return crates
+
+
+def sum_of(b):
+    """`wasm::native::sum`."""
+    h, n = 0xcbf29ce484222325, len(b) // 8 * 8
+    for w in [*struct.unpack('<%dQ' % (n // 8), b[:n]), *b[n:]]:
+        h = (h ^ w) * 0x9e3779b97f4a7c15 % 2 ** 64
+        h ^= h >> 32
+    return h ^ len(b)
 
 
 def main():
@@ -796,22 +885,22 @@ def main():
     a.add_argument('out')
     a.add_argument('--bytes', type=int, default=110000)
     a.add_argument('--only')
+    a.add_argument('--name', default='aot')
     a = a.parse_args()
     with open(a.module, 'rb') as f:
         m = Module(f.read())
-    assert len(m.globals) == 2 and all(t == I32 for t, _ in m.globals), 'the machine has two i32 globals'
     fs = range(m.imported, len(m.funcs))
     if a.only:
         with open(a.only) as f:
             names = set(f.read().split())
         fs = [f for f in fs if m.names.get(f) in names]
-    crates = translated(m, fs, a.bytes)
+    crates = translated(m, fs, a.bytes, a.name)
     crates.write(a.out)
     for k in range(crates.count):
         mine = [f for f in crates.of if crates.of[f] == k]
         text = ''.join(t for _, t in crates.text[k])
-        print('aot%d: %d functions, %d bytes of Wasm, %d lines, %d calls up' % (
-            k, len(mine), sum(map(m.size, mine)), text.count('\n'), text.count('u.up(')))
+        print('%s%d: %d functions, %d bytes of Wasm, %d lines, %d calls up' % (
+            a.name, k, len(mine), sum(map(m.size, mine)), text.count('\n'), text.count(' up(u, ')))
 
 
 if __name__ == '__main__':

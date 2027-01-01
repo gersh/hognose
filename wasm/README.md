@@ -200,20 +200,108 @@ values per instruction (a register-based code) or compiled code; the roadmap has
   6% fewer instructions, but each was heavier: at O3, `fib(25)` was 6% faster and the rest
   within 3% either way, which was not worth the code.
 
-## Ahead-of-time translation (not used yet)
+## Ahead-of-time translation
 
-`wasm/aot/translate.py MODULE.wasm OUT` writes Rattle crates that run a module's functions, for the
-compiler to make native code of. It is the first step of a plan to run scripts at least 5 times
-faster; no binary uses it so far, and the crates it writes aren't kept here.
+A module that is known when the program is built, such as the script engine, runs as native code.
+`wasm/aot/translate.py` writes its functions as Rattle crates, which are proved and compiled like
+any others, and the interpreter calls them. The browser uses it for `jsdom/engine/engine.wasm`, and
+`jsrun` for `jsrun/engine/qjs.wasm`.
 
-- Each function becomes a Rattle function on the memory and a small context (`wasm/aot/ops.rt`).
-  A trap is a value. When fuel or depth runs out, or a call needs the host, each running function
-  writes its frame down, for the interpreter to go on from.
-- **The proofs need nothing by hand.** All of `jsdom/engine/engine.wasm` but `sbrk` (1,327 functions
-  in nine crates, 300,000 lines) was proved to end, never to panic and to stay within its memory,
-  with the default tactic: 1 to 3 minutes and at most 5.3 GB for each crate. That holds whatever
-  the translator writes, since the proof is of its output.
-- **That the output does what the module does isn't proved.** It rests on the translator and on
-  tests: with an interpreter patched to use the crates, 126 of 126 of QuickJS-ng's test files and
-  21 page tests gave the interpreter's output. That patch isn't here.
-- `sbrk` is left to the interpreter, since `memory.grow` replaces the memory.
+**The build.** `wasm/aot/defs.bzl` is a module extension. `native.module(name = "engine", wasm =
+"//jsdom:engine/engine.wasm")` in `MODULE.bazel` makes a repository of the crates, written anew
+when the module or the translator changes, and `//wasm/aot:engine` is its top crate. Proving the
+engine's takes long (below). `--define=native=off` builds everything with the interpreter alone
+instead, for work on other parts of the browser.
+
+**The translated code.** Each function becomes a Rattle function on the memory and a small context
+(`native::Ctx`, with the helpers of `wasm/aot/ops`). A trap is a value. When fuel or depth runs
+out, or a call needs the host, each running function writes its frame down, and answers `None`.
+
+**The interpreter's side.** `native::Native` is the trait that the top crate implements, and
+`native::run(&n, store, thread, fuel)` is `exec::run` with native code; `exec::run` is
+`native::run` with none (`Alone`). The interpreter's loop is the same for both, and knows nothing
+of the trait: it stops at a call to a native function, at a loop that native code can enter, and
+at a function that isn't compiled yet, and `native::run` does that and goes on.
+
+- A pause: `rebuild` makes the interpreter's frames of those that were written down.
+- A host call is made by the interpreter only, from a frame that was written down before the call.
+- `lazy::instantiate` leaves function bodies to be validated and compiled when the interpreter
+  first runs them, since with native code it runs few. A body that isn't valid is a trap then;
+  `module::outline` has checked the rest of the module. One module in a store can be lazy.
+- Native code runs only for the module it was made from, which a sum of its bytes tells. Any other
+  runs on the interpreter alone.
+- What is called from outside starts in the interpreter; the functions it calls run natively.
+- **Memory.** Translated code is given the memory as a slice, so it can't make it larger: only the
+  interpreter does (`runtime::grow`), up to the limit that the embedder last set.
+- **Fuel** means the same on both. A call and a loop's turn cost about what the interpreter's
+  instructions for them would (`wasm/aot/cost.py`), so a time slice or a script's limit is about
+  as many instructions either way.
+- **Snapshots.** A frame that native code wrote down is at a place in the module, which is right with
+  native code and without. One of the interpreter's is at a place in its compiled code, which differs a
+  little between the two; a snapshot's digest takes that code in, so one that wouldn't fit is refused.
+- **Stack.** Native code goes 600 calls deep, and the interpreter goes on with its frames on the
+  heap. `tests/run_aot_stack.py` adds up the largest frames in the programs' machine code: at most
+  0.8 MB in the browser and 2.5 MB in `jsrun`, of the 8 MB that a thread has. A page that recurses without
+  end in ten ways is among the browser's tests (`run_gui_light_tests.py`).
+
+**What is proved**, of the translated code, with the default tactic and nothing by hand: it ends,
+never panics and stays within its memory. That holds whatever the translator writes, since the
+proof is of its output. Of the interpreter's side: the same, and that `run` still ends within its
+fuel, whatever a `Native` answers. The frames that native code writes down are taken as unchecked
+data. `rebuild` checks every index and length, and answers a trap if one doesn't fit; so there is
+no claim that they always fit, which the tests check. **Neither can reach the host**: translated
+code and `run` are confined, so neither can make a system call, and a host call is still an answer
+to the embedder.
+
+**Proved to compute what the module does: 81 of the engine's 1,329 functions**, 0.4% of its code, and
+105 of the 1,567 of `qjs.wasm`. `wasm/aot/exact/specs/Lib.antt` says what integer instructions, loads and
+stores, blocks, branches and calls do. For a function that has only those, `exact.py` writes its
+instructions as a term, and the translated function's contract says that a call that ends gives the
+result, memory and globals that the term gives, and that a trap is one of the term's. A pause makes
+no claim. The default tactic proves them all. Loops, floats, divisions, indirect calls, jump tables,
+bit counts and rotations aren't covered, nor is a function that calls one that isn't: most functions
+of the engine do, which is why the share is small.
+
+**Not proved:** that the other functions do what the module does. These tests compare:
+
+- `tests/run_aot_tests.py`: a module with each instruction, calls of all kinds around the depth limit,
+  host calls, and random structured code, one function of it split in parts (`make_small.py` writes
+  it), on the interpreter alone, with functions compiled lazily, and with native code on
+  much fuel and on as little as one unit at a time. `--planted` puts eleven bugs in the translator: six that the
+  proofs accept, each caught by these tests (a wrong comparison, an operand not copied before
+  its local is set, a local missing from a saved frame, a call made twice and two at the entry of loops),
+  and five in functions with an equality proof, each refused by the prover.
+- `tests/run_native_wasm.py spec`: the spec tests' own modules through the translator, 909 of 1,126
+  with native code, 7,483 functions with the small callers that the test adds. All 1,337,910 answers were
+  right, on much fuel and little.
+- `tests/run_native_wasm.py fuzz`: 1,500 random modules from `wasm-tools smith`, 739 with native code: the
+  same as wasmtime on all 734 that ran on both, and 49,046 calls the same as on the interpreter alone.
+- `tests/run_native_tests.py`: QuickJS-ng's own tests, the benches and the page tests on translated engines
+  against the interpreter alone, with random slices of fuel.
+
+The first two found bugs in the translator before any browser used it: a pause at the entry of an inner
+loop made its outer loop's part before it run twice, and globals that aren't i32 were cut to 32 bits.
+
+**Not translated:** `memory.grow` (it replaces the memory; the function that has it stays with the
+interpreter), references, SIMD, more than one result, globals but the first two i32s, and `call_indirect`
+through a table that the module's code can change.
+
+**What the proofs cost.** The engine is nine crates of at most 110,000 bytes of Wasm and `engine0`, the
+functions with an equality proof; one after another, they took 16 minutes on four cores. Each crate's theorem took
+3.7 to 6.0 GB of memory at its peak, and `engine0`'s 1.1 GB; `qjs.wasm`'s ten took 3.0 to 6.2 GB. Then a
+program's verdict takes up to 6.9 GB (`gui`), so those programs' rules ask Bazel for that much. The prover's
+caches take 0.55 to 0.7 GB of disk for each crate. No other step reads them.
+
+**What it gives.** `jsrun/bench/run.py`, in seconds, the best of nine runs, the program before and after in turns, at a
+load of 1.3 on four cores of a 2.3 GHz Xeon. Native is QuickJS-ng built with a C compiler:
+
+| script | interpreter alone (before) | native code | faster | QuickJS-ng built natively |
+|---|---|---|---|---|
+| startup | 0.0295 | 0.0047 | 6.2x | 0.002 |
+| dom | 0.165 | 0.0107 | 15x | 0.003 |
+| json | 1.60 | 0.044 | 36x | 0.020 |
+| regex | 0.186 | 0.0113 | 16x | 0.004 |
+| fib | 0.497 | 0.0277 | 18x | 0.007 |
+
+`tests/bench_native.json` has three runs with native code, and `tests/bench_baseline.json` still those before it, for
+`run.py --baseline`. Startup gains least: much of it is reading and preparing the 1.2 MB module.

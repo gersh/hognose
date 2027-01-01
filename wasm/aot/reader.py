@@ -33,7 +33,7 @@ class Module:
         self.funcs = []     # each function's type, the imported ones first
         self.imported = 0
         self.codes = []     # of each function of its own: its locals' types, and where its body starts and ends
-        self.table = {}     # what the one table holds
+        self.table = {}     # what table 0 holds, if nothing can change it: else None
         self.names = {}
         self.globals = []   # (type, whether it can change)
         i = 8
@@ -41,6 +41,16 @@ class Module:
             n, j = leb(b, i + 1)
             self.section(b[i], j, j + n)
             i = j + n
+        if self.changes_tables():
+            self.table = None
+
+    def changes_tables(self):
+        for _, p, end in self.codes:
+            while p < end:
+                if self.b[p] == 0x26 or self.b[p] == 0xfc and leb(self.b, p + 1)[0] in (12, 14, 15, 17):
+                    return True
+                p = skip(self.b, p)
+        return False
 
     def type(self, f):
         return self.types[self.funcs[f]]
@@ -59,7 +69,7 @@ class Module:
             if b[k:k + n] == b'name':
                 self.name_section(k + n, end)
             return
-        if kind not in (1, 2, 3, 6, 9, 10):
+        if kind not in (1, 2, 3, 6, 7, 9, 10):
             return
         count, k = leb(b, k)
         for _ in range(count):
@@ -73,18 +83,39 @@ class Module:
                 for _ in range(2):
                     n, k = leb(b, k)
                     k += n
-                assert b[k] == 0, 'only functions may be imported'
-                t, k = leb(b, k + 1)
-                self.funcs.append(t)
-                self.imported += 1
+                what, k = b[k], k + 1
+                if what == 0:
+                    t, k = leb(b, k)
+                    self.funcs.append(t)
+                    self.imported += 1
+                elif what == 3:
+                    self.globals.append((b[k], b[k + 1] == 1))
+                    k += 2
+                else:
+                    if what == 1:                   # and others may change that table
+                        self.table, k = None, k + 1
+                    has_most, k = b[k] & 1, k + 1
+                    for _ in range(1 + has_most):
+                        k = leb(b, k)[1]
             elif kind == 3:
                 t, k = leb(b, k)
                 self.funcs.append(t)
+            elif kind == 7:
+                n, k = leb(b, k)
+                if b[k + n] == 1:                   # what has the table could change it
+                    self.table = None
+                k = leb(b, k + n + 1)[1]
             elif kind == 6:
                 self.globals.append((b[k], b[k + 1] == 1))
-                k = skip(b, k + 2) + 1
+                k = skip(b, k + 2)
+                while b[k] != 0x0b:
+                    k = skip(b, k)
+                k += 1
             elif kind == 9:
-                assert b[k] == 0 and b[k + 1] == 0x41, 'only active segments of table 0, at a constant'
+                if b[k] != 0 or b[k + 1] != 0x41:   # not an active segment of table 0 at a constant
+                    self.table = None
+                if self.table is None:
+                    return
                 at, k = sleb(b, k + 2)
                 n, k = leb(b, k + 1)
                 for q in range(n):

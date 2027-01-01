@@ -35,6 +35,10 @@ and prints the open goals, each with its known facts and often a counterexample.
 succeeds prints nothing but the axioms it used. Build every target you touched, and the ones that
 depend on it.
 
+**Scripts' native code is proved in every build of a browser binary**, which takes long the first time
+([wasm/README.md](wasm/README.md#ahead-of-time-translation)). Add `--define=native=off` while you work on
+other parts, and leave it out for the last build.
+
 Building with `-c opt` matters for speed: the interpreter is far slower in a debug build.
 `tests/planted_bugs.py` builds in the default mode, so build again with `-c opt` after it.
 
@@ -74,8 +78,8 @@ ones:
 | HTTP and networking | `run_http_fuzz.py`, `run_net_tests.py` |
 | CSS and layout | `run_css_tests.py`, `run_cascade_tests.py`, `run_layout_props.py` |
 | rendering and the pager | `run_render_tests.py`, `run_ui_tests.py` |
-| WebAssembly | `run_wasm_spec.py`, `run_wasm_diff.py`, `run_wasm_fuzz.py`, `run_wasm_tests.py` |
-| WASI and QuickJS | `run_quickjs_tests.py`, `run_test262.py` |
+| WebAssembly | `run_wasm_spec.py`, `run_wasm_diff.py`, `run_wasm_fuzz.py`, `run_wasm_tests.py`, `run_aot_tests.py` (native code; needs `//aotcheck`), `run_native_wasm.py` (the spec tests and random modules through the translator), `run_aot_stack.py` |
+| WASI and QuickJS | `run_quickjs_tests.py`, `run_test262.py`, `run_native_tests.py` (translated engines against the interpreter) |
 | JavaScript and the DOM | `run_page_tests.py`, `run_live_tests.py`, `run_wpt_dom.py` |
 | cookies | `run_cookie_tests.py`, `run_cookie_live_tests.py` |
 | images | `run_image_tests.py`, `run_image_fuzz.py`, `run_image_page_tests.py` |

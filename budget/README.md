@@ -44,8 +44,9 @@ allocator beside them. Everything a page can make large holds a grant from it.
   account is behind a lock, where no contract of a share can speak of it.
 - **That a holder asks at all**: the glue in `loader::memory` and `gui::room` that hands rooms to
   the holders waits on locks and threads, so it is `#[unconfined]`, and only what is said above
-  is stated of it. A script's step runs in the proved interpreter, which asks no one: it is
-  lent room before the step, and what it didn't use is taken back after.
+  is stated of it. A script's step runs in the script engine, which asks no one: it is
+  lent room before the step, and what it didn't use is taken back after. Only the proved interpreter
+  makes the engine's memory larger, up to the limit it is given; native code can't (`wasm::native`).
 - **What no grant counts**: the program and its fonts, web fonts once decoded, stacks, the
   window's own pictures, glyph caches, and the allocator's own overhead and free lists.
 

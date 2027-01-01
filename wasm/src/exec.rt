@@ -10,6 +10,7 @@
 //! costs fuel.
 
 use crate::compile::{BINI, CLASS_SHIFT, ENTRY, OP_MASK, LGET2, LGET2_BIN, LGET_BINI, LGET_I32C, LGET_LOAD, LSET_LGET, STRIDE};
+use crate::native::{self, Alone, ENTER_LOOP, NATIVE, PLACE, SETTLE};
 use crate::num;
 use crate::runtime;
 use crate::runtime::{Func, MAX_PAGES, MAX_TABLE, NONE, PAGE, State, Store};
@@ -27,7 +28,7 @@ pub const HOST_CALL: u8 = 3;
 pub const EXHAUSTED: &'static [u8] = b"call stack exhausted";
 const OOB_MEMORY: &'static [u8] = b"out of bounds memory access";
 const OOB_TABLE: &'static [u8] = b"out of bounds table access";
-const BAD: &'static [u8] = b"bad code";
+pub const BAD: &'static [u8] = b"bad code";
 
 #[derive(Clone, Copy, Drop)]
 pub struct Frame {
@@ -61,29 +62,22 @@ pub struct Outcome {
 }
 
 #[total]
-fn zeros(n: usize) -> Vec<u64> {
-    let mut v: Vec<u64> = Vec::new();
-    v.resize(n, 0);
-    v
-}
-
-#[total]
 pub fn new_thread() -> Thread {
-    Thread { stack: zeros(STACK), sp: 0, frames: Vec::new(), func: NONE, pc: 0, fp: 0, base: 0 }
+    Thread { stack: Vec::zeroed(STACK), sp: 0, frames: Vec::new(), func: NONE, pc: 0, fp: 0, base: 0 }
 }
 
 #[total]
-fn outcome(how: u8, what: &'static [u8]) -> Outcome {
+pub fn outcome(how: u8, what: &'static [u8]) -> Outcome {
     Outcome { how, what, func: NONE, left: 0 }
 }
 
 #[total]
-fn with(o: Outcome, left: u64) -> Outcome {
+pub fn with(o: Outcome, left: u64) -> Outcome {
     Outcome { how: o.how, what: o.what, func: o.func, left }
 }
 
 #[total]
-fn trap(what: &'static [u8]) -> Outcome {
+pub fn trap(what: &'static [u8]) -> Outcome {
     outcome(TRAPPED, what)
 }
 
@@ -142,32 +136,18 @@ pub fn finish_host(t: &mut Thread, params: usize, results: &[u64]) -> bool {
 /// stack and the thread's `func` is `NONE` again; after a trap the thread is stopped too.
 #[total]
 pub fn run(store: &mut Store, t: &mut Thread, fuel: u64) -> Outcome {
-    if t.func == NONE {
-        return trap(BAD);
-    }
-    let funcs = core::mem::take(&mut store.funcs);
-    let mut stack = core::mem::take(&mut t.stack);
-    let mut mem = Mem { bytes: Vec::new(), at: NONE };
-    let r = go(&funcs, &mut store.state, t, &mut stack, &mut mem, fuel);
-    put_back(&mut store.state, &mut mem);
-    store.funcs = funcs;
-    t.stack = stack;
-    if r.how == TRAPPED || r.how == RETURNED {
-        t.func = NONE;
-        t.frames = Vec::new();
-    }
-    r
+    native::run(&Alone, store, t, fuel)
 }
 
 /// The memory the running code uses, taken out of the store while it runs.
 #[derive(Drop)]
-struct Mem {
-    bytes: Vec<u8>,
-    at: u32,
+pub struct Mem {
+    pub bytes: Vec<u8>,
+    pub at: u32,
 }
 
 #[total]
-fn put_back(st: &mut State, mem: &mut Mem) {
+pub fn put_back(st: &mut State, mem: &mut Mem) {
     let a = mem.at as usize;
     if mem.at != NONE && a < st.mems.len() {
         st.mems[a].bytes = core::mem::take(&mut mem.bytes);
@@ -177,7 +157,7 @@ fn put_back(st: &mut State, mem: &mut Mem) {
 
 /// Makes memory `want` the one at hand.
 #[total]
-fn switch(st: &mut State, mem: &mut Mem, want: u32) -> bool {
+pub fn switch(st: &mut State, mem: &mut Mem, want: u32) -> bool {
     if mem.at == want {
         return true;
     }
@@ -556,9 +536,9 @@ fn bulk(op: u32, a: u32, b: u32, c: u32, st: &mut State, stack: &mut Vec<u64>, s
 }
 
 /// The loop itself. The running frame's registers live in locals here, and go back into the
-/// thread whenever the loop stops.
+/// thread whenever the loop stops, which it also does for what `native::run` does for it.
 #[total]
-fn go(funcs: &Vec<Func>, st: &mut State, t: &mut Thread, stack: &mut Vec<u64>, mem: &mut Mem, fuel: u64) -> Outcome {
+pub fn go(funcs: &Vec<Func>, st: &mut State, t: &mut Thread, stack: &mut Vec<u64>, mem: &mut Mem, fuel: u64) -> Outcome {
     let ns = stack.len();
     let mut fid = t.func;
     let mut f = fid as usize;
@@ -574,6 +554,10 @@ fn go(funcs: &Vec<Func>, st: &mut State, t: &mut Thread, stack: &mut Vec<u64>, m
     while left > 0 {
         left -= 1;
         if pc >= code.len() || code.len() - pc < STRIDE || sp > ns || ns != stack.len() || base > sp || fp > base {
+            if pc >= PLACE || code.len() == 0 {
+                keep(t, fid, pc, fp, base, sp);
+                return with(outcome(SETTLE, b""), left);
+            }
             return with(trap(BAD), left);
         }
         let word = code[pc];
@@ -873,13 +857,9 @@ fn go(funcs: &Vec<Func>, st: &mut State, t: &mut Thread, stack: &mut Vec<u64>, m
                     if sp < base || g.params > sp - base {
                         return with(trap(BAD), left);
                     }
-                    if g.host != NONE {
-                        t.func = fid;
-                        t.pc = pc;
-                        t.fp = fp;
-                        t.base = base;
-                        t.sp = sp;
-                        return Outcome { how: HOST_CALL, what: b"", func: callee, left };
+                    if g.host != NONE || g.native {
+                        keep(t, fid, pc, fp, base, sp);
+                        return Outcome { how: if g.host != NONE { HOST_CALL } else { NATIVE }, what: b"", func: callee, left };
                     }
                     if t.frames.len() >= MAX_FRAMES {
                         return with(trap(EXHAUSTED), left);
@@ -1008,15 +988,25 @@ fn go(funcs: &Vec<Func>, st: &mut State, t: &mut Thread, stack: &mut Vec<u64>, m
             21 => {
                 return with(trap(b"unreachable"), left);
             }
+            23 => {
+                keep(t, fid, pc, fp, base, sp);
+                return Outcome { how: ENTER_LOOP, what: b"", func: a, left };
+            }
             _ => {
                 return with(trap(BAD), left);
             }
         }
     }
-    t.func = fid;
+    keep(t, fid, pc, fp, base, sp);
+    outcome(OUT_OF_FUEL, b"")
+}
+
+/// Puts the running frame's registers back into the thread.
+#[total]
+fn keep(t: &mut Thread, func: u32, pc: usize, fp: usize, base: usize, sp: usize) {
+    t.func = func;
     t.pc = pc;
     t.fp = fp;
     t.base = base;
     t.sp = sp;
-    outcome(OUT_OF_FUEL, b"")
 }

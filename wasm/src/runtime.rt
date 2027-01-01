@@ -3,7 +3,7 @@
 //! instances and runs its segments.
 
 use crate::compile;
-use crate::module::{ACTIVE, DECLARATIVE, FUNCREF, FuncType, KIND_FUNC, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, Limits, Module};
+use crate::module::{ACTIVE, DECLARATIVE, FUNCREF, FuncType, I32, KIND_FUNC, KIND_GLOBAL, KIND_MEMORY, KIND_TABLE, Limits, Module};
 use crate::read::{self, Span, byte};
 
 pub const NONE: u32 = 0xffff_ffff;
@@ -23,8 +23,37 @@ pub struct Func {
     pub host: u32,
     /// The parameters and the declared locals.
     pub locals: usize,
-    /// The compiled body (see `compile`).
+    /// The compiled body (see `compile`). Empty in a WebAssembly function that hasn't run yet, if
+    /// its module is one that is compiled as it runs (see `lazy`).
     pub code: Vec<u32>,
+    /// Whether the function runs as native code (see `native`).
+    pub native: bool,
+    /// Where in `code` some places of the module are, for frames that native code wrote down:
+    /// pairs of the two, in order.
+    pub places: Vec<u32>,
+}
+
+/// Where in the store a module's functions, memory and first two globals are, for native code.
+/// Its own functions are at `first` and on, and come after its `imported` ones.
+#[derive(Clone, Copy, Drop)]
+pub struct Link {
+    pub first: u32,
+    pub imported: u32,
+    pub memory: u32,
+    pub g0: u32,
+    pub g1: u32,
+}
+
+/// What the module that is compiled as it runs needs for that.
+#[derive(Drop)]
+pub struct Lazy {
+    pub bytes: Vec<u8>,
+    pub module: Module,
+    pub instance: Instance,
+    pub types: Vec<u32>,
+    /// Where in the module the loops are that native code can enter.
+    pub loops: Vec<u32>,
+    pub link: Link,
 }
 
 #[derive(Clone, Drop)]
@@ -86,6 +115,7 @@ pub struct Store {
     pub funcs: Vec<Func>,
     pub state: State,
     pub instances: Vec<Instance>,
+    pub lazy: Option<Lazy>,
 }
 
 /// An import's value: something in the store.
@@ -102,6 +132,7 @@ pub fn new_store() -> Store {
         funcs: Vec::new(),
         state: State { tables: Vec::new(), mems: Vec::new(), globals: Vec::new(), elems: Vec::new(), datas: Vec::new() },
         instances: Vec::new(),
+        lazy: None,
     }
 }
 
@@ -129,7 +160,7 @@ pub fn intern(store: &mut Store, t: &FuncType) -> u32 {
 pub fn add_host(store: &mut Store, params: Vec<u8>, results: Vec<u8>, host: u32) -> u32 {
     let (np, nr) = (params.len(), results.len());
     let ty = intern(store, &FuncType { params, results });
-    store.funcs.push(Func { ty, params: np, results: nr, host, locals: np, code: Vec::new() });
+    store.funcs.push(Func { ty, params: np, results: nr, host, locals: np, code: Vec::new(), native: false, places: Vec::new() });
     addr(store.funcs.len() - 1)
 }
 
@@ -157,9 +188,8 @@ pub fn grow(bytes: &mut Vec<u8>, n: u64, limit: u64) -> bool
 
 #[total]
 pub fn add_memory(store: &mut Store, min: u32, max: u32, has_max: bool) -> u32 {
-    let mut bytes: Vec<u8> = Vec::new();
     let pages = if min > MAX_PAGES { MAX_PAGES } else { min };
-    bytes.resize(pages as usize * PAGE, 0);
+    let bytes: Vec<u8> = Vec::zeroed(pages as usize * PAGE);
     store.state.mems.push(MemInst { bytes, max, has_max });
     addr(store.state.mems.len() - 1)
 }
@@ -226,6 +256,13 @@ fn memory_pages(st: &State, m: usize) -> u64 {
 /// Links `imports` (one for each of the module's imports, in order) and makes the instance.
 #[total]
 pub fn instantiate(store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern>) -> Result<Started, Failure> {
+    instantiate_as(store, b, m, imports, true)
+}
+
+/// The same; without `eager` the functions are left to be validated and compiled as they run, and
+/// the module is kept for that.
+#[total]
+pub fn instantiate_as(store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern>, eager: bool) -> Result<Started, Failure> {
     if imports.len() != m.imports.len() {
         return Err(unlinkable(b"unknown import"));
     }
@@ -303,6 +340,7 @@ pub fn instantiate(store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern
         i += 1;
     }
     // The module's own functions, compiled once every address is known.
+    let first = addr(store.funcs.len());
     let mut f = m.imported_funcs;
     while f < m.funcs.len() {
         let t = m.funcs[f] as usize;
@@ -314,7 +352,7 @@ pub fn instantiate(store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern
             results = m.types[t].results.len();
             ty = types[t];
         }
-        store.funcs.push(Func { ty, params, results, host: NONE, locals: params, code: Vec::new() });
+        store.funcs.push(Func { ty, params, results, host: NONE, locals: params, code: Vec::new(), native: false, places: Vec::new() });
         inst.funcs.push(addr(store.funcs.len() - 1));
         f += 1;
     }
@@ -400,7 +438,7 @@ pub fn instantiate(store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern
         if m.imported_funcs < inst.funcs.len() && c < inst.funcs.len() - m.imported_funcs {
             let fi = m.imported_funcs + c;
             let fa = inst.funcs[fi] as usize;
-            let code = compile::compiled(b, m, &m.codes[c], fi, &inst, &types);
+            let code = if eager { compile::compiled(b, m, &m.codes[c], fi, &inst, &types) } else { Vec::new() };
             let mut locals = if fa < store.funcs.len() { store.funcs[fa].params } else { 0 };
             let decl = &m.codes[c].locals;
             let mut g: usize = 0;
@@ -422,6 +460,10 @@ pub fn instantiate(store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern
         Some(s) => at(&inst.funcs, s as usize),
         None => NONE,
     };
+    if !eager {
+        let link = Link { first, imported: addr(m.imported_funcs), memory: at(&inst.mems, 0), g0: word(&store.state, &inst.globals, 0), g1: word(&store.state, &inst.globals, 1) };
+        store.lazy = Some(Lazy { bytes: b.to_vec(), module: m.clone(), instance: inst.clone(), types, loops: Vec::new(), link });
+    }
     store.instances.push(inst.clone());
     let index = addr(store.instances.len() - 1);
     initialize(store, b, m, &inst)?;
@@ -431,6 +473,13 @@ pub fn instantiate(store: &mut Store, b: &[u8], m: &Module, imports: &Vec<Extern
 #[total]
 fn at(v: &Vec<u32>, i: usize) -> u32 {
     if i < v.len() { v[i] } else { NONE }
+}
+
+/// The address of global `i`, if it is an i32: native code keeps the first two that are apart.
+#[total]
+fn word(st: &State, v: &Vec<u32>, i: usize) -> u32 {
+    let a = at(v, i);
+    if (a as usize) < st.globals.len() && st.globals[a as usize].ty == I32 { a } else { NONE }
 }
 
 /// The active segments, run in order: the element segments, then the data segments.

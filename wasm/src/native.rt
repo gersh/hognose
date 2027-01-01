@@ -1,0 +1,321 @@
+//! Running a module partly as native code: functions that were translated ahead of time
+//! (`wasm/aot/translate.py`), called from the interpreter, which runs the rest.
+//!
+//! Translated code gets the module's memory and a `Ctx`: fuel, the module's two globals and room
+//! to say why it stopped. It gets nothing else, so it can't reach the host, another memory, the
+//! tables or the interpreter's stack. Where it needs one of those, or has no fuel or depth left,
+//! it writes down a frame for each function that was running and answers `None`, and the
+//! interpreter goes on from those frames. A host call is only ever made by the interpreter.
+//!
+//! What it writes down is taken as unchecked data: `rebuild` checks each index and each length
+//! as it makes the interpreter's frames, and frames that don't fit are a trap. The interpreter
+//! then checks every access it makes from them, as it does for its own.
+
+use crate::compile::STRIDE;
+use crate::exec::{self, BAD, EXHAUSTED, Frame, MAX_FRAMES, Mem, OUT_OF_FUEL, Outcome, Thread};
+use crate::lazy;
+use crate::runtime::{Func, Link, NONE, State, Store};
+
+/// How a loop of `exec::go` stops for `run` to do something and go on: these don't leave `run`.
+/// The code called a translated function: its arguments are on top of the stack.
+pub const NATIVE: u8 = 4;
+/// The code came to a loop that can be entered as native code; `func` is its place in the module.
+pub const ENTER_LOOP: u8 = 5;
+/// The running function isn't compiled yet, or `pc` is still a place in the module.
+pub const SETTLE: u8 = 6;
+
+/// A `pc` from here on stands for a place in the module, for `lazy::settle` to look up.
+pub const PLACE: usize = 0x4000_0000;
+
+/// Why translated code answered `None`. It stopped, and its frames are in `spilled`:
+pub const PAUSE: u8 = 0;
+/// it never began, and has no frame;
+pub const RETRY: u8 = 1;
+/// or it trapped, as `what` says.
+pub const TRAP: u8 = 2;
+
+/// What translated code runs on, but for the memory.
+#[derive(Drop)]
+pub struct Ctx {
+    pub fuel: u64,
+    pub g0: u32,
+    pub g1: u32,
+    pub why: u8,
+    pub what: &'static [u8],
+    /// The frames of the functions that were running, the innermost first: each one's locals and
+    /// operands, how many those are, its function, and where in the module it goes on.
+    pub spilled: Vec<u64>,
+}
+
+/// A module's translated functions. Functions and places are the module's own numbers.
+pub trait Native {
+    /// The `sum` of the module that was translated: another one doesn't get its functions.
+    fn of(&self) -> u64;
+    /// Whether function `f` is translated.
+    fn has(&self, f: u32) -> bool;
+    /// Where the loops are that `resume` can enter.
+    fn loops(&self) -> &'static [u32];
+    /// Calls function `f` with arguments `a`. `None` if it stopped, which `c` tells.
+    fn run(&self, m: &mut [u8], c: &mut Ctx, f: u32, a: &[u64]) -> Option<u64>;
+    /// Goes on at the loop at `at`, with its function's locals `v` and no operands, until the
+    /// function returns.
+    fn resume(&self, m: &mut [u8], c: &mut Ctx, at: u32, v: &[u64]) -> Option<u64>;
+}
+
+/// No translated functions: the interpreter alone.
+pub struct Alone;
+
+impl Native for Alone {
+    fn of(&self) -> u64 {
+        0
+    }
+    fn has(&self, _f: u32) -> bool {
+        false
+    }
+    fn loops(&self) -> &'static [u32] {
+        &[]
+    }
+    fn run(&self, _m: &mut [u8], c: &mut Ctx, _f: u32, _a: &[u64]) -> Option<u64> {
+        c.why = RETRY;
+        None
+    }
+    fn resume(&self, _m: &mut [u8], c: &mut Ctx, _at: u32, _v: &[u64]) -> Option<u64> {
+        c.why = RETRY;
+        None
+    }
+}
+
+/// A sum over a module's bytes, eight at a time, that tells which one was translated. It guards
+/// against code made from an older module, not against a forged one: translated code is safe with
+/// any module, only wrong for another.
+pub fn sum(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let n = b.len() / 8;
+    for i in 0..n {
+        let k = i * 8;
+        let w = u64::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3], b[k + 4], b[k + 5], b[k + 6], b[k + 7]]);
+        h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = h ^ (h >> 32);
+    }
+    for i in n * 8..b.len() {
+        h = (h ^ b[i] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = h ^ (h >> 32);
+    }
+    h ^ b.len() as u64
+}
+
+/// Runs the thread as `exec::run` does, with `n` for the functions that it has.
+pub fn run<N: Native>(n: &N, store: &mut Store, t: &mut Thread, fuel: u64) -> Outcome {
+    if t.func == NONE {
+        return exec::trap(BAD);
+    }
+    let mut funcs = core::mem::take(&mut store.funcs);
+    let mut stack = core::mem::take(&mut t.stack);
+    let mut mem = Mem { bytes: Vec::new(), at: NONE };
+    let mut left = fuel;
+    let mut r = exec::go(&funcs, &mut store.state, t, &mut stack, &mut mem, left);
+    // Each round costs fuel, so that this ends.
+    while r.how >= NATIVE && r.left < left {
+        left = r.left;
+        if r.how == SETTLE {
+            r = lazy::settle(&store.lazy, &mut funcs, t, left);
+        } else {
+            r = match &store.lazy {
+                Some(l) => {
+                    if r.how == NATIVE {
+                        call(n, &l.link, &funcs, &mut store.state, t, &mut stack, &mut mem, r.func, left)
+                    } else {
+                        enter(n, &l.link, &funcs, &mut store.state, t, &mut stack, &mut mem, r.func, left)
+                    }
+                }
+                None => exec::with(exec::trap(BAD), left),
+            };
+        }
+        if r.how == OUT_OF_FUEL {
+            // Done: on with the interpreter, if there is fuel for it.
+            if r.left < left {
+                left = r.left;
+            }
+            r = exec::go(&funcs, &mut store.state, t, &mut stack, &mut mem, left);
+        }
+    }
+    if r.how >= NATIVE {
+        r = exec::with(exec::trap(BAD), r.left);
+    }
+    exec::put_back(&mut store.state, &mut mem);
+    store.funcs = funcs;
+    t.stack = stack;
+    if r.how == exec::TRAPPED || r.how == exec::RETURNED {
+        t.func = NONE;
+        t.frames = Vec::new();
+    }
+    r
+}
+
+/// The `Ctx` for a run with `left` fuel.
+fn context(link: &Link, st: &State, left: u64) -> Ctx {
+    Ctx { fuel: left, g0: global(st, link.g0), g1: global(st, link.g1), why: RETRY, what: BAD, spilled: Vec::new() }
+}
+
+fn global(st: &State, a: u32) -> u32 {
+    let a = a as usize;
+    if a < st.globals.len() { (st.globals[a].value % 0x1_0000_0000) as u32 } else { 0 }
+}
+
+fn set_global(st: &mut State, a: u32, v: u32) {
+    let a = a as usize;
+    if a < st.globals.len() {
+        st.globals[a].value = v as u64;
+    }
+}
+
+/// Makes the module's memory the one in `mem`. If it has none, its functions don't look at `mem`.
+fn memory(link: &Link, st: &mut State, mem: &mut Mem) -> bool {
+    link.memory == NONE || exec::switch(st, mem, link.memory)
+}
+
+/// Puts the globals back, and gives the fuel that is left: never more than there was.
+fn after(link: &Link, st: &mut State, c: &Ctx, left: u64) -> u64
+    ensures { result ≤ left }
+{
+    set_global(st, link.g0, c.g0);
+    set_global(st, link.g1, c.g1);
+    if c.fuel < left { c.fuel } else { left }
+}
+
+/// Calls translated function `f` (its address), whose arguments are on top of the stack, for the
+/// frame in `t`. `OUT_OF_FUEL` says that the interpreter is to go on from what is now in `t`.
+fn call<N: Native>(n: &N, link: &Link, funcs: &Vec<Func>, st: &mut State, t: &mut Thread, stack: &mut Vec<u64>, mem: &mut Mem, f: u32, left: u64) -> Outcome {
+    let a = f as usize;
+    if a >= funcs.len() || f < link.first || t.sp > stack.len() || funcs[a].params > t.sp || !memory(link, st, mem) {
+        return exec::with(exec::trap(BAD), left);
+    }
+    let g = &funcs[a];
+    let own = f - link.first;
+    if own >= NONE - link.imported {
+        return exec::with(exec::trap(BAD), left);
+    }
+    let own = own + link.imported;
+    let sp = t.sp - g.params;
+    let mut c = context(link, st, left);
+    let r = n.run(mem.bytes.as_mut_slice(), &mut c, own, &stack[sp..t.sp]);
+    let left = after(link, st, &c, left);
+    if let Some(v) = r {
+        t.sp = sp;
+        if g.results != 0 {
+            if sp >= stack.len() {
+                return exec::with(exec::trap(EXHAUSTED), left);
+            }
+            stack[sp] = v;
+            t.sp = sp + 1;
+        }
+        return exec::with(exec::outcome(OUT_OF_FUEL, b""), left);
+    }
+    if c.why == TRAP {
+        return exec::with(exec::trap(c.what), left);
+    }
+    if t.frames.len() >= MAX_FRAMES {
+        return exec::with(exec::trap(EXHAUSTED), left);
+    }
+    t.frames.push(Frame { func: t.func, pc: t.pc, fp: t.fp, base: t.base });
+    if c.why == PAUSE && c.spilled.len() > 0 {
+        return exec::with(rebuild(link, funcs, t, stack, &c.spilled, sp), left);
+    }
+    // It never began: the interpreter calls it.
+    if g.locals < g.params || g.locals > stack.len() || sp > stack.len() - g.locals {
+        return exec::with(exec::trap(EXHAUSTED), left);
+    }
+    for k in t.sp..sp + g.locals {
+        if k < stack.len() {
+            stack[k] = 0;
+        }
+    }
+    t.func = f;
+    t.pc = 0;
+    t.fp = sp;
+    t.base = sp + g.locals;
+    t.sp = t.base;
+    exec::with(exec::outcome(OUT_OF_FUEL, b""), left)
+}
+
+/// Goes on as native code at the loop at `at`, which the frame in `t` has come to.
+fn enter<N: Native>(n: &N, link: &Link, funcs: &Vec<Func>, st: &mut State, t: &mut Thread, stack: &mut Vec<u64>, mem: &mut Mem, at: u32, left: u64) -> Outcome {
+    let a = t.func as usize;
+    if a >= funcs.len() || t.fp > t.base || t.base > stack.len() || !memory(link, st, mem) {
+        return exec::with(exec::trap(BAD), left);
+    }
+    let g = &funcs[a];
+    if t.sp != t.base || left == 0 {
+        // With operands, the interpreter goes on. Without fuel, native code would stop at once and
+        // come back to this very loop.
+        return exec::with(exec::outcome(OUT_OF_FUEL, b""), left);
+    }
+    let mut c = context(link, st, left);
+    let r = n.resume(mem.bytes.as_mut_slice(), &mut c, at, &stack[t.fp..t.base]);
+    let left = after(link, st, &c, left);
+    if let Some(v) = r {
+        // On to the function's own `return`, its last instruction, with what it gave.
+        if g.code.len() < STRIDE || t.sp >= stack.len() {
+            return exec::with(exec::trap(EXHAUSTED), left);
+        }
+        if g.results != 0 {
+            stack[t.sp] = v;
+            t.sp += 1;
+        }
+        t.pc = g.code.len() - STRIDE;
+        return exec::with(exec::outcome(OUT_OF_FUEL, b""), left);
+    }
+    if c.why == TRAP {
+        return exec::with(exec::trap(c.what), left);
+    }
+    if c.why == PAUSE && c.spilled.len() > 0 {
+        let fp = t.fp;
+        return exec::with(rebuild(link, funcs, t, stack, &c.spilled, fp), left);
+    }
+    exec::with(exec::outcome(OUT_OF_FUEL, b""), left)
+}
+
+/// Makes the interpreter's frames of those in `spilled`, the outermost one's from `fp` up, and
+/// the innermost the running one. A trap if they don't fit the stack, or aren't frames.
+fn rebuild(link: &Link, funcs: &Vec<Func>, t: &mut Thread, stack: &mut Vec<u64>, spilled: &Vec<u64>, fp: usize) -> Outcome {
+    let mut fp = fp;
+    let mut e = spilled.len();
+    while e >= 3 {
+        if e > spilled.len() {
+            return exec::trap(BAD);
+        }
+        let at = spilled[e - 1];
+        let f = spilled[e - 2];
+        let count = spilled[e - 3];
+        e -= 3;
+        if at >= PLACE as u64 || f < link.imported as u64 || f - link.imported as u64 >= (NONE - link.first) as u64 || count > e as u64 {
+            return exec::trap(BAD);
+        }
+        let func = (f - link.imported as u64) as u32 + link.first;
+        let a = func as usize;
+        let count = count as usize;
+        if a >= funcs.len() || funcs[a].host != NONE || funcs[a].locals > count {
+            return exec::trap(BAD);
+        }
+        if fp > stack.len() || count > stack.len() - fp {
+            return exec::trap(EXHAUSTED);
+        }
+        e -= count;
+        stack.as_mut_slice().split_at_mut(fp).1.split_at_mut(count).0.copy_from_slice(&spilled[e..e + count]);
+        let (pc, base, sp) = (PLACE + at as usize, fp + funcs[a].locals, fp + count);
+        if e < 3 {
+            t.func = func;
+            t.pc = pc;
+            t.fp = fp;
+            t.base = base;
+            t.sp = sp;
+            return exec::outcome(OUT_OF_FUEL, b"");
+        }
+        if t.frames.len() >= MAX_FRAMES {
+            return exec::trap(EXHAUSTED);
+        }
+        t.frames.push(Frame { func, pc, fp, base });
+        fp = sp;
+    }
+    exec::trap(BAD)
+}

@@ -80,7 +80,7 @@ def snapshot_cases():
         cases.append(('a snapshot with a byte more is not', e, snap + b'\x00', note))
         far = bytearray(snap)
         # The first memory's first chunk is said to be far past the memory's end.
-        at = snap.index(b'hgsnap01') + 8 + 8 + 4
+        at = snap.index(b'hgsnap02') + 8 + 8 + 4
         n = int.from_bytes(snap[at:at + 4], 'little')
         at += 4 + 8 * n + 4 + 8 + 4
         far[at:at + 4] = (0xffffff).to_bytes(4, 'little')
@@ -109,6 +109,31 @@ def snapshot_cases():
     return failures
 
 
+def options(name):
+    """What jspage is told of page `name`, and the folder that its storage file is in, if it has one."""
+    actions = os.path.join(PAGES, name[:-5] + '.actions')
+    more = ['--do', actions] if os.path.exists(actions) else []
+    # A page whose first line says `jspage --composed` prints the tree the browser lays out.
+    # One that says `jspage --room N` has N bytes for what its scripts keep in it.
+    first = open(os.path.join(PAGES, name), 'rb').readline()
+    if b'jspage --composed' in first:
+        more.append('--composed')
+    if b'jspage --room ' in first:
+        more += ['--room', re.search(rb'jspage --room (\d+)', first)[1].decode()]
+    # A page with NAME.url is at that URL, its folder the server's root.
+    url = os.path.join(PAGES, name[:-5] + '.url')
+    if os.path.exists(url):
+        more += ['--url', open(url).read().strip(), '--root', PAGES + '/']
+    # A page with NAME.storage starts with that localStorage file, and prints the file after.
+    stored = os.path.join(PAGES, name[:-5] + '.storage')
+    tmp = None
+    if os.path.exists(stored):
+        tmp = tempfile.mkdtemp()
+        shutil.copy(stored, os.path.join(tmp, 'storage'))
+        more += ['--storage', os.path.join(tmp, 'storage')]
+    return more, tmp
+
+
 def main():
     update = '--update' in sys.argv
     fetch_libs()
@@ -118,25 +143,8 @@ def main():
     failures = 0
     for name in sorted(n for n in os.listdir(PAGES) if n.endswith('.html')):
         start = time.time()
-        actions = os.path.join(PAGES, name[:-5] + '.actions')
-        more = ['--do', actions] if os.path.exists(actions) else []
-        # A page whose first line says `jspage --composed` prints the tree the browser lays out.
         first = open(os.path.join(PAGES, name), 'rb').readline()
-        if b'jspage --composed' in first:
-            more.append('--composed')
-        if b'jspage --room ' in first:
-            more += ['--room', re.search(rb'jspage --room (\d+)', first)[1].decode()]
-        # A page with NAME.url is at that URL, its folder the server's root.
-        url = os.path.join(PAGES, name[:-5] + '.url')
-        if os.path.exists(url):
-            more += ['--url', open(url).read().strip(), '--root', PAGES + '/']
-        # A page with NAME.storage starts with that localStorage file, and prints the file after.
-        stored = os.path.join(PAGES, name[:-5] + '.storage')
-        tmp = None
-        if os.path.exists(stored):
-            tmp = tempfile.mkdtemp()
-            shutil.copy(stored, os.path.join(tmp, 'storage'))
-            more += ['--storage', os.path.join(tmp, 'storage')]
+        more, tmp = options(name)
         p = subprocess.run([JSPAGE, '--tree'] + more + [ENGINE, os.path.join(PAGES, name)], capture_output=True)
         took = time.time() - start
         if name in WITHOUT and not update and not tmp:
