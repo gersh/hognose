@@ -98,6 +98,8 @@ document.getElementById('box').style.background = c; };</script>""",
     # A field at the top of a long page: typing into it draws its text, without laying out the
     # page again.
     '/longfield.html': STYLE + "<input style='width:300px; height:30px; font-size:20px; border:1px solid #000; padding:0'>" + ''.join(f'<p>Paragraph {i} of a long page, with some words in it.' for i in range(5000)),
+    '/backdrop.html': STYLE + "<div style='width:120px;height:60px;background:url(/square.png)'></div><p>after",
+    '/backdropscript.html': STYLE + "<div style='width:120px;height:60px;background:url(/square.png)'></div><script>document.title = 'x'</script>",
     '/thin.html': STYLE + "<img src=/thin.png width=140 height=11 style='display:block'><p>after",
     '/ahead.html': STYLE + block('#ff0000') + "<img src=/later/a.png width=60 height=40 style='display:block'><p>after",
     '/six.html': STYLE + ''.join(f"<img src=/late/{k}.png width=40 height=30 style='display:block;margin-left:{20 + 50 * k}px'>" for k in range(6)),
@@ -677,6 +679,16 @@ def case_image(base):
         assert requested('/square.png')
     finally:
         g.close()
+
+def case_backdrop(base):
+    """A background image on a page with nothing else to fetch, with scripts and without."""
+    for page in '/backdrop.html', '/backdropscript.html':
+        g = Gui(base + page, ['--engine', ENGINE])
+        try:
+            c = g.connect()
+            expect(c, 40, BAR + 20, GREEN, f'the background of {page}')
+        finally:
+            g.close()
 
 def case_canvas(base):
     """What a script draws on a canvas is painted, and painted again when it draws more."""
