@@ -1,0 +1,102 @@
+//! An element's values as `getComputedStyle` gives them, which aren't always those layout used:
+//! in the element's own pixels, before `zoom`, and its margins and padding as its style has
+//! them, before anything around it changes them (CSSOM 1 §9, "resolved values").
+
+use boxes::Box;
+use html::Dom;
+use visual::{Len, LineHeight, VAlign, Visual, Visuals, zoom};
+
+/// The margins, borders and padding of a box: top, right, bottom, left.
+#[derive(Clone, Copy, Drop)]
+pub struct Spacing {
+    pub margin: [i64; 4],
+    pub border: [i64; 4],
+    pub padding: [i64; 4],
+}
+
+/// How many times longer node `n`'s lengths were made, in millionths: not at all in an `<svg>`.
+fn scale(dom: &Dom, v: &Visual, n: usize) -> i64 {
+    if zoom::drawn(dom, n) { zoom::ONE } else { v.zoom }
+}
+
+/// The length that `zoom::times` made `x` of (the shortest, if more than one).
+pub fn undone(x: i64, z: i64) -> i64 {
+    if z == zoom::ONE {
+        return x;
+    }
+    let a = if x < 0 { 0i64.saturating_sub(x) } else { x }.min(1 << 40);
+    // Rounded up, as `times` rounds down.
+    let z = z.max(1);
+    let r = a.saturating_mul(zoom::ONE).saturating_add(z.saturating_sub(1)) / z;
+    if x < 0 { 0i64.saturating_sub(r) } else { r }
+}
+
+fn all(v: [i64; 4], z: i64) -> [i64; 4] {
+    [undone(v[0], z), undone(v[1], z), undone(v[2], z), undone(v[3], z)]
+}
+
+/// The margins, borders and padding of node `n`, whose box is `b`. A margin is the one given,
+/// whatever became of it (a width that leaves too much room, a collapsed cell, quirks mode), and
+/// if it is `auto` what it came to; a border is as wide as given, though its table collapses it
+/// into its neighbours'; and the padding is without the room a scrollbar takes.
+pub fn spacing(dom: &Dom, visuals: &Visuals, b: &Box, n: usize) -> Spacing {
+    let v = visuals.at(n);
+    let z = scale(dom, v, n);
+    // A grid item's `auto` margin reads as 0 in Chromium, though it moved the item.
+    let in_grid = match dom.parent(n) {
+        Some(p) => visuals.at(p).flow.grid,
+        None => false,
+    };
+    let mut margin = b.given[0];
+    let used = [b.margin[0].saturating_add(b.taken[0]), b.margin[1], b.margin[2].saturating_add(b.taken[1]), b.margin[3]];
+    let mut k: usize = 0;
+    for l in [v.margin.top, v.margin.right, v.margin.bottom, v.margin.left] {
+        if l == Len::Auto && k < 4 {
+            margin[k] = if in_grid { 0 } else { used[k] };
+        }
+        k = k.saturating_add(1);
+    }
+    let border = [v.border_top.width, v.border_right.width, v.border_bottom.width, v.border_left.width];
+    Spacing { margin: all(margin, z), border: all(border, z), padding: all(b.given[1], z) }
+}
+
+/// A computed length, unzoomed. (A program stays as it is: it isn't shown.)
+fn len(l: &mut Len, z: i64) {
+    *l = match *l {
+        Len::Px(x) => Len::Px(undone(x, z)),
+        Len::Pct(p, x) => Len::Pct(p, undone(x, z)),
+        other => other,
+    };
+}
+
+/// Node `n`'s values `v` in its own pixels: those the inspector shows.
+pub fn unzoomed(dom: &Dom, v: &Visual, n: usize) -> Visual {
+    let z = scale(dom, v, n);
+    let mut v = *v;
+    if z == zoom::ONE {
+        return v;
+    }
+    v.font_size = undone(v.fine, z) / 1024;
+    if let LineHeight::Px(x) = &mut v.line_height {
+        *x = undone(*x, z);
+    }
+    if let VAlign::Raise(x) = &mut v.valign {
+        *x = undone(*x, z);
+    }
+    for b in [&mut v.border_top, &mut v.border_right, &mut v.border_bottom, &mut v.border_left] {
+        b.width = undone(b.width, z);
+    }
+    for s in [&mut v.margin, &mut v.padding] {
+        len(&mut s.top, z);
+        len(&mut s.right, z);
+        len(&mut s.bottom, z);
+        len(&mut s.left, z);
+    }
+    for l in [&mut v.width, &mut v.height, &mut v.min_width, &mut v.min_height, &mut v.max_width, &mut v.max_height] {
+        len(l, z);
+    }
+    for l in [&mut v.flow.basis, &mut v.flow.column_gap, &mut v.flow.row_gap] {
+        len(l, z);
+    }
+    v
+}
