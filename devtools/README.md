@@ -32,12 +32,12 @@ Not proved: that what it says is what Chromium says. The tests check that.
 - **View source**: the page `boxdump source` makes must show the document exactly. Its lines,
   read back with Python's HTML parser (each `<div>`, less its number), must be the document's
   lines; the numbers must count from 1; every run coloured as a tag must start or end one.
-  The 501 box test pages and 300 random documents of HTML-ish pieces (comments, `<script>`
-  with `<` in it, quotes, CRLF, tabs, UTF-8): **801/801** shown exactly.
+  The 504 box test pages and 300 random documents of HTML-ish pieces (comments, `<script>`
+  with `<` in it, quotes, CRLF, tabs, UTF-8): **804/804** shown exactly.
 - **The inspector**: for every element of the box test pages at 800×600, what it says is
   compared with Chromium's `getBoundingClientRect` and `getComputedStyle`: the border box, the
   margins, border widths and padding, `display`, `float`, the font size, `color` and
-  `background-color`. **432,232/432,242** values agree, lengths within half a pixel. An element
+  `background-color`. **432,752/432,762** values agree, lengths within half a pixel. An element
   with no box of its own, as an inline one, has its margins, borders and padding compared as its
   style gives them. 13 values that the inspector shows only as `calc(...)` aren't compared. The
   ten that differ are listed in the script as known, by page, element and what ours is:

@@ -258,6 +258,8 @@ def known(scheme, color, value, ours, theirs, binary):
         return 'what an infinite channel paints: Chromium computes with infinities, and mostly paints white'
     if 'NaN' in theirs:
         return 'an infinite channel, which Chromium makes no number of'
+    if theirs.startswith('rgba(') and theirs.endswith(', 1)') and ours == 'rgb(' + theirs[5:-4] + ')':
+        return 'an alpha short of 1 that is a whole byte: Chromium writes `rgb()` for / .999 and `rgba(..., 1)` for / 99.9%, and here it is always `rgb()`'
     if re.search(r'hsla?\([^(,]+ (1[0-9][0-9]\S*% |\S+ 1[0-9][0-9]\S*%)', value) and not value.startswith('hsl'):
         return 'hsl() with a percentage over 100% in another color: Chromium cuts it only where it stands alone'
     if re.search(r'\* 1\.00\)', value) and ours.replace(' 0', ' none') == theirs.replace(' 0', ' none'):

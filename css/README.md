@@ -106,7 +106,8 @@ Not done: `sibling-index()` and `random()` in a color, and colors more than abou
 another. `@supports` refuses both.
 
 `tests/run_color_tests.py` compares thousands of values, and what they paint, with Chromium. What
-still differs is listed there with its reason: the hue of a gray that a conversion leaves, infinite
+still differs is listed there with its reason: an alpha of 99.9%, which Chromium writes as `1` but leaves
+out when it is `.999`, the hue of a gray that a conversion leaves, infinite
 channels, `currentcolor` after an old color with fractions, `hsl()` past 100% inside another color.
 None of this is proved: what is proved is that reading and mixing end and never panic.
 

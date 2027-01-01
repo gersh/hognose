@@ -20,8 +20,8 @@ new; the README has what is verified and how it is tested.
   Gradients blend in the space they name, and take color hints. `color-scheme` and its `<meta>` turn
   the canvas, text, links, controls and system colors dark when a page asks; the reader is still taken to
   prefer light. A new test compares thousands of colors with Chromium.
-- **The inspector says what Chromium's does.** On every element of the 501 box test pages its
-  values are `getComputedStyle`'s and its boxes Chromium's, but for 10 values of 432,242, each
+- **The inspector says what Chromium's does.** On every element of the 504 box test pages its
+  values are `getComputedStyle`'s and its boxes Chromium's, but for 10 values of 432,762, each
   listed with its reason; about 2,900 differed, and the padding of every `<option>`, which the test
   hadn't looked at. Margins, padding, borders and `display` are
   the computed ones in the cases where the used ones are not.
