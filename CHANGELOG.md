@@ -57,7 +57,7 @@ new; the README has what is verified and how it is tested.
   has no size of its own, and `justify-content: start` keeps its auto columns narrow; a block with
   a line of no height keeps the margins around it apart; a spanning cell that starts in a
   collapsed column has the spacing before it.
-- **Scripts run as native code, 6 to 36 times faster.** The script engine's WebAssembly is translated
+- **Scripts run as native code, 5 to 30 times faster.** The script engine's WebAssembly is translated
   to Rattle when the browser is built (`wasm/aot/translate.py`), and the prover checks that the result ends,
   never panics and stays within the engine's memory, with no proof written by hand. The interpreter
   runs the rest and goes on when native code pauses or needs the browser. **That native code computes the same
