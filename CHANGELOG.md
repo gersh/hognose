@@ -13,7 +13,9 @@ new; the README has what is verified and how it is tested.
   is drawn again with what came. It loads in 2.5 to 3.0 s (12 runs). `tests/run_gui_kept_tests.py` counts layouts
   and compares each page with a layout from scratch.
 - **List markers that are images have their room in containers.** In a page with `@container` rules or
-  containers, items were as tall as if their `list-style-image` hadn't loaded.
+  containers, items were as tall as if their `list-style-image` hadn't loaded. (Still missing: a container
+  whose own size depends on such a marker, or on an image from `content`, beside it is styled for its size
+  without them.)
 - **Mozilla's limits on roots are kept, and proved.** Mozilla no longer trusts new certificates from four
   roots (Izenpe.com, Firmaprofesional, DigiCert Trusted Root G4 and emSign Root CA - G1), each after a date
   in 2026, and lets TUBITAK's root vouch only for names under `.tr`. Hognose trusted all five for

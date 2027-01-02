@@ -233,7 +233,7 @@ that pointing at something starts is shown to its end at once.
 `tests/run_gui_shared_tests.py` has a tab's scripts change cookies without end while another tab's
 responses set the same ones: HttpOnly ones must stay, and no other is lost.
 
-`tests/run_gui_kept_tests.py` opens 35 pages whose pictures come after they were laid out, one for each
+`tests/run_gui_kept_tests.py` opens 38 pages whose pictures come after they were laid out, one for each
 kind of thing that can come late, and things the user or a script does meanwhile. It counts the layouts
 each takes, and compares its frames, pixel for pixel, with those of a layout from scratch. With
 `--sites all` it does the second for the top 100 sites' snapshots too.

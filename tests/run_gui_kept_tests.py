@@ -22,6 +22,7 @@ import argparse, json, os, shutil, struct, sys, tempfile, time, urllib.parse, zl
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tests'))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import rfb
 import snapshot
 import top100
 import top100_actions as act
@@ -198,6 +199,7 @@ def made(w, name):
 
 OTHERS = {
     'fading': '<!DOCTYPE html><style>body { margin: 0 } a { display: block; height: 100px; background: #f00; transition: background-color 3s linear } a:hover { background: #00f }</style><a>over</a>' + BEHIND + GONE,
+    'hovering': '<!DOCTYPE html><style>body { margin: 0 } a { display: block; height: 60px; background: #f00 } a:hover { height: 120px; background: #00f }</style><a>over</a>' + BEHIND + GONE,
     'typing': '<!DOCTYPE html><style>body { margin: 0 } input { width: 300px; height: 40px; font-size: 24px }</style><input>' + BEHIND + GONE,
     'growing': '<!DOCTYPE html><div id=a></div>' + BEHIND + GONE + '<script>setTimeout(() => { document.getElementById("a").innerHTML = "<div style=\'height: 70px; background: #a0a\'></div>" }, 300)</script>',
     'sheet': '<!DOCTYPE html>' + BEHIND + GONE + '<script>setTimeout(() => { const s = document.createElement("style"); s.textContent = ".b { height: 250px }"; document.head.appendChild(s) }, 300)</script>',
@@ -257,6 +259,36 @@ def case_zooming_in(w):
 
 def case_zooming_out(w):
     during(w, 'image_ratio', lambda: w.command('-'), '0-')
+
+
+def case_hovering(w):
+    """What the pointer is over as the pictures load is styled so when they are in."""
+    during(w, 'hovering', lambda: w.c.pointer(600, BAR + 30, 0))
+    page = w.c.fb[BAR:]
+    assert page[110, 1000] == 0x0000ff, 'the link is not as tall as when pointed at'
+
+
+def case_resizing(w):
+    """A window that changes its size as the pictures load shows the page laid out for it."""
+    w.c.set_encodings([rfb.RAW, rfb.EXTENDED_DESKTOP_SIZE])
+    during(w, 'image_ratio', lambda: w.c.set_desktop_size(1000, 700))
+    assert w.c.fb.shape == (700, 1000), f'the window is {w.c.fb.shape}'
+    # Half the page's width, and a third of that tall.
+    page = w.c.fb[BAR:]
+    wide = int(((page == 0x0000ff) | (page == 0x00007f)).any(axis=0).sum())
+    assert 470 <= wide <= 492, f'the image is {wide} pixels wide'
+
+
+def case_tab_behind(w):
+    """A page whose pictures come while another tab is shown has them when it is shown again."""
+    def leave():
+        w.command('t')
+        time.sleep(2 * LATE)
+        w.look()
+        assert not (w.c.fb == 0x0000ff).any(), 'the page is still shown'
+        w.command('w')
+    during(w, 'image_ratio', leave)
+    assert (w.c.fb == 0x0000ff).any(), 'the image is not there'
 
 
 def case_growing(w):

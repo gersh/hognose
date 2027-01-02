@@ -224,6 +224,12 @@ class Screen(rfb.Client):
         x, y, w, h, enc = struct.unpack('>HHHHi', self.read(12))
         if enc == rfb.RAW:
             self.fb[y:y + h, x:x + w] = np.frombuffer(self.read(w * h * 4), dtype='<u4').reshape(h, w) & 0xffffff
+        elif enc == rfb.EXTENDED_DESKTOP_SIZE:
+            # For a client that said it takes it: x is the reason, y the status; then the screens.
+            self.read(16 * self.read(4)[0])
+            if y == 0 and (w, h) != (self.width, self.height):
+                self.width, self.height = w, h
+                self.fb = np.zeros((h, w), dtype=np.uint32)
         else:
             raise ValueError(f'unexpected encoding {enc}')
         return (x, y, w, h, enc)
@@ -292,7 +298,7 @@ class Window:
         while True:
             self.look()
             calm = not self.loading() and self.web.busy == 0
-            same = same + 1 if calm and last is not None and (self.c.fb == last).all() else 0
+            same = same + 1 if calm and last is not None and last.shape == self.c.fb.shape and (self.c.fb == last).all() else 0
             if same == 4:
                 return
             last = self.c.fb.copy() if calm else None
