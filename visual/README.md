@@ -209,6 +209,9 @@ Totality: no panic, no overflow, no index out of bounds, and termination, whatev
 stylesheets and attributes hold. Planted bugs in `tests/planted_bugs.py` check it: one reads the
 color after an SVG paint's `url()` from a number with none in it. The build refuses them.
 
+`Visuals::at` gives a node the value that [specs/Lib.antt](specs/Lib.antt) says it has (`values`), which
+`boxes` builds on to tell which pictures a layout reads; what was set is what is given isn't proved.
+
 Not proved: that the values are CSS's.
 
 ## How it is tested

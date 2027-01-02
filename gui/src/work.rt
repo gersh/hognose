@@ -48,6 +48,13 @@ pub struct Work {
     pub frames: Vec<boxes::frame::Page>,
     /// Its CSS transitions under way (`moving`).
     pub moving: crate::moving::Moving,
+    /// What its last layout was made with. That layout is this page's own, and can be kept, only if
+    /// it says the same (`Arranged::basis`): a page that takes another's place has that one's until
+    /// it is laid out.
+    pub basis: Option<Arc<Basis>>,
+    /// What transitions would start from, left by a layout of the page while it might still get style
+    /// sheets: they do once it can't, if that layout is kept.
+    pub before: Option<visual::transition::Past>,
     /// Its fetcher: none for a page made here, and for one still loading (the load has it).
     /// Without it, the page's scripts wait and nothing is fetched.
     pub f: Option<Fetcher>,
@@ -55,6 +62,20 @@ pub struct Work {
     pub screen: Option<css::media::Screen>,
     /// The room of its document, if that is a copy shown while the scripts run on the other.
     pub held: Option<budget::Room>,
+}
+
+/// What a layout was made with, but for what `Arranged` has.
+#[derive(Drop)]
+pub struct Basis {
+    /// The pictures its styles and it could depend on (`boxes::kept`), before `content_image::place`.
+    pictures: Vec<Picture>,
+    focus: usize,
+    acts: Acts,
+    fonts: Arc<Vec<Font>>,
+    web: Option<Arc<Vec<Font>>>,
+    faces: Arc<Vec<boxes::WebFace>>,
+    /// Whether the page's scripts could have defined elements (`:defined`).
+    scripted: bool,
 }
 
 /// What the load of the page shown brought last.
@@ -164,6 +185,8 @@ pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
     let Ask { events, run, lay, paint, frames, point, follow, arrived } = ask;
     let mut lay = lay;
     let mut paint = paint;
+    // Whether the load brought something to lay the page out with.
+    let mut brought = false;
     let come = arrived.is_some();
     if let Some(a) = arrived {
         w.f = Some(a.f);
@@ -171,11 +194,11 @@ pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
             w.frames = frames;
             loader::frames::kept(w.frames.as_slice(), f);
             w.images.join(pictures);
-            lay = true;
+            brought = true;
         } else if let (Some(shown), false) = (&s.arranged, a.stopped) {
             // The page needed nothing else, and was laid out with no fetcher to fetch the
             // background images its styles name.
-            lay = lay || unfetched(&w, &shown.dom, &shown.grids).is_some();
+            brought = unfetched(&w, &shown.dom, &shown.grids).is_some();
         }
     }
     if let Some(f) = &mut w.f {
@@ -258,6 +281,9 @@ pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
         (Source::Live(d), Some(a)) => d.session.how == jsdom::BUSY && a.width == s.width && a.height == s.height && a.zoom == s.zoom,
         _ => false,
     };
+    // (A page half done, or with other values in its controls, is laid out anew for what came.)
+    let keep = brought && !lay && !paint && !halfway;
+    lay = lay || brought;
     let owed = lay && halfway;
     lay = lay && !halfway && !s.given_up;
     paint = paint && !s.given_up;
@@ -273,7 +299,7 @@ pub fn run(mut w: Work, ask: Ask, s: Setting) -> Done {
         match crate::room::layout(dom_of(&w), &s) {
             Some(room) => {
                 let thread = crate::watch::enter(&s.watch, &s.stop);
-                let (mut a, u) = arrange(&mut w, &s);
+                let (mut a, u) = arrange(&mut w, &s, keep);
                 crate::watch::leave(&s.watch, thread);
                 full = s.stop.is_short();
                 gave_up = s.stop.is_set() && !full;
@@ -400,11 +426,13 @@ fn unfetched(w: &Work, dom: &Dom, grids: &visual::Grids) -> Option<(Url, Vec<(us
 }
 
 /// Lays the page out: its styles, its images, its controls' values. Images and background images
-/// its styles name that aren't fetched yet are fetched, and it is laid out once more with them.
-/// With it, the pseudo-classes its sheets name (`css::state::uses`).
+/// its styles name that aren't fetched yet are fetched, and it is drawn once more with them, laid out
+/// again only if that could differ (`kept`). With `keep`, the page is as it was last laid out but for
+/// what its load brought, and that layout is kept too if it can be. With it, the pseudo-classes its
+/// sheets name (`css::state::uses`).
 #[partial]
 #[unconfined]
-fn arrange(w: &mut Work, s: &Setting) -> (Arranged, u8) {
+fn arrange(w: &mut Work, s: &Setting, keep: bool) -> (Arranged, u8) {
     let screen = css::media::Screen::new(s.width, s.height);
     if let Some(f) = &mut w.f {
         loader::policy::restore(f, &w.own);
@@ -427,12 +455,22 @@ fn arrange(w: &mut Work, s: &Setting) -> (Arranged, u8) {
         }
         w.screen = Some(screen);
     }
-    let (a, uses) = arrange_once(w, s);
+    let last = match &s.arranged {
+        Some(a) if keep => kept(w, s, a),
+        _ => None,
+    };
+    let (a, uses) = match last {
+        Some(a) => (a, css::state::uses(w.sheets.as_slice())),
+        None => arrange_once(w, s),
+    };
     let wanted = unfetched(w, &a.dom, &a.grids);
     if let (Some((base, v)), Some(f)) = (wanted, &mut w.f) {
         if w.images.len() < loader::MAX_IMAGES {
             loader::fetch_pictures(v.as_slice(), &base, f, &mut w.images);
-            return arrange_once(w, s);
+            return match kept(w, s, &a) {
+                Some(b) => (b, uses),
+                None => arrange_once(w, s),
+            };
         }
     }
     (a, uses)
@@ -553,6 +591,148 @@ fn read(w: &mut Work, width: i64, height: i64) -> css::rules::Sheets {
     css::rules::Sheets::of(w.sheets.clone(), Some(css::media::Screen::new(width, height)))
 }
 
+/// The pictures of `dom`'s elements, and what they look like: images, and what the page's scripts
+/// drew on its canvases.
+#[partial]
+#[unconfined]
+fn own_pictures(w: &Work, dom: &Dom, root: usize, screen: Option<css::media::Screen>) -> (Vec<Picture>, Vec<Bitmap>) {
+    let mut pictures: Vec<Picture> = Vec::new();
+    let mut bitmaps: Vec<Bitmap> = Vec::new();
+    if let Some(u) = &w.url {
+        let base = loader::base_url(dom, u);
+        let sources = loader::image_sources(dom, root, &base, loader::SEEN_PIXELS, screen);
+        for (node, k) in loader::uses_of(sources.as_slice(), &w.images) {
+            if let Some(im) = w.images.pictures().get(k) {
+                if im.width > 0 && im.height > 0 {
+                    let density = match visual::picture_src::chosen(dom, node, screen) {
+                        Some(c) => c.density,
+                        None => 1_000_000,
+                    };
+                    pictures.push(Picture { node, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized, loose: im.loose, density });
+                    bitmaps.push(Bitmap { node, width: im.width, height: im.height, rgba: im.rgba.clone() });
+                }
+            }
+        }
+    }
+    // What the scripts drew on their canvases, as those elements' pictures.
+    if let Source::Live(d) = &w.source {
+        for c in d.session.page.canvases.as_slice() {
+            if c.width > 0 && c.height > 0 {
+                pictures.push(Picture { node: c.node, width: c.width.min(1_048_576) as i64, height: c.height.min(1_048_576) as i64, sized: true, loose: false, density: 1_000_000 });
+                bitmaps.push(Bitmap { node: c.node, width: c.width, height: c.height, rgba: c.rgba.clone() });
+            }
+        }
+    }
+    (pictures, bitmaps)
+}
+
+/// Adds the images `grids` names, under the numbers of their URLs.
+#[partial]
+#[unconfined]
+fn background_pictures(w: &Work, dom: &Dom, grids: &visual::Grids, pictures: &mut Vec<Picture>, bitmaps: &mut Vec<Bitmap>) {
+    if let Some(u) = &w.url {
+        let base = loader::base_url(dom, u);
+        for (k, url) in background_urls(grids, &base) {
+            if let Some(at) = w.images.index(url.as_slice()) {
+                if let Some(im) = w.images.pictures().get(at) {
+                    if im.width > 0 && im.height > 0 {
+                        let key = boxes::backdrop::KEY.saturating_add(k);
+                        pictures.push(Picture { node: key, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized, loose: im.loose, density: 1_000_000 });
+                        bitmaps.push(Bitmap { node: key, width: im.width, height: im.height, rgba: im.rgba.clone() });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What is drawn of the layout `l` of `d`: its items, in window pixels; its frames' documents, drawn
+/// at the frames' sizes, as far down as they are scrolled, with the frames in them, all of them
+/// together at most MAX_FRAMES; and those frames' sizes (`Arranged::frame_sizes`).
+#[partial]
+#[unconfined]
+fn draw(w: &Work, s: &Setting, d: &Boxes, l: &boxes::Layout, root: usize) -> (Vec<Item>, Vec<Bitmap>, Vec<(usize, i64, i64, usize)>) {
+    let items = boxes::zoom::scale(display_list(d, l, root), s.zoom);
+    let mut left = boxes::frame::MAX_FRAMES;
+    let (shown, sizes) = boxes::frame::frames(d, l, w.frames.as_slice(), s.frame_scroll.as_slice(), &[], boxes::frame::MAX_DEPTH, &mut left);
+    (items, shown, sizes)
+}
+
+/// `a` drawn with the pictures and the frames the page has now, if laying the page out again would
+/// make the same layout: `None` if it could make another. The caller knows that the document and the
+/// values of its controls are as `a` has them, as far as its scripts go; here the rest is compared.
+///
+/// Its styles depend on the pictures of its elements only, and its layout on what `boxes::kept`
+/// says: if both are the same as they were, as everything else they are made from, so are they.
+#[partial]
+#[unconfined]
+fn kept(w: &mut Work, s: &Setting, a: &Arranged) -> Option<Arranged> {
+    let basis = w.basis.as_ref()?;
+    let (was, now) = (basis.acts, s.acts);
+    let scripted = match &w.source {
+        Source::Live(d) => d.scripted,
+        Source::Still(_) => false,
+    };
+    let web = match (&basis.web, &w.fonts) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    };
+    let same = Arc::ptr_eq(basis, &a.basis)
+        && Arc::ptr_eq(&a.sheets, &w.sheets)
+        && web
+        && Arc::ptr_eq(&basis.fonts, &s.fonts)
+        && Arc::ptr_eq(&basis.faces, &w.faces)
+        && (a.width, a.height, a.zoom) == (s.width, s.height, s.zoom)
+        && (basis.focus, basis.scripted) == (s.focus, scripted)
+        && (was.hover, was.active, was.keyboard) == (now.hover, now.active, now.keyboard)
+        && same_controls(a.controls.as_slice(), controls_of(w, s).as_slice())
+        && !s.stop.is_set();
+    // One that moves is laid out at every frame: it goes on.
+    if !same || crate::moving::moves(&w.moving).is_some() {
+        return None;
+    }
+    let screen = Some(css::media::Screen::new(s.width, s.height));
+    let root = root_of(&a.dom);
+    // (Its elements are looked for in the document as it was before its stand-ins.)
+    let dom = dom_of(w);
+    let (mut pictures, mut bitmaps) = own_pictures(w, dom, root_of(dom), screen);
+    background_pictures(w, &a.dom, &a.grids, &mut pictures, &mut bitmaps);
+    if !boxes::kept::keeps(&a.visuals, basis.pictures.as_slice(), pictures.as_slice()) {
+        return None;
+    }
+    boxes::content_image::pictures(&a.dom, &a.visuals, &mut pictures, &mut bitmaps);
+    if !boxes::kept::keeps(&a.visuals, a.pictures.as_slice(), pictures.as_slice()) {
+        return None;
+    }
+    let (items, shown, frame_sizes) = {
+        let d = Boxes { pictures: pictures.as_slice(), stop: Some(&s.stop), ..boxes_with(w, s, a, a.controls.as_slice()) };
+        draw(w, s, &d, &a.layout, root)
+    };
+    bitmaps.extend(shown);
+    if s.trace {
+        crate::complain(b"gui: kept its layout");
+    }
+    if !s.coming {
+        if let Some(past) = w.before.take() {
+            let now = crate::moving::now(&mut w.moving);
+            crate::moving::laid(&mut w.moving, Some(past), now);
+        }
+    }
+    let mut b = a.clone();
+    b.pictures = Arc::new(pictures);
+    b.bitmaps = Arc::new(bitmaps);
+    b.items = Arc::new(items);
+    b.frame_sizes = frame_sizes;
+    Some(b)
+}
+
+/// Whether controls `a` and `b` have the same values and checks.
+#[total]
+fn same_controls(a: &[Control], b: &[Control]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.node == y.node && x.value == y.value && x.checked == y.checked)
+}
+
 #[partial]
 #[unconfined]
 fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
@@ -575,33 +755,8 @@ fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
     if scripted && uses & css::state::USES_DEFINED != 0 {
         css::state::define_all(&mut drawn);
     }
-    let mut pictures: Vec<Picture> = Vec::new();
-    let mut bitmaps: Vec<Bitmap> = Vec::new();
-    if let Some(u) = &w.url {
-        let base = loader::base_url(&drawn, u);
-        let sources = loader::image_sources(&drawn, root, &base, loader::SEEN_PIXELS, screen);
-        for (node, k) in loader::uses_of(sources.as_slice(), &w.images) {
-            if let Some(im) = w.images.pictures().get(k) {
-                if im.width > 0 && im.height > 0 {
-                    let density = match visual::picture_src::chosen(&drawn, node, screen) {
-                        Some(c) => c.density,
-                        None => 1_000_000,
-                    };
-                    pictures.push(Picture { node, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized, loose: im.loose, density });
-                    bitmaps.push(Bitmap { node, width: im.width, height: im.height, rgba: im.rgba.clone() });
-                }
-            }
-        }
-    }
-    // What the scripts drew on their canvases, as those elements' pictures.
-    if let Source::Live(d) = &w.source {
-        for c in d.session.page.canvases.as_slice() {
-            if c.width > 0 && c.height > 0 {
-                pictures.push(Picture { node: c.node, width: c.width.min(1_048_576) as i64, height: c.height.min(1_048_576) as i64, sized: true, loose: false, density: 1_000_000 });
-                bitmaps.push(Bitmap { node: c.node, width: c.width, height: c.height, rgba: c.rgba.clone() });
-            }
-        }
-    }
+    let (mut pictures, mut bitmaps) = own_pictures(w, &drawn, root, screen);
+    let elements = pictures.clone();
     let styled = boxes::styled::settle_read(&mut drawn, root, &boxes::styled::Setting {
         sheets: w.sheets.as_slice(),
         fonts: fonts_of(w, s),
@@ -611,29 +766,27 @@ fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
         focus: s.focus,
         width: s.width,
         height: s.height,
-        clock: if s.coming { None } else { Some(crate::moving::clock(&w.moving, now)) },
+        // (While it may still get style sheets, nothing it shows is a state to change from.)
+        clock: Some(if s.coming { crate::moving::first(now) } else { crate::moving::clock(&w.moving, now) }),
         stop: Some(&s.stop),
     }, &mut sheets);
     w.read = Some((w.sheets.clone(), s.width, s.height, sheets));
-    let past = styled.past;
     let (styles, mut visuals, grids) = (styled.styles, styled.visuals, styled.grids);
     let dom = &drawn;
-    // Background images, by their URL's number.
-    if let Some(u) = &w.url {
-        let base = loader::base_url(dom, u);
-        for (k, url) in background_urls(&grids, &base) {
-            if let Some(at) = w.images.index(url.as_slice()) {
-                if let Some(im) = w.images.pictures().get(at) {
-                    if im.width > 0 && im.height > 0 {
-                        let key = boxes::backdrop::KEY.saturating_add(k);
-                        pictures.push(Picture { node: key, width: im.width.min(1_048_576) as i64, height: im.height.min(1_048_576) as i64, sized: im.sized, loose: im.loose, density: 1_000_000 });
-                        bitmaps.push(Bitmap { node: key, width: im.width, height: im.height, rgba: im.rgba.clone() });
-                    }
-                }
-            }
-        }
-    }
-    let placed = boxes::content_image::place(dom, styles.as_slice(), &mut visuals, &mut pictures, &mut bitmaps);
+    background_pictures(w, dom, &grids, &mut pictures, &mut bitmaps);
+    // What the layout can depend on, and no more, is what it is given.
+    let basis = Basis {
+        pictures: boxes::kept::read_by_layout(&visuals, pictures.as_slice()),
+        focus: s.focus,
+        acts: s.acts,
+        fonts: s.fonts.clone(),
+        web: w.fonts.clone(),
+        faces: w.faces.clone(),
+        scripted,
+    };
+    let restyled = boxes::content_image::place(dom, styles.as_slice(), &mut visuals, &mut pictures, &mut bitmaps);
+    let read = boxes::kept::read_by_layout(&visuals, pictures.as_slice());
+    let first = boxes::kept::still(styled.layout, restyled, &visuals, elements.as_slice(), pictures.as_slice());
     let (l, items, shown, frame_sizes) = {
         let d = Boxes {
             dom,
@@ -649,15 +802,11 @@ fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
             height: s.height,
             stop: Some(&s.stop),
         };
-        let l = match styled.layout {
-            Some(l) if !placed => l,
-            _ => layout(&d, root),
+        let l = match first {
+            Some(l) => l,
+            None => layout(&Boxes { pictures: read.as_slice(), ..d }, root),
         };
-        let items: Vec<Item> = boxes::zoom::scale(display_list(&d, &l, root), s.zoom);
-        // The frames' documents, drawn at the frames' sizes, as far down as they are scrolled,
-        // with the frames in them; all of them together at most MAX_FRAMES.
-        let mut left = boxes::frame::MAX_FRAMES;
-        let (shown, sizes) = boxes::frame::frames(&d, &l, w.frames.as_slice(), s.frame_scroll.as_slice(), &[], boxes::frame::MAX_DEPTH, &mut left);
+        let (items, shown, sizes) = draw(w, s, &d, &l, root);
         (l, items, shown, sizes)
     };
     bitmaps.extend(shown);
@@ -665,7 +814,11 @@ fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
         crate::complain(b"gui: laid out");
     }
     let title = title_of(&drawn);
+    let (past, before) = if s.coming { (None, styled.past) } else { (styled.past, None) };
+    w.before = before;
     crate::moving::laid(&mut w.moving, past, now);
+    let basis = Arc::new(basis);
+    w.basis = Some(basis.clone());
     let a = Arranged {
         dom: Arc::new(drawn),
         total,
@@ -683,6 +836,7 @@ fn arrange_once(w: &mut Work, s: &Setting) -> (Arranged, u8) {
         width: s.width,
         height: s.height,
         frame_sizes,
+        basis,
         held: Arc::new(budget::Room::fixed(0)),
     };
     (a, uses)

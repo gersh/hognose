@@ -5,6 +5,15 @@ new; the README has what is verified and how it is tested.
 
 ## Unreleased
 
+- **Pages aren't laid out again for pictures that change nothing.** A page was styled and laid out again when
+  its pictures were in, even if all of them had failed, and once more for its background images, which
+  move nothing. The top 100's snapshot of cnn.com took up to four layouts of about a second each and loaded in 3.6 to 5.3 s
+  (12 runs). The layout is
+  now kept when what it reads of the pictures is the same, which is proved to be compared in full; the page
+  is drawn again with what came. It loads in 2.5 to 3.0 s (12 runs). `tests/run_gui_kept_tests.py` counts layouts
+  and compares each page with a layout from scratch.
+- **List markers that are images have their room in containers.** In a page with `@container` rules or
+  containers, items were as tall as if their `list-style-image` hadn't loaded.
 - **Mozilla's limits on roots are kept, and proved.** Mozilla no longer trusts new certificates from four
   roots (Izenpe.com, Firmaprofesional, DigiCert Trusted Root G4 and emSign Root CA - G1), each after a date
   in 2026, and lets TUBITAK's root vouch only for names under `.tr`. Hognose trusted all five for

@@ -41,14 +41,17 @@ the page the last one left.
 - **Typing:** a key in a text field, password or text area draws the page again on the layout it
   has (`page::repaint`), unless the page's scripts changed anything else as they heard of it (a
   checkbox or radio button they report checked is drawn the same way). With `HOGNOSE_TRACE_LAYOUT` set, the gui says
-  `gui: laid out` on standard error each time it lays a page out.
+  `gui: laid out` on standard error each time it lays a page out, and `gui: kept its layout` when it
+  draws one again on the layout it has for pictures that came.
 - **Pages before their scripts and pictures:** a page shows as parsed as soon as its HTML and
   style sheets are in, while its scripts come and run (a `<noscript>` still shows nothing); then
   as the scripts leave it, at the same scroll; then its pictures (fetched six at a time) are
   added as they come. The scripted page waits up to 0.4 s for them, the page as parsed still
   showing, so that it is laid out once if they are quick. The blue strip under the bar runs until the page is drawn with all of it, and while
   a page takes more than 0.1 s to answer the user (a click, a key, pointing at something). A
-  page that has neither pictures nor frames isn't laid out again for them. What is typed and checked meanwhile
+  page that has neither pictures nor frames isn't laid out again for them. A page whose pictures turn
+  out not to matter to its layout, as they failed or are backgrounds, masks or frames' documents, keeps its
+  styles and its layout and is only drawn again (`work::kept`, below). What is typed and checked meanwhile
   is kept: the scripted page shows it, and its scripts hear of it once the load is done.
 - **Resizing:** a viewer that takes ExtendedDesktopSize (TigerVNC, noVNC with "remote
   resizing") is told the window takes SetDesktopSize; asking for a size (kept within 200 × 100 and
@@ -170,6 +173,15 @@ or a key might matter to one.
 Pages load through `loader`, the crate `browse` uses too: it fetches, parses, runs the scripts
 until they wait, answers their requests, and fetches the style sheets and images.
 
+**A layout is kept when it would come out the same** (`work::kept`). Background images can only be
+fetched once a page's styles are known, and the load's pictures come after the page is shown, so a page
+was styled and laid out up to four times as it loaded. Now it is laid out again only if what it was made
+from differs: what it reads of the pictures (`boxes::kept`, proved), its style sheets, its fonts, the
+window's size and zoom, its controls' values, the focus, what the pointer does, or the document, which
+its scripts say they changed. Otherwise the new pictures are drawn on the layout there is. A page with a
+transition under way is laid out as it was. The layout made while a page might still get style sheets
+starts no transitions; if it is kept, the first change after it starts from it.
+
 **Pages load in the background.** A navigation starts a thread with a fetcher of its own, which
 opens the page and puts it, with the fetcher, into a slot the window's loop looks at every
 20 ms. Meanwhile the page shown stays and answers scrolling and the
@@ -221,6 +233,11 @@ that pointing at something starts is shown to its end at once.
 `tests/run_gui_shared_tests.py` has a tab's scripts change cookies without end while another tab's
 responses set the same ones: HttpOnly ones must stay, and no other is lost.
 
+`tests/run_gui_kept_tests.py` opens 35 pages whose pictures come after they were laid out, one for each
+kind of thing that can come late, and things the user or a script does meanwhile. It counts the layouts
+each takes, and compares its frames, pixel for pixel, with those of a layout from scratch. With
+`--sites all` it does the second for the top 100 sites' snapshots too.
+
 `tests/run_gui_moving_tests.py` runs transitions in real time: a hovered box, a menu with a delay,
 the focus, a script's class, and that a page at rest is not laid out and uses no processor time.
 
@@ -228,7 +245,7 @@ the focus, a script's class, and that a page at rest is not laid out and uses no
 client in `tests/rfb.py`. Pages paint colours at known places, so each case checks pixels and
 what the site was asked for. After every step, the framebuffer built from incremental updates
 (CopyRect, ZRLE or Raw) must equal a full update of the same moment, which checks the damage and
-the copies. 62 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
+the copies. 66 cases, all passing (the vncdotool one is skipped without `--vncdo`), among them:
 
 - the first frame; a link, back, forward, reload, Alt+Left; a link without scripts;
 - the wheel (with a CopyRect), Page Down, Home, End, and no update when nothing moved; a

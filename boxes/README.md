@@ -948,7 +948,7 @@ Totality: no panic, no overflow, no index out of bounds, and termination, whatev
 and its styles hold. Huge, negative and percentage lengths are clamped to ±2^36 1/64 pixels, and
 every loop has a measure.
 
-Twenty-one planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (three are in
+Twenty-five planted bugs, in `tests/planted_bugs.py`, check that the proofs bite (four are in
 `visual`): a grid line's `-start` suffix cut from a shorter name, auto-repeat trusting its
 group to end inside the track list, auto-placement reading an item's flag without checking it
 is there, a grid area's size reading a track start past the end, an inline atom's box placed without checking it exists, line breaking that stops
@@ -959,7 +959,18 @@ four, walking up from a float to the root with no bound, laying a box out again 
 past its own index, looking for room beside floats without counting the tries, finding a
 positioned box's containing block reading a box past the end, an offset added without
 saturating, a box laid out anew beside floats with no less fuel, the paint-order loop with a budget that may never run out, and walking up for the
-clips around a box reading an ancestor past the end are all refused.
+clips around a box reading an ancestor past the end are all refused; so are the four below.
+
+When a layout can be kept (`kept.rt`, [specs/Lib.antt](specs/Lib.antt)): `keeps(visuals, old, new)` is
+true exactly if what a layout reads of the pictures `old` is what it reads of `new`, in the same order
+and with every field the same. What it reads is every element's own picture, and those that an
+element's `content` or `list-style-image` names; the other background and mask images are only drawn.
+That a layout reads no more isn't a claim about the layout's code: `gui` gives `layout` that list and
+nothing else (`read_by_layout`), and `layout` is a function of what it is given. Four planted bugs are
+refused: a picture's density left out of the comparison, marker images left out of the list, only the
+number of pictures compared, and a node's values looked up one place off (`visual`). Not proved: that
+`gui` asks at the right time, or that nothing else a layout is made from has changed, which
+`tests/run_gui_kept_tests.py` tests.
 
 `Doc::stop` ends a layout from outside: the loops over boxes, lines, floats and frames look at it,
 and the layout ends early with what it has, still total. `gui` sets it for a page that takes too
