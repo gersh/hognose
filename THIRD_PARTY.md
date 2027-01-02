@@ -23,14 +23,10 @@ Nothing malicious was found in what was read. That is not the same as "nothing i
    `gui` and `browse` are built on a developer's machine and pushed to the branch `installer-payload`.
    CI now takes only the commit and SHA-256 in `packaging/payload.pin`, but no one has
    rebuilt them to compare.
-2. **That payload is out of date, and https doesn't work in installers built from it now.** It is from
-   21 December 2026 (commit `71269f60`, v0.2.0), when https went through a helper script that the
-   start scripts no longer run. Started the way `hognose-run` starts it today, its `gui` shows "Can't open
-   this page: https needs the helper" for `https://example.com/`. The released v0.2.0 was built from the same
-   commit as its payload, so this mismatch isn't in it. **Push a new payload before tagging a
-   release.**
-3. **The installers' https tests pass on that error page.** `packaging/test/boot_test.py` only waits
-   for one pixel to stop being blue, and the Windows selftest for three colours.
+2. **The payload has to be pushed again before a release.** It is from commit `718bcf8f`
+   (2 January 2027). Nothing refuses a release whose payload is older than its tag.
+3. **The released v0.2.0 is older than this page:** its browser is of 21 December 2026, fetches https with
+   curl through a helper script, and has none of Mozilla's limits on roots below.
 4. **The script engine is C that hasn't been read.** QuickJS-ng and its C library run inside the WebAssembly box,
    in every page with scripts on.
 5. **The installers' kernel lacks 71 stable releases of fixes,** and their Alpine release is out of support.
@@ -82,7 +78,7 @@ Data, read at run time by the proved `font` crate. Nobody looked at the glyphs o
 |---|---|---|---|
 | DejaVu, 6 files | Ubuntu's fonts-dejavu-core and -mono 2.37-8. Bitstream Vera licence, changes in the public domain | in git; hashes in [its README](third_party/dejavu/README.md) | the same as in Ubuntu's packages. **Not** the same as DejaVu's own 2.37 release: a distribution's build |
 | FreeSans, FreeSerif | Ubuntu's fonts-freefont-ttf 20211204+svn4273-2. GPL 3 or later with the font exception | in git; hashes in [its README](third_party/freefont/README.md) | the same as in Ubuntu's package |
-| WenQuanYi Zen Hei, Loma, Unifont, Noto Color Emoji | Ubuntu's fonts-wqy-zenhei, fonts-tlwg-loma-otf, fonts-unifont (GPL 2 with font exceptions), fonts-noto-color-emoji (OFL 1.1) | **No.** The Docker image takes Ubuntu's current ones, signed. `payload.sh` takes those installed, and leaves out the missing ones without a word | not compared |
+| WenQuanYi Zen Hei, Loma, Unifont, Noto Color Emoji | Ubuntu's fonts-wqy-zenhei, fonts-tlwg-loma-otf, fonts-unifont (GPL 2 with font exceptions), fonts-noto-color-emoji (OFL 1.1) | **No.** The Docker image takes Ubuntu's current ones, signed. `payload.sh` takes those installed, and leaves out the missing ones without a word; today's payload has all four (0.9.45-8, 1:0.7.3-1, 1:15.1.01-1build1, 2.047-0ubuntu0.24.04.1) | not compared |
 
 ### Data compiled in
 
@@ -115,7 +111,7 @@ What Mozilla does about roots, and Hognose:
   Firefox). `tools/gen_roots.py` refuses a newer list whose limits aren't those.
 - **Not done:** Mozilla's revocation lists (OneCRL, CRLite) and Certificate Transparency.
 
-The installers' payload is older than this: its browser doesn't have these limits.
+The installers' payload has these limits; the released v0.2.0 doesn't.
 
 `css/src/supports_names.rt`, `css/src/ua.rt` and `shaping/src/deva.rt` say they follow Chromium, the HTML
 Standard and HarfBuzz. Whether any text was copied wasn't checked.
@@ -124,7 +120,7 @@ Standard and HarfBuzz. Whether any text was copied wasn't checked.
 
 | What | Origin and licence | Pin | Read or compared | Can reach |
 |---|---|---|---|---|
-| **Payload**: `gui`, `browse`, engine, fonts | Hognose's own, on the branch `installer-payload` | commit and SHA-256, `packaging/payload.pin` | The engine and the DejaVu fonts are those of the commit it names. **The two programs weren't rebuilt** | the whole browser, as root in the VM or WSL |
+| **Payload**: `gui`, `browse`, engine, fonts | Hognose's own, on the branch `installer-payload` | commit and SHA-256, `packaging/payload.pin` | Built from the commit it names, on the developer's machine. **Nobody else has rebuilt the two programs** | the whole browser, as root in the VM or WSL |
 | **Linux 6.18** | github.com/torvalds/linux, tag v6.18. GPL 2 with the syscall note | commit `7d0a66e4bb9081d75c82ec4957c50034cb0ea449`, checked after the clone | **Not read**, and the tag's signature wasn't checked. Our configuration was read. kernel.org has 6.18.71 | the macOS app's VM, and all its network traffic |
 | **Alpine's minirootfs 3.21.10** | dl-cdn.alpinelinux.org. GPL 2 (busybox, apk-tools), MIT, Apache-2.0, MPL 2.0, Zlib | SHA-256 | Its signature was checked. **Programs not read.** Alpine 3.21's support ended on 1 November 2026. It also carries apk and OpenSSL, which nothing here uses | the userland of both apps, as root |
 | **QEMU's user-mode emulator for arm64** | Ubuntu's qemu-user-static 1:8.2.2+ds-0ubuntu1.20, ports.ubuntu.com. GPL 2 and others | URL and SHA-256 | **Not read.** Compared with Ubuntu's index, whose signature wasn't checked | the macOS app runs the whole browser through it where Rosetta can't |
@@ -205,8 +201,7 @@ This is a reading by people who aren't lawyers.
 
 In this order:
 
-1. Build and push a new payload, and make the two https tests fail on an error page. Then refuse a
-   release whose payload isn't the tag's.
+1. Refuse a release whose payload isn't the tag's.
 2. Have a second person rebuild `gui` and `browse` and compare them with the payload.
 3. Move to Linux 6.18.71 or later, and to a supported Alpine.
 4. Make the IDNA tables from one version of Unicode.

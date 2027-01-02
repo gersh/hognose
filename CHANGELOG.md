@@ -43,9 +43,10 @@ new; the README has what is verified and how it is tested.
 - **What comes from others is written down.** [THIRD_PARTY.md](THIRD_PARTY.md) lists every outside thing
   that is shipped, built with or tested with: its origin, licence and pin, what was read of it, what it
   can reach, and what nobody here has read, which is much of it. `engine.wasm` was rebuilt byte for byte.
-  Found and not fixed yet: installers built now would carry December's browser, in which https
-  doesn't work, and their https tests pass on its error page; licence texts are missing from what is
-  shipped.
+  Found and not fixed yet: licence texts are missing from what is shipped.
+- **The installers' browser is today's.** They would have carried December's, in which https no longer
+  worked, and their two https tests passed on its error page. Those now ask for the page's own
+  background.
 - **Downloads are pinned.** The installers' workflow names GitHub's actions by commit, checks the
   SHA-256 of QEMU (fetched over plain http before), Inno Setup and the payload
   (`packaging/payload.pin`) and the kernel's commit, and installs Python and NuGet packages by hash.
